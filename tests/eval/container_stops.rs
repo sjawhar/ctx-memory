@@ -1,6 +1,7 @@
 //! The container path's stops (`scripts/eval run --image --server-image`) through the stand-in
 //! docker: the removal of each container and volume on a stop at --max-cost or a signal, those a
-//! create still held among them, and the naming of each the eval cannot remove.
+//! create still held among them, the naming of each the eval cannot remove, and a server that
+//! stops on its own while the runner runs.
 
 use std::fs;
 use std::io::Read;
@@ -414,5 +415,62 @@ fn a_stop_removes_every_container_at_once() -> Result<()> {
         assert!(line_at(&log, &format!("rm-start {name}"))? < ended, "{log}");
     }
     assert!(survivors.is_empty(), "{survivors:#?}");
+    Ok(())
+}
+
+/// A server half that ends on its own while the runner runs (its `ctx serve` crashed) cannot be
+/// told that the runner has ended, and need not be: the eval sees it has ended, keeps its exit, and
+/// copies its /out out as for any other ending, so its server.log, which says why, is kept. The run
+/// has no verdict, twice, each naming the server's exit, not the failed `docker exec`; and every
+/// container and the volume are removed. `docker exec` fails here (`STUB_DOCKER_EXEC_FAIL`), as it
+/// does for a container that has ended, so the server half never reads the runner-done mark.
+#[test]
+fn a_server_that_ends_while_the_runner_runs_is_named_and_its_log_kept() -> Result<()> {
+    let rig = Rig::with_docker("eval-docker-server-dies")?;
+    let marker = rig.root.join("serve-die");
+    let output = rig
+        .command("out", "1", "1", free_ports(1)?)
+        .args(["--image", IMAGE, "--server-image", SERVER_IMAGE])
+        .args(["--max-cost", "5", "--env", "STUB_WRITE=1"])
+        .env("STUB_CTX_SERVE_DIE", &marker)
+        .env("STUB_DOCKER_EXEC_FAIL", "touch")
+        .output()?;
+    let (left, volumes, log) = (rig.containers()?, rig.volumes()?, rig.docker_log());
+    rig.remove_containers()?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    for prefix in ["could not be set up ", "error: "] {
+        printed_line_holds(
+            &printed,
+            &format!("eval: case {CASE} run 1: {prefix}"),
+            &["the server half ended while the runner ran"],
+            &["3", "3"],
+        )?;
+    }
+    for dir in ["1.failed-1", "1"] {
+        let server_log = rig
+            .root
+            .join("out/servers")
+            .join(CASE)
+            .join(dir)
+            .join("server.log");
+        let held = fs::read_to_string(&server_log)
+            .with_context(|| format!("no server.log at {}", server_log.display()))?;
+        anyhow::ensure!(
+            held.contains("ctx serve: stopped by the test"),
+            "{}: {held}",
+            server_log.display()
+        );
+    }
+    let (server, runner, volume) = pair_of(&rig, 1)?;
+    let (holder, route) = trusted_of(&rig, 1)?;
+    assert!(
+        left.is_empty() && volumes.is_empty(),
+        "left {left:?} {volumes:?}\n{log}"
+    );
+    for name in [&holder, &route, &server, &runner] {
+        line_at(&log, &format!("rm {name} removed"))?;
+    }
+    line_at(&log, &format!("volume-rm {volume} removed"))?;
     Ok(())
 }

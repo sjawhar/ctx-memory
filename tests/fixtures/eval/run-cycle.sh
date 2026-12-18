@@ -8,6 +8,17 @@ printf 'CTX_MODEL=%s CTX_MODEL_BASE_URL=%s ANTHROPIC_API_KEY=%s CTX_CYCLE_MAX_WI
 # The word of list $1 for this call, which run-case.sh counts from 0 in CLOUD_RUN_TASK_ATTEMPT,
 # and the list's last word once it ran out.
 nth() { printf '%s\n' "$1" | awk -v i="$CLOUD_RUN_TASK_ATTEMPT" '{print (i < NF) ? $(i + 1) : $NF}'; }
+# STUB_CTX_SERVE_DIE: the call makes the file it names, which ends the server's `ctx serve` (the
+# ctx stand-in), waits until it has (the file is gone) and 5 s more, for the server half to see it
+# and exit, and ends with no word and no turn, as a runner whose server crashed under it and that
+# has nothing to say of it would.
+if [ -n "${STUB_CTX_SERVE_DIE:-}" ]; then
+    : >"$STUB_CTX_SERVE_DIE"
+    waited=0
+    while [ -e "$STUB_CTX_SERVE_DIE" ] && [ "$waited" -lt 600 ]; do sleep 0.1; waited=$((waited + 1)); done
+    sleep 5
+    exit 0
+fi
 # STUB_LEASE_CHILD: a child as `ctx lease run` starts one, in a process group of its own
 # (src/lease/run.rs) but in the run's session, that ignores TERM. It writes `<pid> <group>
 # <session>` to that file, and the runner its own to <file>.runner, before the turn's cost, so a

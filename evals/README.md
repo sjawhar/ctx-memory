@@ -275,9 +275,12 @@ The runner writes to the run's directory. The server writes its log, its reads o
 and the case's threads as its ctx names them to `/out` in its own container's filesystem, which
 nothing mounts; once the server has ended, the eval copies that out of the stopped container
 (`docker cp`) to `<out>/servers/<case>/<k>/`, where anything that is neither a file nor a directory
-(a link, a FIFO) leaves the run with no verdict, and set-id bits are cleared. Every container is
-removed by the id its create answered, on any ending of the run. `evals/run-case.sh` comes into
-both, and a provider file into the runner's for an image that names none, by read-only mounts.
+(a link, a FIFO) leaves the run with no verdict, and set-id bits are cleared. A server that ends
+on its own while the runner runs (its `ctx serve` crashed) leaves the run with no verdict, its
+reason the server's exit, and its `/out` is copied out all the same, so its `server.log` says why.
+Every container is removed by the id its create answered, on any ending of the run.
+`evals/run-case.sh` comes into both, and a provider file into the runner's for an image that names
+none, by read-only mounts.
 Neither gets more of the eval's environment or machine than its run needs: the runner's container
 is passed `CTX_MODEL_BASE_URL` and `ANTHROPIC_API_KEY` by name, and `CTX_MODEL` (`--model`) and
 each `--env` setting (each refused unless it is one line) from an env file docker reads, which

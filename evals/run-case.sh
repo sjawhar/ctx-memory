@@ -239,6 +239,9 @@ server_setup() {
 # every request at that address is the one --local-caller, with no token asked, so the runner sets
 # only CTX_SERVER. Nothing outside this machine, or this container's network namespace, reaches it.
 start_server() {
+    # The log exists before the server starts, so the readiness check reads it from the first try:
+    # a grep of a file not yet made prints its error, which could be the run's last word.
+    : >"$out/server.log"
     env -u CTX_SERVER_AUDIENCE CTX_SERVER='' CTX_DATA_DIR="$data" CTX_MEMORY_REMOTE="$scratch/tree.git" \
         CTX_MEMORY="$scratch/served" CTX_STATE_DIR="$scratch/server-state" \
         ctx serve --index-wait 600 --local-listen "127.0.0.1:$port" --local-caller 'ctx eval <eval@example.org>' \

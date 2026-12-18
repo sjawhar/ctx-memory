@@ -38,5 +38,20 @@ case " $* " in
         exit 0
     fi
     ;;
+*" serve "*)
+    # STUB_CTX_SERVE_DIE: `ctx serve` serves until the file it names exists (the runner stand-in
+    # makes it), then ends with exit 1, removing the file, as a server that crashes while the
+    # runner runs would.
+    if [ -n "${STUB_CTX_SERVE_DIE:-}" ]; then
+        '@CTX@' "$@" &
+        serve=$!
+        while [ ! -e "$STUB_CTX_SERVE_DIE" ] && kill -0 "$serve" 2>/dev/null; do sleep 0.1; done
+        kill "$serve" 2>/dev/null
+        wait "$serve"
+        rm -f -- "$STUB_CTX_SERVE_DIE"
+        echo 'ctx serve: stopped by the test (STUB_CTX_SERVE_DIE)'
+        exit 1
+    fi
+    ;;
 esac
 exec '@CTX@' "$@"
