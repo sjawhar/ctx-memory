@@ -20,9 +20,11 @@ use unicode_normalization::UnicodeNormalization as _;
 const JOINERS: [char; 4] = ['-', '\u{2010}', '\u{2011}', '.'];
 
 /// The joined form of each compound a tree holds, keyed by its folded spelling (`folded_key`),
-/// with the phrases of its parts as the index tokenizes them: `cafematic` → `café matic`.
+/// with the phrases of its parts as the index tokenizes them: `cafematic` → `café matic`. Each
+/// phrase counts the texts that hold it, so a text taken out of the index ([`Joins::remove`])
+/// leaves the joins a build of the texts that remain would make.
 #[derive(Default)]
-pub(super) struct Joins(HashMap<String, Vec<String>>);
+pub(super) struct Joins(HashMap<String, Vec<(String, usize)>>);
 
 impl Joins {
     /// Keeps every compound `text` holds.
@@ -34,8 +36,35 @@ impl Joins {
             let phrase = parts.join(" ").to_lowercase();
             let phrases = self.0.entry(folded_key(&joined)).or_default();
             let key = phrase_key(&phrase);
-            if !phrases.iter().any(|kept| phrase_key(kept) == key) {
-                phrases.push(phrase);
+            match phrases.iter_mut().find(|(kept, _)| phrase_key(kept) == key) {
+                Some((_, holders)) => *holders += 1,
+                None => phrases.push((phrase, 1)),
+            }
+        }
+    }
+
+    /// Gives back what [`Joins::add`] kept for `text`: a compound no other text holds is
+    /// forgotten.
+    pub(super) fn remove(&mut self, text: &str) {
+        for parts in compounds(text) {
+            let Some(joined) = joined_form(&parts) else {
+                continue;
+            };
+            let folded = folded_key(&joined);
+            let Some(phrases) = self.0.get_mut(&folded) else {
+                continue;
+            };
+            let key = phrase_key(&parts.join(" ").to_lowercase());
+            if let Some(at) = phrases.iter().position(|(kept, _)| phrase_key(kept) == key) {
+                if let Some((_, holders)) = phrases.get_mut(at) {
+                    *holders = holders.saturating_sub(1);
+                    if *holders == 0 {
+                        phrases.remove(at);
+                    }
+                }
+            }
+            if phrases.is_empty() {
+                self.0.remove(&folded);
             }
         }
     }
@@ -60,7 +89,17 @@ impl Joins {
                 .filter_map(|parts| joined_form(&parts))
                 .chain(single_token(word));
             for joined in joined {
-                for phrase in self.0.get(&folded_key(&joined)).into_iter().flatten() {
+                // In one order, whatever order the tree's texts came in: the query's terms are
+                // summed in the order they are written, so two orders could rank a tie apart.
+                let mut phrases: Vec<&String> = self
+                    .0
+                    .get(&folded_key(&joined))
+                    .into_iter()
+                    .flatten()
+                    .map(|(phrase, _)| phrase)
+                    .collect();
+                phrases.sort();
+                for phrase in phrases {
                     add(phrase.clone());
                 }
                 add(joined);
@@ -266,5 +305,34 @@ mod tests {
             joined_spelling("fizz-brook 1.5 a‐b c_d"),
             "fizzbrook 15 ab c_d"
         );
+    }
+
+    /// The phrases a joined word searches for do not depend on the order the texts came in, and
+    /// a text taken back out leaves what adding the others alone leaves.
+    #[test]
+    fn variants_follow_the_texts_held_not_their_order() {
+        let forward = joins(&["Blendo-Matic", "Blen-Domatic", "Blendom-Atic"]);
+        let backward = joins(&["Blendom-Atic", "Blen-Domatic", "Blendo-Matic"]);
+        assert_eq!(forward.variants(&["blendomatic"]).len(), 3);
+        assert_eq!(
+            forward.variants(&["blendomatic"]),
+            backward.variants(&["blendomatic"])
+        );
+
+        let mut taken = joins(&[
+            "Blendo-Matic",
+            "Blen-Domatic",
+            "Blendom-Atic",
+            "Blen-Domatic",
+        ]);
+        taken.remove("Blendo-Matic");
+        taken.remove("Blen-Domatic");
+        assert_eq!(
+            taken.variants(&["blendomatic"]),
+            joins(&["Blen-Domatic", "Blendom-Atic"]).variants(&["blendomatic"])
+        );
+        taken.remove("Blen-Domatic");
+        taken.remove("Blendom-Atic");
+        assert!(taken.0.is_empty(), "{:?}", taken.0);
     }
 }
