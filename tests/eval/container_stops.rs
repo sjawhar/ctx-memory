@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result};
 
-use super::containers::{line_at, names_a_remainder, pair_of};
+use super::containers::{line_at, names_a_remainder, pair_of, trusted_of};
 use super::rig::{kill_all, Rig, CASE, IMAGE, SERVER_IMAGE};
 use super::{figures_after, free_ports, job_lines, printed_line_holds, support, text};
 
@@ -174,7 +174,8 @@ fn a_container_and_a_volume_the_eval_cannot_remove_are_named() -> Result<()> {
     let jobs = job_lines(&printed);
     assert!(jobs.is_empty(), "the shell's job lines: {jobs:#?}");
     let (server, runner, volume) = pair_of(&rig, 1)?;
-    // The give-back helper runs after the stop, and the removal that fails for the run's two
+    let (holder, route) = trusted_of(&rig, 1)?;
+    // The give-back helper runs after the stop, and the removal that fails for the run's
     // containers fails for it too.
     let helper = format!(
         "{}-give-back",
@@ -184,7 +185,13 @@ fn a_container_and_a_volume_the_eval_cannot_remove_are_named() -> Result<()> {
     );
     assert_eq!(
         left,
-        [helper.as_str(), runner.as_str(), server.as_str()],
+        [
+            helper.as_str(),
+            holder.as_str(),
+            route.as_str(),
+            runner.as_str(),
+            server.as_str()
+        ],
         "the containers named are the ones left"
     );
     printed_line_holds(
@@ -200,13 +207,13 @@ fn a_container_and_a_volume_the_eval_cannot_remove_are_named() -> Result<()> {
     );
     assert_eq!(
         running,
-        [&runner, &server],
+        [&holder, &runner, &server],
         "the eval returned only once the containers it could not remove had ended"
     );
     let summary = fs::read_to_string(rig.root.join("out/summary.txt"))?;
     // Each is named with the command that removes it, in the output and in summary.txt.
     for said in [&printed, &summary] {
-        for name in [&server, &runner] {
+        for name in [&holder, &route, &server, &runner] {
             printed_line_holds(
                 said,
                 &format!("eval: container {name} "),
@@ -265,8 +272,9 @@ fn a_signal_during_a_create_removes_the_containers_once_they_exist() -> Result<(
         "what the create made after the signal remains: {left:?} {volumes:?}\n{log}"
     );
     let (server, runner, _) = pair_of(&rig, 1)?;
+    let (holder, route) = trusted_of(&rig, 1)?;
     let ended = line_at(&log, &format!("create-end {runner}"))?;
-    for name in [&server, &runner] {
+    for name in [&holder, &route, &server, &runner] {
         assert!(
             ended < line_at(&log, &format!("rm {name} removed"))?,
             "{log}"
@@ -336,16 +344,22 @@ fn the_cost_watch_goes_on_while_a_create_is_held() -> Result<()> {
         "{log}"
     );
     let stem = held.strip_suffix("-runner").unwrap_or(&held);
-    let server = format!("{stem}-server");
+    let (holder, route, server) = (
+        format!("{stem}-net"),
+        format!("{stem}-route"),
+        format!("{stem}-server"),
+    );
     let volume = format!("{stem}-data");
     // The held create's containers and volume are named with the commands that remove them.
     printed_line_holds(
         &printed,
         "eval: containers ",
         &[
+            &holder,
+            &route,
             &server,
             &held,
-            &format!("docker rm -f {server} {held}"),
+            &format!("docker rm -f {holder} {route} {server} {held}"),
             &format!("docker volume rm {volume}"),
         ],
         &[],
@@ -387,7 +401,7 @@ fn a_stop_removes_every_container_at_once() -> Result<()> {
         .into_iter()
         .filter(|name| !name.ends_with("-give-back"))
         .collect();
-    anyhow::ensure!(created.len() == 4, "two pairs of containers: {created:?}");
+    anyhow::ensure!(created.len() == 8, "two runs' four containers: {created:?}");
     let ended = created
         .iter()
         .map(|name| line_at(&log, &format!("rm {name} removed")))

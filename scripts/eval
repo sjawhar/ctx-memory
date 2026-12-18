@@ -346,7 +346,7 @@ while [ "$#" -gt 0 ]; do
     --prompt-sha256) prompt_pin="$2" ;;
     --judge-calibration) calibration="$2" ;;
     --env)
-        [[ $2 =~ ^[A-Z][A-Z0-9_]*=.*$ ]] || die "--env takes NAME=VALUE: '$2'"
+        [[ $2 =~ ^[A-Z][A-Z0-9_]*=.*$ && $2 != *$'\n'* ]] || die "--env takes NAME=VALUE on one line: $(printf '%q' "$2")"
         envs+=("$2")
         ;;
     *) usage ;;
@@ -374,16 +374,20 @@ fi
 case "$engine" in replay | windows) ;; *) die "--engine must be replay or windows: '$engine'" ;; esac
 [ -n "${CTX_MODEL_BASE_URL:-}" ] || die 'CTX_MODEL_BASE_URL is required: the runner sends its model calls there'
 [ -n "${ANTHROPIC_API_KEY:-}" ] || die 'ANTHROPIC_API_KEY is required: the key the runner gives its model calls'
-# An --image run's server container runs on docker's default bridge, not the host's network, and
-# its runner container in the server's network namespace: no process on the host or in another
-# container can reach the server, which listens on that namespace's own loopback, and no host port
-# bears on it. The bridge does not limit the pair's outbound traffic. The one address the run needs
-# outside is the model gateway's. Its name is resolved here, as the host resolves it (a tailnet
-# name among them, which the bridge's DNS cannot resolve), and the server container is given it
-# with --add-host, whose hosts file the runner container shares: docker refuses --add-host on a
-# container that joins another's network. An IP literal needs none. A loopback address is the
-# host's own, which a container on the bridge cannot reach, so it is refused.
-gateway_hosts=()
+# An --image run's containers run on docker's default bridge, not the host's network: the network
+# namespace of a trusted holder container (start_run), which the server and runner containers join,
+# so no process on the host or in another container can reach the server, which listens on that
+# namespace's own loopback, and no host port bears on it. The bridge does not limit the pair's
+# outbound traffic, but for the link-local range 169.254.0.0/16, the cloud metadata server's, which
+# is blackholed in that namespace before either image runs (the cloud's DNS server is there too, so
+# a run resolves no name the hosts file below does not hold). The one address the run needs outside
+# is the model gateway's. Its name is resolved here, as the host resolves it (a tailnet name among
+# them, which the bridge's DNS cannot resolve), and written, with localhost, into a hosts file of
+# the eval's own that both containers mount read-only at /etc/hosts: a container that joins
+# another's network shares that one's hosts file, which the server image could otherwise rewrite to
+# send the runner's model calls, and its key, to itself. An IP literal needs no line. A loopback
+# address is the host's own, which a container on the bridge cannot reach, so it is refused.
+gateway_line=''
 if [ -n "$image" ]; then
     gateway="${CTX_MODEL_BASE_URL#*://}"
     gateway="${gateway%%/*}"
@@ -394,9 +398,10 @@ if [ -n "$image" ]; then
     esac
     address="$gateway"
     if ! [[ $gateway =~ ^[0-9.]+$ || $gateway == \[*\] ]]; then
+        [[ $gateway =~ ^[A-Za-z0-9.-]+$ ]] || die "CTX_MODEL_BASE_URL's host '$gateway' is not a host name"
         address="$(getent ahostsv4 "$gateway" | awk 'NR == 1 {print $1}')" || address=''
         [ -n "$address" ] || die "cannot resolve $gateway, CTX_MODEL_BASE_URL's host, for the --image runs' containers"
-        gateway_hosts=(--add-host "$gateway:$address")
+        gateway_line="$address $gateway"
     fi
     case "$address" in
     127.* | 0.0.0.0 | '[::1]' | '[::]')
@@ -485,7 +490,11 @@ out_contents="$(find "$out" -mindepth 1 -maxdepth 1 ! -name .eval-lock -printf x
 if [ -n "$out_contents" ]; then
     die "--out must be empty or not exist: $out"
 fi
-mkdir -- "$out/runs"
+# The runs' directories, the servers' copies and the harness logs are the user's alone (0700): a
+# runner runs as root and could leave in its run directory a set-id file or a device node that any
+# other user who can reach it could use.
+mkdir -m 0700 -- "$out/runs" "$out/harness"
+[ -z "$image" ] || mkdir -m 0700 -- "$out/servers"
 : >"$out/runs.tsv"
 : >"$out/retries.tsv"
 : >"$out/summary.txt"
@@ -682,36 +691,48 @@ sweep_session() {
     } &
     sweep_of[$!]="$2"
 }
-# The names of run $1 (`<case> <run>`)'s two containers and its data volume, `<server> <runner>
-# <volume>`.
+# The names of run $1 (`<case> <run>`)'s containers and its data volume, `<server> <runner> <volume>
+# <holder> <route>`: the server and the runner; the trusted holder of the network namespace they
+# join; and the trusted helper that blocks the cloud metadata address in it.
 pair_names() {
     local id n
     read -r id n <<<"$1"
-    printf '%s %s %s\n' "ctx-eval-$suffix-$id-$n-server" "ctx-eval-$suffix-$id-$n-runner" "ctx-eval-$suffix-$id-$n-data"
+    printf '%s %s %s %s %s\n' "ctx-eval-$suffix-$id-$n-server" "ctx-eval-$suffix-$id-$n-runner" \
+        "ctx-eval-$suffix-$id-$n-data" "ctx-eval-$suffix-$id-$n-net" "ctx-eval-$suffix-$id-$n-route"
 }
-# The id docker gave run $1 (`<case> <run>`)'s $2 container (server or runner) at its create, kept
-# in the eval's own temporary directory, where no run writes; its name where no create answered.
+# The roles of a run's containers, in the order they are removed: those that join the holder's
+# network namespace first.
+pair_roles=(runner server route holder)
+# The name of run $1 (`<case> <run>`)'s container in role $2 (server, runner, holder or route).
+role_name() {
+    local server runner volume holder route
+    read -r server runner volume holder route <<<"$(pair_names "$1")"
+    case "$2" in
+    server) echo "$server" ;;
+    runner) echo "$runner" ;;
+    holder) echo "$holder" ;;
+    route) echo "$route" ;;
+    esac
+}
+# The id docker gave run $1 (`<case> <run>`)'s container in role $2 at its create, kept in the eval's
+# own temporary directory, where no run writes; its name where no create answered.
 container_ref() {
-    local id n server runner volume
+    local id n
     read -r id n <<<"$1"
     if [ -s "$eval_files/ids/$id-$n/$2" ]; then
         cat -- "$eval_files/ids/$id-$n/$2"
     else
-        read -r server runner volume <<<"$(pair_names "$1")"
-        if [ "$2" = server ]; then echo "$server"; else echo "$runner"; fi
+        role_name "$1" "$2"
     fi
 }
-# Starts the removal of run $1's two containers, by id, each in the background, and names each in
-# the caller's `removing`; its data volume goes in the caller's `volumes`, removed once they are
-# gone.
+# Starts the removal of run $1's containers, by id, each in the background, and names each in the
+# caller's `removing`; its data volume goes in the caller's `volumes`, removed once they are gone.
 remove_pair() {
-    local server runner volume role name
-    read -r server runner volume <<<"$(pair_names "$1")"
-    for role in runner server; do
-        name="$server"
-        [ "$role" = server ] || name="$runner"
+    local volume role
+    read -r _ _ volume _ _ <<<"$(pair_names "$1")"
+    for role in "${pair_roles[@]}"; do
         timeout -k 1 30 docker rm -f "$(container_ref "$1" "$role")" >/dev/null 2>&1 &
-        removing[$!]="$name"
+        removing[$!]="$(role_name "$1" "$role")"
     done
     volumes+=("$volume")
 }
@@ -724,7 +745,7 @@ remove_pair() {
 # volume is removed once its containers are, and named when it cannot be. An exit, a signal and a
 # stop at --max-cost all come here.
 cleanup_runs() {
-    local pid id n waited left pending leader server runner volume
+    local pid id n waited left pending leader server runner volume holder route
     local -A removing=()
     local -a volumes=()
     # The shell stops tracking each job this ends, so it prints no notice of one a signal ends:
@@ -754,10 +775,10 @@ cleanup_runs() {
     done
     for pid in "${!create_of[@]}"; do
         read -r id n _ <<<"${create_of[$pid]}"
-        read -r server runner volume <<<"$(pair_names "$id $n")"
+        read -r server runner volume holder route <<<"$(pair_names "$id $n")"
         if running "$pid"; then
             for left in $(session_pids "$pid"); do kill -KILL "$left" 2>/dev/null || :; done
-            warn "eval: containers $server and $runner may remain; remove them with docker rm -f $server $runner, then docker volume rm $volume"
+            warn "eval: containers $holder, $route, $server and $runner may remain; remove them with docker rm -f $holder $route $server $runner, then docker volume rm $volume"
         else
             remove_pair "$id $n"
         fi
@@ -810,27 +831,34 @@ cleanup_runs() {
         unset "sweep_of[$pid]" "sentinel_of[$leader]"
     done
 }
-# The image give_back runs: a fixed one, pinned by digest (the alpine the eval's real-docker tests
-# run), never the image under test nor the server image. An eval may be run to judge either, an
-# unreviewed build among them, and the give-back mounts the run directories the verdicts and the
-# summary come from.
-GIVE_BACK_IMAGE=alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+# The image every container the eval starts for its own ends runs (the holder of a run's network
+# namespace, the route helper and the give-back helper): a fixed one, pinned by digest, the alpine
+# the eval's real-docker tests run, never the image under test nor the server image. An eval may be
+# run to judge either, an unreviewed build among them, and these containers set the run's network
+# up and write the files the verdicts and the summary come from.
+TRUSTED_IMAGE=alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 # Gives back to the user who runs the eval what an --image run's runner wrote as root into the run
 # directories it mounts (<out>/runs/: run.log, runner.json, results.jsonl and what else the image
 # under test writes there), so that user can read, move and remove it: chown -R, links themselves
-# rather than what they name (-h), by a short-lived helper container of GIVE_BACK_IMAGE, passed no
+# rather than what they name (-h), by a short-lived helper container of TRUSTED_IMAGE, passed no
 # variable, with no network, no capability but those chown needs, and <out>/runs as its one mount.
 # The server's files reach <out>/servers/ by docker cp, which writes them as the user. The runner
 # cannot run as the user: run-cycle.sh hands its session to ctx-agent, so it refuses to start as
 # anyone but root. It runs as the eval exits (cleanup), after every verdict and the summary are
 # written, so nothing it touches is read after it. The helper is created, started and then
-# removed by the id its create answered; one it cannot remove is named.
+# removed by the id its create answered; one it cannot remove is named, and so is one whose create
+# timed out, which the daemon may still make after its client stopped waiting.
 give_back() {
     local helper status=0 name="ctx-eval-$suffix-give-back"
     [ -d "$out/runs" ] || return 0
     helper="$(timeout -k 1 300 docker create --name "$name" --user 0 --network none --cap-drop ALL \
         --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --mount "$(bind_mount "$out/runs" /give)" \
-        --entrypoint chown "$GIVE_BACK_IMAGE" -R -h "$(id -u):$(id -g)" /give 2>/dev/null)" || return 1
+        --entrypoint chown "$TRUSTED_IMAGE" -R -h "$(id -u):$(id -g)" /give 2>/dev/null)" || status=$?
+    if [ "$status" -ne 0 ]; then
+        [ "$status" -ne 124 ] && [ "$status" -ne 137 ] ||
+            warn "eval: container $name may remain; remove it with docker rm -f $name"
+        return 1
+    fi
     timeout -k 1 300 docker start -a "$helper" >/dev/null 2>&1 || status=$?
     timeout -k 1 30 docker rm -f "$helper" >/dev/null 2>&1 ||
         warn "eval: container $name may remain; remove it with docker rm -f $name"
@@ -840,7 +868,7 @@ cleanup() {
     trap '' HUP INT TERM
     cleanup_runs
     if [ -n "$image" ] && ! give_back; then
-        warn "eval: what the runner wrote under $out/runs may remain root's; give it back with docker run --rm --network none --mount type=bind,source=$out/runs,target=/give --entrypoint chown $GIVE_BACK_IMAGE -R -h $(id -u):$(id -g) /give"
+        warn "eval: what the runner wrote under $out/runs may remain root's; give it back with docker run --rm --user 0 --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --mount '$(bind_mount "$out/runs" /give | sed "s/'/'\\\\''/g")' --entrypoint chown $TRUSTED_IMAGE -R -h $(id -u):$(id -g) /give"
     fi
     [ -z "$eval_files" ] || rm -rf -- "$eval_files"
     rmdir -- "$out/.eval-lock"
@@ -858,8 +886,29 @@ if [ -n "$image" ]; then
     eval_files="$(mktemp -d)"
     printf '%s\n' 'providers:' '  anthropic:' '    baseUrl: "@CTX_MODEL_BASE_URL@"' \
         '    apiKey: "!cat /run/ctx-agent/model-key"' >"$eval_files/models.yml"
+    # The hosts file both containers of every run mount read-only at /etc/hosts: localhost and the
+    # gateway's line (above), and nothing a container can change.
+    { printf '127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n'
+        [ -z "$gateway_line" ] || printf '%s\n' "$gateway_line"; } >"$eval_files/hosts"
+    # The --env settings and --model reach the runner's create alone, from a file docker reads
+    # (--env-file): no value is on a command line another user of the machine can read, and none is
+    # in the environment of this eval's own commands, the docker client's among them.
+    { printf '%s\n' "${envs[@]}"; [ -z "$model" ] || printf 'CTX_MODEL=%s\n' "$model"; } |
+        grep -v '^$' >"$eval_files/runner.env" || :
+    # The case's inputs both containers read, copied once a case: its tree, data and threads.txt, as
+    # `cp -R` copies them (a link stays a link, which run-case.sh refuses). Its answer key stays
+    # out, expect.txt and labels.json, since the runner's sessions are a model that could read them;
+    # the server half is given only the paths expect.txt names (wanted/<case>), once it is ready.
+    mkdir -p -- "$eval_files/ids" "$eval_files/inputs" "$eval_files/wanted"
+    for id in "${ids[@]}"; do
+        mkdir -p -- "$eval_files/inputs/$id"
+        cp -R -- "$cases_dir/$id/tree" "$cases_dir/$id/data" "$cases_dir/$id/threads.txt" "$eval_files/inputs/$id/" ||
+            die "cannot copy case $id's inputs"
+        { cut -f1 "$cases_dir/$id/expect.txt" | grep -v '^#' | grep -v '[*]' | sort -u || :; } >"$eval_files/wanted/$id"
+    done
     chmod 0755 "$eval_files"
-    chmod 0644 "$eval_files/models.yml"
+    chmod 0644 "$eval_files/models.yml" "$eval_files/hosts"
+    chmod 0600 "$eval_files/runner.env"
 else
     say "eval: installed runner $(command -v run-cycle.sh || echo '(none on PATH)'), $(ctx --version 2>/dev/null || echo 'no ctx')"
 fi
@@ -871,61 +920,80 @@ bind_mount() {
     printf 'type=bind,"source=%s",target=%s%s' "${1//\"/\"\"}" "$2" "${3:+,$3}"
 }
 
+# The harness log of case $1's run $2: what the eval and evals/run-case.sh say of it, outside every
+# directory a container mounts, since a runner that replaced a log in its run directory with a link
+# (to /proc/self/environ) would have the eval print through it.
+harness_log() {
+    printf '%s/harness/%s/%s.log\n' "$out" "$1" "$2"
+}
+
 # One run: case $1, run number $2, port $3, into run directory $4, in slot $5. A local run's
 # process exits as run-case.sh does. An --image run's containers are created in the background, so
 # the cost watch goes on while the daemon creates them, and started once the create ends
 # (finish_create), as scripts/replay-probe creates its container: a stop that comes while the daemon
 # creates them finds them once the create ends, by the id each create answered, kept in the eval's
-# own temporary directory (container_ref). The create makes the run's data volume, then the server
-# container, then the runner container in the server's network namespace; a step that fails
-# leaves the run with no verdict, and what it made is removed. The runner writes to the run
-# directory. The server writes its log and its reads of the end state to /out in its own
-# filesystem, which nothing mounts, and the eval copies them out (docker cp) to <out>/servers/
-# <case>/<run> once the server has ended, so nothing the runner does reaches the end state the run
-# is scored by but its requests to the server.
+# own temporary directory (container_ref). The create makes the run's data volume, then four
+# containers: the holder, of TRUSTED_IMAGE, which holds the run's network namespace on docker's
+# bridge and does nothing else (no capability, variable or mount); the route helper, of
+# TRUSTED_IMAGE, which blackholes the link-local range in that namespace (NET_ADMIN alone); then the
+# server and the runner, both in that namespace, so the route is in place before either image runs,
+# and neither has NET_ADMIN to undo it. A step that fails leaves the run with no verdict, and what
+# it made is removed. The runner writes to the run directory. The server writes its log and its
+# reads of the end state to /out in its own filesystem, which nothing mounts, and the eval copies
+# them out (docker cp) to <out>/servers/<case>/<run> once the server has ended, so nothing the
+# runner does reaches the end state the run is scored by but its requests to the server.
 start_run() {
-    local id="$1" n="$2" port="$3" dir="$4" slot="$5" name="eval-$1-$2"
-    local -a settings=("${envs[@]}") env_args=(-e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY)
-    local -a shared server_args runner_args
-    local item server runner volume refs="$eval_files/ids/$1-$2"
+    local id="$1" n="$2" port="$3" dir="$4" slot="$5" name="eval-$1-$2" log
+    local -a settings=("${envs[@]}") shared holder_args route_args server_args runner_args env_args
+    local server runner volume holder route refs="$eval_files/ids/$1-$2"
     [ -z "$model" ] || settings+=("CTX_MODEL=$model")
+    log="$(harness_log "$id" "$n")"
+    mkdir -p -- "${log%/*}"
     if [ -n "$image" ]; then
-        read -r server runner volume <<<"$(pair_names "$id $n")"
+        read -r server runner volume holder route <<<"$(pair_names "$id $n")"
         mkdir -p "$out/servers/$id/$n"
         rm -rf -- "$refs"
         mkdir -p -- "$refs"
-        # Each setting reaches the runner by name, from docker's own environment, so no value is
-        # on a command line another user of the machine can read; the server is given none.
-        for item in "${settings[@]}"; do env_args+=(-e "${item%%=*}"); done
-        shared=(--mount "$(bind_mount "$cases_dir/$id" /case readonly)"
+        holder_args=(--name "$holder" --user 0 --cap-drop ALL --entrypoint sleep "$TRUSTED_IMAGE" 2147483647)
+        route_args=(--name "$route" --user 0 --network "container:$holder" --cap-drop ALL --cap-add NET_ADMIN
+            --entrypoint ip "$TRUSTED_IMAGE" route add blackhole 169.254.0.0/16)
+        shared=(--network "container:$holder"
+            --mount "$(bind_mount "$eval_files/inputs/$id" /case readonly)"
             --mount "type=volume,source=$volume,target=/data"
-            --mount "$(bind_mount "$evals/run-case.sh" /eval/run-case.sh readonly)")
-        # Each container takes docker's defaults, no privilege, added capability, device or host
-        # namespace, with NET_RAW dropped (no raw sockets). The server is passed no variable and
-        # mounts nothing the runner lacks; its network is its own namespace on docker's bridge,
-        # which the runner joins.
-        server_args=(--init --name "$server" --user 0 --cap-drop NET_RAW "${gateway_hosts[@]}" "${shared[@]}"
+            --mount "$(bind_mount "$evals/run-case.sh" /eval/run-case.sh readonly)"
+            --mount "$(bind_mount "$eval_files/hosts" /etc/hosts readonly)")
+        # The server and the runner take docker's defaults, no privilege, added capability, device
+        # or host namespace, with NET_RAW dropped (no raw sockets). The server is passed no variable
+        # and mounts nothing the runner lacks. The runner is passed the model route's two variables
+        # by name, from docker's own environment, and the settings from runner.env.
+        env_args=(-e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY)
+        [ ! -s "$eval_files/runner.env" ] || env_args+=(--env-file "$eval_files/runner.env")
+        server_args=(--init --name "$server" --user 0 --cap-drop NET_RAW "${shared[@]}"
             --entrypoint /bin/sh "$server_image" /eval/run-case.sh --role server --case /case --out /out
             --data /data --engine "$engine" --run "$name" --port "$port")
-        runner_args=(--init --name "$runner" --user 0 --cap-drop NET_RAW --network "container:$server" "${env_args[@]}"
-            "${shared[@]}" --mount "$(bind_mount "$dir" /out)"
+        runner_args=(--init --name "$runner" --user 0 --cap-drop NET_RAW "${shared[@]}" "${env_args[@]}"
+            --mount "$(bind_mount "$dir" /out)"
             --mount "$(bind_mount "$eval_files/models.yml" /eval/models.yml readonly)"
             --entrypoint /bin/sh "$image" /eval/run-case.sh --role runner --case /case --out /out
             --data /data --engine "$engine" --run "$name" --port "$port" --models-file /eval/models.yml)
         # shellcheck disable=SC2016 # the inner shell expands its own arguments
-        env "${settings[@]}" setsid bash -c '
-            ids="$1" volume="$2" server_count="$3"
-            shift 3
-            server=("${@:1:server_count}")
-            shift "$server_count"
+        setsid bash -c '
+            refs="$1" volume="$2"
+            shift 2
             docker volume create "$volume" >/dev/null || exit
-            docker create "${server[@]}" >"$ids/server" || exit
-            docker create "$@" >"$ids/runner"' bash "$refs" "$volume" "${#server_args[@]}" "${server_args[@]}" \
-            "${runner_args[@]}" >"$dir/harness.log" 2>&1 &
+            for role in holder route server; do
+                count="$1"
+                shift
+                docker create "${@:1:count}" >"$refs/$role" || exit
+                shift "$count"
+            done
+            docker create "$@" >"$refs/runner"' bash "$refs" "$volume" \
+            "${#holder_args[@]}" "${holder_args[@]}" "${#route_args[@]}" "${route_args[@]}" \
+            "${#server_args[@]}" "${server_args[@]}" "${runner_args[@]}" >"$log" 2>&1 &
         create_of[$!]="$id $n $slot $port"
     else
         start_session "$dir/.sentinel" env "${settings[@]}" "$evals/run-case.sh" --case "$cases_dir/$id" --out "$dir" \
-            --engine "$engine" --run "$name" --port "$port" >"$dir/harness.log" 2>&1
+            --engine "$engine" --run "$name" --port "$port" >"$log" 2>&1
         run_of[$!]="$id $n"
         slot_of[$!]="$slot"
     fi
@@ -935,43 +1003,56 @@ start_run() {
 # $2. The run is started in the background (run_pair), as the run's process; a create that failed
 # leaves a run with no verdict, which is tried once more, and what it made is removed.
 finish_create() {
-    local pid="$1" status="$2" id n slot port dir
+    local pid="$1" status="$2" id n slot port dir log
     read -r id n slot port <<<"${create_of[$pid]}"
     unset "create_of[$pid]"
     dir="$out/runs/$id/$n"
+    log="$(harness_log "$id" "$n")"
     if [ "$status" -ne 0 ]; then
         slot_busy[$slot]=''
         remove_pair_now "$id $n" 3>&2
-        conclude_run "$id" "$n" 'set up' "docker create exit $status: $(tail -n 1 "$dir/harness.log" 2>/dev/null)"
+        conclude_run "$id" "$n" 'set up' "docker create exit $status: $(tail -n 1 "$log" 2>/dev/null)"
         return 0
     fi
-    # The run's process writes to the run's harness.log, and names on the eval's own standard error
+    # The run's process writes to the run's harness log, and names on the eval's own standard error
     # (3) what it could not remove. No command it runs is given that descriptor: a `docker start
     # -a` that outlives the run, as one of a container the stop could not remove does, would hold
     # the eval's standard error open after the eval exits, and a reader of it would wait on it.
-    run_pair "$id" "$n" "$dir" "$port" 3>&2 >>"$dir/harness.log" 2>&1 &
+    run_pair "$id" "$n" "$dir" "$port" 3>&2 >>"$log" 2>&1 &
     run_of[$!]="$id $n"
     slot_of[$!]="$slot"
 }
 
 # One --image run of case $1, run number $2, into run directory $3, on port $4, its containers
-# made. The server container starts, and once its server answers (/out/.server-ready in its own
-# filesystem, read through docker exec) the runner container starts in its network namespace. Once
-# the runner has ended, /out/.runner-done tells the server half to read the end state; the server
-# half waits for it with no time limit, since a runner may run for hours, so a mark that cannot be
-# made after three tries ends the server instead (docker kill), and the run has no verdict. Once the
+# made. The holder starts, and the route helper blackholes the link-local range in its network
+# namespace; either failing leaves the run with no verdict, before any image under test runs. The
+# server container starts in that namespace, and once its server answers (/out/.server-ready in
+# its own filesystem, read through docker exec) it is given the paths expect.txt names
+# (/out/.wanted, by docker cp), and the runner container starts in the same namespace. Once the
+# runner has ended, /out/.runner-done tells the server half to read the end state; the server half
+# waits for it with no time limit, since a runner may run for hours, so a mark that cannot be made
+# after three tries ends the server instead (docker kill), and the run has no verdict. Once the
 # server has ended, what it wrote to /out is copied out of the stopped container (docker cp) to
-# <out>/servers/<case>/<run>; both containers, by id, and the data volume are then removed, by a
+# <out>/servers/<case>/<run>; every container, by id, and the data volume are then removed, by a
 # trap on any ending of this process; and the facts the scorer reads are assembled here from the
 # runner's run directory and the server's copy. It exits as the first half that failed did, or as
 # the assembly does: 3 is a run that could not be set up, as is one whose copy failed.
 run_pair() {
     local id="$1" n="$2" dir="$3" port="$4" server_pid server_status=0 runner_status=0 ready='' told=''
-    local server_dir="$out/servers/$1/$2" server runner try
+    local server_dir="$out/servers/$1/$2" server runner holder route try odd
     server="$(container_ref "$id $n" server)" runner="$(container_ref "$id $n" runner)"
+    holder="$(container_ref "$id $n" holder)" route="$(container_ref "$id $n" route)"
     # The trap runs once this process ends, after the function's own variables are gone.
     pair_of_process="$id $n"
     trap 'end_pair "$pair_of_process"' EXIT
+    if ! docker start "$holder" >/dev/null 3>&-; then
+        echo "eval-run: cannot start the holder of the run's network namespace" >&2
+        return 3
+    fi
+    if ! docker start -a "$route" 3>&-; then
+        echo "eval-run: the route helper could not blackhole the link-local range" >&2
+        return 3
+    fi
     docker start -a "$server" 3>&- &
     server_pid=$!
     while running "$server_pid"; do
@@ -981,6 +1062,12 @@ run_pair() {
         fi
         sleep 1
     done
+    if [ -n "$ready" ] && ! docker cp "$eval_files/wanted/$id" "$server:/out/.wanted" 3>&-; then
+        docker kill "$server" >/dev/null 2>&1 3>&- || kill "$server_pid" 2>/dev/null || :
+        wait "$server_pid" 2>/dev/null || :
+        echo "eval-run: cannot give the server half the paths expect.txt names" >&2
+        return 3
+    fi
     if [ -n "$ready" ]; then
         docker start -a "$runner" 3>&- || runner_status=$?
         for try in 1 2 3; do
@@ -1004,7 +1091,6 @@ run_pair() {
     # read of it waits forever) or a file with set-id bits, which any user who can reach the out
     # directory could run as the user who ran the eval. The set-id bits are cleared, and anything
     # that is neither a file nor a directory leaves the run with no verdict, naming it.
-    local odd
     if ! docker cp "$server:/out/." "$server_dir/" 3>&-; then
         echo "eval-run: cannot copy the server's /out out of its container" >&2
         [ "$server_status" -ne 0 ] || server_status=3
@@ -1023,21 +1109,20 @@ run_pair() {
     "$evals/run-case.sh" --role assemble --case "$cases_dir/$id" --out "$dir" --server-out "$server_dir" \
         --engine "$engine" --run "eval-$id-$n" --port "$port" 3>&-
 }
-# Removes run $1 (`<case> <run>`)'s two containers, by id, and then its data volume, once: the
-# second call, from run_pair's trap, does nothing.
+# Removes run $1 (`<case> <run>`)'s containers, by id, and then its data volume, once: the second
+# call, from run_pair's trap, does nothing.
 end_pair() {
     [ -z "${pair_ended:-}" ] || return 0
     pair_ended=1
     remove_pair_now "$1"
 }
-# Removes run $1 (`<case> <run>`)'s two containers, by id, and then its data volume, and names on
+# Removes run $1 (`<case> <run>`)'s containers, by id, and then its data volume, and names on
 # standard error 3 each it cannot remove.
 remove_pair_now() {
-    local server runner volume role name
-    read -r server runner volume <<<"$(pair_names "$1")"
-    for role in runner server; do
-        name="$server"
-        [ "$role" = server ] || name="$runner"
+    local volume role name
+    read -r _ _ volume _ _ <<<"$(pair_names "$1")"
+    for role in "${pair_roles[@]}"; do
+        name="$(role_name "$1" "$role")"
         timeout -k 1 30 docker rm -f "$(container_ref "$1" "$role")" >/dev/null 2>&1 3>&- ||
             warn "eval: container $name may remain; remove it with docker rm -f $name" 2>&3
     done
@@ -1133,12 +1218,12 @@ run_swept() {
     local id="$1" n="$2" status="$3" dir="$out/runs/$1/$2" own="$out/judging/$1/$2"
     [ -z "$stop_reason" ] || return 0
     if [ "$status" -ne 0 ] || [ ! -f "$dir/run.json" ] || [ ! -f "$dir/end.jsonl" ]; then
-        conclude_run "$id" "$n" 'set up' "exit $status: $(tail -n 1 "$dir/harness.log" 2>/dev/null)"
+        conclude_run "$id" "$n" 'set up' "exit $status: $(tail -n 1 "$(harness_log "$id" "$n")" 2>/dev/null)"
     elif [ -n "${judged_case[$id]:-}" ]; then
         mkdir -p "$own"
         if ! judge_pairs "$cases_dir/$id" "$dir" >"$own/judge-pairs.jsonl" 2>"$own/judge.log"; then
             place_judging "$id" "$n" || :
-            conclude_run "$id" "$n" judged "cannot list the claims to judge: $(tail -n 1 "$dir/judge.log" 2>/dev/null || tail -n 1 "$own/judge.log" 2>/dev/null)"
+            conclude_run "$id" "$n" judged "cannot list the claims to judge: $(tail -n 1 "$own/judge.log" 2>/dev/null || tail -n 1 "$dir/judge.log" 2>/dev/null)"
             return 0
         fi
         start_session "$own/.judge-sentinel" "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" \
@@ -1227,6 +1312,8 @@ conclude_run() {
             failed="failed-${tries[$id/$n]}"
             mv "$dir" "$dir.$failed"
             for item in "$out/servers/$id/$n" "$own"; do [ ! -d "$item" ] || mv "$item" "$item.$failed"; done
+            item="$(harness_log "$id" "$n")"
+            [ ! -f "$item" ] || mv "$item" "${item%.log}.$failed.log"
             queue+=("$id $n")
             return 0
         fi

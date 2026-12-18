@@ -229,58 +229,75 @@ more for longer records: a call's cost grows with the record's length.
 ## One run
 
 An `--image` run is run as a deployment runs the ingest (docs/deployment.md): in two containers,
-each of an image the eval leaves as it is, building nothing on either.
+each of an image the eval leaves as it is, building nothing on either, in a network namespace the
+eval sets up first.
 
 - The **server container**, of `--server-image`, holds and serves the case's tree. That image must
   carry git and a ctx of 0.4.18 or later, the ctx the eval reads results by, and `sh`, `find`
-  (GNU, with `-printf`), `sort -V`, `awk`, `cp` and `mktemp`.
+  (GNU, with `-printf`), `sort -V`, `awk`, `cp`, `mktemp`, and `test` and `touch`, which the eval
+  runs in it (`docker exec`) to see that it is ready and to tell it that the runner has ended.
 - The **runner container**, of `--image`, the image under test, runs the image's own
   `run-cycle.sh`, with its ctx, omp, skills and policy, and `jq`. It needs no git: it reaches the
-  tree only through the server. It runs in the server container's network namespace (`docker
-  create --network container:<server>`), so it reaches the server at `http://127.0.0.1:<port>`,
-  where `ctx serve --local-listen` answers its one `--local-caller` with no token: the runner sets
-  `CTX_SERVER` and no `CTX_SERVER_AUDIENCE`. ctx serves a local listener on loopback only, and
-  calls a plain `http://` server only on loopback, so the two containers share a network
-  namespace rather than talk across a network.
+  tree only through the server, at `http://127.0.0.1:<port>`, where `ctx serve --local-listen`
+  answers its one `--local-caller` with no token: the runner sets `CTX_SERVER` and no
+  `CTX_SERVER_AUDIENCE`. ctx serves a local listener on loopback only, and calls a plain `http://`
+  server only on loopback, so the two containers share a network namespace rather than talk
+  across a network.
 
-The server container runs on docker's default bridge with the model gateway's address added
-(`--add-host`, the address the eval's host resolves the gateway's name to), and the runner, which
-shares its namespace, reaches the gateway at that address; docker takes no `--add-host` on a
-container that joins another's network. The server container publishes no port, so nothing
-outside the pair reaches the server. The two share the case, read-only, and a docker volume
-holding the data directory. The runner writes to the run's directory. The server writes its log
-and its reads of the end state to `/out` in its own container's filesystem, which nothing mounts;
-once the server has ended, the eval copies that out of the stopped container (`docker cp`) to
-`<out>/servers/<case>/<k>/`, then removes both containers by the ids their creates answered, on
-any ending of the run. `evals/run-case.sh` comes into both, and a provider file into the runner's
-for an image that names none, by read-only mounts. Neither gets more of the eval's environment or
-machine than its run needs: the runner's container is passed `CTX_MODEL_BASE_URL` and
-`ANTHROPIC_API_KEY` by name, and `CTX_MODEL` and each `--env` setting only when they are given;
-the server's is passed nothing. Neither takes an env file, a docker socket, a home directory, a
-docker config or a credential directory, and the case is mounted read-only; the server mounts
-nothing the runner lacks. Both run with docker's defaults, no privilege, added capability, device
-or host PID, IPC or network namespace, and with `NET_RAW` dropped (`--cap-drop NET_RAW`), so
-neither opens a raw socket.
+That namespace is held by a container of the eval's own, the **holder**, which runs `sleep` and
+does nothing else: no capability, variable or mount. Before either image runs, a short-lived
+**route helper**, also the eval's, with `NET_ADMIN` alone and no variable or mount, adds
+`blackhole 169.254.0.0/16` there: the link-local range, where the cloud metadata server answers
+(and the cloud's DNS server on some hosts, so a run resolves no name the hosts file below does not
+hold). The server and the runner then join the holder's namespace (`docker create --network
+container:<holder>`); neither has `NET_ADMIN`, so neither can take the route away. Otherwise the
+namespace is on docker's default bridge, whose outbound traffic is not limited, and no container
+of the run publishes a port, so nothing outside reaches the server. The holder, the route helper
+and the give-back helper below run one fixed image pinned by digest,
+`alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc` (the one the
+eval's real-docker tests run), never the image under test nor the server image: an eval may be run
+to judge either, an unreviewed build among them.
+
+The model gateway's name is resolved as the eval's host resolves it, and written with localhost
+into a hosts file of the eval's own, which both containers mount read-only at `/etc/hosts`: two
+containers in one network namespace share one hosts file, which the server could otherwise
+rewrite to send the runner's model calls, and its key, to itself. Both mount the case's inputs
+read-only: a copy of its `tree/`, `data/` and `threads.txt`, without its answer key, `expect.txt`
+and `labels.json`, since the runner's sessions are a model that could read them. The server half
+is given the paths `expect.txt` names, in its own filesystem (`docker cp`), once it is ready. The
+two also share a docker volume holding the data directory. The runner writes to the run's
+directory. The server writes its log, its reads of the end state and the case's threads as its
+ctx names them to `/out` in its own container's filesystem, which nothing mounts; once the server
+has ended, the eval copies that out of the stopped container (`docker cp`) to
+`<out>/servers/<case>/<k>/`, where anything that is neither a file nor a directory (a link, a FIFO)
+leaves the run with no verdict, and set-id bits are cleared. Every container is removed by the id
+its create answered, on any ending of the run. `evals/run-case.sh` comes into both, and a provider
+file into the runner's for an image that names none, by read-only mounts. Neither gets more of
+the eval's environment or machine than its run needs: the runner's container is passed
+`CTX_MODEL_BASE_URL` and `ANTHROPIC_API_KEY` by name, and `CTX_MODEL` and each `--env` setting
+(one line each) from an env file docker reads, which reaches no command of the eval's own; the
+server's is passed nothing. Neither takes a docker socket, a home directory, a docker config or a
+credential directory; the server mounts nothing the runner lacks. Both run with docker's defaults,
+no privilege, added capability, device or host PID, IPC, UTS, user or cgroup namespace, and with
+`NET_RAW` dropped (`--cap-drop NET_RAW`), so neither opens a raw socket.
 
 Each runs as root: the runner must, as `run-cycle.sh` hands its session to `ctx-agent` and refuses
 to start as anyone else, and the server half writes the data volume, which is root's. So what the
 runner writes into the run's directory, the one mount of the out directory it has, is root's:
-`run.log`, `runner.json`, `results.jsonl` and anything else the image under test writes there. The
-server's files are not: `docker cp` writes them as the user who runs the eval. As the eval exits,
-after every verdict and the summary are written, a short-lived helper container gives
-`<out>/runs/` back to that user (`chown -R -h`). It is passed no variable, has no network, no
-capability but those `chown` needs (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`) and `<out>/runs` as its
-one mount, and is removed once it has run. It runs a
-fixed image pinned by digest,
-`alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc` (the one the
-eval's real-docker tests run), never the image under test nor the server image: an eval may be run
-to judge either, an unreviewed build among them, and this container can write the files the
-verdicts come from. Where it cannot run, the eval says so and prints the command that does. An
+`run.log`, `runner.json`, `results.jsonl` and anything else the image under test writes there.
+`<out>/runs/`, `<out>/servers/` and `<out>/harness/` are the user's alone (0700), so no other user
+reaches what a root runner leaves there. The server's files are not root's: `docker cp` writes
+them as the user who runs the eval. As the eval exits, after every verdict and the summary are
+written, a short-lived helper container gives `<out>/runs/` back to that user (`chown -R -h`). It
+is passed no variable, has no network, no capability but those `chown` needs (`CHOWN`,
+`DAC_OVERRIDE`, `FOWNER`) and `<out>/runs` as its one mount, and is removed once it has run.
+Where it cannot run, the eval says so and prints the command that does, with the same limits. An
 `--installed` run runs every half on the eval's own machine, which must then carry git, ctx and the
 runner. In order:
 
 1. the server commits a copy of `tree/` and serves it with `ctx serve --local-listen` on loopback,
-   over a copy of `data/` whose windows each get the delta the fetch would write;
+   over a copy of `data/` whose windows each get the delta the fetch would write, and names the
+   case's threads with its own ctx;
 2. the runner reaches the server with no token, then runs the engine:
    - `replay` (the default) runs `run-cycle.sh replay threads.txt`, then `run-cycle.sh review`
      while a review waits, at most three times;
@@ -301,7 +318,13 @@ turn), `server.log`, `diff.tsv`, `end.jsonl`, `results.jsonl` and `run.json` (wi
 work the engine left; the threads the replay's workers were given and left undone; and the
 server's `port`) to the run's directory. The eval makes each file it writes there apart and
 renames it into place, so a link the runner left at one of those names is replaced, not written
-through.
+through, and reads no runner file that is not a regular file. run.json's thread keys, by which the
+summary joins the cases of one thread, and the threads a replay must finish are the server's, as
+its ctx named them before the runner started; its `exit`, `left`, `cycles` and the session results
+its `assigned` and `undone` are counted from are the runner's own account, which the image under
+test writes, beside the end state the run is scored by. What the eval says of a run that could not
+be set up comes from the run's harness log, `<out>/harness/<case>/<k>.log`, outside every
+directory a container mounts.
 
 ## What scripts/eval prints
 
@@ -363,15 +386,15 @@ summarised as shards give one units line.
 `--max-cost` stops every run once the turn costs in all the runs' job logs, retried attempts'
 included, sum to more than it. A turn with no cost, or a cost below 0, also stops them, since the
 cap cannot count it. The stop tells every run to stop at once: it starts the removal of each run's
-two containers in the background, then of its data volume, and sends every process of a local
-run's session TERM and then KILL after 10 s (a lease's child in a process group of its own is in
-that session too). A run's containers are created beside the cost watch, so a create the daemon
-holds does not hold it back; a stop waits up to 30 s for such a create, since the daemon makes the
-containers even when its client stops waiting, and removes them once the create ends, or ends the
-create and names its containers and volume, with the commands that remove them, when it does not
-end; so it names each container or volume it cannot remove. It waits for each run before the eval
-exits. What a finished local
-run or judging left behind in its session ends before the run is concluded, so its cost holds every
+four containers (the holder, the route helper, the server and the runner) in the background, then
+of its data volume, and sends every process of a local run's session TERM and then KILL after 10 s
+(a lease's child in a process group of its own is in that session too). A run's containers are
+created beside the cost watch, so a create the daemon holds does not hold it back; a stop waits up
+to 30 s for such a create, since the daemon makes the containers even when its client stops
+waiting, and removes them once the create ends, or ends the create and names its containers and
+volume, with the commands that remove them, when it does not end; so it names each container or
+volume it cannot remove. It waits for each run before the eval exits. What a finished local run
+or judging left behind in its session ends before the run is concluded, so its cost holds every
 turn: the eval ends every process of that session, in the background while the cost watch goes on,
 reading the session again until a reading finds none, since a process can fork while it is read.
 A process the eval starts in each session keeps the session's own number for it while it is read,

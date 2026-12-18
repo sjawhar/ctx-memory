@@ -13,32 +13,38 @@
 #             on PATH (scripts/eval --installed); the default
 #   server    the server's half, in a container of the server image (scripts/eval --image): it
 #             commits a copy of the case's tree, copies the case's data into --data with each
-#             window's delta, serves the tree on 127.0.0.1:<port> to one --local-caller, and writes
-#             <out>/.server-ready once the server answers; once <out>/.runner-done exists it stops
-#             the server and reads the end state into <out>/end/. Its --out is a directory of its
-#             container's own filesystem, which it makes and nothing mounts; the eval copies it out
-#             (docker cp) once the container has ended
+#             window's delta, serves the tree on 127.0.0.1:<port> to one --local-caller, names the
+#             case's threads in <out>/threads.json, and writes <out>/.server-ready once the server
+#             answers; once <out>/.runner-done exists it stops the server and reads the end state
+#             into <out>/end/, for the paths <out>/.wanted lists (the paths expect.txt names, which
+#             the eval gives it then) and the paths the run changed. Its --out is a directory of
+#             its container's own filesystem, which it makes and nothing mounts; the eval copies it
+#             out (docker cp) once the container has ended
 #   runner    the runner's half, in a container of the image under test that shares the server
 #             container's network namespace (scripts/eval --image): once the server answers at
 #             http://127.0.0.1:<port> with no token, the engine against it over --data, and the
 #             facts of its work in runner.json, in the run's directory
-#   assemble  the facts the scorer reads, from the run directory's runner.json and the server
-#             half's end/ and server.log, copied to --server-out, on the eval's own machine once
-#             both containers have ended (scripts/eval --image)
+#   assemble  the facts the scorer reads, from the run directory's runner.json and results.jsonl
+#             and the server half's threads.json, end/ and server.log, copied to --server-out, on
+#             the eval's own machine once both containers have ended (scripts/eval --image)
 # --data is the data directory both halves share (a docker volume), which `all` keeps in its own
 # scratch. --models-file names the model provider file the runner reads when the image under test
 # names none of its own (CTX_MODELS_FILE). --server-out is where the server half wrote, --out by
 # default.
 #
 # The case directory holds tree/, data/ (data/windows/ and what else the data directory holds),
-# threads.txt and expect.txt; it is only read. Into --out it writes, the server half's server.log
-# and end/ into its own --out (which the assembly copies server.log from):
+# threads.txt and, but for the server and runner halves of an --image run, which the eval gives a
+# copy without it, expect.txt; it is only read. Into --out it writes, the server half's server.log,
+# threads.json and end/ into its own --out (which the assembly reads them from):
 #   run.log      the runner's standard output and error, every cycle's: the job log, with one
 #                message_end line, carrying the turn's cost, for each model turn
 #   server.log   the ctx server's output
 #   results.jsonl the session results of this run (CTX_EXECUTION's): kind, threads, done, status, cost, turns
 #   runner.json  {exit, cycles, started, ended, left, threads, thread_keys, requested, assigned,
-#                undone}: the runner half's facts, which run.json carries on
+#                undone}: the runner half's facts, of which run.json carries on exit, cycles,
+#                started, ended and left
+#   threads.json {threads, thread_keys, requested}: the server half's names of the case's threads,
+#                read by its own ctx before the runner starts, which run.json carries on
 #   end/         the server half's reads of the end state: base and head, diff.z (`git diff
 #                --name-status -z` from the case tree's commit to the end state), paths.tsv (each
 #                path read, `<n>\t<exists>\t<path>`) and show-<n>.json (`ctx record show --json`
@@ -56,8 +62,8 @@
 #                summary joins the cases of one thread (evals/units.jq); requested those keys again
 #                for a replay, which must finish them, and none for windows; gaps the records whose
 #                write the server refused for a link the case holds no file for, which the scorer
-#                names in the run's reasons; assigned the threads the
-#                replay's workers were given; undone the requested threads no worker finished
+#                names in the run's reasons; assigned the threads the replay's workers were given
+#                and undone the requested threads no worker finished, from the session results
 # It exits 0 once its files are written, whatever the runner did (run.json's exit and left say
 # that), and 3 when it could not set the run up, read the state it decides by or read its end
 # state, which is no verdict on the engine. A case whose own windows hold no message of a pointer
@@ -104,8 +110,13 @@ while [ "$#" -gt 0 ]; do
     shift 2
 done
 case "$role" in all | server | runner | assemble) ;; *) fail_setup "--role must be all, server, runner or assemble: '$role'" ;; esac
-[ -d "$case_dir/tree" ] && [ -d "$case_dir/data/windows" ] && [ -f "$case_dir/threads.txt" ] &&
-    [ -f "$case_dir/expect.txt" ] || fail_setup "cannot read the case $case_dir"
+[ -d "$case_dir/tree" ] && [ -d "$case_dir/data/windows" ] && [ -f "$case_dir/threads.txt" ] ||
+    fail_setup "cannot read the case $case_dir"
+# expect.txt is read where the paths it names are: by `all` and by the assembly. The server and
+# runner halves of an --image run get a copy of the case without it.
+case "$role" in
+all | assemble) [ -f "$case_dir/expect.txt" ] || fail_setup "cannot read the case $case_dir" ;;
+esac
 # The server half's --out is a directory of its own container's filesystem, which nothing mounts.
 [ "$role" != server ] || mkdir -p -- "$out" || fail_setup "cannot make $out"
 [ -d "$out" ] || fail_setup "cannot write to $out"
@@ -248,8 +259,25 @@ start_server() {
     [ "$ready" -eq 1 ] || fail_setup "the ctx server did not answer in 900 s; see server.log"
 }
 
+# The case's threads as the server names them, read by the server's own ctx before the runner
+# starts and kept as ctx answered, in <out>/threads.json (the server image need hold no jq): the
+# assembly reads the thread keys from it, so the run.json the scorer reads carries the server's,
+# not the runner's, which the image under test writes. ctx names a key for every pointer it answers
+# for, so a `ctx thread` that fails is no verdict: the case's units could not be known.
+server_threads() {
+    grep -v '^[[:space:]]*$' "$case_dir/threads.txt" | grep -v '^#' >"$scratch/server-threads.txt" || :
+    set -- thread --json
+    while IFS= read -r pointer; do set -- "$@" "$pointer"; done <"$scratch/server-threads.txt"
+    env -u CTX_SERVER_AUDIENCE -u CTX_MEMORY -u CTX_MEMORY_REMOTE CTX_SERVER="http://127.0.0.1:$port" \
+        CTX_STATE_DIR="$scratch/thread-state" ctx "$@" >"$out/threads.json" 2>/dev/null ||
+        fail_setup 'ctx thread failed, so the thread keys of the case'"'"'s pointers are unknown'
+}
+
 # The end state: the bare clone's main, read from a checkout of its own with the server's ctx.
-# The reads are kept as ctx and git gave them, under <out>/end/; the assembly reads them.
+# The reads are kept as ctx and git gave them, under <out>/end/; the assembly reads them. The paths
+# read are those the run changed and those expect.txt names: from the case's expect.txt where this
+# half has it (`all`), and from <out>/.wanted where it is a server half, which the eval gives it
+# only then, so the runner, which shares nothing of its filesystem, never reads them.
 server_end() {
     kill "$server_pid" 2>/dev/null || :
     wait "$server_pid" 2>/dev/null || :
@@ -261,10 +289,16 @@ server_end() {
     git --git-dir="$scratch/tree.git" diff --name-status --no-renames -z "$base" "$head" >"$out/end/diff.z" ||
         fail_setup 'cannot diff the end state'
     git clone -q "$scratch/tree.git" "$scratch/end"
+    if [ "$role" = server ]; then
+        [ -f "$out/.wanted" ] || fail_setup 'the eval gave the server half no paths to read'
+        cp "$out/.wanted" "$scratch/wanted"
+    else
+        { cut -f1 "$case_dir/expect.txt" | grep -v '^#' | grep -v '[*]' || :; } >"$scratch/wanted"
+    fi
     # A changed path that holds a line break reads as two here; the assembly refuses the run for
     # it, from diff.z, before it reads these.
     {
-        cut -f1 "$case_dir/expect.txt" | grep -v '^#' | grep -v '[*]' || :
+        cat "$scratch/wanted"
         git --git-dir="$scratch/tree.git" diff --name-only --no-renames -z "$base" "$head" | tr '\0' '\n'
     } | grep -v '^[[:space:]]*$' | sort -u >"$scratch/paths"
     : >"$out/end/paths.tsv"
@@ -440,14 +474,18 @@ pending_windows() {
         fail_setup 'cannot read the windows ctx pending lists'
 }
 
-# The facts the scorer reads, from the runner half's runner.json and the server half's reads of
-# the end state (<server-out>/end/) and log (server.log). The run's directory is the runner's too,
-# which may have left anything at a name written here, so each file is made in a directory of the
-# assembly's own there, which no name the runner left can be, and renamed into place (mv -T): the
-# rename replaces what the name held rather than write through it, and a directory at the name
-# leaves the run with no verdict.
+# The facts the scorer reads, from the runner half's runner.json and results.jsonl and the server
+# half's names of the case's threads (<server-out>/threads.json), reads of the end state
+# (<server-out>/end/) and log (server.log). The run's directory is the runner's too, which may have
+# left anything at a name written or read here: a runner file that is not a regular file, a link to
+# /proc/self/environ among them, leaves the run with no verdict rather than be read through, and
+# each file is made in a directory of the assembly's own there, which no name the runner left can
+# be, and renamed into place (mv -T): the rename replaces what the name held rather than write
+# through it, and a directory at the name leaves the run with no verdict.
 assemble() {
-    [ -f "$out/runner.json" ] || fail_setup 'the runner half left no runner.json'
+    for file in runner.json results.jsonl; do
+        [ -f "$out/$file" ] && [ ! -L "$out/$file" ] || fail_setup "the runner half left no $file as a file"
+    done
     made="$(mktemp -d "$out/.assemble.XXXXXX")" || fail_setup 'cannot write to the run directory'
     end="$server_out/end"
     [ -f "$end/paths.tsv" ] && [ -f "$end/diff.z" ] || fail_setup 'the server half left no reads of the end state'
@@ -509,14 +547,40 @@ assemble() {
         | select(.result? == "refused" and (((.refusals // []) | index("gap")) != null))
         | (.path // "(unnamed)") | strings] | unique' "$server_out/server.log" 2>/dev/null)" || gaps=''
     [ -n "$gaps" ] || gaps='[]'
+    # The case's threads as the server named them (threads.json): the keys by which the summary
+    # joins the cases that read one thread (evals/units.jq), and, for a replay, the threads it must
+    # finish. A pointer whose thread the case's windows do not hold is keyed as itself, with no
+    # stored message, which is a case built wrong: it would be joined by that pointer alone, and
+    # its end state scored though the engine saw nothing, so it is no verdict; and so is an answer
+    # that names no key, since the case's units could not be known.
+    [ -f "$server_out/threads.json" ] || fail_setup 'the server half did not name the case'"'"'s threads'
+    unstored="$(jq -r '[.data.threads[]? | select((.stored_messages | numbers) == 0) | .input | strings] | join(", ")' \
+        "$server_out/threads.json" 2>/dev/null)" ||
+        fail_setup 'cannot read the threads ctx thread names for the case'"'"'s pointers'
+    [ -z "$unstored" ] || fail_setup "the case's data holds no message of the thread(s) of: $unstored"
+    thread_keys="$(jq -ce '[.data.threads[]?.thread_key | strings] | unique | select(length > 0)' \
+        "$server_out/threads.json" 2>/dev/null)" ||
+        fail_setup 'ctx thread names no thread for the case'"'"'s pointers'
+    requested='[]'
+    [ "$engine" != replay ] || requested="$thread_keys"
+    threads_given="$(grep -v '^#' "$case_dir/threads.txt" | grep -cv '^[[:space:]]*$' || :)"
+    # The threads the replay's workers were given and those requested that none finished, from the
+    # session results (a cross-thread or review session is no thread's), against the server's
+    # requested threads: a worker result without its threads and done lists cannot be read.
+    work="$(jq -sc --argjson requested "$requested" '
+        map(select(.kind != "cross" and .kind != "review")) as $workers
+        | ([$workers[].threads[]] | unique) as $assigned
+        | ([$workers[].done[].thread] | unique) as $done
+        | {assigned: ($assigned | length), undone: ($requested - $done)}' "$out/results.jsonl")" ||
+        fail_setup 'cannot read the sessions'"'"' results'
     jq -ce --arg engine "$engine" --arg base "$base" --arg head "$head" --argjson port "$port" \
-        --argjson gaps "$gaps" '
+        --argjson gaps "$gaps" --argjson thread_keys "$thread_keys" --argjson requested "$requested" \
+        --argjson given "$threads_given" --argjson work "$work" '
         {engine: $engine, exit: (.exit | numbers), cycles: (.cycles | numbers),
          started: (.started | numbers), ended: (.ended | numbers), base: $base, head: $head,
          left: (.left | if . == null then null else strings end), port: $port,
-         threads: (.threads | numbers), thread_keys: (.thread_keys | arrays),
-         requested: (.requested | arrays), gaps: $gaps, assigned: (.assigned | numbers),
-         undone: (.undone | arrays)}' "$out/runner.json" >"$made/run.json" ||
+         threads: $given, thread_keys: $thread_keys, requested: $requested, gaps: $gaps,
+         assigned: $work.assigned, undone: $work.undone}' "$out/runner.json" >"$made/run.json" ||
         fail_setup 'cannot read the runner half'"'"'s runner.json'
     [ "$server_out" = "$out" ] || cp "$server_out/server.log" "$made/server.log" ||
         fail_setup 'cannot copy server.log into the run directory'
@@ -530,6 +594,7 @@ case "$role" in
 all)
     server_setup
     start_server
+    server_threads
     runner_half
     server_end
     assemble
@@ -537,6 +602,7 @@ all)
 server)
     server_setup
     start_server
+    server_threads
     : >"$out/.server-ready"
     # The runner half runs now, in its own container; the server serves it until it has ended.
     while [ ! -e "$out/.runner-done" ]; do

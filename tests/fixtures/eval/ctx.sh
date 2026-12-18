@@ -7,6 +7,18 @@
     printf '%s\t%s\t%s\t%s\n' "${STUB_CONTAINER:-host}" "${CTX_SERVER-(unset)}" "${CTX_SERVER_AUDIENCE-(unset)}" "$*" \
         >>"$STUB_CTX_LOG"
 case " $* " in
+*" thread --json "*)
+    # STUB_CTX_RUNNER_KEYS: in the runner's container, `ctx thread --json` names every pointer's
+    # thread echo:C0LIE/1, as an image under test whose ctx means to choose its own units would.
+    case "${STUB_CONTAINER:-host}" in
+    *-runner)
+        if [ "${STUB_CTX_RUNNER_KEYS:-0}" = 1 ]; then
+            '@CTX@' "$@" | jq -c '.data.threads |= map(.thread_key = "echo:C0LIE/1")'
+            exit 0
+        fi
+        ;;
+    esac
+    ;;
 *" pending "*)
     [ "${STUB_PENDING_FAIL:-0}" != 1 ] || exit 1
     # STUB_PENDING_NO_THREADS: a whole `pending --threads` answer, no later window and no window

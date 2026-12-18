@@ -27,8 +27,9 @@ pub(super) const RECORD: &str = "questions/which-proofs-team-b-takes.md";
 pub(super) const IMAGE: &str = "registry.example/ingest:test";
 /// The server image the container runs name, with git and the ctx the run serves by.
 pub(super) const SERVER_IMAGE: &str = "registry.example/server:test";
-/// The image scripts/eval's give-back helper runs (`GIVE_BACK_IMAGE`), pinned by digest, and the
-/// tiny image the real-docker tests run under a tag of their own.
+/// The image scripts/eval's own containers run (`TRUSTED_IMAGE`: the holder, the route helper and
+/// the give-back helper), pinned by digest, and the tiny image the real-docker tests run under a
+/// tag of their own.
 pub(super) const TINY_IMAGE: &str =
     "alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc";
 /// The model gateway a container run is given: a name the stand-in `getent` of a docker rig

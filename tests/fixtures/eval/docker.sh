@@ -12,13 +12,21 @@ create() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
         --rm | --init) shift ;;
-        --name | --user | --network | --add-host | -e | -v | --mount | --entrypoint | --cap-drop | --cap-add)
+        --name | --user | --network | --add-host | -e | --env-file | -v | --mount | --entrypoint | --cap-drop | --cap-add)
             [ "$#" -ge 2 ] || { echo "docker: $1 needs a value" >&2; return 125; }
             case "$1" in
             --name) name="$2" ;;
             --entrypoint) entrypoint="$2" ;;
             --network) network="$2" ;;
             -e) names+=("$2") ;;
+            # --env-file holds a NAME=VALUE a line, as docker reads it: a line starting with `#`
+            # and an empty one are none.
+            --env-file)
+                [ -f "$2" ] || { echo "docker: open $2: no such file or directory" >&2; return 125; }
+                while IFS= read -r item || [ -n "$item" ]; do
+                    [ -z "$item" ] || [[ $item == \#* ]] || names+=("$item")
+                done <"$2"
+                ;;
             # -v is host:container[:options], split at each `:`, as docker splits it.
             -v) IFS=: read -r host ctr _ <<<"$2" && mounts+=("$ctr"$'\t'"$host") ;;
             # --mount is comma-separated fields read as CSV, so a quoted source is read whole; a
@@ -77,15 +85,41 @@ print(fields["target"] + "\t" + source)' "$2" "$state")" || { echo "docker: inva
         fi
     done >"$c/env"
     for item in "${mounts[@]}"; do printf '%s\n' "$item"; done >"$c/mounts"
+    # The hosts file a container mounts at /etc/hosts, kept as it is now (the eval removes its own
+    # once it ends), as <name>-hosts, and the listing of what it mounts at /case, as <name>-case:
+    # the stand-in's containers, run here, read the host's hosts file and see every path.
+    for item in "${mounts[@]}"; do
+        case "${item%%$'\t'*}" in
+        /etc/hosts) cp -- "${item#*$'\t'}" "$state/$name-hosts" ;;
+        /case) (cd -- "${item#*$'\t'}" && find . -mindepth 1 -printf '%P\n' | sort) >"$state/$name-case" ;;
+        esac
+    done
     log "create-end $name"
     printf '%s\n' "$name"
+}
+
+# The processes of session $1 that have not ended (a zombie has), each read from its
+# /proc/<pid>/stat as scripts/eval's session_pids reads them: ps -e reads more of each process, and
+# on a machine running 27,000 processes took 9 s where this took 3 (and once over 2 minutes).
+session_pids() {
+    printf '%s\n' /proc/[0-9]*/stat | { LC_ALL=C xargs grep -H '' 2>/dev/null || :; } |
+        LC_ALL=C awk -v sid="$1" '
+            {i = index($0, ":"); last[substr($0, 1, i - 1)] = substr($0, i + 1)}
+            END {
+                for (file in last) {
+                    rest = last[file]
+                    if (!sub(/^.*\) /, "", rest)) continue
+                    split(rest, f, " ")
+                    split(file, p, "/")
+                    if (f[1] != "Z" && f[4] == sid) print p[3]
+                }
+            }'
 }
 
 # KILLs every process of session $1, then waits, at most 10 s, for each to end.
 kill_session() {
     local pids waited=0
-    while pids="$(ps -e -o pid= -o sid= -o stat= | awk -v s="$1" '$2 == s && $3 !~ /^Z/ {print $1}')" &&
-        [ -n "$pids" ] && [ "$waited" -lt 100 ]; do
+    while pids="$(session_pids "$1")" && [ -n "$pids" ] && [ "$waited" -lt 100 ]; do
         # shellcheck disable=SC2086
         kill -KILL $pids 2>/dev/null || :
         sleep 0.1
@@ -155,12 +189,31 @@ start() {
     local -a argv env stubs
     [ -d "$c" ] || { echo "Error response from daemon: No such container: $name" >&2; return 1; }
     log "start $name"
+    # STUB_DOCKER_START_FAIL names the end of a container name whose start fails, as one the
+    # daemon cannot start would.
+    if [ -n "${STUB_DOCKER_START_FAIL:-}" ] && [[ $name == *"$STUB_DOCKER_START_FAIL" ]]; then
+        log "start-refused $name"
+        echo "Error response from daemon: cannot start $name" >&2
+        return 1
+    fi
     network="$(cat "$c/network")"
     if [[ $network == container:* ]] && [ ! -s "$state/containers/${network#container:}/pid" ]; then
         echo "Error response from daemon: cannot join network of a non running container: ${network#container:}" >&2
         return 1
     fi
+    # The trusted route helper (scripts/eval, start_run) changes the network namespace's routes,
+    # which the stand-in's containers, run here, do not have: it is logged, not run, and fails
+    # where STUB_DOCKER_ROUTE_FAIL says so, as one the kernel refused would.
     mapfile -d '' -t argv <"$c/command"
+    if [ "${argv[0]:-}" = ip ]; then
+        if [ "${STUB_DOCKER_ROUTE_FAIL:-0}" = 1 ]; then
+            log "route-refused $name ${argv[*]:1}"
+            echo "RTNETLINK answers: Operation not permitted" >&2
+            return 2
+        fi
+        log "route $name ${argv[*]:1}"
+        return 0
+    fi
     mapfile -d '' -t env <"$c/env"
     for i in "${!argv[@]}"; do argv[i]="$(host_word "$c" "${argv[$i]}")"; done
     i="$(head -n 1 "$c/mounts" | cut -f2)"
@@ -182,6 +235,12 @@ start() {
     # The container ends with its process.
     kill_session "$pid"
     rm -f -- "$c/pid" "$c/starting"
+    # STUB_DOCKER_RUNNER_LINK: once a runner container ends, results.jsonl in its /out is a link to
+    # the path this names, as an image under test could leave it: it runs every tool run-case.sh
+    # runs in the runner's container.
+    if [ -n "${STUB_DOCKER_RUNNER_LINK:-}" ] && [[ $name == *-runner ]]; then
+        ln -sfn -- "$STUB_DOCKER_RUNNER_LINK" "$(host_word "$c" /out/results.jsonl)"
+    fi
     return "$status"
 }
 
@@ -233,6 +292,16 @@ copy_out() {
     esac
     log "cp $1"
     cp -a -- "$source" "$2"
+}
+
+# cp <host path> <container>:<path>: the host path copied to the container's path, put at its host
+# path, as docker cp copies one in.
+copy_in() {
+    local name="${2%%:*}" c
+    c="$state/containers/$name"
+    [ -d "$c" ] && [ "$#" -eq 2 ] || { echo "Error response from daemon: No such container: $name" >&2; return 1; }
+    log "cp-in $2"
+    cp -a -- "$1" "$(host_word "$c" "${2#*:}")"
 }
 
 remove() {
@@ -299,7 +368,10 @@ volume) shift; volume "$@" ;;
 create) shift; create "$@" ;;
 start) shift; start "$@" ;;
 exec) shift; exec_in "$@" ;;
-cp) shift; copy_out "$@" ;;
+cp)
+    shift
+    if [[ ${1:-} == *:* ]]; then copy_out "$@"; else copy_in "$@"; fi
+    ;;
 kill) shift; kill_container "$@" ;;
 rm)
     [ "${2:-}" = -f ] && [ "$#" -eq 3 ] || exit 125

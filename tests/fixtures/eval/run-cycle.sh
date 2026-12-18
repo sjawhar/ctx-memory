@@ -106,6 +106,15 @@ if [ -n "${STUB_PLANT:-}" ]; then
         ln -sfn "$STUB_PLANT" "$run_dir/$name"
     done
 fi
+# STUB_HARNESS_ENVIRON: the call leaves a link to /proc/self/environ at harness.log in the run's
+# directory and ends the run half (TERM to the script that called it, which then exits 1), as a
+# runner that means to have the eval print its own environment through a log it reads would.
+if [ "${STUB_HARNESS_ENVIRON:-0}" = 1 ]; then
+    run_dir="$(dirname "$(readlink /proc/$$/fd/1)")"
+    ln -sfn /proc/self/environ "$run_dir/harness.log"
+    kill -TERM "$PPID"
+    exit 1
+fi
 if [ "${STUB_ORPHAN:-0}" = 1 ]; then
     bash -c 'trap "" TERM; printf "%s\n" "$$" >"$1"; exec -a "$1" sleep 600' bash "$STUB_CHILD_PID" &
 fi
