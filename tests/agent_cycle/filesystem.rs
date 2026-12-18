@@ -2270,7 +2270,8 @@ fn run_prepare_context(
 /// the file answered is the retry's. `date +%s` answers what `clock` beside the `ctx` stand-in
 /// holds, 1000 until the stand-in moves it, and each `timeout` writes its first two arguments to
 /// the run's standard error as `test: timeout <a> <b>` (through descriptor 3, past the runner's
-/// `2>/dev/null`) before it runs the real one.
+/// `2>/dev/null`) before it runs the real one. A termination signal to the run (the stand-in finds
+/// its process in `RUNNER_PID`) sets `run_terminated`, as the trap `start_session` installs does.
 fn run_prepare_context_for(
     label: &str,
     windows: &[&str],
@@ -2303,8 +2304,10 @@ fn run_prepare_context_for(
     };
     let path = std::env::var("PATH").context("PATH is not set")?;
     let script = format!(
-        "set -eu\nexec 3>&2\nCTX_DATA_DIR='{}'\nexecution=ctx-agent-test-1\nAGENT_USER=ctx-agent\n\
+        "set -eu\nexec 3>&2\nRUNNER_PID=$$\nexport RUNNER_PID\ntrap 'run_terminated=1' TERM\n\
+         CTX_DATA_DIR='{}'\nexecution=ctx-agent-test-1\nAGENT_USER=ctx-agent\n\
          CONTEXT_BYTES=49152\nCONTEXT_SECONDS=60\nCONTEXT_SUBJECTS=30\n\
+         CONTEXT_CYCLE_SECONDS=520\ncontext_seconds_left=520\n\
          context_file=\"$CTX_DATA_DIR/agent-sessions/$execution.context.json\"\n\
          date() {{ if [ \"$*\" = +%s ]; then cat '{}'; else command date \"$@\"; fi; }}\n\
          timeout() {{ echo \"test: timeout $1 $2\" >&3; command timeout \"$@\"; }}\n\
@@ -2761,6 +2764,74 @@ fn a_retrys_context_reads_each_window_with_a_budget_of_its_own() -> Result<()> {
     ensure!(
         spent_lines(&stderr).len() == 2,
         "each preparation did not say only the first window's budget was spent: {stderr}"
+    );
+    Ok(())
+}
+
+/// The cycle's reads share one budget of time, 520 seconds, eight windows' reads, whatever caps
+/// the deployment sets, so a source that hangs cannot use up the job: each read gets at most what
+/// is left of it, and a window past it is `unavailable` and said so in one line, while each
+/// window still gets its own 30 subjects. Ten windows whose reads take 61 seconds each: the
+/// first eight get 60 seconds, the ninth the 32 left, and the tenth none.
+#[test]
+fn a_cycles_context_reads_share_one_budget_of_time() -> Result<()> {
+    let windows = ["w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10"];
+    let (output, _, written) = run_prepare_context_for(
+        "context-cycle-time",
+        &windows,
+        &context_stand_in(&format!("*) {} ;;", slow_read(3))),
+        "return 1",
+        false,
+        false,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let read = context_windows(written)?;
+    let mut expected: Vec<(&str, usize, bool)> = windows.iter().map(|w| (*w, 3, true)).collect();
+    if let Some(last) = expected.last_mut() {
+        *last = ("w10", 0, false);
+    }
+    ensure!(
+        context_counts(&read) == expected,
+        "the windows past the cycle's time were read, or those within it were not: {read:?}; \
+         stderr: {stderr}"
+    );
+    ensure!(
+        read.iter().take(8).all(|w| w.asked.ends_with(WHOLE_BUDGET))
+            && read
+                .get(8)
+                .is_some_and(|w| w.asked.ends_with("--max-subjects 30 --seconds 32"))
+            && read.get(9).and_then(|w| w.unavailable.as_deref())
+                == Some("the cycle's time for context was spent"),
+        "the reads did not each get what was left of the cycle's time: {read:?}"
+    );
+    ensure!(
+        stderr.matches("test: timeout --foreground 65\n").count() == 8
+            && stderr.matches("test: timeout --foreground 37\n").count() == 1
+            && stderr.lines().any(|line| line
+                == "run-cycle: the cycle's time for context is spent; window w10 goes without it"),
+        "the runner did not stop reading at the cycle's time, or did not say so: {stderr}"
+    );
+    Ok(())
+}
+
+/// A run told to stop starts no further context read: the window being read when the signal came
+/// is kept, and the windows after it are not read.
+#[test]
+fn a_termination_stops_the_context_reads_before_the_next_window() -> Result<()> {
+    let (output, _, written) = run_prepare_context_for(
+        "context-terminated",
+        &["w1", "w2", "w3"],
+        &context_stand_in("w1) named=3; kill -TERM \"$RUNNER_PID\" ;; *) named=3 ;;"),
+        "return 1",
+        false,
+        false,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let read = context_windows(written)?;
+    ensure!(
+        context_counts(&read) == [("w1", 3, true)] && stderr.matches("test: timeout ").count() == 1,
+        "the runner went on reading context after the signal: {read:?}; stderr: {stderr}"
     );
     Ok(())
 }

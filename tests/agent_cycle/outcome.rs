@@ -46,6 +46,8 @@ pub(crate) struct Verdict {
     pub(crate) stops: Vec<String>,
     /// The time limit, in minutes, each session the runner started was given, in order.
     pub(crate) limits: Vec<String>,
+    /// The window of each `ctx context` read the runner ran, in order.
+    pub(crate) context_reads: Vec<String>,
 }
 
 impl Verdict {
@@ -360,9 +362,7 @@ nonce=0123456789abcdef0123456789abcdef
 {job}
 prompt='The prompt the script sets before its mode selection.'
 context_prompt=
-CONTEXT_BYTES=49152
-CONTEXT_SECONDS=60
-CONTEXT_SUBJECTS=30
+CONTEXT_BYTES=49152 CONTEXT_SECONDS=60 CONTEXT_SUBJECTS=30 CONTEXT_CYCLE_SECONDS=520 context_seconds_left=520
 pending="$(cat "$VERDICT_DIR/pending-0")"
 as_agent_user() {{ case "$*" in *"test -w "*context.json | *"test -w "*dispositions) return 1 ;; esac; }}
 chown() {{ :; }}
@@ -418,6 +418,7 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
         ledger,
         limits: lines_in(&dir.join("limits")),
         stops: lines_in(&dir.join("stops")),
+        context_reads: lines_in(&dir.join("context-reads")),
     })
 }
 
@@ -467,6 +468,11 @@ fn ctx_stand_in() -> String {
 	ran="$(cat "$VERDICT_DIR/sessions" 2>/dev/null || echo 0)"
 	[ "$1" != --json ] || shift
 	case "$1 $2" in
+	"context "*)
+		printf '%s\n' "$2" >>"$VERDICT_DIR/context-reads"
+		printf '{{"version":1,"command":"context","data":{{"window":"%s","subjects":[],"items":[]}}}}\n' "$2"
+		return 0
+		;;
 	"record show")
 		if grep -qxF -- "$3" "$VERDICT_DIR/records"; then
 			printf '%s\n' '{{"version":1,"command":"record show","data":{{"path":"x","text":""}}}}'
@@ -1065,13 +1071,14 @@ fn a_fresh_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
 }
 
 /// The first session runs inside the job too, after the runner's work before it, its context
-/// reads included: each window it takes may read for 65 seconds, and production takes 8. So with
-/// the job's timeout set, the first session gets the whole minutes left of the job less the
-/// reserve when they are fewer than 50, and the job is not stopped after the session's writes and
-/// before the runner moves the marker. A job that started at second 1000 with a 3,600-second
-/// timeout, whose start took 96 seconds and whose 8 context reads took 65 each (second 1616), has
-/// 46 whole minutes and the reserve left; at second 4400 it has none, starts no session, says so
-/// and fails. Its control: a job whose work before the session was quick gives it its 50.
+/// reads and its read of the marker included. So with the job's timeout set, the first session
+/// gets the whole minutes left of the job less the reserve when they are fewer than 50, and the
+/// job is not stopped after the session's writes and before the runner moves the marker. A job
+/// that started at second 1000 with a 3,600-second timeout, whose start took 96 seconds and whose
+/// 8 context reads took 65 each (second 1616), has 46 whole minutes and the reserve left. A
+/// session given fewer than 10 minutes cannot finish, as thread mode's rounds cannot, so at
+/// second 3820 it still gets its 10, and a second later the job starts none, says so and fails.
+/// Its control: a job whose work before the session was quick gives it its 50.
 #[test]
 fn the_first_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
     let finished = finished_cycle("Handled 8 windows.");
@@ -1079,39 +1086,43 @@ fn the_first_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
         status: 0,
         events: &finished,
     }];
-    let late = verdict(
-        &attempts,
-        &Around {
-            job_clock: Some((1000, 3600, 1616, 1616)),
-            ..Around::default()
-        },
-    )?;
-    ensure!(
-        late.limits == ["46"],
-        "a first session that started at second 1616 was not given the 46 minutes left of the \
-         job less its reserve: {:?} {}",
-        late.limits,
-        late.stderr
-    );
-    let none_left = verdict(
-        &attempts,
-        &Around {
-            job_clock: Some((1000, 3600, 4400, 4400)),
-            ..Around::default()
-        },
-    )?;
-    ensure!(
-        none_left.limits.is_empty()
-            && !none_left.status.success()
-            && none_left.stderr.contains(
-                "run-cycle: no whole minute is left in the job's timeout; starting no session"
-            ),
-        "a job with no minute left started its first session, or did not fail and say so: \
-         {:?} {:?} {}",
-        none_left.limits,
-        none_left.status,
-        none_left.stderr
-    );
+    for (now, left) in [(1616, "46"), (3820, "10")] {
+        let late = verdict(
+            &attempts,
+            &Around {
+                job_clock: Some((1000, 3600, now, now)),
+                ..Around::default()
+            },
+        )?;
+        ensure!(
+            late.limits == [left],
+            "a first session that started at second {now} was not given the {left} minutes \
+             left of the job less its reserve: {:?} {}",
+            late.limits,
+            late.stderr
+        );
+    }
+    for now in [3821, 4400] {
+        let too_late = verdict(
+            &attempts,
+            &Around {
+                job_clock: Some((1000, 3600, now, now)),
+                ..Around::default()
+            },
+        )?;
+        ensure!(
+            too_late.limits.is_empty()
+                && !too_late.status.success()
+                && too_late.stderr.contains(
+                    "run-cycle: fewer than 10 minutes are left in the job's timeout; starting no session"
+                ),
+            "a job with fewer than 10 minutes left at second {now} started its first session, \
+             or did not fail and say so: {:?} {:?} {}",
+            too_late.limits,
+            too_late.status,
+            too_late.stderr
+        );
+    }
     let quick = verdict(
         &attempts,
         &Around {
@@ -1124,6 +1135,69 @@ fn the_first_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
         "control: a first session with the job's time to spare was not given 50 minutes: {:?} {}",
         quick.limits,
         quick.stderr
+    );
+    Ok(())
+}
+
+/// A fresh session that will not start reads no context for it: a job with no whole minute left,
+/// or a run told to stop while it read what is pending, starts no fresh session and spends none
+/// of the job's time on that session's context reads, which could otherwise run past the job's
+/// end. Its control: a fresh session that starts reads the context of the window it is handed.
+#[test]
+fn a_fresh_session_that_cannot_start_reads_no_context() -> Result<()> {
+    let refused = refused();
+    let finished = finished_cycle("Handled 2 windows.");
+    let attempts = [
+        Attempt {
+            status: 1,
+            events: &refused,
+        },
+        Attempt {
+            status: 0,
+            events: &finished,
+        },
+    ];
+    let no_minute = verdict(
+        &attempts,
+        &Around {
+            job_clock: Some((1000, 3600, 1100, 4570)),
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        no_minute.limits == ["50"] && no_minute.context_reads.is_empty(),
+        "a fresh session with no minute left read context for it: {:?} {:?} {}",
+        no_minute.limits,
+        no_minute.context_reads,
+        no_minute.stderr
+    );
+    let stopped = verdict(
+        &attempts,
+        &Around {
+            term_at: Some("pending"),
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        stopped.limits == ["50"] && stopped.context_reads.is_empty(),
+        "a run told to stop before its fresh session read context for it: {:?} {:?} {}",
+        stopped.limits,
+        stopped.context_reads,
+        stopped.stderr
+    );
+    let started = verdict(
+        &attempts,
+        &Around {
+            job_clock: Some((1000, 3600, 1100, 3220)),
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        started.limits == ["50", "20"] && started.context_reads == [FIRST_PENDING],
+        "control: a fresh session that starts did not read its window's context: {:?} {:?} {}",
+        started.limits,
+        started.context_reads,
+        started.stderr
     );
     Ok(())
 }
