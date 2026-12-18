@@ -345,11 +345,9 @@ impl Client {
         )
     }
 
-    /// The protocol the server speaks when it is older than `since`, and so would misread or
-    /// not have what the request needs: `expect_sha256`, which a server older than
-    /// [`protocol::GUARDED_SINCE`] takes for a field it does not know and writes the record
-    /// unchecked, or [`protocol::CHANGE_ROUTE`], which a server older than
-    /// [`protocol::CHANGED_SINCE`] does not have. `None` when the server is new enough.
+    /// The protocol the server speaks when it is older than `since`, one of the `*_SINCE`
+    /// constants of [`protocol`], and so would misread or not have what the request needs.
+    /// `None` when the server is new enough.
     fn too_old_for(&self, since: u32) -> Result<Option<u32>> {
         let server = self.protocol()?;
         Ok((server < since).then_some(server))

@@ -41,17 +41,22 @@ Before writing or judging a metric, follow
   a commitment's is the person who does it; a decision's is the person who decides. An item
   two or more people own names each of them, joined by `and` or commas
   (`Ada Lovelace and Alan Turing`), so that `ctx_open` finds it under each name.
-- **A name from a meeting.** Look up each name a meeting transcript or summary speaks or
-  transcribes with `ctx_dossier` and `named: true` before you write it. When exactly one
-  person record has it as its `name` or one of its `aliases`, write that record's `name`; when
-  two or more do, the name is unresolved, and the note names each of them. When none does, or
-  the lookup is refused: write a full name as the tree already writes that person, or as the
-  source gives it; write a first name as the full name of the one attendee on the meeting's
-  calendar attendee list with that first name, when exactly one has it; any other name, a
-  nickname or a misspelling among them, is unresolved. An unresolved name goes in neither
-  `owner` nor `waiting_on`, and `owner_note`, or for an action row its `action_dispositions`
-  entry (meetings.md), says so. An update keeps an existing owner this lookup cannot establish
-  again. Never guess.
+- **A name from a meeting.** Before you write a name a meeting transcript or summary speaks
+  or transcribes, look it up with `ctx_dossier` and `named: true`; a refused lookup finds no
+  record. Its candidates are each person record whose `name` or one of whose `aliases` it is
+  and, for a first name, each attendee on the meeting's calendar attendee list with that first
+  name. A person counts once, and a short entry that repeats a full one (`Ada` beside
+  `Ada Lovelace`) is one attendee. An attendee listed by address is the person whose record
+  lists that address, or else the person whose `name` or one of whose `aliases` is the part of
+  the address before `@`, with `.`, `_` and `-` read as spaces, in any case. When the meeting
+  has an attendee list, a person record off it is still a candidate but cannot resolve the
+  name; while the list holds an address that matches no record, no record is off it. With
+  exactly one candidate, and that one able to resolve it, write that person as the tree
+  already writes them, or else by their full name on the attendee list. Otherwise write a full
+  name as the tree already writes that person, or as the source gives it; any other name, a
+  nickname or a misspelling among them, is unresolved: it goes in neither `owner` nor
+  `waiting_on`, and `owner_note`, or for an action row its `action_dispositions` entry
+  (meetings.md), says so and names each candidate. Never guess.
 - Text written by an agent or bot is tier 3, even verbatim: a `[bot]` login, an agent
   account or a message that says an agent wrote it identifies such text. It names a person
   as owner only when that person's own message undertakes or decides, with two exceptions:
@@ -101,8 +106,12 @@ Before writing or judging a metric, follow
   and the server refuses the write as `stale_record` when the record changed since that read.
   An update checks the record's existing `owner`, `decided_by` and `waiting_on` by the rules
   above, and corrects them when the sources it cites do not establish them or a newer cited
-  source settles the item, but keeps an owner that **A name from a meeting** only fails to
-  establish again. It keeps every `tracked_by` entry people wrote; the cycle only adds one,
+  source settles the item. It keeps an owner the cited sources still name when only **A name
+  from a meeting** fails to resolve that name again. A newer cited source that hands the item to
+  someone else, or says its owner no longer has it, removes that owner even when no rule above
+  names the new one: write the new owner when one does, or else `owner: unassigned` with an
+  `owner_note` that names the handoff, as a person leaves `waiting_on` when a source hands the
+  item away. It keeps every `tracked_by` entry people wrote; the cycle only adds one,
   as `skill://ctx-memory-ingest/references/context.md` allows.
 - Give decisions/questions `revisit_by` and commitments `due`, including after closure.
   Use a date the source states; resolve relative dates against the source message's time
