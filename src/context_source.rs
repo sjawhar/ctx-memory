@@ -229,9 +229,9 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// What one call may spend, at most [`MAX_SUBJECTS`] subjects and [`TOTAL_SECONDS`]: a caller
-/// that reads several windows in one cycle passes what is left of the cycle's budget, so the
-/// budget holds for the cycle and not for each window.
+/// What one call may spend, at most [`MAX_SUBJECTS`] subjects and [`TOTAL_SECONDS`]. A caller
+/// may narrow either: the ingest runner gives each window's read both whole, and a thread round
+/// or a maintenance chunk gives each read at most 20 seconds of what is left of its own time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_subjects: usize,
@@ -295,7 +295,7 @@ pub fn read(prepared: Prepared) -> WindowContext {
     let (items, dropped, unavailable, detail) = if subjects.is_empty() {
         (Vec::new(), 0, None, None)
     } else if seconds == 0 {
-        let reason = "the cycle's time for context ran out".to_owned();
+        let reason = "the caller's time for context ran out".to_owned();
         (Vec::new(), 0, Some(reason.clone()), Some(reason))
     } else {
         match call(&config, &window, &subjects, &schemes, budget, seconds) {

@@ -290,9 +290,10 @@ fn a_ctx_the_runner_runs_under_timeout_dies_with_the_runners_process_group() -> 
     );
     let context = format!(
         "set -eu\nCTX_DATA_DIR=\"$ROOT\"\nexecution=ctx-agent-test-1\nCONTEXT_BYTES=49152\n\
-         context_seconds_left=60\ncontext_subjects_left=30\n\
-         context_file=\"$ROOT/$execution.context.json\"\n{}\n\
+         CONTEXT_SECONDS=60\nCONTEXT_SUBJECTS=30\ncontext_seconds_left=520\n\
+         context_file=\"$ROOT/$execution.context.json\"\n{}\n{}\n\
          write_context '{{\"data\":{{\"windows\":[{{\"window\":\"w1\"}}]}}}}'\n",
+        script_function("bound_context")?,
         script_function("write_context")?
     );
     let thread_context = format!(

@@ -30,7 +30,7 @@ enum Ended {
     Expired,
 }
 
-/// What a caller may narrow a call to: what is left of its cycle's subjects and seconds.
+/// What a caller may narrow a call to: fewer subjects and seconds than the limits.
 #[derive(serde::Deserialize)]
 pub struct Asked {
     max_subjects: Option<usize>,

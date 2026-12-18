@@ -94,10 +94,14 @@
 #                        window
 #   CTX_JOB_TIMEOUT_SECONDS
 #                        optional: the job's own timeout in seconds, as the deployment sets it (a
-#                        Cloud Run job's task timeout). A fresh session after a refusal or a model
-#                        error runs in the same job, so it gets the whole minutes left of that
-#                        timeout when they are fewer than a session's limit, and none when no
-#                        whole minute is left. Unset, the fresh session gets a session's limit
+#                        Cloud Run job's task timeout). A windows-mode cycle's sessions run in
+#                        the job, the first after its context reads and a fresh one after a
+#                        refusal or a model error, so each gets the whole minutes left of that
+#                        timeout when they are fewer than a session's limit. The first starts
+#                        with at least MIN_SESSION_MINUTES or not at all, a fresh one with at
+#                        least a whole minute, and its context reads end a minute before the
+#                        reserve. Unset, each gets a session's limit less the time the cycle's
+#                        context reads took past one read's CONTEXT_SECONDS + 5
 #   ANTHROPIC_API_KEY    the key the session's model calls carry, as a secret environment
 #                        variable of the job; this script moves it to a file and unsets it
 #   CTX_EXECUTION        a name unique to this execution, which names the session directory and,
@@ -225,8 +229,8 @@ SESSION_MINUTES=50
 # read tools from 2026-12-16 02:42Z to 2026-12-17 08:03Z, a session's last read to its exit took a
 # median 8.2, 95th percentile 22.1 and at most 30.5 minutes.
 SESSION_STOP_MINUTES=25
-# The seconds a fresh session leaves of the job's timeout (CTX_JOB_TIMEOUT_SECONDS) for the work
-# around it: the job's start before job_started_at is read, and the runner's work after the
+# The seconds a windows-mode session leaves of the job's timeout (CTX_JOB_TIMEOUT_SECONDS) for the
+# work around it: the job's start before job_started_at is read, and the runner's work after the
 # session (its result line, the ledger, the marker, the checks of passed windows, the seal). From
 # the production job logs of 839 executions from 2026-12-14 09:28Z to 2026-12-17 09:28Z: a
 # session's exit to the execution's end took a 95th percentile of 31.35 seconds (at most 83.72),
@@ -386,7 +390,7 @@ done
 
 # The runner's library: the files RUNNER_LIBRARY names, the shell functions this script sources
 # below (sessions.sh, the session lifecycle; ledger.sh, the disposition ledger and the marker;
-# context.sh, the bound on a pass's or a worker's context file; threads.sh, thread mode;
+# context.sh, the bound on a cycle's, a pass's or a worker's context file; threads.sh, thread mode;
 # review.sh, the review phase; cross.sh, the cross phase and cite gate; passes.sh, maintenance
 # passes), the files thread-trial.sh sources (trial-reads.sh, the trial's read reports, and
 # trial-reviews.sh, its review reporting) and the jq modules they include (reads.jq is the
@@ -976,53 +980,63 @@ nonce="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 # and the prompt names as quoted material. A read that fails leaves `unavailable` in the file, and
 # the cycle goes on without context: context is optional, and the cycle never fails for it.
 context_file="$CTX_DATA_DIR/agent-sessions/$run_name.context.json"
-# The cycle's bounds for context, across all its windows and both of its sessions together: the
-# context source's time, the subjects sent to it, and the size of each file. A read gets what is
-# left of the first two, and a window past either gets `unavailable`. The budget is set once
-# here, so a retry spends what the first session's read left.
+# The bounds for context: each window's read sends at most CONTEXT_SUBJECTS subjects and gets at
+# most CONTEXT_SECONDS of the context source's time, taken from the CONTEXT_CYCLE_SECONDS all of
+# the cycle's reads share, both of its sessions' together, so a cycle stays bounded whatever
+# CTX_CYCLE_MAX_WINDOWS and CTX_JOB_TIMEOUT_SECONDS are; each file holds at most CONTEXT_BYTES. A
+# window whose read uses all its subjects or all its time keeps what that read found, and a window
+# past the cycle's time gets `unavailable`. CONTEXT_CYCLE_SECONDS is eight windows' reads, as many
+# as production lets a session take; a read runs at most 5 seconds past its time.
 CONTEXT_SECONDS=60
 CONTEXT_SUBJECTS=30
+CONTEXT_CYCLE_SECONDS=520
 CONTEXT_BYTES=49152
-context_seconds_left="$CONTEXT_SECONDS"
-context_subjects_left="$CONTEXT_SUBJECTS"
+context_seconds_left="$CONTEXT_CYCLE_SECONDS"
 # Writes the context of every window in $1 (`ctx pending --json`'s answer) to $context_file as one
 # line of compact JSON, one entry per window, and answers non-zero only when the file itself cannot
-# be written. A read's subjects are reserved before it runs and given back only as far as its
-# answer shows it used fewer, so a read that fails spends what it asked for.
+# be written. Each window's read gets its own subjects and what is left of the cycle's time, up to
+# CONTEXT_SECONDS, and the runner names each window, what its read used and whether that spent its
+# budget, on one line; a read that fails, or answers without a subject and an item list, leaves its
+# window `unavailable`. A run told to stop starts no further read. The file is held under
+# CONTEXT_BYTES by bound_context (context.sh), whose lines name the file by its run.
 write_context() {
 	context_entries=
 	for window in $(printf '%s' "$1" | jq -r '.data.windows[]?.window // empty'); do
-		if [ "$context_seconds_left" -le 0 ] || [ "$context_subjects_left" -le 0 ]; then
-			echo "run-cycle: the cycle's budget for context is spent; window $window goes without it" >&2
-			entry="$(jq -nc --arg window "$window" '{window: $window, subjects: [], items: [], unavailable: "the cycle'"'"'s budget for context was spent"}')"
+		[ -z "${run_terminated-}" ] || break
+		if [ "$context_seconds_left" -le 0 ]; then
+			echo "run-cycle: the cycle's time for context is spent; window $window goes without it" >&2
+			entry="$(jq -nc --arg window "$window" '{window: $window, subjects: [], items: [], unavailable: "the cycle'"'"'s time for context was spent"}')"
 		else
-			asked="$context_subjects_left"
-			context_subjects_left=0
+			given="$CONTEXT_SECONDS"
+			[ "$context_seconds_left" -ge "$given" ] || given="$context_seconds_left"
 			read_started="$(date +%s)"
-			if answer="$(timeout --foreground "$((context_seconds_left + 5))" ctx --json context "$window" \
-				--max-subjects "$asked" --seconds "$context_seconds_left" 2>/dev/null)" &&
-				entry="$(printf '%s' "$answer" | jq -c '.data | select(type == "object")')" && [ -n "$entry" ] &&
-				used="$(printf '%s' "$entry" | jq '.subjects | length')"; then
-				[ "$used" -le "$asked" ] || used="$asked"
-				context_subjects_left=$((asked - used))
+			if answer="$(timeout --foreground "$((given + 5))" ctx --json context "$window" \
+				--max-subjects "$CONTEXT_SUBJECTS" --seconds "$given" 2>/dev/null)" &&
+				entry="$(printf '%s' "$answer" | jq -c '.data | objects
+					| select((.subjects | type) == "array" and (.items | type) == "array")')" && [ -n "$entry" ]; then
+				read_seconds=$(($(date +%s) - read_started))
+				used="$(printf '%s' "$entry" | jq '.subjects | length')"
+				items="$(printf '%s' "$entry" | jq '.items | length')"
+				said="$(printf '%s' "$entry" | jq -r 'if .unavailable then "; unavailable" else "" end')"
+				spent=
+				if [ "$used" -ge "$CONTEXT_SUBJECTS" ] || [ "$read_seconds" -ge "$given" ]; then
+					spent="; the window's budget for context is spent ($CONTEXT_SUBJECTS subjects, $given s), so any subject past it goes without context"
+				fi
+				printf '%s\n' "run-cycle: context of window $window: $used subject(s), $items item(s), $read_seconds s$said$spent" >&2
 			else
+				read_seconds=$(($(date +%s) - read_started))
 				echo "run-cycle: the context of window $window could not be read; the cycle goes on without it" >&2
 				entry="$(jq -nc --arg window "$window" '{window: $window, subjects: [], items: [], unavailable: "the runner could not read this window'"'"'s context"}')"
 			fi
-			context_seconds_left=$((context_seconds_left - ($(date +%s) - read_started)))
+			context_seconds_left=$((context_seconds_left - read_seconds))
 		fi
 		context_entries="$context_entries$entry
 "
 	done
 	context_json="$(printf '%s' "$context_entries" | jq -cs '{windows: .}')" || return 1
-	if [ "${#context_json}" -ge "$CONTEXT_BYTES" ]; then
-		echo "run-cycle: the context of these windows takes more than $CONTEXT_BYTES bytes; each window's items are left out" >&2
-		context_json="$(printf '%s' "$context_json" | jq -c '.windows |= map(.items = [] | .unavailable = (.unavailable // "the cycle'"'"'s context was too large to keep"))')" || return 1
-	fi
-	if [ "${#context_json}" -ge "$CONTEXT_BYTES" ]; then
-		echo "run-cycle: the context of these windows is too large even without items; the file holds no window's context" >&2
-		context_json='{"windows":[],"unavailable":"the cycle'"'"'s context was too large to keep"}'
-	fi
+	context_run="${context_file##*/}"
+	context_json="$(bound_context "$context_json" windows window "$CONTEXT_BYTES" cycle \
+		"${context_run%.context.json}")" || return 1
 	rm -f "$context_file" || return 1
 	(umask 022 && printf '%s\n' "$context_json" >"$context_file") || return 1
 	chown 0:0 "$context_file" && chmod 0644 "$context_file"
@@ -1156,10 +1170,50 @@ if [ "${CTX_INGEST_MODE:-windows}" = threads ]; then
 	exit "$status"
 fi
 
-echo "run-cycle: $windows pending window(s); starting the ingest session as $AGENT_USER"
+# The minutes a session may run: SESSION_MINUTES, or, with the job's timeout set, the whole minutes
+# left of it less JOB_RESERVE_SECONDS for the work around the session when they are fewer, so what
+# the session is told of its time is true and the job is not stopped after the session's writes and
+# before the runner moves the marker. The first session gets fewer when the runner's work before
+# it, its context reads among it, took long, and a fresh session after a refusal or a model error
+# gets what the first left. With no timeout to read, a session gives up the time the cycle's
+# context reads, both sessions' together, took past one read's CONTEXT_SECONDS + 5, all a cycle's
+# reads could take before each window had a budget of its own, so a source that hangs ends the job
+# no later than it could then.
+session_minutes() {
+	minutes="$SESSION_MINUTES"
+	if [ -n "${CTX_JOB_TIMEOUT_SECONDS-}" ]; then
+		job_minutes_left=$(((job_started_at + CTX_JOB_TIMEOUT_SECONDS - JOB_RESERVE_SECONDS - $(date +%s)) / 60))
+		[ "$job_minutes_left" -ge "$minutes" ] || minutes="$job_minutes_left"
+	else
+		context_over=$((CONTEXT_CYCLE_SECONDS - context_seconds_left - CONTEXT_SECONDS - 5))
+		[ "$context_over" -le 0 ] || minutes=$(((minutes * 60 - context_over) / 60))
+	fi
+	echo "$minutes"
+}
+# The fewest minutes the first session starts with: one given fewer cannot finish, as a thread
+# round given fewer than threads.sh's MIN_WORKER_MINUTES cannot.
+MIN_SESSION_MINUTES=10
+# Says why the fresh session does not start, and answers 0, when the run received a termination
+# signal or no whole minute is left of the job; otherwise sets retry_minutes and answers 1.
+fresh_session_refused() {
+	retry_minutes="$(session_minutes)"
+	if [ -n "${run_terminated-}" ]; then
+		echo "run-cycle: the run received a termination signal; starting no fresh session" >&2
+	elif [ "$retry_minutes" -lt 1 ]; then
+		echo "run-cycle: no whole minute is left in the job's timeout; starting no fresh session" >&2
+	else
+		return 1
+	fi
+}
 read_marker_before
+first_minutes="$(session_minutes)"
+if [ "$first_minutes" -lt "$MIN_SESSION_MINUTES" ]; then
+	echo "run-cycle: fewer than $MIN_SESSION_MINUTES minutes are left in the job's timeout; starting no session" >&2
+	exit 1
+fi
+echo "run-cycle: $windows pending window(s); starting the ingest session as $AGENT_USER"
 status=0
-run_session "$session_dir" "$SESSION_MINUTES" "$prompt" "$SESSION_STOP_MINUTES" || status=$?
+run_session "$session_dir" "$first_minutes" "$prompt" "$SESSION_STOP_MINUTES" || status=$?
 echo "run-cycle: the session exited with status $status; sealing $session_dir"
 verdict="$(judge_session "$session_dir" "")"
 status="$(printf '%s' "$verdict" | jq '.status')"
@@ -1234,36 +1288,32 @@ if [ -n "$retry_reason" ]; then
 	# never named, so it gets a context file and a prompt of its own. The windows the runner
 	# passed are checked, and every window after the marker, before it starts, as before the
 	# first; a pending read that fails starts no fresh session, and the cycle fails with that
-	# read's status.
+	# read's status. A fresh session that will not start, for a termination signal or for the
+	# job's time, reads no context: the runner checks both before the reads, and again after them
+	# and the marker read.
 	retry_ready=1
 	context_file="$CTX_DATA_DIR/agent-sessions/$run_name-retry.context.json"
 	refuse_unreadable_windows "$marker_window"
 	if pending="$(ctx pending --json ${CTX_CYCLE_MAX_WINDOWS:+--limit "$CTX_CYCLE_MAX_WINDOWS"})"; then
 		validate_pending "$pending"
 		report_backlog "$pending"
-		prepare_context "$pending"
-		cycle_prompt
 	else
 		status=$?
 		printf '%s\n' "$pending" >&2
 		echo "run-cycle: ctx pending failed before the retry (exit $status); starting no fresh session" >&2
 		retry_ready=
 	fi
-	if [ -n "$retry_ready" ]; then
-		read_marker_before
-		# The fresh session runs in the same job: with the job's timeout set, it gets the whole minutes
-		# left of it, less JOB_RESERVE_SECONDS for the work around it, when they are fewer than a
-		# session's, so what it is told of its time is true.
-		retry_minutes="$SESSION_MINUTES"
+	if [ -n "$retry_ready" ] && ! fresh_session_refused; then
+		# With the job's timeout set, the fresh session's reads also end a minute before the
+		# job's reserve, so a source that hangs cannot run them past the job's end.
 		if [ -n "${CTX_JOB_TIMEOUT_SECONDS-}" ]; then
-			job_minutes_left=$(((job_started_at + CTX_JOB_TIMEOUT_SECONDS - JOB_RESERVE_SECONDS - $(date +%s)) / 60))
-			[ "$job_minutes_left" -ge "$retry_minutes" ] || retry_minutes="$job_minutes_left"
+			job_seconds_left=$((job_started_at + CTX_JOB_TIMEOUT_SECONDS - JOB_RESERVE_SECONDS - 60 - $(date +%s)))
+			[ "$context_seconds_left" -le "$job_seconds_left" ] || context_seconds_left="$job_seconds_left"
 		fi
-		if [ -n "${run_terminated-}" ]; then
-			echo "run-cycle: the run received a termination signal; starting no fresh session" >&2
-		elif [ "$retry_minutes" -lt 1 ]; then
-			echo "run-cycle: no whole minute is left in the job's timeout; starting no fresh session" >&2
-		else
+		prepare_context "$pending"
+		cycle_prompt
+		read_marker_before
+		if ! fresh_session_refused; then
 			status=0
 			run_session "$session_dir" "$retry_minutes" "$prompt" "$SESSION_STOP_MINUTES" || status=$?
 			echo "run-cycle: the second session exited with status $status; sealing $session_dir"
