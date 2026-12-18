@@ -974,7 +974,7 @@ fn window_result_keeps_only_window_ids_of_the_shape() -> Result<()> {
         std::fs::write(h.root.join("s.events.json"), format!("{event}\n"))?;
         h.put("window-pending", &pending)?;
         let out = h.json(&format!(
-            "{window_result}\nwindow_result \"$TEST_ROOT/s\" \"$(cat \"$TEST_ROOT/window-pending\")\""
+            "{window_result}\nwindow_result \"$TEST_ROOT/s\" \"$(cat \"$TEST_ROOT/window-pending\")\" finished nonce"
         ))?;
         let has = out
             .pointer("/windows/0/window")

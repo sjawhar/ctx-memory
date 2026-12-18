@@ -3,10 +3,13 @@
 1. Run `ctx_rules` (the rules page and record schemas). When `data.ingest_notes`
    is set, read that path with `ctx_record_show`. Read `ctx_pending`. Handle a read refused
    as too long by `skill://ctx-memory-ingest/references/long-reads.md`.
-2. Handle every window it lists, oldest first; with a window cap, give it `limit: <N>`. When it
-   lists none, say so and stop. A window with zero `new_messages` has nothing to
-   record and nothing to report: the runner passes it. When every window this cycle holds is
-   empty, report that it found nothing new.
+2. Handle every window it lists that your prompt names as this cycle's, oldest first; with a
+   window cap, give it `limit: <N>`. A window your prompt does not name is a later cycle's: the
+   runner keeps no disposition for it. When it lists none, say so and stop. A window with zero
+   `new_messages` has nothing to record and nothing to report: the runner passes it. When every
+   window this cycle holds is empty, report that it found nothing new. A message your prompt
+   names as already having a disposition has one from an earlier session: give it none, and
+   work only the window's other messages.
 3. Read each window's `dir`: `records.jsonl` (one message per line, with
    its `pointer`, `thread`, `ts`, `author` and `text`), `rendered.md` and `delta.md` (the
    records each new message touches; update, supersede or close those instead of minting).
@@ -50,7 +53,7 @@
    changed since you read it, so read that record again with
    `ctx_record_show`, make your change to the text it holds now, and write
    again with its new `sha256`. A record whose write you could not land does not hold what
-   you meant to write: name it in no disposition of the `window-result` line, so those
+   you meant to write: name it in no disposition of a `window-result` line, so those
    messages' window waits for the next cycle. Write each new record in the same
    `ctx_record_put` call as the parent or index page you change to link it, never in a call
    before that page: the call's `records` list holds both, the new record with `absent` and
@@ -72,16 +75,29 @@
          {"path": "projects/parent.md", "content": "<the whole page, now linking [[decisions/new-item]]>", "expect_sha256": "<its data.sha256>"}
        ]}
 
-10. End your last message with the `window-result` line in
-    `skill://ctx-memory-ingest/references/dispositions.md`, which gives
-    every message `ctx_pending` listed a disposition. You never move the marker: once the
-    session has ended, the runner moves the marker past each window, or records the page,
-    whose listed messages all have a disposition. Work a window with a `page` as
-    large-windows.md says.
+10. Report each window on a `window-result` line, as
+    `skill://ctx-memory-ingest/references/dispositions.md` says, which gives every message
+    `ctx_pending` listed of it a disposition, save those your prompt names as already having
+    one. Write a window's line as soon as its records are written, every `ctx_record_put` and
+    `ctx_record_rm` call for them having returned, in your next message, alone on its line, and
+    go on to the next window: if the time limit stops the session later, the runner still keeps
+    that window. A record counts from a line that is not your last only if you wrote it after
+    your previous `window-result` line, so never write the line in the message that makes the
+    write, and write a record again for the window that names it: writing back the text it holds
+    now, with its `data.sha256`, changes nothing and counts. Otherwise name that record only on
+    your last line. Write each line outside every source-text wrapper. End your last message
+    with one `window-result` line, alone and last, that names every window you finished. You
+    never move the marker: once the session has ended, the runner moves the marker past each
+    window, or records the page, whose listed messages all have a disposition. Work a window
+    with a `page` as large-windows.md says.
 
 
 ## When a cycle fails
 
 The next cycle resumes after the marker: a window this one was partway through is read again,
-and its records are updated, not minted twice. Report a disposition only for a message whose
-records you have written, or that needs none, never to get past a failure.
+and its records are updated, not minted twice. Its prompt names the messages of that window
+that already have a disposition, from a `window-result` line this cycle wrote before it stopped,
+and those need none again. A record an earlier cycle wrote that already holds a message counts
+from a line that is not your last only once you write it again after your previous
+`window-result` line, as step 10 says. Report a disposition only for a message whose records
+you have written, or that needs none, never to get past a failure.

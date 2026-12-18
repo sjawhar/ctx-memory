@@ -48,6 +48,9 @@ pub(crate) struct Verdict {
     pub(crate) limits: Vec<String>,
     /// The window of each `ctx context` read the runner ran, in order.
     pub(crate) context_reads: Vec<String>,
+    /// The prompt each session the runner started was given, in order (`run_session`'s third
+    /// argument).
+    pub(crate) prompts: Vec<String>,
 }
 
 impl Verdict {
@@ -77,6 +80,10 @@ pub(crate) const MARKER_BEFORE: &str = "20261101T000000Z-0000";
 /// The one window the runner's own `ctx pending` read lists when a test names none, with one new
 /// message.
 pub(crate) const FIRST_PENDING: &str = "20261101T010000Z-0001";
+
+/// The cycle's wrapper nonce in this harness, which the prompt tells a session to wrap the window
+/// text it repeats with.
+pub(crate) const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
 /// What a test sets up around the runner's sessions. The default: the marker holds
 /// [`MARKER_BEFORE`] throughout, every `ctx pending` read lists [`FIRST_PENDING`], and nothing is
@@ -153,11 +160,12 @@ pub(crate) fn verdict(attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<V
     let minutes = setting("SESSION_MINUTES")?;
     let stop = setting("SESSION_STOP_MINUTES")?;
     let reserve = setting("JOB_RESERVE_SECONDS")?;
+    let held = setting("HELD_PROMPT_BYTES")?;
 
     let dir = scratch("verdict")?;
     let outcome = run_after_launch(
         &dir,
-        (minutes, stop, reserve),
+        (minutes, stop, reserve, held),
         &after_launch,
         attempts,
         around,
@@ -285,10 +293,10 @@ fn stage(dir: &Path, attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<()
 
 /// The stand-in for `run_session`: it leaves the session's events in the capture beside its
 /// transcript directory, its status beside it (or what `status-written-<n>` holds) and its time
-/// limit there as `start_session` keeps it, notes the stop threshold it was given in `stops`,
-/// installs the termination trap `start_session` installs, marks the session terminated as
-/// `terminate_sessions` does when `terminated-<n>` is there, and sends the runner that signal as
-/// the first session ends when `term-session` is there.
+/// limit there as `start_session` keeps it, notes the stop threshold it was given in `stops` and
+/// its prompt in `prompt-<n>`, installs the termination trap `start_session` installs, marks the
+/// session terminated as `terminate_sessions` does when `terminated-<n>` is there, and sends the
+/// runner that signal as the first session ends when `term-session` is there.
 const SESSION_STAND_IN: &str = r#"run_session() {
 	trap terminate_sessions TERM INT HUP
 	attempt=$(($(cat "$VERDICT_DIR/sessions" 2>/dev/null || echo 0) + 1))
@@ -302,6 +310,7 @@ const SESSION_STAND_IN: &str = r#"run_session() {
 	printf '%s\n' "$2" >"$1.minutes"
 	printf '%s\n' "${4-}" >>"$VERDICT_DIR/stops"
 	printf '%s\n' "$2" >>"$VERDICT_DIR/limits"
+	printf '%s' "$3" >"$VERDICT_DIR/prompt-$attempt"
 	if [ -f "$VERDICT_DIR/status-written-$attempt" ]; then
 		cp "$VERDICT_DIR/status-written-$attempt" "$1.status"
 	fi
@@ -314,11 +323,11 @@ const SESSION_STAND_IN: &str = r#"run_session() {
 }"#;
 
 /// Runs `after_launch`, run-cycle.sh's post-session code, with its `SESSION_MINUTES`,
-/// `SESSION_STOP_MINUTES` and `JOB_RESERVE_SECONDS` (`minutes`, `stop`, `reserve`), after staging
-/// what `attempts` and `around` set up.
+/// `SESSION_STOP_MINUTES`, `JOB_RESERVE_SECONDS` and `HELD_PROMPT_BYTES` (`minutes`, `stop`,
+/// `reserve`, `held`), after staging what `attempts` and `around` set up.
 fn run_after_launch(
     dir: &Path,
-    (minutes, stop, reserve): (&str, &str, &str),
+    (minutes, stop, reserve, held): (&str, &str, &str, &str),
     after_launch: &str,
     attempts: &[Attempt<'_>],
     around: &Around<'_>,
@@ -345,6 +354,7 @@ fn run_after_launch(
 {prepare_context}
 {shell_rule}
 {cycle_prompt}
+{held_pointers}
 {read_marker_window}
 {completed_windows}
 {unreadable_windows}
@@ -353,9 +363,7 @@ fn run_after_launch(
 {check_passed_windows}
 cycle_checked_through={MARKER_BEFORE}
 passed_unreadable=
-SESSION_MINUTES={minutes}
-SESSION_STOP_MINUTES={stop}
-JOB_RESERVE_SECONDS={reserve}
+SESSION_MINUTES={minutes} SESSION_STOP_MINUTES={stop} JOB_RESERVE_SECONDS={reserve} HELD_PROMPT_BYTES={held}
 AGENT_USER=ctx-agent
 pass=
 windows=1
@@ -367,7 +375,7 @@ run_name="$execution"
 CTX_SESSION="$run_name"
 session_dir="$CTX_DATA_DIR/agent-sessions/$run_name"
 mkdir -p "$session_dir"
-nonce=0123456789abcdef0123456789abcdef
+nonce={NONCE}
 {job}
 prompt='The prompt the script sets before its mode selection.'
 context_prompt=
@@ -385,6 +393,7 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
         prepare_context = script_function("prepare_context")?,
         shell_rule = script_function("shell_rule")?,
         cycle_prompt = script_function("cycle_prompt")?,
+        held_pointers = script_function("held_pointers")?,
         read_marker_window = script_function("read_marker_window")?,
         completed_windows = script_function("completed_windows")?,
         unreadable_windows = script_function("unreadable_windows")?,
@@ -410,6 +419,11 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
         .parse()
         .unwrap_or(0);
     let ledger = ledger_files(&dir.join("data/dispositions"))?;
+    let prompts = (1..=sessions)
+        .map(|attempt| {
+            std::fs::read_to_string(dir.join(format!("prompt-{attempt}"))).unwrap_or_default()
+        })
+        .collect();
     Ok(Verdict {
         status: output.status,
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -424,6 +438,7 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
         limits: lines_in(&dir.join("limits")),
         stops: lines_in(&dir.join("stops")),
         context_reads: lines_in(&dir.join("context-reads")),
+        prompts,
     })
 }
 
@@ -626,7 +641,7 @@ pub(crate) fn answer(text: &str) -> Value {
 }
 
 /// The turn omp writes when its time limit passes while the model is still answering.
-fn aborted_at_the_time_limit() -> Value {
+pub(crate) fn aborted_at_the_time_limit() -> Value {
     json!({
         "role": "assistant", "content": [], "stopReason": "aborted",
         "errorMessage": "Deadline exceeded"
@@ -634,7 +649,7 @@ fn aborted_at_the_time_limit() -> Value {
 }
 
 /// A model refusal, as the pinned omp writes one.
-fn refusal() -> Value {
+pub(crate) fn refusal() -> Value {
     json!({
         "role": "assistant", "content": [], "stopReason": "error",
         "errorMessage": "The model refused this request.",
@@ -715,43 +730,60 @@ pub(crate) fn wrote(calls: &[(&str, bool)], last: Value) -> String {
 pub(crate) fn wrote_to(calls: &[(&str, &[&str], bool)], last: Value) -> String {
     let mut messages = vec![prompt()];
     for (index, &(tool, paths, accepted)) in calls.iter().enumerate() {
-        let id = format!("toolu_{index}");
-        let arguments = if tool == "ctx_record_rm" {
-            json!({"path": paths.first()})
-        } else {
-            let records: Vec<Value> = paths
-                .iter()
-                .map(|path| json!({"path": path, "content": "---\ntype: decision\n---\n"}))
-                .collect();
-            json!({"records": records})
-        };
-        let (text, details) = if accepted {
-            ("stored", json!({"exitCode": 0}))
-        } else {
-            (
-                "refused decisions/example.md\n  quote — the quote is not in its source",
-                json!({}),
-            )
-        };
-        let content = json!([{"type": "text", "text": text}]);
-        messages.extend([
-            json!({
-                "role": "assistant", "stopReason": "toolUse",
-                "content": [{"type": "toolCall", "id": id, "name": tool, "arguments": arguments}]
-            }),
-            json!({"type": "tool_execution_start", "toolCallId": id, "toolName": tool, "args": arguments}),
-            json!({
-                "type": "tool_execution_end", "toolCallId": id, "toolName": tool,
-                "result": {"content": content, "details": details}, "isError": !accepted
-            }),
-            json!({
-                "role": "toolResult", "toolCallId": id, "toolName": tool,
-                "content": content, "isError": !accepted
-            }),
-        ]);
+        messages.extend(record_call(
+            &format!("toolu_{index}"),
+            tool,
+            paths,
+            accepted,
+        ));
     }
     messages.push(last);
     events(&messages)
+}
+
+/// One call of record tool `tool` with id `id` that writes `paths`, or removes the first of them:
+/// the model's turn that asks for it, omp's `tool_execution_start` and `tool_execution_end`
+/// events, and the call's result. A call the server took carries, in its details, the per-record
+/// change evidence runner/ctx-record.ts returns from ctx's answer, one change for each path; one
+/// the server refused fails with its findings and carries none.
+pub(crate) fn record_call(id: &str, tool: &str, paths: &[&str], accepted: bool) -> [Value; 4] {
+    let arguments = if tool == "ctx_record_rm" {
+        json!({"path": paths.first()})
+    } else {
+        let records: Vec<Value> = paths
+            .iter()
+            .map(|path| json!({"path": path, "content": "---\ntype: decision\n---\n"}))
+            .collect();
+        json!({"records": records})
+    };
+    let (text, details) = if accepted {
+        let changes: Vec<Value> = paths
+            .iter()
+            .map(|path| json!({"path": path, "changed": true}))
+            .collect();
+        ("stored", json!({"exitCode": 0, "changes": changes}))
+    } else {
+        (
+            "refused decisions/example.md\n  quote — the quote is not in its source",
+            json!({}),
+        )
+    };
+    let content = json!([{"type": "text", "text": text}]);
+    [
+        json!({
+            "role": "assistant", "stopReason": "toolUse",
+            "content": [{"type": "toolCall", "id": id, "name": tool, "arguments": arguments}]
+        }),
+        json!({"type": "tool_execution_start", "toolCallId": id, "toolName": tool, "args": arguments}),
+        json!({
+            "type": "tool_execution_end", "toolCallId": id, "toolName": tool,
+            "result": {"content": content, "details": details}, "isError": !accepted
+        }),
+        json!({
+            "role": "toolResult", "toolCallId": id, "toolName": tool,
+            "content": content, "isError": !accepted
+        }),
+    ]
 }
 
 fn ensure_succeeded(verdict: &Verdict, what: &str) -> Result<()> {
@@ -1542,7 +1574,7 @@ fn a_terminated_session_fails_the_cycle_with_its_status() -> Result<()> {
 /// the failed cycle of 2026-11-03 ended on one) and, when the provider answered with one, the HTTP
 /// status. The error's prose holds `SECRET`, which stands for what a provider or gateway may say
 /// and the runner must never repeat.
-fn model_error(status: Option<u16>) -> Value {
+pub(crate) fn model_error(status: Option<u16>) -> Value {
     let mut turn = json!({
         "role": "assistant", "content": [], "stopReason": "error", "errorId": 0,
         "errorMessage": format!("{} SECRET: the gateway said something odd", status.unwrap_or(0)),

@@ -1,11 +1,13 @@
 # shellcheck shell=sh disable=SC2154
 # The ingest runner's session lifecycle, which run-cycle.sh sources from the directory lib beside
 # it after its checks: starting an omp session as the session's user, following its event stream
-# into the job log, waiting for it, judging how it ended, sealing its transcript back to root, and
-# passing a termination signal to every session still running. It reads the settings the
-# entrypoint checked (AGENT_USER, agent_group, runner_root, CTX_MODEL, CTX_DATA_DIR) and keeps the
-# sessions it started in running_sessions, running_summaries and opened_sessions. A check of this
-# file alone cannot see the entrypoint's assignments, so it leaves SC2154 out.
+# into the job log, waiting for it, judging how it ended, the jq definitions that read its
+# capture (its model's answer lines and the writes the server took), sealing its transcript back
+# to root, and passing a termination signal to every session still running. It reads the settings
+# the entrypoint checked (AGENT_USER, agent_group, runner_root, CTX_MODEL, CTX_DATA_DIR, and the
+# run's nonce and thread round for report_unbalanced_wrappers) and keeps the sessions it started
+# in running_sessions, running_summaries and opened_sessions. A check of this file alone cannot see
+# the entrypoint's assignments, so it leaves SC2154 out.
 
 # Gives transcript directory $1 back to root, closed to writes, and moves into it the capture of
 # its session's stdout that run_session left beside it, $1.events.json: omp's full event stream,
@@ -517,11 +519,58 @@ last_model_message() {
 	jq -Rnc 'reduce (inputs | fromjson? | select(.type? == "message_end" and .message.role? == "assistant") | .message) as $message (null; $message)' "$1"
 }
 
+# The jq definition of a model message's answer lines, which last_answer_line and the
+# window-result reader (ledger.sh's window_result_lines) put before their programs, so the two cut
+# a message into lines one way. answer_lines(f) is the input message's text, as
+# last_model_message prints a message, joined, cut into lines by f, each with Markdown emphasis
+# and backticks taken off both ends, with blank lines left out: f is split("\n")[] for every
+# line, or contract.jq's unwrapped_lines($nonce) to pass over the source text a session quoted.
+answer_lines_def() {
+	# The text is a jq program, whose $names are jq's, not the shell's.
+	# shellcheck disable=SC2016
+	printf '%s\n' '
+		def answer_lines(f):
+			[.content[]? | objects | select(.type == "text") | .text | strings] | join("")
+			| [f | sub("^[[:space:]*_`]+"; "") | sub("[[:space:]*_`]+$"; "") | select(length > 0)];'
+}
+
 # The last line that is not blank of the final answer in model message $1, as last_model_message
-# prints one, with Markdown emphasis and backticks taken off both ends.
+# prints one, with Markdown emphasis and backticks taken off both ends (answer_lines_def).
 last_answer_line() {
-	printf '%s' "$1" | jq -r '[.content[]? | select(.type? == "text") | .text] | join("")' |
-		sed -e 's/^[[:space:]*_`]*//' -e 's/[[:space:]*_`]*$//' -e '/^$/d' | tail -n 1
+	printf '%s' "$1" | jq -r "$(answer_lines_def)"' answer_lines(split("\n")[]) | last // empty'
+}
+
+# The jq definition of the writes the server took, which the window-result reader (ledger.sh's
+# window_result_lines) and thread mode's record_changes put before their programs:
+# accepted_changes is, for one event of the capture, each change of a ctx_record_put or
+# ctx_record_rm call that is not an error, as runner/ctx-record.ts returns ctx's answer in
+# details.changes: {path, changed}, with a string path and a boolean changed, the shape of the
+# server's answer, so an entry of another shape is no evidence. changed is false for a write whose
+# record already held its text, which the server still took. omp writes these events from the
+# tool's result, so the model cannot write one, and a call its time limit aborted is an error with
+# no change evidence.
+accepted_changes_def() {
+	printf '%s\n' '
+		def accepted_changes:
+			select(.type == "tool_execution_end" and (.toolName | IN("ctx_record_put", "ctx_record_rm"))
+				and .isError == false)
+			| .result | objects | .details | objects | .changes | arrays | .[] | objects
+			| select((.path | type) == "string" and (.changed | type) == "boolean");'
+}
+
+# Logs one line for each model message in the capture of session $1 whose source-text wrappers
+# with the run's nonce do not balance (contract.jq's source_wrappers): the result-line readers read
+# every line such a message has outside a closed wrapper, so a session that broke its wrapper shows
+# here, not as a line hidden or read. In thread mode the line names its round.
+report_unbalanced_wrappers() {
+	jq -Rnr -L "$runner_lib" --arg nonce "$nonce" '
+		include "contract";
+		inputs | fromjson? | select(.type=="message_end" and .message.role=="assistant") |
+		[.message.content[]? | select(.type=="text") | .text | strings] | join("\n") |
+		source_wrappers($nonce).unmatched | select(. > 0)' "$1.events.json" |
+		while IFS= read -r unbalanced_tags; do
+			echo "run-cycle: ${round:+round $round: }${1##*/}: a message's source-text wrapper tags do not balance ($unbalanced_tags tag(s) unmatched); only a closed wrapper hides its lines" >&2
+		done
 }
 
 # How session $1 ended, as one line of JSON on standard output, {"status": <n>, "stop": <word>,

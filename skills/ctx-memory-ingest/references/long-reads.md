@@ -32,13 +32,14 @@ name it in your report, as the message case below says.
 `minutes_left` is how many minutes are left before your time limit stops this session,
 read as the part is returned. `stop_at_minutes` is how many a session of your kind needs
 after its last read to write its records and finish. A session stopped at its limit ends
-without its result line, and then none of its dispositions is recorded, those of the other
-messages too. Whenever a part, one you read again included, says `minutes_left` under
-`stop_at_minutes`, stop work on that message: give it no disposition unless you have read
-every part of one answer (one sha256) and written all its records, name it in your report,
-and end with your result line. Parts of two answers do not make one: parts 1 and 2 of one
-sha256 and part 3 of another leave the message unread. When `minutes_left` is null, no end
-time was given; read on.
+without its result line: a thread worker's dispositions are then none of them recorded, those
+of the other messages too, and a windows-mode session keeps only the `window-result` lines it
+wrote before the limit (`windows.md`, step 10). Whenever a part, one you read again included,
+says `minutes_left` under `stop_at_minutes`, stop work on that message: give it no disposition
+unless you have read every part of one answer (one sha256) and written all its records, name it
+in your report, and end with your result line. Parts of two answers do not make one: parts 1
+and 2 of one sha256 and part 3 of another leave the message unread. When `minutes_left` is
+null, no end time was given; read on.
 
 The tool checks the clock too: a part you ask for, part 1, a later part or one you read
 again, when fewer minutes are left than `stop_at_minutes`, is refused with "<m> minutes
