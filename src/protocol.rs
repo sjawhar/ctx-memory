@@ -70,6 +70,11 @@ pub const CHANGED_SINCE: u32 = 3;
 /// `dossier --named` only to a server of this protocol or later.
 pub const NAMED_SINCE: u32 = 4;
 
+/// The oldest server protocol that takes `ctx open --kind`. An older server refuses the flag as
+/// an argument it does not know, as it refuses `--named`, so a client sends `open --kind` only to
+/// a server of this protocol or later.
+pub const OPEN_KIND_SINCE: u32 = 4;
+
 /// The `expect_sha256` of a writer that found no record at the path: the put creates it, and is
 /// stale if a record is there.
 pub const ABSENT: &str = "absent";

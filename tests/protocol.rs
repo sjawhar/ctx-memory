@@ -10,8 +10,8 @@ use ctx_memory::protocol::{
     Draft, Finding, MarkerRequest, MarkerResponse, PageRequest, PageResponse, PutBatchRequest,
     PutRequest, RecordFile, Refused, Stale, CHANGED_SINCE, CHANGE_ROUTE, COMMAND_ROUTE,
     DEADLINE_HEADER, DELETE_ROUTE, GUARDED_SINCE, HEALTH_ROUTE, MARKER_ROUTE, NAMED_SINCE,
-    PAGED_SINCE, PAGE_ROUTE, PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, READY_ROUTE, STALE_RECORD,
-    VERSION, VERSION_HEADER,
+    OPEN_KIND_SINCE, PAGED_SINCE, PAGE_ROUTE, PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE,
+    READY_ROUTE, STALE_RECORD, VERSION, VERSION_HEADER,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -80,13 +80,15 @@ fn the_protocol_version_and_where_it_travels_are_pinned() {
 /// protocol 2 or later, since an older one would write the record without checking it. Protocol
 /// 3 adds one change, `/v1/records/change`, which a client sends only to a server of protocol 3
 /// or later, since an older one has no such route. Protocol 4 adds `ctx dossier --named` and
-/// `ctx open --kind meeting`, flags a server of protocol 3 refuses.
+/// `ctx open --kind meeting`, flags a server of protocol 3 refuses, so a client sends each only
+/// to a server of protocol 4 or later.
 #[test]
 fn the_protocol_is_4_since_dossier_named() {
     assert_eq!(VERSION, 4);
     assert_eq!(GUARDED_SINCE, 2);
     assert_eq!(CHANGED_SINCE, 3);
     assert_eq!(NAMED_SINCE, 4);
+    assert_eq!(OPEN_KIND_SINCE, 4);
     assert_eq!(CHANGE_ROUTE, "/v1/records/change");
     assert_eq!(DEADLINE_HEADER, "X-Ctx-Deadline-Ms");
 }

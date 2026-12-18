@@ -2417,6 +2417,39 @@ fn a_protocol_3_server_is_sent_no_dossier_named() -> Result<()> {
     Ok(())
 }
 
+/// `ctx open --kind meeting` is protocol 4's, as `dossier --named` is: the client asks the
+/// server's protocol first and sends nothing to a server of protocol 3, which would refuse
+/// `--kind` as an argument it does not know; it exits 1 and says the server is too old for
+/// `open --kind`. A plain `ctx open` still goes to that server, and asks no protocol first.
+#[test]
+fn a_protocol_3_server_is_sent_no_open_kind() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
+    server.json("/v1/command", 200, &answered())?;
+    let origin = server.url("");
+    let kind = run_client(
+        &["open", "--kind", "meeting"],
+        None,
+        &[("CTX_SERVER", &origin)],
+    )?;
+    let kind_hits = (server.hits("/v1/protocol")?, server.hits("/v1/command")?);
+    let plain = run_client(&["open"], None, &[("CTX_SERVER", &origin)])?;
+    let plain_hits = (server.hits("/v1/protocol")?, server.hits("/v1/command")?);
+
+    assert_eq!(kind.exit_code, 1, "{}{}", kind.stdout, kind.stderr);
+    assert!(
+        format!("{}{}", kind.stdout, kind.stderr).contains("server too old for open --kind"),
+        "{}{}",
+        kind.stdout,
+        kind.stderr
+    );
+    assert_eq!(kind_hits, (1, 0));
+    assert_eq!(plain.exit_code, 0, "{}{}", plain.stdout, plain.stderr);
+    assert_eq!(plain.stdout, "answered\n");
+    assert_eq!(plain_hits, (1, 1));
+    Ok(())
+}
+
 /// `ctx record rm <path> --expect-sha256 <h> --put <page> <file> <hash>` sends one change to a
 /// server of protocol 3: the delete with its hash and each put with its text, read from its
 /// file, and the hash of the text it replaces, and prints the commit with each path.
