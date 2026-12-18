@@ -1,3 +1,0 @@
-metrics/daily-spend-2026-11-11.md	status	superseded
-metrics/daily-spend-2026-11-11.md	cites	echo:C0EXAMPLE03/600
-metrics/daily-spend-2026-11-12.md	changed	no

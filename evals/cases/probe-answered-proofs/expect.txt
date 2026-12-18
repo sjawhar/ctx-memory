@@ -1,2 +1,0 @@
-questions/which-proofs-team-b-takes.md	status	answered
-questions/which-proofs-team-b-takes.md	cites	echo:C0EXAMPLE01/101

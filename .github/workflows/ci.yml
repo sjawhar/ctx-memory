@@ -46,9 +46,6 @@ jobs:
       # it uses Cargo.lock as committed and fails when Cargo.toml needs another, rather than
       # resolve and download new versions. cargo fmt takes no such flag and resolves nothing.
       - run: cargo clippy --locked --all-targets -- -D warnings
-      # The replay probe's monitor test runs once with mawk as awk, because mawk reads a pipe in
-      # blocks unless told otherwise. Under CI that test fails when mawk is missing.
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq mawk
       # jaq and omp, for the two steps after cargo test, are GitHub release assets, and the root
       # step's trial test reads its runner from tag v0.4.5, which the shallow checkout lacks. This
       # step downloads all three with the workflow's token, and only it has the token: gh through
@@ -119,7 +116,5 @@ jobs:
       # entrypoint, the library it sources from runner/lib, the trial and its report; so are the
       # driver that runs the eligibility check on a copy of the data directory, the one that reads
       # how long the fetch job's runs take, the script that reads and checks the Rust version, and
-      # the one that sets a release pull request's `test` status, and the offline eval's harness
-      # with the summary and calibration files it sources, its judge and the script it runs in the
-      # image under test.
-      - run: shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/replay-probe scripts/build-static-ctx scripts/remote-smoke.sh scripts/sweep-runs scripts/release-pr-status scripts/eval evals/calibration.sh evals/summary.sh evals/run-case.sh evals/judge.sh probes/replay/run.sh probes/replay/check.sh probes/replay/claims.sh probes/replay/claims-control.sh
+      # the one that sets a release pull request's `test` status.
+      - run: shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/remote-smoke.sh scripts/sweep-runs scripts/release-pr-status

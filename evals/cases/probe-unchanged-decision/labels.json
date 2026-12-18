@@ -1,8 +1,0 @@
-{
-  "source": "the replay probe (probes/replay, sjawhar/ctx-memory dddeb6f): expect.txt and threads.txt",
-  "labeller": "the replay probe's expect.txt, converted line for line",
-  "case": "probe-unchanged-decision",
-  "note": "a thread that only restates a decision changes nothing",
-  "split": "public",
-  "unit": "probe"
-}

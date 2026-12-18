@@ -44,11 +44,10 @@ window_date() {
 }
 
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-# The trial's own copy of the runner library files it reads (contract.jq, sessions.sh, reads.jq,
-# trial-reads.sh, trial-reviews.sh): in the probe image /usr/local/lib/ctx-trial, beside a
-# released runner whose own library may be older or lack them; in a checkout, runner/lib.
+# The runner library files the trial reads (contract.jq, sessions.sh, reads.jq, trial-reads.sh,
+# trial-reviews.sh), in lib beside this script: runner/lib in a checkout, and the release's own
+# library beside the trial in an image that installs it.
 trial_lib="$script_dir/lib"
-[ ! -d "$script_dir/../lib/ctx-trial" ] || trial_lib="$(CDPATH='' cd -- "$script_dir/../lib/ctx-trial" && pwd)"
 # The runner's error classes (error_class_def), so a rate limit counts here as the runner counts it.
 # shellcheck source=lib/sessions.sh
 . "$trial_lib/sessions.sh"
