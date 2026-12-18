@@ -71,11 +71,13 @@ check_session_marker() {
 # false>}. A message's lines are read as last_answer_line reads them (answer_lines_def), but only
 # those outside every closed source-text wrapper with nonce $3 (contract.jq's unwrapped_lines):
 # a line inside one is text the session quoted from a message, never its own report. "saved"
-# lists, sorted, each path a write the server took (accepted_changes_def) named after the previous
-# message that held such a line and before this message ended, so a line counts only the writes
-# made since the session's last report, not a record it wrote for an earlier window. "final" is
-# true only for the last line of the last message of a session that finished, when that line is
-# the message's last.
+# lists, sorted, each path a write the server took (accepted_changes_def) named after the session's
+# previous such line and before this one: for the first such line of a message, the writes that
+# returned after the previous message that held one and before this message ended; for a later
+# line of the same message, none, since no write returns between two lines of one message. So a
+# line counts only the writes made since the session's last report, not a record it wrote for an
+# earlier window. "final" is true only for the last line of the last message of a session that
+# finished, when that line is the message's last.
 window_result_lines() {
 	jq -Rnc -L "$runner_lib" --arg stop "$2" --arg nonce "$3" 'include "contract";'"$(answer_lines_def)""$(accepted_changes_def)"'
 		reduce (inputs | fromjson? | objects) as $event ({saved: {}, messages: []};
@@ -92,8 +94,8 @@ window_result_lines() {
 			else . end)
 		| .messages | (length - 1) as $last
 		| to_entries[] | .key as $index | .value as $message
-		| $message.found[]
-		| {text: (.value | ltrimstr("window-result ")), saved: $message.saved,
+		| $message.found | to_entries[] | .key as $nth | .value
+		| {text: (.value | ltrimstr("window-result ")), saved: (if $nth == 0 then $message.saved else [] end),
 			final: ($stop == "finished" and $index == $last and $message.closing and .key == $message.last)}' "$1"
 }
 

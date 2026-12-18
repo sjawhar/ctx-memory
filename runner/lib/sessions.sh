@@ -519,8 +519,9 @@ last_model_message() {
 	jq -Rnc 'reduce (inputs | fromjson? | select(.type? == "message_end" and .message.role? == "assistant") | .message) as $message (null; $message)' "$1"
 }
 
-# The jq definition every reader of a model message's answer lines puts before its own program,
-# so they cut a message into lines one way. answer_lines(f) is the input message's text, as
+# The jq definition of a model message's answer lines, which last_answer_line and the
+# window-result reader (ledger.sh's window_result_lines) put before their programs, so the two cut
+# a message into lines one way. answer_lines(f) is the input message's text, as
 # last_model_message prints a message, joined, cut into lines by f, each with Markdown emphasis
 # and backticks taken off both ends, with blank lines left out: f is split("\n")[] for every
 # line, or contract.jq's unwrapped_lines($nonce) to pass over the source text a session quoted.
@@ -539,14 +540,15 @@ last_answer_line() {
 	printf '%s' "$1" | jq -r "$(answer_lines_def)"' answer_lines(split("\n")[]) | last // empty'
 }
 
-# The jq definition of the writes the server took, which every reader of a session's capture
-# puts before its own program: accepted_changes is, for one event of the capture, each change of
-# a ctx_record_put or ctx_record_rm call that is not an error, as runner/ctx-record.ts returns
-# ctx's answer in details.changes: {path, changed}, with a string path and a boolean changed,
-# the shape of the server's answer, so an entry of another shape is no evidence. changed is false
-# for a write whose record already held its text, which the server still took. omp writes these
-# events from the tool's result, so the model cannot write one, and a call its time limit aborted
-# is an error with no change evidence.
+# The jq definition of the writes the server took, which the window-result reader (ledger.sh's
+# window_result_lines) and thread mode's record_changes put before their programs:
+# accepted_changes is, for one event of the capture, each change of a ctx_record_put or
+# ctx_record_rm call that is not an error, as runner/ctx-record.ts returns ctx's answer in
+# details.changes: {path, changed}, with a string path and a boolean changed, the shape of the
+# server's answer, so an entry of another shape is no evidence. changed is false for a write whose
+# record already held its text, which the server still took. omp writes these events from the
+# tool's result, so the model cannot write one, and a call its time limit aborted is an error with
+# no change evidence.
 accepted_changes_def() {
 	printf '%s\n' '
 		def accepted_changes:

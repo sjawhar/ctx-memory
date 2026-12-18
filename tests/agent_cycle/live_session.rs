@@ -1268,8 +1268,9 @@ fn read_result_lines(events: &str) -> Result<Vec<Value>> {
 /// is one message whose line the runner reads; the writes the server took since the previous line
 /// (runner/ctx-record.ts's change evidence, a write that changed nothing among them) are the
 /// records the line may count, and neither a write the tool refused nor the write that the same
-/// turn asks for is among them. The final answer's lines are read too, its last one as the final
-/// one, and a line it quotes inside a source-text wrapper is not. No model is called.
+/// turn asks for is among them. The final answer's lines are read too: its first takes the writes
+/// since the previous message, its later ones none, its last is the final one, and a line it quotes
+/// inside a source-text wrapper is not read. No model is called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_live_sessions_result_lines_carry_the_writes_since_the_previous_line() -> Result<()> {
@@ -1330,7 +1331,7 @@ fn a_live_sessions_result_lines_carry_the_writes_since_the_previous_line() -> Re
         [
             json!({"text": early, "saved": ["decisions/probe.md"], "final": false}),
             json!({"text": early, "saved": since, "final": false}),
-            json!({"text": last, "saved": since, "final": true}),
+            json!({"text": last, "saved": [], "final": true}),
         ]
     );
     Ok(())

@@ -478,6 +478,45 @@ fn a_line_counts_only_the_writes_that_returned_since_the_previous_line() -> Resu
     Ok(())
 }
 
+/// The writes since the previous line count for one line only: when one message holds two lines,
+/// the first counts the writes that returned before the message, and the second counts none, as no
+/// write can return between two lines of one message. A second line that names the record the
+/// first window wrote leaves its window waiting, and the first window is kept.
+#[test]
+fn a_second_line_in_one_message_counts_no_write() -> Result<()> {
+    let pending = pending_answer(&[(W1, 1), (W2, 1)]);
+    let first = result_for(
+        W1,
+        json!([{"record": "decisions/a.md", "pointers": [listed_pointer(W1, 1)]}]),
+    );
+    let second = second_line_naming_the_first_record();
+    let verdict = after(
+        &[
+            Step::Put(&["decisions/a.md"], true),
+            Step::Text(format!(
+                "Both windows are done.\n\nwindow-result {first}\nwindow-result {second}"
+            )),
+        ],
+        End::CutInATool,
+        &Around {
+            pending: &[&pending],
+            records: RECORDS,
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        ledger_pointers(&verdict, W1)? == [listed_pointer(W1, 1)]
+            && !verdict.ledger.contains_key(W2)
+            && verdict.moves == [format!("marker advance {W1} (ledger 1)")]
+            && verdict.lines_saying(&waiting_line(W2, 1, 1)).len() == 1,
+        "the second line of one message counted the write the first line counted: {:?} {:?} {}",
+        verdict.ledger,
+        verdict.moves,
+        verdict.stderr
+    );
+    Ok(())
+}
+
 /// In a session that finished, an early line whose record was written for another window does not
 /// beat the final answer: the second window's early line names the first window's record with no
 /// write of its own, and the final answer names the record that holds the message. The final
