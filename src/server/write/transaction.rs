@@ -142,7 +142,7 @@ pub(super) fn apply(
         let tainted = shared.tainted();
         shared.untaint();
         if discarded || tainted {
-            *tree = Context::open(&root)?;
+            tree.replace(Context::open(&root)?);
         }
     } else {
         // In a tree somebody works in, what the remote does not have is theirs. A failed write
@@ -161,7 +161,7 @@ pub(super) fn apply(
         // What a failed rollback left is gone with the rest, so the tree may be read again.
         if shared.tainted() {
             shared.untaint();
-            *tree = Context::open(&root)?;
+            tree.replace(Context::open(&root)?);
         }
     }
     // Nothing has been written yet, so a failed pull needs no undoing.
@@ -191,7 +191,7 @@ pub(super) fn apply(
         // published and may have been refused, and reading it back would serve it. The mark
         // keeps the follow loop and panic recovery from reading it back too.
         match repo.reset_to(&before) {
-            Ok(()) => *tree = Context::open(&root)?,
+            Ok(()) => tree.replace(Context::open(&root)?),
             Err(error) => {
                 shared.taint();
                 eprintln!(
@@ -369,7 +369,7 @@ fn stale_upstream(
         return Ok(None);
     }
     repo.reset_to(upstream)?;
-    *tree = Context::open(root)?;
+    tree.replace(Context::open(root)?);
     Ok(Some(Applied::Stale(changed)))
 }
 
@@ -477,7 +477,7 @@ fn attempt(
     // is written.
     let refused = refused_before_writing(repo, root, edits, &paths)?;
     if !refused.is_empty() {
-        *tree = Context::open(root)?;
+        tree.replace(Context::open(root)?);
         return Ok(Applied::Refused(refused));
     }
     let held = read_held(&absolutes)?;
@@ -487,7 +487,7 @@ fn attempt(
     // than this one is stale. The tree served is read again, so the writer reads it anew.
     let stale = stale_paths(edits, &held);
     if !stale.is_empty() {
-        *tree = Context::open(root)?;
+        tree.replace(Context::open(root)?);
         return Ok(Applied::Stale(stale));
     }
     let report_base_error = |error: &anyhow::Error| {
@@ -518,7 +518,7 @@ fn attempt(
     if !checked.findings.is_empty() {
         repo.reset_to(before)?;
         if !base_unreadable {
-            *tree = Context::open(root)?;
+            tree.replace(Context::open(root)?);
         }
         return Ok(Applied::Refused(checked.findings));
     }
@@ -527,7 +527,7 @@ fn attempt(
     // lost, or was "unknown" — has nothing to commit: its records are already published, in
     // the commit the clone is on.
     if repo.uncommitted()?.is_empty() {
-        *tree = candidate;
+        tree.replace(candidate);
         return Ok(Applied::Committed(Committed {
             commit: before.to_owned(),
             changes: sent_again_changes(edits, &held),
@@ -573,7 +573,7 @@ fn attempt(
                 "the write was rebased onto a newer main and conflicted ({why}): {error:#}"
             );
             repo.reset_to(before)?;
-            *tree = Context::open(root)?;
+            tree.replace(Context::open(root)?);
             return Ok(Applied::Conflict(why));
         }
         if let Some(stale) = guard(tree)? {
@@ -602,7 +602,7 @@ fn attempt(
             // remote has it and tell the caller what broke.
             repo.reset_to(before)?;
             if !base_unreadable {
-                *tree = Context::open(root)?;
+                tree.replace(Context::open(root)?);
             }
             return Ok(Applied::Refused(checked.findings));
         }
@@ -614,7 +614,7 @@ fn attempt(
                 return Ok(stale);
             }
             repo.reset_to(before)?;
-            *tree = Context::open(root)?;
+            tree.replace(Context::open(root)?);
             return Ok(Applied::Conflict(why));
         }
     }
@@ -622,7 +622,7 @@ fn attempt(
     // the files it names, and the clone held nothing else the remote lacks. Its findings match
     // a disk load while the ignore rules outside that commit remain unchanged.
     remember_structure(&shared.findings_cache, &commit, candidate_structure);
-    *tree = candidate;
+    tree.replace(candidate);
     Ok(Applied::Committed(Committed {
         commit,
         changes: record_content_changes(edits, &diff),

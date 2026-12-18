@@ -6,10 +6,11 @@
 //! breaks a tie, keeping a direct source ahead of a summary. A compound name a record writes
 //! with a hyphen or a dot is also found by its joined form, and the other way round (`joined`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context as _, Result};
+use anyhow::{bail, Context as _, Result};
 use rusqlite::Connection;
 use serde_json::Value;
 
@@ -213,6 +214,12 @@ pub struct Index {
     meaning: Option<Meaning>,
     /// Set when meaning search was asked for but is unavailable, so a result is text alone.
     notice: Option<String>,
+    /// The row of each document in the full-text table, by the document's position in the tree
+    /// this index answers for. A row keeps its id while the tree is reloaded around it
+    /// ([`Index::carry`]); its position is read here, never stored in the row.
+    rows: Vec<i64>,
+    /// The position of each row's document: `rows` read the other way.
+    row_positions: HashMap<i64, usize>,
 }
 
 /// The record vectors one index holds, and the embedder it asks for a query's vector.
@@ -249,48 +256,22 @@ impl Index {
             .execute_batch(
                 "CREATE VIRTUAL TABLE documents USING fts5(
                      title, quote, statement, aliases, attributes, body,
-                     path UNINDEXED, tier UNINDEXED, position UNINDEXED,
+                     path UNINDEXED, tier UNINDEXED,
                      tokenize = 'unicode61'
                  );",
             )
             .context("creating the search index")?;
+        let mut joins = Joins::default();
+        let mut rows = Vec::with_capacity(tree.docs.len());
         let transaction = connection
             .transaction()
             .context("indexing the tree in one transaction")?;
-        let mut joins = Joins::default();
-        {
-            let mut insert = transaction
-                .prepare(
-                    "INSERT INTO documents
-                         (title, quote, statement, aliases, attributes, body, path, tier,
-                          position)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                )
-                .context("preparing the index insert")?;
-            for (position, doc) in tree.docs.iter().enumerate() {
-                let fields = fields(doc);
-                for text in fields.texts() {
-                    joins.add(text);
-                }
-                let path = doc.rel.to_string_lossy();
-                let tier = doc
-                    .front
-                    .best_tier()
-                    .map_or(UNTIERED, |tier| i64::from(tier.number()));
-                insert
-                    .execute(rusqlite::params![
-                        fields.title,
-                        fields.quote,
-                        fields.statement,
-                        fields.aliases,
-                        fields.attributes,
-                        fields.body,
-                        path,
-                        tier,
-                        i64::try_from(position).unwrap_or(i64::MAX),
-                    ])
-                    .with_context(|| format!("indexing {path}"))?;
-            }
+        for (position, doc) in tree.docs.iter().enumerate() {
+            let row = i64::try_from(position)
+                .unwrap_or(i64::MAX)
+                .saturating_add(1);
+            insert_doc(&transaction, &mut joins, row, doc)?;
+            rows.push(row);
         }
         transaction
             .commit()
@@ -313,7 +294,100 @@ impl Index {
             joins,
             meaning,
             notice,
+            row_positions: positions_of(&rows),
+            rows,
         })
+    }
+
+    /// This index, built for `old`, brought to `new`, the tree a write or a pull loaded in its
+    /// place: each document whose file changed, went or came is taken out, indexed and embedded
+    /// again, and every other one keeps its row and its vector. It answers every query as
+    /// [`Index::build`] of `new` would (`a_carried_index_answers_as_a_rebuilt_one`), at the cost
+    /// of the changed documents alone, where a build reads and embeds every one.
+    ///
+    /// `old` must be the tree this index was built for, as [`crate::context::Context::replace`]
+    /// passes it: the index keeps no copy of that tree's text, so only a tree with another number
+    /// of documents is told apart from it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `old` holds another number of documents than this index, when the
+    /// index holds no vectors because meaning search failed as it was built (so a build tries
+    /// again), or when a changed document cannot be indexed or embedded. The index is then gone,
+    /// and the next search builds one.
+    pub fn carry(mut self, old: &Tree, new: &Tree) -> Result<Self> {
+        if self.rows.len() != old.docs.len() {
+            bail!(
+                "the index holds {} documents and the tree it was built for {}",
+                self.rows.len(),
+                old.docs.len()
+            );
+        }
+        if let Some(notice) = &self.notice {
+            bail!("the index was built without its vectors ({notice})");
+        }
+        let old_positions: HashMap<&Path, usize> = old
+            .docs
+            .iter()
+            .enumerate()
+            .map(|(position, doc)| (doc.rel.as_path(), position))
+            .collect();
+        let mut unchanged = vec![false; old.docs.len()];
+        let from_old: Vec<Option<usize>> = new
+            .docs
+            .iter()
+            .map(|doc| {
+                let position = *old_positions.get(doc.rel.as_path())?;
+                let same = old.docs.get(position)?.raw == doc.raw;
+                if same {
+                    if let Some(slot) = unchanged.get_mut(position) {
+                        *slot = true;
+                    }
+                }
+                same.then_some(position)
+            })
+            .collect();
+
+        let mut next_row = self
+            .rows
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut rows = Vec::with_capacity(new.docs.len());
+        let transaction = self
+            .connection
+            .transaction()
+            .context("updating the search index in one transaction")?;
+        for ((doc, row), kept) in old.docs.iter().zip(&self.rows).zip(&unchanged) {
+            if !kept {
+                transaction
+                    .execute("DELETE FROM documents WHERE rowid = ?1", [row])
+                    .with_context(|| format!("taking {} out of the index", doc.rel.display()))?;
+                for text in fields(doc).texts() {
+                    self.joins.remove(text);
+                }
+            }
+        }
+        for (doc, from) in new.docs.iter().zip(&from_old) {
+            if let Some(row) = from.and_then(|position| self.rows.get(position)) {
+                rows.push(*row);
+            } else {
+                insert_doc(&transaction, &mut self.joins, next_row, doc)?;
+                rows.push(next_row);
+                next_row = next_row.saturating_add(1);
+            }
+        }
+        transaction
+            .commit()
+            .context("committing the search index")?;
+        if let Some(meaning) = self.meaning.take() {
+            self.meaning = Some(meaning.carry(new, &from_old)?);
+        }
+        self.row_positions = positions_of(&rows);
+        self.rows = rows;
+        Ok(self)
     }
 
     /// Returns the documents that match `query`, best match first.
@@ -358,7 +432,8 @@ impl Index {
         })
     }
 
-    /// The text matches for `query`, ranked by BM25 then tier, every match returned.
+    /// The text matches for `query`, ranked by BM25, then tier, then position in the tree, every
+    /// match returned. The position breaks a tie the same way however the rows were added.
     fn lexical(&self, query: &str) -> Result<Vec<Hit>> {
         let Some(match_query) = match_query(query, &self.joins) else {
             return Ok(Vec::new());
@@ -366,33 +441,146 @@ impl Index {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT path,
+                "SELECT rowid AS row,
+                        path,
                         CAST(tier AS INTEGER) AS tier_number,
-                        CAST(position AS INTEGER) AS doc_position,
                         bm25(documents, 4.0, 4.0, 3.0, 2.0, 2.0, 1.0) AS score,
                         snippet(documents, -1, '', '', '…', 12) AS snippet
                  FROM documents
-                 WHERE documents MATCH ?1
-                 ORDER BY score, tier_number",
+                 WHERE documents MATCH ?1",
             )
             .context("preparing the search query")?;
-        let hits = statement
+        let mut hits = statement
             .query_map(rusqlite::params![match_query], |row| {
                 let tier: i64 = row.get("tier_number")?;
-                let position: i64 = row.get("doc_position")?;
-                Ok(Hit {
-                    position: usize::try_from(position).unwrap_or(usize::MAX),
-                    path: row.get("path")?,
-                    score: row.get("score")?,
-                    tier: u8::try_from(tier).ok().filter(|tier| *tier < 5),
-                    snippet: row.get("snippet")?,
-                    by_meaning: false,
-                })
+                let row_id: i64 = row.get("row")?;
+                Ok((
+                    tier,
+                    row_id,
+                    Hit {
+                        position: usize::MAX,
+                        path: row.get("path")?,
+                        score: row.get("score")?,
+                        tier: u8::try_from(tier).ok().filter(|tier| *tier < 5),
+                        snippet: row.get("snippet")?,
+                        by_meaning: false,
+                    },
+                ))
             })
             .context("running the search query")?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .context("reading search results")?;
-        Ok(hits)
+            .context("reading search results")?
+            .into_iter()
+            .map(|(tier, row, mut hit)| {
+                hit.position = *self
+                    .row_positions
+                    .get(&row)
+                    .with_context(|| format!("search row {row} names no document"))?;
+                Ok((tier, hit))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        hits.sort_by(|(left_tier, left), (right_tier, right)| {
+            left.score
+                .total_cmp(&right.score)
+                .then(left_tier.cmp(right_tier))
+                .then(left.position.cmp(&right.position))
+        });
+        Ok(hits.into_iter().map(|(_, hit)| hit).collect())
+    }
+}
+
+impl Meaning {
+    /// These vectors, brought to `new`: `from_old` names, for each of its documents, the
+    /// position of the same unchanged document in the tree these vectors were made for, whose
+    /// vector moves to it; every other document is embedded.
+    fn carry(self, new: &Tree, from_old: &[Option<usize>]) -> Result<Self> {
+        let texts = new
+            .docs
+            .iter()
+            .zip(from_old)
+            .filter(|(_, from)| from.is_none())
+            .map(|(doc, _)| document_text(doc))
+            .collect::<Vec<_>>();
+        let refs = texts.iter().map(String::as_str).collect::<Vec<_>>();
+        // Only an unchanged document's vector is kept; the others are let go before any is
+        // embedded, so the vectors held at once are never more than the new tree's.
+        let reused: HashSet<usize> = from_old.iter().flatten().copied().collect();
+        let mut kept: Vec<Option<Vec<f32>>> = self
+            .records
+            .into_iter()
+            .enumerate()
+            .map(|(position, record)| reused.contains(&position).then_some(record.vector))
+            .collect();
+        let mut fresh = self
+            .embedder
+            .embed(&refs)
+            .context("embedding the documents the reload changed")?
+            .into_iter();
+        let mut records = Vec::with_capacity(new.docs.len());
+        for (position, (doc, from)) in new.docs.iter().zip(from_old).enumerate() {
+            let vector = match from {
+                Some(old_position) => kept.get_mut(*old_position).and_then(Option::take),
+                None => fresh.next(),
+            }
+            .with_context(|| format!("no vector for {}", doc.rel.display()))?;
+            records.push(vectored(position, doc, vector));
+        }
+        Ok(Self {
+            embedder: self.embedder,
+            records,
+        })
+    }
+}
+
+/// Puts one document in the full-text table as row `row`, and keeps its compound names.
+fn insert_doc(connection: &Connection, joins: &mut Joins, row: i64, doc: &Doc) -> Result<()> {
+    let fields = fields(doc);
+    for text in fields.texts() {
+        joins.add(text);
+    }
+    let path = doc.rel.to_string_lossy();
+    let tier = doc
+        .front
+        .best_tier()
+        .map_or(UNTIERED, |tier| i64::from(tier.number()));
+    connection
+        .prepare_cached(
+            "INSERT INTO documents
+                 (rowid, title, quote, statement, aliases, attributes, body, path, tier)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .context("preparing the index insert")?
+        .execute(rusqlite::params![
+            row,
+            fields.title,
+            fields.quote,
+            fields.statement,
+            fields.aliases,
+            fields.attributes,
+            fields.body,
+            path,
+            tier,
+        ])
+        .with_context(|| format!("indexing {path}"))?;
+    Ok(())
+}
+
+/// Each row's position, from the rows listed by position.
+fn positions_of(rows: &[i64]) -> HashMap<i64, usize> {
+    rows.iter()
+        .enumerate()
+        .map(|(position, row)| (*row, position))
+        .collect()
+}
+
+/// What a meaning hit needs of the document at `position`, beside its vector.
+fn vectored(position: usize, doc: &Doc, vector: Vec<f32>) -> Vectored {
+    Vectored {
+        position,
+        path: doc.rel.to_string_lossy().into_owned(),
+        tier: doc.front.best_tier().map(Tier::number),
+        preview: preview(doc),
+        vector,
     }
 }
 
@@ -413,13 +601,7 @@ fn embed_records(tree: &Tree, embedder: &dyn Embed) -> Result<Vec<Vectored>> {
         .iter()
         .enumerate()
         .zip(vectors)
-        .map(|((position, doc), vector)| Vectored {
-            position,
-            path: doc.rel.to_string_lossy().into_owned(),
-            tier: doc.front.best_tier().map(Tier::number),
-            preview: preview(doc),
-            vector,
-        })
+        .map(|((position, doc), vector)| vectored(position, doc, vector))
         .collect())
 }
 
@@ -555,5 +737,200 @@ mod tests {
     #[test]
     fn punctuation_only_queries_match_nothing() {
         assert_eq!(query("  -- ").as_deref(), None);
+    }
+
+    mod carry {
+        use std::path::{Path, PathBuf};
+        use std::sync::{Arc, Mutex};
+
+        use anyhow::{Context as _, Result};
+
+        use crate::config::TreeConfig;
+        use crate::embed::{Embed, Embedding};
+        use crate::index::{Hit, Index};
+        use crate::tree::Tree;
+
+        /// Points each text by the words it holds, so texts that share words mean the same thing,
+        /// and keeps every record text it is asked to embed. Queries are not kept.
+        struct Words(Mutex<Vec<String>>);
+
+        impl Words {
+            fn vector(text: &str) -> Vec<f32> {
+                let mut vector = vec![0.0_f32; 16];
+                for word in text.split(|c: char| !c.is_alphanumeric()) {
+                    let word = word.to_lowercase();
+                    if word.len() < 4 {
+                        continue;
+                    }
+                    let slot = word.bytes().fold(0_usize, |sum, byte| {
+                        sum.wrapping_mul(31).wrapping_add(usize::from(byte))
+                    }) % 16;
+                    if let Some(value) = vector.get_mut(slot) {
+                        *value += 1.0;
+                    }
+                }
+                let norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
+                if norm > 0.0 {
+                    for value in &mut vector {
+                        *value /= norm;
+                    }
+                }
+                vector
+            }
+
+            fn asked(&self) -> Vec<String> {
+                self.0.lock().map(|asked| asked.clone()).unwrap_or_default()
+            }
+        }
+
+        impl Embed for Words {
+            fn model(&self) -> &'static str {
+                "words-1"
+            }
+
+            fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+                if let Ok(mut asked) = self.0.lock() {
+                    asked.extend(texts.iter().map(|text| (*text).to_owned()));
+                }
+                Ok(texts.iter().map(|text| Self::vector(text)).collect())
+            }
+
+            fn embed_queries(&self, queries: &[&str]) -> Result<Vec<Vec<f32>>> {
+                Ok(queries.iter().map(|query| Self::vector(query)).collect())
+            }
+        }
+
+        fn root(label: &str) -> Result<PathBuf> {
+            let root = std::env::temp_dir()
+                .join(format!("ctx-index-carry-{label}-{}", std::process::id()));
+            if root.exists() {
+                std::fs::remove_dir_all(&root)?;
+            }
+            std::fs::create_dir_all(&root)?;
+            Ok(root)
+        }
+
+        fn write(root: &Path, path: &str, title: &str, body: &str) -> Result<()> {
+            let file = root.join(path);
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&file, format!("---\ntitle: {title}\n---\n{body}\n"))
+                .with_context(|| format!("writing {}", file.display()))
+        }
+
+        /// What a reader of one hit sees, with the score rounded past any float noise.
+        fn seen(hits: &[Hit]) -> Vec<(usize, String, i64, Option<u8>, String, bool)> {
+            hits.iter()
+                .map(|hit| {
+                    #[allow(clippy::cast_possible_truncation, reason = "a rounded score")]
+                    let score = (hit.score * 1e9).round() as i64;
+                    (
+                        hit.position,
+                        hit.path.clone(),
+                        score,
+                        hit.tier,
+                        hit.snippet.clone(),
+                        hit.by_meaning,
+                    )
+                })
+                .collect()
+        }
+
+        /// A write that changes one record, removes one and adds one ahead of the rest leaves an
+        /// index carried across it that answers every query as one built from the new tree
+        /// does, compound names and meaning hits included, and it embeds only the two records
+        /// the write changed.
+        #[test]
+        fn a_carried_index_answers_as_a_rebuilt_one() -> Result<()> {
+            let root = root("rebuilt")?;
+            write(
+                &root,
+                "people/ada.md",
+                "Ada Lovelace\ntier: 1",
+                "Ada runs the Blendo-Matic launch.",
+            )?;
+            write(
+                &root,
+                "projects/gateway.md",
+                "Model gateway",
+                "The gateway ships in January.",
+            )?;
+            write(
+                &root,
+                "notes/old.md",
+                "Café-Matic notes",
+                "Notes on the Café-Matic trial.",
+            )?;
+            write(
+                &root,
+                "notes/keep.md",
+                "Gateway reading",
+                "Reading about gateways, launch plans and the café matic machine.",
+            )?;
+            let words = Arc::new(Words(Mutex::new(Vec::new())));
+            let embedding = Embedding::Ready(words.clone());
+            let before = Tree::load(&root, &TreeConfig::default())?;
+            let built = Index::build(&before, &embedding)?;
+            let at_build = words.asked().len();
+
+            write(
+                &root,
+                "projects/gateway.md",
+                "Model gateway",
+                "The gateway now ships in February.",
+            )?;
+            std::fs::remove_file(root.join("notes/old.md"))?;
+            write(
+                &root,
+                "aaa/new.md",
+                "New gateway record",
+                "A Blendo-Matic gateway launch plan.",
+            )?;
+            let after = Tree::load(&root, &TreeConfig::default())?;
+            let carried = built.carry(&before, &after)?;
+            let embedded_by_carry = words.asked().split_off(at_build);
+            let rebuilt = Index::build(&after, &embedding)?;
+            std::fs::remove_dir_all(&root)?;
+
+            assert_eq!(
+                embedded_by_carry.len(),
+                2,
+                "the carry embedded {embedded_by_carry:?}"
+            );
+            for query in [
+                "gateway",
+                "February January",
+                "blendomatic",
+                "Blendo-Matic",
+                "cafematic",
+                "café matic",
+                "Ada launch",
+                "gateways reading plans",
+            ] {
+                assert_eq!(
+                    seen(&carried.search(query, 0)?.hits),
+                    seen(&rebuilt.search(query, 0)?.hits),
+                    "query {query:?}"
+                );
+            }
+            Ok(())
+        }
+
+        /// An index carried from a tree with another number of documents than it was built for
+        /// is refused, so a caller builds a fresh one instead of answering from the wrong rows.
+        #[test]
+        fn an_index_is_not_carried_from_a_tree_of_another_size() -> Result<()> {
+            let root = root("other")?;
+            write(&root, "one.md", "One", "first")?;
+            let one = Tree::load(&root, &TreeConfig::default())?;
+            write(&root, "two.md", "Two", "second")?;
+            let two = Tree::load(&root, &TreeConfig::default())?;
+            let built = Index::build(&one, &Embedding::Off)?;
+            let carried = built.carry(&two, &one);
+            std::fs::remove_dir_all(&root)?;
+            assert!(carried.is_err());
+            Ok(())
+        }
     }
 }

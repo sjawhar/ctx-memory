@@ -597,7 +597,7 @@ fn recover(context: &mut Context, shared: &Shared) -> Result<()> {
     } else if !clean_after_taint(shared, repo.as_ref())? {
         return Ok(());
     }
-    *context = Context::open(&root)?;
+    context.replace(Context::open(&root)?);
     Ok(())
 }
 
@@ -953,29 +953,43 @@ fn follow(shared: Arc<Shared>, interval: u64) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// Builds this copy's record index, and catches it up to the windows on the share.
+/// Builds this copy's record index, catches it up to the windows on the share, and then builds
+/// the search index of the tree it serves.
 ///
-/// The index is in the state directory, which a container's image does not carry, so it is
-/// replayed from every window on the share at every start. That replay is started here, as
+/// The record index is in the state directory, which a container's image does not carry, so it
+/// is replayed from every window on the share at every start. That replay is started here, as
 /// the server starts, rather than left to the first caller that needs an index or to the
-/// first follow pass, and it holds the tree for no part of itself. A request still waits for
-/// it — the index it would read is the one being built — but it waits in
-/// [`Shared::index_ready`], before it takes the tree, so the wait is the build's own and no
-/// request waits for the tree a request before it is holding only to wait for the build.
+/// first follow pass, and it holds the tree for no part of itself. The search index lives in the
+/// loaded tree, so its build holds the tree. A request still waits for both — the indexes it
+/// would read are the ones being built — but it waits in [`Shared::index_ready`], before it
+/// takes the tree, so the wait is the build's own and no request waits for the tree a request
+/// before it is holding only to wait for the build.
 ///
 /// [`Shared::index_ready`] says when the build is over, however it went: a failure is one
 /// line on standard error, and the next follow pass tries again. A tree that keeps no index —
 /// one whose `ctx.toml` names no `id` — is such a failure, and the copy serves what needs
-/// none.
+/// none. A search index that failed to build is built by the first search, as before.
 ///
 /// Which directories it reads is taken under the tree lock, as a follow pass takes them, and
-/// the lock is given back before the build itself.
+/// the lock is given back before the record index's build.
 fn warm_index(shared: Arc<Shared>) {
     tokio::spawn(async move {
         let building = Arc::clone(&shared);
         let indexed = tokio::task::spawn_blocking(move || {
-            let (data, state) = dirs_of(&*building.tree()?)?;
-            index_windows(&data, &state)
+            // The guard goes before the replay: the record index's build holds no tree.
+            let windows = building
+                .tree()
+                .and_then(|context| dirs_of(&context))
+                .and_then(|(data, state)| index_windows(&data, &state));
+            // The search index is built here too, so the first search after a start does not
+            // build it while it holds the tree. Later reloads carry it (`Context::replace`).
+            let search = building.tree().and_then(|context| {
+                context
+                    .index()
+                    .map(drop)
+                    .context("building the search index")
+            });
+            windows.and(search)
         })
         .await;
         match indexed {
@@ -1115,7 +1129,7 @@ fn follow_main(repo: Repo, tree: &mut Context, root: &Path, shared: &Shared) -> 
         return pulled;
     }
     if tainted || discarded || repo.head().ok() != before {
-        *tree = Context::open(root)?;
+        tree.replace(Context::open(root)?);
     }
     pulled
 }

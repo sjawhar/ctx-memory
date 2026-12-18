@@ -113,6 +113,31 @@ impl Context {
             .ok_or_else(|| anyhow!("index was not retained"))
     }
 
+    /// Puts `next` in this context's place, with the search index this context built brought to
+    /// `next`'s tree ([`Index::carry`]), so a write or a pull that reloads the tree leaves the next
+    /// search an index that has changed only where the tree did. Without it the next search built
+    /// the whole index again, reading every record and every cached vector, while it held the
+    /// server's tree. An index that cannot be carried is dropped, and the next search builds one.
+    pub fn replace(&mut self, next: Self) {
+        let Self {
+            tree: old_tree,
+            index,
+            ..
+        } = std::mem::replace(self, next);
+        let Some(index) = index.into_inner() else {
+            return;
+        };
+        if self.index.get().is_some() {
+            return;
+        }
+        match index.carry(&old_tree, &self.tree) {
+            Ok(index) => {
+                let _ = self.index.set(index);
+            }
+            Err(error) => eprintln!("keeping the search index across a reload: {error:#}"),
+        }
+    }
+
     /// Returns this tree's embedder for meaning search, building it on first use.
     ///
     /// Meaning search is on when `CTX_EMBED_MODEL`, `GOOGLE_CLOUD_PROJECT` and
