@@ -303,6 +303,94 @@ fn a_backfill_longer_than_the_thread_horizon_stores_each_reply_in_it() -> Result
     Ok(())
 }
 
+/// A first fetch reads a backfill longer than seven days one slice at a time. Its first slice's
+/// history read starts `thread_poll_days` before the backfill start, as a slice that starts
+/// from a cursor does, so a reply two days into the slice, to a message posted 15 days before
+/// the backfill start, is stored.
+#[test]
+fn the_first_slice_of_a_long_backfill_reads_back_its_whole_thread_horizon() -> Result<()> {
+    let end = at("2026-10-25T18:00:00Z")?;
+    for backfill_days in [20_i64, 40] {
+        let root = scratch("long-backfill-horizon")?;
+        let start = end - Duration::days(backfill_days);
+        let reply = start + Duration::days(2);
+        let mut api = FakeSlackApi::default();
+        let parent = add_thread(&mut api, start - Duration::days(15), &[reply]);
+
+        let mut request = fetch_request(&root, end, vec![CHANNEL.to_owned()], Vec::new());
+        request.backfill_hours = u32::try_from(backfill_days * 24)?;
+        let messages = fetch_messages(&request, &api)?;
+        std::fs::remove_dir_all(&root)?;
+
+        assert_eq!(
+            stored(&messages),
+            vec![(pointer(&parent), true), (pointer(&slack_ts(reply)), false)],
+            "a backfill of {backfill_days} days"
+        );
+        assert_eq!(
+            *api.history_calls.borrow(),
+            vec![(
+                CHANNEL.to_owned(),
+                start - Duration::days(30),
+                start + Duration::days(7)
+            )],
+            "a backfill of {backfill_days} days"
+        );
+    }
+    Ok(())
+}
+
+/// A store that moves to this release from one that read the history back 48 hours has a
+/// cursor C, and an index that does not follow a thread active then whose parent is 40 days
+/// before C. That parent is older than the thread horizon, so no run reads the thread, and its
+/// replies after C are lost too. Moving the channel's cursor back 20 days, as a rewind does,
+/// reads the history from 30 days before the new cursor: the thread is shown, its replies since
+/// that cursor are stored, and the index follows it from then on.
+#[test]
+fn a_thread_active_at_an_upgrade_is_read_once_the_cursor_moves_back_over_its_parent() -> Result<()>
+{
+    let root = scratch("upgrade-old-thread")?;
+    let c = at("2026-10-25T18:00:00Z")?;
+    let end = c + Duration::minutes(15);
+    let earlier = c - Duration::days(2);
+    let new = c + Duration::minutes(5);
+    let mut api = FakeSlackApi::default();
+    let parent = add_thread(&mut api, c - Duration::days(40), &[earlier, new]);
+
+    // The limit: from cursor C the history does not reach the parent, and nothing follows it.
+    let from_cursor = fetch_after(&root, end, c, &ThreadIndex::new(), &api)?;
+    assert_eq!(stored(&from_cursor), Vec::<(String, bool)>::new());
+    assert_eq!(*api.reply_calls.borrow(), Vec::<(String, String)>::new());
+
+    // The recovery: the cursor moved back to C minus 20 days, read one slice per fetch.
+    let mut request = fetch_request(&root, end, vec![CHANNEL.to_owned()], Vec::new());
+    let mut cursor = (c - Duration::days(20)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let mut recovered = Vec::new();
+    for _ in 0..3 {
+        request.cursors.insert(CHANNEL.to_owned(), cursor.clone());
+        let messages = fetch_messages(&request, &api)?;
+        recovered.extend(stored(&messages));
+        cursor = moved_cursor(&messages)?;
+    }
+    let index = read_thread_index(&root.join("state"))?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert_eq!(cursor, end.to_rfc3339_opts(SecondsFormat::Secs, true));
+    assert_eq!(
+        recovered,
+        vec![
+            (pointer(&parent), true),
+            (pointer(&slack_ts(earlier)), false),
+            (pointer(&slack_ts(new)), false),
+        ]
+    );
+    assert_eq!(
+        index.get(CHANNEL).and_then(|threads| threads.get(&parent)),
+        Some(&slack_ts(new))
+    );
+    Ok(())
+}
+
 /// A channel with many followed threads is read to the thread horizon page by page: a page shows
 /// many parents for one call, and no thread without a new reply is read.
 #[test]

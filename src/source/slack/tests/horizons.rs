@@ -18,9 +18,9 @@ fn a_stream_with_no_cursor_counts_both_horizons_from_the_window_end() -> Result<
     let channel = "C0EXAMPLE01".to_owned();
     for backfill_hours in [24_u32, 96] {
         let root = scratch("horizons-no-cursor")?;
-        // The history is read from the thread horizon, 30 days before the window end, whatever
-        // backfill shorter than that the fetch reads.
-        let oldest = end - Duration::days(30);
+        // The history is read from 30 days before the backfill start; the index follows a
+        // thread while its last reply is at or after 30 days before the window end.
+        let oldest = end - Duration::hours(i64::from(backfill_hours)) - Duration::days(30);
         let discovered = slack_ts(oldest);
         let outside = slack_ts(oldest - Duration::seconds(1));
         let tracked = slack_ts(end - Duration::days(40));

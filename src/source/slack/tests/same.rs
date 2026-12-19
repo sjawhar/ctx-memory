@@ -240,7 +240,7 @@ fn history_differences(api: &Timeline, c: DateTime<Utc>, h: Duration) -> Vec<Str
     let mut reports = Vec::new();
     let calls = api.history_calls.borrow();
     for (name, channel, end, expected) in [
-        ("fetch 2", "C0EXAMPLE02", w, w - Duration::hours(24).max(h)),
+        ("fetch 2", "C0EXAMPLE02", w, w - Duration::hours(24) - h),
         ("fetch 2", "C0EXAMPLE01", w, c - h),
         ("fetch 3", "C0EXAMPLE01", w2, w - h),
     ] {

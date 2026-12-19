@@ -464,12 +464,12 @@ fn a_paginated_fetch_without_a_cursor_reads_back_past_the_unindexed_parent() -> 
             record_at(q_reply, false),
         ]
     );
-    // One read from the thread horizon: 3,001 messages in pages of 999.
+    // One read from 30 days before the 24-hour backfill start: 3,001 messages in pages of 999.
     assert_eq!(
         *api.history_calls.borrow(),
         vec![(
             CHANNEL.to_owned(),
-            window_end - Duration::days(30),
+            window_end - Duration::hours(24) - Duration::days(30),
             window_end
         )]
     );

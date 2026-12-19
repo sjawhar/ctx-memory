@@ -775,9 +775,9 @@ fn built_in_slack_conforms_against_fake_api() -> Result<()> {
     restore_environment("CTX_SECRET_SLACK", previous_secret);
     remove_scratch(&root)?;
 
-    // The history is read back the 30 days a thread is followed, so that a message nobody has
-    // answered yet shows its first reply, however late it comes: it is asked for back to
-    // 2026-09-25T18:00:00Z.
+    // The history is read back the 30 days a thread is followed, from the 24-hour backfill
+    // start, so that a message nobody has answered yet shows its first reply, however late it
+    // comes: it is asked for back to 2026-09-24T18:00:00Z.
     let history: Vec<_> = api
         .requests()?
         .into_iter()
@@ -787,7 +787,7 @@ fn built_in_slack_conforms_against_fake_api() -> Result<()> {
     assert!(
         history
             .iter()
-            .all(|request| request.target.contains("oldest=1790359200")),
+            .all(|request| request.target.contains("oldest=1790272800")),
         "{history:?}"
     );
 

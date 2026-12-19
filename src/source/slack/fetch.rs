@@ -1,5 +1,6 @@
 //! Slack channel discovery, thread state and index, history reads, and resolve.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
@@ -89,6 +90,63 @@ impl SlackApi for SlackClient<'_> {
     }
 }
 
+/// A Slack API that counts, for each of a fetch's channels, the history pages Slack returns
+/// through it, whether or not the read they belong to succeeds.
+struct PageCounter<'a, C: SlackApi + ?Sized> {
+    api: &'a C,
+    pages: RefCell<BTreeMap<String, usize>>,
+}
+
+impl<'a, C: SlackApi + ?Sized> PageCounter<'a, C> {
+    /// Counts through `api`, from 0 for each of `channels`.
+    fn new(api: &'a C, channels: &[String]) -> Self {
+        Self {
+            api,
+            pages: RefCell::new(
+                channels
+                    .iter()
+                    .map(|channel| (channel.clone(), 0))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl<C: SlackApi + ?Sized> SlackApi for PageCounter<'_, C> {
+    fn history(
+        &self,
+        channel: &str,
+        oldest: DateTime<Utc>,
+        latest: DateTime<Utc>,
+        page: &mut HistoryPage<'_>,
+    ) -> Result<()> {
+        self.api.history(channel, oldest, latest, &mut |messages| {
+            *self
+                .pages
+                .borrow_mut()
+                .entry(channel.to_owned())
+                .or_default() += 1;
+            page(messages)
+        })
+    }
+
+    fn thread_messages(&self, channel: &str, thread_ts: &str) -> Result<Vec<Value>> {
+        self.api.thread_messages(channel, thread_ts)
+    }
+
+    fn channel_info(&self, channel: &str) -> Result<Value> {
+        self.api.channel_info(channel)
+    }
+
+    fn user_info(&self, user: &str) -> Result<Option<Value>> {
+        self.api.user_info(user)
+    }
+
+    fn list_conversations(&self, types: &str) -> Result<Vec<Value>> {
+        self.api.list_conversations(types)
+    }
+}
+
 fn slack_failure(error: &anyhow::Error) -> Option<&SlackFailure> {
     error.downcast_ref::<SlackFailure>().or_else(|| {
         error
@@ -131,19 +189,24 @@ pub(super) fn run_fetch(
         None => SlackClient::new(&token),
     };
     let fetched = fetch_pipeline(request, config, &client, sink);
-    log_calls(
-        &request.source.id,
-        &client.calls(),
-        fetched.as_ref().ok().copied(),
-    );
+    log_calls(&request.source.id, &client.calls(), fetched.as_ref().ok());
     fetched.map(|_| ())
+}
+
+/// What a fetch's reads show of its cost beside the calls the client counts: how many threads
+/// it read had a reply newer than the `latest_reply` the history showed, and how many history
+/// pages Slack returned for each channel it read.
+pub(super) struct FetchCost {
+    behind: usize,
+    history_pages: BTreeMap<String, usize>,
 }
 
 /// Logs to standard error, in one line, what a fetch of the source `source` cost Slack: for
 /// each method it called, the requests it sent, retries included, and how many of them Slack
 /// answered with a rate limit; then how many threads it read had a reply newer than the
-/// `latest_reply` the history showed (`behind`), or `unknown` when the fetch failed.
-fn log_calls(source: &str, calls: &BTreeMap<String, MethodCalls>, behind: Option<usize>) {
+/// `latest_reply` the history showed, and the history pages of each channel it read, each
+/// `unknown` when the fetch failed.
+fn log_calls(source: &str, calls: &BTreeMap<String, MethodCalls>, cost: Option<&FetchCost>) {
     let methods = calls
         .iter()
         .map(|(method, counted)| {
@@ -155,9 +218,24 @@ fn log_calls(source: &str, calls: &BTreeMap<String, MethodCalls>, behind: Option
     } else {
         methods.join("; ")
     };
-    let behind = behind.map_or_else(|| "unknown".to_owned(), |count| count.to_string());
+    let (behind, pages) = cost.map_or_else(
+        || ("unknown".to_owned(), "unknown".to_owned()),
+        |cost| {
+            let pages = cost
+                .history_pages
+                .iter()
+                .map(|(channel, pages)| format!("{channel} {pages}"))
+                .collect::<Vec<_>>();
+            let pages = if pages.is_empty() {
+                "none".to_owned()
+            } else {
+                pages.join(", ")
+            };
+            (cost.behind.to_string(), pages)
+        },
+    );
     let line = format!(
-        "ctx fetch: source {source}: calls {methods}; threads with a reply newer than latest_reply {behind}"
+        "ctx fetch: source {source}: calls {methods}; threads with a reply newer than latest_reply {behind}; history pages {pages}"
     );
     log(&line);
 }
@@ -170,14 +248,14 @@ fn log(line: &str) {
         .with(|logged| logged.borrow_mut().push(line.to_owned()));
 }
 
-/// Discovers the streams and fetches them; answers how many threads it read had a reply newer
-/// than the `latest_reply` the history showed.
+/// Discovers the streams and fetches them; answers what the reads show of the fetch's cost
+/// ([`FetchCost`]).
 pub(super) fn fetch_pipeline<C: SlackApi + ?Sized>(
     request: &FetchRequest,
     config: &SlackConfig,
     client: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
-) -> Result<usize> {
+) -> Result<FetchCost> {
     let (archives, unreadable) = load_archive_index(&request.state_dir);
     if let Some(Unreadable::Unopened(unreadable) | Unreadable::Damaged(unreadable)) = unreadable {
         log(&format!(
@@ -389,22 +467,23 @@ fn horizon_base(request: &FetchRequest, channel: &str) -> Result<DateTime<Utc>> 
     )
 }
 
-/// Fetches `streams` and saves the thread index and the archive index; answers how many threads
-/// it read had a reply newer than the `latest_reply` the history showed. `archived` holds the
-/// streams discovery found archived.
+/// Fetches `streams` and saves the thread index and the archive index; answers what the reads
+/// show of the fetch's cost ([`FetchCost`]). `archived` holds the streams discovery found
+/// archived.
 pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
     request: &FetchRequest,
     config: &SlackConfig,
     streams: &[String],
     archived: &BTreeSet<String>,
-    api: &C,
+    slack: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
-) -> Result<usize> {
+) -> Result<FetchCost> {
     let mut thread_index = read_thread_index(&request.state_dir)?;
     let exclusion = Exclusion::new(&request.exclude)?;
     let mut names = Names::new(streams);
     let mut skipped_threads = 0_usize;
     let mut behind_latest_reply = 0_usize;
+    let api = &PageCounter::new(slack, streams);
     // A stream that ends Ok moves its cursor past this window, and the threads found in it are
     // polled again only through the index. So no stream ends until the index is saved: a save
     // that fails fails the run, and `Session::finish` ends every stream as an error, its cursor
@@ -494,7 +573,10 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
     for end in ends {
         sink(end)?;
     }
-    Ok(behind_latest_reply)
+    Ok(FetchCost {
+        behind: behind_latest_reply,
+        history_pages: api.pages.take(),
+    })
 }
 
 /// Reads one stream from its cursor, or from the backfill start without one, through the end
@@ -618,7 +700,8 @@ fn unavailable_discovered_channel(
 /// The times one channel's fetch reads between.
 #[derive(Clone, Copy)]
 struct Span {
-    /// The channel's cursor or backfill start: messages after it are emitted.
+    /// The channel's cursor or backfill start: messages after it are emitted, and the history is
+    /// read from `thread_poll_days` before it.
     start: DateTime<Utc>,
     /// The end of this run's slice: messages up to it are emitted, and the cursor moves to it.
     end: DateTime<Utc>,
@@ -627,14 +710,6 @@ struct Span {
     window_end: DateTime<Utc>,
     /// The time the thread horizon counts back from: the cursor, or the window end without one.
     base: DateTime<Utc>,
-}
-
-impl Span {
-    /// Where the history read begins: the thread horizon, or the backfill start when that is
-    /// earlier.
-    fn read_from(&self, horizon: DateTime<Utc>) -> DateTime<Utc> {
-        self.start.min(horizon)
-    }
 }
 
 /// What one channel's fetch brought back.
@@ -735,16 +810,17 @@ fn fetch_channel<C: SlackApi + ?Sized>(
 ) -> Result<ChannelRead> {
     let Span { start, end, .. } = span;
     let label = names.channel_label(api, channel)?;
-    let horizon = span.base - Duration::days(i64::from(config.thread_poll_days));
+    let poll = Duration::days(i64::from(config.thread_poll_days));
+    let horizon = span.base - poll;
     // A thread reply is not in the channel's history unless it was also sent to the channel. The
     // history shows each thread's parent with the `latest_reply` its newest reply gave it, and a
-    // message nobody has answered carries none, so the history is read back to the thread
-    // horizon, `thread_poll_days` before the cursor, or before the window end without one: each
-    // parent posted since then shows whether it has a reply since the cursor, however late its
-    // first reply came and whether or not an earlier run saw it. A thread whose parent is older
-    // is followed through the index for `thread_poll_days` after its last reply, counted from the
-    // same time, and read itself. Only messages inside the cursor's window are emitted.
-    let read_from = span.read_from(horizon);
+    // message nobody has answered carries none, so the history is read back `thread_poll_days`
+    // before the cursor, or before the backfill start without one: each parent posted since then
+    // shows whether it has a reply since the cursor, however late its first reply came and
+    // whether or not an earlier run saw it. A thread whose parent is older is followed through
+    // the index for `thread_poll_days` after its last reply, counted from the thread horizon, and
+    // read itself. Only messages inside the cursor's window are emitted.
+    let read_from = start - poll;
     let (followed, skipped_threads) = followed_threads(thread_index, channel, horizon)?;
     // Each thread parent the history shows, with its `latest_reply`.
     let mut shown = BTreeMap::new();
