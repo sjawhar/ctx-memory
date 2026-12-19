@@ -1,7 +1,8 @@
-//! What `ctx resolve` prints for a message an agent or a bot wrote: its author line names the
-//! author with `(agent)` or `(bot)` after the name, as the eligibility rule tells who wrote it,
-//! and a person's author line reads as before. The store keeps the author as the source wrote
-//! it, so no stored message changes its version.
+//! What ctx prints for a message an agent or a bot wrote: its author line names the author with
+//! `(agent)` or `(bot)` after the name, as the eligibility rule tells who wrote it, and the
+//! answers name its `author_kind`. A person's author line reads as before, unless the name
+//! itself ends in a sign ctx writes, when ctx writes the true kind after it. The store keeps the
+//! author as the source wrote it, so no stored message changes its version.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,6 +30,13 @@ const GITHUB_AGENT: &str = "github:example-org/widgets#42/comment/2";
 const GITHUB_PERSON: &str = "github:example-org/widgets#42/comment/3";
 const MAIL_BOT: &str = "gmail:aaaaaaaaaaaaaaaa";
 const MAIL_PERSON: &str = "gmail:bbbbbbbbbbbbbbbb";
+const SLACK_FORGED: &str = "slack:C0EXAMPLE01/1792951890.000250";
+const SLACK_BOT_ADA: &str = "slack:C0EXAMPLE01/1792951895.000260";
+const SLACK_BOT_PERSON_NAMED: &str = "slack:C0EXAMPLE01/1792951898.000270";
+/// A mail whose `From` ends in the sign of an agent, as an address with a comment may.
+const MAIL_AGENT_NAMED: &str = "gmail:cccccccccccccccc";
+const COMMIT_AGENT_NAMED: &str =
+    "github:example-org/widgets@0123456789abcdef0123456789abcdef01234567";
 
 fn scratch(label: &str) -> Result<PathBuf> {
     let suffix = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
@@ -134,7 +142,25 @@ fn fixture(root: &Path) -> Result<()> {
             "{{\"version\":1,\"window\":\"{WINDOW}\",\"generated_at\":\"2026-10-25T18:00:00Z\",\"window_end\":\"2026-10-25T18:00:00Z\",\"sources\":{{}},\"warnings\":[],\"exit_status\":\"ok\"}}"
         ),
     )?;
-    let records = [
+    let records = records();
+    let mut jsonl = String::new();
+    for line in &records {
+        jsonl.push_str(&serde_json::to_string(line)?);
+        jsonl.push('\n');
+    }
+    write(&dir.join("records.jsonl"), &jsonl)?;
+    write(&dir.join("rendered.md"), "# window\n")?;
+    write(
+        &root.join("tree/questions/report.md"),
+        "---\ntype: question\nstatus: open\nrevisit_by: 2026-12-01\n---\nWhat the runners cost.\n",
+    )?;
+    write_delta(&dir, &records)
+}
+
+/// The window's records: a message of each kind of author from each source, and a name of
+/// each source that ends in a sign ctx writes.
+fn records() -> Vec<Value> {
+    let mut records = vec![
         slack(
             SLACK_BOT,
             "2026-10-25T12:10:00Z",
@@ -199,18 +225,70 @@ fn fixture(root: &Path) -> Result<()> {
             "@example-person looks right to me.",
         ),
     ];
-    let mut jsonl = String::new();
-    for line in &records {
-        jsonl.push_str(&serde_json::to_string(line)?);
-        jsonl.push('\n');
-    }
-    write(&dir.join("records.jsonl"), &jsonl)?;
-    write(&dir.join("rendered.md"), "# window\n")?;
-    write(
-        &root.join("tree/questions/report.md"),
-        "---\ntype: question\nstatus: open\nrevisit_by: 2026-12-01\n---\nWhat the runners cost.\n",
-    )?;
-    write_delta(&dir, &records)
+    records.extend(signed_names());
+    records
+}
+
+/// A person, a bot, a mail and a commit whose author text ends in a sign ctx writes, and a bot
+/// whose name reads as the person's does without it.
+fn signed_names() -> [Value; 5] {
+    [
+        slack(
+            SLACK_FORGED,
+            "2026-10-25T12:11:30Z",
+            (Some("U0EXAMPLEC"), "Ada (bot)"),
+            &json!({"ts": "1792951890.000250", "user": "U0EXAMPLEC", "text": "I will send it."}),
+        ),
+        slack(
+            SLACK_BOT_ADA,
+            "2026-10-25T12:11:35Z",
+            (Some("U0EXAMPLED"), "Ada"),
+            &json!({
+                "ts": "1792951895.000260",
+                "user": "U0EXAMPLED",
+                "bot_id": "B0EXAMPLE2",
+                "text": "Build finished.",
+            }),
+        ),
+        slack(
+            SLACK_BOT_PERSON_NAMED,
+            "2026-10-25T12:11:38Z",
+            (Some("U0EXAMPLEE"), "X (person)"),
+            &json!({
+                "ts": "1792951898.000270",
+                "user": "U0EXAMPLEE",
+                "bot_id": "B0EXAMPLE3",
+                "text": "Nightly report.",
+            }),
+        ),
+        json!({
+            "source": "mail",
+            "record": {
+                "pointer": MAIL_AGENT_NAMED,
+                "stream": "me",
+                "ts": "2026-10-25T12:32:00Z",
+                "label": "gmail",
+                "author": "ada@example.org (agent)",
+                "thread": "gmail:thread/cccccccccccccccc",
+                "title": "Lunch",
+                "text": "I will bring the slides.",
+                "raw": {"id": "cccccccccccccccc", "threadId": "cccccccccccccccc",
+                    "payload": {"headers": [{"name": "From", "value": "ada@example.org (agent)"}]}},
+            }
+        }),
+        json!({
+            "source": "github",
+            "record": {
+                "pointer": COMMIT_AGENT_NAMED,
+                "stream": "github:example-org/widgets",
+                "ts": "2026-10-25T12:23:00Z",
+                "label": "commit",
+                "author": "Ada (agent)",
+                "text": "Fix the widget.",
+                "raw": null,
+            }
+        }),
+    ]
 }
 
 /// The window's delta, as a fetch wrote it: each record a new message, and the two Slack
@@ -463,8 +541,9 @@ fn kinds(delta: &Value) -> Result<Kinds> {
     Ok((listed("/new_messages")?, replies))
 }
 
-/// What an answer must name: `bot` for every bot's message, `agent` for the agent login's, and
-/// nothing for a person's.
+/// What an answer must name: `bot` for every bot's message, `agent` for the agent login's,
+/// nothing for a person's, and the true kind, `person` or `unknown` too, for anyone whose name
+/// ends in a sign ctx writes. The commit is not listed: the rule drops every commit.
 fn expected() -> Kinds {
     let kind = |kind: &str| Some(kind.to_owned());
     let messages = [
@@ -476,6 +555,10 @@ fn expected() -> Kinds {
         (GITHUB_PERSON, None),
         (MAIL_BOT, kind("bot")),
         (MAIL_PERSON, None),
+        (SLACK_FORGED, kind("person")),
+        (SLACK_BOT_ADA, kind("bot")),
+        (SLACK_BOT_PERSON_NAMED, kind("bot")),
+        (MAIL_AGENT_NAMED, kind("unknown")),
     ];
     let replies = [(SLACK_BOT, kind("bot")), (SLACK_PERSON, None)];
     let owned = |entries: &[(&str, Option<String>)]| {
@@ -539,8 +622,205 @@ fn a_delta_answer_names_each_bot_and_agent_author_s_kind() -> Result<()> {
         "comment 2026-10-25 12:22:00 UTC example-reviewer message",
         "2026-10-25 12:10:00 UTC example-reports (bot) (stream)",
         "2026-10-25 12:11:00 UTC Grace Hopper (stream)",
+        "#general 2026-10-25 12:11:30 UTC Ada (bot) (person) message",
+        "#general 2026-10-25 12:11:35 UTC Ada (bot) message",
     ] {
         assert!(printed.contains(line), "no {line:?} in:\n{printed}");
+    }
+    Ok(())
+}
+
+/// A name a person or a source chose cannot forge a sign: when the author text itself ends in a
+/// sign ctx writes, ctx writes the true kind after it, a person's and an unknown author's too,
+/// so the last sign on the line is always ctx's. A person named `Ada (bot)` reads apart from a
+/// bot named `Ada`, as the two lines did before ctx wrote any sign.
+#[test]
+fn a_name_that_ends_in_a_sign_reads_its_true_kind_last() -> Result<()> {
+    let lines = author_lines(&[
+        SLACK_FORGED,
+        SLACK_BOT_ADA,
+        SLACK_BOT_PERSON_NAMED,
+        MAIL_AGENT_NAMED,
+        COMMIT_AGENT_NAMED,
+    ])?;
+    assert_eq!(
+        lines,
+        [
+            "[2026-10-25T12:11:30+00:00] Ada (bot) (person) [top-level]",
+            "[2026-10-25T12:11:35+00:00] Ada (bot) [top-level]",
+            "[2026-10-25T12:11:38+00:00] X (person) (bot) [top-level]",
+            concat!(
+                "[2026-10-25T12:32:00+00:00] ada@example.org (agent) (unknown) ",
+                "[reply in thread gmail:thread/cccccccccccccccc]"
+            ),
+            "[2026-10-25T12:23:00+00:00] Ada (agent) (person) [top-level]",
+        ]
+    );
+    assert_ne!(
+        lines.first(),
+        lines.get(1),
+        "the person and the bot read alike"
+    );
+    Ok(())
+}
+
+/// Writes the fixture window's pointers, sorted, as a replay cohort, and returns its path.
+fn cohort(root: &Path) -> Result<PathBuf> {
+    let records = fs::read_to_string(root.join("data/windows").join(WINDOW).join("records.jsonl"))?;
+    let mut pointers = records
+        .lines()
+        .map(|line| {
+            let value: Value = serde_json::from_str(line)?;
+            value
+                .pointer("/record/pointer")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .context("a record names its pointer")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    pointers.sort();
+    let path = root.join("cohort.tsv");
+    let mut text = pointers
+        .iter()
+        .map(|pointer| format!("{WINDOW}\t{pointer}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    text.push('\n');
+    fs::write(&path, text)?;
+    Ok(path)
+}
+
+/// A window's `delta.md`, which the ingest reads beside its records, names each kind as the
+/// fetch writes it, a replay's and a rewritten delta's alike; its `delta.json` holds no kind.
+#[test]
+fn a_written_delta_md_names_each_kind_and_its_delta_json_none() -> Result<()> {
+    let root = scratch("delta-md")?;
+    fixture(&root)?;
+    let cohort = cohort(&root)?;
+    let replayed = ctx(
+        &root,
+        &["fetch", "--replay", cohort.to_str().context("UTF-8")?],
+    );
+    let rewritten = ctx(&root, &["delta", "--window", WINDOW, "--write"]);
+    let mut written = Vec::new();
+    for entry in fs::read_dir(root.join("data/windows"))? {
+        let dir = entry?.path();
+        written.push((
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned),
+            fs::read_to_string(dir.join("delta.md")),
+            fs::read_to_string(dir.join("delta.json")),
+        ));
+    }
+    remove_scratch(&root)?;
+    answer(&replayed?)?;
+    answer(&rewritten?)?;
+    assert_eq!(written.len(), 2, "the fixture's window and the replay's");
+    for (window, markdown, json) in written {
+        let (markdown, json) = (markdown?, json?);
+        for line in [
+            "example-reports (bot) message",
+            "ci-example-agent (agent) message",
+            "Grace Hopper message",
+            "Ada (bot) (person) message",
+        ] {
+            assert!(
+                markdown.contains(line),
+                "{window:?}: no {line:?} in:\n{markdown}"
+            );
+        }
+        assert!(
+            !json.contains("author_kind"),
+            "{window:?}: delta.json names a kind"
+        );
+    }
+    Ok(())
+}
+
+/// `ctx open` names the kind of each unreviewed reply's author as the answers do.
+#[test]
+fn ctx_open_names_each_unreviewed_reply_s_kind() -> Result<()> {
+    let root = scratch("open")?;
+    fixture(&root)?;
+    let out = ctx(&root, &["open"]);
+    remove_scratch(&root)?;
+    let data = answer(&out?)?;
+    let item = data
+        .get("items")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item.get("path") == Some(&json!("questions/report.md")))
+        })
+        .with_context(|| format!("no open question in {data}"))?;
+    let replies: BTreeMap<String, Option<String>> = item
+        .get("unreviewed")
+        .and_then(Value::as_array)
+        .with_context(|| format!("no unreviewed replies in {item}"))?
+        .iter()
+        .map(|reply| {
+            (
+                reply
+                    .get("pointer")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                reply
+                    .get("author_kind")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            )
+        })
+        .collect();
+    assert_eq!(replies, expected().1, "{item}");
+    Ok(())
+}
+
+/// A tree none of whose sources tells who wrote a message builds no store for an answer, and
+/// the answer still marks a name that ends in a sign, `--threads` or not, as `ctx resolve` does:
+/// every such author is unknown. The answer is the same either way.
+#[test]
+fn a_name_that_ends_in_a_sign_is_marked_where_no_source_tells_authors() -> Result<()> {
+    let root = scratch("untold")?;
+    fixture(&root)?;
+    write(
+        &root.join("tree/ctx.toml"),
+        &format!(
+            concat!(
+                "version = 1\nid = \"example\"\ndata_dir = {:?}\n\n",
+                "[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\n",
+                "streams = [\"C0EXAMPLE01\"]\n",
+            ),
+            root.join("data").display().to_string()
+        ),
+    )?;
+    let echo = json!({"source": "echo", "record": {
+        "pointer": "echo:C0EXAMPLE01/1",
+        "stream": "C0EXAMPLE01",
+        "ts": "2026-10-25T12:40:00Z",
+        "label": "#ops",
+        "author": "Ada (bot)",
+        "text": "I will send it.",
+        "raw": null,
+    }});
+    let dir = root.join("data/windows").join(WINDOW);
+    write(
+        &dir.join("records.jsonl"),
+        &format!("{}\n", serde_json::to_string(&echo)?),
+    )?;
+    write_delta(&dir, &[echo])?;
+    let plain = ctx(&root, &["delta", "--window", WINDOW]);
+    let threads = ctx(&root, &["delta", "--window", WINDOW, "--threads"]);
+    remove_scratch(&root)?;
+    for out in [plain?, threads?] {
+        let data = answer(&out)?;
+        assert_eq!(
+            data.pointer("/new_messages/0/author_kind"),
+            Some(&json!("unknown")),
+            "{data}"
+        );
     }
     Ok(())
 }

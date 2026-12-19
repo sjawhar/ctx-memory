@@ -11,6 +11,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use ctx_memory::{
     config::TreeConfig,
     delta::{self, Delta, Match, OpenFlag, OpenRecord, OpenSnapshot, Owners, ReplyRef},
+    eligibility::Eligibility,
     exclude::Exclusion,
     pointer::Schemes,
     record::Record,
@@ -416,6 +417,8 @@ fn delta_diffs_open_items_from_the_previous_snapshot() -> Result<()> {
             omitted_messages: None,
             omitted_changes: None,
         },
+        &Eligibility::off(),
+        &[],
     )?;
     let current = window(&windows, "20261025T120000Z-0001", Vec::new())?;
 
@@ -489,7 +492,7 @@ fn staleness_tracks_current_last_reviewed_date() -> Result<()> {
         omitted_messages: None,
         omitted_changes: None,
     };
-    delta::write(&current, &snapshot, &delta)?;
+    delta::write(&current, &snapshot, &delta, &Eligibility::off(), &[])?;
 
     let stale = delta::staleness(&windows, &tree, &Exclusion::default())?;
     assert!(
@@ -766,6 +769,8 @@ fn ctx_open_shows_unreviewed_replies_for_configured_sources() -> Result<()> {
             omitted_messages: None,
             omitted_changes: None,
         },
+        &Eligibility::off(),
+        &[],
     )?;
 
     let output = Command::new(env!("CARGO_BIN_EXE_ctx"))
@@ -908,11 +913,11 @@ fn unsupported_artifact_versions_fail_without_replacing_existing_files() -> Resu
         omitted_changes: None,
     };
 
-    let rejected = delta::write(&current, &snapshot, &delta);
+    let rejected = delta::write(&current, &snapshot, &delta, &Eligibility::off(), &[]);
     assert!(rejected.is_err());
     snapshot.version = 1;
     delta.version = 2;
-    let rejected = delta::write(&current, &snapshot, &delta);
+    let rejected = delta::write(&current, &snapshot, &delta, &Eligibility::off(), &[]);
     assert!(rejected.is_err());
     for name in ["open-snapshot.json", "delta.json", "delta.md"] {
         assert_eq!(

@@ -42,21 +42,25 @@ impl Record {
 
 /// Renders one record for `ctx resolve` output and a window's `rendered.md`. `author_kind` is
 /// who wrote it, as the eligibility rule tells
-/// ([`crate::eligibility::Eligibility::author_kind`]): an agent's or a bot's name is followed by
-/// `(agent)` or `(bot)`, and any other author line reads as the source wrote it. The record
-/// itself is not changed, so its version is not.
+/// ([`crate::eligibility::Eligibility::author_kind`]): the author line ends with the sign of
+/// the kind it marks ([`AuthorKind::marked`]), always an agent's or a bot's, and a person's or
+/// an unknown author's only when the author text itself ends in a sign, so the last sign on the
+/// line is always ctx's. Any other author line reads as the source wrote it. The record itself
+/// is not changed, so its version is not.
 #[must_use]
 pub fn render(record: &Record, author_kind: AuthorKind) -> String {
     let author = record.author.as_deref().unwrap_or("unknown");
-    let marker = author_kind.marker();
+    let sign = author_kind
+        .marked(record.author.as_deref())
+        .map_or("", AuthorKind::sign);
     let mut rendered = match record.thread.as_deref() {
         Some(thread) => format!(
-            "[{}] {author}{marker} [reply in thread {thread}]\n{}",
+            "[{}] {author}{sign} [reply in thread {thread}]\n{}",
             record.ts.to_rfc3339(),
             record.pointer
         ),
         None => format!(
-            "[{}] {author}{marker} [top-level]\n{}",
+            "[{}] {author}{sign} [top-level]\n{}",
             record.ts.to_rfc3339(),
             record.pointer
         ),

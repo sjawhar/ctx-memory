@@ -49,8 +49,7 @@ fn serving<'a>(
         eligibility,
         budget: usize::MAX,
         page_messages,
-        store: None,
-        mentions: None,
+        served: None,
     }
 }
 

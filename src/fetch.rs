@@ -455,7 +455,7 @@ impl Publisher<'_> {
             self.context.embedding()?.embedder(),
         )?;
         // Write delta.json, delta.md, and open-snapshot.json before completing the staged window.
-        delta::write(&staged, &snapshot, &delta)?;
+        delta::write(&staged, &snapshot, &delta, self.eligibility, records)?;
         timing.delta = started.elapsed().as_secs_f64();
         let started = Instant::now();
         // The compute can wait on Vertex AI for a long time, long enough for this copy to lose
