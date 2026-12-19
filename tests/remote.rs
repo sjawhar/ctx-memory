@@ -1813,10 +1813,16 @@ fn every_request_safe_to_send_again_is_sent_again_after_a_gateway_answer() -> Re
     outcome
 }
 
+/// A request that is not safe to send again, as a test runs it: its arguments, its standard
+/// input, its route, and each read its error names, in backticks.
+type UnsafeRequest<'a> = (&'a [&'a str], Option<&'a str>, &'a str, &'a [&'a str]);
+
 /// A request that is not safe to send again — a put or batch with a record that names no hash,
-/// a delete, a page record, and `marker advance newest` — fails at once on a gateway's `504`,
-/// as on no answer: the server may have run it, and a second send could replace a later write,
-/// record a page twice or move the marker past a window no session read.
+/// a delete, a page record, and `marker advance newest` — fails at once on a gateway's `502`, a
+/// `503` with no `Retry-After` and a `504`, as on no answer: the server may have run it, and a
+/// second send could replace a later write, record a page twice or move the marker past a window
+/// no session read. Its error says so, as after no answer: the write may still be applied, and
+/// the read that shows whether it was comes before writing again.
 #[test]
 fn a_request_not_safe_to_send_again_fails_at_once_on_a_gateway_answer() -> Result<()> {
     let batch = json!([
@@ -1824,21 +1830,25 @@ fn a_request_not_safe_to_send_again_fails_at_once_on_a_gateway_answer() -> Resul
         { "path": "decisions/cadence.md", "content": "a record" },
     ])
     .to_string();
-    let requests: [(&[&str], Option<&str>, &str); 5] = [
+    let cadence = "`ctx record show decisions/cadence.md`";
+    let requests: [UnsafeRequest<'_>; 5] = [
         (
             &["record", "put", "decisions/cadence.md", "-"],
             Some("a record"),
             "/v1/records/put",
+            &[cadence],
         ),
         (
             &["record", "put", "--batch", "-"],
             Some(&batch),
             "/v1/records/put-batch",
+            &["`ctx record show decisions/guarded.md`", cadence],
         ),
         (
             &["record", "rm", "decisions/cadence.md"],
             None,
             "/v1/records/delete",
+            &[cadence],
         ),
         (
             &[
@@ -1849,33 +1859,58 @@ fn a_request_not_safe_to_send_again_fails_at_once_on_a_gateway_answer() -> Resul
             ],
             None,
             "/v1/marker/page",
+            &["`ctx marker show`"],
         ),
-        (&["marker", "advance", "newest"], None, "/v1/marker/advance"),
+        (
+            &["marker", "advance", "newest"],
+            None,
+            "/v1/marker/advance",
+            &["`ctx marker show`"],
+        ),
     ];
-    for (args, input, route) in requests {
-        let server = FakeHttp::start()?;
-        server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
-        server.json(route, 504, GATEWAY_TIMEOUT)?;
-        server.then_json(route, 200, &json!({ "commit": "c0ffee" }).to_string())?;
+    let gateways: [(u16, &str); 3] = [
+        (502, "<html><body>502 Bad Gateway</body></html>"),
+        (503, r#"{"error": "no copy is ready"}"#),
+        (504, GATEWAY_TIMEOUT),
+    ];
+    for (args, input, route, reads) in requests {
+        for (status, body) in gateways {
+            let server = FakeHttp::start()?;
+            server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
+            server.json(route, status, body)?;
+            server.then_json(route, 200, &json!({ "commit": "c0ffee" }).to_string())?;
 
-        let client = run_client(args, input, &[("CTX_SERVER", &server.url("")), QUICK_PAUSE])?;
+            let client = run_client(args, input, &[("CTX_SERVER", &server.url("")), QUICK_PAUSE])?;
 
-        assert_ne!(
-            client.exit_code, 0,
-            "{route}: {}{}",
-            client.stdout, client.stderr
-        );
-        assert_eq!(server.hits(route)?, 1, "{route}: {}", client.stderr);
-        assert!(
-            client.stderr.contains("504"),
-            "{route}: the error does not name the gateway's answer: {}",
-            client.stderr
-        );
-        assert!(
-            !client.stderr.contains(SENT_AGAIN_AFTER),
-            "{route}: {}",
-            client.stderr
-        );
+            let what = format!("{route} answered {status}");
+            assert_ne!(
+                client.exit_code, 0,
+                "{what}: {}{}",
+                client.stdout, client.stderr
+            );
+            assert_eq!(server.hits(route)?, 1, "{what}: {}", client.stderr);
+            assert!(
+                !client.stderr.contains(SENT_AGAIN_AFTER),
+                "{what}: {}",
+                client.stderr
+            );
+            let error = final_error(&client.stderr);
+            let words = [
+                status.to_string(),
+                "so this write may still be applied".to_owned(),
+            ];
+            for word in words
+                .iter()
+                .map(String::as_str)
+                .chain(reads.iter().copied())
+            {
+                assert!(
+                    error.contains(word),
+                    "{what}: the error does not say {word:?}: {}",
+                    client.stderr
+                );
+            }
+        }
     }
     Ok(())
 }
