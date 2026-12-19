@@ -871,9 +871,11 @@ async fn terminated() -> Result<()> {
 /// not have.
 ///
 /// A copy can stop mid-write and leave uncommitted files, a rebase git stopped part-way
-/// through, or a commit the remote does not have. In a clone made from `CTX_MEMORY_REMOTE`, as
-/// a container's is, none of that is anybody's work: the remote is the record, and a commit
-/// left behind is one whose caller was told the write failed. So all of it goes.
+/// through, a commit the remote does not have, or the lock file of a git it was killed in. In a
+/// clone made from `CTX_MEMORY_REMOTE`, as a container's is, none of that is anybody's work:
+/// the remote is the record, and a commit left behind is one whose caller was told the write
+/// failed. So all of it goes, the lock files first: at start no other git can be running in
+/// such a clone, and a lock left there would fail the reset that puts the clone back.
 ///
 /// In a tree somebody keeps and works in, the same things are theirs. Resetting it once cost
 /// a person every uncommitted change in their checkout, and a commit they had not pushed would
@@ -897,6 +899,12 @@ fn reset_clone(context: Context, credentials: &crate::credentials::Config) -> Re
             );
         }
         return Ok(context);
+    }
+    for lock in repo.remove_stale_locks()? {
+        eprintln!(
+            "ctx serve: removed {}, a lock file a stopped git left in the clone",
+            lock.display()
+        );
     }
     if repo.wedged()?.is_none() && repo.uncommitted()?.is_empty() {
         return Ok(context);

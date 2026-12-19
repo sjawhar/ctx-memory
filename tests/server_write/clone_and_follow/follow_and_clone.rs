@@ -370,6 +370,65 @@ fn serve_resets_a_dirty_clone_it_made() -> Result<()> {
     Ok(())
 }
 
+/// A copy killed during a git command leaves that git's lock file in its clone, and every git
+/// call that takes the same lock then fails, the start's own reset among them. At start no other
+/// git can be running in a clone the server made itself, so the start removes the lock files
+/// such a git left, then puts the clone back the way the remote has it.
+#[test]
+fn serve_removes_a_stale_lock_from_a_clone_it_made() -> Result<()> {
+    let seed = fixture_clone("serve-stale-lock")?;
+    let bare = remote_of(&seed)?;
+    let bare_text = bare.to_str().context("remote path is not valid UTF-8")?;
+    let root = seed.parent().context("the fixture has a root")?;
+    let clone = root.join("served");
+    std::fs::create_dir_all(&clone)?;
+    let remote = [("CTX_MEMORY_REMOTE", bare_text)];
+    drop(Server::start_with_env(&clone, &[], &remote)?);
+    leave_a_half_written_write(&clone)?;
+    let lock = clone.join(".git/index.lock");
+    std::fs::write(&lock, "")?;
+
+    let started = Server::start_with_env(&clone, &[], &remote);
+    let reply = match &started {
+        Ok(server) => Some(server.get(server.tailnet_address()?, "/healthz", &[])?),
+        Err(_) => None,
+    };
+    drop(started);
+    let locked = lock.exists();
+    let status = git(&clone, &["status", "--porcelain"]);
+    remove_fixture(&seed)?;
+
+    let reply = reply.context("ctx serve did not start on its own clone holding a stale lock")?;
+    assert_eq!(reply.status, 200, "unexpected body: {}", reply.body);
+    assert!(!locked, "the stale lock survived the start");
+    assert_eq!(status?, "", "the server left its own clone dirty");
+    Ok(())
+}
+
+/// Control: in a tree somebody keeps, a lock file may be their own running git's, so the start
+/// never removes it. A tree holding their work is still refused, and the lock stays.
+#[test]
+fn serve_leaves_a_lock_in_a_tree_it_did_not_clone() -> Result<()> {
+    let tree = fixture_clone("serve-lock-theirs")?;
+    leave_a_half_written_write(&tree)?;
+    let lock = tree.join(".git/index.lock");
+    std::fs::write(&lock, "")?;
+    let started = start_serve(&tree, &[])?;
+    let locked = lock.exists();
+    remove_fixture(&tree)?;
+
+    assert!(
+        locked,
+        "the server removed a lock in a tree it did not clone"
+    );
+    let Started::Refused(code, stderr) = started else {
+        anyhow::bail!("ctx serve started on a tree holding uncommitted work");
+    };
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("rules.md"), "{stderr}");
+    Ok(())
+}
+
 /// A failed write puts the tree back where the write found it, which throws away whatever
 /// else changed there since. In a tree somebody works in, that would be their work, so the
 /// server writes into such a tree only while it holds no work but the write's own.
