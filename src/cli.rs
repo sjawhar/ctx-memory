@@ -949,11 +949,13 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
     // as a command that owns none does: it writes its windows to the share, and reads the
     // tree as the copy that owns it left it.
     //
-    // The fetch takes the clone only where it could reset one, which is a clone `ctx` made
-    // from `CTX_MEMORY_REMOTE`. In a tree somebody keeps it resets nothing, so the lock would
-    // protect nothing and would stop them starting a `ctx serve` while a fetch runs, which is
-    // the usual way one tree is shared on a dev box. The server takes it in either tree: a
-    // second copy serving one tree is two writers whatever made it.
+    // The fetch takes the clone only with `CTX_MEMORY_REMOTE` set, which is where it changes
+    // the tree at all: a clone `ctx` made it puts back the way the remote has it, and a tree
+    // somebody keeps it fast-forwards. With the variable unset it takes none, since it then
+    // touches no tree, and taking one would stop its owner starting a `ctx serve` while a
+    // fetch runs, which is the usual way one tree is shared on a dev box. The server takes
+    // the clone in either tree: a second copy serving one tree is two writers whatever made
+    // it.
     //
     // Every other command owns nothing: a lock or a file in the clone may be a running git's.
     let owner = match cli.command {
@@ -964,8 +966,8 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
     let mut held = None;
     let mut owns = owner.is_some();
     if let Some(root) = cli.memory.as_deref() {
-        let resets = std::env::var_os(git::REMOTE_ENV).is_some();
-        let takes = owner.filter(|kind| *kind != "fetch" || resets);
+        let touches_tree = std::env::var_os(git::REMOTE_ENV).is_some();
+        let takes = owner.filter(|kind| *kind != "fetch" || touches_tree);
         if let Some(kind) = takes {
             match git::try_hold_clone(root, kind)? {
                 git::Holding::Took(file) => held = file,
