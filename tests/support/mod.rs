@@ -426,10 +426,21 @@ pub fn write_source_tree(tree: &Path) -> Result<()> {
 
 /// Runs git in a directory and returns its trimmed standard output.
 pub fn git(directory: &Path, arguments: &[&str]) -> Result<String> {
+    git_with_env(directory, &[], arguments)
+}
+
+/// Runs git in a directory with extra environment, such as `GIT_INDEX_FILE`, and returns its
+/// trimmed standard output.
+pub fn git_with_env(
+    directory: &Path,
+    environment: &[(&str, &std::ffi::OsStr)],
+    arguments: &[&str],
+) -> Result<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(directory)
         .args(arguments)
+        .envs(environment.iter().copied())
         .output()
         .with_context(|| format!("running git {}", arguments.join(" ")))?;
     if !output.status.success() {
@@ -449,8 +460,18 @@ pub fn git(directory: &Path, arguments: &[&str]) -> Result<String> {
 /// key — which is both a false assertion and, through the signing program, the slowest step of
 /// these tests.
 pub fn commit(directory: &Path, message: &str) -> Result<String> {
-    git(
+    commit_with_env(directory, &[], message)
+}
+
+/// [`commit`] with extra environment, such as `GIT_INDEX_FILE`.
+pub fn commit_with_env(
+    directory: &Path,
+    environment: &[(&str, &std::ffi::OsStr)],
+    message: &str,
+) -> Result<String> {
+    git_with_env(
         directory,
+        environment,
         &[
             "-c",
             "user.name=Fixture",

@@ -10,7 +10,10 @@ use crate::fixtures::{
     refuse_every_push, within,
 };
 use crate::support;
-use crate::support::{commit, fetch_window, fixture_clone, git, remote_of, remove_fixture, Server};
+use crate::support::{
+    commit, commit_with_env, fetch_window, fixture_clone, git, git_with_env, remote_of,
+    remove_fixture, Server,
+};
 
 /// A push stopped at its time limit may already have landed: the remote moves its branch
 /// before it runs `post-receive`, and the push waits for that hook. The server looks at the
@@ -198,10 +201,7 @@ fn healthz_reports_a_clone_that_cannot_fast_forward() -> Result<()> {
     let healthy = server.get(server.tailnet_address()?, "/healthz", &[])?;
 
     // A commit here that the remote never took, which on its own still fast-forwards.
-    std::fs::create_dir_all(tree.join("decisions"))?;
-    std::fs::write(tree.join("decisions/stranded.md"), good_record())?;
-    git(&tree, &["add", "decisions/stranded.md"])?;
-    commit(&tree, "a commit the remote never took")?;
+    strand_a_commit(&tree)?;
     let ahead = server.get(server.tailnet_address()?, "/healthz", &[])?;
 
     // A person merges something, and now the two have each moved on from the other.
@@ -258,11 +258,42 @@ fn clone_ctx_makes(
 }
 
 /// Commits a record straight into a clone, as a write whose rollback failed leaves it.
+///
+/// A server may be following the clone meanwhile, and its follow pass runs git there too: a
+/// `git status`, which takes `.git/index.lock` to refresh the index when it can, and a reset
+/// once it sees a commit made half-way. A git that must write the index, such as `commit` or
+/// `reset`, fails at once when it finds that lock held, rather than wait; `git status` skips
+/// its write. So this takes the lock itself as git does, waiting while a server git holds it;
+/// makes the commit on a copy of the index; renames the copy over the index while it still
+/// holds the lock; and then gives the lock back. A reset takes the lock before it moves
+/// anything, so no follow pass can undo the commit before it is whole. That holds only while
+/// the server's reset (`Repo::reset_to_remote`) runs `git clean`, which takes no lock, after
+/// the `git reset --hard` the lock makes fail: run first, `clean` could delete the record
+/// before it is committed.
 fn strand_a_commit(clone: &Path) -> Result<()> {
+    let git_dir = clone.join(".git");
+    let lock = git_dir.join("index.lock");
+    within(60, || {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+        {
+            Ok(_) => Ok(Some(())),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    })
+    .context("taking the clone's index lock")?;
+    let index = git_dir.join("stranding-index");
+    std::fs::copy(git_dir.join("index"), &index)?;
     std::fs::create_dir_all(clone.join("decisions"))?;
     std::fs::write(clone.join("decisions/stranded.md"), good_record())?;
-    git(clone, &["add", "decisions/stranded.md"])?;
-    commit(clone, "a write whose caller was told it failed")?;
+    let on_copy = [("GIT_INDEX_FILE", index.as_os_str())];
+    git_with_env(clone, &on_copy, &["add", "decisions/stranded.md"])?;
+    commit_with_env(clone, &on_copy, "a write whose caller was told it failed")?;
+    std::fs::rename(&index, git_dir.join("index"))?;
+    std::fs::remove_file(&lock)?;
     Ok(())
 }
 
@@ -310,7 +341,13 @@ fn a_stranded_commit_in_a_clone_ctx_made_is_never_published() -> Result<()> {
 }
 
 /// A copy that writes nothing still serves its tree, so the follow loop puts a clone `ctx`
-/// made back the way the remote has it rather than wait for the next write.
+/// made back the way the remote has it rather than wait for the next write. The commit is
+/// stranded while the loop runs (`strand_a_commit`).
+///
+/// The clone counts as healed only once a probe found the tree free after HEAD was back at the
+/// remote's: `/healthz` does not wait for the tree lock, and a pass that moved HEAD may not have
+/// run its `git clean` yet. A reset that read the index before the stranding was whole leaves
+/// the record untracked, and only that `clean` removes it.
 #[test]
 fn the_follow_loop_throws_away_a_stranded_commit() -> Result<()> {
     let (seed, bare, clone) = clone_ctx_makes("follow-stranded")?;
@@ -320,16 +357,20 @@ fn the_follow_loop_throws_away_a_stranded_commit() -> Result<()> {
         &["--pull-interval", "1"],
         &[("CTX_MEMORY_REMOTE", bare_text)],
     )?;
-    strand_a_commit(&clone)?;
     let remote_head = git(&bare, &["rev-parse", "main"])?;
+    strand_a_commit(&clone)?;
     let healed = within(60, || {
         let head = git(&clone, &["rev-parse", "HEAD"])?;
         let health = server.get(server.tailnet_address()?, "/healthz", &[])?;
-        Ok((head == remote_head && health.status == 200).then_some(()))
+        let idle = health.body.get("busy") == Some(&json!(false));
+        Ok((head == remote_head && health.status == 200 && idle).then_some(()))
     });
     drop(server);
+    let left = clone.join("decisions/stranded.md").exists();
     remove_fixture(&seed)?;
-    healed
+    healed?;
+    assert!(!left, "the stranded commit's record is still in the clone");
+    Ok(())
 }
 
 /// Only a rebase git stopped part-way through is a race the caller lost. A pull that never
