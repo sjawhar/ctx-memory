@@ -624,6 +624,17 @@ fn a_from_row_onto_a_candidate_meeting_s_row_passes_check_five() -> Result<()> {
         refusals(&thread, &minted(notes, "Bo books the room for Monday.", bo))?,
         Vec::<String>::new()
     );
+    // Only a commitment is minted from an action row: the same row minting a question is
+    // refused, by the type table's `from_row`.
+    let mut question = minted(notes, "Bo books the room for Monday.", bo);
+    if let Some(new) = question
+        .pointer_mut("/new_records/0")
+        .and_then(Value::as_object_mut)
+    {
+        new.insert("type".to_owned(), json!("question"));
+    }
+    let refused = refusals(&thread, &question)?;
+    assert!(mentions(&refused, "not a commitment"), "{refused:?}");
     Ok(())
 }
 

@@ -61,11 +61,16 @@ fn shape_text() -> String {
 /// zone` among the rest), and the tree's rules page and ingest notes.
 #[must_use]
 pub fn extractor_version(rules: &Rules, model: &str, max_tokens: usize) -> String {
+    version_of(rules, model, max_tokens, &shape_text())
+}
+
+/// [`extractor_version`] with the fixed unit's text given.
+fn version_of(rules: &Rules, model: &str, max_tokens: usize, unit_text: &str) -> String {
     let shape = json!({
         "instructions": INSTRUCTIONS,
         "tool_description": TOOL_DESCRIPTION,
         "unit_preamble": UNIT_PREAMBLE,
-        "unit_text": shape_text(),
+        "unit_text": unit_text,
         "record_rules": RECORD_RULES,
         "schema": verdict::schema(),
         "record_types": inventory::TYPES,
@@ -207,5 +212,26 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
+    }
+
+    /// The extractor version is the hash of the fixed unit's text among the rest: another text
+    /// gives another version, and the version names this build's text. Control: a version that
+    /// leaves the text out gives the same version for both.
+    #[test]
+    fn the_extractor_version_hashes_the_shape_unit_s_text() -> anyhow::Result<()> {
+        let rules = super::Rules {
+            text: "# Rules\n".to_owned(),
+            ingest_notes: None,
+            validators: crate::records_schema::Validators::build(&[])?,
+            extract: serde_json::Value::Null,
+            settings: Ok(crate::extract_toml::Config::default()),
+        };
+        let version = |text: &str| super::version_of(&rules, "example-model", 150_000, text);
+        assert_ne!(version("one view"), version("another view"));
+        assert_eq!(
+            super::extractor_version(&rules, "example-model", 150_000),
+            version(&super::shape_text())
+        );
+        Ok(())
     }
 }

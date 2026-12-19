@@ -200,8 +200,8 @@ fn older_commitment() -> String {
 }
 
 /// The promise thread, another channel's older promise, and `index.md` already linking the path
-/// the other thread will create, so its write is no orphan.
-fn colliding_world(label: &str) -> Result<World> {
+/// the other writer will create, so its write is no orphan.
+fn older_world(label: &str) -> Result<World> {
     let mut world = World::new(label)?;
     promise_thread(&world)?;
     world.window(
@@ -219,10 +219,40 @@ fn colliding_world(label: &str) -> Result<World> {
     )?;
     world.link(COMMITMENT)?;
     world.start()?;
+    Ok(world)
+}
+
+/// [`older_world`], with another thread creating the older commitment at the minted path
+/// through the server while the model answers.
+fn colliding_world(label: &str) -> Result<World> {
+    let world = older_world(label)?;
     world
         .model
         .hook(Some(world.create_hook(COMMITMENT, &older_commitment())?))?;
     Ok(world)
+}
+
+/// [`older_world`], with the older commitment committed at the minted path straight to the
+/// remote while the model answers: the server's `record show` does not see it, so the change
+/// is sent, and the server's refused push and rebase answer a `409` on the path.
+fn remote_colliding_world(label: &str) -> Result<World> {
+    let world = older_world(label)?;
+    world
+        .model
+        .hook(Some(world.remote_hook(COMMITMENT, &older_commitment())))?;
+    Ok(world)
+}
+
+/// [`minted`] with another key, as a model that read the path-taken refusal answers.
+fn renamed() -> Value {
+    let mut renamed = minted();
+    if let Some(new) = renamed
+        .pointer_mut("/new_records/0")
+        .and_then(Value::as_object_mut)
+    {
+        new.insert("key".to_owned(), json!("publish-the-release-notes"));
+    }
+    renamed
 }
 
 /// A new record's path that another thread creates while the model answers is read with
@@ -238,14 +268,7 @@ fn colliding_world(label: &str) -> Result<World> {
 fn a_new_path_another_thread_takes_during_the_call_is_refused_back_to_the_model() -> Result<()> {
     let mut world = colliding_world("extract-path-taken")?;
     world.model.answer(&minted())?;
-    let mut renamed = minted();
-    if let Some(new) = renamed
-        .pointer_mut("/new_records/0")
-        .and_then(Value::as_object_mut)
-    {
-        new.insert("key".to_owned(), json!("publish-the-release-notes"));
-    }
-    world.model.answer(&renamed)?;
+    world.model.answer(&renamed())?;
     let output = world.extract(&["--session", "test-run", PROMISE])?;
     assert_eq!(output.exit_code, 0, "{output:?}");
     assert_eq!(world.model.calls()?, 2, "{output:?}");
@@ -285,6 +308,76 @@ fn a_new_path_still_taken_on_the_second_answer_holds_the_thread() -> Result<()> 
     assert_eq!(output.exit_code, 1, "{output:?}");
     assert_eq!(world.model.calls()?, 2, "{output:?}");
     assert_eq!(outcome(&output, PROMISE)?, "held");
+    assert_eq!(world.entry(PROMISE)?, None);
+    assert_eq!(world.read(COMMITMENT)?, older_commitment());
+    assert!(!world.tree().join(PAGE).exists());
+    Ok(())
+}
+
+/// A new record's path another writer commits straight to the remote, which the server's
+/// `record show` does not see, is a `409` on that path when the change is sent: the unit is
+/// built again, the model is called again, and its answer, naming the path again, is refused
+/// back to it with the reason, so it chooses another key and the change lands, in three calls.
+/// Control: a build that holds the thread on a `409` on a new record's path ends after one
+/// call.
+#[test]
+fn a_409_on_a_new_records_path_builds_the_unit_again_and_the_model_chooses_another_key(
+) -> Result<()> {
+    let mut world = remote_colliding_world("extract-409-new-path")?;
+    world.model.answer(&minted())?;
+    world.model.answer(&minted())?;
+    world.model.answer(&renamed())?;
+    let output = world.extract(&["--session", "test-run", PROMISE])?;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    assert_eq!(world.model.calls()?, 3, "{output:?}");
+    let requests = world.model.requests()?;
+    let reason = requests
+        .get(2)
+        .and_then(|(_, body)| body.pointer("/messages/2/content/0"))
+        .context("the third request sends the refusal back")?;
+    assert!(
+        reason.to_string().contains(COMMITMENT) && reason.to_string().contains("already holds"),
+        "{reason}"
+    );
+    assert_eq!(outcome(&output, PROMISE)?, "written");
+    assert_eq!(world.read(COMMITMENT)?, older_commitment());
+    let record = world.read("commitments/publish-the-release-notes.md")?;
+    assert!(record.contains(PROMISE_QUOTE), "{record}");
+    let log = world
+        .server
+        .as_mut()
+        .context("the server is running")?
+        .stop_and_read_stdout()?;
+    assert!(
+        log.iter().any(|line| line.contains("\"status\":409")),
+        "{log:?}"
+    );
+    Ok(())
+}
+
+/// A thread whose answers keep failing holds after four calls, two builds of its unit with two
+/// calls each: here the first answer misquotes its message, the second lands on the server as
+/// a `409` on its new path, and both answers of the second build name that path again. Nothing
+/// of the thread is written, no entry is made, and the other writer's record stands. Control: a
+/// build that calls the model a third time in a build makes a fifth call.
+#[test]
+fn a_thread_holds_when_its_calls_run_out_after_four() -> Result<()> {
+    let world = remote_colliding_world("extract-four-calls")?;
+    let mut misquoted = minted();
+    if let Some(quote) = misquoted.pointer_mut("/new_records/0/quotes/0/quote") {
+        *quote = json!("I will publish the release notes tomorrow morning");
+    }
+    world.model.answer(&misquoted)?;
+    world.model.answer(&minted())?;
+    let output = world.extract(&["--session", "test-run", PROMISE])?;
+    assert_eq!(output.exit_code, 1, "{output:?}");
+    assert_eq!(world.model.calls()?, 4, "{output:?}");
+    assert_eq!(outcome(&output, PROMISE)?, "held");
+    let held = extract_lines(&output, PROMISE)
+        .into_iter()
+        .find(|line| line.starts_with(&format!("ctx extract: {PROMISE} held: ")))
+        .context("a held line")?;
+    assert!(held.contains("path-taken"), "{held}");
     assert_eq!(world.entry(PROMISE)?, None);
     assert_eq!(world.read(COMMITMENT)?, older_commitment());
     assert!(!world.tree().join(PAGE).exists());

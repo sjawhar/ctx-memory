@@ -418,11 +418,11 @@ impl World {
     /// A hook that commits `content` at `path` straight to the remote, as a person editing on
     /// GitHub would: the server sees it only at its next pull, or when a push of its own is
     /// refused and its rebase finds the commit.
-    fn remote_hook(&self, path: &str, content: &str) -> Result<Hook> {
-        let root = self.root.clone();
+    fn remote_hook(&self, path: &str, content: &str) -> Hook {
+        let root = self.root.to_path_buf();
         let path = path.to_owned();
         let content = content.to_owned();
-        Ok(Box::new(move || {
+        Box::new(move || {
             let other = root.join("other");
             git(&root, &["clone", "--quiet", "remote.git", "other"])?;
             let file = other.join(&path);
@@ -433,7 +433,7 @@ impl World {
             git(&other, &["add", "."])?;
             commit(&other, "an edit straight to the remote")?;
             git(&other, &["push", "--quiet", "origin", "main"]).map(drop)
-        }))
+        })
     }
 }
 
