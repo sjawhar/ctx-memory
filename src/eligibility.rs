@@ -192,13 +192,14 @@ pub enum Decision {
     Unknown,
 }
 
-/// Who wrote a message, as the rule tells.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Who wrote a message, as the rule tells; unknown until something tells it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AuthorKind {
     Person,
     Agent,
     Bot,
+    #[default]
     Unknown,
 }
 

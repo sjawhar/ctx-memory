@@ -71,9 +71,9 @@ pub struct Match {
 
 /// Whether JSON leaves `author_kind` out: for anyone but an agent or a bot, so an entry without
 /// it is neither.
-#[allow(clippy::ref_option, clippy::trivially_copy_pass_by_ref)] // serde passes a reference.
-const fn unnamed(author_kind: &Option<AuthorKind>) -> bool {
-    !matches!(author_kind, Some(AuthorKind::Agent | AuthorKind::Bot))
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference.
+const fn unnamed(author_kind: &AuthorKind) -> bool {
+    !matches!(author_kind, AuthorKind::Agent | AuthorKind::Bot)
 }
 
 /// A new non-context source record and its tree matches.
@@ -88,7 +88,7 @@ pub struct NewMessage {
     /// in its [`Byline`]. JSON names it only for an agent or a bot, and a window's `delta.json`
     /// never holds it.
     #[serde(default, skip_serializing_if = "unnamed")]
-    pub author_kind: Option<AuthorKind>,
+    pub author_kind: AuthorKind,
     pub is_reply: bool,
     pub thread: Option<String>,
     pub excerpt: String,
@@ -104,7 +104,7 @@ pub struct ReplyRef {
     pub author: Option<String>,
     /// As [`NewMessage::author_kind`].
     #[serde(default, skip_serializing_if = "unnamed")]
-    pub author_kind: Option<AuthorKind>,
+    pub author_kind: AuthorKind,
     pub how: String,
     pub excerpt: String,
 }
@@ -449,7 +449,7 @@ impl Delta {
     /// written from; a message the store holds in no such version keeps the excerpt the delta
     /// wrote. Each of the `oldest` first new messages is given its author's kind as
     /// `eligibility` tells it from the message the store holds, read once for each; with no
-    /// store, which only a tree whose sources tell no author loads none of, every author is
+    /// store, which only a tree whose sources tell no author loads none of, every author stays
     /// unknown, as the store would say, so a kind never hangs on whether the store was loaded.
     ///
     /// # Errors
@@ -462,7 +462,7 @@ impl Delta {
         oldest: usize,
     ) -> Result<()> {
         let Some(served) = served else {
-            return self.mark_authors(oldest, |_| Ok(AuthorKind::Unknown));
+            return Ok(());
         };
         for message in &mut self.new_messages {
             serve_excerpt(&message.pointer, &mut message.excerpt, &served.mentions)?;
@@ -485,12 +485,15 @@ impl Delta {
         let mut kinds = BTreeMap::new();
         for message in self.new_messages.iter_mut().take(oldest) {
             let kind = kind_of(&message.pointer)?;
-            message.author_kind = Some(kind);
+            message.author_kind = kind;
             kinds.insert(message.pointer.as_str(), kind);
         }
         for flag in &mut self.unreviewed {
             for reply in &mut flag.replies {
-                reply.author_kind = kinds.get(reply.pointer.as_str()).copied();
+                reply.author_kind = kinds
+                    .get(reply.pointer.as_str())
+                    .copied()
+                    .unwrap_or_default();
             }
         }
         Ok(())
@@ -621,7 +624,7 @@ pub struct Staleness {
     pub author: Option<String>,
     /// As [`NewMessage::author_kind`] ([`mark_stale`]).
     #[serde(default, skip_serializing_if = "unnamed")]
-    pub author_kind: Option<AuthorKind>,
+    pub author_kind: AuthorKind,
     pub how: String,
     pub same_day: bool,
 }
@@ -778,7 +781,7 @@ fn match_arrivals(
             label: arrival.record.label.clone(),
             ts: arrival.record.ts,
             author: arrival.record.author.clone(),
-            author_kind: None,
+            author_kind: AuthorKind::Unknown,
             is_reply: arrival.record.thread.is_some(),
             thread: arrival.record.thread.clone(),
             excerpt: excerpt(&arrival.record.text),
@@ -860,7 +863,7 @@ fn flag_matches(
                     pointer: arrival.record.pointer.clone(),
                     ts: arrival.record.ts,
                     author: arrival.record.author.clone(),
-                    author_kind: None,
+                    author_kind: AuthorKind::Unknown,
                     how: matched.how.clone(),
                     excerpt: excerpt(&arrival.record.text),
                 });
@@ -1189,10 +1192,7 @@ fn render_unreviewed(lines: &mut Vec<String>, flags: &[OpenFlag]) {
             } else {
                 ""
             };
-            let byline = Byline(
-                reply.author_kind.unwrap_or(AuthorKind::Unknown),
-                reply.author.as_deref(),
-            );
+            let byline = Byline(reply.author_kind, reply.author.as_deref());
             lines.push(format!(
                 "  - {} {byline} ({}) `{}`{marker}: {}",
                 reply.ts, reply.how, reply.pointer, reply.excerpt
@@ -1268,12 +1268,11 @@ fn render_messages(lines: &mut Vec<String>, messages: &[NewMessage]) {
                 .join(", ")
         };
         let label = message.label.as_deref().unwrap_or("unlabeled");
-        let byline = Byline(
-            message.author_kind.unwrap_or(AuthorKind::Unknown),
-            message.author.as_deref(),
-        );
+        let byline = Byline(message.author_kind, message.author.as_deref());
+        // The slot comes first on the line, before the label: a label can be a party's own name,
+        // a Slack direct message's or a Matrix room's, which could hold a time and a slot.
         lines.push(format!(
-            "- {label} {} {byline} {kind} → {targets}",
+            "- {} {byline} in {label} {kind} → {targets}",
             message.ts
         ));
         lines.push(format!("  `{}` {}", message.pointer, message.excerpt));
@@ -1719,7 +1718,7 @@ pub fn staleness(
                             pointer: reply.pointer.clone(),
                             ts: reply.ts,
                             author: reply.author.clone(),
-                            author_kind: None,
+                            author_kind: AuthorKind::Unknown,
                             how: reply.how.clone(),
                             same_day,
                         });
@@ -1754,7 +1753,7 @@ pub fn mark_stale(
             kinds.insert(reply.pointer.clone(), kind);
             kind
         };
-        reply.author_kind = Some(kind);
+        reply.author_kind = kind;
     }
     Ok(())
 }

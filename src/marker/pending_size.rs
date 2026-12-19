@@ -81,7 +81,7 @@ fn message(pointer: &str, minute: u32) -> Result<NewMessage> {
         label: None,
         ts: time(minute)?,
         author: None,
-        author_kind: None,
+        author_kind: AuthorKind::Unknown,
         is_reply: false,
         thread: None,
         excerpt: "an excerpt as long as a real one, which a delta cuts at 160 characters"
@@ -403,7 +403,7 @@ fn flagged_messages_page_through_and_every_page_moves_on() -> Result<()> {
                 pointer: message.pointer.clone(),
                 ts: message.ts,
                 author: None,
-                author_kind: None,
+                author_kind: AuthorKind::Unknown,
                 how: "pointer".to_owned(),
                 excerpt: message.excerpt.clone(),
             }],
@@ -503,7 +503,7 @@ fn one_message_with_more_flags_than_an_answer_holds_stays_within_it() -> Result<
                 pointer: only.pointer.clone(),
                 ts: only.ts,
                 author: None,
-                author_kind: None,
+                author_kind: AuthorKind::Unknown,
                 how: "pointer".to_owned(),
                 excerpt: only.excerpt.clone(),
             }],
@@ -663,7 +663,7 @@ fn the_kinds_an_answer_names_count_against_its_size() -> Result<()> {
     assert!(delta
         .new_messages
         .iter()
-        .all(|message| message.author_kind == Some(AuthorKind::Bot)));
+        .all(|message| message.author_kind == AuthorKind::Bot));
     assert!(
         delta::answer_len_of(&named) <= budget,
         "the named answer is past its size"

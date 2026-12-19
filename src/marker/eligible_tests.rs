@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use super::{page_in, pending_in, Pending, Serving};
 use crate::config::{DataDir, TreeConfig};
 use crate::delta::{Delta, NewMessage};
-use crate::eligibility::Eligibility;
+use crate::eligibility::{AuthorKind, Eligibility};
 use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::windows::{Manifest, SourcedRecord, Status};
@@ -128,7 +128,7 @@ fn window(data: &DataDir, messages: &[Message]) -> Result<Vec<u8>> {
             label: Some(label.to_owned()),
             ts: time(minute)?,
             author: Some(listed.author.to_owned()),
-            author_kind: None,
+            author_kind: AuthorKind::Unknown,
             is_reply: false,
             thread: None,
             excerpt: "a message".to_owned(),

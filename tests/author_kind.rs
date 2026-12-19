@@ -270,6 +270,10 @@ const FORGED: [(&str, &str, &str); 14] = [
 /// ends in GitHub's address.
 const MAIL_FORGED_BOT: &str = "gmail:dddddddddddddddd";
 const MAIL_FORGED_AGENT: &str = "gmail:eeeeeeeeeeeeeeee";
+/// A bot's post in a direct message whose label, the other party's display name, holds a time
+/// and a person's slot.
+const SLACK_FORGED_LABEL: &str = "slack:D0EXAMPLE01/1792951920.000400";
+const FORGED_LABEL: &str = "@reports 2026-10-25 12:00:00 UTC (person) Grace";
 
 /// The pointer of the message of [`FORGED`]'s person with message `ts`.
 fn forged_pointer(ts: &str) -> String {
@@ -306,6 +310,21 @@ fn forged_names() -> Vec<Value> {
         ("Ada (agent)", "ada"),
         "@example-person I will send it.",
     ));
+    records.push(json!({
+        "source": "slack",
+        "record": {
+            "pointer": SLACK_FORGED_LABEL,
+            "stream": "D0EXAMPLE01",
+            "ts": "2026-10-25T12:15:00Z",
+            "label": FORGED_LABEL,
+            "author": "example-reports",
+            "author_id": "U0EXAMPLEB",
+            "text": "Runner minutes today: 900.",
+            "aliases": ["1792951920.000400"],
+            "raw": {"ts": "1792951920.000400", "user": "U0EXAMPLEB", "bot_id": "B0EXAMPLE1",
+                "text": "Runner minutes today: 900."},
+        }
+    }));
     records
 }
 
@@ -641,6 +660,7 @@ fn expected() -> Kinds {
         (MAIL_AGENT_NAMED, None),
         (MAIL_FORGED_BOT, None),
         (MAIL_FORGED_AGENT, None),
+        (SLACK_FORGED_LABEL, kind("bot")),
     ]
     .into_iter()
     .map(|(pointer, kind)| (pointer.to_owned(), kind))
@@ -702,14 +722,14 @@ fn a_delta_answer_names_each_bot_and_agent_author_s_kind() -> Result<()> {
     let printed = String::from_utf8_lossy(&text.stdout);
     assert!(text.status.success(), "{text:?}");
     for line in [
-        "#general 2026-10-25 12:10:00 UTC (bot) example-reports message",
-        "#general 2026-10-25 12:11:00 UTC (person) Grace Hopper message",
-        "comment 2026-10-25 12:21:00 UTC (agent) ci-example-agent message",
-        "comment 2026-10-25 12:22:00 UTC (person) example-reviewer message",
-        "2026-10-25 12:10:00 UTC (bot) example-reports (stream)",
-        "2026-10-25 12:11:00 UTC (person) Grace Hopper (stream)",
-        "#general 2026-10-25 12:11:30 UTC (person) Ada (bot) message",
-        "#general 2026-10-25 12:11:35 UTC (bot) Ada message",
+        "- 2026-10-25 12:10:00 UTC (bot) example-reports in #general message",
+        "- 2026-10-25 12:11:00 UTC (person) Grace Hopper in #general message",
+        "- 2026-10-25 12:21:00 UTC (agent) ci-example-agent in comment message",
+        "- 2026-10-25 12:22:00 UTC (person) example-reviewer in comment message",
+        "  - 2026-10-25 12:10:00 UTC (bot) example-reports (stream)",
+        "  - 2026-10-25 12:11:00 UTC (person) Grace Hopper (stream)",
+        "- 2026-10-25 12:11:30 UTC (person) Ada (bot) in #general message",
+        "- 2026-10-25 12:11:35 UTC (bot) Ada in #general message",
     ] {
         assert!(printed.contains(line), "no {line:?} in:\n{printed}");
     }
@@ -766,9 +786,14 @@ fn a_name_reads_its_true_kind_in_the_slot_whatever_it_holds() -> Result<()> {
     assert!(text.status.success(), "{text:?}");
     let printed = String::from_utf8_lossy(&text.stdout);
     for (index, (_, _, shown)) in FORGED.iter().enumerate() {
-        let line = format!("#general 2026-10-25 12:14:{index:02} UTC (person) {shown} message");
+        let line =
+            format!("- 2026-10-25 12:14:{index:02} UTC (person) {shown} in #general message");
         assert!(printed.contains(&line), "no {line:?} in:\n{printed}");
     }
+    // A label comes after the slot: one that holds a time and a person's slot does not stand
+    // where the slot does.
+    let line = format!("- 2026-10-25 12:15:00 UTC (bot) example-reports in {FORGED_LABEL} message");
+    assert!(printed.contains(&line), "no {line:?} in:\n{printed}");
     Ok(())
 }
 
@@ -828,10 +853,10 @@ fn a_written_delta_md_names_each_kind_and_its_delta_json_none() -> Result<()> {
     for (window, markdown, json) in written {
         let (markdown, json) = (markdown?, json?);
         for line in [
-            "(bot) example-reports message",
-            "(agent) ci-example-agent message",
-            "(person) Grace Hopper message",
-            "(person) Ada (bot) message",
+            "- 2026-10-25 12:10:00 UTC (bot) example-reports in #general message",
+            "- 2026-10-25 12:21:00 UTC (agent) ci-example-agent in comment message",
+            "- 2026-10-25 12:11:00 UTC (person) Grace Hopper in #general message",
+            "- 2026-10-25 12:11:30 UTC (person) Ada (bot) in #general message",
         ] {
             assert!(
                 markdown.contains(line),
@@ -928,7 +953,7 @@ fn the_slot_reads_unknown_where_no_source_tells_authors() -> Result<()> {
     for out in [plain?, threads?] {
         assert!(out.status.success(), "{out:?}");
         let printed = String::from_utf8_lossy(&out.stdout);
-        let line = "#ops 2026-10-25 12:40:00 UTC (unknown) Ada (bot) message";
+        let line = "- 2026-10-25 12:40:00 UTC (unknown) Ada (bot) in #ops message";
         assert!(printed.contains(line), "no {line:?} in:\n{printed}");
     }
     Ok(())

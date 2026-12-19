@@ -356,7 +356,8 @@ protocol)
  slot="${CTX_SERVER##*:}"
  kill -0 "$(cat "$TEST_ROOT/server-$slot.pid" 2>/dev/null)" 2>/dev/null
  test -f "$TEST_ROOT/server-$slot"
- echo '{"data":{"client":1,"server":1}}' ;;
+ # This release's protocol (src/protocol.rs), which the runner checks before any session.
+ echo '{"data":{"client":5,"server":5}}' ;;
 marker) echo '{"data":{"marker":{"version":1,"window":"20261127T010000Z-0000"}}}' ;;
 thread)
  server="${CTX_SERVER-}"

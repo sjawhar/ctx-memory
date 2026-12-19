@@ -967,7 +967,7 @@ mod tests {
     };
     use crate::config::{DataDir, DEFAULT_PAGE_MESSAGES};
     use crate::delta::Delta;
-    use crate::eligibility::Eligibility;
+    use crate::eligibility::{AuthorKind, Eligibility};
     use crate::exclude::Exclusion;
     use crate::windows::{Manifest, Status};
 
@@ -1022,7 +1022,7 @@ mod tests {
                     label: None,
                     ts: end,
                     author: None,
-                    author_kind: None,
+                    author_kind: AuthorKind::Unknown,
                     is_reply: false,
                     thread: None,
                     excerpt: String::new(),
