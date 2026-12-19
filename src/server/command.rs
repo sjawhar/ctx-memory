@@ -20,7 +20,6 @@ use super::{abandoned, dropped, window_count, Deadline, Following, Listener, Sha
 use crate::cli::{self, Remote};
 use crate::context::Context;
 use crate::context_source::{self, Scope, WindowContext};
-use crate::eligibility::report::Inputs;
 use crate::git::Repo;
 use crate::output::{Outcome, Sink};
 use crate::protocol::{self, Captured, CommandRequest, Draft};
@@ -52,12 +51,27 @@ pub fn run_captured(
     context: &Context,
     unit_context: ContextAccess,
 ) -> Captured {
-    let drafts: Vec<Doc> = drafts
+    run_on(argv, &documents(drafts), context, unit_context)
+}
+
+/// The records a remote caller sent for `cite verify` to check as text, each standing for the
+/// file the caller named by its path.
+fn documents(drafts: Vec<Draft>) -> Vec<Doc> {
+    drafts
         .into_iter()
         .map(|draft| Doc::from_text(PathBuf::from(draft.path), draft.content))
-        .collect();
+        .collect()
+}
+
+/// [`run_captured`] with the drafts already read as records.
+fn run_on(
+    argv: &[String],
+    drafts: &[Doc],
+    context: &Context,
+    unit_context: ContextAccess,
+) -> Captured {
     captured(argv, move |parsed, sink| {
-        cli::run_loaded_with(parsed, context, &drafts, unit_context, sink)
+        cli::run_loaded_with(parsed, context, drafts, unit_context, sink)
     })
 }
 
@@ -291,11 +305,13 @@ enum Ran {
 /// Runs one command once it holds the tree, unless its client gave up while it waited.
 ///
 /// A `thread --unit` of `unit` first reads what the context source may say of it for the
-/// caller `email` ([`unit_context`]), before it takes the tree. A command that reads no record
-/// of the tree ([`reads_no_record`]) takes what it reads of it and gives the tree back before it
-/// reads the share, which can take minutes, so no write and no other command waits for that. It
-/// asks `waiting` before each window it reads, and stops once its client gave up. Every other
-/// command holds the tree to its end.
+/// caller `email` ([`unit_context`]), before it takes the tree. A command [`cli::take`] covers
+/// takes what it reads of the tree and gives the tree back before it reads the share or asks a
+/// source, each of which can take minutes, so no write and no other command waits for that:
+/// `ctx eligible`, `ctx resolve` and `ctx cite verify --live`. What they read besides — the
+/// share's windows, the record index, the sources — is never written under this copy's tree
+/// lock. Each asks `waiting` before each window, pointer or record it reads, and stops once its
+/// client gave up. Every other command holds the tree to its end.
 fn run_held(
     shared: &Shared,
     request: CommandRequest,
@@ -311,17 +327,13 @@ fn run_held(
         },
         None => ContextAccess::Withheld,
     };
+    let drafts = documents(request.drafts);
     let tree = shared.tree()?;
     if waiting.gave_up() {
         return Ok(Ran::Dropped);
     }
-    let Some(inputs) = parsed.and_then(|parsed| reads_no_record(parsed, &tree)) else {
-        return Ok(Ran::Answered(run_captured(
-            &request.argv,
-            request.drafts,
-            &tree,
-            access,
-        )));
+    let Some(taken) = parsed.and_then(|parsed| cli::take(parsed, &tree, &drafts)) else {
+        return Ok(Ran::Answered(run_on(&request.argv, &drafts, &tree, access)));
     };
     drop(tree);
     let stopped = Cell::new(false);
@@ -333,27 +345,13 @@ fn run_held(
         gone
     };
     let captured = captured(&request.argv, |parsed, sink| {
-        cli::run_eligible_from(parsed, inputs, &gave_up, sink)
+        cli::run_taken(parsed, taken, &gave_up, sink)
     });
     Ok(if stopped.get() {
         Ran::Stopped
     } else {
         Ran::Answered(captured)
     })
-}
-
-/// What `parsed` reads of the loaded tree, when it reads no record of it, so it runs with the
-/// tree given back; `None` for a command that reads the tree.
-///
-/// `ctx eligible` reads the rule and the read-time exclusion the tree's `ctx.toml` configures,
-/// and then the windows of its data directory: every window of a range, which over a whole
-/// share took minutes. The windows are the fetch's, which writes them under its own lease and
-/// never under this copy's tree, so holding the tree while they are read kept nothing still.
-fn reads_no_record(parsed: &cli::Cli, context: &Context) -> Option<anyhow::Result<Inputs>> {
-    parsed
-        .command
-        .reads_no_record()
-        .then(|| Inputs::of(context))
 }
 
 /// What the request log says of a command: its name, the record a `record show`, `record put`

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Result};
 use serde::Serialize;
 
+use crate::config::{DataDir, SourceConfig, StateDir};
 use crate::context::Context;
 use crate::eligibility::Eligibility;
 use crate::output::printable;
@@ -105,61 +106,139 @@ pub struct Verification {
     pub quotes: usize,
 }
 
-/// Resolves `pointers` from the local store, then through each owning source's `resolve`
-/// operation, each as far as `reach` goes.
+/// What resolution reads of a tree: its configured sources, its data directory and this copy's
+/// state directory, which hold the record index. No record of the tree is among them.
+#[derive(Clone, Copy)]
+pub struct Reads<'a> {
+    sources: &'a [SourceConfig],
+    data: &'a DataDir,
+    state: &'a StateDir,
+}
+
+impl<'a> Reads<'a> {
+    /// What resolution reads of `context`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the data or the state directory cannot be resolved.
+    pub fn of(context: &'a Context) -> Result<Self> {
+        Ok(Self {
+            sources: &context.config.sources,
+            data: context.data()?,
+            state: context.state()?,
+        })
+    }
+}
+
+/// [`Reads`], copied, so a server takes them while it holds the tree and asks the sources, each
+/// for as long as its timeout allows, with the tree given back.
+pub struct Inputs {
+    sources: Vec<SourceConfig>,
+    data: DataDir,
+    state: StateDir,
+}
+
+impl Inputs {
+    /// What resolution reads of `context`, copied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the data or the state directory cannot be resolved.
+    pub fn of(context: &Context) -> Result<Self> {
+        let reads = Reads::of(context)?;
+        Ok(Self {
+            sources: reads.sources.to_vec(),
+            data: DataDir::new(reads.data.root().to_path_buf()),
+            state: StateDir::new(reads.state.root().to_path_buf()),
+        })
+    }
+
+    /// What the copies hold, as resolution reads it.
+    #[must_use]
+    pub fn reads(&self) -> Reads<'_> {
+        Reads {
+            sources: &self.sources,
+            data: &self.data,
+            state: &self.state,
+        }
+    }
+}
+
+/// Resolves `pointers` from the local store, loaded under `keep`, then through each owning
+/// source's `resolve` operation, each as far as `reach` goes, judging threads by `eligibility`.
+/// Before each pointer it asks `gave_up` whether its caller stopped waiting, and stops if so:
+/// each can wait on its source for as long as the source's timeout allows.
 ///
 /// # Errors
 ///
-/// Returns an error when the context has no state directory, a configured source cannot run, or
-/// the local store cannot be opened, updated, or read.
-pub fn resolve(context: &Context, pointers: &[String], reach: Reach) -> Result<Vec<Resolved>> {
-    let schemes = source::configured_schemes(&context.config.sources)?;
-    let store = Store::load(context.data()?, context.state()?, &Keep::of(context)?)?;
-    let mentions = Mentions::new(&store, &context.config.sources)?;
-    let eligibility = Eligibility::configured(&context.config)?;
+/// Returns an error when a configured source cannot run, the local store cannot be opened,
+/// updated, or read, or `gave_up` says the caller stopped waiting.
+pub fn resolve(
+    reads: Reads<'_>,
+    keep: &Keep<'_>,
+    eligibility: &Eligibility,
+    pointers: &[String],
+    reach: Reach,
+    gave_up: &dyn Fn() -> bool,
+) -> Result<Vec<Resolved>> {
+    let Reads {
+        sources,
+        data,
+        state,
+    } = reads;
+    let schemes = source::configured_schemes(sources)?;
+    let store = Store::load(data, state, keep)?;
+    let mentions = Mentions::new(&store, sources)?;
     let lookup = Lookup {
-        context,
+        sources,
+        state,
         store: &store,
         schemes: &schemes,
         mentions: &mentions,
-        eligibility: &eligibility,
+        eligibility,
     };
     pointers
         .iter()
-        .map(|input| match schemes.parse(input) {
-            Some(pointer) => {
-                let resolved = resolve_with_live(lookup, &pointer, reach, ResolutionMode::Resolve)?;
-                let source_error = resolved.source_error;
-                let missing = matches!(reach, Reach::One)
-                    && resolved.text.is_none()
-                    && resolved.records.is_empty()
-                    && source_error.is_none();
-                let source_failed = source_error.is_some();
-                Ok(Resolved {
-                    input: input.clone(),
-                    pointer: Some(pointer.to_string()),
-                    text: resolved.text,
-                    records: resolved.records,
-                    error: source_error.or_else(|| missing.then(|| "not found".to_owned())),
-                    omitted_messages: resolved.omitted_messages,
-                    dropped_messages: resolved.dropped_messages,
-                    live_error: resolved.live_error,
-                    source_error: source_failed,
-                    missing,
-                })
+        .map(|input| {
+            if gave_up() {
+                bail!("the caller stopped waiting for this answer");
             }
-            None => Ok(Resolved {
-                input: input.clone(),
-                pointer: None,
-                text: None,
-                records: Vec::new(),
-                error: Some("invalid or unregistered pointer".to_owned()),
-                source_error: false,
-                missing: false,
-                omitted_messages: None,
-                dropped_messages: None,
-                live_error: None,
-            }),
+            Ok(match schemes.parse(input) {
+                Some(pointer) => {
+                    let resolved =
+                        resolve_with_live(lookup, &pointer, reach, ResolutionMode::Resolve)?;
+                    let source_error = resolved.source_error;
+                    let missing = matches!(reach, Reach::One)
+                        && resolved.text.is_none()
+                        && resolved.records.is_empty()
+                        && source_error.is_none();
+                    let source_failed = source_error.is_some();
+                    Resolved {
+                        input: input.clone(),
+                        pointer: Some(pointer.to_string()),
+                        text: resolved.text,
+                        records: resolved.records,
+                        error: source_error.or_else(|| missing.then(|| "not found".to_owned())),
+                        omitted_messages: resolved.omitted_messages,
+                        dropped_messages: resolved.dropped_messages,
+                        live_error: resolved.live_error,
+                        source_error: source_failed,
+                        missing,
+                    }
+                }
+                None => Resolved {
+                    input: input.clone(),
+                    pointer: None,
+                    text: None,
+                    records: Vec::new(),
+                    error: Some("invalid or unregistered pointer".to_owned()),
+                    source_error: false,
+                    missing: false,
+                    omitted_messages: None,
+                    dropped_messages: None,
+                    live_error: None,
+                },
+            })
         })
         .collect()
 }
@@ -183,6 +262,29 @@ pub fn verify(
     drafts: &[Doc],
     live: bool,
 ) -> Result<Verification> {
+    verify_documents(context, &named_documents(context, files, drafts)?, live)
+}
+
+/// The documents [`verify`] checks for `files`, each copied, so a check of them can run with the
+/// tree given back.
+///
+/// # Errors
+///
+/// Returns an error when a named file is no record of the tree.
+pub fn copied_documents(context: &Context, files: &[PathBuf], drafts: &[Doc]) -> Result<Vec<Doc>> {
+    Ok(named_documents(context, files, drafts)?
+        .into_iter()
+        .map(|document| Doc::from_text(document.rel.clone(), document.raw.clone()))
+        .collect())
+}
+
+/// The documents a check of `files` reads, in the order they are named, each once: a draft the
+/// caller sent for a file stands for it, and no file names every document of the tree.
+fn named_documents<'a>(
+    context: &'a Context,
+    files: &[PathBuf],
+    drafts: &'a [Doc],
+) -> Result<Vec<&'a Doc>> {
     let mut documents: Vec<&Doc> = Vec::new();
     if files.is_empty() {
         documents.extend(&context.tree.docs);
@@ -199,7 +301,7 @@ pub fn verify(
             documents.push(document);
         }
     }
-    verify_documents(context, &documents, live)
+    Ok(documents)
 }
 
 /// Verifies source resolution and quote containment in `documents`.
@@ -225,19 +327,46 @@ pub fn verify_documents_under(
     documents: &[&Doc],
     live: bool,
 ) -> Result<Verification> {
-    let schemes = source::configured_schemes(&context.config.sources)?;
-    let store = Store::load(context.data()?, context.state()?, keep)?;
-    let mentions = Mentions::new(&store, &context.config.sources)?;
+    verify_with(Reads::of(context)?, keep, documents, live, &|| false)
+}
+
+/// [`verify_documents_under`] from what it reads of a tree. Before each document it asks
+/// `gave_up` whether its caller stopped waiting, and stops if so: with `live`, each can wait on
+/// its sources for as long as their timeouts allow.
+///
+/// # Errors
+///
+/// Returns an error when a requested live source cannot run, the local store cannot be opened,
+/// updated, or read, or `gave_up` says the caller stopped waiting.
+pub fn verify_with(
+    reads: Reads<'_>,
+    keep: &Keep<'_>,
+    documents: &[&Doc],
+    live: bool,
+    gave_up: &dyn Fn() -> bool,
+) -> Result<Verification> {
+    let Reads {
+        sources,
+        data,
+        state,
+    } = reads;
+    let schemes = source::configured_schemes(sources)?;
+    let store = Store::load(data, state, keep)?;
+    let mentions = Mentions::new(&store, sources)?;
     let mut verification = Verification::default();
     let eligibility = Eligibility::off();
     let lookup = Lookup {
-        context,
+        sources,
+        state,
         store: &store,
         schemes: &schemes,
         mentions: &mentions,
         eligibility: &eligibility,
     };
     for document in documents {
+        if gave_up() {
+            bail!("the caller stopped waiting for this check");
+        }
         verify_document(lookup, document, live, &mut verification)?;
     }
     Ok(verification)

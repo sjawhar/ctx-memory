@@ -21,7 +21,7 @@ pub(super) fn verify_pointers(
     verification: &mut Verification,
 ) -> Result<Evidence> {
     let Lookup {
-        context,
+        sources,
         store,
         schemes,
         mentions,
@@ -56,7 +56,7 @@ pub(super) fn verify_pointers(
                 .entry(found.pointer.scheme.clone())
                 .or_default() += 1;
             let status =
-                if is_source_pointer && source_verbatim_unknown(context, store, &found.pointer)? {
+                if is_source_pointer && source_verbatim_unknown(sources, store, &found.pointer)? {
                     SourceStatus::Undeclared
                 } else {
                     SourceStatus::NotVerbatim

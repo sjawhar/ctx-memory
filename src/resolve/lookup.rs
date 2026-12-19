@@ -5,8 +5,7 @@ use std::num::NonZeroUsize;
 use anyhow::{anyhow, Context as _, Result};
 use chrono::Utc;
 
-use crate::config::SourceConfig;
-use crate::context::Context;
+use crate::config::{SourceConfig, StateDir};
 use crate::eligibility::Eligibility;
 use crate::pointer::{Pointer, Schemes};
 use crate::record::render;
@@ -28,11 +27,13 @@ pub(super) struct ResolvedText {
     pub(super) live_error: Option<String>,
 }
 
-/// What every lookup reads: the run's context, the local store, the configured schemes, and
-/// the names a served Slack message's mentions read with.
+/// What every lookup reads: the tree's configured sources, this copy's state directory, the
+/// local store, the configured schemes, and the names a served Slack message's mentions read
+/// with.
 #[derive(Clone, Copy)]
 pub(super) struct Lookup<'a> {
-    pub(super) context: &'a Context,
+    pub(super) sources: &'a [SourceConfig],
+    pub(super) state: &'a StateDir,
     pub(super) store: &'a Store,
     pub(super) schemes: &'a Schemes,
     pub(super) mentions: &'a Mentions<'a>,
@@ -113,8 +114,11 @@ fn resolves_live(source: &SourceConfig) -> bool {
     source::builtin_ops(&source.kind).is_none_or(|ops| ops.contains(&source::Op::Resolve))
 }
 
-fn source_for_scheme<'a>(context: &'a Context, scheme: &str) -> Result<Option<&'a SourceConfig>> {
-    for source in &context.config.sources {
+fn source_for_scheme<'a>(
+    sources: &'a [SourceConfig],
+    scheme: &str,
+) -> Result<Option<&'a SourceConfig>> {
+    for source in sources {
         if source::scheme(source)? == scheme {
             return Ok(Some(source));
         }
@@ -129,11 +133,11 @@ fn source_for_scheme<'a>(context: &'a Context, scheme: &str) -> Result<Option<&'
 /// in the verbatim declaration a fetch writes to `sources.json`: until one has, the offline
 /// check treats the source as non-verbatim by default, which is a guess, not knowledge.
 pub(super) fn source_verbatim_unknown(
-    context: &Context,
+    sources: &[SourceConfig],
     store: &Store,
     pointer: &Pointer,
 ) -> Result<bool> {
-    let Some(source) = source_for_scheme(context, &pointer.scheme)? else {
+    let Some(source) = source_for_scheme(sources, &pointer.scheme)? else {
         return Ok(false);
     };
     if is_builtin_source(source) {
@@ -149,7 +153,8 @@ pub(super) fn resolve_with_live(
     mode: ResolutionMode,
 ) -> Result<ResolvedText> {
     let Lookup {
-        context,
+        sources,
+        state,
         store,
         schemes,
         mentions,
@@ -165,7 +170,7 @@ pub(super) fn resolve_with_live(
     let needs_verbatim = mode.needs_verbatim();
     let force_live = mode.force_live();
     let source = (text.is_none() || needs_verbatim || force_live)
-        .then(|| source_for_scheme(context, &pointer.scheme))
+        .then(|| source_for_scheme(sources, &pointer.scheme))
         .transpose()?
         .flatten();
     let source_verbatim = if needs_verbatim {
@@ -211,7 +216,7 @@ pub(super) fn resolve_with_live(
             live_error: None,
         });
     };
-    let outcome = resolve_from_source(context, source, &pointer.scheme, pointer, schemes)?;
+    let outcome = resolve_from_source(state, source, &pointer.scheme, pointer, schemes)?;
     if let Some(error) = outcome.error.as_deref() {
         // A thread the store holds, whose messages the rule drops all, answers from the store
         // when the live read fails: that read was an extra one of a thread the store answers.
@@ -249,13 +254,13 @@ pub(super) fn resolve_with_live(
 }
 
 fn resolve_from_source(
-    context: &Context,
+    state: &StateDir,
     spec: &SourceConfig,
     scheme: &str,
     pointer: &Pointer,
     schemes: &Schemes,
 ) -> Result<crate::source::SourceOutcome> {
-    let state_dir = context.state()?.source_state(&spec.id);
+    let state_dir = state.source_state(&spec.id);
     std::fs::create_dir_all(&state_dir)
         .with_context(|| format!("creating {}", state_dir.display()))?;
     let request = SourceRequest::Resolve(ResolveRequest {

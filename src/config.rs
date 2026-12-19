@@ -180,7 +180,7 @@ pub struct MeetingSettle {
     pub date_passed: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct SourceConfig {
     pub id: String,
     pub kind: String,
