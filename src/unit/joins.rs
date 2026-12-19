@@ -418,6 +418,35 @@ fn events_between(
     sources.store.delivered_between(&calendars, from, to)
 }
 
+/// How long before notes or a transcript an event may start and still be read for them: a
+/// meeting may run for hours, and a transcript's file is written when its recording ends.
+const EVENT_LOOKBACK: Duration = Duration::days(1);
+
+/// The stored Calendar event a meeting's notes or transcript made at `at` joins: one their time
+/// is at ([`at_event`]: inside its span, or within [`MEETING_SLACK`] of its start), whose title
+/// is `title` once normalized when one is given, the one starting nearest `at` when several
+/// are.
+fn event_at(
+    sources: &Sources<'_>,
+    at: DateTime<Utc>,
+    title: Option<&str>,
+) -> Result<Option<Stored>> {
+    Ok(
+        events_between(sources, at - EVENT_LOOKBACK, at + MEETING_SLACK)?
+            .into_iter()
+            .filter(|event| {
+                title.is_none_or(|title| {
+                    event
+                        .record
+                        .title
+                        .as_deref()
+                        .is_some_and(|stored| same_title(stored, title))
+                }) && at_event(event.record.ts, event_end(&event.record), at)
+            })
+            .min_by_key(|event| (event.record.ts - at).abs()),
+    )
+}
+
 /// The event join 3 matches `message` to: the event its Gemini notes title names, the event a
 /// transcript was recorded in, or the Calendar event the message is. Notes that match no event
 /// are noted in `misses`, with why.
@@ -446,35 +475,17 @@ fn event_of(
                     misses.push(miss(Miss::NotInTable));
                     return Ok(None);
                 };
-                // Notes are written during or after their meeting, which may run for hours: an
-                // event that starts up to a day before is read, and the notes join it by the one
-                // test transcripts and `ctx settle` apply.
-                let matched = events_between(sources, at - Duration::days(1), at + MEETING_SLACK)?
-                    .into_iter()
-                    .filter(|event| {
-                        event
-                            .record
-                            .title
-                            .as_deref()
-                            .is_some_and(|title| same_title(title, notes.event))
-                            && at_event(event.record.ts, event_end(&event.record), at)
-                    })
-                    .min_by_key(|event| (event.record.ts - at).abs());
+                let matched = event_at(sources, at, Some(notes.event))?;
                 if matched.is_none() {
                     misses.push(miss(Miss::NoEvent));
                 }
                 return Ok(matched);
             }
             if sources.transcript_streams.contains(&record.stream) {
-                // A transcript's file is written when its recording ends, which can be hours
-                // after its event; the recording's start, which its text names when it names
-                // its audio, is the time to match.
+                // The recording's start, which a transcript's text names when it names its
+                // audio, is the time to match.
                 let at = recording_start(&record.text)?.unwrap_or(record.ts);
-                let events = events_between(sources, at - Duration::days(1), at + MEETING_SLACK)?;
-                return Ok(events
-                    .into_iter()
-                    .filter(|event| at_event(event.record.ts, event_end(&event.record), at))
-                    .min_by_key(|event| (event.record.ts - at).abs()));
+                return event_at(sources, at, None);
             }
             Ok(None)
         }
