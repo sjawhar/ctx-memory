@@ -106,32 +106,10 @@ pub struct Verification {
     pub quotes: usize,
 }
 
-/// What resolution reads of a tree: its configured sources, its data directory and this copy's
-/// state directory, which hold the record index. No record of the tree is among them.
-#[derive(Clone, Copy)]
-pub struct Reads<'a> {
-    sources: &'a [SourceConfig],
-    data: &'a DataDir,
-    state: &'a StateDir,
-}
-
-impl<'a> Reads<'a> {
-    /// What resolution reads of `context`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the data or the state directory cannot be resolved.
-    pub fn of(context: &'a Context) -> Result<Self> {
-        Ok(Self {
-            sources: &context.config.sources,
-            data: context.data()?,
-            state: context.state()?,
-        })
-    }
-}
-
-/// [`Reads`], copied, so a server takes them while it holds the tree and asks the sources, each
-/// for as long as its timeout allows, with the tree given back.
+/// What resolution reads of a tree, copied: its configured sources, its data directory and
+/// this copy's state directory, which hold the record index. No record of the tree is among
+/// them, so a server takes them while it holds the tree and asks the sources, each for as long
+/// as its timeout allows, with the tree given back.
 pub struct Inputs {
     sources: Vec<SourceConfig>,
     data: DataDir,
@@ -139,28 +117,17 @@ pub struct Inputs {
 }
 
 impl Inputs {
-    /// What resolution reads of `context`, copied.
+    /// What resolution reads of `context`.
     ///
     /// # Errors
     ///
     /// Returns an error when the data or the state directory cannot be resolved.
     pub fn of(context: &Context) -> Result<Self> {
-        let reads = Reads::of(context)?;
         Ok(Self {
-            sources: reads.sources.to_vec(),
-            data: DataDir::new(reads.data.root().to_path_buf()),
-            state: StateDir::new(reads.state.root().to_path_buf()),
+            sources: context.config.sources.clone(),
+            data: context.data()?.clone(),
+            state: context.state()?.clone(),
         })
-    }
-
-    /// What the copies hold, as resolution reads it.
-    #[must_use]
-    pub fn reads(&self) -> Reads<'_> {
-        Reads {
-            sources: &self.sources,
-            data: &self.data,
-            state: &self.state,
-        }
     }
 }
 
@@ -174,18 +141,18 @@ impl Inputs {
 /// Returns an error when a configured source cannot run, the local store cannot be opened,
 /// updated, or read, or `gave_up` says the caller stopped waiting.
 pub fn resolve(
-    reads: Reads<'_>,
+    inputs: &Inputs,
     keep: &Keep<'_>,
     eligibility: &Eligibility,
     pointers: &[String],
     reach: Reach,
     gave_up: &dyn Fn() -> bool,
 ) -> Result<Vec<Resolved>> {
-    let Reads {
+    let Inputs {
         sources,
         data,
         state,
-    } = reads;
+    } = inputs;
     let schemes = source::configured_schemes(sources)?;
     let store = Store::load(data, state, keep)?;
     let mentions = Mentions::new(&store, sources)?;
@@ -327,7 +294,7 @@ pub fn verify_documents_under(
     documents: &[&Doc],
     live: bool,
 ) -> Result<Verification> {
-    verify_with(Reads::of(context)?, keep, documents, live, &|| false)
+    verify_with(&Inputs::of(context)?, keep, documents, live, &|| false)
 }
 
 /// [`verify_documents_under`] from what it reads of a tree. Before each document it asks
@@ -339,17 +306,17 @@ pub fn verify_documents_under(
 /// Returns an error when a requested live source cannot run, the local store cannot be opened,
 /// updated, or read, or `gave_up` says the caller stopped waiting.
 pub fn verify_with(
-    reads: Reads<'_>,
+    inputs: &Inputs,
     keep: &Keep<'_>,
     documents: &[&Doc],
     live: bool,
     gave_up: &dyn Fn() -> bool,
 ) -> Result<Verification> {
-    let Reads {
+    let Inputs {
         sources,
         data,
         state,
-    } = reads;
+    } = inputs;
     let schemes = source::configured_schemes(sources)?;
     let store = Store::load(data, state, keep)?;
     let mentions = Mentions::new(&store, sources)?;

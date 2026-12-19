@@ -7,13 +7,20 @@
 //! caller had given up. Here a window's `delta.json` can be a FIFO, a [`Gate`]: a command that
 //! reads it waits there, inside that window, until the test opens it. Where a command is, and
 //! whether it holds the tree there, is read from what it does, not from a clock.
+//!
+//! Two waits are sleeps, because the server gives a test in its own process no signal for them:
+//! [`REACHED`], for requests to reach the tree the test holds, and [`HANG_UP_SEEN`], for the
+//! server to read that a caller hung up. The request log line that records a hang-up goes to the
+//! process's standard output, which a test cannot read back. `tests/live_read_lock.rs` runs a
+//! server of its own and waits for that line instead.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,7 +30,8 @@ use serde_json::{json, Value};
 
 use super::run_captured;
 use crate::context::Context;
-use crate::server::tests::{joined, send, served_clone, serving};
+use crate::protocol;
+use crate::server::tests::{git, joined, send, served_clone, serving};
 use crate::server::{dirs_of, index_windows, Shared};
 use crate::store::Keep;
 use crate::unit::ContextAccess;
@@ -48,6 +56,16 @@ const DEADLINE_MS: u64 = 3_000;
 /// The longest a write beside a running `ctx eligible` may take. Alone it takes about a second,
 /// its git and the record index's writes on a loaded disk included.
 const WRITE_BOUND: Duration = Duration::from_secs(30);
+
+/// How long a test gives the requests it sent to reach the tree it holds, and wait for it.
+const REACHED: Duration = Duration::from_secs(2);
+
+/// How long a test gives the server to read that a caller hung up.
+const HANG_UP_SEEN: Duration = Duration::from_secs(1);
+
+/// The caller every request at the local door is ([`serving`]), whom the context source of
+/// [`Share::with_context_source`] admits.
+const CALLER: &str = "ada@example.com";
 
 /// A window's `delta.json` made a FIFO. A command that reads it waits there, inside its window,
 /// until the test opens the gate, and then reads the delta the window would hold.
@@ -143,6 +161,18 @@ impl Share {
     /// there from the whole share when it finds none. That index is built here, before anything
     /// is timed, as a server builds its own when it starts, and it goes with the share.
     fn new(label: &str, count: usize, gated: &[usize]) -> Result<Self> {
+        Self::build(label, count, gated, false)
+    }
+
+    /// [`Share::new`], ungated, whose tree configures the echo source and a context source: a
+    /// program that writes one line to [`Share::context_runs`]'s file each time it runs, and
+    /// answers one item. It admits [`CALLER`], and finds the subject `message <n>` in the
+    /// message of window `n`.
+    fn with_context_source(label: &str, count: usize) -> Result<Self> {
+        Self::build(label, count, &[], true)
+    }
+
+    fn build(label: &str, count: usize, gated: &[usize], context_source: bool) -> Result<Self> {
         let id = format!("ctx-{label}-{}", std::process::id());
         let root = std::env::temp_dir().join(&id);
         if root.exists() {
@@ -150,13 +180,31 @@ impl Share {
         }
         let tree = served_clone(&root)?;
         let data = root.join("data");
-        std::fs::write(
-            tree.join("ctx.toml"),
-            format!(
-                "version = 1\nid = \"{id}\"\ndata_dir = \"{}\"\n",
-                data.display()
-            ),
-        )?;
+        let mut config = format!(
+            "version = 1\nid = \"{id}\"\ndata_dir = \"{}\"\n",
+            data.display()
+        );
+        if context_source {
+            let program = root.join("context-source");
+            std::fs::write(
+                &program,
+                format!(
+                    "#!/bin/sh\ncat > /dev/null\necho ran >> '{}'\nprintf '%s' \
+                     '{{\"items\":[{{\"ref\":\"message 0\",\"title\":\"A message\",\
+                     \"status\":\"open\"}}]}}'\n",
+                    root.join("context-runs").display()
+                ),
+            )?;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
+            write!(
+                config,
+                "\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\n\
+                 streams = [\"C0EXAMPLE01\"]\n\n[context_source]\ncommand = ['{}']\n\
+                 callers = ['{CALLER}']\nkey_pattern = 'message [0-9]+'\n",
+                program.display()
+            )?;
+        }
+        std::fs::write(tree.join("ctx.toml"), config)?;
         git(
             &tree,
             &["commit", "--quiet", "--all", "-m", "name the share"],
@@ -231,6 +279,27 @@ impl Share {
         ])
     }
 
+    /// `ctx --json thread --unit` of the message of window `place`.
+    fn unit_argv(place: usize) -> Vec<String> {
+        [
+            "--json",
+            "thread",
+            "--unit",
+            &format!("echo:C0EXAMPLE01/{place}"),
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    /// How many times the context source of [`Share::with_context_source`] has run.
+    fn context_runs(&self) -> Result<usize> {
+        match std::fs::read_to_string(self.root.join("context-runs")) {
+            Ok(text) => Ok(text.lines().count()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// The gate of the window at `place`.
     fn gate(&self, place: usize) -> Result<&Gate> {
         self.gates
@@ -277,22 +346,6 @@ impl Drop for Share {
             }
         }
     }
-}
-
-/// Runs git in `directory` as a fixed test author, with signing off.
-fn git(directory: &Path, args: &[&str]) -> Result<()> {
-    let output = std::process::Command::new("git")
-        .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
-        .args(["-c", "commit.gpgsign=false", "-C"])
-        .arg(directory)
-        .args(args)
-        .output()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(())
 }
 
 /// Writes the window at `place` on the share `data`, as the fetch leaves one: one record of the
@@ -343,7 +396,7 @@ fn command(
             .build()?;
         let mut request = client
             .post(format!("http://{address}/v1/command"))
-            .header("X-Ctx-Protocol", "5")
+            .header(protocol::VERSION_HEADER, protocol::VERSION.to_string())
             .json(&json!({ "argv": argv }));
         if let Some(milliseconds) = deadline {
             request = request.header("X-Ctx-Deadline-Ms", milliseconds.to_string());
@@ -368,13 +421,6 @@ fn hang_up_later(address: SocketAddr, argv: &[String]) -> Result<TcpStream> {
     )?;
     stream.write_all(&body)?;
     Ok(stream)
-}
-
-/// What a request thread answered.
-fn answered<T>(handle: std::thread::JoinHandle<Result<T>>) -> Result<T> {
-    handle
-        .join()
-        .map_err(|_| anyhow!("a request thread panicked"))?
 }
 
 /// Whether `handle` finished within `bound`.
@@ -422,13 +468,8 @@ fn a_long_eligible_beside_a_write_does_not_hold_the_write_back() -> Result<()> {
     let took = started.elapsed();
     gate.open(Some(writer))?;
     let written = joined(write)?;
-    let (status, answer) = answered(eligible)?;
-    let local = run_captured(
-        &argv,
-        Vec::new(),
-        &*share.shared.tree()?,
-        ContextAccess::Withheld,
-    );
+    let (status, answer) = joined(eligible)?;
+    let local = run_captured(&argv, &[], &*share.shared.tree()?, ContextAccess::Withheld);
     drop(share);
 
     assert!(
@@ -471,13 +512,13 @@ fn a_command_whose_caller_hung_up_while_it_waited_never_starts() -> Result<()> {
     let hung_up = hang_up_later(address, &share.argv(0, 0)?)?;
     let waiting = command(address, share.argv(1, 1)?, None);
     // Both requests reach the tree, which this test holds, and wait for it.
-    std::thread::sleep(Duration::from_secs(2));
+    std::thread::sleep(REACHED);
     drop(hung_up);
     // The server reads the hang-up before the tree is free.
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(HANG_UP_SEEN);
     drop(holder);
     let read = share.watch(WATCH)?;
-    let (status, answer) = answered(waiting)?;
+    let (status, answer) = joined(waiting)?;
     drop(share);
 
     assert!(
@@ -488,6 +529,47 @@ fn a_command_whose_caller_hung_up_while_it_waited_never_starts() -> Result<()> {
     assert!(
         !read.contains(&0),
         "the command of a caller that hung up ran once the tree was free"
+    );
+    Ok(())
+}
+
+/// A `thread --unit` whose caller hung up while it waited for the tree never runs the context
+/// source once the tree is free: it would run for nobody. Control: one beside it whose caller
+/// still waits runs it. The source must then have run once, and stay at once for [`WATCH`].
+#[test]
+fn a_thread_unit_whose_caller_hung_up_while_it_waited_never_runs_the_context_source() -> Result<()>
+{
+    let mut share = Share::with_context_source("unit-hung-up-while-waiting", 1)?;
+    let address = share.serve()?;
+    let unit = Share::unit_argv(0);
+    let holder = share.shared.tree()?;
+    let hung_up = hang_up_later(address, &unit)?;
+    let waiting = command(address, unit, None);
+    // Both requests reach the tree, which this test holds, and wait for it.
+    std::thread::sleep(REACHED);
+    drop(hung_up);
+    // The server reads the hang-up before the tree is free.
+    std::thread::sleep(HANG_UP_SEEN);
+    drop(holder);
+    let (status, answer) = joined(waiting)?;
+    let answered_runs = share.context_runs()?;
+    let until = Instant::now() + WATCH;
+    let mut runs = answered_runs;
+    while runs == answered_runs && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+        runs = share.context_runs()?;
+    }
+    drop(share);
+
+    assert_eq!(status, 200, "{answer}");
+    assert!(
+        answered_runs >= 1,
+        "the context source never ran for the caller that still waited, so this test proves \
+         nothing: {answer}"
+    );
+    assert_eq!(
+        runs, 1,
+        "the context source ran for the caller that hung up as well"
     );
     Ok(())
 }
@@ -523,7 +605,7 @@ fn goes_on_after_its_caller_gives_up(
         GivesUp::HangsUp => {
             drop(hung_up);
             // The server reads the hang-up before the command leaves the first window.
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(HANG_UP_SEEN);
         }
         GivesUp::DeadlinePasses => {
             let passed = Duration::from_millis(DEADLINE_MS + 500);
@@ -540,7 +622,7 @@ fn goes_on_after_its_caller_gives_up(
         None => false,
     };
     let status = match waiting {
-        Some(waiting) => Some(answered(waiting)?.0),
+        Some(waiting) => Some(joined(waiting)?.0),
         None => None,
     };
     drop(share);

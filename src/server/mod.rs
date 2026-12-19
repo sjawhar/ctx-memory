@@ -1177,10 +1177,7 @@ fn follow_once(shared: &Shared) -> Result<()> {
 
 /// Where the tree as it is loaded now keeps the share's windows and this copy's index.
 fn dirs_of(tree: &Context) -> Result<(DataDir, StateDir)> {
-    Ok((
-        DataDir::new(tree.data()?.root().to_path_buf()),
-        StateDir::new(tree.state()?.root().to_path_buf()),
-    ))
+    Ok((tree.data()?.clone(), tree.state()?.clone()))
 }
 
 /// Brings the clone up to the remote: puts a clone `ctx` made back the way the remote has it
@@ -1896,23 +1893,25 @@ mod tests {
         Ok((address, runtime))
     }
 
+    /// Runs git in `directory` as a fixed test author, with signing off.
+    pub(super) fn git(directory: &std::path::Path, args: &[&str]) -> Result<()> {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+            .args(["-c", "commit.gpgsign=false", "-C"])
+            .arg(directory)
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
     /// A clone of a bare remote under `root`, whose `main` holds a tree with a rules page that
     /// links `index.md`.
     pub(super) fn served_clone(root: &std::path::Path) -> Result<std::path::PathBuf> {
-        let git = |directory: &std::path::Path, args: &[&str]| -> Result<()> {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
-                .args(["-c", "commit.gpgsign=false", "-C"])
-                .arg(directory)
-                .args(args)
-                .output()?;
-            anyhow::ensure!(
-                output.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            Ok(())
-        };
         std::fs::create_dir_all(root)?;
         git(
             root,
@@ -2062,7 +2061,8 @@ mod tests {
         answers
     }
 
-    pub(super) fn joined(handle: std::thread::JoinHandle<Result<u16>>) -> Result<u16> {
+    /// What a request thread answered.
+    pub(super) fn joined<T>(handle: std::thread::JoinHandle<Result<T>>) -> Result<T> {
         handle
             .join()
             .map_err(|_| anyhow::anyhow!("a request thread panicked"))?

@@ -4,7 +4,8 @@
 //! A live read waits on its source for as long as the source takes, up to the source's timeout.
 //! Here the echo source names each request it gets in a file and answers only once the test lets
 //! it, so where a read is, and what the server does beside it, is read from what the source sees,
-//! not from a clock.
+//! not from a clock. That the server read a hang-up is read from its request log, which logs the
+//! request `unanswered` at that moment.
 
 mod support;
 
@@ -26,6 +27,9 @@ const WRITE_BOUND: Duration = Duration::from_secs(30);
 
 /// How long a test watches for the source to be asked again when it must not be.
 const WATCH: Duration = Duration::from_secs(5);
+
+/// The longest a test waits for the server to log that a caller hung up.
+const HANG_UP_SEEN: Duration = Duration::from_secs(60);
 
 /// A served clone whose echo source writes each request it gets to `asked` and answers only
 /// once `go` exists. Dropped, it lets the source answer before it stops the server, so no source
@@ -273,12 +277,14 @@ fn hang_up_later(server: &Server, body: &Value) -> Result<TcpStream> {
     Ok(stream)
 }
 
-/// Sends `body`, which asks the source about `first` and then about `second`, hangs up while
-/// the source is asked about `first`, lets it answer, and answers whether the source was then
-/// asked about `second`.
+/// Sends `body`, which runs `command`, asking the source about `first` and then about `second`;
+/// hangs up while the source is asked about `first`; waits for the server to log the request
+/// `unanswered`, which it does as it reads the hang-up; lets the source answer; and answers
+/// whether the source was then asked about `second`.
 fn asks_again_after_its_caller_hung_up(
     label: &str,
     body: &Value,
+    command: &str,
     first: &str,
     second: &str,
 ) -> Result<bool> {
@@ -294,8 +300,17 @@ fn asks_again_after_its_caller_hung_up(
         );
     }
     drop(connection);
-    // The server reads the hang-up before the source answers.
-    std::thread::sleep(Duration::from_secs(1));
+    stalled
+        .server()?
+        .wait_for_log(
+            &json!({"command": command, "result": "unanswered"}),
+            HANG_UP_SEEN,
+        )?
+        .with_context(|| {
+            format!(
+                "the server never logged the {command} that hung up, so this test proves nothing"
+            )
+        })?;
     stalled.release()?;
     stalled.asked_about_within(second)
 }
@@ -307,6 +322,7 @@ fn a_resolve_whose_caller_hung_up_asks_about_no_further_pointer() -> Result<()> 
     let asked_again = asks_again_after_its_caller_hung_up(
         "live-resolve-hung-up",
         &json!({"argv": ["--json", "resolve", "echo:C0EXAMPLE01/998", "echo:C0EXAMPLE01/999"]}),
+        "resolve",
         "echo:C0EXAMPLE01/998",
         "echo:C0EXAMPLE01/999",
     )?;
@@ -330,6 +346,7 @@ fn a_live_cite_verify_whose_caller_hung_up_checks_no_further_record() -> Result<
                 {"path": "decisions/b.md", "content": citing(&["echo:C0EXAMPLE01/999"])},
             ],
         }),
+        "cite verify",
         "echo:C0EXAMPLE01/998",
         "echo:C0EXAMPLE01/999",
     )?;

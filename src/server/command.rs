@@ -39,19 +39,22 @@ const ALLOWED: &[&str] = &[
     "record", "eligible", "thread",
 ];
 
-/// Runs one command against a loaded tree and captures what it would have printed. A
-/// `thread --unit` says of the context source what `unit_context` allows.
+/// Runs one command against a loaded tree and captures what it would have printed. `drafts`
+/// are the records a remote caller sent for `cite verify` to check as text. A `thread --unit`
+/// says of the context source what `unit_context` allows.
 ///
 /// It reports through [`cli::run_reported`], the policy the binary itself uses, so a remote
 /// caller sees the same text, on the same stream, with the same exit code as a local run.
 #[must_use]
 pub fn run_captured(
     argv: &[String],
-    drafts: Vec<Draft>,
+    drafts: &[Doc],
     context: &Context,
     unit_context: ContextAccess,
 ) -> Captured {
-    run_on(argv, &documents(drafts), context, unit_context)
+    captured(argv, move |parsed, sink| {
+        cli::run_loaded_with(parsed, context, drafts, unit_context, sink)
+    })
 }
 
 /// The records a remote caller sent for `cite verify` to check as text, each standing for the
@@ -61,18 +64,6 @@ fn documents(drafts: Vec<Draft>) -> Vec<Doc> {
         .into_iter()
         .map(|draft| Doc::from_text(PathBuf::from(draft.path), draft.content))
         .collect()
-}
-
-/// [`run_captured`] with the drafts already read as records.
-fn run_on(
-    argv: &[String],
-    drafts: &[Doc],
-    context: &Context,
-    unit_context: ContextAccess,
-) -> Captured {
-    captured(argv, move |parsed, sink| {
-        cli::run_loaded_with(parsed, context, drafts, unit_context, sink)
-    })
 }
 
 /// Runs `argv` with `run`, reported as [`cli::run_reported`] reports any command, and captures
@@ -98,8 +89,8 @@ fn captured(
 /// What a `thread --unit` of `key` may say of the context source, for the caller `email`, read
 /// before the command takes the tree for its unit: the program runs without the tree, as
 /// `/v1/context` runs it, so a slow context source holds up no other request. A caller
-/// `context_source.callers` does not name gets no answer. `None` when the request's deadline
-/// passed while it waited for the tree.
+/// `context_source.callers` does not name gets no answer. `None` when the caller stopped
+/// `waiting` while it waited for the tree: its deadline passed, or it hung up.
 ///
 /// # Errors
 ///
@@ -108,11 +99,11 @@ fn unit_context(
     shared: &Shared,
     key: &str,
     email: &str,
-    deadline: Option<Deadline>,
+    waiting: &Waiting,
 ) -> anyhow::Result<Option<ContextAccess>> {
     let prepared = {
         let context = shared.tree()?;
-        if deadline.is_some_and(Deadline::passed) {
+        if waiting.gave_up() {
             return Ok(None);
         }
         let Some(source) = &context.config.context_source else {
@@ -308,10 +299,12 @@ enum Ran {
 /// caller `email` ([`unit_context`]), before it takes the tree. A command [`cli::take`] covers
 /// takes what it reads of the tree and gives the tree back before it reads the share or asks a
 /// source, each of which can take minutes, so no write and no other command waits for that:
-/// `ctx eligible`, `ctx resolve` and `ctx cite verify --live`. What they read besides — the
-/// share's windows, the record index, the sources — is never written under this copy's tree
-/// lock. Each asks `waiting` before each window, pointer or record it reads, and stops once its
-/// client gave up. Every other command holds the tree to its end.
+/// `ctx eligible`, `ctx resolve` and `ctx cite verify --live`. The share's windows are the
+/// fetch's, which never writes them under this copy's tree lock. The record index is written
+/// under it, by commands that still hold the tree and by a write's checks; what makes reading it
+/// without the lock safe is SQLite's own locking of its write-ahead log, which the follow loop's
+/// lock-free passes already rely on. Each asks `waiting` before each window, pointer or record
+/// it reads, and stops once its client gave up. Every other command holds the tree to its end.
 fn run_held(
     shared: &Shared,
     request: CommandRequest,
@@ -321,7 +314,7 @@ fn run_held(
     waiting: &Waiting,
 ) -> anyhow::Result<Ran> {
     let access = match unit {
-        Some(key) => match unit_context(shared, key, email, waiting.deadline)? {
+        Some(key) => match unit_context(shared, key, email, waiting)? {
             Some(access) => access,
             None => return Ok(Ran::Dropped),
         },
@@ -333,7 +326,12 @@ fn run_held(
         return Ok(Ran::Dropped);
     }
     let Some(taken) = parsed.and_then(|parsed| cli::take(parsed, &tree, &drafts)) else {
-        return Ok(Ran::Answered(run_on(&request.argv, &drafts, &tree, access)));
+        return Ok(Ran::Answered(run_captured(
+            &request.argv,
+            &drafts,
+            &tree,
+            access,
+        )));
     };
     drop(tree);
     let stopped = Cell::new(false);
@@ -345,7 +343,7 @@ fn run_held(
         gone
     };
     let captured = captured(&request.argv, |parsed, sink| {
-        cli::run_taken(parsed, taken, &gave_up, sink)
+        cli::run_taken(taken?, &gave_up, parsed.json, sink)
     });
     Ok(if stopped.get() {
         Ran::Stopped

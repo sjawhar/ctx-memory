@@ -45,7 +45,7 @@ impl Inputs {
         Ok(Self {
             eligibility: Eligibility::configured(&context.config)?,
             exclusion: Exclusion::configured(&context.config)?,
-            data: DataDir::new(context.data()?.root().to_path_buf()),
+            data: context.data()?.clone(),
         })
     }
 }
