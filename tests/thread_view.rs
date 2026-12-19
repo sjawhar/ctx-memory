@@ -213,7 +213,7 @@ fn thread_answers_the_key_count_and_citing_records_of_any_pointer_or_record() ->
         Some(&json!({
             "input": "echo:C0EXAMPLE01/reply", "thread_key": "echo:C0EXAMPLE01/record",
             "stored_messages": 2, "dropped_messages": 0, "records": ["decisions/example.md"],
-            "streams": ["C0EXAMPLE01"]
+            "streams": ["C0EXAMPLE01"], "titled": [],
         }))
     );
     assert_eq!(
@@ -630,17 +630,17 @@ fn scheme_inspection(scheme: &str) -> Value {
         {
             "input": format!("{root}/review/999"), "thread_key": root,
             "stored_messages": 6, "dropped_messages": 0, "streams": [SCHEME_STREAM],
-            "records": ["decisions/closed.md", "decisions/item.md"],
+            "records": ["decisions/closed.md", "decisions/item.md"], "titled": [],
         },
         {
             "input": comments, "thread_key": comments,
             "stored_messages": 2, "dropped_messages": 0, "streams": [SCHEME_STREAM],
-            "records": ["decisions/comments.md"],
+            "records": ["decisions/comments.md"], "titled": [],
         },
         {
             "input": "decisions/closed.md", "thread_key": root,
             "stored_messages": 6, "dropped_messages": 0, "streams": [SCHEME_STREAM],
-            "records": ["decisions/closed.md", "decisions/item.md"],
+            "records": ["decisions/closed.md", "decisions/item.md"], "titled": [],
         },
     ])
 }

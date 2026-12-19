@@ -679,10 +679,23 @@ impl Store {
     ///
     /// Returns an error when SQLite cannot read or a stored record cannot be decoded.
     pub fn thread_records(&self, key: &str) -> Result<Vec<Record>> {
+        Ok(self
+            .thread_records_sourced(key)?
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect())
+    }
+
+    /// [`Self::thread_records`], each with the id of the source that stored it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when SQLite cannot read or a stored record cannot be decoded.
+    pub fn thread_records_sourced(&self, key: &str) -> Result<Vec<(String, Record)>> {
         let mut statement = self
             .conn
             .prepare_cached(
-                "SELECT json FROM record AS newest
+                "SELECT source, json FROM record AS newest
              WHERE thread_key = ?1
                AND rowid = (
                    SELECT rowid FROM record
@@ -692,8 +705,14 @@ impl Store {
              ORDER BY ts ASC, pointer ASC",
             )
             .context("preparing thread-key lookup")?;
-        let rows = statement.query_map([key], |row| row.get::<_, String>(0))?;
-        rows.map(|row| decode_record(&row?)).collect()
+        let rows = statement.query_map([key], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (source, json) = row?;
+            Ok((source, decode_record(&json)?))
+        })
+        .collect()
     }
 
     /// The thread key of the newest stored version of a message.

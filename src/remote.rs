@@ -504,6 +504,10 @@ impl Client {
                 protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
                 Some(("record", record)),
             ),
+            Scope::Tracked(record) => (
+                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
+                Some(("tracked", record)),
+            ),
         };
         let mut request = self.get(&path).query(&[
             ("max_subjects", limits.max_subjects.to_string()),
@@ -850,6 +854,7 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
                 | Remote::PutBatch { .. }
                 | Remote::Rm { .. }
                 | Remote::Change { .. }
+                | Remote::Settle(_)
         ) {
             bail!("no ctx server is configured; set CTX_SERVER or server in the user config");
         }
@@ -939,6 +944,9 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
         }
         Remote::Protocol => report_protocol(sink, cli.json, Some(client()?.protocol()?)).map(Some),
         Remote::Forward => forward(cli, &client()?, sink).map(Some),
+        Remote::Settle(arguments) => {
+            crate::settle::run(&client()?, &session, arguments, cli.json, sink).map(Some)
+        }
     }
 }
 

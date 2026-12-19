@@ -223,7 +223,7 @@ pub fn apply_staleness(items: &mut [OpenItemView], mut stale: BTreeMap<String, V
 
 /// Whether `kind` lists `document`: with no kind, an open decision, commitment or question; with
 /// [`OpenKind::Meeting`], a meeting whose status is `open` or `scheduled`.
-fn is_listed(document: &Doc, kind: Option<OpenKind>) -> bool {
+pub(crate) fn is_listed(document: &Doc, kind: Option<OpenKind>) -> bool {
     let (kinds, states): (&[&str], &[&str]) = match kind {
         None => (&OPEN_KINDS, &OPEN_STATES),
         Some(OpenKind::Meeting) => (&["meeting"], &OPEN_MEETING_STATES),

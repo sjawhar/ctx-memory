@@ -27,6 +27,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _, Result};
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +46,10 @@ pub enum Scope<S = String> {
     Thread(S),
     /// A record's path in the tree.
     Record(S),
+    /// A record's path in the tree, read for what the record itself tracks: only the subjects
+    /// its own text names, its provenance fields (`source`, `sources`, `quote`, `quotes`) left
+    /// out and no thread it cites read. `ctx settle` judges a record on these.
+    Tracked(S),
 }
 
 impl<S: AsRef<str>> Scope<S> {
@@ -55,17 +60,19 @@ impl<S: AsRef<str>> Scope<S> {
             Self::Window(window) => Scope::Window(window.as_ref()),
             Self::Thread(pointer) => Scope::Thread(pointer.as_ref()),
             Self::Record(path) => Scope::Record(path.as_ref()),
+            Self::Tracked(path) => Scope::Tracked(path.as_ref()),
         }
     }
 
     /// How the request to the program and the answer name the scope: a window by its id, a
-    /// thread or a record by its name after `thread:` or `record:`.
+    /// thread or a record by its name after `thread:` or `record:`. A record read for what it
+    /// tracks is named as the record is: the program answers by subjects alone.
     #[must_use]
     pub fn label(&self) -> String {
         match self.as_deref() {
             Scope::Window(window) => window.to_owned(),
             Scope::Thread(pointer) => format!("thread:{pointer}"),
-            Scope::Record(path) => format!("record:{path}"),
+            Scope::Record(path) | Scope::Tracked(path) => format!("record:{path}"),
         }
     }
 }
@@ -135,7 +142,9 @@ pub struct Item {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
-    /// The item's links, each a whole `https://` address or one pointer of a configured source.
+    /// The item's links, each a whole `https://` address or one pointer of a configured source:
+    /// the first is the item's own address, and any after it are links it carries, such as an
+    /// ask's issue page.
     #[serde(default)]
     pub links: Vec<String>,
 }
@@ -149,10 +158,25 @@ pub struct WindowContext {
     /// Items left out because they were malformed, too large, or past the answer's size.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped: usize,
+    /// Subjects a thread, record or tracked read left out, past the cap of subjects or of bytes:
+    /// an item the scope names may be among them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub subjects_dropped: usize,
+    /// For a tracked record: the newest stored message it cites, by its pointer and time. `None`
+    /// for any other scope, or a record that cites no stored message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_cited: Option<CitedMessage>,
     /// Why there is no context: the program failed, or said it could not answer. No change
     /// may rest on context while this is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<String>,
+}
+
+/// A stored message a record cites: its pointer and when it was written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CitedMessage {
+    pub pointer: String,
+    pub ts: DateTime<Utc>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -169,6 +193,8 @@ impl WindowContext {
             subjects: Vec::new(),
             items: Vec::new(),
             dropped: 0,
+            subjects_dropped: 0,
+            newest_cited: None,
             unavailable: None,
         }
     }
@@ -259,13 +285,16 @@ impl Limits {
 }
 
 /// What one window's context needs, read from the tree by [`scope::prepare`]: the program, the
-/// subjects, the pointer schemes the tree's sources own and the time the call may take.
+/// subjects and how many were left out, the pointer schemes the tree's sources own, the time the
+/// call may take, and, for a tracked record, the newest stored message it cites.
 pub struct Prepared {
     pub window: String,
     pub config: ContextSourceConfig,
     pub subjects: Vec<String>,
+    pub subjects_dropped: usize,
     pub schemes: Schemes,
     pub seconds: u64,
+    pub newest_cited: Option<CitedMessage>,
 }
 
 /// Runs the context source for one window and answers with what it said, cleaned, or with
@@ -278,8 +307,10 @@ pub fn read(prepared: Prepared) -> WindowContext {
         window,
         config,
         subjects,
+        subjects_dropped,
         schemes,
         seconds,
+        newest_cited,
     } = prepared;
     // What the items may take: the answer's cap less everything else it holds, with room for
     // the largest `dropped` count and `unavailable` reason it can carry.
@@ -288,6 +319,11 @@ pub fn read(prepared: Prepared) -> WindowContext {
         subjects: subjects.clone(),
         items: Vec::new(),
         dropped: usize::MAX,
+        subjects_dropped: usize::MAX,
+        newest_cited: Some(CitedMessage {
+            pointer: "x".repeat(LINK_CHARS),
+            ts: DateTime::<Utc>::MAX_UTC,
+        }),
         unavailable: Some("x".repeat(REASON_CHARS)),
     })
     .map_or(ANSWER_BYTES, |json| json.len());
@@ -313,6 +349,8 @@ pub fn read(prepared: Prepared) -> WindowContext {
         subjects,
         items,
         dropped,
+        subjects_dropped,
+        newest_cited,
         unavailable,
     };
     eprintln!(

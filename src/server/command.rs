@@ -424,6 +424,10 @@ fn allowed(argv: &[String], parsed: Option<&cli::Cli>) -> Result<(), String> {
              version"
                 .to_owned(),
         ),
+        Remote::Settle(_) => Err(
+            "settle runs on its caller, which reads and writes through the server's own routes"
+                .to_owned(),
+        ),
         Remote::Local => Err(format!(
             "`{}` is not a remote command: a remote caller holds no write lease, and this one \
              changes files the fetch job owns or is the server's own work",

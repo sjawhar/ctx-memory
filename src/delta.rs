@@ -17,10 +17,10 @@ use crate::eligibility::{AuthorKind, Eligibility};
 use crate::embed::{cosine, Embed, MEANING_THRESHOLD};
 use crate::exclude::Exclusion;
 use crate::index;
+use crate::open::is_listed;
 use crate::output;
 use crate::pointer::Schemes;
 use crate::record::{flatten, Byline, Record};
-use crate::schema::{OPEN_KINDS, OPEN_STATES};
 use crate::source::slack::Mentions;
 use crate::source::{self, MAX_POINTER_BYTES};
 use crate::store::Store;
@@ -648,7 +648,7 @@ pub fn open_snapshot(tree: &Tree, generated_at: DateTime<Utc>) -> OpenSnapshot {
     let mut open = tree
         .docs
         .iter()
-        .filter(|document| is_open(document))
+        .filter(|document| is_listed(document, None))
         .map(|document| OpenRecord {
             path: document.rel.to_string_lossy().into_owned(),
             kind: document.front.kind.clone().unwrap_or_default(),
@@ -853,7 +853,7 @@ fn flag_matches(
         let Some(document) = docs.get(&matched.record) else {
             continue;
         };
-        if is_open(document)
+        if is_listed(document, None)
             && is_after_review(arrival.record.ts.date_naive(), document.front.last_reviewed)
         {
             flagged
@@ -914,19 +914,6 @@ pub(crate) fn cited_pointers(document: &Doc, schemes: &Schemes) -> BTreeSet<Stri
             pointers
         })
         .collect()
-}
-
-fn is_open(document: &Doc) -> bool {
-    document
-        .front
-        .kind
-        .as_deref()
-        .is_some_and(|kind| OPEN_KINDS.contains(&kind))
-        && document
-            .front
-            .status
-            .as_deref()
-            .is_some_and(|status| OPEN_STATES.contains(&status))
 }
 
 fn tokens(text: &str) -> BTreeSet<String> {
@@ -1070,7 +1057,7 @@ fn state_changes(
         .iter()
         .filter_map(|was| {
             let now = docs.get(&was.path);
-            (!now.is_some_and(|document| is_open(document))).then(|| StatusChange {
+            (!now.is_some_and(|document| is_listed(document, None))).then(|| StatusChange {
                 record: was.path.clone(),
                 title: was.title.clone(),
                 was: was.status.clone(),
@@ -1082,7 +1069,7 @@ fn state_changes(
     let mut opened = tree
         .docs
         .iter()
-        .filter(|document| is_open(document))
+        .filter(|document| is_listed(document, None))
         .map(|document| document.rel.to_string_lossy().into_owned())
         .filter(|path| !previously_open.contains(path.as_str()))
         .collect::<Vec<_>>();
@@ -1675,7 +1662,7 @@ pub fn staleness(
     let reviewed = tree
         .docs
         .iter()
-        .filter(|document| is_open(document))
+        .filter(|document| is_listed(document, None))
         .map(|document| {
             (
                 document.rel.to_string_lossy().into_owned(),

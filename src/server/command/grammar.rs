@@ -663,6 +663,7 @@ fn remote_class(remote: Remote<'_>) -> &'static str {
         Remote::MarkerPage { .. } => "marker-page",
         Remote::Context { .. } => "context",
         Remote::Protocol => "protocol",
+        Remote::Settle(_) => "settle",
     }
 }
 

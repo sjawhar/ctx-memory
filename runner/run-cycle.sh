@@ -44,16 +44,24 @@
 # or not a window is pending. Only a pass MAINTENANCE_PASSES names runs, so no argument can name a
 # file.
 #
+# `run-cycle.sh settle` runs the settle pass instead of a cycle (settle.sh): `ctx settle`, which
+# closes the open records whose items are settled and marks the meetings whose date passed with no
+# notes, by the tree's [settle] table, with no model call and no session, so it needs none of the
+# model settings. It handles no window and moves no marker, so it runs whether or not a window is
+# pending, under a lease of its own, and is meant to start every few minutes as a job of its own:
+# its stamps on the share say which of its hourly and daily passes are due (settle_records).
+#
 # The exit status says whether the work finished (docs/deployment.md, "What the exit status
 # means"). 0 is a start that found its role's lease held by another run, which it names on a
-# `lease:` line, a cycle with no pending window, or a session that omp reports as a success,
-# that ended on its model's final answer and left the marker where it was; a cycle's must also
-# have given every message of each window it was handed a disposition, so the runner passed them
-# all, and a maintenance pass's every chunk must also end with the pass's completion line.
-# Anything else is non-zero, with a `run-cycle:` line that says why, a session its time limit
-# stopped among them, which the pinned omp itself can report as a success (judge_session), and a
-# cycle that left a window waiting, which it names (waiting_windows). 75 is a cycle or a pass
-# that started no session because the server and this runner's ctx speak different protocol
+# `lease:` line, a cycle with no pending window, a settle pass whose every `ctx settle` passed, or
+# a session that omp reports as a success, that ended on its model's final answer and left the
+# marker where it was; a cycle's must also have given every message of each window it was handed
+# a disposition, so the runner passed them all, and a maintenance pass's every chunk must also end
+# with the pass's completion line. Anything else is non-zero, with a `run-cycle:` line that says
+# why, a session its time limit stopped among them, which the pinned omp itself can report as a
+# success (judge_session), a settle pass that failed or ran out of time, and a cycle that left a
+# window waiting, which it names (waiting_windows). 75 is a cycle or a pass that started no session
+# because the server and this runner's ctx speak different protocol
 # versions, as between the server's roll and the runner's; nothing else this script decides
 # exits with it.
 #
@@ -136,10 +144,32 @@ refuse() {
 # Every refusal, a missing variable's too, is one line of refuse()'s form and exit status 1.
 [ -n "${CTX_DATA_DIR:-}" ] || refuse "CTX_DATA_DIR must name the data directory on the share"
 [ -n "${CTX_SERVER:-}" ] || refuse "CTX_SERVER must name the ctx server base URL"
-[ -n "${CTX_MODEL_BASE_URL:-}" ] || refuse "CTX_MODEL_BASE_URL must name the model API the session calls"
-[ -n "${CTX_MODELS_FILE:-}" ] || refuse "CTX_MODELS_FILE must name the model provider file the session reads"
-[ -n "${CTX_MODEL:-}" ] || refuse "CTX_MODEL must name the model the session selects, <provider>/<model id>"
-[ -n "${ANTHROPIC_API_KEY:-}" ] || refuse "ANTHROPIC_API_KEY must hold the key the model calls carry"
+
+# The run's mode, from its arguments: a cycle, a maintenance pass, the settle pass, or one of
+# thread mode's replay, review and release. The maintenance passes this runner knows, separated by
+# spaces, each have their instructions in the ingest skill's maintenance/<pass>.md.
+MAINTENANCE_PASSES="waiting-on revisit"
+pass=
+replay_file=
+release_key=
+release_reason=
+replay_mode=false
+review_only=false
+settle_only=false
+case "$#:${1:-}" in
+0:) ;;
+2:maintain)
+	case " $MAINTENANCE_PASSES " in
+	*" $2 "*) pass="$2" ;;
+	*) refuse "there is no maintenance pass named '$2'; the passes are: $MAINTENANCE_PASSES" ;;
+	esac
+	;;
+1:settle) settle_only=true ;;
+2:replay) replay_file="$2"; CTX_INGEST_MODE=threads; replay_mode=true ;;
+1:review) review_only=true; CTX_INGEST_MODE=threads ;;
+3:release) release_key="$2"; release_reason="$3"; CTX_INGEST_MODE=threads ;;
+*) refuse "usage: run-cycle.sh [maintain <pass> | settle | replay <absolute pointers file> | review | release <thread key> <reason>]" ;;
+esac
 # The execution's name is CTX_EXECUTION, which the deployment sets, or, where that is unset or
 # empty, CLOUD_RUN_EXECUTION, which Cloud Run sets. This script, as root, makes a directory of
 # that name on the share and hands it to the session, and every request carries it as the
@@ -240,39 +270,18 @@ SESSION_STOP_MINUTES=25
 # 355.18); 180 is their sum with a margin.
 JOB_RESERVE_SECONDS=180
 
-# The maintenance passes this runner knows, separated by spaces; each has its instructions in the
-# ingest skill's maintenance/<pass>.md.
-MAINTENANCE_PASSES="waiting-on revisit"
-pass=
-replay_file=
-release_key=
-release_reason=
-replay_mode=false
-review_only=false
-case "$#:${1:-}" in
-0:) ;;
-2:maintain)
-	case " $MAINTENANCE_PASSES " in
-	*" $2 "*) pass="$2" ;;
-	*) refuse "there is no maintenance pass named '$2'; the passes are: $MAINTENANCE_PASSES" ;;
-	esac
-	;;
-2:replay) replay_file="$2"; CTX_INGEST_MODE=threads; replay_mode=true ;;
-1:review) review_only=true; CTX_INGEST_MODE=threads ;;
-3:release) release_key="$2"; release_reason="$3"; CTX_INGEST_MODE=threads ;;
-*) refuse "usage: run-cycle.sh [maintain <pass> | replay <absolute pointers file> | review | release <thread key> <reason>]" ;;
-esac
-
 # One run of each role at a time. Cloud Scheduler starts the job on its schedule whether or not
 # the last execution has ended, and two cycles at once would each hand the same windows to a
 # session. So the script runs itself again under `ctx lease run`, which holds the role's lease in
-# CTX_LEASE_BUCKET while it runs: a cycle's role is `ingest`, a pass's `maintain-<pass>`, so a
-# pass never waits on a cycle. A start that finds its role held starts nothing and exits 0, with
-# one `lease:` line naming the holder. CTX_RUN_CYCLE_LEASED tells the copy it starts that the
-# lease is taken. A machine with no lease bucket runs one copy unleased, as `ctx lease run` does;
-# a Cloud Run job has none only by mistake, and does not start.
+# CTX_LEASE_BUCKET while it runs: a cycle's role is `ingest`, a pass's `maintain-<pass>`, the
+# settle pass's `settle`, so neither pass waits on a cycle. A start that finds its role held starts
+# nothing and exits 0, with one `lease:` line naming the holder. CTX_RUN_CYCLE_LEASED tells the
+# copy it starts that the lease is taken. A machine with no lease bucket runs one copy unleased, as
+# `ctx lease run` does; a Cloud Run job has none only by mistake, and does not start.
 if [ -n "$pass" ]; then
 	lease_role="maintain-$pass"
+elif [ "$settle_only" = true ]; then
+	lease_role=settle
 else
 	lease_role=ingest
 fi
@@ -292,21 +301,6 @@ elif [ "$CTX_RUN_CYCLE_LEASED" != "$lease_role" ]; then
 else
 	printf 'run-cycle: parent holds the %s lease\n' "$lease_role"
 fi
-
-# The address goes into models.yml as it is, so it must be an http or https origin: a host of
-# letters, digits, dots and hyphens and an optional port of digits, with an optional final slash
-# and nothing else: no user, path, query or character that would end the YAML string or the
-# substitution that writes it.
-case "$CTX_MODEL_BASE_URL" in
-http://*) model_host="${CTX_MODEL_BASE_URL#http://}" ;;
-https://*) model_host="${CTX_MODEL_BASE_URL#https://}" ;;
-*) model_host= ;;
-esac
-case "${model_host%/}" in
-"" | [.:-]* | *[!A-Za-z0-9.:-]* | *: | *:*:* | *:*[!0-9]*)
-	refuse "CTX_MODEL_BASE_URL must be the model API's http or https address, a host and an optional port with no user, path or query: '$CTX_MODEL_BASE_URL'"
-	;;
-esac
 
 # The session is handed to ctx-agent, and only root can hand it over and take its transcript
 # back afterwards. Started as anyone else, the session would run with that user's rights, which
@@ -345,30 +339,53 @@ refuse_unless_closed() {
 		closed_path="$(dirname "$closed_path")"
 	done
 }
-case "$CTX_MODELS_FILE" in
-/*) ;;
-*) refuse "CTX_MODELS_FILE must be an absolute path: '$CTX_MODELS_FILE'" ;;
-esac
-[ -f "$CTX_MODELS_FILE" ] || refuse "CTX_MODELS_FILE must name a file: '$CTX_MODELS_FILE'"
-[ "$(readlink -f -- "$CTX_MODELS_FILE")" = "$CTX_MODELS_FILE" ] ||
-	refuse "CTX_MODELS_FILE must name its file with no symbolic link, '.', '..' or repeated '/': '$CTX_MODELS_FILE'"
-refuse_unless_closed "$CTX_MODELS_FILE" CTX_MODELS_FILE
-# What the file says, past its comment lines, must hold the two lines the guarantees above rest
-# on, and nothing that would undo them: one address, the placeholder, so no provider, model or
-# override sends a call anywhere but CTX_MODEL_BASE_URL; and one key, read from KEY_FILE, which
-# only the session's user can read, and named nowhere else, so neither a key written into this
-# file, which the session could read, nor a second provider or header carrying KEY_FILE's key
-# elsewhere. A line counts when it holds the key, quoted or not, before a colon, so a flow
-# mapping counts as well as a block; `auth: apiKey`, a value, does not.
-models_text="$(grep -v '^[[:space:]]*#' "$CTX_MODELS_FILE")" || models_text=
-if [ "$(printf '%s\n' "$models_text" | grep -c "baseUrl[\"']*[[:space:]]*:")" -ne 1 ] ||
-	! printf '%s\n' "$models_text" | grep -qxF '    baseUrl: "@CTX_MODEL_BASE_URL@"'; then
-	refuse "CTX_MODELS_FILE must hold one address, the line '    baseUrl: \"@CTX_MODEL_BASE_URL@\"', and no other baseUrl: $CTX_MODELS_FILE"
-fi
-if [ "$(printf '%s\n' "$models_text" | grep -c -e "apiKey[\"']*[[:space:]]*:" -e "$KEY_FILE")" -ne 1 ] ||
-	! printf '%s\n' "$models_text" | grep -qxF "    apiKey: \"!cat $KEY_FILE\""; then
-	refuse "CTX_MODELS_FILE must take its one apiKey from the key file this script writes, as runner/models.example.yml does, and name that file nowhere else: $CTX_MODELS_FILE"
-fi
+# The model settings every session needs: the model API's address, the provider file, the model and
+# its key. The address goes into models.yml as it is, so it must be an http or https origin: a host
+# of letters, digits, dots and hyphens and an optional port of digits, with an optional final slash
+# and nothing else: no user, path, query or character that would end the YAML string or the
+# substitution that writes it. The provider file is closed to the session, and what it says, past
+# its comment lines, must hold the two lines the guarantees above rest on, and nothing that would
+# undo them: one address, the placeholder, so no provider, model or override sends a call anywhere
+# but CTX_MODEL_BASE_URL; and one key, read from KEY_FILE, which only the session's user can read,
+# and named nowhere else, so neither a key written into this file, which the session could read,
+# nor a second provider or header carrying KEY_FILE's key elsewhere. A line counts when it holds
+# the key, quoted or not, before a colon, so a flow mapping counts as well as a block; `auth:
+# apiKey`, a value, does not. The settle pass starts no session and calls no model, so it needs
+# none of them and checks none.
+check_model_settings() {
+	[ -n "${CTX_MODEL_BASE_URL:-}" ] || refuse "CTX_MODEL_BASE_URL must name the model API the session calls"
+	[ -n "${CTX_MODELS_FILE:-}" ] || refuse "CTX_MODELS_FILE must name the model provider file the session reads"
+	[ -n "${CTX_MODEL:-}" ] || refuse "CTX_MODEL must name the model the session selects, <provider>/<model id>"
+	[ -n "${ANTHROPIC_API_KEY:-}" ] || refuse "ANTHROPIC_API_KEY must hold the key the model calls carry"
+	case "$CTX_MODEL_BASE_URL" in
+	http://*) model_host="${CTX_MODEL_BASE_URL#http://}" ;;
+	https://*) model_host="${CTX_MODEL_BASE_URL#https://}" ;;
+	*) model_host= ;;
+	esac
+	case "${model_host%/}" in
+	"" | [.:-]* | *[!A-Za-z0-9.:-]* | *: | *:*:* | *:*[!0-9]*)
+		refuse "CTX_MODEL_BASE_URL must be the model API's http or https address, a host and an optional port with no user, path or query: '$CTX_MODEL_BASE_URL'"
+		;;
+	esac
+	case "$CTX_MODELS_FILE" in
+	/*) ;;
+	*) refuse "CTX_MODELS_FILE must be an absolute path: '$CTX_MODELS_FILE'" ;;
+	esac
+	[ -f "$CTX_MODELS_FILE" ] || refuse "CTX_MODELS_FILE must name a file: '$CTX_MODELS_FILE'"
+	[ "$(readlink -f -- "$CTX_MODELS_FILE")" = "$CTX_MODELS_FILE" ] ||
+		refuse "CTX_MODELS_FILE must name its file with no symbolic link, '.', '..' or repeated '/': '$CTX_MODELS_FILE'"
+	refuse_unless_closed "$CTX_MODELS_FILE" CTX_MODELS_FILE
+	models_text="$(grep -v '^[[:space:]]*#' "$CTX_MODELS_FILE")" || models_text=
+	if [ "$(printf '%s\n' "$models_text" | grep -c "baseUrl[\"']*[[:space:]]*:")" -ne 1 ] ||
+		! printf '%s\n' "$models_text" | grep -qxF '    baseUrl: "@CTX_MODEL_BASE_URL@"'; then
+		refuse "CTX_MODELS_FILE must hold one address, the line '    baseUrl: \"@CTX_MODEL_BASE_URL@\"', and no other baseUrl: $CTX_MODELS_FILE"
+	fi
+	if [ "$(printf '%s\n' "$models_text" | grep -c -e "apiKey[\"']*[[:space:]]*:" -e "$KEY_FILE")" -ne 1 ] ||
+		! printf '%s\n' "$models_text" | grep -qxF "    apiKey: \"!cat $KEY_FILE\""; then
+		refuse "CTX_MODELS_FILE must take its one apiKey from the key file this script writes, as runner/models.example.yml does, and name that file nowhere else: $CTX_MODELS_FILE"
+	fi
+}
+[ "$settle_only" = true ] || check_model_settings
 
 # The session's policy and record tools, which omp loads before the session's first turn, come
 # from the directory CTX_RUNNER_ROOT names, /opt/ctx-memory in the image; one image can then hold
@@ -394,7 +411,8 @@ done
 # below (sessions.sh, the session lifecycle; ledger.sh, the disposition ledger and the marker;
 # context.sh, the bound on a cycle's, a pass's or a worker's context file; threads.sh, thread mode;
 # review.sh, the review phase; cross.sh, the cross phase and cite gate; passes.sh, maintenance
-# passes), the files thread-trial.sh sources (trial-reads.sh, the trial's read reports, and
+# passes; settle.sh, the settle pass), the files thread-trial.sh sources (trial-reads.sh, the
+# trial's read reports, and
 # trial-reviews.sh, its review reporting) and the jq modules they include (reads.jq is the
 # trial's), in the directory lib beside the
 # path this script was started by (runner/lib in a checkout, /usr/local/bin/lib in the image).
@@ -403,7 +421,7 @@ done
 # followed or not, and neither a file it holds, the directory nor a directory above them may be
 # ctx-agent's or writable by group or others, so no one but root could have put a file or a link
 # there.
-RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh reads.jq sessions.sh threads.sh trial-reads.sh review.sh cross.sh trial-reviews.sh"
+RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh reads.jq sessions.sh settle.sh threads.sh trial-reads.sh review.sh cross.sh trial-reviews.sh"
 case "$0" in
 */*) runner_lib="${0%/*}" ;;
 *) runner_lib=. ;;
@@ -434,6 +452,8 @@ done
 . "$runner_lib/cross.sh"
 # shellcheck source=lib/passes.sh
 . "$runner_lib/passes.sh"
+# shellcheck source=lib/settle.sh
+. "$runner_lib/settle.sh"
 
 # Every request this execution sends the server, from the pending read below to the session's
 # last write, names its session in the server's request log, and every record the session writes
@@ -533,6 +553,13 @@ check_protocol() {
 }
 
 check_protocol
+
+# The settle pass (`run-cycle.sh settle`, settle.sh) runs alone, after the server answers and speaks
+# this runner's protocol, and ends the run with what its passes came to.
+if [ "$settle_only" = true ]; then
+	settle_records || exit 1
+	exit 0
+fi
 
 validate_pending() {
 	if ! invalid_windows="$(printf '%s' "$1" | jq -r '.data.windows[]

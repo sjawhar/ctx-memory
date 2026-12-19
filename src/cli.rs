@@ -184,13 +184,18 @@ pub enum Command {
     /// List or count what the eligibility rule keeps and drops in stored windows.
     Eligible(EligibleArgs),
     /// Print context for exactly one window, thread or record.
-    #[command(group(clap::ArgGroup::new("scope").required(true).args(["window", "thread", "record"])))]
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["window", "thread", "record", "tracked"])))]
     Context {
         window: Option<String>,
         #[arg(long)]
         thread: Option<String>,
         #[arg(long)]
         record: Option<String>,
+        /// A record read for what it tracks: only the subjects its own text names, its
+        /// provenance (`source`, `sources`, `quote`, `quotes`) left out and no thread it cites
+        /// read, as `ctx settle` judges it.
+        #[arg(long, value_name = "PATH")]
+        tracked: Option<String>,
         /// Send at most this many subjects (at most 30).
         #[arg(long, value_name = "N")]
         max_subjects: Option<usize>,
@@ -244,6 +249,10 @@ pub enum Command {
         #[command(subcommand)]
         command: LeaseCommand,
     },
+    /// Close the open commitments and questions whose items are settled, and mark the meetings
+    /// whose date passed with no notes stored, by the tree's `[settle]` table: through the
+    /// server, with no model call.
+    Settle(crate::settle::SettleArgs),
     /// Serve read commands and record writes over HTTP.
     Serve(server::ServeArgs),
     /// Print the protocol version this ctx speaks to a server and, when a server is configured,
@@ -538,6 +547,7 @@ impl Command {
                 command: LeaseCommand::Run { .. },
             } => "lease run".to_owned(),
             Self::Serve(_) => "serve".to_owned(),
+            Self::Settle(_) => "settle".to_owned(),
             Self::Protocol => "protocol".to_owned(),
             Self::External(arguments) => arguments
                 .first()
@@ -627,19 +637,15 @@ impl Command {
                 command: MarkerCommand::Page { window, ends_at },
             } => Remote::MarkerPage { window, ends_at },
             Self::Context {
-                window,
-                thread,
-                record,
                 max_subjects,
                 seconds,
-            } => context_scope(window.as_deref(), thread.as_deref(), record.as_deref()).map_or(
-                Remote::Local,
-                |scope| Remote::Context {
-                    scope,
-                    limits: crate::context_source::Limits::capped(*max_subjects, *seconds),
-                },
-            ),
+                ..
+            } => self.context_scope().map_or(Remote::Local, |scope| Remote::Context {
+                scope,
+                limits: crate::context_source::Limits::capped(*max_subjects, *seconds),
+            }),
             Self::Protocol => Remote::Protocol,
+            Self::Settle(arguments) => Remote::Settle(arguments),
             // `--write` replaces the window's `delta.json`, `delta.md` and
             // `open-snapshot.json`, which the fetch job owns.
             Self::Delta { write: true, .. }
@@ -659,6 +665,27 @@ impl Command {
             // What an external subcommand does is its own business.
             | Self::External(_) => Remote::Local,
         }
+    }
+
+    /// The scope `ctx context` names: its window, thread, record or tracked record, the first
+    /// given; `None` for any other command or a context command that names none.
+    fn context_scope(&self) -> Option<Scope<&str>> {
+        let Self::Context {
+            window,
+            thread,
+            record,
+            tracked,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        window
+            .as_deref()
+            .map(Scope::Window)
+            .or_else(|| thread.as_deref().map(Scope::Thread))
+            .or_else(|| record.as_deref().map(Scope::Record))
+            .or_else(|| tracked.as_deref().map(Scope::Tracked))
     }
 }
 
@@ -703,6 +730,9 @@ pub enum Remote<'a> {
     /// `protocol`: the client's own protocol version, and `GET /v1/protocol` for the server's,
     /// or `GET /healthz` for a server older than that route and the version header.
     Protocol,
+    /// `settle`: a pass this machine runs, which reads and writes through the server's own read
+    /// and write routes ([`crate::settle`]).
+    Settle(&'a crate::settle::SettleArgs),
 }
 
 #[derive(Serialize)]
@@ -719,6 +749,14 @@ struct RulesPayload<'a> {
     /// The tree's own record schemas, so a writer sees which fields its record type requires
     /// before it writes, rather than after the server refuses the write.
     schemas: Vec<records_schema::SchemaFile>,
+    /// The tree's `[settle]` table, with, for its meeting rule, the transcript list of its
+    /// `extract.toml`, which `ctx settle` reads; `null` when the tree sets none or the meeting
+    /// rule cannot read that list ([`crate::settle::rules`]).
+    settle: Option<crate::settle::Rules>,
+    /// Why the meeting rule cannot read the transcript list, naming the file. Only `ctx settle`
+    /// fails on it; the rules answer stands for every other reader.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settle_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1025,14 +1063,13 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         Command::Thread { pointers, records } => run_thread(run, pointers, records),
         Command::Eligible(arguments) => run_eligible(run, arguments),
         Command::Context {
-            window,
-            thread,
-            record,
             max_subjects,
             seconds,
+            ..
         } => run_context(
             run,
-            context_scope(window.as_deref(), thread.as_deref(), record.as_deref())
+            command
+                .context_scope()
                 .context("context needs one window, thread or record")?,
             crate::context_source::Limits::capped(*max_subjects, *seconds),
         ),
@@ -1054,9 +1091,9 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         Command::Record {
             command: RecordCommand::Show { path },
         } => run_record_show(run, path),
-        Command::Record { .. } => Err(anyhow!(
-            "ctx record put and ctx record rm write through the server; set CTX_SERVER or \
-             server in the user config"
+        Command::Record { .. } | Command::Settle(_) => Err(anyhow!(
+            "ctx record put, ctx record rm and ctx settle write through the server; set \
+             CTX_SERVER or server in the user config"
         )),
         Command::Slack { .. } => Err(anyhow!(
             "slack commands are dispatched before the tree commands"
@@ -1431,17 +1468,6 @@ fn run_cursor(run: &mut Run<'_, '_>, command: &CursorCommand) -> Result<Outcome>
     Ok(Outcome::Pass)
 }
 
-fn context_scope<'a>(
-    window: Option<&'a str>,
-    thread: Option<&'a str>,
-    record: Option<&'a str>,
-) -> Option<Scope<&'a str>> {
-    window
-        .map(Scope::Window)
-        .or_else(|| thread.map(Scope::Thread))
-        .or_else(|| record.map(Scope::Record))
-}
-
 fn run_context(
     run: &mut Run<'_, '_>,
     scope: Scope<&str>,
@@ -1578,6 +1604,7 @@ fn run_rules(run: &mut Run<'_, '_>) -> Result<Outcome> {
         .tree
         .rules()
         .ok_or_else(|| anyhow!("rules.md is missing from the tree root"))?;
+    let (settle, settle_error) = crate::settle::rules(&run.context.config, &run.context.tree.root);
     let payload = RulesPayload {
         path: document.rel.to_string_lossy().into_owned(),
         bytes: document.raw.len(),
@@ -1592,6 +1619,8 @@ fn run_rules(run: &mut Run<'_, '_>) -> Result<Outcome> {
             }
         }),
         schemas: records_schema::files(&run.context.tree)?,
+        settle,
+        settle_error,
     };
     // The rules page and each schema are the tree's own text, printed without the control
     // characters that would drive a terminal.

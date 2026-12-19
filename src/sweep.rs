@@ -15,7 +15,7 @@ use unicode_normalization::UnicodeNormalization as _;
 use crate::config::RULES_FILE;
 use crate::output::printable;
 use crate::records_schema::{self, SchemaViolation};
-use crate::schema::{today_utc, NEEDS_QUOTE, NEEDS_TIER, OPEN_KINDS, OPEN_STATES};
+use crate::schema::{today_utc, NEEDS_QUOTE, NEEDS_TIER};
 use crate::tree::{wikilinks, Doc, Resolution, Tree};
 
 #[derive(Debug, Serialize)]
@@ -116,6 +116,10 @@ pub struct Findings {
     pub rules_wrong_type: bool,
     pub rules_oversize: Option<usize>,
     pub ingest_notes_invalid: Option<String>,
+    /// Why the tree's `extract.toml` cannot be read: it is not TOML, its
+    /// `[meetings] transcript_streams` is not a list of strings, or its `[meetings] zone` is no
+    /// IANA time zone name.
+    pub extract_invalid: Option<String>,
     pub schema_violations: Vec<SchemaViolation>,
     pub frontmatter_invalid: Vec<InvalidFront>,
     pub empty_bodies: Vec<EmptyBody>,
@@ -136,6 +140,7 @@ impl Findings {
             && !self.rules_wrong_type
             && self.rules_oversize.is_none()
             && self.ingest_notes_invalid.is_none()
+            && self.extract_invalid.is_none()
             && self.schema_violations.is_empty()
             && self.frontmatter_invalid.is_empty()
     }
@@ -195,18 +200,6 @@ fn describe_deadline(
         }
         Some(_) => None,
     }
-}
-
-fn is_closeable(doc: &Doc) -> bool {
-    doc.front
-        .kind
-        .as_deref()
-        .is_some_and(|kind| OPEN_KINDS.contains(&kind))
-        && doc
-            .front
-            .status
-            .as_deref()
-            .is_some_and(|status| OPEN_STATES.contains(&status))
 }
 
 /// Scan a document for universal negatives that do not name a direct source.
@@ -623,7 +616,7 @@ pub fn run(tree: &Tree) -> Result<Findings> {
     let mut unquoted = Vec::new();
     for doc in &tree.docs {
         let path = doc.rel.to_string_lossy().into_owned();
-        if is_closeable(doc) {
+        if crate::open::is_listed(doc, None) {
             if let Some((why, overdue_days)) = describe_deadline(doc.front.deadline(), today) {
                 stale.push(Stale {
                     path: path.clone(),
@@ -683,6 +676,10 @@ pub fn run(tree: &Tree) -> Result<Findings> {
         ingest_notes_invalid: tree
             .ingest_notes()
             .and_then(Result::err)
+            .map(|error| format!("{error:#}")),
+        extract_invalid: crate::extract_toml::transcript_streams(&tree.root)
+            .and_then(|_| crate::extract_toml::meetings_zone(&tree.root))
+            .err()
             .map(|error| format!("{error:#}")),
         schema_violations,
         frontmatter_invalid,
@@ -783,6 +780,7 @@ pub fn print(findings: &Findings, out: &mut dyn Write) -> std::io::Result<()> {
     }
 
     print_rules_findings(findings, out)?;
+    print_extract_finding(findings, out)?;
 
     if findings.clean() {
         writeln!(out, "{}", "no findings".green())?;
@@ -800,6 +798,23 @@ pub fn print(findings: &Findings, out: &mut dyn Write) -> std::io::Result<()> {
             )
             .green()
         )?;
+    }
+    Ok(())
+}
+
+fn print_extract_finding(findings: &Findings, out: &mut dyn Write) -> std::io::Result<()> {
+    if let Some(why) = &findings.extract_invalid {
+        writeln!(
+            out,
+            "{}",
+            format!(
+                "EXTRACT — invalid {}: {}",
+                crate::extract_toml::EXTRACT_FILE,
+                printable(why)
+            )
+            .bold()
+        )?;
+        writeln!(out)?;
     }
     Ok(())
 }
