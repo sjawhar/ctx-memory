@@ -24,11 +24,13 @@ use crate::tree::Doc;
 pub const BATCH_RECORDS: usize = 200;
 
 /// What one audit found: how many quotes it checked, each quote that does not hold or that
-/// nothing could check, and how many batches it took the tree for.
+/// nothing could check, each record it could not check at all, with why, and how many batches
+/// it took the tree for.
 #[derive(Debug, Default)]
 pub struct Audit {
     pub quotes: usize,
     pub broken: Vec<resolve::Broken>,
+    pub failed: Vec<(PathBuf, String)>,
     pub batches: usize,
 }
 
@@ -38,10 +40,14 @@ pub struct Audit {
 /// `cite audit: <n> quotes, <b> broken`. A record a write removed between two batches is not
 /// checked; one a write added is checked at the next audit.
 ///
+/// A batch whose check fails is checked again a record at a time, so one record that cannot be
+/// checked, as when the window of a message it cites cannot be read, stops neither the batch
+/// nor the audit: it is one line `cite audit: failed <path>: <why>`, and the summary ends with
+/// `, <f> failed`.
+///
 /// # Errors
 ///
-/// Returns an error when the tree cannot be taken, the store cannot be read, or `out` cannot be
-/// written.
+/// Returns an error when the tree cannot be taken or `out` cannot be written.
 pub(super) fn audit(shared: &Shared, out: &mut dyn Write) -> Result<Audit> {
     let paths: Vec<PathBuf> = shared
         .tree()?
@@ -53,7 +59,7 @@ pub(super) fn audit(shared: &Shared, out: &mut dyn Write) -> Result<Audit> {
     let mut found = Audit::default();
     for batch in paths.chunks(BATCH_RECORDS) {
         let batch: HashSet<&PathBuf> = batch.iter().collect();
-        let verification = {
+        let verifications = {
             let context = shared.tree()?;
             let documents: Vec<&Doc> = context
                 .tree
@@ -61,29 +67,61 @@ pub(super) fn audit(shared: &Shared, out: &mut dyn Write) -> Result<Audit> {
                 .iter()
                 .filter(|document| batch.contains(&document.rel))
                 .collect();
-            resolve::verify_documents(&context, &documents, false)?
+            match resolve::verify_documents(&context, &documents, false) {
+                Ok(verification) => vec![Ok(verification)],
+                Err(_) => documents
+                    .iter()
+                    .map(|document| {
+                        resolve::verify_documents(&context, &[*document], false).map_err(|error| {
+                            (
+                                document.rel.clone(),
+                                shared.hide_paths(&format!("{error:#}")),
+                            )
+                        })
+                    })
+                    .collect(),
+            }
         };
         found.batches += 1;
-        found.quotes += verification.quotes;
-        for broken in verification
-            .broken
-            .into_iter()
-            .chain(verification.unchecked)
-        {
-            writeln!(
-                out,
-                "{}",
-                one_line(&format!(
-                    "cite audit: broken {}: {}",
-                    broken.file, broken.pointer
-                ))
-            )?;
-            found.broken.push(broken);
+        for verification in verifications {
+            let verification = match verification {
+                Ok(verification) => verification,
+                Err((path, why)) => {
+                    writeln!(
+                        out,
+                        "{}",
+                        one_line(&format!("cite audit: failed {}: {why}", path.display()))
+                    )?;
+                    found.failed.push((path, why));
+                    continue;
+                }
+            };
+            found.quotes += verification.quotes;
+            for broken in verification
+                .broken
+                .into_iter()
+                .chain(verification.unchecked)
+            {
+                writeln!(
+                    out,
+                    "{}",
+                    one_line(&format!(
+                        "cite audit: broken {}: {}",
+                        broken.file, broken.pointer
+                    ))
+                )?;
+                found.broken.push(broken);
+            }
         }
     }
+    let failed = if found.failed.is_empty() {
+        String::new()
+    } else {
+        format!(", {} failed", found.failed.len())
+    };
     writeln!(
         out,
-        "cite audit: {} quotes, {} broken",
+        "cite audit: {} quotes, {} broken{failed}",
         found.quotes,
         found.broken.len()
     )?;
@@ -292,6 +330,101 @@ mod tests {
         let (three, five) = out?;
         assert_eq!(three, "cite audit: 3 quotes, 0 broken\n");
         assert_eq!(five, "cite audit: 5 quotes, 0 broken\n");
+        Ok(())
+    }
+
+    /// A record citing `pointer` with `quote` at tier 1.
+    fn citing(pointer: &str, quote: &str) -> String {
+        format!(
+            "---\ntype: decision\nstatus: open\ntitle: Cites a comment\nquote: \"{quote}\"\n\
+             source: \"{pointer}\"\ntier: 1\n---\nThe comment said it.\n"
+        )
+    }
+
+    /// A record that cannot be checked at all, as the window of the noted message it cites
+    /// cannot be read, is one `failed` line, and the audit goes on to the record after it, in
+    /// the same batch: that record's quote is checked and counted.
+    #[test]
+    fn the_audit_records_a_record_it_cannot_check_and_goes_on() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        const BOT: &str = "github:example-org/tasks#7/comment/13";
+        const PERSON: &str = "github:example-org/tasks#7/comment/11";
+        let root = scratch("one-failing")?;
+        let data = root.join("data");
+        let window = data.join("windows/20260102T000000Z-0000");
+        std::fs::create_dir_all(&window)?;
+        std::fs::write(
+            window.join("manifest.json"),
+            "{\"version\":1,\"window\":\"20260102T000000Z-0000\",\"generated_at\":\"2026-01-02T00:00:00Z\",\"window_end\":\"2026-01-02T00:00:00Z\",\"sources\":{},\"warnings\":[],\"exit_status\":\"ok\"}\n",
+        )?;
+        let comment = |pointer: &str, author: &str, text: &str| {
+            format!(
+                "{{\"source\":\"github\",\"record\":{{\"pointer\":\"{pointer}\",\"stream\":\"github:example-org/tasks\",\"ts\":\"2026-01-01T23:00:00Z\",\"label\":\"comment\",\"author\":\"{author}\",\"text\":\"{text}\"}}}}\n"
+            )
+        };
+        let records = window.join("records.jsonl");
+        std::fs::write(
+            &records,
+            [
+                comment(PERSON, "example-person", "the release is green"),
+                comment(BOT, "ci[bot]", "lint passed on every target"),
+            ]
+            .concat(),
+        )?;
+        std::fs::write(window.join("rendered.md"), "# window\n")?;
+        crate::store::write_source_verbatim(&data.join("sources.json"), "github", true)?;
+        let id = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("a root name")?;
+        std::fs::write(
+            root.join("ctx.toml"),
+            format!(
+                "version = 1\nid = \"{id}\"\ndata_dir = \"{}\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n",
+                data.display()
+            ),
+        )?;
+        std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
+        std::fs::create_dir_all(root.join("decisions"))?;
+        std::fs::write(
+            root.join("decisions/r-001.md"),
+            citing(PERSON, "the release is green"),
+        )?;
+        let audited = (|| -> Result<(String, String)> {
+            // The first audit builds the index, which notes the bot's comment.
+            let shared = Shared::new(Context::open_isolated(&root, &root.join("state"))?)?;
+            let mut first = Vec::new();
+            audit(&shared, &mut first)?;
+            drop(shared);
+            std::fs::write(
+                root.join("decisions/r-000.md"),
+                citing(BOT, "lint passed on every target"),
+            )?;
+            std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o000))?;
+            let shared = Shared::new(Context::open_isolated(&root, &root.join("state"))?)?;
+            let mut out = Vec::new();
+            let audited = audit(&shared, &mut out);
+            std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o644))?;
+            audited?;
+            Ok((String::from_utf8(first)?, String::from_utf8(out)?))
+        })();
+        std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o644))?;
+        std::fs::remove_dir_all(&root)?;
+        let (first, out) = audited?;
+
+        assert_eq!(first, "cite audit: 1 quotes, 0 broken\n", "control");
+        let lines: Vec<&str> = out.lines().collect();
+        let [failed, summary] = lines.as_slice() else {
+            anyhow::bail!("the audit wrote {} lines, not 2: {out}", lines.len());
+        };
+        assert!(
+            failed.starts_with("cite audit: failed decisions/r-000.md: ") && failed.contains(BOT),
+            "{out}"
+        );
+        assert_eq!(
+            *summary, "cite audit: 1 quotes, 0 broken, 1 failed",
+            "{out}"
+        );
         Ok(())
     }
 

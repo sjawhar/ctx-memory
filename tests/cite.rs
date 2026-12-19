@@ -3,7 +3,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result};
 use chrono::{TimeZone as _, Utc};
-use ctx_memory::{config::TreeConfig, record::Record, store::Store, sweep, tree::Tree};
+use ctx_memory::{
+    config::{DataDir, TreeConfig},
+    record::Record,
+    store::Store,
+    sweep,
+    tree::Tree,
+};
 use serde_json::Value;
 
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -96,7 +102,7 @@ fn cite_verify_checks_every_quote() -> Result<()> {
     )?;
     let store = Store::open(
         &state_base.join("example/store.sqlite3"),
-        &state_base.join("example/sources.json"),
+        &DataDir::new(state_base.join("example")),
         &state_base.join("example/resolved"),
     )?;
     store.put_all(
@@ -175,7 +181,7 @@ fn a_broken_quote_is_named_at_the_line_that_declares_it() -> Result<()> {
     )?;
     let store = Store::open(
         &state_base.join("example/store.sqlite3"),
-        &state_base.join("example/sources.json"),
+        &DataDir::new(state_base.join("example")),
         &state_base.join("example/resolved"),
     )?;
     store.put_all(
@@ -292,7 +298,7 @@ fn cite_verify_checks_a_github_quote() -> Result<()> {
     )?;
     let store = Store::open(
         &state_base.join("example/store.sqlite3"),
-        &state_base.join("example/sources.json"),
+        &DataDir::new(state_base.join("example")),
         &state_base.join("example/resolved"),
     )?;
     store.put_all(
@@ -386,7 +392,7 @@ fn provenance_tree(root: &Path, record: &str) -> Result<(PathBuf, PathBuf)> {
     write(&tree, "decision.md", record)?;
     let store = Store::open(
         &state_base.join("example/store.sqlite3"),
-        &state_base.join("example/sources.json"),
+        &DataDir::new(state_base.join("example")),
         &state_base.join("example/resolved"),
     )?;
     store.put_all(

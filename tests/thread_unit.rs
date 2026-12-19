@@ -17,6 +17,8 @@ mod joins;
 #[path = "thread_unit/cap.rs"]
 mod cap;
 
+#[path = "thread_unit/kept_index.rs"]
+mod kept_index;
 #[path = "thread_unit/notes.rs"]
 mod notes;
 

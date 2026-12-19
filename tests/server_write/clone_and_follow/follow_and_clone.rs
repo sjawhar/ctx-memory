@@ -152,7 +152,7 @@ fn a_copy_with_no_index_builds_one_before_it_binds() -> Result<()> {
 
     let server = Server::start(&tree, &["--pull-interval", "600"])?;
     let built = {
-        let store = Store::open(&state.store(), &data.sources(), &state.resolved())
+        let store = Store::open(&state.store(), &data, &state.resolved())
             .context("opening the index the server built")?;
         store
             .get(&Pointer {

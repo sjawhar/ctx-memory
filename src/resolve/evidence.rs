@@ -84,6 +84,9 @@ pub(super) struct QuoteSource {
     pub(super) pointer: Pointer,
     pub(super) start: usize,
     readings: Vec<Reading>,
+    /// The noted messages of the thread the read left out, as none of their windows could give
+    /// them, each as `<pointer>: <why>` ([`super::lookup::LocalRecords::unreadable`]).
+    pub(super) unreadable: Vec<String>,
 }
 
 impl QuoteSource {
@@ -101,14 +104,14 @@ impl QuoteSource {
         pointer: Pointer,
         start: usize,
     ) -> Result<Self> {
-        let records = local_records(
+        let local = local_records(
             store,
             schemes,
             &Eligibility::off(),
             &pointer,
             Reach::Replies,
-        )?
-        .records;
+        )?;
+        let records = local.records;
         let slack = mentions.is_slack_scheme(&pointer.scheme);
         let mut seen = BTreeSet::new();
         let mut each = Vec::with_capacity(records.len());
@@ -166,6 +169,7 @@ impl QuoteSource {
             pointer,
             start,
             readings,
+            unreadable: local.unreadable,
         })
     }
 

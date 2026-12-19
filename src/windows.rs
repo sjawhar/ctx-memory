@@ -1,5 +1,7 @@
 //! Completed fetch-window storage and lookup.
 
+mod scan;
+
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -14,6 +16,15 @@ use serde::{Deserialize, Serialize};
 use crate::record::Record;
 
 static NEXT_WINDOW_SUFFIX: AtomicU16 = AtomicU16::new(0);
+
+/// The size of each read a scan of a window's records file makes ([`Window::visit_selected`]).
+pub(crate) const STREAM_RECORD_BUFFER_BYTES: usize = 8 * 1024;
+
+/// The most bytes of a window's records file a scan holds in its one buffer, which grows to
+/// hold a whole line up to this size. A line the buffer cannot hold with its newline is read
+/// whole into a buffer of its own size, and the scan then holds that line alone
+/// ([`Window::visit_selected`]).
+pub(crate) const MAX_LINE_BYTES: usize = 8 << 20;
 
 #[cfg(test)]
 thread_local! {
@@ -37,6 +48,8 @@ pub(crate) mod read_probe {
     pub(crate) const RECORDS: &str = "records.jsonl";
     /// The file of a window that [`manifest`](super::Window::manifest) reads.
     pub(crate) const MANIFEST: &str = "manifest.json";
+    /// A whole-window record parse, distinct from reading raw records bytes.
+    pub(crate) const FULL_RECORDS: &str = "records-parsed";
 
     /// The reads of one file of the windows in one windows directory.
     #[derive(Clone, Copy, Debug, Default)]
@@ -79,6 +92,44 @@ pub(crate) mod read_probe {
             .get(&(dir.to_path_buf(), file))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// Counts one whole-window record parse without adding a delay to the physical read probe.
+    pub(crate) fn full_records(dir: &Path) {
+        *locked(&WINDOWS)
+            .entry((dir.to_path_buf(), FULL_RECORDS))
+            .or_default() += 1;
+    }
+
+    /// The lines of a window's records that a scan parsed, each from one slice of the whole
+    /// line, and their bytes, and how many of them it read into a buffer of their own because
+    /// its buffer could not hold them.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub(crate) struct Slices {
+        pub(crate) lines: usize,
+        pub(crate) bytes: usize,
+        pub(crate) alone: usize,
+    }
+
+    /// By window directory.
+    static SLICES: Mutex<BTreeMap<PathBuf, Slices>> = Mutex::new(BTreeMap::new());
+
+    /// Counts one line of the window at `dir` parsed from one slice of `bytes` bytes.
+    pub(crate) fn slice(dir: &Path, bytes: usize) {
+        let mut slices = locked(&SLICES);
+        let slices = slices.entry(dir.to_path_buf()).or_default();
+        slices.lines += 1;
+        slices.bytes += bytes;
+    }
+
+    /// Counts one line of the window at `dir` read into a buffer of its own.
+    pub(crate) fn alone(dir: &Path) {
+        locked(&SLICES).entry(dir.to_path_buf()).or_default().alone += 1;
+    }
+
+    /// The lines of the window at `dir` that scans parsed from one slice each so far.
+    pub(crate) fn slices(dir: &Path) -> Slices {
+        locked(&SLICES).get(dir).copied().unwrap_or_default()
     }
 
     /// One read of a window's file, under way until it is dropped.
@@ -216,6 +267,8 @@ impl Window {
     ///
     /// Returns an error when the JSONL file cannot be read or one line is invalid.
     pub fn records(&self) -> Result<Vec<SourcedRecord>> {
+        #[cfg(test)]
+        read_probe::full_records(&self.dir);
         #[cfg(test)]
         let _reading = read_probe::Reading::begin(&self.dir, read_probe::RECORDS);
         let path = self.dir.join("records.jsonl");
@@ -611,15 +664,16 @@ pub(crate) fn listed(windows: &Path) -> Result<Vec<Window>> {
         .collect())
 }
 
+/// The files a window holds once it is complete.
+pub(crate) const COMPLETE_FILES: [&str; 3] = ["manifest.json", "records.jsonl", "rendered.md"];
+
 /// Whether a window holds the three files that mark it complete.
 pub(crate) fn is_complete(dir: &Path) -> bool {
-    ["manifest.json", "records.jsonl", "rendered.md"]
-        .iter()
-        .all(|required| {
-            #[cfg(test)]
-            COMPLETION_CHECKS.with(|checked| checked.set(checked.get() + 1));
-            dir.join(required).is_file()
-        })
+    COMPLETE_FILES.iter().all(|required| {
+        #[cfg(test)]
+        COMPLETION_CHECKS.with(|checked| checked.set(checked.get() + 1));
+        dir.join(required).is_file()
+    })
 }
 
 fn completed(windows: &Path, include: impl Fn(&WindowId) -> bool) -> Result<Vec<Window>> {
@@ -663,13 +717,13 @@ mod tests {
     use super::{Manifest, SourcedRecord, Status, Window, WindowId};
     use crate::record::Record;
 
-    fn at(hour: u32) -> DateTime<Utc> {
+    pub(super) fn at(hour: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 10, 25, hour, 0, 0)
             .single()
             .unwrap_or(DateTime::UNIX_EPOCH)
     }
 
-    fn sourced(source: &str, pointer: &str) -> SourcedRecord {
+    pub(super) fn sourced(source: &str, pointer: &str) -> SourcedRecord {
         SourcedRecord {
             source: source.to_owned(),
             record: Record {
@@ -691,7 +745,7 @@ mod tests {
     }
 
     /// Writes a window holding `records` in this order, generated at `generated_at`.
-    fn write_window(
+    pub(super) fn write_window(
         dir: &std::path::Path,
         generated_at: DateTime<Utc>,
         records: &[SourcedRecord],

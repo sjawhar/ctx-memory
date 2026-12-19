@@ -627,7 +627,11 @@ fn the_kinds_an_answer_names_count_against_its_size() -> Result<()> {
         jsonl.push(b'\n');
     }
     std::fs::write(dir.join("records.jsonl"), jsonl)?;
-    let store = Store::load(&data, &StateDir::new(root.join("state")))?;
+    let store = Store::load(
+        &data,
+        &StateDir::new(root.join("state")),
+        &crate::store::Keep::everything(),
+    )?;
     let served = Served::new(&store, &config.sources)?;
     let answer = |served: Option<&Served<'_>>, budget: usize| {
         super::pending_in(

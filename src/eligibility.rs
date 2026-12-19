@@ -5,7 +5,9 @@
 //! every commit. The rule judges one stored record at a time from what the record carries — its
 //! pointer, label, author, text, title, and the facts the source keeps in `raw` — so a window
 //! fetched before the rule existed is judged the way a new one is. The fetch applies it before
-//! it writes a window, and `ctx pending` and `ctx delta` apply it when they read a stored one.
+//! it writes a window, `ctx pending` and `ctx delta` apply it when they read a stored one, and
+//! the record index holds whole only what it keeps and what the tree cites, noting the rest by
+//! the window that holds it (`store::Keep`).
 //!
 //! A Gmail source with `github_notification_rule = "eligible-only"` judges GitHub's notification
 //! mail by its `X-GitHub-Reason` and `X-GitHub-Sender` headers against the same person; any
@@ -27,7 +29,6 @@ pub mod report;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -35,6 +36,7 @@ use anyhow::{bail, Context as _, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use crate::config::{SourceConfig, TreeConfig};
 use crate::exclude::glob;
@@ -106,9 +108,10 @@ enum Ruled<'s, 'r> {
 
 /// A GitHub source's eligibility settings: `person_login`, the person whose work the rule
 /// keeps, and `agent_logins`, the logins that are agents, `*` standing for any run of
-/// characters. Every reader of the settings reads them as this, and the rule's fingerprint
-/// hashes it whole, so a setting that changes verdicts changes the fingerprint too.
-#[derive(Clone, Debug, Default, Deserialize, Hash, PartialEq, Eq)]
+/// characters. Every reader of the settings reads them as this, and the rule's fingerprint reads
+/// each field by name, so a setting that changes verdicts changes the fingerprint too, and a
+/// field added here is a compile error there until the fingerprint reads it.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct PersonRule {
     pub person_login: String,
     #[serde(default)]
@@ -370,7 +373,7 @@ impl Eligibility {
             };
             schemes.insert(name, scheme);
         }
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = Sha256::new();
         let mut ruled = false;
         for (name, scheme) in &schemes {
             let (kind, named) = match scheme {
@@ -383,11 +386,20 @@ impl Eligibility {
                 _ => continue,
             };
             ruled = true;
-            name.hash(&mut hasher);
-            kind.hash(&mut hasher);
-            named.rule.hash(&mut hasher);
+            let PersonRule {
+                person_login,
+                agent_logins,
+            } = &named.rule;
+            for setting in [name.as_str(), kind, person_login.as_str()]
+                .into_iter()
+                .chain(agent_logins.iter().map(String::as_str))
+            {
+                hasher.update(setting);
+                hasher.update([SETTING_END]);
+            }
+            hasher.update([RULE_END]);
         }
-        let fingerprint = if ruled { hasher.finish() } else { 0 };
+        let fingerprint = if ruled { fingerprint_of(hasher) } else { 0 };
         Ok(Self {
             schemes,
             fingerprint,
@@ -421,6 +433,15 @@ impl Eligibility {
     #[must_use]
     pub fn tells_author_of(&self, pointer: &str) -> bool {
         self.schemes.contains_key(scheme_of(pointer))
+    }
+
+    /// A hash of every setting that decides a verdict, 0 for the rule that keeps everything, so
+    /// two rules with the same fingerprint judge every record alike in one release of ctx. It
+    /// hashes no code: another release may judge a record differently under the same settings,
+    /// and the record index names the rule of each message it notes by this and the release.
+    #[must_use]
+    pub(crate) const fn fingerprint(&self) -> u64 {
+        self.fingerprint
     }
 
     /// The person of the one GitHub source that names a `person_login`, when exactly one does.
@@ -870,4 +891,27 @@ fn header<'a>(raw: &'a Value, name: &str) -> Option<&'a str> {
         })?
         .get("value")
         .and_then(Value::as_str)
+}
+
+/// The byte a rule's fingerprint writes after each setting it reads. No UTF-8 text holds it, so
+/// a setting's end is never part of a setting.
+const SETTING_END: u8 = 0xff;
+
+/// The byte a rule's fingerprint writes after each ruled scheme's settings, the end of its list
+/// of agent logins. No UTF-8 text holds it either, so no two runs of settings write the same
+/// bytes.
+const RULE_END: u8 = 0xfe;
+
+/// A rule's fingerprint: the first eight bytes of `hasher`'s SHA-256, as a little-endian number.
+/// The record index keeps it on disk with each message it notes, so it must be the same in every
+/// build: it hashes bytes [`Eligibility::configured`] writes itself, never what a
+/// [`std::hash::Hash`] implementation feeds a hasher, which the standard library does not keep
+/// the same between Rust releases or platforms.
+fn fingerprint_of(hasher: Sha256) -> u64 {
+    let digest = hasher.finalize();
+    let mut first = [0; 8];
+    for (byte, from) in first.iter_mut().zip(digest) {
+        *byte = from;
+    }
+    u64::from_le_bytes(first)
 }

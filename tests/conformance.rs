@@ -318,7 +318,7 @@ fn resolve_live_fallback_stores_and_returns_external_records() -> Result<()> {
     let stored = (|| {
         let store = Store::open(
             &root.join("state/example/store.sqlite3"),
-            &root.join("state/example/sources.json"),
+            &ctx_memory::config::DataDir::new(root.join("state/example")),
             &root.join("state/example/resolved"),
         )?;
         store.get(&Pointer {

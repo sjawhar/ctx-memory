@@ -7,15 +7,15 @@ use super::threads::{data_of, pointers_of};
 use super::*;
 
 /// The Gmail thread of the three mails [`mail_window`] adds.
-const MAIL_THREAD: &str = "gmail:thread/1111111111111111";
+pub(super) const MAIL_THREAD: &str = "gmail:thread/1111111111111111";
 
 /// A person's comment on a thread the person opened (`X-GitHub-Reason: author`), naming nobody:
 /// kept, as `thread-involves-person`.
-const OWN_THREAD: &str = "gmail:aaaaaaaaaaaaaaaa";
+pub(super) const OWN_THREAD: &str = "gmail:aaaaaaaaaaaaaaaa";
 
 /// A bot's mail on a thread whose reasons list `mention`, naming nobody: dropped, since the
 /// thread's reasons do not say why GitHub sent this one mail.
-const BOT_ON_A_MENTION: &str = "gmail:cccccccccccccccc";
+pub(super) const BOT_ON_A_MENTION: &str = "gmail:cccccccccccccccc";
 
 /// A bot's mail that names `@example-perſon`, with a long s, which is not the person's ASCII
 /// login: dropped.
@@ -24,7 +24,7 @@ const LONG_S: &str = "gmail:dddddddddddddddd";
 /// The fixture's window with a tree whose Gmail source rules GitHub's notification mail and
 /// whose context source takes `OPS-<n>` keys, and the three mails of [`MAIL_THREAD`], listed as
 /// new.
-fn mail_window() -> Result<Fixture> {
+pub(super) fn mail_window() -> Result<Fixture> {
     let fixture = Fixture::new("thread-rule-mail", false)?;
     // A context source that answers nothing; the answer names the subjects ctx sent it.
     let stub = fixture.path("context-stub");

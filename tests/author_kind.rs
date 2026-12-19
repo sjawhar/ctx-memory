@@ -578,7 +578,7 @@ fn the_store_keeps_the_author_as_the_source_wrote_it() -> Result<()> {
     let stored = |pointer: &str| -> Result<Option<String>> {
         let store = Store::open(
             &root.join("state/example/store.sqlite3"),
-            &root.join("data/sources.json"),
+            &ctx_memory::config::DataDir::new(root.join("data")),
             &root.join("state/example/resolved"),
         )?;
         let (scheme, locator) = pointer.split_once(':').context("a canonical pointer")?;

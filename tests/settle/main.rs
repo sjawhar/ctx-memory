@@ -353,7 +353,7 @@ fn fixture(
         let data = ctx_memory::config::DataDir::new(root.join("data"));
         let state = ctx_memory::config::StateDir::new(root.join("state/server-write"));
         // Loading the store reads every window of the share into it.
-        ctx_memory::store::Store::load(&data, &state)?;
+        ctx_memory::store::Store::load(&data, &state, &ctx_memory::store::Keep::everything())?;
     }
     let server = Server::start(&tree, &LOCAL_DOOR)?;
     let origin = format!("http://{}", server.local_address()?);
