@@ -72,6 +72,9 @@ pub struct IngestConfig {
     /// `ctx marker page` ([`crate::marker`]). [`DEFAULT_PAGE_MESSAGES`] unless the tree sets it.
     #[serde(default = "default_page_messages")]
     pub page_messages: usize,
+    /// Streams the next fetch reads again from an earlier time, once ([`crate::rewind`]).
+    #[serde(default)]
+    pub rewind: Vec<crate::rewind::Rewind>,
 }
 
 /// The page size of a tree that sets none: what an ingest cycle has been seen to finish well
@@ -85,6 +88,7 @@ impl Default for IngestConfig {
             backfill_hours: default_backfill_hours(),
             exclude: Vec::new(),
             page_messages: default_page_messages(),
+            rewind: Vec::new(),
         }
     }
 }
@@ -212,6 +216,7 @@ impl TreeConfig {
         if self.ingest.page_messages == 0 {
             bail!("ingest.page_messages must be at least 1");
         }
+        crate::rewind::validate(&self.ingest.rewind, &self.sources)?;
         if let Some(source) = &self.context_source {
             crate::context_source::validate(source).context("context_source")?;
         }
@@ -473,6 +478,12 @@ impl DataDir {
     #[must_use]
     pub fn backfill(&self) -> PathBuf {
         self.root.join("backfill.json")
+    }
+
+    /// The rewinds fetches applied, each with the window that applied it ([`crate::rewind`]).
+    #[must_use]
+    pub fn rewinds(&self) -> PathBuf {
+        self.root.join("rewinds.json")
     }
 
     /// The end of the newest window in which each source's streams read to their end

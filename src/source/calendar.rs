@@ -155,6 +155,21 @@ fn parse_config(value: &Value) -> Result<CalendarConfig> {
     Ok(config)
 }
 
+/// Checks that a Calendar source with this configuration reads the calendar `stream`. Its cursor
+/// reads a bare RFC 3339 time as the time to list from (`collect_calendar`, `TokenCursor::Time`),
+/// and a fetch from a cursor the last one did not propose keeps every event its list holds
+/// (`CalendarList::stored_as_of`).
+pub(super) fn check_rewind_stream(config: &Value, stream: &str) -> Result<()> {
+    let config = parse_config(config)?;
+    if config.calendars.iter().any(|calendar| calendar == stream) {
+        return Ok(());
+    }
+    bail!(
+        "a calendar source with this configuration reads the calendars {}, not {stream}",
+        config.calendars.join(", ")
+    )
+}
+
 /// Every event one listing returned, and the token that follows it.
 #[derive(Clone, Debug, Default)]
 struct EventPage {
@@ -515,7 +530,7 @@ fn collect_calendar<C: CalendarApi + ?Sized>(
         // backfill window would step over every event older than it and still write a token.
         let Some(stored_through) = stored_through else {
             bail!(
-                "Calendar {calendar} refused its sync token, and the cursor names no time through which its events are stored; set the cursor to the RFC 3339 time to list from"
+                "Calendar {calendar} refused its sync token, and the cursor names no time through which its events are stored; give it the RFC 3339 time to list from with an [[ingest.rewind]] entry in ctx.toml"
             );
         };
         collected.warnings.push(format!(

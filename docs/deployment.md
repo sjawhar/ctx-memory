@@ -145,6 +145,35 @@ A replay takes the fetch's lock and, with `CTX_LEASE_BUCKET` set, the fetch leas
 
 With `--json` it answers `{"windows": […], "replayed": […], "excluded": <n>, "remaining": <n>}`: each window it wrote, oldest first, in the shape a fetch answers with its window, with `replay_of` added and no cursor moved; the origin windows it took, in the cohort's order, those that kept no message among them; how many cohort lines of those the deployment excludes; and how many origin windows of the cohort no run has replayed yet. A run with nothing left writes no window and answers `excluded` and `remaining` 0. A release before the one that added `--replay` refuses the manifest of a replay window, because it does not know `replay_of`: once the data directory holds one, `ctx pending`, `ctx fetch` and the server of such a release fail on it. So the server, the fetch job and the cycle's `ctx` all run this release or a later one before the first replay, and none of them goes back to an earlier release while a replay window is in the data directory.
 
+### Reading a stream again from an earlier time
+
+A stream reads on from its cursor, so it never reads what lies before it: a first fetch reads back only `ingest.backfill_hours`, and a gap a stream stepped over stays a gap. An `[[ingest.rewind]]` entry in the tree's `ctx.toml` has the fetch read one stream again from a time you choose, once:
+
+```toml
+[[ingest.rewind]]
+source = "drive"                             # the source's id
+stream = "shared-drive:0AExampleSharedDrive" # the stream, as `ctx cursor show` names it
+from = "2026-11-01T00:00:00Z"                # the time it reads from
+at = "2026-12-01T06:00:00Z"                  # when the entry takes effect
+```
+
+The first fetch whose window ends at or after `at` hands the source `from` in place of the stream's stored cursor, under the fetch lease, and says so on standard error: `ctx fetch: rewind: source <id> stream <stream> reads from <from> in place of the cursor window <window> set (ingest.rewind, at <at>)`, or `…; it had no cursor` for a stream with none. That window's manifest holds `from` as the stream's `cursor_used`, and the manifest of the window named holds the cursor it replaced as its `cursor_next`. The stream then reads from `from` as it reads from any cursor: a stream that lists by time reads at most seven days a run ([sources.md](sources.md#cursors)), so it takes one run for each seven days between `from` and the window end, and the stream's new messages wait until it catches up. A message the store already holds unchanged is not new ([sources.md](sources.md#excluded-and-repeated-messages)), so only what the stream had not delivered reaches the ingest.
+
+`rewinds.json` in the data directory, beside `cursors.json` (on the share every program mounts, as `CTX_DATA_DIR` names it), records each rewind a fetch applied, by its source, stream, `from` and `at`, with the window that applied it. Once the window is published, the fetch writes that record and then moves the cursors, both under the fetch lease, in that order. A rewind counts as applied only while its record names a window no later than the one that set the stream's stored cursor, so it applies once and never twice: the fetches after it find the cursor set by its window or a later one. A fetch that stops between the two writes, or whose stream did not move its cursor — the stream failed, or its source did not read it — leaves a record whose window is later than the stream's cursor, and the next fetch applies the rewind again; such a fetch says `ctx fetch: rewind: source <id> stream <stream> did not move its cursor, so the next fetch rewinds it again`. A lost `rewinds.json`, or one this build cannot read (said on standard error), applies each configured rewind once more: that fetch reads the stream again from `from`, which costs the reads and stores nothing twice. Only the record says whether a rewind was applied, so an entry that reaches the fetch job after its `at` still applies, once. The record keeps only the rewinds `ctx.toml` names, so an entry changed in any of its four fields, or taken out and put back, applies once more. A fetch that cannot take the fetch lease stops before it reads a cursor and rewinds nothing. Use `at` to hold an entry back: a fetch whose window ends before it changes nothing, so the entry can be merged ahead of time. Remove the entry once the stream reads to the window end again (its `ctx fetch: lag:` reading is back to that of the source's other streams).
+
+Every command that loads the tree checks each entry, `ctx fetch` and `ctx serve` among them, and an entry that fails stops it before anything is read, with `ingest.rewind entry <n> (source <id>, stream <stream>): <why>`: the source must be configured, both times are RFC 3339 strings, `from` must be before `at`, no two entries may name one stream, and the stream must be one the source reads whose cursor a bare RFC 3339 time can name. Every built-in stream's can; an external source's cursors are its own, which `ctx` cannot read, so none of its streams can be rewound. A release before the one that added `[[ingest.rewind]]` refuses the key, so merge an entry only once every program that loads the tree runs a release that knows it.
+
+| Kind | The streams an entry can name |
+| --- | --- |
+| `drive` | the streams its configuration reads: `drive` with `changes`, `meet` with `meet`, and `shared-drive:<id>` for each of `shared_drives` |
+| `gmail` | `me` |
+| `calendar` | each of its `calendars` |
+| `slack` | a channel id, `C…` or `G…`, or `D…` with `direct_messages = true`: one entry per channel |
+| `github` | a repository, `github:<owner>/<name>` |
+| `matrix` | a room id, `!…` |
+
+A Slack, GitHub or Matrix source learns which streams it reads as it fetches, so loading the tree checks only the shape of the stream; an entry for a channel, repository or room the source does not read is said by the `did not move its cursor` line on every fetch until the entry is removed.
+
 ## The ingest cycle
 
 The cycle reads text that people outside the deployment wrote, so its session runs with the narrowest rights that still do the work, and `run-cycle.sh` refuses to start one when its image or its job does not hold what follows. Each refusal is one `run-cycle: refusing to start the session: …` line on standard error and exit status 1. Its header comment says why each check is there.

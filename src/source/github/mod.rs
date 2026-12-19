@@ -274,6 +274,26 @@ fn parse_config(value: &Value) -> Result<GithubConfig> {
     serde_json::from_value(value.clone()).context("parsing GitHub source configuration")
 }
 
+/// Checks that `stream` has the shape of a repository's stream, `github:<owner>/<name>`
+/// ([`records::stream_id`]). Which repositories the source reads it learns as it fetches. Each
+/// stream's cursor reads a bare RFC 3339 time as where its issues feed resumes and the time it
+/// is stored through (`Position::read` in `cursor_state.rs`).
+pub(super) fn check_rewind_stream(stream: &str) -> Result<()> {
+    let repository = stream
+        .strip_prefix("github:")
+        .and_then(|repository| repository.split_once('/'));
+    let well_formed = repository.is_some_and(|(owner, name)| {
+        !owner.is_empty()
+            && !name.is_empty()
+            && !name.contains('/')
+            && !stream.contains(char::is_whitespace)
+    });
+    if well_formed {
+        return Ok(());
+    }
+    bail!("a github source's streams are github:<owner>/<name>, not {stream}")
+}
+
 /// The installations to read: the configuration's list, or the environment's.
 fn installations(config: &GithubConfig) -> Result<Vec<u64>> {
     if !config.installations.is_empty() {

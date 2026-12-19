@@ -22,7 +22,7 @@ mod fetch;
 mod lists;
 mod render;
 
-use anyhow::{Context as _, Result};
+use anyhow::{bail, Context as _, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -146,6 +146,15 @@ fn default_query() -> String {
 
 fn parse_config(value: &Value) -> Result<GmailConfig> {
     serde_json::from_value(value.clone()).context("parsing Gmail source configuration")
+}
+
+/// Checks that `stream` is the mailbox's one stream, whose cursor reads a bare RFC 3339 time as
+/// the time to list from (`collect` in `fetch.rs`, `TokenCursor::Time`).
+pub(super) fn check_rewind_stream(stream: &str) -> Result<()> {
+    if stream == STREAM {
+        return Ok(());
+    }
+    bail!("a gmail source reads one stream, {STREAM}, not {stream}")
 }
 
 /// The notification rule a Gmail source's configuration names, read as the source reads it

@@ -19,7 +19,7 @@ fn tree(root: &Path, server: &FakeMatrix) -> Result<PathBuf> {
 
 /// A tree whose one source is the Matrix account on `server`, with `settings` after its
 /// homeserver.
-fn tree_with(root: &Path, server: &FakeMatrix, settings: &str) -> Result<PathBuf> {
+pub(super) fn tree_with(root: &Path, server: &FakeMatrix, settings: &str) -> Result<PathBuf> {
     let tree = root.join("tree");
     std::fs::create_dir_all(&tree)?;
     std::fs::write(
@@ -32,7 +32,7 @@ fn tree_with(root: &Path, server: &FakeMatrix, settings: &str) -> Result<PathBuf
     Ok(tree)
 }
 
-fn ctx(root: &Path, tree: &Path, arguments: &[&str]) -> Result<Output> {
+pub(super) fn ctx(root: &Path, tree: &Path, arguments: &[&str]) -> Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_ctx"))
         .arg("--memory")
         .arg(tree)
@@ -53,7 +53,7 @@ fn minutes_ago(minutes: i64) -> i64 {
     (Utc::now() - Duration::minutes(minutes)).timestamp_millis()
 }
 
-fn stdout_json(output: &Output) -> Result<Value> {
+pub(super) fn stdout_json(output: &Output) -> Result<Value> {
     serde_json::from_slice(&output.stdout).with_context(|| {
         format!(
             "decoding ctx output: {}\n{}",

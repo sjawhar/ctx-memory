@@ -35,7 +35,7 @@ fn shared_stream(drive: &str) -> String {
     format!("shared-drive:{drive}")
 }
 
-fn fetch_streams(config: &DriveConfig) -> Vec<String> {
+pub(super) fn fetch_streams(config: &DriveConfig) -> Vec<String> {
     let mut streams = Vec::new();
     if config.changes {
         streams.push(STREAM_CHANGES.to_owned());
@@ -445,7 +445,7 @@ fn collect_changes<C: DriveApi + ?Sized>(
     // step over everything older than it.
     let Some(stored_through) = stored_through else {
         bail!(
-            "Drive refused changes token {token}, and the cursor names no time through which Drive is stored; set the cursor to the RFC 3339 time to list from"
+            "Drive refused changes token {token}, and the cursor names no time through which Drive is stored; give the stream the RFC 3339 time to list from with an [[ingest.rewind]] entry in ctx.toml"
         );
     };
     let mut collected = list_changes(request, config, api, covered, feed, stored_through, None)?;

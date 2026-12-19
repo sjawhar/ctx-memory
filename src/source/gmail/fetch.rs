@@ -348,7 +348,7 @@ fn collect<C: GmailApi + ?Sized>(
             // the backfill window would step over everything older than it.
             let Some(stored_through) = stored_through else {
                 bail!(
-                    "Gmail history {token} is no longer available, and the cursor names no time through which this mailbox is stored; set the cursor to the RFC 3339 time to list from"
+                    "Gmail history {token} is no longer available, and the cursor names no time through which this mailbox is stored; give it the RFC 3339 time to list from with an [[ingest.rewind]] entry in ctx.toml"
                 );
             };
             warnings.push(Warning::new(format!(

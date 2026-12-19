@@ -174,5 +174,19 @@ fn parse_config(value: &Value) -> Result<DriveConfig> {
     Ok(config)
 }
 
+/// Checks that a Drive source with this configuration reads `stream`. Each Drive stream reads a
+/// bare RFC 3339 time as its cursor: the changes feed and each shared drive list from it
+/// ([`fetch`]'s `collect_changes`, `TokenCursor::Time`), and the Meet folder reads from it.
+pub(super) fn check_rewind_stream(config: &Value, stream: &str) -> Result<()> {
+    let streams = fetch::fetch_streams(&parse_config(config)?);
+    if streams.iter().any(|read| read == stream) {
+        return Ok(());
+    }
+    bail!(
+        "a drive source with this configuration reads the streams {}, not {stream}",
+        streams.join(", ")
+    )
+}
+
 #[cfg(test)]
 mod tests;

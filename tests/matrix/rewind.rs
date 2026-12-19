@@ -1,0 +1,481 @@
+//! `[[ingest.rewind]]` through the `ctx` binary, on a built-in source. The first fetch whose
+//! window ends at or after an entry's `at` reads that entry's room from its `from` in place of
+//! the stored cursor, says so in one line, and stores nothing the room delivered before; every
+//! other room reads on from its own cursor, and so does that room in every later fetch. A
+//! malformed entry stops the fetch before it reads anything, and a fetch that cannot take the
+//! fetch lease rewinds nothing.
+
+use std::path::Path;
+use std::process::{Command, Output};
+use std::sync::Arc;
+
+use anyhow::{bail, Context as _, Result};
+use chrono::{DateTime, Duration, SecondsFormat, SubsecRound as _, Utc};
+use ctx_memory::lease::Lease;
+use serde_json::{json, Value};
+
+use crate::cli::{ctx, tree_with};
+use crate::fixtures::{homeserver, remove, scratch, ALICE, BANK, FAMILY};
+use crate::support::fake_gcs::FakeGcs;
+use crate::support::fake_http::FakeHttp;
+use crate::support::fake_matrix::FakeMatrix;
+use crate::support::windows::published_manifests;
+
+fn rfc3339(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// An `[[ingest.rewind]]` entry for the room `stream`.
+fn entry(stream: &str, from: DateTime<Utc>, at: DateTime<Utc>) -> String {
+    format!(
+        "\n[[ingest.rewind]]\nsource = \"matrix\"\nstream = \"{stream}\"\nfrom = \"{}\"\nat = \"{}\"\n",
+        rfc3339(from),
+        rfc3339(at)
+    )
+}
+
+/// A homeserver with the family room and the bank room, each holding one message an hour or
+/// more before `first_end`.
+fn two_rooms(first_end: DateTime<Utc>) -> Result<FakeMatrix> {
+    let server = homeserver()?;
+    server.room(BANK, Some("Bank"))?;
+    server.member(BANK, ALICE, "Alice")?;
+    server.text(
+        FAMILY,
+        ALICE,
+        (first_end - Duration::minutes(60)).timestamp_millis(),
+        "Family news",
+    )?;
+    server.text(
+        BANK,
+        ALICE,
+        (first_end - Duration::minutes(50)).timestamp_millis(),
+        "Statement ready",
+    )?;
+    Ok(server)
+}
+
+fn fetch(root: &Path, tree: &Path, end: DateTime<Utc>) -> Result<Output> {
+    ctx(root, tree, &["fetch", "--window-end", &rfc3339(end)])
+}
+
+/// One room's entry in a window's manifest: the cursor the fetch gave it (`cursor_used`), the
+/// one it stored (`cursor_next`), and how many records the window holds of it.
+#[derive(Debug, PartialEq)]
+struct Room {
+    used: Option<String>,
+    next: Option<String>,
+    records: u64,
+}
+
+fn room(manifest: &Value, id: &str) -> Result<Room> {
+    let stream = manifest
+        .pointer("/sources/matrix/streams")
+        .and_then(|streams| streams.get(id))
+        .with_context(|| format!("no stream {id} in {manifest}"))?;
+    let field = |name: &str| stream.get(name).and_then(Value::as_str).map(str::to_owned);
+    Ok(Room {
+        used: field("cursor_used"),
+        next: field("cursor_next"),
+        records: stream
+            .get("records")
+            .and_then(Value::as_u64)
+            .with_context(|| format!("no record count for {id} in {manifest}"))?,
+    })
+}
+
+fn manifests(data: &Path) -> Result<Vec<Value>> {
+    published_manifests(data)?
+        .iter()
+        .map(|path| -> Result<Value> { Ok(serde_json::from_slice(&std::fs::read(path)?)?) })
+        .collect()
+}
+
+/// The fetch's `ctx fetch: rewind:` lines.
+fn rewind_lines(output: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.starts_with("ctx fetch: rewind:"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn assert_ok(output: &Output) {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Asserts that `lines` is one rewind line, of `stream` from `from`.
+fn assert_rewound(lines: &[String], stream: &str, from: DateTime<Utc>) -> Result<()> {
+    let [line] = lines else {
+        bail!("{lines:?} is not one rewind line");
+    };
+    let start = format!(
+        "ctx fetch: rewind: source matrix stream {stream} reads from {} in place of the cursor window ",
+        rfc3339(from)
+    );
+    assert!(line.starts_with(&start), "{line}");
+    Ok(())
+}
+
+/// Two entries, added one at a time as a backfill adds its slices: each moves only its own
+/// room's cursor, once, and stores nothing its room delivered before; the first stays spent once
+/// the second is added. Control: the room no entry names yet reads on from its own cursor in the
+/// same fetch.
+#[test]
+fn each_rewind_reads_its_own_room_from_its_time_once() -> Result<()> {
+    let now = Utc::now().trunc_subsecs(0);
+    let ends = [40, 30, 20, 10].map(|minutes| now - Duration::minutes(minutes));
+    let [first_end, second_end, third_end, fourth_end] = ends;
+    let from = first_end - Duration::minutes(90);
+    let server = two_rooms(first_end)?;
+    let root = scratch("cli-rewind")?;
+    let tree = tree_with(&root, &server, "")?;
+
+    let first = fetch(&root, &tree, first_end)?;
+    tree_with(&root, &server, &entry(FAMILY, from, second_end))?;
+    let second = fetch(&root, &tree, second_end)?;
+    // A later slice adds the bank room; the family room's entry stays, spent.
+    tree_with(
+        &root,
+        &server,
+        &format!(
+            "{}{}",
+            entry(FAMILY, from, second_end),
+            entry(BANK, from, third_end)
+        ),
+    )?;
+    let third = fetch(&root, &tree, third_end)?;
+    let fourth = fetch(&root, &tree, fourth_end)?;
+    let windows = manifests(&root.join("data"));
+    remove(&root)?;
+
+    for output in [&first, &second, &third, &fourth] {
+        assert_ok(output);
+    }
+    let windows = windows?;
+    let [w1, w2, w3, w4] = windows.as_slice() else {
+        bail!("{} windows were published, not four", windows.len());
+    };
+    let (family1, bank1) = (room(w1, FAMILY)?, room(w1, BANK)?);
+    assert_eq!((family1.used.as_deref(), family1.records), (None, 1));
+    assert_eq!((bank1.used.as_deref(), bank1.records), (None, 1));
+
+    // The second fetch reads the family room from the rewind's time: it reads its message
+    // again, which is not new, so the window holds no record of it.
+    let (family2, bank2) = (room(w2, FAMILY)?, room(w2, BANK)?);
+    assert_eq!(family2.used.as_deref(), Some(rfc3339(from).as_str()));
+    assert_eq!(
+        family2.records, 0,
+        "the family room's message was stored twice"
+    );
+    assert_eq!(
+        bank2.used, bank1.next,
+        "the bank room was moved by another room's entry"
+    );
+    let repeated = w2.get("warnings").map(Value::to_string).unwrap_or_default();
+    assert!(
+        repeated.contains(&format!(
+            "source matrix stream {FAMILY}: 1 message(s) were delivered again unchanged"
+        )),
+        "the family room was not read again: {repeated}"
+    );
+    assert_rewound(&rewind_lines(&second), FAMILY, from)?;
+
+    let (family3, bank3) = (room(w3, FAMILY)?, room(w3, BANK)?);
+    assert_eq!(
+        family3.used, family2.next,
+        "the spent entry rewound the family room again"
+    );
+    assert_eq!(bank3.used.as_deref(), Some(rfc3339(from).as_str()));
+    assert_eq!(bank3.records, 0, "the bank room's message was stored twice");
+    assert_rewound(&rewind_lines(&third), BANK, from)?;
+
+    // Both entries are spent: each room reads on from the cursor the fetch before stored.
+    assert_eq!(room(w4, FAMILY)?.used, family3.next);
+    assert_eq!(room(w4, BANK)?.used, bank3.next);
+    assert_eq!(rewind_lines(&first), Vec::<String>::new());
+    assert_eq!(rewind_lines(&fourth), Vec::<String>::new());
+    Ok(())
+}
+
+/// What happens to the family room's rewind over four fetches, with `between` run on the data
+/// directory after the second fetch, the one that applies it: each fetch's output, the family
+/// room's entry in each window, and the record the second fetch wrote.
+struct Run {
+    outputs: [Output; 4],
+    family: [Room; 4],
+    record: Value,
+    second_window: String,
+    from: DateTime<Utc>,
+}
+
+fn run(label: &str, at_offset: Duration, between: impl Fn(&Path) -> Result<()>) -> Result<Run> {
+    let now = Utc::now().trunc_subsecs(0);
+    let [first_end, second_end, third_end, fourth_end] =
+        [50, 40, 30, 20].map(|minutes| now - Duration::minutes(minutes));
+    let from = first_end - Duration::minutes(90);
+    let server = two_rooms(first_end)?;
+    let root = scratch(label)?;
+    let tree = tree_with(&root, &server, "")?;
+    let data = root.join("data");
+
+    let first = fetch(&root, &tree, first_end)?;
+    tree_with(&root, &server, &entry(FAMILY, from, second_end + at_offset))?;
+    let before = std::fs::read(data.join("cursors.json"))?;
+    let second = fetch(&root, &tree, second_end)?;
+    let record = std::fs::read(data.join("rewinds.json"));
+    // The cursors as they were before the second fetch, for `between` to put back.
+    std::fs::write(root.join("cursors-before.json"), &before)?;
+    between(&root)?;
+    let third = fetch(&root, &tree, third_end)?;
+    let fourth = fetch(&root, &tree, fourth_end)?;
+    let windows = manifests(&data);
+    let names = published_manifests(&data);
+    remove(&root)?;
+
+    let outputs = [first, second, third, fourth];
+    for output in &outputs {
+        assert_ok(output);
+    }
+    let windows = windows?;
+    let [w1, w2, w3, w4] = windows.as_slice() else {
+        bail!("{} windows were published, not four", windows.len());
+    };
+    let family = [
+        room(w1, FAMILY)?,
+        room(w2, FAMILY)?,
+        room(w3, FAMILY)?,
+        room(w4, FAMILY)?,
+    ];
+    let second_window = names?
+        .get(1)
+        .and_then(|manifest| manifest.parent())
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
+        .context("no second window")?;
+    Ok(Run {
+        outputs,
+        family,
+        record: serde_json::from_slice(&record?)?,
+        second_window,
+        from,
+    })
+}
+
+impl Run {
+    /// Asserts that the second fetch applied the rewind and recorded it with its own window.
+    fn assert_applied_by_the_second(&self) -> Result<()> {
+        assert_rewound(&rewind_lines(&self.outputs[1]), FAMILY, self.from)?;
+        assert_eq!(
+            self.family[1].used.as_deref(),
+            Some(rfc3339(self.from).as_str())
+        );
+        assert_eq!(
+            self.record
+                .pointer("/applied/0/window")
+                .and_then(Value::as_str),
+            Some(self.second_window.as_str()),
+            "the record does not name the window that applied the rewind: {}",
+            self.record
+        );
+        assert_eq!(
+            self.record
+                .pointer("/applied/0/stream")
+                .and_then(Value::as_str),
+            Some(FAMILY)
+        );
+        Ok(())
+    }
+
+    /// Asserts that the third fetch applied the rewind again and stored nothing twice, and the
+    /// fourth read on from the cursor the third stored.
+    fn assert_applied_again_by_the_third(&self) -> Result<()> {
+        assert_rewound(&rewind_lines(&self.outputs[2]), FAMILY, self.from)?;
+        assert_eq!(
+            self.family[2].used.as_deref(),
+            Some(rfc3339(self.from).as_str())
+        );
+        assert_eq!(
+            self.family[2].records, 0,
+            "the family room's message was stored twice"
+        );
+        assert_eq!(rewind_lines(&self.outputs[3]), Vec::<String>::new());
+        assert_eq!(self.family[3].used, self.family[2].next);
+        Ok(())
+    }
+}
+
+/// Control for the two below: with nothing between them, the third fetch reads on from the
+/// cursor the second stored.
+#[test]
+fn a_recorded_rewind_whose_cursor_move_is_stored_applies_once() -> Result<()> {
+    let run = run("cli-rewind-control", Duration::zero(), |_| Ok(()))?;
+    run.assert_applied_by_the_second()?;
+    assert_eq!(rewind_lines(&run.outputs[2]), Vec::<String>::new());
+    assert_eq!(run.family[2].used, run.family[1].next);
+    assert_eq!(rewind_lines(&run.outputs[3]), Vec::<String>::new());
+    Ok(())
+}
+
+/// A fetch that stops after it wrote the record and before it moved the cursors leaves the
+/// record and the cursors as they were before it: the third fetch here finds them so. The
+/// record names a later window than the one that set the room's cursor, so the rewind did not
+/// take and applies again, once, and the store keeps nothing twice.
+#[test]
+fn a_fetch_stopped_between_the_record_and_the_cursor_move_applies_the_rewind_again() -> Result<()> {
+    let run = run("cli-rewind-stopped", Duration::zero(), |root| {
+        std::fs::copy(
+            root.join("cursors-before.json"),
+            root.join("data/cursors.json"),
+        )?;
+        Ok(())
+    })?;
+    run.assert_applied_by_the_second()?;
+    run.assert_applied_again_by_the_third()
+}
+
+/// A lost record — the data directory rebuilt from its windows and cursors, say — applies the
+/// rewind once more: the stream is read again from `from`, and the store keeps nothing twice.
+#[test]
+fn a_lost_record_applies_the_rewind_once_more_and_stores_nothing_twice() -> Result<()> {
+    let run = run("cli-rewind-lost", Duration::zero(), |root| {
+        std::fs::remove_file(root.join("data/rewinds.json"))?;
+        Ok(())
+    })?;
+    run.assert_applied_by_the_second()?;
+    run.assert_applied_again_by_the_third()
+}
+
+/// An entry that reaches the fetch job after its `at` — a held change merged late, after
+/// fetches moved the room's cursor past `at` — still applies, once.
+#[test]
+fn a_rewind_merged_after_its_at_still_applies_once() -> Result<()> {
+    // The entry's `at` is before the first fetch's window end, so the first fetch, which ran
+    // before the entry existed, moved the room's cursor past it.
+    let run = run("cli-rewind-late", Duration::minutes(-15), |_| Ok(()))?;
+    run.assert_applied_by_the_second()?;
+    assert_eq!(rewind_lines(&run.outputs[2]), Vec::<String>::new());
+    assert_eq!(rewind_lines(&run.outputs[3]), Vec::<String>::new());
+    Ok(())
+}
+
+/// An entry that names a stream its source cannot read stops the fetch as the tree loads,
+/// naming the entry, before any source runs: no window is written and no cursor moves.
+#[test]
+fn a_malformed_rewind_stops_the_fetch_naming_it_and_moves_no_cursor() -> Result<()> {
+    let now = Utc::now().trunc_subsecs(0);
+    let (first_end, second_end) = (now - Duration::minutes(20), now - Duration::minutes(10));
+    let server = two_rooms(first_end)?;
+    let root = scratch("cli-rewind-malformed")?;
+    let tree = tree_with(&root, &server, "")?;
+
+    let first = fetch(&root, &tree, first_end)?;
+    let before = std::fs::read(root.join("data/cursors.json"));
+    tree_with(
+        &root,
+        &server,
+        &entry(
+            "#family:example.org",
+            first_end - Duration::hours(2),
+            second_end,
+        ),
+    )?;
+    let second = fetch(&root, &tree, second_end)?;
+    let after = std::fs::read(root.join("data/cursors.json"));
+    let windows = published_manifests(&root.join("data"));
+    remove(&root)?;
+
+    assert_ok(&first);
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert_eq!(second.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "ingest.rewind entry 1 (source matrix, stream #family:example.org): a matrix source's streams are room ids"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(before?, after?, "the refused fetch moved a cursor");
+    assert_eq!(windows?.len(), 1, "the refused fetch wrote a window");
+    Ok(())
+}
+
+/// A fetch that finds the fetch lease held elsewhere stops before it reads a cursor, so it
+/// rewinds nothing and moves nothing. Control: once the lease is free, the same configuration
+/// rewinds the room.
+#[test]
+fn no_rewind_applies_without_the_fetch_lease() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let now = Utc::now().trunc_subsecs(0);
+    let (first_end, second_end) = (now - Duration::minutes(20), now - Duration::minutes(10));
+    let from = first_end - Duration::minutes(90);
+    let server = two_rooms(first_end)?;
+    let root = scratch("cli-rewind-lease")?;
+    let tree = tree_with(&root, &server, "")?;
+    let first = fetch(&root, &tree, first_end)?;
+    tree_with(&root, &server, &entry(FAMILY, from, second_end))?;
+
+    let metadata = FakeHttp::start()?;
+    metadata.json(
+        "/computeMetadata/v1/instance/service-accounts/default/token",
+        200,
+        &json!({ "access_token": "ya29.lease", "expires_in": 3599 }).to_string(),
+    )?;
+    let storage = Arc::new(FakeGcs::start()?);
+    std::env::set_var("GCE_METADATA_HOST", metadata.address().to_string());
+    std::env::set_var("CTX_STORAGE_URL", storage.url());
+    let leased = |root: &Path, tree: &Path| -> Result<Output> {
+        Command::new(env!("CARGO_BIN_EXE_ctx"))
+            .arg("--memory")
+            .arg(tree)
+            .args(["fetch", "--window-end", &rfc3339(second_end)])
+            .env("CTX_STATE_DIR", root.join("state"))
+            .env("CTX_DATA_DIR", root.join("data"))
+            .env("CTX_CREDENTIAL_MATRIX", crate::support::fake_matrix::TOKEN)
+            .env("CTX_LEASE_BUCKET", "ctx-leases")
+            .env("GCE_METADATA_HOST", metadata.address().to_string())
+            .env("CTX_STORAGE_URL", storage.url())
+            .env_remove("CTX_CREDENTIAL_MATRIX_FILE")
+            .env_remove("CTX_SECRET_MATRIX")
+            .env_remove("CTX_SERVER")
+            .env_remove("CTX_EXCLUDE")
+            .output()
+            .context("running ctx fetch")
+    };
+    let holder = Lease::acquire("ctx-leases", "fetch", "fetch@another-machine")?;
+    let before = std::fs::read(root.join("data/cursors.json"));
+    let refused = leased(&root, &tree)?;
+    let after = std::fs::read(root.join("data/cursors.json"));
+    holder.release()?;
+    let freed = leased(&root, &tree)?;
+    let windows = manifests(&root.join("data"));
+    remove(&root)?;
+
+    assert_ok(&first);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success(),
+        "the fetch ran while another held the lease: {stderr}"
+    );
+    assert!(stderr.contains("fetch@another-machine"), "{stderr}");
+    assert_eq!(rewind_lines(&refused), Vec::<String>::new());
+    assert_eq!(before?, after?, "the refused fetch moved a cursor");
+
+    assert_ok(&freed);
+    assert_rewound(&rewind_lines(&freed), FAMILY, from)?;
+    let windows = windows?;
+    let [_, second] = windows.as_slice() else {
+        bail!("{} windows were published, not two", windows.len());
+    };
+    assert_eq!(
+        room(second, FAMILY)?.used.as_deref(),
+        Some(rfc3339(from).as_str())
+    );
+    Ok(())
+}

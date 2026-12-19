@@ -10,6 +10,7 @@ mod cli;
 mod fetch;
 mod fixtures;
 mod resolve;
+mod rewind;
 mod server_behaviour;
 mod stopped;
 mod untrusted;

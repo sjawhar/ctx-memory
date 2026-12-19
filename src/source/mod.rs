@@ -319,6 +319,34 @@ pub fn config_json(spec: &SourceConfig) -> Result<serde_json::Value> {
         .with_context(|| format!("serializing source {} configuration", spec.id))
 }
 
+/// Checks that `stream` is a stream the configured source `spec` reads and whose cursor a bare
+/// RFC 3339 time can name, so that `[[ingest.rewind]]` may hand it one ([`crate::rewind`]). Every
+/// built-in stream reads such a cursor as the time to read from: a Drive, Gmail, Calendar,
+/// GitHub or Matrix stream as [`TokenCursor::Time`], a Slack channel and the Drive Meet folder
+/// as [`window_start`] reads every cursor. Where the configuration names the streams a source
+/// reads (Drive, Gmail, Calendar) the stream must be one of them; where the source finds them as
+/// it fetches (Slack, GitHub, Matrix) it must have the shape of one.
+///
+/// # Errors
+///
+/// Returns an error when the source does not read `stream`, when `stream` is not the shape of a
+/// stream of its kind, or when the source is external: its cursors are its own, which `ctx`
+/// cannot read.
+pub fn check_rewind_stream(spec: &SourceConfig, stream: &str) -> Result<()> {
+    match spec.kind.as_str() {
+        "drive" => drive::check_rewind_stream(&config_json(spec)?, stream),
+        "gmail" => gmail::check_rewind_stream(stream),
+        "calendar" => calendar::check_rewind_stream(&config_json(spec)?, stream),
+        "slack" => slack::check_rewind_stream(&config_json(spec)?, stream),
+        "github" => github::check_rewind_stream(stream),
+        "matrix" => matrix::check_rewind_stream(stream),
+        kind => bail!(
+            "source {} is of kind {kind}, an external source whose cursors are its own and which ctx cannot read, so none of its streams can be rewound",
+            spec.id
+        ),
+    }
+}
+
 /// The value of the environment variable `name`, or `None` when it is not set.
 ///
 /// # Errors

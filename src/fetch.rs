@@ -24,6 +24,7 @@ use crate::record::Record;
 use crate::redact::one_line;
 use crate::render;
 use crate::replay::{self, Taken};
+use crate::rewind;
 use crate::source::{self, StreamResult, StreamStatus};
 use crate::store::Store;
 use crate::windows::{self, Manifest, SourceManifest, SourcedRecord, Status, Window};
@@ -78,11 +79,12 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let exclusion = Exclusion::configured(&context.config)?;
     seed::requested(context, data, options, &mut source_run, &exclusion)?;
     let eligibility = Eligibility::configured(&context.config)?;
-    let given = load_cursors(data)?;
+    let mut given = load_cursors(data)?;
     // Read before the window is staged, so a file this build cannot read stops the fetch with
     // nothing staged.
     let mut backfills = backfill::load(&data.backfill())?;
     let staged = windows::stage(&data.windows(), options.window_end)?;
+    let (record, rewound) = begin_rewinds(context, data, &mut given, &staged.id, &options.only)?;
     let mut lags = load_lags(data);
     let indexing = Instant::now();
     let mut index = open_index(data, state)?;
@@ -156,8 +158,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let cursors_started = Instant::now();
     // The streams that stored their messages move their own cursors; a failed stream holds only
     // its own, so the next fetch re-reads only what this one did not store.
-    check_lease(lease.as_ref(), "moving the cursors")?;
-    let cursors = cursor::advance(&data.cursors(), &published.window.id, &published.manifest)?;
+    let cursors = move_cursors(context, data, lease.as_ref(), &published, &record, &rewound)?;
     // A source whose backfill reads are all stored reads the configured backfill next time: a
     // stream given a cursor read none.
     if backfills.finish(&published.manifest, &given) {
@@ -185,7 +186,12 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
 /// fetch closes them before it reads the cursors ([`load_cursors`]), and again once the sources
 /// ran, before it publishes the window ([`Publisher::publish`]).
 fn close_own_state(data: &DataDir) {
-    for path in [data.source_states(), data.cursors(), data.lag()] {
+    for path in [
+        data.source_states(),
+        data.cursors(),
+        data.lag(),
+        data.rewinds(),
+    ] {
         for (file, error) in crate::atomic::close_to_others(&path) {
             eprintln!(
                 "ctx fetch: could not close {} to other users: {error}",
@@ -200,6 +206,54 @@ fn close_own_state(data: &DataDir) {
 fn load_cursors(data: &DataDir) -> Result<cursor::Cursors> {
     close_own_state(data);
     cursor::load(&data.cursors())
+}
+
+/// Applies the tree's rewinds to the cursors this fetch gives its sources (`given`), saying each
+/// in one line ([`crate::rewind`]). It runs under the fetch lease, so the cursors the rewinds
+/// replace are the ones this fetch moves.
+fn begin_rewinds<'c>(
+    context: &'c Context,
+    data: &DataDir,
+    given: &mut cursor::Cursors,
+    window: &windows::WindowId,
+    only: &[String],
+) -> Result<(rewind::Record, Vec<rewind::Applied<'c>>)> {
+    let record = rewind::load(&data.rewinds());
+    let rewound = rewind::apply(
+        &context.config.ingest.rewind,
+        &record,
+        given,
+        window,
+        |source| only.is_empty() || only.iter().any(|selected| selected == source),
+    )?;
+    for applied in &rewound {
+        eprintln!("ctx fetch: rewind: {applied}");
+    }
+    Ok((record, rewound))
+}
+
+/// Writes the record of the rewinds this fetch applied, then moves the cursor of every stream
+/// that stored its messages, both under the fetch lease. The record comes first, so no stored
+/// cursor move from a rewind stands without its record; a record whose cursor move a stopped
+/// fetch did not store names a later window than the stream's cursor, which leaves the rewind to
+/// apply again ([`crate::rewind`]).
+fn move_cursors(
+    context: &Context,
+    data: &DataDir,
+    lease: Option<&Lease>,
+    published: &Published,
+    record: &rewind::Record,
+    rewound: &[rewind::Applied<'_>],
+) -> Result<AdvanceOutcome> {
+    let window = &published.window.id;
+    if let Some(next) = rewind::spend(&context.config.ingest.rewind, record, rewound, window) {
+        check_lease(lease, "recording the rewinds")?;
+        rewind::write(&data.rewinds(), &next)?;
+    }
+    check_lease(lease, "moving the cursors")?;
+    let cursors = cursor::advance(&data.cursors(), window, &published.manifest)?;
+    rewind::report_unmoved(rewound, &cursors);
+    Ok(cursors)
 }
 
 /// Says how long the source `id` ran, notes how each of its streams ended ([`crate::lag`]),
