@@ -904,7 +904,10 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
     }
 
     if let Some(root) = cli.memory.as_deref() {
-        git::clone_when_empty(root)?;
+        // Only the server and the fetch job own their clone as they start; any other command
+        // may run beside them, and a lock or a file in the clone may be their running git's.
+        let owns_clone = matches!(cli.command, Command::Serve(_) | Command::Fetch(_));
+        git::clone_when_empty(root, owns_clone)?;
     }
     let context = Context::load(&GlobalArgs::from(cli))?;
     if let Command::Serve(arguments) = &cli.command {

@@ -676,6 +676,13 @@ async fn run(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Re
              and the write lease is what keeps one of them the only writer"
         );
     }
+    // Two copies on one clone would reset it under each other's writes, so this copy takes the
+    // clone for itself first and holds it while it runs. On Cloud Run each copy has a
+    // filesystem of its own, so this is for a clone that persists.
+    let _serving = match Repo::open_optional(&context.tree.root)? {
+        Some(repo) => Some(repo.hold_as_the_server()?),
+        None => None,
+    };
     // A copy that stopped mid-write leaves files behind; the remote is the record.
     let credentials = context.config.credentials.clone();
     let context = reset_clone(context, &credentials)?;
@@ -871,9 +878,14 @@ async fn terminated() -> Result<()> {
 /// not have.
 ///
 /// A copy can stop mid-write and leave uncommitted files, a rebase git stopped part-way
-/// through, or a commit the remote does not have. In a clone made from `CTX_MEMORY_REMOTE`, as
-/// a container's is, none of that is anybody's work: the remote is the record, and a commit
-/// left behind is one whose caller was told the write failed. So all of it goes.
+/// through, a commit the remote does not have, or the lock file of a git it was killed in. In a
+/// clone made from `CTX_MEMORY_REMOTE`, as a container's is, none of that is anybody's work:
+/// the remote is the record, and a commit left behind is one whose caller was told the write
+/// failed. So all of it goes, the lock files first, since a lock left there would fail the
+/// reset that puts the clone back. A lock a git still holds is kept: this copy is the only
+/// `ctx serve` in the clone ([`Repo::hold_as_the_server`]) and nothing else of `ctx`'s is
+/// running, but a person's own git may be, and a killed copy's git outlives it, so only a lock
+/// old enough to be nobody's goes ([`Repo::remove_stale_locks`]).
 ///
 /// In a tree somebody keeps and works in, the same things are theirs. Resetting it once cost
 /// a person every uncommitted change in their checkout, and a commit they had not pushed would
@@ -897,6 +909,12 @@ fn reset_clone(context: Context, credentials: &crate::credentials::Config) -> Re
             );
         }
         return Ok(context);
+    }
+    for lock in repo.remove_stale_locks()? {
+        eprintln!(
+            "ctx serve: removed {}, a lock file a stopped git left in the clone",
+            lock.display()
+        );
     }
     if repo.wedged()?.is_none() && repo.uncommitted()?.is_empty() {
         return Ok(context);

@@ -244,10 +244,11 @@ pub struct Health {
 /// merge reaches.
 ///
 /// A probe never waits for the tree lock. A write or a follow pass holds it for as long as
-/// git takes, up to the network limit per call, and a probe that waited behind it could time
-/// out and restart a copy that was only busy. While the lock is held the probe answers from
-/// the last check it made, with `"busy": true`. The server makes the first check before it
-/// binds a port, so there is always one to answer from.
+/// git takes: each call to the remote up to its limit (`git::NETWORK_TIMEOUT`), and local work
+/// such as a commit, a rebase or a fast-forward with no limit, as long as the disk takes. A
+/// probe that waited behind it could time out and restart a copy that was only busy. While the
+/// lock is held the probe answers from the last check it made, with `"busy": true`. The server
+/// makes the first check before it binds a port, so there is always one to answer from.
 pub async fn healthz(State(listener): State<Listener>) -> Response {
     let shared = listener.shared.clone();
     let following = following_json(&shared.following());
