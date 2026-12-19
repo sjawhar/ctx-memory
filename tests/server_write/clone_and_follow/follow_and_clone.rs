@@ -1,6 +1,6 @@
 //! The server's clone, the follow loop, recovery after a failed write, and `/healthz`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
@@ -252,17 +252,22 @@ enum Started {
 
 /// Starts `ctx serve` on a tree and reports whether it refused or began serving.
 fn start_serve(tree: &Path, environment: &[(&str, &str)]) -> Result<Started> {
+    start_serve_found(tree, environment, true)
+}
+
+/// [`start_serve`], with `named` saying whether the tree is given as `--memory` or left for
+/// the start to find in the directory it runs in, as a person's shell leaves it.
+fn start_serve_found(tree: &Path, environment: &[(&str, &str)], named: bool) -> Result<Started> {
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
     let mut command = support::binary();
+    if named {
+        command.args(["--memory", tree_text]);
+    }
     command
-        .args([
-            "--memory",
-            tree_text,
-            "serve",
-            "--tailnet-listen",
-            "127.0.0.1:0",
-        ])
+        .args(["serve", "--tailnet-listen", "127.0.0.1:0"])
+        .current_dir(tree)
         .envs(support::tree_env(tree)?)
+        .env_remove("CTX_MEMORY")
         .envs(environment.iter().copied());
     let mut child = support::ServerChild::spawn(
         &mut command,
@@ -447,6 +452,16 @@ fn serve_leaves_a_lock_in_a_tree_it_did_not_clone() -> Result<()> {
 /// Runs one local `ctx` command over `tree`, with `CTX_MEMORY_REMOTE` set as a container's
 /// environment has it, and returns what it printed.
 fn local_command(tree: &Path, bare: &Path, arguments: &[&str]) -> Result<std::process::Output> {
+    local_command_with(tree, bare, arguments, &[])
+}
+
+/// [`local_command`], with `environment` beside the rest.
+fn local_command_with(
+    tree: &Path,
+    bare: &Path,
+    arguments: &[&str],
+    environment: &[(&str, &str)],
+) -> Result<std::process::Output> {
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
     let bare_text = bare.to_str().context("remote path is not valid UTF-8")?;
     Ok(support::binary()
@@ -454,7 +469,53 @@ fn local_command(tree: &Path, bare: &Path, arguments: &[&str]) -> Result<std::pr
         .args(arguments)
         .envs(support::tree_env(tree)?)
         .env("CTX_MEMORY_REMOTE", bare_text)
+        .envs(environment.iter().copied())
         .output()?)
+}
+
+/// The fetch is the one git call `ctx` bounds by a time limit, so it asks git for no
+/// automatic maintenance: a repack inside it would count against that limit, and a clone
+/// large enough would fail every fetch after the download had already succeeded. Every other
+/// git call lets the maintenance run, in the foreground and under no limit, which the commit
+/// below shows. `GIT_TRACE` names a file git writes each command line to.
+#[test]
+fn the_fetch_asks_git_for_no_automatic_maintenance() -> Result<()> {
+    let tree = fixture_clone("fetch-no-maintenance")?;
+    let bare = remote_of(&tree)?;
+    let root = tree.parent().context("the fixture has a root")?;
+    let trace = root.join("git-trace");
+    let trace_text = trace.to_str().context("trace path is not valid UTF-8")?;
+    let ran = local_command_with(&tree, &bare, &["fetch"], &[("GIT_TRACE", trace_text)])?;
+    let traced = std::fs::read_to_string(&trace).unwrap_or_default();
+    remove_fixture(&tree)?;
+
+    // The fetch's own outcome does not matter here: this fixture configures no source, so
+    // `ctx fetch` ends unhappy after the git fetch this test reads. What matters is the git
+    // call it made, which the trace holds either way.
+    let _ = &ran.status;
+    let fetches: Vec<&str> = traced
+        .lines()
+        .filter(|line| line.contains(" fetch ") || line.ends_with(" fetch"))
+        .collect();
+    assert!(
+        !fetches.is_empty(),
+        "the trace shows no fetch, so this test checks nothing: {traced}"
+    );
+    for line in &fetches {
+        assert!(
+            line.contains("--no-auto-maintenance"),
+            "a fetch asks git for its automatic maintenance: {line}"
+        );
+    }
+    // The control: another git call `ctx` makes asks for no such thing, so the flag is the
+    // fetch's own and not something every call carries.
+    assert!(
+        traced
+            .lines()
+            .any(|line| !line.contains("--no-auto-maintenance")),
+        "every git call carried the flag: {traced}"
+    );
+    Ok(())
 }
 
 /// Only `ctx serve` and `ctx fetch` own the clone they start in. Any other local command may
@@ -603,19 +664,50 @@ fn serve_removes_an_old_lock_and_keeps_a_fresh_one() -> Result<()> {
     Ok(())
 }
 
-/// A second `ctx serve` on the same clone refuses to start, rather than remove the first
-/// copy's locks or reset its clone under a write. The first holds an exclusive lock on a file
-/// in the clone's git directory for as long as it runs.
+/// A clone `ctx` made holding work only it has: a commit the remote does not hold, and an
+/// untracked file. A start that touches the clone resets both away, so a command that is
+/// refused must leave them.
+fn work_only_the_clone_has(clone: &Path) -> Result<(String, PathBuf)> {
+    std::fs::create_dir_all(clone.join("decisions"))?;
+    std::fs::write(clone.join("decisions/unpushed.md"), good_record())?;
+    git(clone, &["add", "decisions/unpushed.md"])?;
+    let head = commit(clone, "a commit the remote does not have")?;
+    let canary = clone.join("canary.md");
+    std::fs::write(&canary, "an untracked file a reset would clean\n")?;
+    Ok((head, canary))
+}
+
+/// One command owns a clone at a time. A second `ctx serve`, and a `ctx fetch`, must refuse
+/// while a copy serves it, and must touch nothing before they refuse: the refusal used to come
+/// after the start had already reset the clone, which moved HEAD off a commit only the clone
+/// held and cleaned an untracked file away. Control: `ctx rules`, which owns nothing, runs.
 #[test]
-fn a_second_serve_on_the_same_clone_is_refused() -> Result<()> {
+fn a_second_owner_of_a_live_clone_is_refused_before_it_touches_anything() -> Result<()> {
     let tree = fixture_clone("serve-second-copy")?;
     fetch_window(&tree)?;
-    let server = Server::start(&tree, &["--pull-interval", "3600"])?;
-    let second = start_serve(&tree, &[])?;
-    let healthy = server.get(server.tailnet_address()?, "/healthz", &[])?;
+    let bare = remote_of(&tree)?;
+    let bare_text = bare.to_str().context("remote path is not valid UTF-8")?;
+    // The clone is ctx's own, as a container's is, and CTX_MEMORY_REMOTE is set for every
+    // command below, as the container's environment has it.
+    std::fs::write(
+        tree.join(".git/ctx-memory-clone"),
+        bare.to_string_lossy().as_bytes(),
+    )?;
+    let remote = [("CTX_MEMORY_REMOTE", bare_text)];
+    let server = Server::start_with_env(&tree, &["--pull-interval", "3600"], &remote)?;
+    let (head, canary) = work_only_the_clone_has(&tree)?;
+
+    let second = start_serve(&tree, &remote)?;
+    let fetched = local_command(&tree, &bare, &["fetch"])?;
+    let read = local_command(&tree, &bare, &["rules"])?;
+    let after_head = git(&tree, &["rev-parse", "HEAD"])?;
+    let kept = canary.exists();
+    // The commit only the clone holds is itself a reason to call the clone wedged, which is
+    // how the live copy reads it while the work is still there.
+    let wedged = server.get(server.tailnet_address()?, "/healthz", &[])?;
     drop(server);
-    // Once the first copy is gone, a second start is fine.
-    let after = Server::start(&tree, &["--pull-interval", "3600"])?;
+    // Once the copy that serves it is gone, a start is fine.
+    let after = Server::start_with_env(&tree, &["--pull-interval", "3600"], &remote)?;
     let reply = after.get(after.tailnet_address()?, "/healthz", &[])?;
     drop(after);
     remove_fixture(&tree)?;
@@ -626,10 +718,71 @@ fn a_second_serve_on_the_same_clone_is_refused() -> Result<()> {
     assert_eq!(code, Some(2), "{stderr}");
     assert!(
         stderr.contains("another ctx serve"),
-        "the refusal does not name the other copy: {stderr}"
+        "the refusal does not name the holder: {stderr}"
     );
-    assert_eq!(healthy.status, 200, "unexpected body: {}", healthy.body);
+    let fetch_said = String::from_utf8_lossy(&fetched.stderr);
+    assert!(
+        fetch_said.contains("so this run leaves the clone as it stands"),
+        "the fetch does not say it left the clone alone: {fetch_said}"
+    );
+    assert_eq!(after_head, head, "a command that owns no clone reset it");
+    assert!(
+        kept,
+        "a command that owns no clone cleaned the untracked file away"
+    );
+    assert!(
+        read.status.success(),
+        "the control command failed: {}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    assert_eq!(wedged.status, 503, "unexpected body: {}", wedged.body);
+    assert!(
+        wedged
+            .body
+            .to_string()
+            .contains("a commit the remote does not have"),
+        "{}",
+        wedged.body
+    );
+    // The start that owns the clone put it back, so the copy after it is healthy.
     assert_eq!(reply.status, 200, "unexpected body: {}", reply.body);
+    Ok(())
+}
+
+/// A `ctx serve` started without `--memory` finds its tree in the directory it runs in, so
+/// nothing had a root to take the clone with before the tree was loaded. It takes the clone
+/// once it has one, still before it resets anything, so a second such start is refused and
+/// the work only the clone holds stays.
+#[test]
+fn a_second_serve_that_finds_its_tree_is_refused_before_it_touches_anything() -> Result<()> {
+    let tree = fixture_clone("serve-found-tree")?;
+    fetch_window(&tree)?;
+    let bare = remote_of(&tree)?;
+    let bare_text = bare.to_str().context("remote path is not valid UTF-8")?;
+    std::fs::write(
+        tree.join(".git/ctx-memory-clone"),
+        bare.to_string_lossy().as_bytes(),
+    )?;
+    let remote = [("CTX_MEMORY_REMOTE", bare_text)];
+    let server = Server::start_with_env(&tree, &["--pull-interval", "3600"], &remote)?;
+    let (head, canary) = work_only_the_clone_has(&tree)?;
+
+    let second = start_serve_found(&tree, &remote, false)?;
+    let after_head = git(&tree, &["rev-parse", "HEAD"])?;
+    let kept = canary.exists();
+    drop(server);
+    remove_fixture(&tree)?;
+
+    let Started::Refused(code, stderr) = second else {
+        anyhow::bail!("a second ctx serve started on a clone another copy serves");
+    };
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("another ctx serve"),
+        "the refusal does not name the holder: {stderr}"
+    );
+    assert_eq!(after_head, head, "the refused start reset the clone");
+    assert!(kept, "the refused start cleaned the untracked file away");
     Ok(())
 }
 

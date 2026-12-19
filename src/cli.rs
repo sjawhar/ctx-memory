@@ -902,15 +902,51 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
         return Ok(outcome);
     }
 
+    // `ctx serve` and `ctx fetch` own the clone they work in: each puts it back the way the
+    // remote has it as it starts. So each takes the clone for itself before it touches
+    // anything, and holds it for its whole run. A second `ctx serve` refuses, having changed
+    // nothing: it would serve a clone another copy is writing in. A `ctx fetch` goes on
+    // instead, leaving the clone exactly as it stands, as a command that owns none does: it
+    // writes windows to the share, and reads the tree as the copy that owns it left it.
+    // Every other command owns nothing either: a lock or a file in the clone may be a running
+    // git's.
+    let owner = match cli.command {
+        Command::Serve(_) => Some("serve"),
+        Command::Fetch(_) => Some("fetch"),
+        _ => None,
+    };
+    let mut held = None;
+    let mut owns = owner.is_some();
     if let Some(root) = cli.memory.as_deref() {
-        // Only the server and the fetch job own their clone as they start; any other command
-        // may run beside them, and a lock or a file in the clone may be their running git's.
-        let owns_clone = matches!(cli.command, Command::Serve(_) | Command::Fetch(_));
-        git::clone_when_empty(root, owns_clone)?;
+        if let Some(kind) = owner {
+            match git::try_hold_clone(root, kind)? {
+                git::Holding::Took(file) => held = file,
+                git::Holding::Taken(holder) if kind == "fetch" => {
+                    eprintln!(
+                        "ctx fetch: another ctx {holder} owns {}, so this run leaves the clone as it stands",
+                        root.display()
+                    );
+                    owns = false;
+                }
+                git::Holding::Taken(holder) => {
+                    return Err(anyhow::Error::new(git::Held {
+                        holder,
+                        root: root.display().to_string(),
+                    }))
+                }
+            }
+        }
+        git::clone_when_empty(root, owns)?;
+        // A directory that held no clone holds one now: take it before anything else can.
+        if let (true, None, Some(kind)) = (owns, held.as_ref(), owner) {
+            if let git::Holding::Took(file) = git::try_hold_clone(root, kind)? {
+                held = file;
+            }
+        }
     }
     let context = Context::load(&GlobalArgs::from(cli))?;
     if let Command::Serve(arguments) = &cli.command {
-        return server::serve(context, arguments, sink);
+        return server::serve(context, arguments, sink, held);
     }
     run_loaded(cli, &context, sink)
 }

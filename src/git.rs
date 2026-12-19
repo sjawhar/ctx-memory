@@ -31,10 +31,34 @@ pub const REMOTE_ENV: &str = "CTX_MEMORY_REMOTE";
 /// [`REMOTE_ENV`]. It holds the remote's URL. git never commits or shows it.
 const CLONE_MARK: &str = "ctx-memory-clone";
 
-/// The file, in a clone's git directory, `ctx serve` holds an exclusive lock on while it runs,
-/// so that a second copy on the same clone refuses to start ([`Repo::hold_as_the_server`]).
-/// Its name ends in no `.lock`, so no lock sweep sees it, and git does not know it.
+/// The file, in a clone's git directory, that the one command owning the clone — `ctx serve`
+/// or `ctx fetch` — holds an exclusive lock on while it runs, so that a second refuses to
+/// start ([`Repo::hold_as_the_owner`]). It holds that command's name, so the refusal can name
+/// the holder. Its name ends in no `.lock`, so no lock sweep sees it, and git does not know it.
 const SERVE_MARK: &str = "ctx-memory-serve";
+
+/// Another command that owns a clone holds it ([`Repo::hold_as_the_owner`]).
+#[derive(Debug)]
+pub struct Held {
+    /// The command holding it, `serve` or `fetch`.
+    pub holder: String,
+    /// The clone it holds.
+    pub root: String,
+}
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "another ctx {} is running on {}: one command owns a clone at a time, because each \
+             puts it back the way the remote has it as it starts, and two would do that under \
+             each other's writes",
+            self.holder, self.root
+        )
+    }
+}
+
+impl std::error::Error for Held {}
 
 /// How long one call to the remote — a fetch or a push — may take before git is asked to stop.
 ///
@@ -541,11 +565,22 @@ impl Repo {
 
     /// Updates the remote-tracking branches from `origin`.
     ///
+    /// It runs git's automatic maintenance for none of it (`--no-auto-maintenance`). Every
+    /// other git call runs that maintenance in the foreground ([`Repo::command`]), which is
+    /// right for a call with no time limit: it finishes under the tree lock. A fetch is
+    /// bounded ([`NETWORK_TIMEOUT`]), and a repack inside it would count against that bound,
+    /// so a clone large enough would fail every fetch, and every write and follow pass with
+    /// it, after the download had already succeeded. A commit, a merge or a rebase runs the
+    /// maintenance a fetch leaves.
+    ///
     /// # Errors
     ///
     /// Returns an error when the fetch fails.
     pub fn fetch(&self) -> Result<()> {
-        self.run_bounded(&["fetch", "--quiet", "origin"], &[])?;
+        self.run_bounded(
+            &["fetch", "--quiet", "--no-auto-maintenance", "origin"],
+            &[],
+        )?;
         Ok(())
     }
 
@@ -655,40 +690,54 @@ impl Repo {
         Ok(locks)
     }
 
-    /// Takes the lock that makes this copy the only `ctx serve` in the clone, and holds it as
-    /// long as the returned file is open: for the server's whole life.
+    /// Takes the lock that makes this command the only owner of the clone, and holds it as
+    /// long as the returned file is open: for the command's whole run.
     ///
-    /// A second copy on the same clone would remove the first copy's lock files and reset its
-    /// tree under a write it has in flight. On Cloud Run each copy has a filesystem of its
-    /// own, so this is for a clone that persists: a dev box, or a container somebody runs
-    /// twice.
+    /// `ctx serve` and `ctx fetch` own the clone they work in: each resets it to the remote as
+    /// it starts, removing lock files and whatever a stopped copy left, so two of them at once
+    /// would do that under each other's writes. Each takes this lock before it touches
+    /// anything, so the second refuses while the first runs, having changed nothing. `kind`
+    /// names the command, and goes into the file so the refusal can name the holder. On Cloud
+    /// Run each copy has a filesystem of its own, so this is for a clone that persists: a dev
+    /// box, or a container somebody runs twice.
     ///
     /// The lock file sits in the git directory, beside the clone's mark, and its name ends in
     /// no `.lock`, so no lock sweep ([`Repo::stale_locks`]) ever sees it. git does not know it.
+    /// It is an `flock`, so the kernel frees it when the holder dies, however it dies.
     ///
     /// # Errors
     ///
-    /// Returns an error when another copy holds it, or when the file cannot be opened or
-    /// locked.
-    pub fn hold_as_the_server(&self) -> Result<std::fs::File> {
+    /// Returns an error when another command holds it, or when the file cannot be opened,
+    /// locked or written.
+    pub fn hold_as_the_owner(&self, kind: &str) -> Result<std::fs::File> {
         let git_dir = self
             .git_dir
             .get()
             .ok_or_else(|| anyhow!("{} has no git directory", self.root.display()))?;
         let path = git_dir.join(SERVE_MARK);
-        let file = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
         match fs2::FileExt::try_lock_exclusive(&file) {
-            Ok(()) => Ok(file),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => bail!(
-                "another ctx serve is running on {}: two copies on one clone would reset it \
-                 under each other's writes",
-                self.root.display()
-            ),
+            Ok(()) => {
+                file.set_len(0)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                std::io::Write::write_all(&mut file, kind.as_bytes())
+                    .with_context(|| format!("writing {}", path.display()))?;
+                Ok(file)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let holder = std::fs::read_to_string(&path).unwrap_or_default();
+                let holder = holder.trim();
+                let holder = if holder.is_empty() { "serve" } else { holder }.to_owned();
+                Err(anyhow!(Held {
+                    holder,
+                    root: self.root.display().to_string(),
+                }))
+            }
             Err(error) => Err(error).with_context(|| format!("locking {}", path.display())),
         }
     }
@@ -1117,7 +1166,9 @@ impl Repo {
     /// ref locks: git 2.47 packs refs and expires reflogs inside the detached process, so the
     /// next git call `ctx` makes can fail on those locks, and a health check in that window
     /// reads the clone as wedged. In the foreground it finishes inside this call, under the
-    /// tree lock. git 2.56 does that work before it detaches, so there it costs nothing.
+    /// tree lock. That costs this call whatever the maintenance costs — on git 2.56 the whole
+    /// of it, repack included — which is why the one call with a time limit, the fetch, asks
+    /// for no maintenance at all ([`Repo::fetch`]).
     fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new("git");
         command
@@ -1149,6 +1200,40 @@ pub enum Push {
     /// The push failed on the remote's side, and the remote, asked afterwards, does not hold
     /// the commit and has not moved on; why. The same push may land when it is made again.
     RemoteFailed(String),
+}
+
+/// What [`try_hold_clone`] found.
+pub enum Holding {
+    /// The clone is this command's while the file it holds is open. `None` inside it when
+    /// there is no clone at that path yet: nothing can be running in one that is not there.
+    Took(Option<std::fs::File>),
+    /// Another command that owns a clone holds it; what it is, `serve` or `fetch`.
+    Taken(String),
+}
+
+/// Takes the clone at `root` for a command that owns it, `kind`, and holds it while the file
+/// it returns is open ([`Repo::hold_as_the_owner`]).
+///
+/// # Errors
+///
+/// Returns an error when the lock cannot be opened or taken for any reason but another
+/// command holding it, which is [`Holding::Taken`].
+pub fn try_hold_clone(root: &Path, kind: &str) -> Result<Holding> {
+    // A path that holds no clone, or none yet: `clone_when_empty` makes one, and the caller
+    // takes it then. `Repo::open_optional` wants a directory git can read.
+    if !root.join(".git").exists() {
+        return Ok(Holding::Took(None));
+    }
+    let Some(repo) = Repo::open_optional(root)? else {
+        return Ok(Holding::Took(None));
+    };
+    match repo.hold_as_the_owner(kind) {
+        Ok(file) => Ok(Holding::Took(Some(file))),
+        Err(error) => match error.downcast::<Held>() {
+            Ok(held) => Ok(Holding::Taken(held.holder)),
+            Err(error) => Err(error),
+        },
+    }
 }
 
 /// Clones `CTX_MEMORY_REMOTE` into `root` when that path holds no tree yet, and, for the
