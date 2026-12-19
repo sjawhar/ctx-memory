@@ -161,11 +161,22 @@ fn no_hold(thread_poll_days: u32) -> Result<()> {
     let expected_warning =
         format!("1 tracked thread(s) idle over {thread_poll_days} days not polled");
     // The index keeps a thread for `thread_poll_days` or 30 days, whichever is longer, after its
-    // last reply. With `thread_poll_days` 30, the first fetch's save drops S2, so only that
-    // fetch warns of it; with 1, the index keeps S2 and each fetch warns.
-    let s2_kept = c - poll - Duration::hours(2) >= c - poll.max(Duration::days(30));
-    for (number, fetch) in (1_u32..).zip(&fetches) {
-        let expected: Vec<&str> = if number == 1 || s2_kept {
+    // last reply, counted back from the channel's cursor, or from the backfill start, 24 hours
+    // before the window end, for a channel with no cursor. Each fetch warns of S2 while the index
+    // still holds it. The first fetch has no cursor, so with `thread_poll_days` 30 its save keeps
+    // S2, last answered 30 days and 2 hours before C, and the second fetch warns too; that
+    // fetch, from cursor C, drops it. With 1, every save keeps S2 and each fetch warns.
+    let s2_last = c - poll - Duration::hours(2);
+    let retention = poll.max(Duration::days(30));
+    // Where the saves before each fetch counted back from: the first fetch's backfill start, then
+    // the second fetch's cursor.
+    let save_bases = [c - Duration::hours(24), c];
+    for (number, fetch) in (1_usize..).zip(&fetches) {
+        let held = save_bases
+            .iter()
+            .take(number - 1)
+            .all(|base| s2_last >= *base - retention);
+        let expected: Vec<&str> = if held {
             vec![expected_warning.as_str()]
         } else {
             Vec::new()

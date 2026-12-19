@@ -458,7 +458,7 @@ pub(super) fn is_conversation_id(channel: &str, direct_messages: bool) -> bool {
         && bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
 }
 
-/// The time the thread horizon and thread-index retention count back from.
+/// The time the thread horizon counts back from: the cursor, or the window end without one.
 fn horizon_base(request: &FetchRequest, channel: &str) -> Result<DateTime<Utc>> {
     window_start(
         request.cursors.get(channel).map(String::as_str),
@@ -1365,8 +1365,10 @@ pub(super) fn read_thread_index(state_dir: &Path) -> Result<ThreadIndex> {
 /// its last reply, so that a setting lowered for a while forgets no thread it follows again once
 /// raised back. That time counts back from the cursor of the thread's channel, as the thread
 /// horizon does, so that a channel whose cursor is held behind keeps every thread its next fetches
-/// still follow, whether or not this run reads that channel. A channel with no cursor, or with one
-/// that does not parse, whose fetch fails before it reads, counts back from the window end.
+/// still follow, whether or not this run reads that channel. A channel with no cursor counts back
+/// from its backfill start, as its first history read does, so a long first backfill, read one
+/// slice per fetch, keeps each thread its later slices follow. A cursor that does not parse, whose
+/// fetch fails before it reads, counts back from the window end.
 fn save_thread_index(
     request: &FetchRequest,
     config: &SlackConfig,
@@ -1376,8 +1378,12 @@ fn save_thread_index(
         config.thread_poll_days.max(DEFAULT_THREAD_POLL_DAYS),
     ));
     write_thread_index(&request.state_dir, index, |channel| {
-        let base = horizon_base(request, channel).unwrap_or(request.window_end);
-        base - retention
+        let start = window_start(
+            request.cursors.get(channel).map(String::as_str),
+            request.window_end,
+            request.backfill_hours,
+        );
+        start.unwrap_or(request.window_end) - retention
     })
 }
 

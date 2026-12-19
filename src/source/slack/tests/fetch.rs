@@ -99,19 +99,24 @@ fn threads_past_the_horizon_are_counted_in_a_warning() -> Result<()> {
 /// index lets it go: a busy channel adds about 1,200 threads a day, and an index that kept every
 /// one would grow without end and be read and written whole on every run. An idle thread of a
 /// channel this run did not read goes too. A followed thread stays, one whose parent is older
-/// than 30 days included: idle is counted from the last reply, not the parent.
+/// than 30 days included: idle is counted from the last reply, not the parent. These channels
+/// have no cursor, so the 30 days count back from the 24-hour backfill start: a thread last
+/// answered 31 days before the window end is past the thread horizon, and not read, but stays in
+/// the index, and one last answered 32 days before goes.
 #[test]
 fn a_thread_idle_past_the_horizon_leaves_the_index() -> Result<()> {
     let root = scratch("thread-prune")?;
     let end = at("2026-10-25T18:00:00Z")?;
     let idle = slack_ts(end - Duration::days(40));
+    let kept_idle = slack_ts(end - Duration::days(39));
     let followed = slack_ts(end - Duration::days(10));
     let long_lived = slack_ts(end - Duration::days(40) - Duration::hours(1));
     let mut index = ThreadIndex::new();
     index.insert(
         "C0EXAMPLE01".to_owned(),
         BTreeMap::from([
-            (idle.clone(), slack_ts(end - Duration::days(31))),
+            (idle.clone(), slack_ts(end - Duration::days(32))),
+            (kept_idle.clone(), slack_ts(end - Duration::days(31))),
             (followed.clone(), slack_ts(end - Duration::days(2))),
             (long_lived.clone(), slack_ts(end - Duration::days(2))),
         ]),
@@ -129,13 +134,14 @@ fn a_thread_idle_past_the_horizon_leaves_the_index() -> Result<()> {
 
     assert_eq!(
         warnings(&messages),
-        vec!["1 tracked thread(s) idle over 30 days not polled"]
+        vec!["2 tracked thread(s) idle over 30 days not polled"]
     );
     assert_eq!(
         kept,
         ThreadIndex::from([(
             "C0EXAMPLE01".to_owned(),
             BTreeMap::from([
+                (kept_idle, slack_ts(end - Duration::days(31))),
                 (followed, slack_ts(end - Duration::days(2))),
                 (long_lived, slack_ts(end - Duration::days(2))),
             ]),

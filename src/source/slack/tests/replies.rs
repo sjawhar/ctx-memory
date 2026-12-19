@@ -340,6 +340,44 @@ fn the_first_slice_of_a_long_backfill_reads_back_its_whole_thread_horizon() -> R
     Ok(())
 }
 
+/// A first fetch reads a 45-day backfill one seven-day slice at a time. The first slice shows a
+/// thread whose parent is 25 days before the backfill start and whose reply comes 9 days into
+/// the backfill, in the second slice, whose read no longer reaches the parent. The index the
+/// first slice saves keeps the thread, since a channel with no cursor counts its retention from
+/// the backfill start, so the second slice follows the thread and stores the reply.
+#[test]
+fn a_thread_a_long_first_backfill_finds_stays_followed_into_its_later_slices() -> Result<()> {
+    let root = scratch("long-backfill-index")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let start = end - Duration::days(45);
+    let reply = start + Duration::days(9);
+    let mut api = FakeSlackApi::default();
+    let parent = add_thread(&mut api, start - Duration::days(25), &[reply]);
+
+    let mut request = fetch_request(&root, end, vec![CHANNEL.to_owned()], Vec::new());
+    request.backfill_hours = 45 * 24;
+    let mut recorded = Vec::new();
+    // Slices end 7, 14, 21, 28, 35 and 42 days after the backfill start, then at the window end.
+    for _ in 0..7 {
+        let messages = fetch_messages(&request, &api)?;
+        recorded.extend(stored(&messages));
+        request
+            .cursors
+            .insert(CHANNEL.to_owned(), moved_cursor(&messages)?);
+    }
+    std::fs::remove_dir_all(&root)?;
+
+    assert_eq!(
+        request.cursors.get(CHANNEL),
+        Some(&end.to_rfc3339_opts(SecondsFormat::Secs, true))
+    );
+    assert_eq!(
+        recorded,
+        vec![(pointer(&parent), true), (pointer(&slack_ts(reply)), false)]
+    );
+    Ok(())
+}
+
 /// A store that moves to this release from one that read the history back 48 hours has a
 /// cursor C, and an index that does not follow a thread active then whose parent is 40 days
 /// before C. That parent is older than the thread horizon, so no run reads the thread, and its
