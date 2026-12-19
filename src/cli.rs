@@ -244,6 +244,10 @@ pub enum Command {
         #[command(subcommand)]
         command: LeaseCommand,
     },
+    /// Close the open commitments and questions whose items are settled, and mark the meetings
+    /// whose date passed with no notes stored, by the tree's `[settle]` table: through the
+    /// server, with no model call.
+    Settle(crate::settle::SettleArgs),
     /// Serve read commands and record writes over HTTP.
     Serve(server::ServeArgs),
     /// Print the protocol version this ctx speaks to a server and, when a server is configured,
@@ -538,6 +542,7 @@ impl Command {
                 command: LeaseCommand::Run { .. },
             } => "lease run".to_owned(),
             Self::Serve(_) => "serve".to_owned(),
+            Self::Settle(_) => "settle".to_owned(),
             Self::Protocol => "protocol".to_owned(),
             Self::External(arguments) => arguments
                 .first()
@@ -640,6 +645,7 @@ impl Command {
                 },
             ),
             Self::Protocol => Remote::Protocol,
+            Self::Settle(arguments) => Remote::Settle(arguments),
             // `--write` replaces the window's `delta.json`, `delta.md` and
             // `open-snapshot.json`, which the fetch job owns.
             Self::Delta { write: true, .. }
@@ -703,6 +709,9 @@ pub enum Remote<'a> {
     /// `protocol`: the client's own protocol version, and `GET /v1/protocol` for the server's,
     /// or `GET /healthz` for a server older than that route and the version header.
     Protocol,
+    /// `settle`: a pass this machine runs, which reads and writes through the server's own read
+    /// and write routes ([`crate::settle`]).
+    Settle(&'a crate::settle::SettleArgs),
 }
 
 #[derive(Serialize)]
@@ -719,6 +728,9 @@ struct RulesPayload<'a> {
     /// The tree's own record schemas, so a writer sees which fields its record type requires
     /// before it writes, rather than after the server refuses the write.
     schemas: Vec<records_schema::SchemaFile>,
+    /// The tree's `[settle]` table, with the transcript list of its `extract.toml`, which `ctx
+    /// settle` reads; `null` when the tree sets none ([`crate::settle::rules`]).
+    settle: Option<crate::settle::Rules>,
 }
 
 #[derive(Serialize)]
@@ -1054,9 +1066,9 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         Command::Record {
             command: RecordCommand::Show { path },
         } => run_record_show(run, path),
-        Command::Record { .. } => Err(anyhow!(
-            "ctx record put and ctx record rm write through the server; set CTX_SERVER or \
-             server in the user config"
+        Command::Record { .. } | Command::Settle(_) => Err(anyhow!(
+            "ctx record put, ctx record rm and ctx settle write through the server; set \
+             CTX_SERVER or server in the user config"
         )),
         Command::Slack { .. } => Err(anyhow!(
             "slack commands are dispatched before the tree commands"
@@ -1592,6 +1604,7 @@ fn run_rules(run: &mut Run<'_, '_>) -> Result<Outcome> {
             }
         }),
         schemas: records_schema::files(&run.context.tree)?,
+        settle: crate::settle::rules(&run.context.config, &run.context.tree.root)?,
     };
     // The rules page and each schema are the tree's own text, printed without the control
     // characters that would drive a terminal.

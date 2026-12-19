@@ -3,7 +3,9 @@
 # One ingest cycle: the command of a scheduled container job, such as a Cloud Run job that Cloud
 # Scheduler starts once an hour, in an image that installs this runner (docs/deployment.md).
 #
-# The job runs on every schedule and exits when no completed window waits after the marker.
+# The job runs on every schedule and exits when no completed window waits after the marker. Before
+# it reads the pending windows, a cycle runs the settle pass when its stamps say it is due
+# (settle_records), which closes records by the state of the items they name, with no model call.
 # Windows mode starts one session over the pending page; thread mode assigns threads to parallel
 # workers and runs a cross-thread settlement step before the runner advances the marker.
 # Sessions read and write the graph through the ctx server at CTX_SERVER.
@@ -534,6 +536,53 @@ check_protocol() {
 
 check_protocol
 
+# The settle pass (`ctx settle`, src/settle.rs) closes the open records whose items are settled, by
+# the tree's [settle] table, with no model call. A cycle runs it before it reads the pending
+# windows, so it runs whether or not a window waits: the hourly pass once its stamp on the share,
+# settle/hourly, is more than an hour old, and, while settle/daily-enabled exists there, the daily
+# pass once each UTC hour, over that hour's slice, which settle/daily names once it has run. Each
+# stamp is written only after its run exits 0, so the next cycle tries a failed run again. A settle
+# that fails says why on a `run-cycle: settle failed:` line and the cycle goes on: no window waits
+# on a record being closed.
+
+# Runs `ctx settle` with the arguments given and prints what it printed. Answers 0 when it passed,
+# and otherwise prints it on standard error with a `run-cycle: settle failed:` line and answers 1.
+run_settle() {
+	if settled="$(ctx settle "$@" 2>&1)"; then
+		printf '%s\n' "$settled"
+		return 0
+	else
+		settle_status=$?
+	fi
+	printf '%s\n' "$settled" >&2
+	settle_reason="$(printf '%s\n' "$settled" | sed -n '$p')"
+	echo "run-cycle: settle failed: ctx settle $* exited $settle_status${settle_reason:+: $settle_reason}" >&2
+	return 1
+}
+
+# Runs each settle pass whose stamp says it is due (above), and always answers 0.
+settle_records() {
+	settle_dir="$CTX_DATA_DIR/settle"
+	if [ ! -d "$settle_dir" ] && ! mkdir -m 0700 "$settle_dir"; then
+		echo "run-cycle: settle failed: could not make $settle_dir" >&2
+		return 0
+	fi
+	hourly_stamp="$settle_dir/hourly"
+	hourly_at="$(stat -c %Y "$hourly_stamp" 2>/dev/null)" || hourly_at=0
+	if [ "$(($(date +%s) - hourly_at))" -gt 3600 ] && run_settle --hourly; then
+		touch "$hourly_stamp" || echo "run-cycle: settle failed: could not write $hourly_stamp" >&2
+	fi
+	[ -e "$settle_dir/daily-enabled" ] || return 0
+	settle_hour="$(date -u +%Y-%m-%dT%H)"
+	daily_stamp="$settle_dir/daily"
+	daily_last="$(cat "$daily_stamp" 2>/dev/null)" || daily_last=
+	if [ "$daily_last" != "$settle_hour" ] && run_settle --daily --slice "${settle_hour##*T}"; then
+		printf '%s\n' "$settle_hour" >"$daily_stamp" ||
+			echo "run-cycle: settle failed: could not write $daily_stamp" >&2
+	fi
+	return 0
+}
+
 validate_pending() {
 	if ! invalid_windows="$(printf '%s' "$1" | jq -r '.data.windows[]
 		| select((.listed_pointers | type) != "array") | .window')"; then
@@ -556,6 +605,7 @@ EOF
 pending=
 windows=0
 if [ -z "$pass" ] && [ -z "$replay_file" ] && [ "$review_only" != true ]; then
+	settle_records
 	if [ -n "${CTX_CYCLE_MAX_WINDOWS-}" ]; then
 		set -- --limit "$CTX_CYCLE_MAX_WINDOWS"
 	else

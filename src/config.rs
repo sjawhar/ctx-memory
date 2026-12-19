@@ -34,6 +34,10 @@ pub struct TreeConfig {
     /// Where a credential comes from on a machine without Secret Manager.
     #[serde(default)]
     pub credentials: crate::credentials::Config,
+    /// How `ctx settle` closes an open record by the state of the items it names, and marks a
+    /// meeting whose date passed ([`crate::settle`]); with none, it changes nothing.
+    #[serde(default)]
+    pub settle: Option<SettleConfig>,
 }
 
 impl Default for TreeConfig {
@@ -48,6 +52,7 @@ impl Default for TreeConfig {
             sources: Vec::new(),
             context_source: None,
             credentials: crate::credentials::Config::new(),
+            settle: None,
         }
     }
 }
@@ -125,6 +130,36 @@ pub struct ContextSourceConfig {
     /// [`crate::context_source::TOTAL_SECONDS`].
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+}
+
+/// `[settle]` in `ctx.toml`: the rules by which `ctx settle` changes a record's status, with no
+/// model call ([`crate::settle`]). A type it names no rule for is never changed.
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettleConfig {
+    /// The people whose records the hourly pass reads: the open records each owns or waits on,
+    /// matched as `ctx open --owner` and `--waiting-on` match a name.
+    #[serde(default)]
+    pub people: Vec<String>,
+    /// An item status, as the context source answers it, to the status an open commitment
+    /// takes once every item it names has a status this maps.
+    #[serde(default)]
+    pub commitment: std::collections::BTreeMap<String, String>,
+    /// The same for an open question.
+    #[serde(default)]
+    pub question: std::collections::BTreeMap<String, String>,
+    /// The status a meeting still `open` or `scheduled` takes once its date has passed with no
+    /// notes or transcript stored for it.
+    #[serde(default)]
+    pub meeting: Option<MeetingSettle>,
+}
+
+/// `meeting` in `[settle]`.
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeetingSettle {
+    /// The status a meeting whose date passed takes, such as `unconfirmed`.
+    pub date_passed: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -625,6 +660,42 @@ mod tests {
         remove_scratch(&root)?;
 
         assert!(result.is_err());
+        Ok(())
+    }
+
+    /// `[settle]` is a table of its own: a tree that sets it as the settle pass reads it loads,
+    /// and a key inside it the table does not know is an error that names the key, as an
+    /// unknown key of the file is, so a misspelt rule is never read as no rule.
+    #[test]
+    fn settle_is_a_table_whose_unknown_keys_are_errors() -> Result<()> {
+        let root = scratch()?;
+        std::fs::write(
+            root.join("ctx.toml"),
+            "version = 1\n\n[settle]\npeople = [\"Ada Lovelace\"]\n\
+             commitment = { merged = \"completed\", done = \"completed\", closed = \"closed\" }\n\
+             question = { answered = \"answered\", resolved = \"closed\" }\n\
+             meeting = { date_passed = \"unconfirmed\" }\n",
+        )?;
+        let set = TreeConfig::load(&root);
+        std::fs::write(
+            root.join("ctx.toml"),
+            "version = 1\n\n[settle]\npeople = [\"Ada Lovelace\"]\ndecision = { done = \"closed\" }\n",
+        )?;
+        let unknown = TreeConfig::load(&root);
+        std::fs::write(
+            root.join("ctx.toml"),
+            "version = 1\n\n[settle]\nmeeting = { date_passed = \"unconfirmed\", held = \"closed\" }\n",
+        )?;
+        let unknown_in_meeting = TreeConfig::load(&root);
+        remove_scratch(&root)?;
+
+        set?;
+        let error = unknown.err().context("an unknown [settle] key loaded")?;
+        assert!(format!("{error:#}").contains("decision"), "{error:#}");
+        let error = unknown_in_meeting
+            .err()
+            .context("an unknown key of the meeting rule loaded")?;
+        assert!(format!("{error:#}").contains("held"), "{error:#}");
         Ok(())
     }
 
