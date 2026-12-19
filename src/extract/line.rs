@@ -171,7 +171,6 @@ pub fn message_end(turn: &Turn<'_>) -> String {
         turn.stop_reason,
         "toolUse" | "stop" | "skipped" | "filtered"
     );
-    // A cost of nothing is written as the integer 0, as the summary writes a turn with none.
     let cost = if turn.cost == 0.0 {
         json!(0)
     } else {

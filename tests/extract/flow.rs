@@ -53,6 +53,8 @@ fn a_settled_question_is_written_in_one_stamped_change() -> Result<()> {
     let cost = number(line.get("cost")).context("the line has a cost")?;
     assert!((cost - FIXTURE_COST).abs() < 1e-9, "{line}");
     assert!(line.get("duration_ms").is_some_and(Value::is_u64), "{line}");
+    assert_eq!(line.get("severity"), Some(&json!("INFO")), "{line}");
+    assert_eq!(line.get("tool_calls"), Some(&json!(1)), "{line}");
 
     let record = world.read(QUESTION)?;
     assert!(record.contains("\nstatus: answered\n"), "{record}");
@@ -273,8 +275,155 @@ fn a_model_refusal_is_held_with_its_stop_details() -> Result<()> {
         Some(&json!("cyber")),
         "{line}"
     );
+    assert_eq!(line.get("severity"), Some(&json!("WARNING")), "{line}");
+    assert_eq!(line.get("tool_calls"), Some(&json!(0)), "{line}");
     assert_eq!(outcome(&output, ROOT_Q)?, "held");
     assert_eq!(world.entry(ROOT_Q)?, None);
+    Ok(())
+}
+
+/// A call the service keeps failing is sent again three times, then prints one `message_end`
+/// line with `stopReason` `error`, the last `errorStatus` and no cost, and holds the thread: no
+/// change and no entry. Control: a build that holds on the first failure makes one request.
+#[test]
+fn a_call_that_fails_past_its_retries_prints_an_error_line_and_holds_the_thread() -> Result<()> {
+    let mut world = World::new("extract-error")?;
+    question_thread(&world)?;
+    world.start()?;
+    world.model.raw(
+        503,
+        json!({"type": "error", "error": {"type": "overloaded_error"}}),
+    )?;
+    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(output.exit_code, 1, "{output:?}");
+    assert_eq!(world.model.calls()?, 4, "{output:?}");
+    let lines = message_ends(&output);
+    let [line] = lines.as_slice() else {
+        anyhow::bail!("one message_end line, not {lines:?}");
+    };
+    assert_eq!(
+        line.pointer("/message/stopReason"),
+        Some(&json!("error")),
+        "{line}"
+    );
+    assert_eq!(
+        line.pointer("/message/errorStatus"),
+        Some(&json!(503)),
+        "{line}"
+    );
+    assert_eq!(line.get("cost"), Some(&json!(0)), "{line}");
+    assert_eq!(line.get("severity"), Some(&json!("WARNING")), "{line}");
+    assert_eq!(line.get("tool_calls"), Some(&json!(0)), "{line}");
+    assert_eq!(outcome(&output, ROOT_Q)?, "held");
+    assert_eq!(world.entry(ROOT_Q)?, None);
+    assert_eq!(world.read(QUESTION)?, QUESTION_TEXT);
+    Ok(())
+}
+
+/// A quote the client's check takes but the server's write check refuses holds the thread with
+/// the server's findings: here a new commitment whose only quote is two short words, which
+/// appear in the reply but which `cite verify` counts as too few to bear out the colleague's
+/// tier. Nothing is written and no entry is made. Control: the same commitment quoting the
+/// whole sentence writes.
+#[test]
+fn a_quote_the_server_refuses_at_write_holds_the_thread_with_its_findings() -> Result<()> {
+    let minted = |quote: &str| {
+        json!({
+            "records": [{"id": "r1", "evidence": []}],
+            "new_records": [{
+                "key": "confirm-the-launch-plan", "type": "commitment",
+                "title": "Kim Lee keeps the launch on plan", "item": "Keep the launch on plan.",
+                "owner": "Kim Lee", "owner_note": null, "date": null, "waiting_on": [],
+                "state": "open", "quotes": [{"pointer": REPLY_Q, "quote": quote}]
+            }],
+            "dispositions": [{"pointer": ROOT_Q, "reason": "already-recorded"}]
+        })
+    };
+    for (label, quote, held) in [
+        ("extract-server-refuses", "as planned", true),
+        ("extract-server-takes", ANSWER_QUOTE, false),
+    ] {
+        let mut world = World::new(label)?;
+        question_thread(&world)?;
+        world.start()?;
+        world.model.answer(&minted(quote))?;
+        let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+        assert_eq!(world.model.calls()?, 1, "{output:?}");
+        let commitment = world.tree().join("commitments/confirm-the-launch-plan.md");
+        if !held {
+            assert_eq!(output.exit_code, 0, "{output:?}");
+            assert_eq!(outcome(&output, ROOT_Q)?, "written");
+            assert!(commitment.exists(), "{output:?}");
+            continue;
+        }
+        assert_eq!(output.exit_code, 1, "{output:?}");
+        assert_eq!(outcome(&output, ROOT_Q)?, "held");
+        let line = extract_lines(&output, ROOT_Q)
+            .into_iter()
+            .find(|line| line.starts_with(&format!("ctx extract: {ROOT_Q} held: ")))
+            .context("a held line")?;
+        assert!(
+            line.contains("the server refused the change: ")
+                && line.contains("commitments/confirm-the-launch-plan.md"),
+            "{line}"
+        );
+        assert_eq!(world.entry(ROOT_Q)?, None);
+        assert!(!commitment.exists(), "{output:?}");
+    }
+    Ok(())
+}
+
+/// A tree whose rules page names ingest notes holding `notes`, with the question thread.
+fn notes_world(label: &str, notes: &str) -> Result<World> {
+    let mut world = World::new(label)?;
+    question_thread(&world)?;
+    world.file(
+        "rules.md",
+        "---\ntype: rules\ningest_notes: notes/ingest.md\n---\n# Rules\n",
+    )?;
+    world.record(
+        "notes/ingest.md",
+        &format!("---\ntype: note\ntitle: Ingest notes\n---\n{notes}\n"),
+    )?;
+    world.start()?;
+    Ok(world)
+}
+
+/// The ingest notes the rules page names reach the model as their text, and their text is in
+/// the extractor version: two trees that differ only in their notes get two versions. The
+/// server refuses an edit to the notes, so the second tree stands for the notes changed by a
+/// reviewed pull request. Control: a build that passes the rules page's path for the notes
+/// fails both.
+#[test]
+fn the_ingest_notes_the_rules_page_names_reach_the_model_and_the_version() -> Result<()> {
+    let world = notes_world(
+        "extract-ingest-notes",
+        "Treat the release channel's bot posts as noise.",
+    )?;
+    world.model.answer(&answered())?;
+    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    let requests = world.model.requests()?;
+    let system = requests
+        .first()
+        .and_then(|(_, body)| body.pointer("/system/0/text"))
+        .and_then(Value::as_str)
+        .context("the request has a system text")?;
+    assert!(
+        system.contains(
+            "# The tree's ingest notes\n\n---\ntype: note\ntitle: Ingest notes\n---\nTreat the release channel's bot posts as noise.\n"
+        ),
+        "{system}"
+    );
+    let other = notes_world(
+        "extract-ingest-notes-edited",
+        "Treat the farm's digests as noise.",
+    )?;
+    let first = world.extract(&["--version"])?;
+    let second = other.extract(&["--version"])?;
+    assert_eq!(first.exit_code, 0, "{first:?}");
+    assert_eq!(second.exit_code, 0, "{second:?}");
+    assert_ne!(first.stdout.trim(), second.stdout.trim());
     Ok(())
 }
 
@@ -311,6 +460,8 @@ fn an_unchanged_thread_makes_no_request() -> Result<()> {
         Some(&json!("skipped")),
         "{line}"
     );
+    assert_eq!(line.get("severity"), Some(&json!("INFO")), "{line}");
+    assert_eq!(line.get("tool_calls"), Some(&json!(0)), "{line}");
     assert!(
         extract_lines(&again, ROOT_Q)
             .contains(&format!("ctx extract: {ROOT_Q} skipped: unchanged").as_str()),
@@ -324,6 +475,7 @@ fn an_unchanged_thread_makes_no_request() -> Result<()> {
         version.stdout.trim(),
         summary_field(&first, ROOT_Q, "extractor")?
     );
+    assert_eq!(capped.exit_code, 0, "{capped:?}");
     assert_ne!(version.stdout.trim(), capped.stdout.trim(), "{capped:?}");
 
     let changed = world.extract(&["--session", "test-run", "--max-tokens", "140000", ROOT_Q])?;
@@ -396,7 +548,8 @@ fn a_unit_that_covers_no_window_makes_no_request_and_sends_no_change() -> Result
         .context("the server")?
         .stop_and_read_stdout()?;
     assert!(
-        !log.iter().any(|line| line.contains("/v1/records/change")),
+        !log.iter()
+            .any(|line| line.contains("\"command\":\"record rm\"")),
         "{log:?}"
     );
     Ok(())

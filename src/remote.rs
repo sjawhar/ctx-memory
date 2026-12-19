@@ -999,8 +999,6 @@ fn classify(
     sent_again: bool,
 ) -> Result<Option<Written>> {
     if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-        // A refusal carries the findings that refused the write. Without them the caller has
-        // nothing to act on, and the answer is not a refusal this client knows.
         let refused = Refused::deserialize(value).with_context(|| {
             format!(
                 "the server answered {status} to {path} without the findings that refused it: {value}"

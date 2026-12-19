@@ -736,7 +736,6 @@ impl Command {
             | Self::Slack { .. }
             // `lease run` takes a lease and runs a program on this machine.
             | Self::Lease { .. }
-            // `extract` is a client of the server's reads and writes, never a command it runs.
             | Self::Extract(_)
             | Self::Serve(_)
             // Its check flags name files on the caller's machine, which a server must never
@@ -1022,7 +1021,6 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
         return lease::run(role, *held_status, program).map(Outcome::Code);
     }
 
-    // `extract` reaches the server through its own client, and its filter check reads no tree.
     if let Command::Extract(arguments) = &cli.command {
         return crate::extract::run(arguments, sink);
     }

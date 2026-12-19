@@ -22,8 +22,9 @@ use serde_json::Value;
 
 use super::inventory;
 use super::render::status_of;
+use super::tier::Facts;
 use super::verdict::{NewRecord, RecordVerdict, Verdict};
-use crate::resolve::evidence::quote_holds;
+use crate::resolve::quote_holds;
 use crate::tree::same_name;
 use crate::unit::joins::{FoundBy, Meeting};
 use crate::unit::{RecordView, Unit};
@@ -68,12 +69,12 @@ pub fn given(unit: &Unit) -> Vec<Given<'_>> {
         .collect()
 }
 
-/// A pointer's message as the unit gives it: its text and time, and its author when it is a
-/// message of the thread.
+/// A pointer's message as the unit gives it: its text and time, the facts its quote's tier is
+/// read from, and whether it is a message of the thread.
 pub struct Source<'u> {
     pub text: &'u str,
     pub ts: DateTime<Utc>,
-    pub author: Option<&'u str>,
+    pub facts: Facts<'u>,
     /// Whether it is a message of the thread, rather than a cited excerpt.
     pub own: bool,
 }
@@ -88,7 +89,7 @@ pub fn sources(unit: &Unit) -> BTreeMap<&str, Source<'_>> {
             Source {
                 text: &cited.excerpt,
                 ts: cited.ts,
-                author: cited.author.as_deref(),
+                facts: Facts::of_cited(cited),
                 own: false,
             },
         );
@@ -99,7 +100,7 @@ pub fn sources(unit: &Unit) -> BTreeMap<&str, Source<'_>> {
             Source {
                 text: &message.text,
                 ts: message.ts,
-                author: message.author.as_deref(),
+                facts: Facts::of_message(message),
                 own: true,
             },
         );
@@ -107,20 +108,20 @@ pub fn sources(unit: &Unit) -> BTreeMap<&str, Source<'_>> {
     sources
 }
 
+/// Every pointer `record` cites: its first source, its quotes of the thread and its other
+/// quotes.
+pub fn cites(record: &RecordView) -> impl Iterator<Item = &str> {
+    record
+        .first_source
+        .iter()
+        .chain(&record.quotes)
+        .map(|quote| quote.pointer.as_str())
+        .chain(record.other_quotes.iter().map(String::as_str))
+}
+
 /// Every pointer a given record cites.
 fn cited_by_given<'u>(given: &[Given<'u>]) -> BTreeSet<&'u str> {
-    let mut cited = BTreeSet::new();
-    for record in given.iter().map(|given| given.record) {
-        cited.extend(
-            record
-                .first_source
-                .iter()
-                .map(|quote| quote.pointer.as_str()),
-        );
-        cited.extend(record.quotes.iter().map(|quote| quote.pointer.as_str()));
-        cited.extend(record.other_quotes.iter().map(String::as_str));
-    }
-    cited
+    given.iter().flat_map(|given| cites(given.record)).collect()
 }
 
 /// The fields a record of `kind` may have changed.
@@ -252,20 +253,20 @@ fn record(
         .state
         .as_deref()
         .is_some_and(|state| changes_status(kind, state, status));
-    match (&verdict.state_pointer, &verdict.state_quote) {
-        (Some(pointer), Some(words)) => {
+    match verdict.pointed() {
+        Some((pointer, words)) => {
             quote(sources, pointer, words, &format!("{id}'s state"), reasons);
             if state_changes {
                 older_than_first_source(given, pointer, sources, reasons);
             }
         }
-        _ if state_changes => reasons.push(format!(
+        None if state_changes => reasons.push(format!(
             "{id} ({path}): the state {} differs from the record's status {}, so it needs \
              state_pointer and state_quote",
             verdict.state.as_deref().unwrap_or_default(),
             status.unwrap_or("(none)")
         )),
-        _ => {}
+        None => {}
     }
     let fields = changeable(kind);
     for change in &verdict.changes {
@@ -456,7 +457,7 @@ fn allowed(
         FoundBy::Series { .. } => false,
     });
     let record = given.record;
-    let named = source.author.is_some_and(|author| {
+    let named = source.facts.author.is_some_and(|author| {
         record
             .owner
             .iter()

@@ -32,7 +32,6 @@ pub const FIELDS: &[&str] = &[
     "attendees",
 ];
 
-/// The reasons a disposition may give: today's list of the runner's disposition ledger.
 pub const REASONS: &[&str] = &["nothing-new", "not-a-record", "already-recorded"];
 
 /// The record types the model may mint.
@@ -74,6 +73,14 @@ pub struct RecordVerdict {
 
 impl RecordVerdict {
     /// Whether the verdict holds evidence and nothing else.
+    /// The state's message and its quote, when the verdict names both.
+    #[must_use]
+    pub fn pointed(&self) -> Option<(&str, &str)> {
+        self.state_pointer
+            .as_deref()
+            .zip(self.state_quote.as_deref())
+    }
+
     #[must_use]
     pub fn evidence_only(&self) -> bool {
         self.state.is_none()
@@ -285,6 +292,13 @@ static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
     })
 });
 
+/// The validator of [`schema`], built once, or why it does not build.
+static VALIDATOR: LazyLock<Result<jsonschema::Validator, String>> = LazyLock::new(|| {
+    jsonschema::draft202012::options()
+        .build(schema())
+        .map_err(|error| format!("the verdict schema does not build: {error}"))
+});
+
 /// The answer in a tool's input, checked against [`schema`] first: the reasons it does not
 /// match, one per error, when it does not.
 ///
@@ -292,9 +306,7 @@ static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
 ///
 /// Returns the schema's errors, or why the input does not read as an answer.
 pub fn parse(input: &Value) -> Result<Verdict, Vec<String>> {
-    let validator = jsonschema::draft202012::options()
-        .build(schema())
-        .map_err(|error| vec![format!("the verdict schema does not build: {error}")])?;
+    let validator = VALIDATOR.as_ref().map_err(|why| vec![why.clone()])?;
     let errors: Vec<String> = validator
         .iter_errors(input)
         .map(|error| {

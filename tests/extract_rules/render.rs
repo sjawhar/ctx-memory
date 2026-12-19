@@ -60,6 +60,43 @@ fn applying_a_verdict_twice_edits_nothing_the_second_time() -> Result<()> {
     Ok(())
 }
 
+/// Rows are written from the bottom up, so the line a numbered row's outcome inserts moves no
+/// row the same edit writes later: with a decision listed before an action, each outcome still
+/// lands in its own row. A build that writes in the edit's order puts the action's outcome on
+/// the table's separator row.
+#[test]
+fn row_outcomes_listed_top_first_each_land_in_their_own_row() -> Result<()> {
+    let raw = "---\ntype: meeting\ntitle: Weekly sync 2026-10-30\nstatus: held\n---\n# Weekly sync\n\n## Decisions\n\n1. Ship the beta on Monday\n2. Keep the old API\n\n## Actions\n\n| Owner | Action |\n| --- | --- |\n| Kim | Draft the plan |\n";
+    let write = |id: &str, text: &str| render::RowWrite {
+        id: id.to_owned(),
+        pointer: "drive:1notes000000000000000000000".to_owned(),
+        text: text.to_owned(),
+    };
+    let edit = render::Edit {
+        rows: vec![
+            write(
+                "d1",
+                "2026-10-30: shipped (drive:1notes000000000000000000000)",
+            ),
+            write(
+                "a1",
+                "2026-10-30: drafted (drive:1notes000000000000000000000)",
+            ),
+        ],
+        ..render::Edit::default()
+    };
+    let written = render::apply(raw, &edit)?;
+    assert!(
+        written.contains("\n1. Ship the beta on Monday\n   Outcome 2026-10-30: shipped (drive:1notes000000000000000000000)\n2. Keep the old API\n"),
+        "{written}"
+    );
+    assert!(
+        written.contains("\n| --- | --- |\n| Kim | Draft the plan; outcome 2026-10-30: drafted (drive:1notes000000000000000000000) |\n"),
+        "{written}"
+    );
+    Ok(())
+}
+
 /// A meeting row's outcome lands at the end of a table row's last cell, so the table keeps one
 /// row a line, and as one indented line under a numbered row.
 #[test]
@@ -279,10 +316,13 @@ fn a_new_record_of_each_mintable_type_renders_its_review_date_and_passes_its_sch
         );
     }
     let meeting = file("meetings/launch-review.md")?;
-    assert!(
-        meeting.contains("\nseries: \"launchreview00\"\n"),
-        "{meeting}"
-    );
+    for field in [
+        "\nseries: \"launchreview00\"\n",
+        "\nattendees:\n  - \"kim@example.com\"\n",
+        "\nevent: \"gcal:primary/launchreview00_20261030T173000Z\"\n",
+    ] {
+        assert!(meeting.contains(field), "{meeting}");
+    }
     // A new meeting with no date takes its source message's day, never the 14-day review date.
     assert!(meeting.contains("\ndate: 2026-10-30\n"), "{meeting}");
     assert!(!meeting.contains("2026-11-13"), "{meeting}");
@@ -458,6 +498,48 @@ fn a_passed_meeting_with_no_notes_becomes_unconfirmed() -> Result<()> {
             written.ends_with("\nDate passed; no source read shows it was held or cancelled.\n"),
             "{written}"
         );
+    }
+    Ok(())
+}
+
+/// A passed meeting already `held` stays `held` when the thread at hand holds none of its notes:
+/// only `scheduled`, `open` or no status is demoted. Control: the same meeting `scheduled` becomes
+/// `unconfirmed` (`a_passed_meeting_with_no_notes_becomes_unconfirmed`), and a build that also
+/// demotes `held` fails here.
+#[test]
+fn a_passed_held_meeting_stays_held() -> Result<()> {
+    let event = "gcal:primary/weeklysync0000_20261030T173000Z";
+    let event_text = "Weekly sync\nWhen: 2026-10-30 17:30 to 18:00 UTC\nAttendees: kim@example.com";
+    let mut view = record(
+        "meetings/2026-10-30-weekly-sync.md",
+        "meeting",
+        "held",
+        (event, "Weekly sync"),
+    );
+    if let Some(object) = view.as_object_mut() {
+        object.insert("date".to_owned(), json!("2026-10-30"));
+    }
+    let meeting = unit(&json!({
+        "thread_key": event,
+        "messages": [{
+            "pointer": event, "window": super::W1, "ts": "2026-10-28T09:00:00Z",
+            "stream": "primary", "kind": "calendar", "author": "kim@example.com",
+            "author_kind": "person", "title": "Weekly sync", "text": event_text,
+            "new": true, "cited": false
+        }],
+        "records": [view]
+    }))?;
+    for verdict in [
+        json!({"id": "r1", "evidence": []}),
+        json!({"id": "r1", "evidence": [], "state": "held"}),
+    ] {
+        let answer = json!({
+            "records": [verdict],
+            "new_records": [],
+            "dispositions": [{"pointer": event, "reason": "already-recorded"}]
+        });
+        let plan = render::plan(&meeting, &parsed(&answer)?, &Config::default(), today()?)?;
+        assert_eq!(plan.edits, Vec::new(), "{answer}");
     }
     Ok(())
 }

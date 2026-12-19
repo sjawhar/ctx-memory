@@ -10,6 +10,7 @@
 //!   source keeps no author id, so there is nothing to compare.
 
 use super::config::Config;
+use crate::eligibility::AuthorKind;
 use crate::unit::joins;
 
 /// What a quote's tier is read from: the facts the unit gives of its message.
@@ -72,7 +73,9 @@ pub fn generated(facts: &Facts<'_>, config: &Config) -> bool {
 /// The tier of a quote of the message `facts` describes.
 #[must_use]
 pub fn tier(facts: &Facts<'_>, config: &Config) -> u8 {
-    if matches!(facts.author_kind, "agent" | "bot")
+    if [AuthorKind::Agent, AuthorKind::Bot]
+        .iter()
+        .any(|kind| kind.name() == facts.author_kind)
         || facts.kind == Some("calendar")
         || generated(facts, config)
     {
