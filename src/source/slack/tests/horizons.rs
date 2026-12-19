@@ -1,4 +1,4 @@
-//! Slack fetch tests of where the first-reply and thread horizons count back from.
+//! Slack fetch tests of where the history read and the thread horizon count back from.
 
 use super::fixtures::*;
 
@@ -18,7 +18,9 @@ fn a_stream_with_no_cursor_counts_both_horizons_from_the_window_end() -> Result<
     let channel = "C0EXAMPLE01".to_owned();
     for backfill_hours in [24_u32, 96] {
         let root = scratch("horizons-no-cursor")?;
-        let oldest = end - Duration::hours(i64::from(backfill_hours.max(48)));
+        // The history is read from 30 days before the backfill start; the index follows a
+        // thread while its last reply is at or after 30 days before the window end.
+        let oldest = end - Duration::hours(i64::from(backfill_hours)) - Duration::days(30);
         let discovered = slack_ts(oldest);
         let outside = slack_ts(oldest - Duration::seconds(1));
         let tracked = slack_ts(end - Duration::days(40));
@@ -98,8 +100,8 @@ fn a_stream_with_a_cursor_counts_both_horizons_from_the_cursor() -> Result<()> {
     let end = at("2026-10-25T18:00:00Z")?;
     let cursor = end - Duration::minutes(15);
     let channel = "C0EXAMPLE01".to_owned();
-    let boundary = slack_ts(cursor - Duration::hours(48));
-    let outside = slack_ts(cursor - Duration::hours(48) - Duration::seconds(1));
+    let boundary = slack_ts(cursor - Duration::days(30));
+    let outside = slack_ts(cursor - Duration::days(30) - Duration::seconds(1));
     let tracked = slack_ts(cursor - Duration::days(40));
     let idle = slack_ts(cursor - Duration::days(41));
     let first_reply = slack_ts(cursor + Duration::minutes(5));
@@ -148,7 +150,7 @@ fn a_stream_with_a_cursor_counts_both_horizons_from_the_cursor() -> Result<()> {
 
     assert_eq!(
         *api.history_calls.borrow(),
-        vec![(channel.clone(), cursor - Duration::hours(48), end)]
+        vec![(channel.clone(), cursor - Duration::days(30), end)]
     );
     assert_eq!(
         *api.reply_calls.borrow(),
@@ -179,7 +181,7 @@ fn a_stream_with_a_cursor_counts_both_horizons_from_the_cursor() -> Result<()> {
 }
 
 #[test]
-fn a_thread_poll_shorter_than_48_hours_reads_back_that_long_from_the_cursor() -> Result<()> {
+fn a_one_day_thread_poll_reads_back_one_day_from_the_cursor() -> Result<()> {
     let root = scratch("horizons-one-day")?;
     let end = at("2026-10-25T18:00:00Z")?;
     let cursor = end - Duration::minutes(15);
@@ -333,27 +335,15 @@ fn after_a_long_hold_each_slice_counts_its_horizons_from_its_own_start() -> Resu
     }
     std::fs::remove_dir_all(&root)?;
 
-    // Each slice first reads the history from 48 hours before its own start. Once that read
-    // begins after `discovered`'s parent, which the index then follows, the slice reads on back
-    // to that parent, through the moment before its first read began (`read_back`). The tracked
-    // thread's parent is older than each slice's thread horizon, so no read goes back to it.
-    let first_read =
-        |start: DateTime<Utc>| (start - Duration::hours(48), start + Duration::days(7));
-    let read_back = |start: DateTime<Utc>| {
-        (
-            discovered_at,
-            start - Duration::hours(48) - Duration::microseconds(1),
-        )
-    };
+    // Each slice reads the history once, from the thread horizon 30 days before its own start,
+    // which shows `discovered`'s parent. The tracked thread's parent is older than each slice's
+    // thread horizon, so no read goes back to it, and the index's thread is read itself.
+    let read = |start: DateTime<Utc>| (start - Duration::days(30), start + Duration::days(7));
     let [first, second, third] = [0_i64, 7, 14].map(|days| cursor + Duration::days(days));
     assert_slice_requests(
         &api,
         &channel,
-        &[
-            &[first_read(first)],
-            &[first_read(second), read_back(second)],
-            &[first_read(third), read_back(third)],
-        ],
+        &[&[read(first)], &[read(second)], &[read(third)]],
         &[tracked.as_str(), discovered.as_str()],
     );
     Ok(())

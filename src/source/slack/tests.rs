@@ -2,7 +2,6 @@
 
 mod archived;
 mod auth;
-mod bounds;
 mod content;
 mod excluded;
 mod fetch;

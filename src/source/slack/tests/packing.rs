@@ -41,31 +41,27 @@ fn short_page_fixture(
     Ok((threads, index))
 }
 
-/// One fetch from cursor C to C+15m over `short_page_fixture`, whose read-back from E gets
-/// pages of `sizes`. The window-end read of `main` asks for history to 48 hours before C+15m
-/// instead, and gets full pages.
+/// One fetch from cursor C to C+15m over `short_page_fixture`, whose one history request gets
+/// pages of `sizes`. Whatever the pages, the read reaches the thread horizon: it delivers every
+/// one of the 1,501 messages.
 fn window_end_records(sizes: &[usize]) -> Result<Vec<(String, bool)>> {
     let c = at("2026-10-01T00:00:00Z")?;
-    let e = c - Duration::hours(48);
     let end = c + Duration::minutes(15);
-    let below = Duration::microseconds(1);
-    let planned = plan(&[
-        (end, &[999]),
-        (e - below, sizes),
-        (end - Duration::hours(48) - below, &[999]),
-    ]);
+    let planned = plan(&[(end, sizes)]);
     let (threads, index) = short_page_fixture(c, c + Duration::minutes(5))?;
     let root = scratch("packing-window-end")?;
     write_index(&root, &index)?;
     let mut cursor = c.to_rfc3339_opts(SecondsFormat::Secs, true);
     let fetched = fetch_once(&root, &threads, Some(&planned), &mut cursor, end, end)?;
     std::fs::remove_dir_all(&root)?;
-    assert!(
+    assert_eq!(
         fetched
             .delivered_pages
             .iter()
-            .any(|(latest, _)| *latest < end),
-        "the fetch read no history back: {:?}",
+            .map(|(_, delivered)| delivered)
+            .sum::<usize>(),
+        1_501,
+        "the fetch read short of the thread horizon: {:?}",
         fetched.delivered_pages,
     );
     let mut actual = fetched.records;
@@ -103,23 +99,17 @@ fn an_empty_history_page_midway_preserves_the_window_end_records() -> Result<()>
 fn a_hold_under_request_dependent_page_fills_reads_every_no_hold_reply() -> Result<()> {
     let c = at("2026-10-01T00:00:00Z")?;
     let e = c - Duration::hours(48);
-    let below = Duration::microseconds(1);
     let q_reply = c + Duration::minutes(20);
     let first = c + Duration::minutes(15);
     let second = c + Duration::minutes(30);
     let resumed = c + Duration::days(4);
     let after = resumed + Duration::minutes(15);
-    // Both reads from cursor C get ten-message read-back pages; the later no-hold reads get full
-    // pages.
+    // The held catch-up gets ten-message pages; every other read gets full pages.
     let planned = plan(&[
         (first, &[999]),
-        (e - below, &[10]),
         (second, &[999]),
-        (first - Duration::hours(48) - below, &[999]),
-        (resumed, &[999]),
-        (second - Duration::hours(48) - below, &[999]),
+        (resumed, &[10]),
         (after, &[999]),
-        (resumed - Duration::hours(48) - below, &[999]),
     ]);
     let (threads, index) = short_page_fixture(c, q_reply)?;
     let no_hold_root = scratch("packing-no-hold")?;
@@ -145,11 +135,10 @@ fn a_hold_under_request_dependent_page_fills_reads_every_no_hold_reply() -> Resu
         second,
         second,
     )?;
-    assert!(
-        later
-            .delivered_pages
-            .contains(&(first - Duration::hours(48) - below, 999)),
-        "the later no-hold read-back gets a full page: {:?}",
+    assert_eq!(
+        later.delivered_pages.first(),
+        Some(&(second, 999)),
+        "the later no-hold read gets full pages: {:?}",
         later.delivered_pages,
     );
     no_hold.extend(later.records);
@@ -174,8 +163,8 @@ fn a_hold_under_request_dependent_page_fills_reads_every_no_hold_reply() -> Resu
         resumed,
     )?;
     assert!(
-        catch_up.delivered_pages.contains(&(e - below, 10)),
-        "the held read-back gets a short page: {:?}",
+        catch_up.delivered_pages.contains(&(resumed, 10)),
+        "the held read gets short pages: {:?}",
         catch_up.delivered_pages,
     );
     let post_hold = fetch_once(
@@ -205,8 +194,10 @@ fn a_hold_under_request_dependent_page_fills_reads_every_no_hold_reply() -> Resu
     assert_held_keeps(&no_hold, &catch_up.records, c, c + Duration::minutes(2))
 }
 
+/// A busy channel of 5,500 messages over the thread horizon: the reply to Q, on the fourth page
+/// of 999, is stored with Q as context, whichever followed threads lie on the pages above it.
 #[test]
-fn a_read_back_past_shifted_page_blocks_preserves_the_window_end_records() -> Result<()> {
+fn a_reply_to_a_message_four_pages_back_is_stored() -> Result<()> {
     let c = at("2026-10-01T00:00:00Z")?;
     let window_end = c + Duration::hours(1);
     let e = c - Duration::hours(48);
@@ -222,8 +213,8 @@ fn a_read_back_past_shifted_page_blocks_preserves_the_window_end_records() -> Re
             replies: Vec::new(),
         });
     }
-    // Read back from E, each followed block ends one of the first three pages and Q is on the
-    // fourth; the 1,004 posts above E move each block to the start of a page read back from L.
+    // Followed blocks end each of the first three pages read back from E, and Q is on the
+    // fourth; the 1,004 posts above E shift each block on its page.
     let mut index = ThreadIndex::new();
     for row in 1..=4_500 {
         let parent = e - Duration::seconds(row);
@@ -256,12 +247,12 @@ fn a_read_back_past_shifted_page_blocks_preserves_the_window_end_records() -> Re
     Ok(())
 }
 
+/// A short first page of the history read hides no reply on the full pages after it.
 #[test]
-fn a_short_first_history_page_cannot_hide_a_lost_reply_on_full_pages() -> Result<()> {
+fn a_short_first_history_page_hides_no_reply_on_full_pages() -> Result<()> {
     let c = at("2026-10-01T00:00:00Z")?;
     let e = c - Duration::hours(48);
     let end = c + Duration::minutes(15);
-    let below = Duration::microseconds(1);
     let q_reply = c + Duration::minutes(5);
     let mut threads = vec![Generated {
         parent: c + Duration::minutes(2),
@@ -287,21 +278,16 @@ fn a_short_first_history_page_cannot_hide_a_lost_reply_on_full_pages() -> Result
         record_at(q_reply, false),
     ];
     expected.sort_unstable();
-    // With a 499-message first page, the page-counted read-back of 57a02948 still has both
-    // followed parents ahead after page one, so it reads page two and Q: that run approves Q.
     for (name, first_page) in [("499-first-page", 499), ("full-pages", 999)] {
-        let planned = plan(&[(end, &[999]), (e - below, &[first_page, 999])]);
+        let planned = plan(&[(end, &[first_page, 999])]);
         let root = scratch("packing-first-page-witness")?;
         write_index(&root, &index)?;
         let mut cursor = c.to_rfc3339_opts(SecondsFormat::Secs, true);
         let fetched = fetch_once(&root, &threads, Some(&planned), &mut cursor, end, end)?;
         std::fs::remove_dir_all(&root)?;
         assert_eq!(
-            fetched
-                .delivered_pages
-                .iter()
-                .find(|(latest, _)| *latest == e - below),
-            Some(&(e - below, first_page)),
+            fetched.delivered_pages.first(),
+            Some(&(end, first_page)),
             "{name}",
         );
         let mut actual = fetched.records;
