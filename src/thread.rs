@@ -24,7 +24,7 @@ use crate::tree::{Doc, Tree};
 /// `GMT+01:00`, the dashes may stand between more than one space, and the title may end in
 /// spaces. Its parts are named `event`, `day`, `time` and `zone`. The one pattern every reader of
 /// notes titles uses.
-pub static NOTES_TITLE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+static NOTES_TITLE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(
         r"^(?P<event>.+?)\s+-\s+(?P<day>\d{4}/\d{2}/\d{2}) (?P<time>\d{2}:\d{2}) (?P<zone>[A-Za-z]+(?:[+-]\d{1,2}(?::\d{2})?)?)\s+-\s+Notes by Gemini\s*$",
     )
@@ -444,6 +444,22 @@ fn stored(
         streams: streams.into_iter().collect(),
         titled,
     })
+}
+
+/// The thread `key`'s stored messages the eligibility rule keeps that have a title, oldest
+/// first, as `ctx thread` names them (`titled`); `calendars` names the sources whose messages
+/// are Calendar events.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read or the audio name pattern does not build.
+pub(crate) fn titled(
+    store: &Store,
+    key: &str,
+    eligibility: &Eligibility,
+    calendars: &BTreeSet<&str>,
+) -> Result<Vec<Titled>> {
+    Ok(stored(store, key, eligibility, Some(calendars))?.titled)
 }
 
 /// Groups exactly the messages an answer lists, each with the window it is in, preserving

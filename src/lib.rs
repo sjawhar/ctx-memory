@@ -13,6 +13,7 @@ pub mod delta;
 pub mod eligibility;
 pub mod embed;
 pub mod exclude;
+pub mod extract;
 pub mod extract_toml;
 pub mod fetch;
 pub mod fetch_index;

@@ -761,7 +761,34 @@ pub(crate) fn yaml_options() -> Options {
 /// Parses typed frontmatter fields. The error describes the offending value; the caller
 /// names the document.
 pub(crate) fn parse_front(raw: &str) -> Result<Front> {
+    parse_yaml(raw)
+}
+
+/// YAML text read as ctx reads a record's frontmatter, into any type that deserializes.
+///
+/// # Errors
+///
+/// Returns an error when the text is not YAML of that type's shape.
+pub fn parse_yaml<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     serde_saphyr::from_str_with_options(raw, yaml_options()).map_err(Into::into)
+}
+
+/// What `record` says of a path the tree loaded no record at, after the path.
+pub const NO_RECORD: &str = "names no record of this tree";
+
+/// The file names an agent reads as its instructions, from anywhere in the tree it runs in.
+const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", "GEMINI.md", "SKILL.md"];
+
+/// Which of [`INSTRUCTION_FILES`] the path's file name is, compared without regard to case:
+/// a case-insensitive file system, and an agent that looks up its file by any spelling, both
+/// take `Agents.md` for `AGENTS.md`.
+#[must_use]
+pub fn instruction_file(path: &str) -> Option<&'static str> {
+    let name = Path::new(path).file_name()?.to_str()?;
+    INSTRUCTION_FILES
+        .iter()
+        .copied()
+        .find(|instructions| instructions.eq_ignore_ascii_case(name))
 }
 
 fn strip_markdown_suffix(target: &str) -> &str {
@@ -889,7 +916,7 @@ impl Tree {
         self.docs
             .iter()
             .find(|doc| doc.rel == Path::new(&normalised))
-            .ok_or_else(|| anyhow!("{path} names no record of this tree"))
+            .ok_or_else(|| anyhow!("{path} {NO_RECORD}"))
     }
 
     /// The ingest notes named by the rules page, or the setting's resolution error.

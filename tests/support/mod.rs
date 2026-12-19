@@ -542,6 +542,7 @@ pub fn without_google_credential(command: &mut Command) -> &mut Command {
 }
 
 /// What one local `ctx` run produced.
+#[derive(Debug)]
 pub struct Local {
     pub stdout: String,
     pub stderr: String,

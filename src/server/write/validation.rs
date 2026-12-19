@@ -600,20 +600,6 @@ fn rules_findings(sweep: &sweep::Findings) -> Vec<Finding> {
     findings
 }
 
-/// The file names an agent reads as its instructions, from anywhere in the tree it runs in.
-const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", "GEMINI.md", "SKILL.md"];
-
-/// Which of [`INSTRUCTION_FILES`] the path's file name is, compared without regard to case:
-/// a case-insensitive file system, and an agent that looks up its file by any spelling, both
-/// take `Agents.md` for `AGENTS.md`.
-pub(super) fn instruction_file(path: &str) -> Option<&'static str> {
-    let name = Path::new(path).file_name()?.to_str()?;
-    INSTRUCTION_FILES
-        .iter()
-        .copied()
-        .find(|instructions| instructions.eq_ignore_ascii_case(name))
-}
-
 /// Whether `path` names the rules page, in any letter case: a filesystem that folds case
 /// would take `RULES.md` for it, and a reader that looks for it by name would too.
 pub(super) fn is_rules_page(path: &str) -> bool {

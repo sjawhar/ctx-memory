@@ -290,15 +290,34 @@ pub(super) fn write_outcome(
 /// `written` with its commit when a record changed, and `unchanged` when every record already
 /// held what it wrote.
 ///
+/// A change sent again after its commit landed (`resent`) commits nothing, and `main`'s commit
+/// may be another writer's by then. Its first send's entry stands when it is this stamp's,
+/// `written` with the same versions and window, so the resend means what the first send meant;
+/// with no such entry, it is `written` with no commit, since the one that published the records
+/// is not known here.
+///
 /// # Errors
 ///
-/// Returns an error when the ledger cannot be written.
+/// Returns an error when the ledger cannot be read or written.
 pub(super) fn write_committed(
     context: &Context,
     stamped: &Stamped,
     committed: &Committed,
+    resent: bool,
     by: &str,
 ) -> Result<Entry> {
+    let data = context.data()?;
+    if resent {
+        if let Some(first) = ledger::read(data, &stamped.stamp.key)? {
+            if first.outcome == Outcome::Written
+                && first.thread_version == stamped.stamp.version
+                && first.extractor_version == stamped.stamp.extractor
+                && first.covered_through == stamped.covered_through
+            {
+                return Ok(first);
+            }
+        }
+    }
     let changed = committed.changes.iter().any(|change| change.changed);
     let written = entry(
         stamped.stamp.clone(),
@@ -308,9 +327,9 @@ pub(super) fn write_committed(
         } else {
             Outcome::Unchanged
         },
-        changed.then(|| committed.commit.clone()),
+        (changed && !resent).then(|| committed.commit.clone()),
         by,
     );
-    ledger::write(context.data()?, &written)?;
+    ledger::write(data, &written)?;
     Ok(written)
 }

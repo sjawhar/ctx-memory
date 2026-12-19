@@ -378,6 +378,63 @@ fn a_written_stamp_that_changes_nothing_is_recorded_unchanged() -> Result<()> {
     Ok(())
 }
 
+/// A stamped `written` change sent again after its commit landed, as a client sends a request
+/// safe to send again when it got no answer, means what the first send meant: the server
+/// answers the entry the first send wrote, `written` with the commit that published the
+/// records, and the entry stays so, though another writer's commit landed between the two
+/// sends. Controls: a build that records the second send as `unchanged` answers no commit, and
+/// one that records the commit `main` holds at the resend names the other writer's.
+#[test]
+fn a_written_stamp_sent_again_after_its_commit_keeps_its_written_entry() -> Result<()> {
+    let tree = fixture_clone("ledger-resent")?;
+    let window = fetch_window(&tree)?;
+    let server = Server::start(&tree, &[])?;
+    let body = json!({
+        "deletes": [],
+        "puts": [{"path": "decisions/a.md", "content": good_record(), "expect_sha256": "absent"}],
+        "session": "extract-6",
+        "thread": stamp("written", Some(&window), None),
+    });
+    let first = server.post_as("ada@example.com", CHANGE, &body)?;
+    let other = server.post_as(
+        "ada@example.com",
+        CHANGE,
+        &json!({
+            "deletes": [],
+            "puts": [{"path": "decisions/b.md", "content": good_record(), "expect_sha256": "absent"}],
+            "session": "another-writer",
+        }),
+    )?;
+    let head = git(&remote_of(&tree)?, &["rev-parse", "main"])?;
+    let again = server.post_as("ada@example.com", CHANGE, &body)?;
+    let after = git(&remote_of(&tree)?, &["rev-parse", "main"])?;
+    assert_eq!(other.status, 200, "{}", other.body);
+    let stored = entry(&tree, THREAD)?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(again.status, 200, "{}", again.body);
+    let commit = first.body.get("commit").cloned();
+    assert!(commit.is_some(), "{}", first.body);
+    assert_eq!(after, head, "the second send moved main");
+    assert_eq!(
+        again.body.pointer("/ledger/outcome"),
+        Some(&json!("written")),
+        "{}",
+        again.body
+    );
+    assert_eq!(again.body.pointer("/ledger/commit"), commit.as_ref());
+    assert_eq!(
+        stored.as_ref().and_then(|entry| entry.get("outcome")),
+        Some(&json!("written"))
+    );
+    assert_eq!(
+        stored.as_ref().and_then(|entry| entry.get("commit")),
+        commit.as_ref()
+    );
+    Ok(())
+}
+
 /// A `written` stamp is checked against the store before anything is committed, as a stamp
 /// with no puts is: a change that puts a record, or whose put changes nothing, covering a
 /// window after the thread's newest stored one is answered `400`, writes no entry and commits

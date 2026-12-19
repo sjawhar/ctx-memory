@@ -842,7 +842,7 @@ fn fragments(normalised: &str) -> impl Iterator<Item = &str> {
 /// Whether every fragment of `quote` is long enough that its match is evidence: at least
 /// [`FRAGMENT_WORDS`] words, or [`FRAGMENT_CHARACTERS`] letters and digits. A word is a run
 /// between spaces that holds a letter or a digit.
-pub(super) fn long_enough(quote: &str) -> bool {
+pub(crate) fn long_enough(quote: &str) -> bool {
     let quote = normalise_quote_text(quote);
     let long = fragments(&quote).all(|fragment| {
         let words = fragment
@@ -856,6 +856,16 @@ pub(super) fn long_enough(quote: &str) -> bool {
         words >= FRAGMENT_WORDS || characters >= FRAGMENT_CHARACTERS
     });
     long
+}
+
+/// Whether `quote` is in `text` once both are normalised as `ctx cite verify` normalises them:
+/// each part of the quote between its ellipses, in order. The thread ingest checks its answer's
+/// quotes this way before it writes, so a misquote costs a retry rather than a refused write.
+#[must_use]
+pub(crate) fn quote_holds(text: &str, quote: &str) -> bool {
+    let quote = normalise_quote_text(quote);
+    let fragments: Vec<&str> = fragments(&quote).collect();
+    !fragments.is_empty() && Reading::Plain(normalise_piece(text)).holds(&fragments)
 }
 
 /// `text` as a quote is compared: trimmed, and read as [`normalise_piece`] reads it.

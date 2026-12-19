@@ -17,6 +17,9 @@ mod joins;
 #[path = "thread_unit/cap.rs"]
 mod cap;
 
+#[path = "thread_unit/notes.rs"]
+mod notes;
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// One source of each built-in kind the joins read, and a GitHub person with an agent login
@@ -734,20 +737,23 @@ fn the_unit_lists_the_metric_series_of_its_channel() -> Result<()> {
     let metric = |as_of: &str, value: u32, ts: &str| {
         format!("---\ntype: metric\nstatus: current\nname: daily spend\nvalue: {value}\nunit: USD\nas_of: {as_of}\nsource: slack:C0EXAMPLE06/{ts}\n---\nSpend.\n")
     };
-    f.record(
-        "metrics/daily-spend-2026-11-11.md",
-        &metric("2026-11-11", 110, "1794400000.000100"),
-    )?;
-    f.record(
-        "metrics/daily-spend-2026-11-12.md",
-        &metric("2026-11-12", 115, "1794500000.000100"),
-    )?;
+    let eleventh = metric("2026-11-11", 110, "1794400000.000100");
+    let twelfth = metric("2026-11-12", 115, "1794500000.000100");
+    f.record("metrics/daily-spend-2026-11-11.md", &eleventh)?;
+    f.record("metrics/daily-spend-2026-11-12.md", &twelfth)?;
+    let sha = |text: &str| format!("{:x}", sha2::Sha256::digest(text.as_bytes()));
     let (unit, _) = f.unit("slack:C0EXAMPLE06/1794600000.000100", &[])?;
+    // Every current record of the series comes with its hash, so a newer value supersedes them
+    // in the same change.
     assert_eq!(
         unit.get("series"),
-        Some(
-            &json!([{ "name": "daily spend", "as_of": "2026-11-12", "value": 115, "unit": "USD" }])
-        ),
+        Some(&json!([{
+            "name": "daily spend", "as_of": "2026-11-12", "value": 115, "unit": "USD",
+            "current": [
+                {"path": "metrics/daily-spend-2026-11-11.md", "sha256": sha(&eleventh), "as_of": "2026-11-11"},
+                {"path": "metrics/daily-spend-2026-11-12.md", "sha256": sha(&twelfth), "as_of": "2026-11-12"}
+            ]
+        }])),
         "{unit}"
     );
     Ok(())
@@ -854,6 +860,32 @@ fn the_rules_answer_carries_extract_toml() -> Result<()> {
         String::from_utf8_lossy(&output.stdout).contains("extract.toml"),
         "{output:?}"
     );
+    Ok(())
+}
+
+/// `thread --unit` reads `extract.toml` as the thread ingest's settings, so a key they do not
+/// know is refused rather than read as a list that holds nobody. Control: the same file with
+/// the key spelt as the settings name it builds the unit.
+#[test]
+fn an_extract_toml_key_the_thread_ingest_does_not_know_makes_thread_unit_refuse() -> Result<()> {
+    let f = Fixture::new()?;
+    long_thread(&f)?;
+    f.file(
+        "extract.toml",
+        "[meetings]\ntranscript_stream = [\"meet\"]\n",
+    )?;
+    let refused = f.ctx(&["thread", "--unit", ROOT])?;
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("extract.toml"),
+        "{refused:?}"
+    );
+    f.file(
+        "extract.toml",
+        "[meetings]\ntranscript_streams = [\"meet\"]\n",
+    )?;
+    let built = f.ctx(&["thread", "--unit", ROOT])?;
+    assert_eq!(built.status.code(), Some(0), "{built:?}");
     Ok(())
 }
 
