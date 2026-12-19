@@ -26,7 +26,7 @@ pub struct Config {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tiers {
-    /// Email domains whose addresses are colleagues', for Gmail and Calendar authors.
+    /// Email domains whose addresses are colleagues', for Gmail authors.
     #[serde(default)]
     pub email_domains: Vec<String>,
     /// GitHub users' numeric ids, compared with a GitHub record's stored `author_id`.

@@ -861,22 +861,10 @@ pub(super) fn long_enough(quote: &str) -> bool {
 /// each part of the quote between its ellipses, in order. The thread ingest checks its answer's
 /// quotes this way before it writes, so a misquote costs a retry rather than a refused write.
 #[must_use]
-pub fn quote_holds(text: &str, quote: &str) -> bool {
+pub(crate) fn quote_holds(text: &str, quote: &str) -> bool {
     let quote = normalise_quote_text(quote);
-    let text = normalise_piece(text);
-    let mut rest = text.as_str();
-    let mut parts = 0;
-    for fragment in fragments(&quote) {
-        parts += 1;
-        let Some(after) = rest
-            .find(fragment)
-            .and_then(|at| rest.get(at + fragment.len()..))
-        else {
-            return false;
-        };
-        rest = after;
-    }
-    parts > 0
+    let fragments: Vec<&str> = fragments(&quote).collect();
+    !fragments.is_empty() && Reading::Plain(normalise_piece(text)).holds(&fragments)
 }
 
 /// `text` as a quote is compared: trimmed, and read as [`normalise_piece`] reads it.

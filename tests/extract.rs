@@ -131,7 +131,13 @@ impl FakeModel {
                         .push(format!("{error:#}"));
                 }
             }
-            Ok(Response::json(answer.0, answer.1.to_string()))
+            // An error answer asks to be sent again at once, so retries cost the tests no time.
+            let response = Response::json(answer.0, answer.1.to_string());
+            Ok(if answer.0 == 200 {
+                response
+            } else {
+                response.header("Retry-After", "0")
+            })
         })?;
         Ok(Self { address, state })
     }

@@ -448,7 +448,7 @@ impl Client {
             thread: Some(stamp),
         };
         let (status, value) = self.answer_write(CHANGE_ROUTE, &request, Resend::Again)?;
-        match classify(status, &value)? {
+        match classify(CHANGE_ROUTE, status, &value)? {
             Some(Written::Refused(refused)) => return Ok(Stamped::Refused(refused)),
             Some(Written::Stale(stale)) => return Ok(Stamped::Stale(stale)),
             Some(_) | None => {}
@@ -576,7 +576,7 @@ impl Client {
 
     fn write(&self, path: &str, body: &impl Serialize, resend: Resend<'_>) -> Result<Written> {
         let (status, value) = self.answer_write(path, body, resend)?;
-        if let Some(written) = classify(status, &value)? {
+        if let Some(written) = classify(path, status, &value)? {
             return Ok(written);
         }
         if !status.is_success() {
@@ -731,13 +731,13 @@ impl Client {
     }
 }
 
-/// A write's answer as a refusal by its checks or a stale record, when it is one.
-fn classify(status: reqwest::StatusCode, value: &Value) -> Result<Option<Written>> {
+/// A write's answer to `route` as a refusal by its checks or a stale record, when it is one.
+fn classify(route: &str, status: reqwest::StatusCode, value: &Value) -> Result<Option<Written>> {
     if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-        // A refusal carries the findings that refused the write. Without them the caller has
-        // nothing to act on, and the answer is not a refusal this client knows.
         let refused = Refused::deserialize(value).with_context(|| {
-            format!("the server answered {status} without the findings that refused it: {value}")
+            format!(
+                "the server answered {status} to {route} without the findings that refused it: {value}"
+            )
         })?;
         return Ok(Some(Written::Refused(refused)));
     }
@@ -745,7 +745,9 @@ fn classify(status: reqwest::StatusCode, value: &Value) -> Result<Option<Written
         && value.get("code").and_then(Value::as_str) == Some(STALE_RECORD)
     {
         let stale = Stale::deserialize(value).with_context(|| {
-            format!("the server answered {status} {STALE_RECORD} without its paths: {value}")
+            format!(
+                "the server answered {status} {STALE_RECORD} to {route} without its paths: {value}"
+            )
         })?;
         return Ok(Some(Written::Stale(stale)));
     }

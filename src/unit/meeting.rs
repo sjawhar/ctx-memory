@@ -69,7 +69,8 @@ pub fn rows(doc: &Doc, tree: &Tree) -> Result<Vec<Row>> {
     Ok(row_lines(doc.body())?
         .into_iter()
         .map(|row| {
-            let linked = row.kind == RowKind::Table
+            let linked = !row.settled
+                && row.kind == RowKind::Table
                 && lines
                     .get(row.line)
                     .is_some_and(|line| links_a_settled_record(doc, tree, line));

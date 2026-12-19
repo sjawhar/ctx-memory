@@ -860,6 +860,32 @@ fn the_rules_answer_carries_extract_toml() -> Result<()> {
     Ok(())
 }
 
+/// `thread --unit` reads `extract.toml` as the thread ingest's settings, so a key they do not
+/// know is refused rather than read as a list that holds nobody. Control: the same file with
+/// the key spelt as the settings name it builds the unit.
+#[test]
+fn an_extract_toml_key_the_thread_ingest_does_not_know_makes_thread_unit_refuse() -> Result<()> {
+    let f = Fixture::new()?;
+    long_thread(&f)?;
+    f.file(
+        "extract.toml",
+        "[meetings]\ntranscript_stream = [\"meet\"]\n",
+    )?;
+    let refused = f.ctx(&["thread", "--unit", ROOT])?;
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("extract.toml"),
+        "{refused:?}"
+    );
+    f.file(
+        "extract.toml",
+        "[meetings]\ntranscript_streams = [\"meet\"]\n",
+    )?;
+    let built = f.ctx(&["thread", "--unit", ROOT])?;
+    assert_eq!(built.status.code(), Some(0), "{built:?}");
+    Ok(())
+}
+
 /// A key the store holds no message of is refused, rather than answered as an empty thread.
 #[test]
 fn a_thread_the_store_does_not_hold_is_refused() -> Result<()> {

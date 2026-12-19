@@ -31,8 +31,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 pub struct Model {
     url: String,
     key: String,
-    /// `CTX_MODEL`, which names its provider (`anthropic/example-model`).
-    pub name: String,
     /// The id a request sends: `CTX_MODEL` less its provider.
     pub id: String,
     pub prices: Prices,
@@ -96,7 +94,6 @@ impl Model {
         Ok(Self {
             url: format!("{}/v1/messages", base.trim_end_matches('/')),
             key,
-            name,
             id,
             prices,
             http: reqwest::blocking::Client::builder()
@@ -121,7 +118,7 @@ impl Model {
             let sent = self
                 .http
                 .post(&self.url)
-                .header("Authorization", format!("Bearer {}", self.key))
+                .bearer_auth(&self.key)
                 .header("anthropic-version", API_VERSION)
                 .json(request)
                 .send();

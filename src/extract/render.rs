@@ -15,14 +15,14 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{Duration, NaiveDate};
 use serde_json::Value;
 
-use super::check::{changes_status, given, sources, Given, Source};
+use super::check::{changes_status, cites, given, sources, Given, Source};
 use super::config::Config;
 use super::inventory;
-use super::tier::{generated, tier, Facts};
+use super::tier::{generated, tier};
 use super::verdict::{NewRecord, RecordVerdict, Verdict};
 use crate::protocol::{sha256_hex, RecordFile, ABSENT};
 use crate::tree::{yaml_options, Doc};
-use crate::unit::joins::{FoundBy, Meeting};
+use crate::unit::joins::{normalized as one_line, FoundBy, Meeting};
 use crate::unit::meeting::{row_lines, RowKind};
 use crate::unit::Unit;
 
@@ -148,22 +148,9 @@ pub struct Plan {
     pub new: Vec<NewFile>,
 }
 
-/// The facts of each pointer the unit gives a text for.
-fn facts(unit: &Unit) -> BTreeMap<&str, Facts<'_>> {
-    let mut facts = BTreeMap::new();
-    for cited in &unit.cited {
-        facts.insert(cited.pointer.as_str(), Facts::of_cited(cited));
-    }
-    for message in &unit.messages {
-        facts.insert(message.pointer.as_str(), Facts::of_message(message));
-    }
-    facts
-}
-
 /// What the renderer reads of the unit.
 struct Reading<'u> {
     sources: BTreeMap<&'u str, Source<'u>>,
-    facts: BTreeMap<&'u str, Facts<'u>>,
     config: &'u Config,
     today: NaiveDate,
 }
@@ -177,9 +164,9 @@ impl Reading<'_> {
     }
 
     fn tier(&self, pointer: &str) -> u8 {
-        self.facts
+        self.sources
             .get(pointer)
-            .map_or(1, |facts| tier(facts, self.config))
+            .map_or(1, |source| tier(&source.facts, self.config))
     }
 
     fn quote(&self, pointer: &str, quote: &str) -> TieredQuote {
@@ -191,10 +178,19 @@ impl Reading<'_> {
     }
 
     fn generated(&self, pointer: &str) -> bool {
-        self.facts
+        self.sources
             .get(pointer)
-            .is_some_and(|facts| generated(facts, self.config))
+            .is_some_and(|source| generated(&source.facts, self.config))
     }
+}
+
+/// A status a verdict sets with its message: the message, its quote and the state word, which
+/// the record's `## Changes` line names.
+#[derive(Clone, Copy)]
+struct StatusChange<'v> {
+    pointer: &'v str,
+    quote: &'v str,
+    state: &'v str,
 }
 
 /// What `verdict` writes on `unit`'s records, and the records it creates. `today` decides
@@ -206,7 +202,6 @@ impl Reading<'_> {
 pub fn plan(unit: &Unit, verdict: &Verdict, config: &Config, today: NaiveDate) -> Result<Plan> {
     let reading = Reading {
         sources: sources(unit),
-        facts: facts(unit),
         config,
         today,
     };
@@ -266,12 +261,7 @@ fn record_edit(
     let record = given.record;
     let kind = record.kind.as_deref();
     let mut edit = Edit::new(&record.path, &record.sha256);
-    // The state's message, its quote and the state word, when the verdict changes the status.
-    let mut stated: Option<(&str, &str, &str)> = None;
-    let pointed = verdict
-        .state_pointer
-        .as_deref()
-        .zip(verdict.state_quote.as_deref());
+    let mut stated: Option<StatusChange<'_>> = None;
     if kind == Some("meeting") {
         meeting_status(reading, given, verdict, &mut edit, &mut stated);
     } else if let Some(state) = verdict.state.as_deref() {
@@ -279,9 +269,11 @@ fn record_edit(
             edit.status = kind
                 .and_then(|kind| status_of(kind, state))
                 .map(str::to_owned);
-            if let Some((pointer, quote)) = pointed {
-                stated = Some((pointer, quote, state));
-            }
+            stated = verdict.pointed().map(|(pointer, quote)| StatusChange {
+                pointer,
+                quote,
+                state,
+            });
         }
     }
     let mut quotes: Vec<(&str, &str)> = verdict
@@ -290,7 +282,12 @@ fn record_edit(
         .filter(|evidence| evidence.bears != "none")
         .map(|evidence| (evidence.pointer.as_str(), evidence.quote.as_str()))
         .collect();
-    if let Some((pointer, quote, state)) = stated {
+    if let Some(StatusChange {
+        pointer,
+        quote,
+        state,
+    }) = stated
+    {
         quotes.push((pointer, quote));
         edit.changes
             .push(change_line(reading.day(pointer), state, quote, pointer));
@@ -345,7 +342,7 @@ fn meeting_status<'v>(
     given: &Given<'_>,
     verdict: &'v RecordVerdict,
     edit: &mut Edit,
-    stated: &mut Option<(&'v str, &'v str, &'v str)>,
+    stated: &mut Option<StatusChange<'v>>,
 ) {
     let record = given.record;
     let earlier_only = given.candidate()
@@ -362,17 +359,15 @@ fn meeting_status<'v>(
         return;
     }
     let present = record.status.as_deref();
-    let pointed = verdict
-        .state_pointer
-        .as_deref()
-        .zip(verdict.state_quote.as_deref());
-    let cites = record
-        .first_source
-        .iter()
-        .map(|quote| quote.pointer.as_str())
-        .chain(record.quotes.iter().map(|quote| quote.pointer.as_str()))
-        .chain(record.other_quotes.iter().map(String::as_str));
-    let own_notes = cites.into_iter().any(|pointer| reading.generated(pointer))
+    let pointed = verdict.pointed();
+    let said = |state: &'v str| {
+        pointed.map(|(pointer, quote)| StatusChange {
+            pointer,
+            quote,
+            state,
+        })
+    };
+    let own_notes = cites(record).any(|pointer| reading.generated(pointer))
         || given.found_by.iter().any(|found| {
             matches!(found, FoundBy::Series { message, meeting: Meeting::Own, .. } if reading.generated(message))
         });
@@ -381,28 +376,18 @@ fn meeting_status<'v>(
         .as_deref()
         .and_then(|day| day.parse::<NaiveDate>().ok())
         .is_some_and(|day| day < reading.today);
-    let (status, line, passed_line): (&str, Option<(&'v str, &'v str, &'v str)>, bool) =
+    let (status, line, passed_line): (&str, Option<StatusChange<'v>>, bool) =
         match verdict.state.as_deref() {
-            Some("cancelled") if pointed.is_some() => (
-                "cancelled",
-                pointed.map(|(pointer, quote)| (pointer, quote, "cancelled")),
-                false,
-            ),
+            Some("cancelled") if pointed.is_some() => ("cancelled", said("cancelled"), false),
             _ if own_notes && present != Some("cancelled") => (
                 "held",
-                pointed
-                    .filter(|_| verdict.state.as_deref() == Some("held"))
-                    .map(|(pointer, quote)| (pointer, quote, "held")),
+                said("held").filter(|_| verdict.state.as_deref() == Some("held")),
                 false,
             ),
             _ if passed && matches!(present, None | Some("scheduled" | "open")) => {
                 ("unconfirmed", None, true)
             }
-            Some(state @ ("scheduled" | "unconfirmed")) => (
-                state,
-                pointed.map(|(pointer, quote)| (pointer, quote, state)),
-                false,
-            ),
+            Some(state @ ("scheduled" | "unconfirmed")) => (state, said(state), false),
             _ => return,
         };
     if present != Some(status) {
@@ -617,11 +602,6 @@ fn strings(items: &[String]) -> Value {
     Value::Array(items.iter().cloned().map(Value::String).collect())
 }
 
-/// `text` as one line: each run of whitespace one space.
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// `text` as it fits in a table cell: one line, with no `|`.
 fn cell_text(text: &str) -> String {
     one_line(&text.replace('|', "/"))
@@ -736,7 +716,6 @@ fn block(front: &[String], name: &str) -> Option<std::ops::Range<usize>> {
                 || line.is_empty())
         })
         .map_or(front.len(), |(index, _)| index);
-    // Trailing blank lines belong to no field.
     let mut end = end;
     while end > start + 1 && front.get(end - 1).is_some_and(String::is_empty) {
         end -= 1;
@@ -815,11 +794,10 @@ fn append_quotes(front: &mut Vec<String>, quotes: &[TieredQuote]) -> Result<()> 
             let at = range.end;
             front.splice(at..at, quote_items(&fresh, indent));
         }
-        // A list written inline is written again as a block, with the new quotes after.
-        Some(range) => {
+        Some(inline) => {
             let mut all = listed;
             all.extend(fresh);
-            front.splice(range, quote_block(&all, 2));
+            front.splice(inline, quote_block(&all, 2));
         }
         None => front.extend(quote_block(&fresh, 2)),
     }
@@ -844,9 +822,8 @@ pub fn apply(raw: &str, edit: &Edit) -> Result<String> {
     }
     for (name, value) in &edit.fields {
         let lines = field_lines(name, value);
-        let current =
-            block(&front, name).and_then(|range| front.get(range).map(<[String]>::to_vec));
-        if current.as_deref() != Some(lines.as_slice()) {
+        let same = block(&front, name).and_then(|range| front.get(range)) == Some(lines.as_slice());
+        if !same {
             set_field(&mut front, name, lines);
         }
     }
@@ -867,16 +844,23 @@ pub fn apply(raw: &str, edit: &Edit) -> Result<String> {
     Ok(format!("---\n{front_text}{new_body}"))
 }
 
+/// What a row of a meeting record's body is given: an outcome, or a link to the record a row
+/// minted.
+enum RowChange<'e> {
+    Outcome(&'e RowWrite),
+    Link(&'e str),
+}
+
 /// The body with the edit's rows, row links, lines and `## Changes` lines written in.
 fn edit_body(body: &str, edit: &Edit) -> Result<String> {
     let mut lines: Vec<String> = body.lines().map(str::to_owned).collect();
     let mut changed = false;
     if !edit.rows.is_empty() || !edit.row_links.is_empty() {
         let rows = row_lines(body)?;
-        let mut writes: Vec<(usize, RowKind, Result<&RowWrite, &str>)> = Vec::new();
+        let mut writes: Vec<(usize, RowKind, RowChange<'_>)> = Vec::new();
         for write in &edit.rows {
             if let Some(row) = rows.iter().find(|row| row.id == write.id) {
-                writes.push((row.line, row.kind, Ok(write)));
+                writes.push((row.line, row.kind, RowChange::Outcome(write)));
             }
         }
         for (id, wikilink) in &edit.row_links {
@@ -884,15 +868,14 @@ fn edit_body(body: &str, edit: &Edit) -> Result<String> {
                 .iter()
                 .find(|row| row.id == *id && row.kind == RowKind::Table)
             {
-                writes.push((row.line, row.kind, Err(wikilink.as_str())));
+                writes.push((row.line, row.kind, RowChange::Link(wikilink)));
             }
         }
-        // From the bottom up, so a line inserted under a row moves no row above it.
         writes.sort_by_key(|write| std::cmp::Reverse(write.0));
         for (at, kind, write) in writes {
             changed |= match write {
-                Ok(write) => write_outcome(&mut lines, at, kind, write),
-                Err(wikilink) => {
+                RowChange::Outcome(write) => write_outcome(&mut lines, at, kind, write),
+                RowChange::Link(wikilink) => {
                     let held = lines.get(at).is_some_and(|row| row.contains(wikilink));
                     !held && end_cell(&mut lines, at, &format!(" {wikilink}"))
                 }
@@ -1108,7 +1091,6 @@ pub fn link_puts(
         .iter()
         .map(|file| format!("- [[{}]] — {}", stem(&file.path), file.title))
         .collect();
-    // An existing page takes the lines it lacks; a new one links them, and `index.md` links it.
     let appended = |text: &str, sha256: &str, path: &str, lines: &[String]| {
         let content = append_lines(text, lines);
         (content != text).then(|| RecordFile {
