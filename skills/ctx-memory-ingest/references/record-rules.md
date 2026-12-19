@@ -63,13 +63,14 @@ Before writing or judging a metric, follow
   never a name: in an answer, an entry's `author_kind` (`bot` or `agent`) decides, and an
   entry without one is neither; in text, the line's first slot decides, the kind ctx writes
   right after the time (`[ts] (bot) name`, or `- time (bot) name in label` in a delta). A
-  sign or `[bot]` anywhere else, in a name or a label, counts for nothing. A line with no
-  slot, in an older window's `rendered.md` or `delta.md`, tells nothing: use the answer's
-  `author_kind`, or in `records.jsonl` a `raw` with a Slack `bot_id`, the `subtype`
-  `bot_message` or the user `USLACKBOT`, or GitHub's `author_type` or `actor_type` `Bot`, or
-  a GitHub login ending in `[bot]`. A message that says an agent wrote it is an agent's too.
-  It names a person as owner only when that person's own message undertakes or decides, with
-  two exceptions:
+  sign or `[bot]` anywhere else, in a name or a label, counts for nothing. Where an answer's
+  `author_kind` and a file's slot disagree (after `agent_logins` changes, for one), the
+  answer's `author_kind` wins. A line with no slot, in an older window's `rendered.md` or
+  `delta.md`, tells nothing: use the answer's `author_kind`, or in `records.jsonl` a `raw`
+  with a Slack `bot_id`, the `subtype` `bot_message` or the user `USLACKBOT`, or GitHub's
+  `author_type` or `actor_type` `Bot`, or a GitHub login ending in `[bot]`. A message that
+  says an agent wrote it is an agent's too. It names a person as owner only when that
+  person's own message undertakes or decides, with two exceptions:
   a meeting action row that names a person, and a formal GitHub review request or assignment
   naming the person asked. Agent-authored text stays tier 3 in both exceptions. A bot's
   "we'll link it when it merges" is not a person's commitment. It needs an open item only

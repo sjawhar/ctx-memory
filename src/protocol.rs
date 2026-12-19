@@ -38,7 +38,8 @@ use crate::marker;
 /// - 5: the answers of `ctx pending`, `ctx delta` and `ctx open` name `author_kind` on each
 ///   message an agent or a bot wrote, so an entry without it is neither, and every author line
 ///   their text and `ctx resolve` print writes the author's kind in a slot before the name; the
-///   ingest runner starts no session against a server older than [`AUTHOR_KIND_SINCE`].
+///   ingest runner, whose `ctx` speaks the protocol of its own release, starts no session
+///   against a server of another protocol, an older one among them.
 pub const VERSION: u32 = 5;
 
 /// The header in which a request names its deadline: the milliseconds its client will still
@@ -78,13 +79,6 @@ pub const NAMED_SINCE: u32 = 4;
 /// an argument it does not know, as it refuses `--named`, so a client sends `open --kind` only to
 /// a server of this protocol or later.
 pub const OPEN_KIND_SINCE: u32 = 4;
-
-/// The oldest server protocol whose answers name `author_kind` on each message an agent or a bot
-/// wrote, and write each author's kind in a slot before the name in their text. The ingest skills
-/// read an entry without `author_kind` as neither an agent's nor a bot's, which only such a server
-/// makes true, so the ingest runner (`runner/run-cycle.sh`) starts no session against an older
-/// one.
-pub const AUTHOR_KIND_SINCE: u32 = 5;
 
 /// The `expect_sha256` of a writer that found no record at the path: the put creates it, and is
 /// stale if a record is there.
