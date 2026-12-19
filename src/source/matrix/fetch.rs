@@ -22,7 +22,7 @@ use crate::api::matrix::MatrixClient;
 use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::{
-    emit_stream, emit_stream_with_stop, latest_believable, token_cursor, FetchRequest, Message, Op,
+    emit_stream, emit_stream_with_stop, latest_believable, token_cursor, FetchRequest, Message,
     TokenCursor, Warning, CLOCK_SKEW_MARGIN, PROTOCOL_VERSION,
 };
 
@@ -187,7 +187,7 @@ fn hello(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: scheme.to_owned(),
-        ops: vec![Op::Fetch, Op::Resolve],
+        ops: super::OPS.to_vec(),
         verbatim: true,
         streams: planned.to_vec(),
         unlisted: false,

@@ -382,7 +382,7 @@ record)
  status=$(printf '%s\n' "$text" | jq -Rsr 'split("\n")|map(select(startswith("status: ")))|first|sub("status: ";"")')
  kind=$(printf '%s\n' "$text" | jq -Rsr 'split("\n")|map(select(startswith("type: ")))|first|sub("type: ";"")')
  pointer=$(printf '%s\n' "$text" | jq -Rsr 'split("\n")|map(select(startswith("source: ")))|first|sub("source: ";"")')
- cites=$(printf '%s\n' "$text" | grep -oE '(echo|github):[A-Za-z0-9._/@#-]*' | jq -Rsc 'split("\n")|map(select(length>0))|unique')
+ cites=$(printf '%s\n' "$text" | grep -oE '(echo|github|gmail):[A-Za-z0-9._/@#-]*' | jq -Rsc 'split("\n")|map(select(length>0))|unique')
  jq -nc --arg status "$status" --arg kind "$kind" --arg pointer "$pointer" --argjson cites "$cites" '{data:{frontmatter:{type:$kind,status:$status,source:$pointer},cites:$cites}}' ;;
 resolve)
  shift
@@ -396,6 +396,7 @@ resolve)
   *C0EXAMPLE03*) jq -nc '{data:{results:[{text:"Later",records:[{pointer:"echo:C0EXAMPLE03/later",ts:"2026-11-27T04:00:00Z"}]}]}}'; exit 0 ;;
  esac
  exec env -u CTX_SERVER -u CTX_SERVER_AUDIENCE -u CTX_MEMORY -u CTX_MEMORY_REMOTE \
+  -u CTX_SECRET_GOOGLE -u CTX_CREDENTIAL_GOOGLE -u CTX_CREDENTIAL_GOOGLE_FILE \
   CTX_DATA_DIR="$TEST_ROOT/resolve-data" CTX_STATE_DIR="$TEST_ROOT/resolve-state" \
   CTX_GITHUB_API=http://127.0.0.1:9 \
   "$TEST_CTX_BIN" --memory "$TEST_ROOT/resolve-tree" resolve "$@" ;;
@@ -1108,6 +1109,116 @@ exec /usr/bin/jq "$@"
         ensure!(
             !rig.root.join("runs").exists() && !rig.root.join("server-8182").exists(),
             "run W started: {stderr}"
+        );
+        Ok(())
+    }
+
+    /// A control thread the share does not hold, whose source cannot read it live either, is a
+    /// source the trial cannot read, not one with no eligible messages: its resolve answers with no
+    /// message and a source error, and no dropped count. The trial names it and stops before run
+    /// W, though every pointer the record cites was read.
+    #[test]
+    fn thread_trial_stops_on_a_control_thread_the_share_does_not_hold() -> Result<()> {
+        let rig = Rig::new()?;
+        rule_github(&rig, true)?;
+        let unheld = "github:example-org/tasks#404";
+        std::fs::write(
+            rig.root.join("record-keys"),
+            format!("decisions/other.md {COMMIT}\ndecisions/other.md {unheld}\n"),
+        )?;
+        let out = rig.run(false, false)?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(!out.status.success(), "{stderr}");
+        ensure!(
+            stderr.contains(&format!("decisions/other.md cites thread {unheld}\n")),
+            "{stderr}"
+        );
+        ensure!(
+            !stdout.contains(&format!("control thread {unheld} ")),
+            "{stdout}"
+        );
+        ensure!(
+            !rig.root.join("runs").exists() && !rig.root.join("server-8182").exists(),
+            "run W started: {stderr}"
+        );
+        Ok(())
+    }
+
+    /// A mail thread of GitHub's notification mail, under a Gmail source that judges it by the
+    /// eligibility rule, and the one mail of it [`rule_gmail`]'s record cites.
+    const MAIL_THREAD: &str = "gmail:thread/1111111111111111";
+    const MAIL: &str = "gmail:cccccccccccccccc";
+
+    /// Turns on the rig's resolve tree's Gmail notification rule, stores two bot mails of
+    /// [`MAIL_THREAD`] that name nobody, so the rule drops both, and has decisions/other.md cite
+    /// one of them and the thread.
+    fn rule_gmail(rig: &Rig) -> Result<()> {
+        std::fs::write(
+            rig.root.join("resolve-tree/ctx.toml"),
+            "version = 1\nid = \"trial-resolve\"\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\n\
+             scheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n[[sources]]\nid = \"github\"\n\
+             kind = \"github\"\nperson_login = \"example-person\"\n[[sources]]\nid = \"mail\"\n\
+             kind = \"gmail\"\ngithub_notification_rule = \"eligible-only\"\n",
+        )?;
+        let window = rig.root.join("resolve-data/windows/20261127T010000Z-0000");
+        std::fs::create_dir_all(&window)?;
+        std::fs::write(
+            window.join("manifest.json"),
+            r#"{"version":1,"window":"20261127T010000Z-0000","generated_at":"2026-11-27T01:00:00Z","window_end":"2026-11-27T01:00:00Z","sources":{},"warnings":[],"exit_status":"ok"}"#,
+        )?;
+        std::fs::write(window.join("rendered.md"), "# Trial sources\n")?;
+        let mail = |pointer: &str, minute: u32| {
+            let id = pointer.trim_start_matches("gmail:");
+            json!({"source":"mail","record":{"pointer":pointer,"stream":"inbox",
+                "ts":format!("2026-11-26T00:{minute:02}:00Z"),"label":"gmail",
+                "author":"notifications@github.com","thread":MAIL_THREAD,
+                "title":"Re: [example-org/tools] A crash on start (Issue #12)",
+                "text":"Lint passed.","raw":{"id":id,"threadId":"1111111111111111",
+                "payload":{"headers":[{"name":"X-GitHub-Reason","value":"mention"},
+                {"name":"X-GitHub-Sender","value":"example-reviewer[bot]"}]}}}})
+        };
+        std::fs::write(
+            window.join("records.jsonl"),
+            format!("{}\n{}\n", mail(MAIL, 0), mail("gmail:dddddddddddddddd", 1)),
+        )?;
+        std::fs::write(
+            rig.root.join("base/decisions/other.md"),
+            format!(
+                "---\ntype: question\nstatus: open\nsource: echo:C0EXAMPLE01/old\n---\n# Record\n\n\
+                 Settled in {MAIL}\n"
+            ),
+        )?;
+        git(&rig.root.join("base"), &["commit", "-qam", "cite a mail"])?;
+        std::fs::write(
+            rig.root.join("record-keys"),
+            format!("decisions/other.md {MAIL_THREAD}\n"),
+        )?;
+        Ok(())
+    }
+
+    /// A control thread of GitHub's notification mail whose stored mails the rule drops all is
+    /// still asked of Gmail, which resolves live; with no Google credential, as a server may run,
+    /// that call fails. The thread still answers with none of its mails and their number, so the
+    /// trial prints `thread-trial: control thread <key> of <record> has no eligible messages` and
+    /// goes on, as it does for a commit's thread.
+    #[test]
+    fn thread_trial_goes_on_past_a_mail_control_thread_whose_live_read_fails() -> Result<()> {
+        let rig = Rig::new()?;
+        rule_gmail(&rig)?;
+        let out = rig.run(false, false)?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(out.status.success(), "{stderr}");
+        let line = format!(
+            "thread-trial: control thread {MAIL_THREAD} of decisions/other.md has no eligible messages\n"
+        );
+        ensure!(stdout.contains(&line), "no line {line:?}: {stdout}{stderr}");
+        ensure!(
+            rig.root
+                .join("resolve-state/trial-resolve/sources/mail")
+                .is_dir(),
+            "the Gmail source was not asked live: {stderr}"
         );
         Ok(())
     }

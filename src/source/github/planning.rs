@@ -11,9 +11,7 @@ use anyhow::{Context as _, Result};
 
 use crate::api::github::Repo;
 use crate::exclude::Exclusion;
-use crate::source::{
-    content_net, emit_stream, emit_stream_with_stop, Op, Warning, PROTOCOL_VERSION,
-};
+use crate::source::{content_net, emit_stream, emit_stream_with_stop, Warning, PROTOCOL_VERSION};
 
 use super::collect::{self, Governor, Reader};
 use super::cursor_state::State;
@@ -353,7 +351,7 @@ fn hello_declaring(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch],
+        ops: super::OPS.to_vec(),
         verbatim: true,
         unlisted: any_throttled && declared.is_empty(),
         streams: declared,

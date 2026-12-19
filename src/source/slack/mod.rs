@@ -23,12 +23,15 @@ use serde_json::Value;
 use crate::api::slack::SlackClient;
 
 use super::content_net::{ContentNet, NetLists};
-use super::{Message, Request, Source};
+use super::{Message, Op, Request, Source};
 use auth::{fetch_authenticator, load_credential};
 use fetch::{emit_resolve_hello, resolve_with_api, run_fetch};
 
 pub use records::record_from_message;
 pub use serve::{slack_schemes, Mentions, Spelled, SpelledMessage};
+
+/// The operations this source's hello declares, for a fetch and a resolve alike.
+pub(super) const OPS: &[Op] = &[Op::Fetch, Op::Resolve];
 
 const DEFAULT_THREAD_POLL_DAYS: u32 = 30;
 

@@ -23,6 +23,9 @@ pub(super) struct ResolvedText {
     pub(super) source_error: Option<String>,
     pub(super) omitted_messages: Option<NonZeroUsize>,
     pub(super) dropped_messages: Option<NonZeroUsize>,
+    /// Why the live read of a thread whose stored messages the rule drops all failed: the answer
+    /// is still the stored thread's.
+    pub(super) live_error: Option<String>,
 }
 
 /// What every lookup reads: the run's context, the local store, the configured schemes, and
@@ -107,10 +110,10 @@ fn is_builtin_source(source: &SourceConfig) -> bool {
     )
 }
 
-/// Whether `source` may answer a pointer live. The built-in GitHub, Drive and Calendar sources
-/// only fetch: their hello declares no resolve, so asking one of them live can only fail.
+/// Whether `source` may answer a pointer live: a built-in source when its hello declares
+/// resolve ([`source::builtin_ops`]), and any other source, whose hello is read only when it runs.
 fn resolves_live(source: &SourceConfig) -> bool {
-    !matches!(source.kind.as_str(), "github" | "drive" | "calendar")
+    source::builtin_ops(&source.kind).is_none_or(|ops| ops.contains(&source::Op::Resolve))
 }
 
 fn source_for_scheme<'a>(context: &'a Context, scheme: &str) -> Result<Option<&'a SourceConfig>> {
@@ -183,9 +186,9 @@ pub(super) fn resolve_with_live(
         && source.is_some_and(|source| !is_builtin_source(source))
         && source_verbatim.is_none();
     // A thread the store holds, whose messages the rule drops all, is answered from the store
-    // when its source cannot resolve live: asking GitHub's, Drive's or Calendar's would report a
-    // source failure for a thread the store holds. A source that resolves live, such as Gmail's,
-    // is still asked, since it may hold messages of the thread the store does not hold yet.
+    // when its source cannot resolve live, as GitHub's cannot: asking it would report a source
+    // failure for a thread the store holds. A source that resolves live, such as Gmail's, is
+    // still asked, since it may hold messages of the thread the store does not hold yet.
     if (text.is_some() && !needs_verbatim_hello && !force_live)
         || !live
         || (dropped_messages.is_some() && !source.is_some_and(resolves_live))
@@ -197,6 +200,7 @@ pub(super) fn resolve_with_live(
             source_error: None,
             omitted_messages,
             dropped_messages,
+            live_error: None,
         });
     }
     let Some(source) = source else {
@@ -207,19 +211,26 @@ pub(super) fn resolve_with_live(
             source_error: None,
             omitted_messages: None,
             dropped_messages: None,
+            live_error: None,
         });
     };
-    let outcome = resolve_from_source(context, source, &pointer.scheme, pointer, schemes)?;
-    if let Some(error) = outcome.error.as_deref() {
-        return Ok(ResolvedText {
-            text: None,
-            records: Vec::new(),
-            verbatim: source_verbatim.unwrap_or(default_verbatim),
-            source_error: Some(format!("source {} resolve failed: {error}", source.id)),
-            omitted_messages: None,
-            dropped_messages: None,
-        });
-    }
+    let stored = dropped_messages.is_some();
+    let outcome = match live_outcome(context, source, pointer, schemes, stored)? {
+        Ok(outcome) => outcome,
+        // A thread the store holds, whose messages the rule drops all, answers from the store
+        // when the live read fails: that read was an extra one of a thread the store answers.
+        Err(error) => {
+            return Ok(ResolvedText {
+                text: None,
+                records: Vec::new(),
+                verbatim: source_verbatim.unwrap_or(default_verbatim),
+                source_error: (!stored).then(|| error.clone()),
+                omitted_messages: None,
+                dropped_messages,
+                live_error: stored.then_some(error),
+            });
+        }
+    };
     let verbatim = outcome.verbatim.unwrap_or(default_verbatim);
     // A read keeps its evidence on this machine: the shared data directory has one writer, the
     // fetch job, and a rebuild of this machine's index replays what is kept here.
@@ -237,7 +248,29 @@ pub(super) fn resolve_with_live(
         source_error: None,
         omitted_messages,
         dropped_messages,
+        live_error: None,
     })
+}
+
+/// The source's live answer for `pointer`, or why it failed, as `source <id> resolve failed: …`.
+/// A source that cannot start is such a failure when `tolerated`, and an error otherwise.
+fn live_outcome(
+    context: &Context,
+    source: &SourceConfig,
+    pointer: &Pointer,
+    schemes: &Schemes,
+    tolerated: bool,
+) -> Result<std::result::Result<crate::source::SourceOutcome, String>> {
+    let failed =
+        |error: &dyn std::fmt::Display| format!("source {} resolve failed: {error}", source.id);
+    match resolve_from_source(context, source, &pointer.scheme, pointer, schemes) {
+        Ok(outcome) => Ok(match outcome.error.as_deref() {
+            Some(error) => Err(failed(&error)),
+            None => Ok(outcome),
+        }),
+        Err(error) if tolerated => Ok(Err(failed(&format!("{error:#}")))),
+        Err(error) => Err(error),
+    }
 }
 
 fn resolve_from_source(
@@ -382,4 +415,79 @@ pub(super) fn local_records(
         omitted: None,
         dropped: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::{anyhow, bail, Result};
+
+    use super::resolves_live;
+    use crate::config::SourceConfig;
+    use crate::source::{self, Message, Op, Request, ResolveRequest, SourceRef, PROTOCOL_VERSION};
+
+    fn spec(kind: &str, settings: &str) -> Result<SourceConfig> {
+        Ok(SourceConfig {
+            id: kind.to_owned(),
+            kind: kind.to_owned(),
+            scheme: None,
+            discover_field: None,
+            timeout_secs: None,
+            settings: toml::from_str(settings)?,
+        })
+    }
+
+    /// The operations `spec`'s source declares in the hello of a resolve: the resolve, of no
+    /// pointer, runs until its first message, which is the hello, and stops there.
+    fn resolve_hello_ops(spec: &SourceConfig) -> Result<Vec<Op>> {
+        let scheme = source::scheme(spec)?;
+        let request = Request::Resolve(ResolveRequest {
+            protocol: PROTOCOL_VERSION,
+            source: SourceRef {
+                id: spec.id.clone(),
+                kind: spec.kind.clone(),
+                scheme: scheme.clone(),
+            },
+            config: source::config_json(spec)?,
+            pointers: Vec::new(),
+            state_dir: std::env::temp_dir(),
+        });
+        let mut declared = None;
+        let run = source::open(spec, &scheme)?.run(&request, &mut |message| {
+            if let Message::Hello { ops, .. } = message {
+                declared = Some(ops);
+            }
+            bail!("stop after the first message")
+        });
+        declared.ok_or_else(|| anyhow!("{} sent no hello: {run:?}", spec.kind))
+    }
+
+    /// Each built-in source is asked live exactly when the hello of its resolve declares
+    /// resolve, and `builtin_ops` gives that hello's declaration; a source that is not built in
+    /// is asked, as its hello is read only when it runs.
+    #[test]
+    fn resolves_live_follows_each_built_in_sources_resolve_hello() -> Result<()> {
+        for (kind, settings) in [
+            ("github", ""),
+            ("gmail", ""),
+            ("slack", "workspace = \"example\"\n"),
+            ("matrix", "homeserver = \"https://matrix.example.org\"\n"),
+            ("drive", ""),
+            ("calendar", "calendars = [\"primary\"]\n"),
+        ] {
+            let spec = spec(kind, settings)?;
+            let declared = resolve_hello_ops(&spec)?;
+            assert_eq!(
+                source::builtin_ops(kind),
+                Some(declared.as_slice()),
+                "{kind}"
+            );
+            assert_eq!(
+                resolves_live(&spec),
+                declared.contains(&Op::Resolve),
+                "{kind}"
+            );
+        }
+        assert!(resolves_live(&spec("example-source", "")?));
+        Ok(())
+    }
 }

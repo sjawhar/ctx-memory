@@ -247,9 +247,12 @@ reads anywhere in its text (`ctx record show --json`'s `data.cites`). Each one i
 share through server A before the control starts (`ctx resolve <pointer>` must return its stored
 text), and every one the share does not hold stops the trial there, each named. Each thread the
 record cites is read as the eligibility rule keeps it (`ctx resolve --thread`): a thread whose
-stored messages the rule drops all, as it drops every commit, has no message to settle the
-record with, and the trial prints `thread-trial: control thread <key> of <record> has no
-eligible messages` and goes on. The control gets real window directories with files linked to
+stored messages the rule drops all, as it drops every commit, answers with none of them and their
+number (`dropped_messages`), even when its source's live read fails, as Gmail's does with no Google
+credential. It has no message to settle the record with, and the trial prints `thread-trial:
+control thread <key> of <record> has no eligible messages` and goes on. A thread the share does
+not hold, whose source cannot read it either, answers with a source error and no such number, and
+the trial names it and stops. The control gets real window directories with files linked to
 the source data, no marker, and windows containing eligible messages newer than each control
 record's newest cited message or a mapped settling pointer. Unknown source times or an empty
 selected population are errors. The S1 runner runs until no window waits. If two consecutive

@@ -421,12 +421,14 @@ fn resolve_thread_names_the_messages_the_rule_drops_without_asking_the_source() 
 
 /// GitHub's notification mail, the other scheme the rule judges: a mail thread the store holds
 /// whose mails the rule drops all counts them as dropped. Gmail's source resolves live, so
-/// `ctx resolve --thread` still asks it, for mail of the thread the store does not hold yet:
-/// the source gets its state directory, and with no Google credential here it fails. Control:
-/// `ctx thread` alone asks no source. The Google credential's variables are removed, so the
-/// test never reaches Gmail.
+/// `ctx resolve --thread` still asks it, for mail of the thread the store does not hold yet: the
+/// source gets its state directory. With no Google credential, as a server may run, that live
+/// call fails, and the answer is still the stored thread's: no message, the dropped count, the
+/// failure as `live_error` and not as the answer's error, and exit 0. Control: `ctx thread` alone
+/// asks no source. The Google credential's variables are removed, so the test never reaches
+/// Gmail.
 #[test]
-fn a_mail_thread_the_rule_drops_all_is_counted_and_still_asked_of_gmail() -> Result<()> {
+fn a_mail_thread_the_rule_drops_all_is_asked_of_gmail_and_answered_from_the_store() -> Result<()> {
     let fixture = mail_window()?;
     let own = |value: &Value, field: &str| {
         value.pointer(field).and_then(Value::as_str) == Some(OWN_THREAD)
@@ -457,14 +459,40 @@ fn a_mail_thread_the_rule_drops_all_is_counted_and_still_asked_of_gmail() -> Res
         .env_remove("CTX_CREDENTIAL_GOOGLE")
         .env_remove("CTX_CREDENTIAL_GOOGLE_FILE")
         .output()?;
-    let answer: Value = serde_json::from_slice(&asked.stdout)?;
-    assert_eq!(asked.status.code(), Some(1), "{asked:?}");
+    assert_eq!(asked.status.code(), Some(0), "{asked:?}");
+    let mut result = data_of(&asked)?
+        .pointer("/results/0")
+        .cloned()
+        .context("one result")?;
+    let live_error = result
+        .as_object_mut()
+        .and_then(|result| result.remove("live_error"))
+        .unwrap_or_default();
     assert!(
-        answer
-            .pointer("/data/results/0/error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.starts_with("source mail resolve failed")),
-        "{answer}"
+        live_error.as_str().is_some_and(
+            |error| error.starts_with("source mail resolve failed: no credential named google")
+        ),
+        "{live_error}"
+    );
+    assert_eq!(
+        result,
+        json!({"input": MAIL_THREAD, "pointer": MAIL_THREAD, "text": null, "records": [],
+            "error": null, "dropped_messages": 2})
+    );
+    let printed = fixture
+        .ctx_command()
+        .args(["resolve", "--thread", MAIL_THREAD])
+        .env_remove("CTX_SECRET_GOOGLE")
+        .env_remove("CTX_CREDENTIAL_GOOGLE")
+        .env_remove("CTX_CREDENTIAL_GOOGLE_FILE")
+        .output()?;
+    assert!(printed.status.success(), "{printed:?}");
+    let printed = String::from_utf8(printed.stdout)?;
+    assert!(
+        printed.starts_with(&format!(
+            "{MAIL_THREAD}\n  (stored messages of this thread: 2, all of which the eligibility rule drops)\n  (asking the source live failed: source mail resolve failed: no credential named google"
+        )),
+        "{printed}"
     );
     assert!(asked_mail.is_dir(), "the Gmail source was not asked");
     Ok(())

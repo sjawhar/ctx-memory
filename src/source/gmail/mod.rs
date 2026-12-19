@@ -29,7 +29,7 @@ use serde_json::Value;
 use crate::config::SourceConfig;
 
 use super::content_net::{ContentNet, NetLists};
-use super::{Message, Request, Source};
+use super::{Message, Op, Request, Source};
 use fetch::{
     emit_fetch_hello, emit_resolve_hello, fetch_with_api, resolve_with_api, GoogleGmailApi,
     Withheld,
@@ -38,6 +38,9 @@ use lists::ExcludedLists;
 pub(super) use lists::EXCLUDE_LIST_IDS_ENV;
 
 pub use render::record_from_message;
+
+/// The operations this source's hello declares, for a fetch and a resolve alike.
+pub(super) const OPS: &[Op] = &[Op::Fetch, Op::Resolve];
 
 /// The mailbox is one stream; Gmail has no per-label cursors.
 const STREAM: &str = "me";

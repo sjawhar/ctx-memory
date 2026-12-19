@@ -38,9 +38,13 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::content_net::{ContentNet, NetLists};
-use super::{Message, Request, Source};
+use super::{Message, Op, Request, Source};
 use api::GoogleDriveApi;
 use fetch::{emit_fetch_hello, emit_resolve_hello, fetch_with_api};
+
+/// The operations this source's hello declares, for a fetch and a resolve alike: it fetches,
+/// and resolves nothing live.
+pub(super) const OPS: &[Op] = &[Op::Fetch];
 
 /// Where Meet files a folder per meeting, holding that meeting's notes and transcript.
 const DEFAULT_MEET_FOLDER: &str = "Google Meet";

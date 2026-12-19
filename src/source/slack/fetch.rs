@@ -16,7 +16,7 @@ use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::content_net;
 use crate::source::{
-    slice_end, window_start, FetchRequest, Message, Op, ResolveRequest, StreamStatus, Warning,
+    slice_end, window_start, FetchRequest, Message, ResolveRequest, StreamStatus, Warning,
     MAX_SLICE_DAYS, PROTOCOL_VERSION,
 };
 
@@ -209,7 +209,7 @@ pub(super) fn fetch_pipeline<C: SlackApi + ?Sized>(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch, Op::Resolve],
+        ops: super::OPS.to_vec(),
         verbatim: true,
         streams: streams.clone(),
         unlisted: false,
@@ -227,7 +227,7 @@ pub(super) fn emit_resolve_hello(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch, Op::Resolve],
+        ops: super::OPS.to_vec(),
         verbatim: true,
         streams: Vec::new(),
         unlisted: false,
