@@ -129,20 +129,31 @@ pub fn run(arguments: &ExtractArgs, sink: &mut Sink<'_>) -> Result<Outcome> {
 struct Rules {
     text: String,
     ingest_notes: Option<String>,
+    /// The rules page's `ingest_notes` setting, when it names no record the server can read.
+    invalid_notes: Option<String>,
     schemas: Vec<(String, String)>,
     extract: Value,
     extract_error: Option<String>,
 }
 
 impl Rules {
-    /// The rules answer, with the text of the ingest notes record the rules page names. A
-    /// setting the server reports as invalid gives no notes, as it stops no other ingest.
+    /// The rules answer, with the text of the ingest notes record the rules page names. A rules
+    /// page with no `ingest_notes` setting gives no notes; a setting that names no record the
+    /// server can read is kept in `invalid_notes`, which holds every thread of the run.
     fn read(client: &Client) -> Result<Self> {
         let data = command_data(client, &["--json", "rules"])?;
         let text_of = |name: &str| data.get(name).and_then(Value::as_str).map(str::to_owned);
-        let ingest_notes = match (text_of("ingest_notes"), text_of("ingest_notes_status")) {
-            (Some(path), Some(status)) if status == "valid" => read_page(client, &path)?.text,
-            _ => None,
+        let (ingest_notes, invalid_notes) = match text_of("ingest_notes") {
+            None => (None, None),
+            Some(path) => {
+                let valid = text_of("ingest_notes_status").as_deref() == Some("valid");
+                match valid.then(|| read_page(client, &path)).transpose()? {
+                    Some(Page {
+                        text: Some(text), ..
+                    }) => (Some(text), None),
+                    _ => (None, Some(path)),
+                }
+            }
         };
         let schemas = data
             .get("schemas")
@@ -159,6 +170,7 @@ impl Rules {
         Ok(Self {
             text: text_of("text").unwrap_or_default(),
             ingest_notes,
+            invalid_notes,
             schemas,
             extract: data.get("extract").cloned().unwrap_or(Value::Null),
             extract_error: text_of("extract_error"),
@@ -413,6 +425,12 @@ impl Extraction<'_> {
         if let Some(error) = &self.rules.extract_error {
             return Ok(Ending::Held(format!(
                 "extract.toml does not parse: {error}"
+            )));
+        }
+        if let Some(setting) = &self.rules.invalid_notes {
+            return Ok(Ending::Held(format!(
+                "the rules page's ingest_notes setting, {setting}, names no record the server can \
+                 read, so no thread is extracted until it does"
             )));
         }
         let config = match Config::from_json(&self.rules.extract) {

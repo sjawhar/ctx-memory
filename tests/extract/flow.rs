@@ -427,6 +427,89 @@ fn the_ingest_notes_the_rules_page_names_reach_the_model_and_the_version() -> Re
     Ok(())
 }
 
+/// An `ingest_notes` setting that names no record the server can read holds every thread of
+/// the run: no request to the model, no write, no entry, and a held line naming the setting.
+/// A rules page with no `ingest_notes` setting runs, with no notes in the prompt. Control: a
+/// build that proceeds without the notes when the setting is invalid makes a request.
+#[test]
+fn an_invalid_ingest_notes_setting_holds_every_thread_and_no_setting_runs_without_notes(
+) -> Result<()> {
+    let other = "slack:C0EXAMPLE05/1793400000.000100";
+    let mut world = World::new("extract-invalid-notes")?;
+    question_thread(&world)?;
+    world.window(
+        "20261031T120000Z-0000",
+        &[(
+            "slack",
+            slack(
+                other,
+                "2026-10-31T09:00:00Z",
+                "Bo Berg",
+                "U0BO",
+                "Could we move the demo to Friday?",
+            ),
+        )],
+    )?;
+    world.file(
+        "rules.md",
+        "---\ntype: rules\ningest_notes: notes/missing.md\n---\n# Rules\n",
+    )?;
+    world.start()?;
+    world.model.answer(&answered())?;
+    let head = world.head()?;
+    let output = world.extract(&["--session", "test-run", ROOT_Q, other])?;
+    assert_eq!(output.exit_code, 1, "{output:?}");
+    assert_eq!(world.model.calls()?, 0, "{output:?}");
+    for key in [ROOT_Q, other] {
+        assert_eq!(outcome(&output, key)?, "held");
+        assert!(
+            extract_lines(&output, key)
+                .iter()
+                .any(|line| line.starts_with(&format!(
+                "ctx extract: {key} held: the rules page's ingest_notes setting, notes/missing.md, "
+            ))),
+            "{output:?}"
+        );
+        assert_eq!(world.entry(key)?, None);
+    }
+    assert_eq!(world.head()?, head);
+    assert_eq!(world.read(QUESTION)?, QUESTION_TEXT);
+
+    let mut plain = World::new("extract-no-notes")?;
+    question_thread(&plain)?;
+    plain.start()?;
+    plain.model.answer(&answered())?;
+    let ran = plain.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(ran.exit_code, 0, "{ran:?}");
+    assert_eq!(plain.model.calls()?, 1, "{ran:?}");
+    let requests = plain.model.requests()?;
+    let system = requests
+        .first()
+        .and_then(|(_, body)| body.pointer("/system/0/text"))
+        .and_then(Value::as_str)
+        .context("the request has a system text")?;
+    assert!(!system.contains("# The tree's ingest notes"), "{system}");
+    Ok(())
+}
+
+/// The K-th thread of a run's `message_end` line names the session `<run>.t<K>`, counted from
+/// `--first`. Control: a build that counts from 1 whatever `--first` says names `test-run.t1`.
+#[test]
+fn session_ids_count_from_first() -> Result<()> {
+    let mut world = World::new("extract-first")?;
+    question_thread(&world)?;
+    world.start()?;
+    world.model.answer(&answered())?;
+    let output = world.extract(&["--session", "test-run", "--first", "7", ROOT_Q])?;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    let sessions: Vec<Value> = message_ends(&output)
+        .iter()
+        .filter_map(|line| line.get("session").cloned())
+        .collect();
+    assert_eq!(sessions, vec![json!("test-run.t7")], "{output:?}");
+    Ok(())
+}
+
 /// A thread whose ledger entry names its present thread version and extractor version makes no
 /// request: it prints a cost-0 `message_end` line with `stopReason` `skipped` and its
 /// `skipped: unchanged` line. Control: a changed extractor version, here a different cap, makes
