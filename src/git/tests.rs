@@ -761,3 +761,42 @@ fn a_rebase_whose_fetch_stops_answering_is_stopped_at_the_bound() -> Result<()> 
     );
     Ok(())
 }
+
+/// A git stopped by a signal says which, rather than "failed:" with nothing after it.
+#[test]
+fn a_git_stopped_by_a_signal_says_so() -> Result<()> {
+    let (root, tree) = published("git-signalled")?;
+    executable(
+        &tree.join(".git/hooks/reference-transaction"),
+        "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nkill -TERM \"$PPID\"\nsleep 2\n",
+    )?;
+    let ran = Repo::open(&tree)?.run(&["update-ref", "refs/heads/probe", "HEAD"]);
+    std::fs::remove_dir_all(&root)?;
+
+    let error = ran.err().context("a git its hook stopped succeeded")?;
+    assert!(format!("{error:#}").contains("signal: 15"), "{error:#}");
+    Ok(())
+}
+
+/// A lock file a stopped git left wedges a clone `ctx` made: the next git call that takes it
+/// fails. In a tree somebody keeps the lock may be their own running git's, so it does not.
+#[test]
+fn a_lock_file_wedges_only_a_clone_ctx_made() -> Result<()> {
+    let (root, tree) = published("wedged-lock")?;
+    let lock = tree.join(".git/refs/heads/main.lock");
+    std::fs::write(&lock, "")?;
+    let theirs = Repo::open(&tree)?.wedged();
+    std::fs::write(tree.join(".git").join(super::CLONE_MARK), "remote")?;
+    let ours = Repo::open(&tree)?.wedged();
+    std::fs::remove_file(&lock)?;
+    let unlocked = Repo::open(&tree)?.wedged();
+    std::fs::remove_dir_all(&root)?;
+
+    assert!(matches!(theirs, Ok(None)), "{theirs:?}");
+    assert!(
+        matches!(&ours, Ok(Some(why)) if why.contains("lock")),
+        "{ours:?}"
+    );
+    assert!(matches!(unlocked, Ok(None)), "control: {unlocked:?}");
+    Ok(())
+}

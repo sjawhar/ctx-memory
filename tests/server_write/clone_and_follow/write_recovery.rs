@@ -401,6 +401,18 @@ fn a_rebase_that_stops_with_no_conflicting_file_is_not_a_conflict() -> Result<()
         "---\ntype: decision\nstatus: open\ntitle: Merged elsewhere\n---\nA person merged this.\n",
     )?;
     let root = tree.parent().context("the fixture has a root")?;
+    // The test rests on a mode refusing a write, which it does not for root.
+    let probe = root.join("mode-probe");
+    std::fs::create_dir(&probe)?;
+    std::fs::set_permissions(&probe, std::os::unix::fs::PermissionsExt::from_mode(0o555))?;
+    let root_can_write = std::fs::write(probe.join("probe"), "").is_ok();
+    std::fs::set_permissions(&probe, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    if root_can_write {
+        remove_fixture(&tree)?;
+        anyhow::bail!(
+            "a directory of mode 0555 took a write, as it does for root: run this test as another user"
+        );
+    }
     let marker = root.join("read-only");
     install_hook(
         &tree.join(".git"),
@@ -459,6 +471,132 @@ fn a_rebase_that_stops_with_no_conflicting_file_is_not_a_conflict() -> Result<()
     assert!(!rebasing, "a rebase was left in the clone");
     assert_eq!(after, before, "the clone kept the failed write");
     assert_eq!(status, "", "the failed write left the clone dirty");
+    Ok(())
+}
+
+/// A Ctrl-C to a `ctx serve` running in a terminal reaches every process in its process group.
+/// The git a write runs starts in a process group of its own, so the signal cannot stop the
+/// write's fast-forward part way and leave the tree half updated. Here a person's merge is
+/// being fast-forwarded in, its ref update waits, and the server's process group gets SIGINT:
+/// the write still lands, and the tree is left whole.
+#[test]
+fn a_ctrl_c_during_a_slow_fast_forward_leaves_the_tree_whole() -> Result<()> {
+    let tree = fixture_clone("write-ctrl-c")?;
+    fetch_window(&tree)?;
+    let bare = remote_of(&tree)?;
+    let bare_text = bare.to_str().context("remote path is not valid UTF-8")?;
+    let root = tree.parent().context("the fixture has a root")?;
+    let server = Server::start(&tree, &["--pull-interval", "3600"])?;
+    // A person merges something on GitHub, which the write fast-forwards in before it writes.
+    let other = root.join("other");
+    git(root, &["clone", "--quiet", bare_text, "other"])?;
+    std::fs::create_dir_all(other.join("decisions"))?;
+    std::fs::write(
+        other.join("decisions/merged.md"),
+        "---\ntype: decision\nstatus: open\ntitle: Merged elsewhere\n---\nA person merged this.\n",
+    )?;
+    git(&other, &["add", "."])?;
+    commit(&other, "a pull request someone merged")?;
+    git(&other, &["push", "--quiet", "origin", "HEAD:main"])?;
+    // The fast-forward's ref update waits, once, and says which process group it is in.
+    let held = root.join("held");
+    install_hook(
+        &tree.join(".git"),
+        "reference-transaction",
+        &format!(
+            "#!/bin/sh\n\
+             refs=$(cat)\n\
+             [ \"$1\" = prepared ] || exit 0\n\
+             case \"$refs\" in *' HEAD'*|*' refs/heads/'*) ;; *) exit 0 ;; esac\n\
+             [ -e '{held}' ] && exit 0\n\
+             ps -o pgid= -p $$ > '{held}.part'\n\
+             mv '{held}.part' '{held}'\n\
+             sleep 8\n",
+            held = held.display()
+        ),
+    )?;
+    let server_group = unsafe { libc::getpgid(i32::try_from(server.pid())?) };
+    anyhow::ensure!(server_group > 0, "cannot read the server's process group");
+    let (written, signalled) = std::thread::scope(|scope| -> Result<_> {
+        let writing = scope.spawn(|| {
+            server.post_as(
+                "ada@example.com",
+                "/v1/records/put",
+                &put_body("decisions/later.md", &good_record(), "session-ctrl-c"),
+            )
+        });
+        let reached = within(120, || Ok(held.exists().then_some(())));
+        // What a terminal does on Ctrl-C: SIGINT to the foreground process group.
+        let signalled = reached.map(|()| unsafe { libc::kill(-server_group, libc::SIGINT) });
+        let written = writing
+            .join()
+            .map_err(|_| anyhow::anyhow!("the writing thread panicked"))?;
+        Ok((written, signalled))
+    })?;
+    drop(server);
+    let hook_group = std::fs::read_to_string(&held).unwrap_or_default();
+    let status = git(&tree, &["status", "--porcelain"])?;
+    let local_head = git(&tree, &["rev-parse", "HEAD"])?;
+    let remote_head = git(&bare, &["rev-parse", "main"])?;
+    let listing = git(&bare, &["ls-tree", "-r", "--name-only", "main"])?;
+    remove_fixture(&tree)?;
+
+    let signalled = signalled.context("the fast-forward's ref update never waited")?;
+    assert_eq!(
+        signalled, 0,
+        "sending SIGINT to the server's process group failed"
+    );
+    let written = written?;
+    assert_eq!(
+        status, "",
+        "the interrupted fast-forward left the tree half updated; the write answered {}: {}",
+        written.status, written.body
+    );
+    assert_eq!(written.status, 200, "unexpected body: {}", written.body);
+    assert_ne!(
+        hook_group.trim(),
+        server_group.to_string(),
+        "the fast-forward ran in the server's process group"
+    );
+    assert_eq!(local_head, remote_head);
+    for name in ["decisions/merged.md", "decisions/later.md"] {
+        assert!(
+            listing.lines().any(|file| file == name),
+            "{name}: {listing}"
+        );
+    }
+    Ok(())
+}
+
+/// A lock file a stopped git left in a clone `ctx` made fails the next git call that takes the
+/// same lock, so every write and every follow pass. `/healthz` reports it, and answers 503 so
+/// the platform restarts the copy, whose start removes the lock (`ctx serve` at start).
+#[test]
+fn a_lock_file_left_in_a_clone_ctx_made_turns_healthz_unhealthy() -> Result<()> {
+    let (seed, bare, clone) = clone_ctx_makes("health-lock")?;
+    let bare_text = bare.to_str().context("remote path is not valid UTF-8")?;
+    let server = Server::start_with_env(
+        &clone,
+        &["--pull-interval", "3600"],
+        &[("CTX_MEMORY_REMOTE", bare_text)],
+    )?;
+    let healthy = server.get(server.tailnet_address()?, "/healthz", &[])?;
+    let lock = clone.join(".git/refs/heads/main.lock");
+    std::fs::write(&lock, "")?;
+    let locked = server.get(server.tailnet_address()?, "/healthz", &[])?;
+    std::fs::remove_file(&lock)?;
+    let unlocked = server.get(server.tailnet_address()?, "/healthz", &[])?;
+    drop(server);
+    remove_fixture(&seed)?;
+
+    assert_eq!(healthy.status, 200, "unexpected body: {}", healthy.body);
+    assert_eq!(
+        locked.status, 503,
+        "a clone holding a stale lock reported healthy: {}",
+        locked.body
+    );
+    assert!(locked.body.to_string().contains("lock"), "{}", locked.body);
+    assert_eq!(unlocked.status, 200, "unexpected body: {}", unlocked.body);
     Ok(())
 }
 

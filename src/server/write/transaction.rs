@@ -65,14 +65,14 @@ const PUSH_PAUSE: Duration = Duration::from_secs(2);
 /// The client gives up on a request after 120 seconds, and a write its caller gave up on runs
 /// on: a retry that landed after that would publish a record whose caller was told the request
 /// timed out. Each push, and the fetch after a failed one, may take up to
-/// `git::NETWORK_TIMEOUT` (25 s), and the lease check before each push reads Cloud Storage, so
-/// a retry is not bounded by its own count. Instead a push is made again only when the request
-/// has been in the server less than this, the identification of its caller and its waits for
-/// the index and the tree included, checked right before the push, after the pause and the
-/// lease check. A retry's push and its fetch then end within 30 + 25 + 25 = 80 seconds of the
-/// request reaching the server, inside the client's 120. A remote that fails fast, as the one
-/// that refused with `(failure)` did, is retried; a write that got there slowly is deferred to
-/// the client at once.
+/// `git::NETWORK_TIMEOUT` (25 s) and then a second while git is asked to stop, and the lease
+/// check before each push reads Cloud Storage, so a retry is not bounded by its own count.
+/// Instead a push is made again only when the request has been in the server less than this,
+/// the identification of its caller and its waits for the index and the tree included, checked
+/// right before the push, after the pause and the lease check. A retry's push and its fetch
+/// then end within 30 + 26 + 26 = 82 seconds of the request reaching the server, inside the
+/// client's 120. A remote that fails fast, as the one that refused with `(failure)` did, is
+/// retried; a write that got there slowly is deferred to the client at once.
 const RETRY_DEADLINE: Duration = Duration::from_secs(30);
 
 /// What one write may still spend on pushes made again: when its request reached the
