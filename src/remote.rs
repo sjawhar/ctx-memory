@@ -818,10 +818,11 @@ impl Client {
 
     /// Sends a request that is not safe to send again ([`Resend::Never`]) once, and reads its
     /// answer: its status, the pause a deferral asks for ([`deferral_pause`]) and its body as
-    /// JSON. One that gets no answer, other than a connection that failed before it was sent,
-    /// fails with an error that says the write may still be applied and to read with
-    /// `read_with` before sending it again, naming reqwest's whole cause chain, `operation timed
-    /// out` included, which the job log reads.
+    /// JSON. One that gets no answer, other than a connection that failed before it was sent, or
+    /// a `502`, `503` or `504` that is no deferral ([`gateway`]), which does not say whether the
+    /// server ran it, fails with an error that says the write may still be applied and to read
+    /// with `read_with` before sending it again. After no answer the error names reqwest's whole
+    /// cause chain, `operation timed out` included, which the job log reads.
     fn answer_once(
         &self,
         path: &str,
@@ -830,6 +831,15 @@ impl Client {
     ) -> Result<(reqwest::StatusCode, Option<Duration>, Value)> {
         let url = format!("{}{path}", self.base);
         let failure = match self.send(&url, body) {
+            Sent::Answer {
+                status,
+                pause: None,
+                text,
+            } if gateway(status) => bail!(
+                "asking {url}: {}; that answer does not say whether the write landed, so this \
+                 write may still be applied: read with `{read_with}` before sending it again",
+                answer_text(status, &text)
+            ),
             Sent::Answer {
                 status,
                 pause,
