@@ -325,6 +325,49 @@ fn dossier_named_lists_only_the_records_a_name_or_alias_names() -> Result<()> {
     Ok(())
 }
 
+/// A person record that lists its addresses in `emails` carries them in the `--named` answer,
+/// so an ingest can tell whether an attendee address is that person; a record that lists none
+/// carries no `emails` field.
+#[test]
+fn dossier_named_carries_the_addresses_a_record_lists() -> Result<()> {
+    let root = test_root("named-emails")?;
+    write_config(&root, "")?;
+    write(
+        &root,
+        "people/ada.md",
+        "---\ntype: person\nname: Ada Lovelace\naliases: [Ada]\n\
+         emails: [ada@example.org, Ada.Lovelace@example.org]\n---\n# Profile\n",
+    )?;
+    write(
+        &root,
+        "people/ada-byron.md",
+        "---\ntype: person\nname: Ada Byron\naliases: [Ada]\n---\n# Profile\n",
+    )?;
+
+    let response = ctx(&root, &["dossier", "--named", "Ada"]);
+    remove_test_root(&root)?;
+
+    assert_eq!(
+        response?.pointer("/data/named"),
+        Some(&json!([
+            {
+                "path": "people/ada-byron.md",
+                "type": "person",
+                "name": "Ada Byron",
+                "aliases": ["Ada"]
+            },
+            {
+                "path": "people/ada.md",
+                "type": "person",
+                "name": "Ada Lovelace",
+                "aliases": ["Ada"],
+                "emails": ["ada@example.org", "Ada.Lovelace@example.org"]
+            }
+        ]))
+    );
+    Ok(())
+}
+
 #[test]
 fn empty_dossier_is_an_error() -> Result<()> {
     let root = test_root("empty")?;

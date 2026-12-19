@@ -768,7 +768,7 @@ export default function (pi: ExtensionAPI) {
 			named: z
 				.boolean()
 				.optional()
-				.describe("List only the records whose name or one of whose aliases is the entity, each with its path, type, name and aliases"),
+				.describe("List only the records whose name or one of whose aliases is the entity, each with its path, type, name, aliases and any emails it lists"),
 		}),
 		approval: "read",
 		loadMode: "essential",

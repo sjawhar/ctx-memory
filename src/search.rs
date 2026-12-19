@@ -54,7 +54,8 @@ pub struct Named {
     pub named: Vec<NamedRecord>,
 }
 
-/// A record whose `name` or one of whose `aliases` is the name asked for.
+/// A record whose `name` or one of whose `aliases` is the name asked for, with the addresses
+/// its `emails` field lists, if any.
 #[derive(Debug, Serialize)]
 pub struct NamedRecord {
     pub path: String,
@@ -62,6 +63,8 @@ pub struct NamedRecord {
     pub kind: Option<String>,
     pub name: Option<String>,
     pub aliases: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub emails: Vec<String>,
 }
 
 fn tier_rank(tier: Option<Tier>) -> u8 {
@@ -225,7 +228,8 @@ fn entity_matches(document: &Doc, entity: &str, entity_lower: &str, exact: bool)
 }
 
 /// Returns each record whose `name` or one of whose `aliases` is `entity`, by
-/// [`Doc::is_named`], in tree order; none of the records that only mention it.
+/// [`Doc::is_named`], in tree order, with the addresses its `emails` field lists, a list of
+/// strings or one string; none of the records that only mention it.
 ///
 /// # Errors
 ///
@@ -244,6 +248,15 @@ pub fn named(tree: &Tree, entity: &str) -> Result<Named> {
             kind: document.front.kind.clone(),
             name: document.front.name.clone(),
             aliases: document.front.aliases.clone(),
+            emails: match document.front.extra.get("emails") {
+                Some(serde_json::Value::String(address)) => vec![address.clone()],
+                Some(serde_json::Value::Array(addresses)) => addresses
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+                _ => Vec::new(),
+            },
         })
         .collect();
     Ok(Named {
@@ -483,7 +496,7 @@ pub fn print_dossier(dossier: &Dossier, out: &mut dyn Write) -> std::io::Result<
     print_hits(&dossier.hits, out)
 }
 
-/// Prints the records a name names, one a line: path, type, name and aliases.
+/// Prints the records a name names, one a line: path, type, name, aliases and any emails.
 ///
 /// # Errors
 ///
@@ -497,7 +510,7 @@ pub fn print_named(named: &Named, out: &mut dyn Write) -> std::io::Result<()> {
         );
     }
     for record in &named.named {
-        writeln!(
+        write!(
             out,
             "{}  {}  {}  aliases: {}",
             printable(&record.path),
@@ -505,6 +518,10 @@ pub fn print_named(named: &Named, out: &mut dyn Write) -> std::io::Result<()> {
             printable(record.name.as_deref().unwrap_or("-")),
             printable(&record.aliases.join(", "))
         )?;
+        if !record.emails.is_empty() {
+            write!(out, "  emails: {}", printable(&record.emails.join(", ")))?;
+        }
+        writeln!(out)?;
     }
     Ok(())
 }
