@@ -11,6 +11,8 @@ mod support;
 
 mod fetch_integration;
 mod fixtures;
+#[cfg(target_os = "linux")]
+mod force_kill;
 mod object_protocol;
 mod run_command;
 mod server_integration;

@@ -1,8 +1,11 @@
-//! The fake Cloud Storage, its bucket and the frozen clock that more than one lease check uses.
+//! The fake Cloud Storage, its bucket and the frozen clock that more than one lease check uses,
+//! and the waits and process readings the `ctx lease run` tests share.
 
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration as Wait, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use ctx_memory::lease::Clock;
 use serde_json::{json, Value};
@@ -75,4 +78,66 @@ pub(super) fn reads(storage: &FakeGcs) -> Result<usize> {
         .iter()
         .filter(|request| request.method == "GET")
         .count())
+}
+
+/// The text of `/proc/<pid>/<file>`, or none once the process is gone. A process that goes
+/// between the open and the read fails the read with ESRCH, not ENOENT.
+pub(super) fn proc_file(pid: &str, file: &str) -> Result<Option<String>> {
+    match std::fs::read_to_string(format!("/proc/{pid}/{file}")) {
+        Ok(text) => Ok(Some(text)),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error).with_context(|| format!("reading /proc/{pid}/{file}")),
+    }
+}
+
+/// The one-letter state `/proc/<pid>/stat` gives the process `pid`, or none once it is gone.
+pub(super) fn process_state(pid: &str) -> Result<Option<char>> {
+    let Some(stat) = proc_file(pid.trim(), "stat")? else {
+        return Ok(None);
+    };
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|field| field.chars().next())
+        .context("the test process stat has no state")?;
+    Ok(Some(state))
+}
+
+/// Whether the process `pid` is there and not a zombie.
+pub(super) fn running(pid: &str) -> Result<bool> {
+    Ok(process_state(pid)?.is_some_and(|state| !matches!(state, 'Z' | 'X')))
+}
+
+/// Waits until `done` answers true, for at most `seconds`; `failure` says what did not happen.
+pub(super) fn wait_until(
+    seconds: u64,
+    failure: &str,
+    mut done: impl FnMut() -> Result<bool>,
+) -> Result<()> {
+    let deadline = Instant::now() + Wait::from_secs(seconds);
+    while !done()? {
+        if Instant::now() > deadline {
+            bail!("{failure} within {seconds} s");
+        }
+        std::thread::sleep(Wait::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Waits until `path` exists, for at most `seconds`.
+pub(super) fn wait_for(path: &Path, seconds: u64) -> Result<()> {
+    wait_until(
+        seconds,
+        &format!("{} did not appear", path.display()),
+        || Ok(path.exists()),
+    )
+}
+
+pub(super) fn remove(dir: &Path) -> Result<()> {
+    std::fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))
 }
