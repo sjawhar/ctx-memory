@@ -48,6 +48,9 @@ pub(super) mod validation;
 /// What one write did.
 enum Applied {
     Committed(Committed),
+    /// A change sent again after it landed: it commits nothing, since each record it changes
+    /// already holds what this very write, sent before, wrote. Its answer is a commit's.
+    Resent(Committed),
     /// A stamped change committed, and the server wrote its thread's ledger entry.
     Stamped(Committed, crate::ledger::Entry),
     Refused(Vec<Finding>),
@@ -758,7 +761,9 @@ fn answer_write(
     note: &Note,
 ) -> Response {
     match applied {
-        Ok(Applied::Committed(committed)) => (StatusCode::OK, Json(committed)).into_response(),
+        Ok(Applied::Committed(committed) | Applied::Resent(committed)) => {
+            (StatusCode::OK, Json(committed)).into_response()
+        }
         // A stamped change whose records already held what it wrote committed nothing, so its
         // answer names the commit its entry does, which is none.
         Ok(Applied::Stamped(committed, ledger)) => (

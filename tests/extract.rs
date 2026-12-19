@@ -414,6 +414,27 @@ impl World {
         let content = content.to_owned();
         Ok(Box::new(move || put(&origin, &path, &content, "absent")))
     }
+
+    /// A hook that commits `content` at `path` straight to the remote, as a person editing on
+    /// GitHub would: the server sees it only at its next pull, or when a push of its own is
+    /// refused and its rebase finds the commit.
+    fn remote_hook(&self, path: &str, content: &str) -> Result<Hook> {
+        let root = self.root.clone();
+        let path = path.to_owned();
+        let content = content.to_owned();
+        Ok(Box::new(move || {
+            let other = root.join("other");
+            git(&root, &["clone", "--quiet", "remote.git", "other"])?;
+            let file = other.join(&path);
+            if let Some(dir) = file.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            fs::write(&file, content)?;
+            git(&other, &["add", "."])?;
+            commit(&other, "an edit straight to the remote")?;
+            git(&other, &["push", "--quiet", "origin", "main"]).map(drop)
+        }))
+    }
 }
 
 /// Puts `content` at `path` through the server at `origin`, guarded by `expect`.

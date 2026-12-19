@@ -711,7 +711,7 @@ impl Extraction<'_> {
         for file in &plan.new {
             let page = read_page(self.client, &file.path)
                 .map_err(|error| Stop::Held(unread(&file.path, &error)))?;
-            if page.text.is_some() {
+            if page.shown.is_some() {
                 taken.push(Reason::new(
                     "path-taken",
                     &file.path,
@@ -732,9 +732,9 @@ impl Extraction<'_> {
             }
             let page = read_page(self.client, &edit.path)
                 .map_err(|error| Stop::Held(unread(&edit.path, &error)))?;
-            match page.text {
-                Some(text) if render::is_read(&text, &edit.sha256) => {
-                    texts.insert(edit.path.clone(), text);
+            match page.shown {
+                Some(shown) if render::is_read(&shown.text, &edit.sha256) => {
+                    texts.insert(edit.path.clone(), shown.text);
                 }
                 _ => return Err(Stop::Stale(edit.path.clone())),
             }

@@ -290,12 +290,11 @@ pub(super) fn write_outcome(
 /// `written` with its commit when a record changed, and `unchanged` when every record already
 /// held what it wrote.
 ///
-/// A change sent again after its commit landed, as a client sends a request safe to send again,
-/// reads `changed` with every changed record marked `sent-again`, and `main`'s commit may be
-/// another writer's by then. Its first send's entry stands when it is this stamp's, `written`
-/// with the same versions and window, so the resend means what the first send meant; with no
-/// such entry, it is `written` with no commit, since the one that published the records is not
-/// known here.
+/// A change sent again after its commit landed (`resent`) commits nothing, and `main`'s commit
+/// may be another writer's by then. Its first send's entry stands when it is this stamp's,
+/// `written` with the same versions and window, so the resend means what the first send meant;
+/// with no such entry, it is `written` with no commit, since the one that published the records
+/// is not known here.
 ///
 /// # Errors
 ///
@@ -304,21 +303,10 @@ pub(super) fn write_committed(
     context: &Context,
     stamped: &Stamped,
     committed: &Committed,
+    resent: bool,
     by: &str,
 ) -> Result<Entry> {
     let data = context.data()?;
-    let changed: Vec<_> = committed
-        .changes
-        .iter()
-        .filter(|change| change.changed)
-        .collect();
-    let resent = !changed.is_empty()
-        && changed.iter().all(|change| {
-            change
-                .kept
-                .iter()
-                .any(|kept| kept == super::transaction::SENT_AGAIN)
-        });
     if resent {
         if let Some(first) = ledger::read(data, &stamped.stamp.key)? {
             if first.outcome == Outcome::Written
@@ -330,15 +318,16 @@ pub(super) fn write_committed(
             }
         }
     }
+    let changed = committed.changes.iter().any(|change| change.changed);
     let written = entry(
         stamped.stamp.clone(),
         stamped.covered_through.clone(),
-        if changed.is_empty() {
-            Outcome::Unchanged
-        } else {
+        if changed {
             Outcome::Written
+        } else {
+            Outcome::Unchanged
         },
-        (!changed.is_empty() && !resent).then(|| committed.commit.clone()),
+        (changed && !resent).then(|| committed.commit.clone()),
         by,
     );
     ledger::write(data, &written)?;

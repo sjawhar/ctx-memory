@@ -210,28 +210,31 @@ pub(super) fn apply(
     // tree, and once this copy has checked again that it holds the lease. If the entry cannot be
     // written, the commit stands: the caller is told, and the same change sent again finds its
     // records written and writes the entry then.
-    match (outcome, change.stamp()) {
-        (Ok(Applied::Committed(committed)), Some(stamped)) => {
-            let unwritten = |why: &str| {
-                format!(
-                    "the change was committed as {}, but its thread's ledger entry was not \
-                     written: {why}",
-                    committed.commit
-                )
-            };
-            if let Err(error) = shared.hold_lease() {
-                return Err(ApplyError::Unheld(anyhow!(unwritten(&format!(
-                    "{error:#}"
-                )))));
-            }
-            match super::stamp::write_committed(&tree, stamped, &committed, by) {
-                Ok(entry) => Ok(Applied::Stamped(committed, entry)),
-                Err(error) => Err(ApplyError::Server(anyhow!(unwritten(&format!(
-                    "{error:#}"
-                ))))),
-            }
-        }
-        (outcome, _) => outcome,
+    let Some(stamped) = change.stamp() else {
+        return outcome;
+    };
+    let (committed, resent) = match outcome {
+        Ok(Applied::Committed(committed)) => (committed, false),
+        Ok(Applied::Resent(committed)) => (committed, true),
+        outcome => return outcome,
+    };
+    let unwritten = |why: &str| {
+        format!(
+            "the change was committed as {}, but its thread's ledger entry was not written: \
+             {why}",
+            committed.commit
+        )
+    };
+    if let Err(error) = shared.hold_lease() {
+        return Err(ApplyError::Unheld(anyhow!(unwritten(&format!(
+            "{error:#}"
+        )))));
+    }
+    match super::stamp::write_committed(&tree, stamped, &committed, resent, by) {
+        Ok(entry) => Ok(Applied::Stamped(committed, entry)),
+        Err(error) => Err(ApplyError::Server(anyhow!(unwritten(&format!(
+            "{error:#}"
+        ))))),
     }
 }
 
@@ -574,10 +577,17 @@ fn attempt(
     // the commit the clone is on.
     if repo.uncommitted()?.is_empty() {
         tree.replace(candidate);
-        return Ok(Applied::Committed(Committed {
+        let committed = Committed {
             commit: before.to_owned(),
             changes: sent_again_changes(edits, &held),
-        }));
+        };
+        // In a change that commits nothing, a record reads `changed` only when this very
+        // write, sent before, already wrote it: the change is a resend.
+        return Ok(if committed.changes.iter().any(|change| change.changed) {
+            Applied::Resent(committed)
+        } else {
+            Applied::Committed(committed)
+        });
     }
 
     let author = Author {
@@ -819,7 +829,7 @@ fn sent_again_changes(edits: &[Edit<'_>], held: &[Option<Vec<u8>>]) -> Vec<Recor
 }
 
 /// What a record's change evidence names in `kept` when a resend found it already written.
-pub(super) const SENT_AGAIN: &str = "sent-again";
+const SENT_AGAIN: &str = "sent-again";
 
 /// The message of the commit that publishes a write. Its subject names the one record it
 /// changes, or how many records a batch puts, which the body lists; the session is the last

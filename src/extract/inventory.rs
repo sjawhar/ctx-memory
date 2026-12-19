@@ -11,11 +11,13 @@ use serde::Serialize;
 pub enum Shape {
     /// An item with an owner and a date: a question, commitment or decision. `item` is the
     /// field that states it, which is never rewritten, and `date` the field that holds its
-    /// review or due date. `decided_by` says whether a new one may name who decided.
+    /// review or due date. `decided_by` says whether a new one may name who decided, and
+    /// `from_row` whether a new one may be minted from a meeting's action row.
     Item {
         item: &'static str,
         date: &'static str,
         decided_by: bool,
+        from_row: bool,
     },
     /// A meeting: its date, attendees, event and rows.
     Meeting,
@@ -50,6 +52,7 @@ pub const TYPES: &[RecordType] = &[
             item: "question",
             date: "revisit_by",
             decided_by: false,
+            from_row: false,
         },
         changeable: &["owner", "waiting_on", "revisit_by", "tracked_by"],
         states: &[
@@ -68,6 +71,7 @@ pub const TYPES: &[RecordType] = &[
             item: "what",
             date: "due",
             decided_by: false,
+            from_row: true,
         },
         changeable: &["owner", "waiting_on", "due", "tracked_by"],
         states: &[
@@ -85,6 +89,7 @@ pub const TYPES: &[RecordType] = &[
             item: "statement",
             date: "revisit_by",
             decided_by: true,
+            from_row: false,
         },
         changeable: &["owner", "waiting_on", "revisit_by", "tracked_by"],
         states: &[
@@ -136,6 +141,12 @@ const fn page(name: &'static str) -> RecordType {
 #[must_use]
 pub fn of(kind: &str) -> Option<&'static RecordType> {
     TYPES.iter().find(|record_type| record_type.name == kind)
+}
+
+/// The shape of a record of `kind`, when the table names the type.
+#[must_use]
+pub fn shape(kind: Option<&str>) -> Option<Shape> {
+    kind.and_then(of).map(|record_type| record_type.shape)
 }
 
 /// The status a record of `kind` takes for `state`, or `None` when the type has no such state.

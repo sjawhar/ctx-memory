@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::links::Page;
+use super::links::{Page, Shown};
 use crate::extract_toml::Config;
 use crate::output::Sink;
 use crate::protocol::Captured;
@@ -63,8 +63,8 @@ impl Rules {
                 let valid = answer.ingest_notes_status.as_deref() == Some("valid");
                 match valid.then(|| read_page(client, &path)).transpose()? {
                     Some(Page {
-                        text: Some(text), ..
-                    }) => (Some(text), None),
+                        shown: Some(shown), ..
+                    }) => (Some(shown.text), None),
                     _ => (None, Some(path)),
                 }
             }
@@ -131,13 +131,6 @@ fn command_error(printed: &Value, stderr: &str) -> String {
         .map_or_else(|| stderr.trim().to_owned(), str::to_owned)
 }
 
-/// A record as `record show` gives it.
-#[derive(Deserialize)]
-struct RecordShown {
-    sha256: String,
-    text: String,
-}
-
 /// A page as the server's tree holds it now, or a page it does not hold.
 ///
 /// # Errors
@@ -150,16 +143,14 @@ pub fn read_page(client: &Client, path: &str) -> Result<Page> {
     if captured.exit_code != 0 && command_error(&printed, &captured.stderr).contains(NO_RECORD) {
         return Ok(Page {
             path: path.to_owned(),
-            text: None,
-            sha256: None,
+            shown: None,
         });
     }
-    let shown: RecordShown = serde_json::from_value(data_of(&argv, &captured, printed)?)
+    let shown: Shown = serde_json::from_value(data_of(&argv, &captured, printed)?)
         .with_context(|| format!("reading {path}"))?;
     Ok(Page {
         path: path.to_owned(),
-        text: Some(shown.text),
-        sha256: Some(shown.sha256),
+        shown: Some(shown),
     })
 }
 

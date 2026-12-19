@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{bail, Result};
+use serde::Deserialize;
 
 use super::render::{stem, NewFile};
 use crate::protocol::{RecordFile, ABSENT};
@@ -55,12 +56,19 @@ pub fn container_page(thread_key: &str, month: &str) -> (String, String) {
     }
 }
 
-/// A page as the change read it: its path, and its text and SHA-256 when the tree holds it.
+/// A page as the change read it: its path, and what the tree holds there, or `None` when it
+/// holds no record at the path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
     pub path: String,
-    pub text: Option<String>,
-    pub sha256: Option<String>,
+    pub shown: Option<Shown>,
+}
+
+/// A record's text and its SHA-256, as `record show` gives them.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Shown {
+    pub text: String,
+    pub sha256: String,
 }
 
 /// The puts that link `new` from the container `page` titled `title`, appending each link
@@ -90,12 +98,12 @@ pub fn link_puts(
             path: path.to_owned(),
         })
     };
-    if let (Some(text), Some(sha256)) = (&page.text, &page.sha256) {
-        return Ok(appended(text, sha256, &page.path, &lines)
+    if let Some(shown) = &page.shown {
+        return Ok(appended(&shown.text, &shown.sha256, &page.path, &lines)
             .into_iter()
             .collect());
     }
-    let (Some(index_text), Some(index_sha256)) = (&index.text, &index.sha256) else {
+    let Some(index_shown) = &index.shown else {
         bail!(
             "the tree has no index.md to link the new page {} from",
             page.path
@@ -111,8 +119,8 @@ pub fn link_puts(
         path: page.path.clone(),
     }];
     puts.extend(appended(
-        index_text,
-        index_sha256,
+        &index_shown.text,
+        &index_shown.sha256,
         &index.path,
         &[format!("- [[{}]]", stem(&page.path))],
     ));

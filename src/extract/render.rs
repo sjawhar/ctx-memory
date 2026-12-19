@@ -237,7 +237,7 @@ fn record_edit(
     let kind = record.kind.as_deref();
     let mut edit = Edit::new(&record.path, &record.sha256);
     let mut stated: Option<StatusChange<'_>> = None;
-    if kind == Some("meeting") {
+    if inventory::shape(kind) == Some(Shape::Meeting) {
         meeting_status(reading, given, verdict, &mut edit, &mut stated);
     } else if let Some(state) = verdict.state.as_deref() {
         if changes_status(kind, state, record.status.as_deref()) {
@@ -536,6 +536,7 @@ fn typed_fields(
             item,
             date,
             decided_by,
+            ..
         } => {
             let review = source_day + Duration::days(REVIEW_DAYS);
             fields.push((item, text(new.item.trim())));

@@ -723,7 +723,7 @@ fn from_row(
         .iter()
         .find(|given| given.id == from.id)
         .filter(|given| {
-            given.kind() == Some("meeting")
+            inventory::shape(given.kind()) == Some(Shape::Meeting)
                 && given
                     .record
                     .rows
@@ -731,7 +731,11 @@ fn from_row(
                     .flatten()
                     .any(|row| row.id == from.row)
         });
-    let Some(meeting) = meeting.filter(|_| new.kind == "commitment") else {
+    let mints_from_row = matches!(
+        inventory::shape(Some(&new.kind)),
+        Some(Shape::Item { from_row: true, .. })
+    );
+    let Some(meeting) = meeting.filter(|_| mints_from_row) else {
         reasons.push(Reason::new(
             "from-row",
             key,
