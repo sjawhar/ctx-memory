@@ -25,8 +25,8 @@ const EXPORTS: [(&str, &str); 3] = [
 const DRIVE_EXPORT_CEILING: usize = 10 * 1024 * 1024;
 
 /// Uploaded file kinds stored as their own text, downloaded whole when they are at most
-/// `max_export_bytes`.
-const TEXT_MIMES: [&str; 2] = ["text/plain", "text/markdown"];
+/// `max_export_bytes`. Drive names a Markdown file either Markdown type.
+const TEXT_MIMES: [&str; 3] = ["text/plain", "text/markdown", "text/x-markdown"];
 /// The kind Drive names a file whose kind it was not told. Such a file is text when its name ends
 /// in one of [`TEXT_EXTENSIONS`].
 const GENERIC_MIME: &str = "application/octet-stream";
@@ -259,13 +259,16 @@ fn is_text(mime: &str, name: Option<&str>) -> bool {
                 }))
 }
 
-/// The whole text of `file`, a text file, downloaded when it is at most `limit` bytes
-/// (`max_export_bytes`); `None`, with one warning, when the file is stored as its metadata
-/// instead. A file longer than `limit` is told by the size Drive names, before any of it is
-/// downloaded, or, when Drive names none, by a download `limit` cut short; it is not cut to
-/// `limit`, since a part of a transcript reads as the whole of it. A file Drive will not let the
-/// caller download, for a reason that is the file itself, is stored the same way, so one such
-/// file cannot stop the stream on every run.
+/// The whole text of `file`, a text file, downloaded when both it and its decoded text are at
+/// most `limit` bytes (`max_export_bytes`); `None`, with one warning, when the file is stored as
+/// its metadata instead. A file longer than `limit` is told by the size Drive names, before any
+/// of it is downloaded; by a download `limit` cut short, when Drive names no size or too small a
+/// one; or by its decoded text, which can be longer than its bytes. It is not cut to `limit`,
+/// since a part of a transcript reads as the whole of it. A file the listing says the caller may
+/// not download (`capabilities.canDownload` false) is not asked for, a file Drive will not let
+/// the caller download for a reason that is the file itself is stored the same way, so one such
+/// file cannot stop the stream on every run, and so is a file whose content is not text
+/// ([`is_binary`]).
 ///
 /// # Errors
 ///
@@ -284,19 +287,34 @@ fn downloaded_text<C: DriveApi + ?Sized>(
         .and_then(Value::as_str)
         .unwrap_or("(unnamed)");
     let mime = mime_of(file);
+    let metadata_only = |why: String| {
+        Warning::about(
+            pointer.to_owned(),
+            format!("{pointer} {named} is {mime}{why}; stored as metadata only"),
+        )
+    };
+    if file
+        .pointer("/capabilities/canDownload")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        warnings.push(metadata_only(
+            " that Drive does not let this account download (capabilities.canDownload is false)"
+                .to_owned(),
+        ));
+        return Ok(None);
+    }
     // Drive names the size of an uploaded file as a decimal string.
     let size = file
         .get("size")
         .and_then(Value::as_str)
         .and_then(|size| size.parse::<u64>().ok());
+    // Names `size` only when it is the size Drive gave and that size passes the cap.
     let longer = |size: Option<u64>| {
         let of = size.map_or_else(String::new, |size| format!(" of {size} bytes"));
-        Warning::about(
-            pointer.to_owned(),
-            format!(
-                "{pointer} {named} is {mime}{of}, longer than max_export_bytes ({limit} bytes); stored as metadata only"
-            ),
-        )
+        metadata_only(format!(
+            "{of}, longer than max_export_bytes ({limit} bytes)"
+        ))
     };
     if size.is_some_and(|size| size > u64::try_from(limit).unwrap_or(u64::MAX)) {
         warnings.push(longer(size));
@@ -309,11 +327,24 @@ fn downloaded_text<C: DriveApi + ?Sized>(
         Text::Body {
             text,
             truncated: false,
-        } => Ok(Some(text)),
+        } => {
+            if is_binary(&text) {
+                warnings.push(metadata_only(
+                    ", but its content is not text (more than 1% of it is NUL or not valid in its encoding)"
+                        .to_owned(),
+                ));
+                Ok(None)
+            } else if text.len() > limit {
+                warnings.push(longer(None));
+                Ok(None)
+            } else {
+                Ok(Some(text))
+            }
+        }
         Text::Body {
             truncated: true, ..
         } => {
-            warnings.push(longer(size));
+            warnings.push(longer(None));
             Ok(None)
         }
         Text::Refused { status, message } => {
@@ -321,6 +352,19 @@ fn downloaded_text<C: DriveApi + ?Sized>(
             Ok(None)
         }
     }
+}
+
+/// Whether `text`, a downloaded file's, is not text a reader can read: more than 1% of its
+/// characters are NUL or U+FFFD, the mark of a byte that was not valid in its encoding, as in a
+/// binary file named `.txt` or UTF-16 with no byte-order mark read as UTF-8.
+fn is_binary(text: &str) -> bool {
+    let (characters, unreadable) = text.chars().fold((0_usize, 0_usize), |(all, bad), c| {
+        (
+            all + 1,
+            bad + usize::from(matches!(c, '\0' | char::REPLACEMENT_CHARACTER)),
+        )
+    });
+    unreadable * 100 > characters
 }
 
 /// The warning that Drive refused to export or download (`verb`) the file `pointer` names, for a

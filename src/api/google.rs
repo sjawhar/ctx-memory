@@ -43,28 +43,35 @@ const PAGE_SIZE: u32 = 100;
 /// The refusals of a text export or download that are about the file itself, as Drive names
 /// them: the owner turned off download (`cannotExportFile`), the export would pass Drive's 10 MB
 /// limit (`exportSizeLimitExceeded`), the file is of a kind Drive does not export
-/// (`fileNotExportable`), Drive flags the file as malware or spam, which only its owner may
-/// download (`cannotDownloadAbusiveFile`), the user may not read this file
-/// (`insufficientFilePermissions`), or the file is gone (`notFound`). Every other refusal — a
-/// spent daily limit (`dailyLimitExceeded`), a download quota spent for the day
-/// (`downloadQuotaExceeded`), a token without the Drive scope (`insufficientPermissions`), an
-/// export format the request chose badly (`badRequest`), a `403` from a proxy with no reason at
-/// all — is about the caller or passes, and the file's text is still there for a later run.
+/// (`fileNotExportable`), the owner, a shared drive's rule or a data loss prevention rule turned
+/// off its download, or it is one of Meet's own chat files (`cannotDownloadFile`), Drive flags
+/// the file as malware or spam, which only its owner may download (`cannotDownloadAbusiveFile`),
+/// the user may not read this file (`insufficientFilePermissions`), or the file is gone
+/// (`notFound`). Every other refusal — a spent daily limit (`dailyLimitExceeded`), a download
+/// quota spent for the day (`downloadQuotaExceeded`), a token without the Drive scope
+/// (`insufficientPermissions`), an export format the request chose badly (`badRequest`), a `403`
+/// from a proxy with no reason at all — is about the caller or passes, and the file's text is
+/// still there for a later run.
 ///
 /// Drive documents `fileNotExportable`, `insufficientFilePermissions`, `notFound` and the
 /// caller's reasons at <https://developers.google.com/workspace/drive/api/guides/handle-errors>.
 /// `exportSizeLimitExceeded` is not on that page; Google's issue tracker shows Drive answering
-/// it (<https://issuetracker.google.com/issues/36761333>). Drive's download guide says a file it
-/// flags as abusive downloads only for its owner, with `acknowledgeAbuse`
-/// (<https://developers.google.com/workspace/drive/api/guides/manage-downloads>); rclone's Drive
-/// backend names the reason Drive then answers, `cannotDownloadAbusiveFile`. Drive has answered
-/// `fileNotExportable` live for a plain-text file and a folder, and `notFound` for an unknown
-/// id. No reply with `cannotExportFile` or `cannotDownloadAbusiveFile` has been seen, because no
-/// Drive checked so far held such a file.
-const FILE_REFUSALS: [(u16, &str); 6] = [
+/// it (<https://issuetracker.google.com/issues/36761333>). Drive answers `cannotDownloadFile`
+/// ("This file cannot be downloaded by the user.") to a download its owner turned off
+/// (<https://stackoverflow.com/questions/59966159>) and to a Meet chat file
+/// (<https://forum.rclone.org/t/google-drive-error-403-this-file-cannot-be-downloaded-by-the-user-cannotdownloadfile/52280>).
+/// Drive's download guide says a file it flags as abusive downloads only for its owner, with
+/// `acknowledgeAbuse` (<https://developers.google.com/workspace/drive/api/guides/manage-downloads>);
+/// rclone's Drive backend names the reason Drive then answers, `cannotDownloadAbusiveFile`.
+/// Drive has answered `fileNotExportable` live for a plain-text file and a folder, and `notFound`
+/// for an unknown id. No reply with `cannotExportFile`, `cannotDownloadFile` or
+/// `cannotDownloadAbusiveFile` has been seen here, because no Drive checked so far held such a
+/// file.
+const FILE_REFUSALS: [(u16, &str); 7] = [
     (403, "cannotExportFile"),
     (403, "exportSizeLimitExceeded"),
     (403, "fileNotExportable"),
+    (403, "cannotDownloadFile"),
     (403, "cannotDownloadAbusiveFile"),
     (403, "insufficientFilePermissions"),
     (404, "notFound"),
@@ -953,24 +960,37 @@ mod tests {
         Ok(())
     }
 
-    /// Drive's answer to a download of a file it flags as malware or spam, which only its owner
-    /// may download, with `acknowledgeAbuse` (Drive API "Download and export files"): the reason
-    /// is the file, so a later run gets the same answer.
+    /// Drive's answers to a download it will not give for a reason that is the file itself, so a
+    /// later run gets the same answer: a file whose owner, a shared drive's rule or a data loss
+    /// prevention rule turned off download, and Meet's own text files of a meeting's chat
+    /// (`cannotDownloadFile`); and a file Drive flags as malware or spam, which only its owner may
+    /// download, with `acknowledgeAbuse` (`cannotDownloadAbusiveFile`).
     #[test]
     fn a_download_drive_will_not_give_for_this_file_is_a_refusal() -> Result<()> {
-        let message = "This file has been identified as malware or spam and cannot be downloaded.";
-        assert_eq!(
-            text_reply(
-                "drive/v3/files/a",
-                403,
-                &drive_error(403, "cannotDownloadAbusiveFile", message),
-                None
-            )?,
-            Text::Refused {
-                status: 403,
-                message: message.to_owned()
-            }
-        );
+        for (reason, message) in [
+            (
+                "cannotDownloadFile",
+                "This file cannot be downloaded by the user.",
+            ),
+            (
+                "cannotDownloadAbusiveFile",
+                "This file has been identified as malware or spam and cannot be downloaded.",
+            ),
+        ] {
+            assert_eq!(
+                text_reply(
+                    "drive/v3/files/a",
+                    403,
+                    &drive_error(403, reason, message),
+                    None
+                )?,
+                Text::Refused {
+                    status: 403,
+                    message: message.to_owned()
+                },
+                "{reason}"
+            );
+        }
         Ok(())
     }
 

@@ -7,12 +7,13 @@ use crate::api::client;
 use crate::api::google::{self, Google, Text};
 
 /// The file fields every listing asks for. `size` tells a text file longer than
-/// `max_export_bytes` before any of it is downloaded. `description`, `permissions(emailAddress)`,
+/// `max_export_bytes` before any of it is downloaded, and `capabilities(canDownload)` a text file
+/// Drive would not let the caller download. `description`, `permissions(emailAddress)`,
 /// `sharingUser` and `driveId` are asked for the content net alone, and the record stores none
 /// of them, nor `lastModifyingUser`'s address.
-const FILE_FIELDS: &str = "files(id,name,mimeType,size,modifiedTime,webViewLink,owners(displayName,emailAddress),lastModifyingUser(displayName,emailAddress),sharingUser(displayName,emailAddress),parents,driveId,description,permissions(emailAddress)),nextPageToken";
+const FILE_FIELDS: &str = "files(id,name,mimeType,size,capabilities(canDownload),modifiedTime,webViewLink,owners(displayName,emailAddress),lastModifyingUser(displayName,emailAddress),sharingUser(displayName,emailAddress),parents,driveId,description,permissions(emailAddress)),nextPageToken";
 /// The change fields the changes feed asks for.
-const CHANGE_FIELDS: &str = "changes(removed,fileId,file(id,name,mimeType,size,modifiedTime,trashed,webViewLink,owners(displayName,emailAddress),lastModifyingUser(displayName,emailAddress),sharingUser(displayName,emailAddress),parents,driveId,description,permissions(emailAddress))),nextPageToken,newStartPageToken";
+const CHANGE_FIELDS: &str = "changes(removed,fileId,file(id,name,mimeType,size,capabilities(canDownload),modifiedTime,trashed,webViewLink,owners(displayName,emailAddress),lastModifyingUser(displayName,emailAddress),sharingUser(displayName,emailAddress),parents,driveId,description,permissions(emailAddress))),nextPageToken,newStartPageToken";
 
 /// One page of the changes feed: the files it carries and the token that follows it.
 #[derive(Clone, Debug, Default)]
@@ -225,11 +226,14 @@ mod tests {
     }
 
     /// Both listings ask Drive for each file's size, which tells a text file longer than
-    /// `max_export_bytes` before any of it is downloaded.
+    /// `max_export_bytes` before any of it is downloaded, and whether the caller may download
+    /// it, which tells a download Drive would refuse before it is asked for.
     #[test]
-    fn both_listings_ask_for_each_files_size() {
+    fn both_listings_ask_for_each_files_size_and_whether_it_may_be_downloaded() {
         for fields in [FILE_FIELDS, CHANGE_FIELDS] {
-            assert!(fields.contains(",size,"), "{fields}");
+            for wanted in [",size,", ",capabilities(canDownload),"] {
+                assert!(fields.contains(wanted), "{wanted}: {fields}");
+            }
         }
     }
 }

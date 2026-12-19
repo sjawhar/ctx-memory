@@ -323,15 +323,16 @@ fn a_text_file_is_stored_as_its_downloaded_text() -> Result<()> {
     Ok(())
 }
 
-/// Text is told by the type Drive names, `text/plain` or `text/markdown`, or, when Drive names
-/// only the generic `application/octet-stream`, by a `.txt` or `.md` name in any case. Control: a
-/// generic file of another name, and a file of another type whatever its name, are stored by
-/// name and type, and never downloaded.
+/// Text is told by the type Drive names, `text/plain`, `text/markdown` or `text/x-markdown`, or,
+/// when Drive names only the generic `application/octet-stream`, by a `.txt` or `.md` name in any
+/// case. Control: a generic file of another name, and a file of another type whatever its name,
+/// are stored by name and type, and never downloaded.
 #[test]
 fn a_text_file_is_told_by_its_type_or_by_a_generic_files_name() -> Result<()> {
     for (mime, name, text) in [
         ("text/plain", "notes.txt", true),
         ("text/markdown", "summary.md", true),
+        ("text/x-markdown", "summary.md", true),
         ("application/octet-stream", "summary.md", true),
         ("application/octet-stream", "NOTES.TXT", true),
         ("application/octet-stream", "recording.bin", false),
@@ -366,24 +367,32 @@ fn a_text_file_is_told_by_its_type_or_by_a_generic_files_name() -> Result<()> {
 
 /// A text file longer than `max_export_bytes` is stored by name and type, as any other uploaded
 /// file is, with one warning that names it and the cap: told by the size Drive names, before any
-/// download, or, when Drive names none, by a download the cap cut short. Control: a file of
-/// exactly the cap is stored as its text, with no warning.
+/// download; by a download the cap cut short, when Drive names no size or too small a one, and
+/// then the warning names no size; or by its text, decoded, being longer than the cap though its
+/// bytes are not. Control: a file of exactly the cap is stored as its text, with no warning.
 #[test]
 fn an_oversize_text_file_is_stored_by_name_with_one_warning() -> Result<()> {
     let cap = 20;
     let name = "Long sync 2026-10-25_original.txt";
     let whole = "x".repeat(cap);
-    for (size, truncated, kept) in [
-        (Some(cap + 1), false, false),
-        (None, true, false),
-        (Some(cap), false, true),
+    // Each `é` is two bytes of UTF-8 for one of the file's: its UTF-16 text, decoded, is longer.
+    let grown = "é".repeat(cap);
+    for (size, answer, truncated, named) in [
+        (Some(cap + 1), &whole, false, Some(cap + 1)),
+        (None, &whole, true, None),
+        (Some(10), &whole, true, None),
+        (Some(cap), &grown, false, None),
+        (Some(cap), &whole, false, None),
     ] {
         let api = feed_of(
             vec![uploaded(TRANSCRIPT, name, "text/plain", size)],
-            &[(TRANSCRIPT, &whole, truncated)],
+            &[(TRANSCRIPT, answer.as_str(), truncated)],
         );
         let messages = fetch_feed(&api, &json!({"max_export_bytes": cap}))?;
-        let label = format!("size {size:?}, truncated {truncated}");
+        let label = format!(
+            "size {size:?}, {} bytes, truncated {truncated}",
+            answer.len()
+        );
 
         let records = records(&messages);
         let [record] = records.as_slice() else {
@@ -396,7 +405,7 @@ fn an_oversize_text_file_is_stored_by_name_with_one_warning() -> Result<()> {
             "{label}: {:?}",
             api.calls.borrow()
         );
-        if kept {
+        if !truncated && answer.len() <= cap && size.is_some_and(|size| size <= cap) {
             assert_eq!(record.text, whole, "{label}");
             assert_eq!(warnings, Vec::<String>::new(), "{label}");
             continue;
@@ -413,9 +422,109 @@ fn an_oversize_text_file_is_stored_by_name_with_one_warning() -> Result<()> {
         ] {
             assert!(warning.contains(&named), "{label}: {named}: {warning}");
         }
-        if let Some(size) = size {
-            assert!(warning.contains(&size.to_string()), "{label}: {warning}");
+        match (named, size) {
+            (Some(named), _) => assert!(
+                warning.contains(&format!("of {named} bytes")),
+                "{label}: {warning}"
+            ),
+            (None, Some(size)) => assert!(
+                !warning.contains(&format!("of {size} bytes")),
+                "{label}: {warning}"
+            ),
+            (None, None) => {}
         }
+    }
+    Ok(())
+}
+
+/// A text file whose content is not text, more than 1% of it NUL or not valid in its encoding
+/// (U+FFFD), as a binary file named `.txt` or UTF-16 with no byte-order mark is, is stored by
+/// name and type with one warning that names it, and none of its content is stored. Control: a
+/// text with one such character in 200 is stored as its text.
+#[test]
+fn a_text_file_whose_content_is_not_text_is_stored_by_name() -> Result<()> {
+    let name = "capture.txt";
+    let utf16_le: String = "the follow-up is tracked"
+        .chars()
+        .flat_map(|c| [c, '\0'])
+        .collect();
+    let noise = "\u{FFFD}\u{FFFD}PK\u{3}\u{4}\u{FFFD}".repeat(20);
+    let mostly_text = format!("{}\0", "x".repeat(199));
+    for (answer, kept) in [(&utf16_le, false), (&noise, false), (&mostly_text, true)] {
+        let api = feed_of(
+            vec![uploaded(TRANSCRIPT, name, "text/plain", Some(answer.len()))],
+            &[(TRANSCRIPT, answer.as_str(), false)],
+        );
+        let messages = fetch_feed(&api, &json!({}))?;
+
+        let records = records(&messages);
+        let [record] = records.as_slice() else {
+            bail!("{answer:?}: want one record, got {records:?}");
+        };
+        let warnings = warnings(&messages);
+        if kept {
+            assert_eq!(&record.text, answer);
+            assert_eq!(warnings, Vec::<String>::new());
+            continue;
+        }
+        assert_eq!(record.text, format!("{name} (text/plain)"), "{answer:?}");
+        let [warning] = warnings.as_slice() else {
+            bail!("{answer:?}: want one warning, got {warnings:?}");
+        };
+        assert!(
+            warning.contains(&format!("drive:{TRANSCRIPT} {name}"))
+                && warning.contains("not text")
+                && warning.contains("stored as metadata only"),
+            "{warning}"
+        );
+    }
+    Ok(())
+}
+
+/// A text file Drive says the caller may not download (`capabilities.canDownload` false) is not
+/// asked for: it is stored by name and type with one warning that names it, and the cursor moves
+/// past it. Control: the same file Drive says may be downloaded is downloaded and stored.
+#[test]
+fn a_text_file_the_caller_may_not_download_is_not_asked_for() -> Result<()> {
+    let name = "Weekly sync - Chat.txt";
+    for may in [false, true] {
+        let mut file = uploaded(TRANSCRIPT, name, "text/plain", Some(TRANSCRIPT_TEXT.len()));
+        if let Some(fields) = file.as_object_mut() {
+            fields.insert("capabilities".to_owned(), json!({"canDownload": may}));
+        }
+        let api = feed_of(vec![file], &[(TRANSCRIPT, TRANSCRIPT_TEXT, false)]);
+        let messages = fetch_feed(&api, &json!({}))?;
+
+        assert_eq!(
+            asked(&api, "download", TRANSCRIPT),
+            may,
+            "{:?}",
+            api.calls.borrow()
+        );
+        let records = records(&messages);
+        let [record] = records.as_slice() else {
+            bail!("may {may}: want one record, got {records:?}");
+        };
+        assert_eq!(
+            stream_cursor(&messages, STREAM_CHANGES),
+            Some("token-2@2026-10-25T18:00:00Z".to_owned())
+        );
+        let warnings = warnings(&messages);
+        if may {
+            assert_eq!(record.text, TRANSCRIPT_TEXT);
+            assert_eq!(warnings, Vec::<String>::new());
+            continue;
+        }
+        assert_eq!(record.text, format!("{name} (text/plain)"));
+        let [warning] = warnings.as_slice() else {
+            bail!("want one warning, got {warnings:?}");
+        };
+        assert!(
+            warning.contains(&format!("drive:{TRANSCRIPT} {name}"))
+                && warning.contains("canDownload")
+                && warning.contains("stored as metadata only"),
+            "{warning}"
+        );
     }
     Ok(())
 }

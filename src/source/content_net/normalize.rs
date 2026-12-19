@@ -8,13 +8,16 @@ use unicode_normalization::UnicodeNormalization as _;
 /// `text` as a reader of it would see it, when that differs from how it reads: folded
 /// iCalendar lines unfolded, HTML tags taken out, entities and percent-escapes decoded, folded
 /// to NFKC, every format character (`\p{Cf}`, soft hyphens and zero-width characters among them)
-/// dropped, Unicode dashes read as `-`, and a line break after a hyphen joined. `None` when
-/// `text` holds nothing any of those would change.
+/// dropped, every control character (`\p{Cc}`) but tab, line feed and carriage return dropped,
+/// as the human printers drop them ([`crate::output::printable`]), Unicode dashes read as `-`,
+/// and a line break after a hyphen joined. `None` when `text` holds nothing any of those would
+/// change.
 pub(super) fn normalized(text: &str) -> Option<String> {
-    if !text
-        .bytes()
-        .any(|byte| matches!(byte, b'<' | b'&' | b'%' | b'\n') || !byte.is_ascii())
-    {
+    if !text.bytes().any(|byte| {
+        matches!(byte, b'<' | b'&' | b'%' | b'\n')
+            || !byte.is_ascii()
+            || (byte.is_ascii_control() && !matches!(byte, b'\t' | b'\r'))
+    }) {
         return None;
     }
     let unfolded = unfold(text);
@@ -23,7 +26,10 @@ pub(super) fn normalized(text: &str) -> Option<String> {
     let unescaped = decode_percents(&decoded);
     let read = unescaped
         .nfkc()
-        .filter(|c| get_general_category(*c) != GeneralCategory::Format)
+        .filter(|c| {
+            get_general_category(*c) != GeneralCategory::Format
+                && (!c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+        })
         .map(|c| match c {
             '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FE58}' | '\u{FE63}' | '\u{FF0D}' => '-',
             c => c,

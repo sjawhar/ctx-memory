@@ -18,14 +18,18 @@
 //! such a file to whichever of them stored it.
 //!
 //! A Doc, Sheet or Slides file is stored as its exported text, capped at `max_export_bytes`. A
-//! text file (`text/plain` or `text/markdown`, or `application/octet-stream` named `*.txt` or
-//! `*.md`) is stored as its downloaded text when it is at most `max_export_bytes`, and as
-//! metadata with a warning when it is longer. Any other file is stored as metadata with a
-//! warning, so one large recording cannot stall a fetch. So is a file Drive will not export or
-//! download for a reason that is the file itself — download restricted, too large to export, of
-//! a kind Drive does not export, flagged as malware or spam, not readable by the user, or gone —
-//! so one such file cannot stop the stream on every run. Any other refusal, such as a spent daily
-//! limit, ends the stream with an error, so its cursor stays before the file.
+//! text file (`text/plain`, `text/markdown` or `text/x-markdown`, or `application/octet-stream`
+//! named `*.txt` or `*.md`) is stored as its downloaded text when both the file and its decoded
+//! text are at most `max_export_bytes`, and as metadata with a warning when either is longer,
+//! when its content is not text, or when the listing says the caller may not download it
+//! (`capabilities.canDownload` false). Any other file is stored as metadata with a warning, so
+//! one large recording cannot stall a fetch. So is a file Drive will not export or download for
+//! a reason that is the file itself — download restricted (`cannotExportFile`,
+//! `cannotDownloadFile`), too large to export, of a kind Drive does not export, flagged as
+//! malware or spam, not readable by the user, or gone — so one such file cannot stop the stream
+//! on every run. Any other refusal, such as a spent daily limit, ends the stream with an error,
+//! so its cursor stays before the file. The changes feed reads at most `MAX_CHANGED_FILES` files
+//! a run; a listing reads every file of its slice.
 //!
 //! A file whose metadata or text names a key of the content net ([`super::content_net`]) is
 //! never stored, on every stream: the changes feed, the listing by time and the Meet folder.

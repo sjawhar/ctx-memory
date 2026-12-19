@@ -136,6 +136,31 @@ fn a_key_is_matched_through_escapes_format_characters_and_compatibility_forms() 
     Ok(())
 }
 
+/// The net reads text as the human printers show it ([`crate::output::printable`]): every
+/// control character but tab, line feed and carriage return is dropped. So a key that NULs
+/// split, as reading UTF-16 with no byte-order mark as UTF-8 splits every character, still names
+/// the key, as do a bell and an escape inside it. Control: the same text naming another key does
+/// not match, and the text with no control character matches.
+#[test]
+fn a_key_that_control_characters_split_is_read_as_the_printers_show_it() -> Result<()> {
+    let synth = net(&["SYNTH"])?;
+    let utf16_le = |text: &str| text.chars().flat_map(|c| [c, '\0']).collect::<String>();
+    for (text, other) in [
+        (
+            utf16_le("the follow-up is tracked in SYNTH-12"),
+            utf16_le("the follow-up is tracked in SYNTHB-12"),
+        ),
+        ("SYN\u{7}TH-12".to_owned(), "SYN\u{7}THB-12".to_owned()),
+        ("SYNTH\u{1b}-12".to_owned(), "SYNTHB\u{1b}-12".to_owned()),
+        ("SYN\u{9b}TH-12".to_owned(), "SYN\u{9b}THB-12".to_owned()),
+    ] {
+        assert!(synth.matches(&text), "{text:?}");
+        assert!(!synth.matches(&other), "{other:?}");
+    }
+    assert!(synth.matches("the follow-up is tracked in SYNTH-12"));
+    Ok(())
+}
+
 /// A value names a key when any string it holds, at any depth, does; a record when its
 /// title, text, author, label, link or raw data does. The key named is the configured one.
 #[test]
