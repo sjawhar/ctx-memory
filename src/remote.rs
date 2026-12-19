@@ -345,11 +345,9 @@ impl Client {
         )
     }
 
-    /// The protocol the server speaks when it is older than `since`, and so would misread or
-    /// not have what the request needs: `expect_sha256`, which a server older than
-    /// [`protocol::GUARDED_SINCE`] takes for a field it does not know and writes the record
-    /// unchecked, or [`protocol::CHANGE_ROUTE`], which a server older than
-    /// [`protocol::CHANGED_SINCE`] does not have. `None` when the server is new enough.
+    /// The protocol the server speaks when it is older than `since`, one of the `*_SINCE`
+    /// constants of [`protocol`], and so would misread or not have what the request needs.
+    /// `None` when the server is new enough.
     fn too_old_for(&self, since: u32) -> Result<Option<u32>> {
         let server = self.protocol()?;
         Ok((server < since).then_some(server))
@@ -789,8 +787,17 @@ fn too_old_for_change(server: u32) -> String {
     )
 }
 
-/// Prints why a guarded write was not made and fails the command: the JSON error envelope, or
-/// the reason alone as text, on standard output, where a refusal is printed too.
+/// Why `dossier --named` was not sent to a server of protocol `server`.
+fn too_old_for_named(server: u32) -> String {
+    format!(
+        "server too old for dossier --named: it speaks protocol {server}, --named needs {}; \
+         nothing was asked",
+        protocol::NAMED_SINCE
+    )
+}
+
+/// Prints why a request was not sent and fails the command: the JSON error envelope, or the
+/// reason alone as text, on standard output, where a refusal is printed too.
 fn report_unwritten(
     reason: String,
     json: bool,
@@ -932,13 +939,22 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
             Ok(Some(Outcome::Pass))
         }
         Remote::Protocol => report_protocol(sink, cli.json, Some(client()?.protocol()?)).map(Some),
-        Remote::Forward => {
-            let argv = forwarded_argv()?;
-            let drafts = local_drafts(&cli.command)?;
-            let captured = client()?.command(&argv, &drafts)?;
-            report_forwarded(&captured, cli.json, sink).map(Some)
+        Remote::Forward => forward(cli, &client()?, sink).map(Some),
+    }
+}
+
+/// Runs a read command on the server and prints its answer; `dossier --named` goes only to a
+/// server of [`protocol::NAMED_SINCE`] or later, and an older one is asked nothing.
+fn forward(cli: &Cli, client: &Client, sink: &mut Sink<'_>) -> Result<Outcome> {
+    if matches!(cli.command, Command::Dossier { named: true, .. }) {
+        if let Some(server) = client.too_old_for(protocol::NAMED_SINCE)? {
+            return report_unwritten(too_old_for_named(server), cli.json, "dossier", sink);
         }
     }
+    let argv = forwarded_argv()?;
+    let drafts = local_drafts(&cli.command)?;
+    let captured = client.command(&argv, &drafts)?;
+    report_forwarded(&captured, cli.json, sink)
 }
 
 /// Prints what a forwarded command printed, on this process's standard output and error, and

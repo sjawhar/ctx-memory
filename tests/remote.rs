@@ -223,7 +223,7 @@ fn a_session_the_header_cannot_carry_is_not_sent_and_the_caller_is_told() -> Res
 
 /// The protocol version this release's client speaks, pinned as the wire carries it, so a
 /// release that changes it changes these tests too.
-const PROTOCOL: &str = "3";
+const PROTOCOL: &str = "4";
 
 /// Every request names the protocol version the client speaks in `X-Ctx-Protocol`, so a server
 /// can refuse a route whose meaning changed since that version rather than misread it: a read, a
@@ -322,7 +322,7 @@ fn ctx_protocol_reports_the_client_s_and_the_server_s_versions() -> Result<()> {
             .with_context(|| format!("{what}: decoding {}", client.stdout))?;
         assert_eq!(
             envelope.get("data"),
-            Some(&json!({ "client": 3, "server": server })),
+            Some(&json!({ "client": 4, "server": server })),
             "{what}: {}",
             client.stdout
         );
@@ -404,7 +404,7 @@ fn ctx_protocol_asks_the_protocol_route_first_and_healthz_only_after_a_bare_404(
             .with_context(|| format!("{what}: decoding {}", client.stdout))?;
         assert_eq!(
             envelope.get("data"),
-            Some(&json!({ "client": 3, "server": server })),
+            Some(&json!({ "client": 4, "server": server })),
             "{what}: {}",
             client.stdout
         );
@@ -2388,6 +2388,32 @@ fn a_protocol_2_server_is_sent_no_change() -> Result<()> {
         client.stderr
     );
     assert_eq!(server.hits("/v1/records/change")?, 0);
+    Ok(())
+}
+
+/// `ctx dossier --named` is protocol 4's: a server of protocol 3 refuses the flag as an argument
+/// it does not know, which reads as if the local `ctx` lacked it. The client asks the server's
+/// protocol first and sends nothing to an older one: it exits 1 and says the server is too old
+/// for `dossier --named`.
+#[test]
+fn a_protocol_3_server_is_sent_no_dossier_named() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
+    let client = run_client(
+        &["dossier", "--named", "Ada"],
+        None,
+        &[("CTX_SERVER", &server.url(""))],
+    )?;
+
+    assert_eq!(client.exit_code, 1, "{}{}", client.stdout, client.stderr);
+    assert!(
+        format!("{}{}", client.stdout, client.stderr)
+            .contains("server too old for dossier --named"),
+        "{}{}",
+        client.stdout,
+        client.stderr
+    );
+    assert_eq!(server.hits("/v1/command")?, 0);
     Ok(())
 }
 

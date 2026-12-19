@@ -93,7 +93,7 @@ function askInstead(tool: ReadTool, argv: string[]): string {
 		case "ctx_pending":
 			return "Ask again with limit 1. If that is refused too, the window's next message is too long to list even alone: write nothing, name this in your report, and end without the result line.";
 		case "ctx_dossier":
-			return "Name the entity more narrowly.";
+			return "Name the entity more narrowly, or ask with named: true for only the records with that name.";
 		case "ctx_rules":
 			return "The rules page and schemas are too long to read: write nothing, name this in your report, and end without the result or completion line.";
 	}
@@ -760,12 +760,19 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "ctx_dossier",
 		label: "Dossier",
-		description: "Find the records that mention an entity: `ctx --json dossier -- <entity>`." + whole,
+		description:
+			"Find the records that mention an entity: `ctx --json dossier [--named] -- <entity>`. named lists only the records whose name or one of whose aliases is the entity." +
+			whole,
 		parameters: z.object({
 			entity: z.string().describe("The person, project or other entity to look for"),
+			named: z
+				.boolean()
+				.optional()
+				.describe("List only the records whose name or one of whose aliases is the entity, each with its path, type, name, aliases and any emails it lists"),
 		}),
 		approval: "read",
 		loadMode: "essential",
-		execute: (_id, params, signal) => readCtx("ctx_dossier", ["dossier", "--", params.entity], signal),
+		execute: (_id, params, signal) =>
+			readCtx("ctx_dossier", ["dossier", ...(params.named ? ["--named"] : []), "--", params.entity], signal),
 	});
 }

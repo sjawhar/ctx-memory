@@ -379,6 +379,33 @@ impl Doc {
             .map_or_else(|| self.rel.to_string_lossy().into_owned(), str::to_owned)
     }
 
+    /// Whether `name` is this record's path without `.md` ([`Self::stem`]) or its file name
+    /// without `.md`, compared by [`same_name`].
+    #[must_use]
+    pub fn is_path_named(&self, name: &str) -> bool {
+        same_name(&self.stem(), name)
+            || self
+                .rel
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| same_name(stem, name))
+    }
+
+    /// Whether `name` is this record's `name` or one of its `aliases`, compared by
+    /// [`same_name`].
+    #[must_use]
+    pub fn is_named(&self, name: &str) -> bool {
+        self.front
+            .name
+            .as_deref()
+            .is_some_and(|own| same_name(own, name))
+            || self
+                .front
+                .aliases
+                .iter()
+                .any(|alias| same_name(alias, name))
+    }
+
     /// Quotes are provenance anchors: frontmatter `quote:`, a `quotes:` entry, or a
     /// markdown blockquote.
     #[must_use]
@@ -389,6 +416,31 @@ impl Doc {
                 .lines()
                 .any(|line| line.trim_start().starts_with("> "))
     }
+}
+
+/// Whether `a` and `b` are one name: the same words in the same order, however they are
+/// spaced, each word compared by [`same_word`].
+#[must_use]
+pub fn same_name(a: &str, b: &str) -> bool {
+    let mut a_words = a.split_whitespace();
+    let mut b_words = b.split_whitespace();
+    loop {
+        match (a_words.next(), b_words.next()) {
+            (None, None) => return true,
+            (Some(a_word), Some(b_word)) if same_word(a_word, b_word) => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Whether `a` and `b` are one word once each character is lowercased, letters outside ASCII
+/// included. Nothing is case-folded or normalized beyond that, so `ß` is not `ss` and a
+/// composed `é` is not `e` followed by a combining accent.
+#[must_use]
+pub fn same_word(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
 }
 
 /// A parsed Obsidian-style wikilink.

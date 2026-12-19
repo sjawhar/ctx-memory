@@ -9,9 +9,9 @@ use ctx_memory::protocol::{
     sha256_hex, Captured, ChangeRequest, CommandRequest, Committed, DeleteFile, DeleteRequest,
     Draft, Finding, MarkerRequest, MarkerResponse, PageRequest, PageResponse, PutBatchRequest,
     PutRequest, RecordFile, Refused, Stale, CHANGED_SINCE, CHANGE_ROUTE, COMMAND_ROUTE,
-    DEADLINE_HEADER, DELETE_ROUTE, GUARDED_SINCE, HEALTH_ROUTE, MARKER_ROUTE, PAGED_SINCE,
-    PAGE_ROUTE, PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, READY_ROUTE, STALE_RECORD, VERSION,
-    VERSION_HEADER,
+    DEADLINE_HEADER, DELETE_ROUTE, GUARDED_SINCE, HEALTH_ROUTE, MARKER_ROUTE, NAMED_SINCE,
+    PAGED_SINCE, PAGE_ROUTE, PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, READY_ROUTE, STALE_RECORD,
+    VERSION, VERSION_HEADER,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -79,12 +79,14 @@ fn the_protocol_version_and_where_it_travels_are_pinned() {
 /// Protocol 2 is the record put guard: a client sends `expect_sha256` only to a server of
 /// protocol 2 or later, since an older one would write the record without checking it. Protocol
 /// 3 adds one change, `/v1/records/change`, which a client sends only to a server of protocol 3
-/// or later, since an older one has no such route.
+/// or later, since an older one has no such route. Protocol 4 adds `ctx dossier --named`, a
+/// flag a server of protocol 3 refuses.
 #[test]
-fn the_protocol_is_3_since_one_change() {
-    assert_eq!(VERSION, 3);
+fn the_protocol_is_4_since_dossier_named() {
+    assert_eq!(VERSION, 4);
     assert_eq!(GUARDED_SINCE, 2);
     assert_eq!(CHANGED_SINCE, 3);
+    assert_eq!(NAMED_SINCE, 4);
     assert_eq!(CHANGE_ROUTE, "/v1/records/change");
     assert_eq!(DEADLINE_HEADER, "X-Ctx-Deadline-Ms");
 }

@@ -1027,6 +1027,11 @@ fn the_reads_program_withholds_free_text() -> Result<()> {
             json!(["--entity", "(withheld)"]),
         ),
         (
+            "ctx_dossier",
+            json!({"entity": "-secretword", "named": true}),
+            json!(["--entity", "(withheld)", "--named"]),
+        ),
+        (
             "ctx_record_show",
             json!({"path": "-secretword"}),
             json!(["--path", "(withheld)"]),

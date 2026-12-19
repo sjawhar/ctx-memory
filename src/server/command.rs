@@ -156,7 +156,7 @@ fn describe(argv: &[String], parsed: Option<&cli::Cli>, note: &Note) {
             note.command(command.name());
             match command {
                 cli::Command::Search { query, .. } => note.query(query),
-                cli::Command::Dossier { entity } => note.query(entity),
+                cli::Command::Dossier { entity, .. } => note.query(entity),
                 cli::Command::Record {
                     command:
                         cli::RecordCommand::Show { path }

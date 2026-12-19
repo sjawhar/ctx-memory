@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::delta::Staleness;
 use crate::output::printable;
 use crate::schema::{today_utc, OPEN_KINDS, OPEN_STATES};
-use crate::tree::{wikilinks, Doc, Resolution, Tree};
+use crate::tree::{same_name, same_word, wikilinks, Doc, Resolution, Tree};
 
 #[derive(Debug, Clone)]
 pub struct LinkedFilter {
@@ -52,7 +52,8 @@ pub fn parse_linked(input: &str) -> std::result::Result<LinkedFilter, String> {
 pub struct OpenFilter<'a> {
     /// Each filter must match a record the item links to.
     pub linked: &'a [LinkedFilter],
-    /// The item's owner must be one of these people; `linked` names a record `linked` matched.
+    /// The item's owner must be one of these people, or name one of them among the people it
+    /// joins with `and` or commas; `linked` names a record `linked` matched.
     pub owners: &'a [String],
     /// The item must wait on one of these people, matched as an owner is.
     pub waiting_on: &'a [String],
@@ -298,9 +299,11 @@ fn any_person_matches(
     Ok(false)
 }
 
-/// Whether `person`, as a record names someone, is one of `names`: the whole name in any
-/// case, or, when `person` links a record, that record's stem or link target. The name
-/// `linked` stands for a record a `--linked` filter matched.
+/// Whether `person`, as a record names someone, is one of `names`: the whole name, or one of
+/// the names it joins with `and` or commas ([`joins_name`]), compared by [`same_name`]; or,
+/// when `person` links a record, that record's stem or link target, compared the same way, or
+/// a name [`Doc::is_named`] accepts. The name `linked` stands for a record a `--linked`
+/// filter matched.
 fn person_matches(
     tree: &Tree,
     document: &Doc,
@@ -310,7 +313,7 @@ fn person_matches(
 ) -> Result<bool> {
     if names
         .iter()
-        .any(|name| name != "linked" && person.eq_ignore_ascii_case(name))
+        .any(|name| name != "linked" && (same_name(person, name) || joins_name(person, name)))
     {
         return Ok(true);
     }
@@ -333,6 +336,35 @@ fn person_matches(
     Ok(false)
 }
 
+/// Whether `field` names `name` as one of the people it joins with commas or the word `and`,
+/// in any case, as `Ada Lovelace, Grace Hopper and Alan Turing` names three: each joined name
+/// is compared whole, word for word by [`same_word`], so `Ada` names no one there. A single
+/// name that holds `and` or a comma is read as the names they join.
+fn joins_name(field: &str, name: &str) -> bool {
+    if name.split_whitespace().next().is_none() {
+        return false;
+    }
+    field.split(',').any(|list| {
+        let mut words = list.split_whitespace().peekable();
+        while words.peek().is_some() {
+            let mut wanted = name.split_whitespace();
+            let mut same = true;
+            for word in words.by_ref() {
+                if word.eq_ignore_ascii_case("and") {
+                    break;
+                }
+                same &= wanted
+                    .next()
+                    .is_some_and(|expected| same_word(expected, word));
+            }
+            if same && wanted.next().is_none() {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 fn person_name_matches(
     tree: &Tree,
     document: &Doc,
@@ -344,8 +376,9 @@ fn person_name_matches(
         .docs
         .get(person_position)
         .ok_or_else(|| anyhow!("person link points outside the tree"))?;
-    Ok(person.stem().eq_ignore_ascii_case(name)
-        || target.eq_ignore_ascii_case(name)
+    Ok(person.is_path_named(name)
+        || same_name(target, name)
+        || person.is_named(name)
         || matches!(tree.resolve(document, name), Resolution::Found(position) if position == person_position))
 }
 
