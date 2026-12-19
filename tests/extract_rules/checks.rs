@@ -4,8 +4,8 @@
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
-use ctx_memory::extract::config::Config;
 use ctx_memory::extract::{check, render, verdict};
+use ctx_memory::extract_toml::Config;
 use ctx_memory::unit::Unit;
 
 use super::{

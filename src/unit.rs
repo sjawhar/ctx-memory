@@ -362,7 +362,7 @@ pub(crate) struct Sources<'a> {
     pub(crate) schemes_of: BTreeMap<String, Vec<String>>,
     /// `extract.toml`'s `[meetings]`: the transcript streams, and the zone a meeting with no
     /// event time reads their days in.
-    pub(crate) meetings: crate::extract::config::Meetings,
+    pub(crate) meetings: crate::extract_toml::Meetings,
     pub(crate) docs: BTreeMap<String, &'a Doc>,
 }
 

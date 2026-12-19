@@ -9,10 +9,10 @@ use anyhow::{bail, Context as _, Result};
 use serde_json::{json, Value};
 
 use ctx_memory::eligibility::AuthorKind;
-use ctx_memory::extract::config::Config;
 use ctx_memory::extract::render::{self, RENDERER_VERSION};
 use ctx_memory::extract::tier::{tier, Facts};
 use ctx_memory::extract::{check, verdict};
+use ctx_memory::extract_toml::Config;
 
 use super::{answered, question_unit, ANSWER, REPLY, ROOT};
 

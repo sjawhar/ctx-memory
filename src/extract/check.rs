@@ -26,11 +26,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{Duration, NaiveDate};
 use serde_json::Value;
 
-use super::config::Config;
 use super::given::{cites, given, sources, Given, Source};
 use super::inventory::{self, changeable, changes_status, status_of, Shape};
 use super::tier::tier;
 use super::verdict::{NewRecord, Reason, RecordVerdict, Verdict};
+use crate::extract_toml::Config;
 use crate::resolve::{long_enough, quote_holds};
 use crate::tree::{instruction_file, same_name};
 use crate::unit::joins::{FoundBy, Meeting};

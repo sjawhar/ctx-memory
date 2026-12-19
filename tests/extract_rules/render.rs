@@ -5,8 +5,8 @@ use anyhow::{anyhow, Context as _, Result};
 use chrono::NaiveDate;
 use serde_json::{json, Value};
 
-use ctx_memory::extract::config::Config;
 use ctx_memory::extract::{inventory, render, verdict};
+use ctx_memory::extract_toml::Config;
 use ctx_memory::records_schema::{SchemaFile, Validators};
 use ctx_memory::tree::parse_yaml;
 use ctx_memory::unit::Unit;

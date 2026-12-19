@@ -6,8 +6,8 @@ use anyhow::Result;
 use serde_json::json;
 
 use ctx_memory::eligibility::AuthorKind;
-use ctx_memory::extract::config::Config;
 use ctx_memory::extract::tier::{tier, Facts};
+use ctx_memory::extract_toml::Config;
 use ctx_memory::unit::Cited;
 
 fn settings(tiers: &serde_json::Value) -> Result<Config> {

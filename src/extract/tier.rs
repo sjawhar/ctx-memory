@@ -9,8 +9,8 @@
 //! - 1: anyone else's own message, a colleague's own Drive document among them: the Drive
 //!   source keeps no author id, so there is nothing to compare.
 
-use super::config::Config;
 use crate::eligibility::AuthorKind;
+use crate::extract_toml::Config;
 use crate::thread::notes_title;
 
 /// What a quote's tier is read from: the facts the unit gives of its message.

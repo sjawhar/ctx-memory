@@ -14,7 +14,7 @@
 //! carries no source text and no prose of an error, which may quote it.
 
 pub mod check;
-pub mod config;
+pub mod filter_check;
 pub mod given;
 pub mod inventory;
 pub mod line;
@@ -33,7 +33,6 @@ use anyhow::{bail, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
 
-use self::config::Config;
 use self::line::{Turn, Usage};
 use self::links::Page;
 use self::model::{Model, MAX_OUTPUT_TOKENS};
@@ -43,6 +42,7 @@ use self::render::Plan;
 use self::verdict::{Reason, Verdict, TOOL};
 use crate::cli::{ExtractArgs, ExtractCommand};
 use crate::config::UserConfig;
+use crate::extract_toml::Config;
 use crate::ledger;
 use crate::output::{Outcome, Sink};
 use crate::protocol::{RecordFile, Refused, ThreadStamp, LEDGER_SINCE};
@@ -62,7 +62,7 @@ const LINK_TRIES: usize = 4;
 /// not an error: the command goes on to the next and exits 1.
 pub fn run(arguments: &ExtractArgs, sink: &mut Sink<'_>) -> Result<Outcome> {
     if let Some(ExtractCommand::Filter { check, samples }) = &arguments.command {
-        return config::filter_check(check, samples, sink);
+        return filter_check::filter_check(check, samples, sink);
     }
     let user = UserConfig::load()?;
     let Some(base) = remote::server_url(&user) else {
