@@ -12,16 +12,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_replace;
 use crate::config::SourceConfig;
-use crate::eligibility::Eligibility;
+use crate::context::Context;
+use crate::eligibility::{AuthorKind, Eligibility};
 use crate::embed::{cosine, Embed, MEANING_THRESHOLD};
 use crate::exclude::Exclusion;
 use crate::index;
 use crate::output;
 use crate::pointer::Schemes;
-use crate::record::Record;
+use crate::record::{flatten, Byline, Record};
 use crate::schema::{OPEN_KINDS, OPEN_STATES};
 use crate::source::slack::Mentions;
 use crate::source::{self, MAX_POINTER_BYTES};
+use crate::store::Store;
 use crate::tree::{Doc, Tree};
 use crate::windows::{self, SourcedRecord, Window, WindowId};
 
@@ -67,6 +69,13 @@ pub struct Match {
     pub how: String,
 }
 
+/// Whether JSON leaves `author_kind` out: for anyone but an agent or a bot, so an entry without
+/// it is neither.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference.
+const fn unnamed(author_kind: &AuthorKind) -> bool {
+    !matches!(author_kind, AuthorKind::Agent | AuthorKind::Bot)
+}
+
 /// A new non-context source record and its tree matches.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -75,6 +84,11 @@ pub struct NewMessage {
     pub label: Option<String>,
     pub ts: DateTime<Utc>,
     pub author: Option<String>,
+    /// Who wrote it, once an answer has served it ([`Delta::serve`]): the kind the text writes
+    /// in its [`Byline`]. JSON names it only for an agent or a bot, and a window's `delta.json`
+    /// never holds it.
+    #[serde(default, skip_serializing_if = "unnamed")]
+    pub author_kind: AuthorKind,
     pub is_reply: bool,
     pub thread: Option<String>,
     pub excerpt: String,
@@ -88,6 +102,9 @@ pub struct ReplyRef {
     pub pointer: String,
     pub ts: DateTime<Utc>,
     pub author: Option<String>,
+    /// As [`NewMessage::author_kind`].
+    #[serde(default, skip_serializing_if = "unnamed")]
+    pub author_kind: AuthorKind,
     pub how: String,
     pub excerpt: String,
 }
@@ -423,25 +440,120 @@ impl Delta {
         self.unreviewed.retain(|flag| !flag.replies.is_empty());
     }
 
-    /// Shows each message's excerpt as cut from the text ctx serves for the message now
-    /// ([`Mentions`]): a Slack message's mentions read with the names the store holds, even in
-    /// a window fetched before mentions were named. The excerpt is cut from the stored version
-    /// the window's delta was written from; a message the store holds in no such version
-    /// keeps the excerpt the delta wrote.
+    /// Serves the delta as ctx serves its messages now, to an answer that hands them to an
+    /// agent, from `served` when the answer loaded the store.
+    ///
+    /// Each excerpt is cut from the text ctx serves for its message ([`Mentions`]): a Slack
+    /// message's mentions read with the names the store holds, even in a window fetched before
+    /// mentions were named. The excerpt is cut from the stored version the window's delta was
+    /// written from; a message the store holds in no such version keeps the excerpt the delta
+    /// wrote. Each of the `oldest` first new messages is given its author's kind as
+    /// `eligibility` tells it from the message the store holds, read once for each; with no
+    /// store, which only a tree whose sources tell no author loads none of, every author stays
+    /// unknown, as the store would say, so a kind never hangs on whether the store was loaded.
     ///
     /// # Errors
     ///
     /// Returns an error when the store cannot be read.
-    pub fn serve(&mut self, mentions: &Mentions<'_>) -> Result<()> {
+    pub fn serve(
+        &mut self,
+        served: Option<&Served<'_>>,
+        eligibility: &Eligibility,
+        oldest: usize,
+    ) -> Result<()> {
+        let Some(served) = served else {
+            return Ok(());
+        };
         for message in &mut self.new_messages {
-            serve_excerpt(&message.pointer, &mut message.excerpt, mentions)?;
+            serve_excerpt(&message.pointer, &mut message.excerpt, &served.mentions)?;
         }
         for flag in &mut self.unreviewed {
             for reply in &mut flag.replies {
-                serve_excerpt(&reply.pointer, &mut reply.excerpt, mentions)?;
+                serve_excerpt(&reply.pointer, &mut reply.excerpt, &served.mentions)?;
+            }
+        }
+        self.mark_authors(oldest, |pointer| {
+            stored_author(served.store, eligibility, pointer)
+        })
+    }
+
+    fn mark_authors(
+        &mut self,
+        oldest: usize,
+        mut kind_of: impl FnMut(&str) -> Result<AuthorKind>,
+    ) -> Result<()> {
+        let mut kinds = BTreeMap::new();
+        for message in self.new_messages.iter_mut().take(oldest) {
+            let kind = kind_of(&message.pointer)?;
+            message.author_kind = kind;
+            kinds.insert(message.pointer.as_str(), kind);
+        }
+        for flag in &mut self.unreviewed {
+            for reply in &mut flag.replies {
+                reply.author_kind = kinds
+                    .get(reply.pointer.as_str())
+                    .copied()
+                    .unwrap_or_default();
             }
         }
         Ok(())
+    }
+}
+
+/// What an answer serves stored messages from: the store, and the names a Slack message's
+/// mentions read with there ([`Mentions`]).
+pub struct Served<'s> {
+    pub store: &'s Store,
+    mentions: Mentions<'s>,
+}
+
+impl<'s> Served<'s> {
+    /// Serves the configured `sources` from `store`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a source's scheme cannot be read.
+    pub fn new(store: &'s Store, sources: &[SourceConfig]) -> Result<Self> {
+        Ok(Self {
+            store,
+            mentions: Mentions::new(store, sources)?,
+        })
+    }
+}
+
+/// Who wrote the message `store` holds at `pointer`, as `eligibility` tells it: unknown, with
+/// nothing read, for a message whose scheme tells no author, and for one the store does not
+/// hold.
+fn stored_author(store: &Store, eligibility: &Eligibility, pointer: &str) -> Result<AuthorKind> {
+    if !eligibility.tells_author_of(pointer) {
+        return Ok(AuthorKind::Unknown);
+    }
+    Ok(store
+        .get_sourced(pointer)?
+        .map_or(AuthorKind::Unknown, |(_, record)| {
+            eligibility.author_kind(&record)
+        }))
+}
+
+/// The store an answer that hands stored messages to an agent reads, loaded only where it is
+/// needed: where the answer gives the authors it lists their kinds by `marks`, the rule, and a
+/// source can tell who wrote a message, whose kind and Slack mentions it serves
+/// ([`Delta::serve`]); and where the answer shows threads. An answer that needs it for neither
+/// builds no store.
+///
+/// # Errors
+///
+/// Returns an error when the context has no data or state directory, or the store cannot be
+/// loaded.
+pub fn answer_store(
+    context: &Context,
+    marks: Option<&Eligibility>,
+    threads: bool,
+) -> Result<Option<Store>> {
+    if marks.is_some_and(Eligibility::tells_authors) || threads {
+        Store::load(context.data()?, context.state()?).map(Some)
+    } else {
+        Ok(None)
     }
 }
 
@@ -510,6 +622,9 @@ pub struct Staleness {
     pub pointer: String,
     pub ts: DateTime<Utc>,
     pub author: Option<String>,
+    /// As [`NewMessage::author_kind`] ([`mark_stale`]).
+    #[serde(default, skip_serializing_if = "unnamed")]
+    pub author_kind: AuthorKind,
     pub how: String,
     pub same_day: bool,
 }
@@ -666,6 +781,7 @@ fn match_arrivals(
             label: arrival.record.label.clone(),
             ts: arrival.record.ts,
             author: arrival.record.author.clone(),
+            author_kind: AuthorKind::Unknown,
             is_reply: arrival.record.thread.is_some(),
             thread: arrival.record.thread.clone(),
             excerpt: excerpt(&arrival.record.text),
@@ -747,6 +863,7 @@ fn flag_matches(
                     pointer: arrival.record.pointer.clone(),
                     ts: arrival.record.ts,
                     author: arrival.record.author.clone(),
+                    author_kind: AuthorKind::Unknown,
                     how: matched.how.clone(),
                     excerpt: excerpt(&arrival.record.text),
                 });
@@ -973,13 +1090,21 @@ fn state_changes(
     Ok((Some(previous.id.to_string()), closed, opened))
 }
 
-/// Writes a snapshot and delta artifacts atomically into `window`.
+/// Writes a snapshot and delta artifacts atomically into `window`: `delta.json` as `delta`
+/// holds it, and `delta.md` with each author's kind in its slot as `eligibility` tells it from
+/// `records`, the window's own records, as an answer gives it.
 ///
 /// # Errors
 ///
 /// Returns an error when an artifact version is unsupported, or an artifact cannot be serialized
 /// or atomically replaced.
-pub fn write(window: &Window, snapshot: &OpenSnapshot, delta: &Delta) -> Result<()> {
+pub fn write(
+    window: &Window,
+    snapshot: &OpenSnapshot,
+    delta: &Delta,
+    eligibility: &Eligibility,
+    records: &[SourcedRecord],
+) -> Result<()> {
     if snapshot.version != 1 {
         bail!("open snapshot has unsupported version {}", snapshot.version);
     }
@@ -990,7 +1115,16 @@ pub fn write(window: &Window, snapshot: &OpenSnapshot, delta: &Delta) -> Result<
     write_replace(&window.dir.join("open-snapshot.json"), &snapshot)?;
     let json = serde_json::to_vec_pretty(delta).context("serializing delta")?;
     write_replace(&window.dir.join("delta.json"), &json)?;
-    write_replace(&window.dir.join("delta.md"), render(delta).as_bytes())
+    let standing = windows::standing(records);
+    let mut marked = delta.clone();
+    marked.mark_authors(usize::MAX, |pointer| {
+        Ok(standing
+            .get(pointer)
+            .map_or(AuthorKind::Unknown, |sourced| {
+                eligibility.author_kind(&sourced.record)
+            }))
+    })?;
+    write_replace(&window.dir.join("delta.md"), render(&marked).as_bytes())
 }
 
 /// Returns a concise description of a delta.
@@ -1058,9 +1192,9 @@ fn render_unreviewed(lines: &mut Vec<String>, flags: &[OpenFlag]) {
             } else {
                 ""
             };
-            let author = reply.author.as_deref().unwrap_or("unknown");
+            let byline = Byline(reply.author_kind, reply.author.as_deref());
             lines.push(format!(
-                "  - {} {author} ({}) `{}`{marker}: {}",
+                "  - {} {byline} ({}) `{}`{marker}: {}",
                 reply.ts, reply.how, reply.pointer, reply.excerpt
             ));
         }
@@ -1133,10 +1267,13 @@ fn render_messages(lines: &mut Vec<String>, messages: &[NewMessage]) {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let label = message.label.as_deref().unwrap_or("unlabeled");
-        let author = message.author.as_deref().unwrap_or("unknown");
+        let label = flatten(message.label.as_deref().unwrap_or("unlabeled"));
+        let byline = Byline(message.author_kind, message.author.as_deref());
+        // The slot comes first on the line, before the label, and the label is on one line: a
+        // label can be a party's own name, a Slack direct message's or a Matrix room's, which
+        // could hold a time, a slot or a line break.
         lines.push(format!(
-            "- {label} {} {author} {kind} → {targets}",
+            "- {} {byline} in {label} {kind} → {targets}",
             message.ts
         ));
         lines.push(format!("  `{}` {}", message.pointer, message.excerpt));
@@ -1582,6 +1719,7 @@ pub fn staleness(
                             pointer: reply.pointer.clone(),
                             ts: reply.ts,
                             author: reply.author.clone(),
+                            author_kind: AuthorKind::Unknown,
                             how: reply.how.clone(),
                             same_day,
                         });
@@ -1594,6 +1732,31 @@ pub fn staleness(
         replies.sort_by_key(|reply| reply.ts);
     }
     Ok(stale)
+}
+
+/// Gives each of `stale`'s replies its author's kind, as `eligibility` tells it from the message
+/// `store` holds, read once for each pointer.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read.
+pub fn mark_stale(
+    stale: &mut BTreeMap<String, Vec<Staleness>>,
+    store: &Store,
+    eligibility: &Eligibility,
+) -> Result<()> {
+    let mut kinds: BTreeMap<String, AuthorKind> = BTreeMap::new();
+    for reply in stale.values_mut().flatten() {
+        let kind = if let Some(kind) = kinds.get(&reply.pointer) {
+            *kind
+        } else {
+            let kind = stored_author(store, eligibility, &reply.pointer)?;
+            kinds.insert(reply.pointer.clone(), kind);
+            kind
+        };
+        reply.author_kind = kind;
+    }
+    Ok(())
 }
 
 fn excerpt(text: &str) -> String {

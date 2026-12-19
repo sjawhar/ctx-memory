@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{ensure, Context as _, Result};
+use ctx_memory::protocol::VERSION;
 
 use crate::fixtures::{
     install_runner, remove_scratch, repo, runner, runner_code, runner_lib, runner_lib_setting,
@@ -389,7 +390,7 @@ fn protocol_answer(client: u32, server: u32) -> String {
 }
 
 /// Writes `script` to `bin` as the `ctx` stand-in, answering `ctx protocol` before anything in
-/// it as a server and a client of one release do, so a stand-in written for what the runner
+/// it as a server and a client of this release do, so a stand-in written for what the runner
 /// does after its check of the protocol versions gets there. That call is not one `script`
 /// records, and neither is `ctx lease run` ([`leased_stand_in`]).
 fn write_ctx(bin: &std::path::Path, script: &str) -> Result<()> {
@@ -402,7 +403,7 @@ fn write_ctx(bin: &std::path::Path, script: &str) -> Result<()> {
             bin,
             &format!(
                 "{shebang}\nif [ \"$1\" = protocol ]; then printf '%s\\n' '{}'; exit 0; fi\n{rest}",
-                protocol_answer(1, 1)
+                protocol_answer(VERSION, VERSION)
             ),
         )?,
     )
@@ -1521,22 +1522,14 @@ fn the_runner_waits_for_the_server_before_it_starts_a_session() -> Result<()> {
 /// versions, which no other end of a cycle exits with.
 const PROTOCOL_MISMATCH: i32 = 75;
 
-/// Once the server answers, and before anything else of the cycle, the runner asks `ctx
-/// protocol` which protocol version the server speaks and which its own ctx does. A deployment
-/// that rolls the server and the runner one after the other has the two disagree in between,
-/// and a session started then fails partway through its writes. So on a mismatch the runner
-/// runs no other command and starts no session, says so in one line naming both versions, and
-/// exits [`PROTOCOL_MISMATCH`], so the deployment can tell a stop mid-roll from a failure. A
-/// server older than the version header is protocol 0. Equal versions run the cycle as before,
-/// a `ctx protocol` that fails stops the cycle with its own status, as a failed read does, and an
-/// answer that names no number for one of the versions is refused.
-#[test]
-fn the_runner_starts_no_session_while_the_server_speaks_another_protocol() -> Result<()> {
-    let rig = CycleRig::new("protocol-mismatch")?;
-    rig.pretend_root()?;
-    let calls = rig.root.join("ctx-calls");
-    let answer = rig.root.join("protocol-answer");
-    let status = rig.root.join("protocol-status");
+/// A `ctx` stand-in in `rig.bin` that notes each call in `calls` and answers `ctx protocol` with
+/// what `answer` holds and the status `status` holds, and every other read with no windows.
+fn protocol_stand_in(
+    rig: &CycleRig,
+    calls: &std::path::Path,
+    answer: &std::path::Path,
+    status: &std::path::Path,
+) -> Result<()> {
     write_executable(
         &rig.bin.join("ctx"),
         &leased_stand_in(
@@ -1550,7 +1543,28 @@ fn the_runner_starts_no_session_while_the_server_speaks_another_protocol() -> Re
                 status = status.display()
             ),
         )?,
-    )?;
+    )
+}
+
+/// Once the server answers, and before anything else of the cycle, the runner asks `ctx
+/// protocol` which protocol version the server speaks and which its own ctx does. A deployment
+/// that rolls the server and the runner one after the other has the two disagree in between,
+/// and a session started then fails partway through its writes. So on a mismatch the runner
+/// runs no other command and starts no session, says so in one line naming both versions, and
+/// exits [`PROTOCOL_MISMATCH`], so the deployment can tell a stop mid-roll from a failure. That
+/// covers a server of protocol 4 beside this release's runner: its answers name no `author_kind`,
+/// which this release's skills read as neither an agent's nor a bot's, so a server rolled back
+/// alone gets no session either. Equal versions run the cycle as before, a `ctx protocol` that
+/// fails stops the cycle with its own status, as a failed read does, and an answer that names no
+/// number for one of the versions is refused.
+#[test]
+fn the_runner_starts_no_session_while_the_server_speaks_another_protocol() -> Result<()> {
+    let rig = CycleRig::new("protocol-mismatch")?;
+    rig.pretend_root()?;
+    let calls = rig.root.join("ctx-calls");
+    let answer = rig.root.join("protocol-answer");
+    let status = rig.root.join("protocol-status");
+    protocol_stand_in(&rig, &calls, &answer, &status)?;
     let run = |said: &str, code: u8| -> Result<(std::process::Output, String)> {
         std::fs::write(&answer, format!("{said}\n"))?;
         std::fs::write(&status, format!("{code}\n"))?;
@@ -1561,18 +1575,23 @@ fn the_runner_starts_no_session_while_the_server_speaks_another_protocol() -> Re
         }
         Ok((output, called))
     };
-    let newer = run(&protocol_answer(1, 2), 0)?;
-    let older = run(&protocol_answer(1, 0), 0)?;
-    let same = run(&protocol_answer(1, 1), 0)?;
+    let newer = run(&protocol_answer(VERSION, VERSION + 1), 0)?;
+    let older = run(&protocol_answer(VERSION + 1, VERSION), 0)?;
+    let before_author_kind = run(&protocol_answer(VERSION, 4), 0)?;
+    let same = run(&protocol_answer(VERSION, VERSION), 0)?;
     let failed = run("{\"ok\":false}", 2)?;
     let unnamed = run(
-        "{\"version\":1,\"command\":\"protocol\",\"data\":{\"client\":1}}",
+        &format!("{{\"version\":1,\"command\":\"protocol\",\"data\":{{\"client\":{VERSION}}}}}"),
         0,
     )?;
     let omp = rig.omp_started();
     rig.remove()?;
 
-    for (what, (output, called), server) in [("newer", &newer, 2), ("older", &older, 0)] {
+    for (what, (output, called), client, server) in [
+        ("newer", &newer, VERSION, VERSION + 1),
+        ("older", &older, VERSION + 1, VERSION),
+        ("protocol 4", &before_author_kind, VERSION, 4),
+    ] {
         let stderr = String::from_utf8_lossy(&output.stderr);
         ensure!(
             output.status.code() == Some(PROTOCOL_MISMATCH),
@@ -1586,7 +1605,8 @@ fn the_runner_starts_no_session_while_the_server_speaks_another_protocol() -> Re
         ensure!(
             said.len() == 1
                 && said.iter().all(|line| {
-                    line.contains(&format!("protocol {server}")) && line.contains("protocol 1")
+                    line.contains(&format!("speaks protocol {server} "))
+                        && line.contains(&format!("speaks protocol {client};"))
                 }),
             "a {what} server: the runner did not say once which versions differ: {said:?}"
         );

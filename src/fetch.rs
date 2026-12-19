@@ -128,17 +128,12 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
         index: Some(&index),
         lease: lease.as_ref(),
         exclusion: &exclusion,
+        eligibility: &eligibility,
         schemes,
         owners: delta::Owners::discover(&context.tree, &context.config.sources),
     };
 
-    let Collected {
-        records,
-        sources,
-        warnings,
-        errored,
-    } = collected;
-    let exit_status = if errored.is_empty() {
+    let exit_status = if collected.errored.is_empty() {
         Status::Ok
     } else {
         Status::Error
@@ -148,14 +143,14 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
         window: staged.id.to_string(),
         generated_at,
         window_end: options.window_end,
-        sources,
-        warnings,
+        sources: collected.sources,
+        warnings: collected.warnings,
         exit_status,
         replay_of: None,
         replay_cohort: None,
     };
     let publishing = Instant::now();
-    let (published, mut parts) = writer.publish(staged, &records, manifest)?;
+    let (published, mut parts) = writer.publish(staged, &collected.records, manifest)?;
     let cursors_started = Instant::now();
     // The streams that stored their messages move their own cursors; a failed stream holds only
     // its own, so the next fetch re-reads only what this one did not store.
@@ -175,7 +170,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     parts.report(indexed, sourced, published_in, started);
     Ok(FetchOutcome {
         published,
-        errored,
+        errored: collected.errored,
         cursors,
     })
 }
@@ -418,6 +413,7 @@ struct Publisher<'a> {
     index: Option<&'a FetchIndex>,
     lease: Option<&'a Lease>,
     exclusion: &'a Exclusion,
+    eligibility: &'a Eligibility,
     schemes: crate::pointer::Schemes,
     owners: delta::Owners,
 }
@@ -435,7 +431,7 @@ impl Publisher<'_> {
         let started = Instant::now();
         check_lease(self.lease, "writing the window")?;
         close_own_state(self.data);
-        write_window(&staged, records, &manifest)?;
+        write_window(&staged, records, &manifest, self.eligibility)?;
         timing.window = started.elapsed().as_secs_f64();
         let started = Instant::now();
         let previous = windows::previous(&self.data.windows(), &staged.id)?;
@@ -453,7 +449,7 @@ impl Publisher<'_> {
             self.context.embedding()?.embedder(),
         )?;
         // Write delta.json, delta.md, and open-snapshot.json before completing the staged window.
-        delta::write(&staged, &snapshot, &delta)?;
+        delta::write(&staged, &snapshot, &delta, self.eligibility, records)?;
         timing.delta = started.elapsed().as_secs_f64();
         let started = Instant::now();
         // The compute can wait on Vertex AI for a long time, long enough for this copy to lose
@@ -573,6 +569,7 @@ pub fn replay(context: &Context, options: &ReplayOptions) -> Result<ReplayOutcom
     let progress_path = data.replay(replay::cohort_name(&options.cohort)?);
     let mut progress = replay::load(&progress_path, &cohort.sha256)?;
     let exclusion = Exclusion::configured(&context.config)?;
+    let eligibility = Eligibility::configured(&context.config)?;
     let store = Store::load(data, state)?;
     let completed = windows::after(&data.windows(), None)?;
     if note_published(&completed, &cohort.sha256, &mut progress)? {
@@ -598,6 +595,7 @@ pub fn replay(context: &Context, options: &ReplayOptions) -> Result<ReplayOutcom
         index: None,
         lease: lease.as_ref(),
         exclusion: &exclusion,
+        eligibility: &eligibility,
         schemes: source::configured_schemes(&context.config.sources)?,
         owners: delta::Owners::discover(&context.tree, &context.config.sources),
     };
@@ -858,7 +856,12 @@ fn begin_backfills<'a>(
     Ok(reads)
 }
 
-fn write_window(window: &Window, records: &[SourcedRecord], manifest: &Manifest) -> Result<()> {
+fn write_window(
+    window: &Window,
+    records: &[SourcedRecord],
+    manifest: &Manifest,
+    eligibility: &Eligibility,
+) -> Result<()> {
     let mut jsonl = Vec::new();
     for record in records {
         serde_json::to_writer(&mut jsonl, record)
@@ -868,7 +871,7 @@ fn write_window(window: &Window, records: &[SourcedRecord], manifest: &Manifest)
     write_replace(&window.dir.join("records.jsonl"), &jsonl)?;
     let manifest = serde_json::to_vec_pretty(manifest).context("serializing fetch manifest")?;
     write_replace(&window.dir.join("manifest.json"), &manifest)?;
-    let rendered = render::window(records);
+    let rendered = render::window(records, eligibility);
     write_replace(&window.dir.join("rendered.md"), rendered.as_bytes())
 }
 

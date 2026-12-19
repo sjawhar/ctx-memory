@@ -81,10 +81,12 @@ fn the_protocol_version_and_where_it_travels_are_pinned() {
 /// 3 adds one change, `/v1/records/change`, which a client sends only to a server of protocol 3
 /// or later, since an older one has no such route. Protocol 4 adds `ctx dossier --named` and
 /// `ctx open --kind meeting`, flags a server of protocol 3 refuses, so a client sends each only
-/// to a server of protocol 4 or later.
+/// to a server of protocol 4 or later. Protocol 5 names each agent's and bot's `author_kind` in
+/// the answers, so an entry without it is neither, which a server of protocol 4 does not make
+/// true: the ingest runner, whose `ctx` speaks 5, starts no session against one.
 #[test]
-fn the_protocol_is_4_since_dossier_named() {
-    assert_eq!(VERSION, 4);
+fn the_protocol_is_5_since_author_kind() {
+    assert_eq!(VERSION, 5);
     assert_eq!(GUARDED_SINCE, 2);
     assert_eq!(CHANGED_SINCE, 3);
     assert_eq!(NAMED_SINCE, 4);

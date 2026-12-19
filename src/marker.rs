@@ -23,12 +23,10 @@ use serde::{Deserialize, Serialize};
 use crate::atomic::write_replace;
 use crate::config::DataDir;
 use crate::context::Context;
-use crate::delta::{self, Delta, NewMessage};
+use crate::delta::{self, Delta, NewMessage, Served};
 use crate::eligibility::Eligibility;
 use crate::exclude::Exclusion;
 use crate::output::printable;
-use crate::source::slack::{slack_schemes, Mentions};
-use crate::store::Store;
 use crate::thread::{self, Citing, ThreadView};
 use crate::windows::{self, Status, Window, WindowId};
 
@@ -230,7 +228,7 @@ fn refused(why: String) -> anyhow::Error {
 /// they agree on where a page ends.
 pub const PENDING_ANSWER_BYTES: usize = 240 * 1024;
 
-/// What one answer is held to, and the names it serves Slack mentions with.
+/// What one answer is held to, and what it serves the stored messages it lists from.
 struct Serving<'a> {
     exclusion: &'a Exclusion,
     /// The eligibility rule, which leaves out what it refuses in windows already fetched.
@@ -239,41 +237,32 @@ struct Serving<'a> {
     budget: usize,
     /// The most new messages it lists: the tree's `[ingest] page_messages`.
     page_messages: usize,
-    mentions: Option<&'a Mentions<'a>>,
+    served: Option<&'a Served<'a>>,
 }
 
-/// Runs `work` over the tree's data directory with what the tree's answers are held to.
+/// Runs `work` over the tree's data directory with what the tree's answers are held to, serving
+/// them from the store [`delta::answer_store`] loads for an answer that shows `threads` or not.
 fn serving<T>(
     context: &Context,
+    threads: bool,
     work: impl FnOnce(&DataDir, &Serving<'_>) -> Result<T>,
 ) -> Result<T> {
     let data = context.data()?;
     let exclusion = Exclusion::configured(&context.config)?;
     let eligibility = Eligibility::configured(&context.config)?;
-    let page_messages = context.config.ingest.page_messages;
-    let schemes = slack_schemes(&context.config.sources)?;
-    if schemes.is_empty() {
-        return work(
-            data,
-            &Serving {
-                exclusion: &exclusion,
-                eligibility: &eligibility,
-                budget: PENDING_ANSWER_BYTES,
-                page_messages,
-                mentions: None,
-            },
-        );
-    }
-    let store = Store::load(data, context.state()?)?;
-    let mentions = Mentions::new(&store, &context.config.sources)?;
+    let store = delta::answer_store(context, Some(&eligibility), threads)?;
+    let served = store
+        .as_ref()
+        .map(|store| Served::new(store, &context.config.sources))
+        .transpose()?;
     work(
         data,
         &Serving {
             exclusion: &exclusion,
             eligibility: &eligibility,
             budget: PENDING_ANSWER_BYTES,
-            page_messages,
-            mentions: Some(&mentions),
+            page_messages: context.config.ingest.page_messages,
+            served: served.as_ref(),
         },
     )
 }
@@ -292,7 +281,7 @@ fn serving<T>(
 /// marker, or would pass a window with more than one page left, and any other error when marker
 /// state or a window cannot be read or the marker cannot be persisted.
 pub fn advance(context: &Context, window: &str, by: &str) -> Result<Marker> {
-    serving(context, |data, serving| {
+    serving(context, false, |data, serving| {
         advance_in(data, window, by, serving)
     })
 }
@@ -372,7 +361,7 @@ fn advance_in(data: &DataDir, window: &str, by: &str, serving: &Serving<'_>) -> 
 /// page an answer lists, or ends the window's last page, and any other error when marker state or
 /// the window cannot be read or the page cannot be persisted.
 pub fn page(context: &Context, window: &str, ends_at: &str, by: &str) -> Result<Page> {
-    serving(context, |data, serving| {
+    serving(context, false, |data, serving| {
         page_in(data, window, ends_at, by, serving)
     })
 }
@@ -502,20 +491,24 @@ fn page_in(
 /// `page` says which page that is. The messages of the pages recorded for the oldest window
 /// ([`page`]) are left out.
 ///
-/// Each message's excerpt is cut from the text ctx serves for it now ([`Delta::serve`]), so a
-/// Slack message reads with the people it mentions named by the names the store holds.
+/// Each message's excerpt is cut from the text ctx serves for it now, so a Slack message reads
+/// with the people it mentions named by the names the store holds, and each message an agent
+/// or a bot wrote names its author's kind ([`Delta::serve`]).
 ///
 /// # Errors
 ///
 /// Returns an error when the marker, the page record, a window manifest, a window delta, or
 /// the store cannot be read.
 pub fn pending(context: &Context, limit: Option<usize>, threads: bool) -> Result<Pending> {
-    serving(context, |data, serving| {
+    serving(context, threads, |data, serving| {
         let mut pending = pending_in(data, limit, serving)?;
         if threads {
-            let store = Store::load(data, context.state()?)?;
+            let store = serving
+                .served
+                .context("an answer that shows threads loads the store")?
+                .store;
             let schemes = crate::source::configured_schemes(&context.config.sources)?;
-            let citing = Citing::build(&context.tree, &schemes, &store)?;
+            let citing = Citing::build(&context.tree, &schemes, store)?;
             let messages = pending.delta.as_ref().map_or_default(|delta| {
                 delta
                     .new_messages
@@ -530,7 +523,7 @@ pub fn pending(context: &Context, limit: Option<usize>, threads: bool) -> Result
                         .map(|message| (window.window.as_str(), *message))
                 })
             });
-            let threads = thread::view(listed, &citing, &store, serving.eligibility)?;
+            let threads = thread::view(listed, &citing, store, serving.eligibility)?;
             pending.threads = Some(threads);
         }
         Ok(pending)
@@ -568,7 +561,7 @@ fn pending_in(data: &DataDir, limit: Option<usize>, serving: &Serving<'_>) -> Re
 ///
 /// Returns an error when the marker, the page record, the window or the store cannot be read.
 pub fn listed_pointers(context: &Context, window: &Window) -> Result<Vec<String>> {
-    serving(context, |data, serving| {
+    serving(context, false, |data, serving| {
         let (_, held) = held(data)?;
         let page = page_after(data, held.as_ref())?;
         let listed = answer(data, vec![window.clone()], serving, page.as_ref())?;
@@ -596,8 +589,8 @@ struct Unworked {
 }
 
 /// Reads `window` as an answer lists it: its delta less what the deployment excludes, oldest
-/// first, less the messages `page` holds when it is that window's, and with each excerpt served
-/// as ctx serves the message now.
+/// first, less the messages `page` holds when it is that window's, and served as ctx serves the
+/// message now, its author marked ([`Delta::serve`]).
 fn unworked(
     data: &DataDir,
     window: &Window,
@@ -613,9 +606,11 @@ fn unworked(
         worked = page.last.holds(&delta.new_messages);
         delta.skip(worked);
     }
-    if let Some(mentions) = serving.mentions {
-        delta.serve(mentions)?;
-    }
+    // Served before the answer is sized, so the bytes the kinds take count against its budget
+    // and every reader of a page agrees where it ends. An answer lists at most one page of a
+    // window, its oldest messages, so only those are marked: marking the rest of a large window
+    // on every page would read it again and again.
+    delta.serve(serving.served, serving.eligibility, serving.page_messages)?;
     let dir = window.dir.strip_prefix(data.root()).with_context(|| {
         format!(
             "{} is not under the data directory {}",
@@ -972,7 +967,7 @@ mod tests {
     };
     use crate::config::{DataDir, DEFAULT_PAGE_MESSAGES};
     use crate::delta::Delta;
-    use crate::eligibility::Eligibility;
+    use crate::eligibility::{AuthorKind, Eligibility};
     use crate::exclude::Exclusion;
     use crate::windows::{Manifest, Status};
 
@@ -1027,6 +1022,7 @@ mod tests {
                     label: None,
                     ts: end,
                     author: None,
+                    author_kind: AuthorKind::Unknown,
                     is_reply: false,
                     thread: None,
                     excerpt: String::new(),
@@ -1067,7 +1063,7 @@ mod tests {
             eligibility: &OFF,
             budget: usize::MAX,
             page_messages,
-            mentions: None,
+            served: None,
         }
     }
 

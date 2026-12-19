@@ -1,6 +1,6 @@
 //! Command-line parsing and dispatch for tree commands.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -15,7 +15,7 @@ use crate::api::github;
 use crate::context::Context;
 use crate::context_source::Scope;
 use crate::cursor::{self, AdvanceOutcome, Cursors};
-use crate::delta;
+use crate::delta::{self, Served};
 use crate::eligibility::check::{
     self as eligible_check, read_list, read_requests, Expectations, Outcome as CheckOutcome,
 };
@@ -43,11 +43,9 @@ use crate::search;
 use crate::server;
 use crate::session_id;
 use crate::slack_login;
-use crate::source::slack::{slack_schemes, Mentions};
 use crate::source::{
     self, FetchRequest, Request as SourceRequest, ResolveRequest, Session, SourceRef,
 };
-use crate::store::Store;
 use crate::sweep;
 use crate::thread::{self, Citing, ThreadInfo, ThreadView};
 use crate::tree::Doc;
@@ -1333,6 +1331,7 @@ fn run_delta(
     let directory = windows::resolve_arg(requested.unwrap_or("newest"), &data.windows())?;
     let window = Window::open(directory)?;
     let exclusion = Exclusion::configured(&context.config)?;
+    let eligibility = Eligibility::configured(&context.config)?;
     if write {
         let previous = windows::previous(&data.windows(), &window.id)?;
         let schemes = source::configured_schemes(&context.config.sources)?;
@@ -1353,32 +1352,38 @@ fn run_delta(
             .as_ref()
             .map_or(Ok(()), Lease::check)
             .context("before writing the delta")?;
-        delta::write(&window, &snapshot, &computed)?;
+        delta::write(
+            &window,
+            &snapshot,
+            &computed,
+            &eligibility,
+            &window.records()?,
+        )?;
         give_back(lease, run.sink.err);
     }
-    let eligibility = Eligibility::configured(&context.config)?;
     let mut shown = delta::read_required(&window, &exclusion, &eligibility)?;
+    let store = delta::answer_store(context, Some(&eligibility), threads)?;
+    let served = store
+        .as_ref()
+        .map(|store| Served::new(store, &context.config.sources))
+        .transpose()?;
     // A delta quotes each new message, which a Slack message serves with the people it
-    // mentions named by the names the store holds, whatever the window's file says.
-    let slack = slack_schemes(&context.config.sources)?;
-    if !slack.is_empty() {
-        let store = Store::load(data, context.state()?)?;
-        shown.serve(&Mentions::new(&store, &context.config.sources)?)?;
-    }
+    // mentions named by the names the store holds, whatever the window's file says, and gives
+    // each its author's kind.
+    shown.serve(served.as_ref(), &eligibility, usize::MAX)?;
     // What is printed is also what a server answers with, so it is cut to one answer's size;
     // `omitted_messages` counts what the window's own delta.json lists beyond it.
     shown.fit(delta::ANSWER_DELTA_BYTES);
-    if threads {
-        let store = Store::load(data, context.state()?)?;
+    if let Some(store) = store.as_ref().filter(|_| threads) {
         let schemes = source::configured_schemes(&context.config.sources)?;
-        let citing = Citing::build(&context.tree, &schemes, &store)?;
+        let citing = Citing::build(&context.tree, &schemes, store)?;
         let threads = thread::view(
             shown
                 .new_messages
                 .iter()
                 .map(|message| (window.id.as_str(), message)),
             &citing,
-            &store,
+            store,
             &eligibility,
         )?;
         let payload = DeltaThreadPayload {
@@ -1809,7 +1814,8 @@ fn print_replay(payload: &ReplayPayload<'_>, out: &mut dyn Write) -> std::io::Re
 
 fn run_open(run: &mut Run<'_, '_>, filter: &OpenFilter<'_>, threads: bool) -> Result<Outcome> {
     let context = run.context;
-    let stale = if context.config.sources.is_empty() {
+    let mut items = open_items_with_filters(&context.tree, filter, today_utc())?;
+    let mut stale = if context.config.sources.is_empty() {
         BTreeMap::new()
     } else {
         delta::staleness(
@@ -1818,12 +1824,19 @@ fn run_open(run: &mut Run<'_, '_>, filter: &OpenFilter<'_>, threads: bool) -> Re
             &Exclusion::configured(&context.config)?,
         )?
     };
-    let mut items = open_items_with_filters(&context.tree, filter, today_utc())?;
-    apply_staleness(&mut items, &stale);
-    if threads {
-        let store = Store::load(context.data()?, context.state()?)?;
+    let shown: BTreeSet<&str> = items.iter().map(|item| item.path.as_str()).collect();
+    stale.retain(|path, _| shown.contains(path.as_str()));
+    let marks = (!stale.is_empty())
+        .then(|| Eligibility::configured(&context.config))
+        .transpose()?;
+    let store = delta::answer_store(context, marks.as_ref(), threads)?;
+    if let (Some(marks), Some(store)) = (&marks, &store) {
+        delta::mark_stale(&mut stale, store, marks)?;
+    }
+    apply_staleness(&mut items, stale);
+    if let Some(store) = store.as_ref().filter(|_| threads) {
         let schemes = source::configured_schemes(&context.config.sources)?;
-        let citing = Citing::build(&context.tree, &schemes, &store)?;
+        let citing = Citing::build(&context.tree, &schemes, store)?;
         for item in &mut items {
             item.threads = Some(citing.keys_of(&item.path).map(str::to_owned).collect());
         }

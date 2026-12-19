@@ -309,7 +309,13 @@ fn resolve_local(
     for record in &mut records {
         mentions.serve(record)?;
     }
-    let text = Some(records.iter().map(render).collect::<Vec<_>>().join("\n\n"));
+    let text = Some(
+        records
+            .iter()
+            .map(|record| render(record, eligibility.author_kind(record)))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    );
     let records = if matches!(mode, ResolutionMode::Resolve) {
         records
             .into_iter()

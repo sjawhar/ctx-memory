@@ -214,10 +214,10 @@ pub fn open_items_with_filters(
     Ok(items)
 }
 
-/// Adds current unreviewed-reply flags to open-item views.
-pub fn apply_staleness(items: &mut [OpenItemView], stale: &BTreeMap<String, Vec<Staleness>>) {
+/// Adds current unreviewed-reply flags to open-item views, moving each out of `stale`.
+pub fn apply_staleness(items: &mut [OpenItemView], mut stale: BTreeMap<String, Vec<Staleness>>) {
     for item in items {
-        item.unreviewed = stale.get(&item.path).cloned();
+        item.unreviewed = stale.remove(&item.path);
     }
 }
 

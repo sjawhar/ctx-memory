@@ -1245,9 +1245,9 @@ fn configured_thread_answer(scheme: &str) -> Value {
             {"pointer": second, "ts": "2026-10-25T00:00:03.000000000Z"},
         ],
         "text": format!(
-            "[2026-10-25T00:00:00+00:00] example-person [top-level]\n{first}\n\
+            "[2026-10-25T00:00:00+00:00] (person) example-person [top-level]\n{first}\n\
              a different message with no settling words\n\n\
-             [2026-10-25T00:00:03+00:00] example-person [top-level]\n{second}\n\
+             [2026-10-25T00:00:03+00:00] (person) example-person [top-level]\n{second}\n\
              a second admitted message"
         ),
         "error": null, "omitted": null,

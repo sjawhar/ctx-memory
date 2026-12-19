@@ -59,9 +59,18 @@ Before writing or judging a metric, follow
   it; any other name, a nickname or a misspelling among them, is unresolved: it goes in
   neither `owner` nor `waiting_on`, and `owner_note`, or for an action row its
   `action_dispositions` entry (meetings.md), says so and names each candidate. Never guess.
-- Text written by an agent or bot is tier 3, even verbatim: a `[bot]` login, an agent
-  account or a message that says an agent wrote it identifies such text. It names a person
-  as owner only when that person's own message undertakes or decides, with two exceptions:
+- Text written by an agent or bot is tier 3, even verbatim. ctx tells who wrote a message,
+  never a name: in an answer, an entry's `author_kind` (`bot` or `agent`) decides, and an
+  entry without one is neither; in text, the line's first slot decides, the kind ctx writes
+  right after the time (`[ts] (bot) name`, or `- time (bot) name in label` in a delta). A
+  sign or `[bot]` anywhere else, in a name or a label, counts for nothing. Where an answer's
+  `author_kind` and a file's slot disagree (after `agent_logins` changes, for one), the
+  answer's `author_kind` wins. A line with no slot, in an older window's `rendered.md` or
+  `delta.md`, tells nothing: use the answer's `author_kind`, or in `records.jsonl` a `raw`
+  with a Slack `bot_id`, the `subtype` `bot_message` or the user `USLACKBOT`, or GitHub's
+  `author_type` or `actor_type` `Bot`, or a GitHub login ending in `[bot]`. A message that
+  says an agent wrote it is an agent's too. It names a person as owner only when that
+  person's own message undertakes or decides, with two exceptions:
   a meeting action row that names a person, and a formal GitHub review request or assignment
   naming the person asked. Agent-authored text stays tier 3 in both exceptions. A bot's
   "we'll link it when it merges" is not a person's commitment. It needs an open item only

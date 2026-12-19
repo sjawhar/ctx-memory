@@ -35,7 +35,12 @@ use crate::marker;
 ///   the entity, and `ctx open --kind meeting` lists the meetings still `open` or `scheduled`,
 ///   both through [`COMMAND_ROUTE`]; a client sends them only from [`NAMED_SINCE`] and
 ///   [`OPEN_KIND_SINCE`].
-pub const VERSION: u32 = 4;
+/// - 5: the answers of `ctx pending`, `ctx delta` and `ctx open` name `author_kind` on each
+///   message an agent or a bot wrote, so an entry without it is neither, and every author line
+///   their text and `ctx resolve` print writes the author's kind in a slot before the name; the
+///   ingest runner, whose `ctx` speaks the protocol of its own release, starts no session
+///   against a server of another protocol, an older one among them.
+pub const VERSION: u32 = 5;
 
 /// The header in which a request names its deadline: the milliseconds its client will still
 /// wait for the answer, its request timeout, which the server counts from when the request

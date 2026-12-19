@@ -502,7 +502,9 @@ wait_for_server ||
 # again later"), which nothing else this script decides exits with, so the deployment can tell a
 # stop mid-roll from a failure. The next cycle asks again. A server older than the version header
 # names none, which `ctx protocol` reports as protocol 0. A maintenance pass asks too: its session
-# writes through the same routes.
+# writes through the same routes. Since protocol 5 this also keeps a session off a server rolled
+# back alone: this image's skills read an answer's entry without author_kind as neither an agent's
+# nor a bot's, which an older server's answers, naming no kind, would make false for every bot.
 PROTOCOL_MISMATCH=75
 
 # Stops the cycle, before any session, unless the server and this runner's ctx speak one protocol
@@ -522,6 +524,7 @@ check_protocol() {
 		printf '%s\n' "$versions" >&2
 		refuse "ctx protocol did not name both protocol versions"
 	fi
+	# This runner's ctx comes from the same release as this script and its skills.
 	if [ "$client" != "$server" ]; then
 		echo "run-cycle: the server at $CTX_SERVER speaks protocol $server and this runner's ctx speaks protocol $client; starting no session until both run one release (exit $PROTOCOL_MISMATCH)" >&2
 		exit "$PROTOCOL_MISMATCH"
