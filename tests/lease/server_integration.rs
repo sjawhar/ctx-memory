@@ -11,7 +11,8 @@ use serde_json::{json, Value};
 use crate::fixtures::{frozen, reads, Cloud, BUCKET};
 use crate::support;
 use crate::support::{
-    binary, cited_record, fetch_window, fixture_clone, remove_fixture, wait_for_path, Server,
+    binary, cited_record, empty_state, fetch_window, fixture_clone, remove_fixture, wait_for_path,
+    Server,
 };
 
 #[test]
@@ -655,29 +656,6 @@ fn a_copy_past_its_handover_fails_a_write_another_copy_holds_the_lease_for() -> 
         "a fault was logged as a handover: {logged}"
     );
     Ok(())
-}
-
-/// Empties the state directory of `tree`'s server, as a container starts with one empty, so the
-/// server rebuilds its record index from the share, and returns the path of that index's store.
-fn empty_state(tree: &Path) -> Result<PathBuf> {
-    let paths = support::ctx_local(tree, &["--json", "state", "path"])?;
-    ensure!(
-        paths.exit_code == 0,
-        "ctx state path failed: {}",
-        paths.stderr
-    );
-    let paths: Value = serde_json::from_str(&paths.stdout)?;
-    let state = paths
-        .pointer("/data/state_dir")
-        .and_then(Value::as_str)
-        .context("ctx state path named no state_dir")?;
-    let store = paths
-        .pointer("/data/store")
-        .and_then(Value::as_str)
-        .context("ctx state path named no store")?;
-    std::fs::remove_dir_all(state)?;
-    std::fs::create_dir_all(state)?;
-    Ok(PathBuf::from(store))
 }
 
 /// The `--handover` of [`a_copy_whose_build_outlasts_its_handover_still_defers_a_write`].

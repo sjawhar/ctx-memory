@@ -355,23 +355,7 @@ fn ready_answers_503_while_the_index_build_runs_and_200_after() -> Result<()> {
     let tree = fixture_tree("server-ready-building")?;
     support::write_source_tree(&tree)?;
     support::fetch_window(&tree)?;
-    let paths = ctx_local(&tree, &["--json", "state", "path"])?;
-    ensure!(
-        paths.exit_code == 0,
-        "ctx state path failed: {}",
-        paths.stderr
-    );
-    let paths: Value = serde_json::from_str(&paths.stdout)?;
-    let state = paths
-        .pointer("/data/state_dir")
-        .and_then(Value::as_str)
-        .context("ctx state path named no state_dir")?;
-    let store = paths
-        .pointer("/data/store")
-        .and_then(Value::as_str)
-        .context("ctx state path named no store")?;
-    std::fs::remove_dir_all(state)?;
-    std::fs::create_dir_all(state)?;
+    let store = support::empty_state(&tree)?;
     let holder = rusqlite::Connection::open(store)?;
     holder.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;")?;
     let mut server = Server::start(&tree, &["--index-wait", "0"])?;
@@ -3104,8 +3088,8 @@ fn a_client_too_old_for_paging_gets_409_and_keeps_its_unchanged_routes() -> Resu
 /// Cloud Run, a load balancer or a proxy can answer in place of the server, in text or HTML.
 /// The client read the body as JSON before it looked at the status, so the caller learned only
 /// that the body did not decode, and never that the answer was a 503. A read answered `503` is
-/// sent again until its budget is spent, which this run shortens to 2 s, and the error it then
-/// fails with names the last answer.
+/// sent again while its budget lasts, which this run sets to nothing, so the error it fails
+/// with names that first answer.
 #[test]
 fn the_client_reports_the_status_of_an_answer_that_is_not_json() -> Result<()> {
     let front = support::fake_http::FakeHttp::start()?;
@@ -3115,8 +3099,7 @@ fn the_client_reports_the_status_of_an_answer_that_is_not_json() -> Result<()> {
         &elsewhere,
         &[
             ("CTX_SERVER", &front.url("")),
-            ("CTX_TEST_RETRY_PAUSE_MS", "100"),
-            ("CTX_TEST_RETRY_BUDGET_MS", "2000"),
+            ("CTX_TEST_RETRY_BUDGET_MS", "0"),
         ],
         &["search", "renewal"],
         None,
