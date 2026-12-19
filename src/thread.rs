@@ -34,20 +34,81 @@ pub static NOTES_TITLE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(||
 static AUDIO_NAME: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(r"audio-([0-9]{14})\.mp3"));
 
-/// The day a meeting assistant's notes title gives ([`NOTES_TITLE`]), as written, in the notes'
-/// own zone; `None` when `title` is no notes title or its day is no date.
+/// The zones a notes title's time is read in, each a fixed offset from UTC in minutes, as the
+/// thread ingest reads them: `CST` and `BST` are US Central Standard Time and British Summer
+/// Time. A zone the table does not hold, such as `IST`, which names three, gives no time.
+pub const NOTES_ZONES: [(&str, i32); 13] = [
+    ("UTC", 0),
+    ("GMT", 0),
+    ("BST", 60),
+    ("CET", 60),
+    ("CEST", 120),
+    ("EST", -300),
+    ("EDT", -240),
+    ("CST", -360),
+    ("CDT", -300),
+    ("MST", -420),
+    ("MDT", -360),
+    ("PST", -480),
+    ("PDT", -420),
+];
+
+/// When a meeting assistant's notes title ([`NOTES_TITLE`]) says the meeting was.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotesTime {
+    /// The day as written, in the notes' own zone.
+    pub day: NaiveDate,
+    /// The time in UTC, when the zone is one [`NOTES_ZONES`] holds or a GMT or UTC offset.
+    pub at: Option<DateTime<Utc>>,
+}
+
+/// When `title`, a meeting assistant's notes title, says the meeting was; `None` when it is no
+/// notes title or its day and time are no date and time.
 ///
 /// # Errors
 ///
 /// Returns an error when the pattern does not build.
-pub fn notes_day(title: &str) -> Result<Option<NaiveDate>> {
+pub fn notes_time(title: &str) -> Result<Option<NotesTime>> {
     let pattern = NOTES_TITLE
         .as_ref()
         .map_err(|error| anyhow!("the notes title pattern: {error}"))?;
-    Ok(pattern
-        .captures(title)
-        .and_then(|captures| captures.name("day"))
-        .and_then(|day| NaiveDate::parse_from_str(day.as_str(), "%Y/%m/%d").ok()))
+    let Some(captures) = pattern.captures(title) else {
+        return Ok(None);
+    };
+    let part = |name: &str| captures.name(name).map_or("", |found| found.as_str());
+    let Ok(local) = NaiveDateTime::parse_from_str(
+        &format!("{} {}", part("day"), part("time")),
+        "%Y/%m/%d %H:%M",
+    ) else {
+        return Ok(None);
+    };
+    let at = zone_minutes(part("zone"))
+        .map(|minutes| local.and_utc() - chrono::TimeDelta::minutes(i64::from(minutes)));
+    Ok(Some(NotesTime {
+        day: local.date(),
+        at,
+    }))
+}
+
+/// The offset from UTC, in minutes, of a notes title's zone: one [`NOTES_ZONES`] holds, or `GMT`
+/// or `UTC` followed by a signed offset in hours, with or without minutes (`GMT-8`,
+/// `GMT+01:00`).
+fn zone_minutes(zone: &str) -> Option<i32> {
+    if let Some((_, minutes)) = NOTES_ZONES.iter().find(|(name, _)| *name == zone) {
+        return Some(*minutes);
+    }
+    let offset = zone
+        .strip_prefix("GMT")
+        .or_else(|| zone.strip_prefix("UTC"))?;
+    let (sign, offset) = match offset.split_at_checked(1)? {
+        ("+", rest) => (1, rest),
+        ("-", rest) => (-1, rest),
+        _ => return None,
+    };
+    let (hours, minutes) = offset.split_once(':').unwrap_or((offset, "0"));
+    let hours: i32 = hours.parse().ok()?;
+    let minutes: i32 = minutes.parse().ok()?;
+    (hours <= 14 && minutes < 60).then_some(sign * (hours * 60 + minutes))
 }
 
 /// The recording start a transcript's text names: the UTC time of the first
@@ -477,7 +538,91 @@ pub fn print_view(threads: &[ThreadView], out: &mut dyn Write) -> std::io::Resul
 
 #[cfg(test)]
 mod tests {
-    use super::key;
+    use chrono::{DateTime, NaiveDate};
+
+    use super::{key, notes_time, recording_start, NotesTime};
+
+    /// One matcher for a meeting assistant's notes title, as the thread ingest's matches it,
+    /// which also takes a zone written as a GMT offset: spaces around the dashes may be doubled,
+    /// and a title may end in spaces. Its day is the one it gives, in its own zone, and its time
+    /// in UTC is read through the zone table or the offset; a zone neither gives keeps the day
+    /// and no time, and a title whose day is no date is no notes title.
+    #[test]
+    fn a_notes_title_gives_its_day_and_its_time_in_utc() -> anyhow::Result<()> {
+        let notes = |day: &str, at: Option<&str>| -> anyhow::Result<NotesTime> {
+            Ok(NotesTime {
+                day: NaiveDate::parse_from_str(day, "%Y-%m-%d")?,
+                at: at
+                    .map(|at| DateTime::parse_from_rfc3339(at).map(|at| at.to_utc()))
+                    .transpose()?,
+            })
+        };
+        for (title, day, at) in [
+            (
+                "Weekly sync - 2026/11/18 10:00 PST - Notes by Gemini",
+                "2026-11-18",
+                Some("2026-11-18T18:00:00Z"),
+            ),
+            (
+                "Weekly sync - 2026/11/18 17:55 PST - Notes by Gemini",
+                "2026-11-18",
+                Some("2026-11-19T01:55:00Z"),
+            ),
+            (
+                "Plan - review - 2026/01/02 09:30 GMT+01:00 - Notes by Gemini",
+                "2026-01-02",
+                Some("2026-01-02T08:30:00Z"),
+            ),
+            (
+                "Weekly sync  -  2026/11/18 10:00 PST  -  Notes by Gemini",
+                "2026-11-18",
+                Some("2026-11-18T18:00:00Z"),
+            ),
+            (
+                "Weekly sync - 2026/11/18 10:00 PST - Notes by Gemini  ",
+                "2026-11-18",
+                Some("2026-11-18T18:00:00Z"),
+            ),
+            (
+                "Weekly sync - 2026/11/18 23:30 GMT-8 - Notes by Gemini",
+                "2026-11-18",
+                Some("2026-11-19T07:30:00Z"),
+            ),
+            (
+                "Weekly sync - 2026/11/18 10:00 IST - Notes by Gemini",
+                "2026-11-18",
+                None,
+            ),
+        ] {
+            assert_eq!(notes_time(title)?, Some(notes(day, at)?), "{title}");
+        }
+        for title in [
+            "Weekly sync",
+            "Weekly sync - Notes by Gemini",
+            " - 2026/11/18 10:00 PST - Notes by Gemini",
+            "Weekly sync - 2026/11/18 10:00 - Notes by Gemini",
+            "Weekly sync - 2026-11-18 10:00 PST - Notes by Gemini",
+            "Weekly sync - 2026/11/18 10:00 PST - Notes by Gemini (copy)",
+            "Weekly sync - 2026/13/40 10:00 PST - Notes by Gemini",
+        ] {
+            assert_eq!(notes_time(title)?, None, "{title}");
+        }
+        Ok(())
+    }
+
+    /// A transcript's recording start is the UTC time of the first `audio-<yyyymmddHHMMSS>.mp3`
+    /// its text names; a first name that is no time gives none, as does a text naming none.
+    #[test]
+    fn a_transcript_names_its_recording_start() -> anyhow::Result<()> {
+        let start = DateTime::parse_from_rfc3339("2026-10-30T17:28:00Z")?.to_utc();
+        assert_eq!(
+            recording_start("from audio-20261030172800.mp3 and audio-20261031090000.mp3")?,
+            Some(start)
+        );
+        assert_eq!(recording_start("from audio-20261399999999.mp3")?, None);
+        assert_eq!(recording_start("What the weekly sync covered.")?, None);
+        Ok(())
+    }
 
     #[test]
     fn a_slack_parent_and_its_reply_share_the_parents_pointer() {

@@ -245,36 +245,55 @@ fn a_transcript_is_a_meetings_own_on_the_day_of_its_recording() -> Result<()> {
     Ok(())
 }
 
-/// A transcript is the own of a meeting whose cited Calendar event it was recorded at: its
-/// recording start within the event's span, or within an hour of its start. The evening call of
-/// 2026-11-17 in the Pacific zone, an event from 00:30 to 01:30 UTC on 2026-11-18, counts the
-/// transcript recorded at 00:32 UTC, though the UTC day is not the meeting's date and the tree
-/// sets no zone. Control: a transcript recorded on the meeting's UTC date but hours before its
-/// event is not its own.
+/// With a Calendar event among its cited threads, a meeting's own notes and transcripts are those
+/// made at that event: the notes title's time, read in its zone, or the transcript's recording
+/// start within the event's span, or within an hour of its start. The evening call of 2026-11-17
+/// in the Pacific zone, an event from 00:30 to 01:30 UTC on 2026-11-18, counts the transcript
+/// recorded at 00:32 UTC and the one recorded at 00:00 UTC, 30 minutes before, and the notes
+/// titled 16:40 PST, though their UTC day is not the meeting's date and the tree sets no zone.
+/// Controls: a transcript recorded 90 minutes before, one recorded hours before on the meeting's
+/// UTC date, and notes titled 10:00 PST on the meeting's own date, hours before the event, are
+/// not its own.
 #[test]
-fn a_transcript_recorded_at_the_meetings_event_is_its_own() -> Result<()> {
+fn a_meetings_own_notes_and_transcripts_are_those_at_its_event() -> Result<()> {
     let event = "gcal:primary/EVENT-EVENING";
+    let cases = [
+        ("meetings/recorded-inside.md", "echo:TRANSCRIPT/3", "open"),
+        (
+            "meetings/recorded-30-before.md",
+            "echo:TRANSCRIPT/4",
+            "open",
+        ),
+        ("meetings/notes-inside.md", "echo:NOTES/3", "open"),
+        (
+            "meetings/recorded-90-before.md",
+            "echo:TRANSCRIPT/5",
+            "unconfirmed",
+        ),
+        (
+            "meetings/recorded-hours-before.md",
+            "echo:TRANSCRIPT/2",
+            "unconfirmed",
+        ),
+        (
+            "meetings/notes-hours-before.md",
+            "echo:NOTES/4",
+            "unconfirmed",
+        ),
+    ];
+    let meetings: Vec<(&str, String)> = cases
+        .iter()
+        .map(|(path, cites, _)| {
+            (
+                *path,
+                meeting("open", Some("2026-11-17"), &format!("{event} and {cites}")),
+            )
+        })
+        .collect();
     let fixture = fixture(
         "settle-meeting-event",
         Some(&settle_with_meetings()),
-        &[
-            (
-                "meetings/evening.md",
-                meeting(
-                    "open",
-                    Some("2026-11-17"),
-                    &format!("{event} and echo:TRANSCRIPT/3"),
-                ),
-            ),
-            (
-                "meetings/evening-other-recording.md",
-                meeting(
-                    "open",
-                    Some("2026-11-17"),
-                    &format!("{event} and echo:TRANSCRIPT/2"),
-                ),
-            ),
-        ],
+        &meetings,
         &[],
         &Extras {
             extract: Some(EXTRACT),
@@ -292,27 +311,23 @@ fn a_transcript_recorded_at_the_meetings_event_is_its_own() -> Result<()> {
     let run = fixture.settle(&ALL)?;
 
     assert_eq!(run.exit_code, 0, "{}", ran(&run));
-    assert_eq!(
-        fixture.status("meetings/evening.md")?,
-        "open",
-        "{}",
-        ran(&run)
-    );
-    assert_eq!(
-        fixture.status("meetings/evening-other-recording.md")?,
-        "unconfirmed",
-        "{}",
-        ran(&run)
-    );
+    for (path, _, status) in cases {
+        assert_eq!(fixture.status(path)?, status, "{path}: {}", ran(&run));
+    }
     assert!(
         run.stdout
-            .ends_with("settle: 0 closed, 1 unconfirmed, 1 left, 0 unreadable\n"),
+            .ends_with("settle: 0 closed, 3 unconfirmed, 3 left, 0 unreadable\n"),
         "{}",
         ran(&run)
     );
     let answer = fixture.client(
         &fixture.origin,
-        &["--json", "thread", "--record", "meetings/evening.md"],
+        &[
+            "--json",
+            "thread",
+            "--record",
+            "meetings/recorded-inside.md",
+        ],
     )?;
     let threads: Value = serde_json::from_str(&answer.stdout).with_context(|| ran(&answer))?;
     let titled = threads
@@ -336,9 +351,10 @@ fn a_transcript_recorded_at_the_meetings_event_is_its_own() -> Result<()> {
     Ok(())
 }
 
-/// With no Calendar event, a transcript's day is read in the zone `[meetings] zone` names: the
-/// evening call of 2026-11-17, recorded at 00:32 UTC on 2026-11-18, is the 2026-11-17 meeting's
-/// in `America/Los_Angeles`. Control: with the zone unset, UTC, it is not.
+/// With no Calendar event, a transcript is a meeting's own when its recording start falls on the
+/// meeting's date in the zone `[meetings] zone` names, or in UTC: the evening call of 2026-11-17,
+/// recorded at 00:32 UTC on 2026-11-18, is the 2026-11-17 meeting's in `America/Los_Angeles`.
+/// Control: with the zone unset, UTC alone, it is not.
 #[test]
 fn with_no_event_a_transcripts_day_is_read_in_the_trees_zone() -> Result<()> {
     let path = "meetings/evening.md";
@@ -358,6 +374,30 @@ fn with_no_event_a_transcripts_day_is_read_in_the_trees_zone() -> Result<()> {
 
         assert_eq!(run.exit_code, 0, "{label}: {}", ran(&run));
         assert_eq!(fixture.status(path)?, status, "{label}: {}", ran(&run));
+    }
+    Ok(())
+}
+
+/// With no Calendar event, notes are a meeting's own when its date is the day their title gives
+/// or that time's UTC day: notes titled 17:55 PST on 2026-11-18, 01:55 UTC on 2026-11-19, count
+/// for a meeting dated either day. Control: a meeting dated 2026-11-17, neither, is marked.
+#[test]
+fn with_no_event_notes_count_on_their_written_or_utc_day() -> Result<()> {
+    let cases = [
+        ("meetings/written-day.md", "2026-11-18", "open"),
+        ("meetings/utc-day.md", "2026-11-19", "open"),
+        ("meetings/neither-day.md", "2026-11-17", "unconfirmed"),
+    ];
+    let meetings: Vec<(&str, String)> = cases
+        .iter()
+        .map(|(path, date, _)| (*path, meeting("open", Some(date), "echo:NOTES/5")))
+        .collect();
+    let fixture = meeting_fixture("settle-meeting-notes-days", &meetings, Some(EXTRACT))?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    for (path, _, status) in cases {
+        assert_eq!(fixture.status(path)?, status, "{path}: {}", ran(&run));
     }
     Ok(())
 }

@@ -16,6 +16,7 @@ mod meetings;
 mod newer;
 mod pass;
 mod records;
+mod subjects;
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
@@ -389,7 +390,9 @@ fn stored(pointer: &str, stream: &str, title: &str) -> Value {
 
 /// The messages the meeting fixtures' store holds: an invitation, the notes a meeting assistant
 /// wrote, three transcripts on the transcript stream, two of them naming the audio file they were
-/// made from, one of those of an evening call in the Pacific zone, and another document.
+/// made from, one of those of an evening call in the Pacific zone, and another document; and, for
+/// that evening call (an event from 00:30 to 01:30 UTC on 2026-11-18), notes titled during it and
+/// hours before it, notes of a later evening, and transcripts recorded 30 and 90 minutes before it.
 fn meeting_store() -> Vec<Value> {
     vec![
         stored("echo:INVITE/1", "C0EXAMPLE01", "Weekly sync"),
@@ -414,6 +417,38 @@ fn meeting_store() -> Vec<Value> {
             "2026-11-18T02:10:00Z",
         ),
         stored("echo:DOC/1", "C0EXAMPLE01", "Quarterly plan"),
+        // 16:40 PST on 2026-11-17 is 00:40 UTC on 2026-11-18, inside the evening call.
+        stored(
+            "echo:NOTES/3",
+            "C0EXAMPLE01",
+            "Evening review - 2026/11/17 16:40 PST - Notes by Gemini",
+        ),
+        // 10:00 PST on 2026-11-17 is 18:00 UTC that day, hours before the evening call.
+        stored(
+            "echo:NOTES/4",
+            "C0EXAMPLE01",
+            "Evening review - 2026/11/17 10:00 PST - Notes by Gemini",
+        ),
+        // 17:55 PST on 2026-11-18 is 01:55 UTC on 2026-11-19.
+        stored_at(
+            "echo:NOTES/5",
+            "C0EXAMPLE01",
+            "Weekly sync - 2026/11/18 17:55 PST - Notes by Gemini",
+            "What the weekly sync covered.",
+            "2026-11-19T02:30:00Z",
+        ),
+        stored_saying(
+            "echo:TRANSCRIPT/4",
+            "transcripts-example",
+            "Evening review transcript, early start",
+            "Transcribed from audio-20261118000000.mp3 after the call.",
+        ),
+        stored_saying(
+            "echo:TRANSCRIPT/5",
+            "transcripts-example",
+            "Evening review transcript, earlier call",
+            "Transcribed from audio-20261117230000.mp3 after the call.",
+        ),
     ]
 }
 

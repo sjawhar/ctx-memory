@@ -20,16 +20,14 @@
 //!
 //! With the table's `meeting` rule, the daily pass also marks a meeting still `open` or
 //! `scheduled` that is dated before the day of the ingest marker's window end and none of whose
-//! cited threads holds its own stored notes or transcript: a stored message whose title is a
-//! meeting assistant's notes title giving the meeting's date ([`crate::thread::notes_day`]), or
-//! one of a stream the tree's `extract.toml` lists as transcripts
-//! ([`crate::extract_toml::transcript_streams`]), which the rule needs, recorded at the meeting:
-//! its recording start ([`crate::thread::recording_start`], or else its time) within the span of a
-//! Calendar event the meeting cites, or within an hour of its start, or, when it cites none, on
-//! its date in the zone `extract.toml` names ([`crate::extract_toml::meetings_zone`], UTC unless
-//! set). A later meeting's notes are never an earlier meeting's own. Its date passing is no
-//! evidence of what happened, so the rule sets the status it names, `unconfirmed`, never `held`
-//! or `closed`.
+//! cited threads holds its own stored notes or transcript ([`meeting::holds_own_notes`]): notes
+//! titled as a meeting assistant titles them ([`crate::thread::notes_time`]) or a message of a
+//! stream the tree's `extract.toml` lists as transcripts
+//! ([`crate::extract_toml::transcript_streams`]), which the rule needs, made at a Calendar event
+//! the meeting cites or, when it cites none, on its date, as the title's day or UTC day, or the
+//! recording's day in the tree's zone ([`crate::extract_toml::meetings_zone`]) or UTC. A later
+//! meeting's notes are never an earlier meeting's own. Its date passing is no evidence of what
+//! happened, so the rule sets the status it names, `unconfirmed`, never `held` or `closed`.
 //!
 //! The pass runs on the client and reaches the server only through routes it already has: the
 //! reads `rules`, `open`, `record show`, `thread` and `marker show`, the scoped context read, and
@@ -44,13 +42,14 @@
 
 mod edit;
 mod judge;
+mod meeting;
 
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use chrono::{DateTime, NaiveDate, TimeDelta, Timelike as _, Utc};
+use chrono::{NaiveDate, Timelike as _, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -79,10 +78,6 @@ pub const SLICES: u8 = 24;
 
 /// The record status that gives way to any other a record's items map to.
 const CLOSED: &str = "closed";
-
-/// How far from a Calendar event's start a transcript's recording may start and still be that
-/// meeting's, as the thread ingest matches a transcript to its event.
-const MEETING_SLACK: TimeDelta = TimeDelta::minutes(60);
 
 /// Arguments of `ctx settle`.
 #[derive(clap::Args, Debug, PartialEq, Eq)]
@@ -750,12 +745,9 @@ impl Pass<'_> {
         })
     }
 
-    /// Whether one of `threads`, the threads the meeting at `path` cites, holds its own stored
-    /// notes or transcript for `date`, the meeting's: a kept message whose notes title gives that
-    /// day, or one of a stream the transcript list names, not titled as notes, whose recording
-    /// start (the start its text names, or else its time) is the meeting's. With a Calendar event
-    /// among the threads, that start lies within the event's span or within [`MEETING_SLACK`] of
-    /// its start; with none, it falls on `date` in the tree's zone.
+    /// Whether one of `threads`, the threads the meeting at `path` dated `date` cites, holds its
+    /// own stored notes or transcript ([`meeting::holds_own_notes`]), as `ctx thread --record`
+    /// describes their titled messages.
     fn has_own_notes(&self, path: &str, date: NaiveDate, threads: &[String]) -> Result<bool> {
         if threads.is_empty() {
             return Ok(false);
@@ -775,33 +767,12 @@ impl Pass<'_> {
                 .with_context(|| format!("ctx thread --record {path} does not describe {key}"))?;
             messages.extend(&thread.titled);
         }
-        let events: Vec<(DateTime<Utc>, DateTime<Utc>)> = messages
-            .iter()
-            .filter_map(|message| message.event_end.map(|ends| (message.ts, ends)))
-            .collect();
-        for message in messages {
-            if let Some(day) = crate::thread::notes_day(&message.title)? {
-                if day == date {
-                    return Ok(true);
-                }
-                continue;
-            }
-            if !self.rules.transcript_streams.contains(&message.stream) {
-                continue;
-            }
-            let start = message.recording_start.unwrap_or(message.ts);
-            let own = if events.is_empty() {
-                start.with_timezone(&self.zone).date_naive() == date
-            } else {
-                events.iter().any(|&(begins, ends)| {
-                    (begins <= start && start <= ends) || (begins - start).abs() <= MEETING_SLACK
-                })
-            };
-            if own {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let meeting = meeting::Meeting {
+            date,
+            transcript_streams: &self.rules.transcript_streams,
+            zone: self.zone,
+        };
+        meeting::holds_own_notes(&meeting, &messages)
     }
 }
 
@@ -818,66 +789,6 @@ fn refusal(refused: &Refused) -> String {
 #[cfg(test)]
 mod tests {
     use super::{parse_slice, slice_of, Slice};
-    use crate::thread::{notes_day, recording_start};
-
-    /// One matcher for a meeting assistant's notes title, as the thread ingest's matches it, which
-    /// also takes a zone written as a GMT offset: spaces around the dashes may be doubled, and a
-    /// title may end in spaces. Its day is the one it gives, in its own zone; a title whose day is
-    /// no date gives none.
-    #[test]
-    fn notes_titles_are_a_meeting_assistants_and_give_their_day() -> anyhow::Result<()> {
-        let day = |text: &str| chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d");
-        for (title, given) in [
-            (
-                "Weekly sync - 2026/11/18 10:00 PST - Notes by Gemini",
-                "2026-11-18",
-            ),
-            (
-                "Plan - review - 2026/01/02 09:30 GMT+01:00 - Notes by Gemini",
-                "2026-01-02",
-            ),
-            (
-                "Weekly sync  -  2026/11/18 10:00 PST  -  Notes by Gemini",
-                "2026-11-18",
-            ),
-            (
-                "Weekly sync - 2026/11/18 10:00 PST - Notes by Gemini  ",
-                "2026-11-18",
-            ),
-            (
-                "Weekly sync - 2026/11/18 23:30 GMT-8 - Notes by Gemini",
-                "2026-11-18",
-            ),
-        ] {
-            assert_eq!(notes_day(title)?, Some(day(given)?), "{title}");
-        }
-        for title in [
-            "Weekly sync",
-            "Weekly sync - Notes by Gemini",
-            " - 2026/11/18 10:00 PST - Notes by Gemini",
-            "Weekly sync - 2026/11/18 10:00 - Notes by Gemini",
-            "Weekly sync - 2026-11-18 10:00 PST - Notes by Gemini",
-            "Weekly sync - 2026/11/18 10:00 PST - Notes by Gemini (copy)",
-            "Weekly sync - 2026/13/40 10:00 PST - Notes by Gemini",
-        ] {
-            assert_eq!(notes_day(title)?, None, "{title}");
-        }
-        Ok(())
-    }
-
-    /// A transcript's recording start is the UTC time of the first `audio-<yyyymmddHHMMSS>.mp3`
-    /// its text names; a first name that is no time gives none, as does a text naming none.
-    #[test]
-    fn a_transcript_names_its_recording_start() -> anyhow::Result<()> {
-        let start = chrono::DateTime::parse_from_rfc3339("2026-10-30T17:28:00Z")?.to_utc();
-        assert_eq!(
-            recording_start("from audio-20261030172800.mp3 and audio-20261031090000.mp3")?,
-            Some(start)
-        );
-        assert_eq!(recording_start("from audio-20261399999999.mp3")?, None);
-        assert_eq!(recording_start("What the weekly sync covered.")?, None);
-        Ok(())
-    }
 
     #[test]
     fn a_slice_is_an_hour_or_all() {
