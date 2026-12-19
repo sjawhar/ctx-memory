@@ -3,7 +3,8 @@
 # lib beside it after its checks, for both of its modes: the marker read before a session and
 # checked after it, a cycle's window-result lines, the ledger lines the runner writes and the
 # completeness it reads back, and the moves that take the marker past the windows the ledger
-# covers. Its jq programs include runner_lib's contract.jq for the disposition vocabulary. The
+# covers; and job_ctx, which bounds each ctx call the runner makes around its sessions by the
+# job's timeout. Its jq programs include runner_lib's contract.jq for the disposition vocabulary. The
 # settings and state it reads beyond its own (runner_lib, ledger_dir, pending, session_dir, nonce)
 # are the entrypoint's, set before it calls these functions, which a check of this file alone
 # cannot see; so it leaves SC2154 out.

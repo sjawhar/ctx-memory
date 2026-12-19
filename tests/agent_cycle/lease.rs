@@ -284,7 +284,8 @@ fn ctx_after_its_group_is_killed(label: &str, code: &str) -> Result<(bool, bool)
 /// `timeout` moves itself and the command it runs into a process group of their own unless it is
 /// given `--foreground`, and `ctx lease run` stops the runner by killing the runner's process
 /// group. So each `ctx` the runner runs under `timeout`, the wait for the server's read, each
-/// window's context read and each thread's context read, must stay in that group and die with it.
+/// window's context read, each thread's context read and each call `job_ctx` bounds by the job's
+/// timeout, must stay in that group and die with it.
 #[test]
 fn a_ctx_the_runner_runs_under_timeout_dies_with_the_runners_process_group() -> Result<()> {
     let probe = format!(
@@ -305,10 +306,16 @@ fn a_ctx_the_runner_runs_under_timeout_dies_with_the_runners_process_group() -> 
          write_thread_context \"$ROOT/assignment.json\" \"$ROOT/context.json\"\n",
         script_function("write_thread_context")?
     );
+    let job_call = format!(
+        "set -eu\njob_started_at=$(date +%s)\nCTX_JOB_TIMEOUT_SECONDS=300\n{}\n\
+         job_ctx marker show --json\n",
+        script_function("job_ctx")?
+    );
     for (label, code) in [
         ("timeout-server-read", probe),
         ("timeout-context-read", context),
         ("timeout-thread-context-read", thread_context),
+        ("timeout-job-ctx", job_call),
     ] {
         let (before, after) = ctx_after_its_group_is_killed(label, &code)?;
         ensure!(before, "control: {label}: the ctx under timeout never ran");
