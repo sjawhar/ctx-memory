@@ -144,16 +144,32 @@ refuse() {
 # Every refusal, a missing variable's too, is one line of refuse()'s form and exit status 1.
 [ -n "${CTX_DATA_DIR:-}" ] || refuse "CTX_DATA_DIR must name the data directory on the share"
 [ -n "${CTX_SERVER:-}" ] || refuse "CTX_SERVER must name the ctx server base URL"
-# The settle pass (`run-cycle.sh settle`) starts no session and calls no model, so it needs none of
-# the model settings: it runs without them, and none of the checks of them below run for it.
+
+# The run's mode, from its arguments: a cycle, a maintenance pass, the settle pass, or one of
+# thread mode's replay, review and release. The maintenance passes this runner knows, separated by
+# spaces, each have their instructions in the ingest skill's maintenance/<pass>.md.
+MAINTENANCE_PASSES="waiting-on revisit"
+pass=
+replay_file=
+release_key=
+release_reason=
+replay_mode=false
+review_only=false
 settle_only=false
-[ "$#:${1:-}" != 1:settle ] || settle_only=true
-if [ "$settle_only" = false ]; then
-	[ -n "${CTX_MODEL_BASE_URL:-}" ] || refuse "CTX_MODEL_BASE_URL must name the model API the session calls"
-	[ -n "${CTX_MODELS_FILE:-}" ] || refuse "CTX_MODELS_FILE must name the model provider file the session reads"
-	[ -n "${CTX_MODEL:-}" ] || refuse "CTX_MODEL must name the model the session selects, <provider>/<model id>"
-	[ -n "${ANTHROPIC_API_KEY:-}" ] || refuse "ANTHROPIC_API_KEY must hold the key the model calls carry"
-fi
+case "$#:${1:-}" in
+0:) ;;
+2:maintain)
+	case " $MAINTENANCE_PASSES " in
+	*" $2 "*) pass="$2" ;;
+	*) refuse "there is no maintenance pass named '$2'; the passes are: $MAINTENANCE_PASSES" ;;
+	esac
+	;;
+1:settle) settle_only=true ;;
+2:replay) replay_file="$2"; CTX_INGEST_MODE=threads; replay_mode=true ;;
+1:review) review_only=true; CTX_INGEST_MODE=threads ;;
+3:release) release_key="$2"; release_reason="$3"; CTX_INGEST_MODE=threads ;;
+*) refuse "usage: run-cycle.sh [maintain <pass> | settle | replay <absolute pointers file> | review | release <thread key> <reason>]" ;;
+esac
 # The execution's name is CTX_EXECUTION, which the deployment sets, or, where that is unset or
 # empty, CLOUD_RUN_EXECUTION, which Cloud Run sets. This script, as root, makes a directory of
 # that name on the share and hands it to the session, and every request carries it as the
@@ -254,30 +270,6 @@ SESSION_STOP_MINUTES=25
 # 355.18); 180 is their sum with a margin.
 JOB_RESERVE_SECONDS=180
 
-# The maintenance passes this runner knows, separated by spaces; each has its instructions in the
-# ingest skill's maintenance/<pass>.md.
-MAINTENANCE_PASSES="waiting-on revisit"
-pass=
-replay_file=
-release_key=
-release_reason=
-replay_mode=false
-review_only=false
-case "$#:${1:-}" in
-0:) ;;
-2:maintain)
-	case " $MAINTENANCE_PASSES " in
-	*" $2 "*) pass="$2" ;;
-	*) refuse "there is no maintenance pass named '$2'; the passes are: $MAINTENANCE_PASSES" ;;
-	esac
-	;;
-1:settle) ;;
-2:replay) replay_file="$2"; CTX_INGEST_MODE=threads; replay_mode=true ;;
-1:review) review_only=true; CTX_INGEST_MODE=threads ;;
-3:release) release_key="$2"; release_reason="$3"; CTX_INGEST_MODE=threads ;;
-*) refuse "usage: run-cycle.sh [maintain <pass> | settle | replay <absolute pointers file> | review | release <thread key> <reason>]" ;;
-esac
-
 # One run of each role at a time. Cloud Scheduler starts the job on its schedule whether or not
 # the last execution has ended, and two cycles at once would each hand the same windows to a
 # session. So the script runs itself again under `ctx lease run`, which holds the role's lease in
@@ -308,23 +300,6 @@ elif [ "$CTX_RUN_CYCLE_LEASED" != "$lease_role" ]; then
 	refuse "CTX_RUN_CYCLE_LEASED must equal $lease_role when the parent holds the lease"
 else
 	printf 'run-cycle: parent holds the %s lease\n' "$lease_role"
-fi
-
-# The address goes into models.yml as it is, so it must be an http or https origin: a host of
-# letters, digits, dots and hyphens and an optional port of digits, with an optional final slash
-# and nothing else: no user, path, query or character that would end the YAML string or the
-# substitution that writes it. The settle pass has no models.yml.
-if [ "$settle_only" = false ]; then
-	case "$CTX_MODEL_BASE_URL" in
-	http://*) model_host="${CTX_MODEL_BASE_URL#http://}" ;;
-	https://*) model_host="${CTX_MODEL_BASE_URL#https://}" ;;
-	*) model_host= ;;
-	esac
-	case "${model_host%/}" in
-	"" | [.:-]* | *[!A-Za-z0-9.:-]* | *: | *:*:* | *:*[!0-9]*)
-		refuse "CTX_MODEL_BASE_URL must be the model API's http or https address, a host and an optional port with no user, path or query: '$CTX_MODEL_BASE_URL'"
-		;;
-	esac
 fi
 
 # The session is handed to ctx-agent, and only root can hand it over and take its transcript
@@ -364,8 +339,34 @@ refuse_unless_closed() {
 		closed_path="$(dirname "$closed_path")"
 	done
 }
-# The settle pass starts no session, so it reads no model provider file.
-if [ "$settle_only" = false ]; then
+# The model settings every session needs: the model API's address, the provider file, the model and
+# its key. The address goes into models.yml as it is, so it must be an http or https origin: a host
+# of letters, digits, dots and hyphens and an optional port of digits, with an optional final slash
+# and nothing else: no user, path, query or character that would end the YAML string or the
+# substitution that writes it. The provider file is closed to the session, and what it says, past
+# its comment lines, must hold the two lines the guarantees above rest on, and nothing that would
+# undo them: one address, the placeholder, so no provider, model or override sends a call anywhere
+# but CTX_MODEL_BASE_URL; and one key, read from KEY_FILE, which only the session's user can read,
+# and named nowhere else, so neither a key written into this file, which the session could read,
+# nor a second provider or header carrying KEY_FILE's key elsewhere. A line counts when it holds
+# the key, quoted or not, before a colon, so a flow mapping counts as well as a block; `auth:
+# apiKey`, a value, does not. The settle pass starts no session and calls no model, so it needs
+# none of them and checks none.
+check_model_settings() {
+	[ -n "${CTX_MODEL_BASE_URL:-}" ] || refuse "CTX_MODEL_BASE_URL must name the model API the session calls"
+	[ -n "${CTX_MODELS_FILE:-}" ] || refuse "CTX_MODELS_FILE must name the model provider file the session reads"
+	[ -n "${CTX_MODEL:-}" ] || refuse "CTX_MODEL must name the model the session selects, <provider>/<model id>"
+	[ -n "${ANTHROPIC_API_KEY:-}" ] || refuse "ANTHROPIC_API_KEY must hold the key the model calls carry"
+	case "$CTX_MODEL_BASE_URL" in
+	http://*) model_host="${CTX_MODEL_BASE_URL#http://}" ;;
+	https://*) model_host="${CTX_MODEL_BASE_URL#https://}" ;;
+	*) model_host= ;;
+	esac
+	case "${model_host%/}" in
+	"" | [.:-]* | *[!A-Za-z0-9.:-]* | *: | *:*:* | *:*[!0-9]*)
+		refuse "CTX_MODEL_BASE_URL must be the model API's http or https address, a host and an optional port with no user, path or query: '$CTX_MODEL_BASE_URL'"
+		;;
+	esac
 	case "$CTX_MODELS_FILE" in
 	/*) ;;
 	*) refuse "CTX_MODELS_FILE must be an absolute path: '$CTX_MODELS_FILE'" ;;
@@ -374,13 +375,6 @@ if [ "$settle_only" = false ]; then
 	[ "$(readlink -f -- "$CTX_MODELS_FILE")" = "$CTX_MODELS_FILE" ] ||
 		refuse "CTX_MODELS_FILE must name its file with no symbolic link, '.', '..' or repeated '/': '$CTX_MODELS_FILE'"
 	refuse_unless_closed "$CTX_MODELS_FILE" CTX_MODELS_FILE
-	# What the file says, past its comment lines, must hold the two lines the guarantees above rest
-	# on, and nothing that would undo them: one address, the placeholder, so no provider, model or
-	# override sends a call anywhere but CTX_MODEL_BASE_URL; and one key, read from KEY_FILE, which
-	# only the session's user can read, and named nowhere else, so neither a key written into this
-	# file, which the session could read, nor a second provider or header carrying KEY_FILE's key
-	# elsewhere. A line counts when it holds the key, quoted or not, before a colon, so a flow
-	# mapping counts as well as a block; `auth: apiKey`, a value, does not.
 	models_text="$(grep -v '^[[:space:]]*#' "$CTX_MODELS_FILE")" || models_text=
 	if [ "$(printf '%s\n' "$models_text" | grep -c "baseUrl[\"']*[[:space:]]*:")" -ne 1 ] ||
 		! printf '%s\n' "$models_text" | grep -qxF '    baseUrl: "@CTX_MODEL_BASE_URL@"'; then
@@ -390,7 +384,8 @@ if [ "$settle_only" = false ]; then
 		! printf '%s\n' "$models_text" | grep -qxF "    apiKey: \"!cat $KEY_FILE\""; then
 		refuse "CTX_MODELS_FILE must take its one apiKey from the key file this script writes, as runner/models.example.yml does, and name that file nowhere else: $CTX_MODELS_FILE"
 	fi
-fi
+}
+[ "$settle_only" = true ] || check_model_settings
 
 # The session's policy and record tools, which omp loads before the session's first turn, come
 # from the directory CTX_RUNNER_ROOT names, /opt/ctx-memory in the image; one image can then hold

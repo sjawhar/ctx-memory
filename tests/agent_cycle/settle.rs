@@ -357,8 +357,8 @@ fn a_settle_past_its_budget_is_stopped() -> Result<()> {
 fn the_settle_pass_runs_alone_under_its_own_lease() -> Result<()> {
     let script = runner("run-cycle.sh")?;
     ensure!(
-        script.contains("\n[ \"$#:${1:-}\" != 1:settle ] || settle_only=true\n")
-            && script.contains("\n1:settle) ;;\n"),
+        script.contains("\n1:settle) settle_only=true ;;\n")
+            && script.contains("\n[ \"$settle_only\" = true ] || check_model_settings\n"),
         "no settle mode"
     );
     ensure!(

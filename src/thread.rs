@@ -208,30 +208,25 @@ pub fn cited_keys(document: &Doc, schemes: &Schemes, store: &Store) -> Result<BT
         .collect()
 }
 
-/// The thread's stored messages: how many the eligibility rule keeps, how many it drops, the
-/// streams of the ones it keeps, and their titles when the caller asks for them.
+/// The thread's stored messages: how many the eligibility rule keeps, how many it drops, and the
+/// streams and titles of the ones it keeps.
 struct Stored {
     kept: usize,
     dropped: usize,
     streams: Vec<String>,
-    /// The messages' titles, when the caller asked for them.
     titles: Vec<String>,
 }
 
-/// What the store holds of the thread `key`, as `eligibility` judges it, with the kept messages'
-/// titles when `titles` asks for them.
-fn stored(store: &Store, key: &str, eligibility: &Eligibility, titles: bool) -> Result<Stored> {
+fn stored(store: &Store, key: &str, eligibility: &Eligibility) -> Result<Stored> {
     let mut kept = 0;
     let mut dropped = 0;
     let mut streams = BTreeSet::new();
-    let mut named = BTreeSet::new();
+    let mut titles = BTreeSet::new();
     for record in store.thread_records(key)? {
         if eligibility.admits(&record) {
             kept += 1;
             streams.insert(record.stream);
-            if titles {
-                named.extend(record.title);
-            }
+            titles.extend(record.title);
         } else {
             dropped += 1;
         }
@@ -240,7 +235,7 @@ fn stored(store: &Store, key: &str, eligibility: &Eligibility, titles: bool) -> 
         kept,
         dropped,
         streams: streams.into_iter().collect(),
-        titles: named.into_iter().collect(),
+        titles: titles.into_iter().collect(),
     })
 }
 
@@ -263,7 +258,7 @@ pub fn view<'a>(
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let key = entry.key();
-                let Stored { kept, streams, .. } = stored(store, key, eligibility, false)?;
+                let Stored { kept, streams, .. } = stored(store, key, eligibility)?;
                 let thread = ThreadView {
                     thread_key: key.clone(),
                     new_pointers: Vec::new(),
@@ -334,7 +329,7 @@ pub fn inspect(
                 dropped,
                 streams,
                 titles,
-            } = stored(&store, &thread_key, &eligibility, true)?;
+            } = stored(&store, &thread_key, &eligibility)?;
             Ok(ThreadInfo {
                 input,
                 records: citing.records(&thread_key).map(str::to_owned).collect(),

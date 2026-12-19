@@ -13,6 +13,8 @@ mod support;
 
 mod extract;
 mod meetings;
+mod newer;
+mod pass;
 mod records;
 
 use std::fmt::Write as _;
@@ -318,12 +320,19 @@ fn fixture(
     })
 }
 
-/// A record the store holds: one message of `stream` titled `title`, saying `text`.
+/// A record the store holds: one message of `stream` titled `title`, saying `text`, written at
+/// 2026-11-18 18:30 UTC.
 fn stored_saying(pointer: &str, stream: &str, title: &str, text: &str) -> Value {
+    stored_at(pointer, stream, title, text, "2026-11-18T18:30:00Z")
+}
+
+/// A record the store holds: one message of `stream` titled `title`, saying `text`, written at
+/// `ts`.
+fn stored_at(pointer: &str, stream: &str, title: &str, text: &str, ts: &str) -> Value {
     json!({
         "pointer": pointer,
         "stream": stream,
-        "ts": "2026-11-18T18:30:00Z",
+        "ts": ts,
         "author": "Meeting assistant",
         "title": title,
         "text": text,
@@ -535,6 +544,17 @@ fn another_writer(
     path: &str,
     line: &str,
 ) -> Result<()> {
+    rewrite_record(http, target, path, |text| format!("{text}\n{line}\n"))
+}
+
+/// Another writer's change to `path` on the server at `target`: its text as `change` gives it,
+/// through the server's own write route, guarded by the hash it read.
+fn rewrite_record(
+    http: &reqwest::blocking::Client,
+    target: SocketAddr,
+    path: &str,
+    change: impl Fn(&str) -> String,
+) -> Result<()> {
     let version = ctx_memory::protocol::VERSION.to_string();
     let shown: Value = http
         .post(format!("http://{target}/v1/command"))
@@ -561,7 +581,7 @@ fn another_writer(
         .header("X-Ctx-Protocol", &version)
         .json(&json!({
             "path": path,
-            "content": format!("{text}\n{line}\n"),
+            "content": change(text),
             "expect_sha256": sha,
             "session": "another-writer",
         }))
@@ -572,6 +592,17 @@ fn another_writer(
         written.text()?
     );
     Ok(())
+}
+
+impl Fixture {
+    /// Another writer's change to `path`, as [`rewrite_record`] makes it.
+    fn rewrite(&self, path: &str, change: impl Fn(&str) -> String) -> Result<()> {
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .no_proxy()
+            .build()?;
+        rewrite_record(&http, self.server.local_address()?, path, change)
+    }
 }
 
 /// `ctx settle` reads and writes through a server: with none configured it says so and writes

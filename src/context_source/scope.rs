@@ -74,7 +74,7 @@ fn prepare_window(
         subjects,
         subjects_dropped: 0,
         schemes,
-        history: None,
+        newest_cited: None,
     }))
 }
 
@@ -136,8 +136,9 @@ pub const PROVENANCE: [&str; 4] = ["source", "sources", "quote", "quotes"];
 
 /// A record's own subjects: what the key pattern matches and the web addresses under a link
 /// prefix in its body and in every frontmatter field but its provenance ([`PROVENANCE`]). It reads
-/// neither the store nor any other record, and turns no pointer into a subject, so a thread the
-/// record cites and the item it was raised on are not among them.
+/// no other record and turns no pointer into a subject, so a thread the record cites and the item
+/// it was raised on are not among them. It also reads, from the store, the newest message the
+/// record cites anywhere, its provenance included, which `ctx settle` weighs against its items.
 fn prepare_tracked(
     context: &crate::context::Context,
     path: &str,
@@ -166,18 +167,44 @@ fn prepare_tracked(
         found.scan(text, pattern.as_ref(), &config.link_prefixes);
     }
     let (subjects, subjects_dropped) = found.kept(limits.max_subjects);
+    let schemes = crate::source::configured_schemes(&context.config.sources)?;
+    // A record with no subject has no item to weigh a message against, so its store goes unread.
+    let newest_cited = if subjects.is_empty() {
+        None
+    } else {
+        newest_cited(context, document, &schemes)?
+    };
     Ok(Some(Prepared {
         window: Scope::Tracked(path).label(),
         seconds: seconds(&config, limits),
         subjects,
         subjects_dropped,
-        schemes: crate::source::configured_schemes(&context.config.sources)?,
+        schemes,
         config,
-        history: Some(super::History {
-            root: context.tree.root.clone(),
-            path: document.rel.to_string_lossy().into_owned(),
-        }),
+        newest_cited,
     }))
+}
+
+/// The newest stored message `document` cites anywhere in its text, its provenance included.
+fn newest_cited(
+    context: &crate::context::Context,
+    document: &crate::tree::Doc,
+    schemes: &Schemes,
+) -> Result<Option<super::Cited>> {
+    let store = Store::load(context.data()?, context.state()?)?;
+    let mut newest: Option<super::Cited> = None;
+    for pointer in crate::delta::cited_pointers(document, schemes) {
+        let Some((_, record)) = store.get_sourced(&pointer)? else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|known| record.ts > known.ts) {
+            newest = Some(super::Cited {
+                pointer,
+                ts: record.ts,
+            });
+        }
+    }
+    Ok(newest)
 }
 
 /// The tree's context source and its compiled key pattern; `None` when it names none.
@@ -283,7 +310,7 @@ impl Cited {
             subjects,
             subjects_dropped,
             schemes: self.schemes,
-            history: None,
+            newest_cited: None,
         }
     }
 }

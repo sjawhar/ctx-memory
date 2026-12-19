@@ -1,16 +1,66 @@
 //! Commitments and questions: what a record is judged on, and when it closes.
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
-use sha2::Digest as _;
 
 use super::{
-    another_writer, commitment, decision, fixture, meeting, meeting_store, question, ran,
-    stored_saying, today, Before, Extras, Proxy, ALL, SETTLE, TRACKER,
+    commitment, decision, fixture, meeting, meeting_store, question, ran, stored_saying, today,
+    Extras, Proxy, ALL, SETTLE, TRACKER,
 };
+
+/// A link to a thing that is not an item, such as a comment, an artifact or a message on an
+/// issue, or a file, tree, commit, action run or a pull request's files, is no subject of a record
+/// when the table's `not_items` names its form: a record is judged on its other subjects, and one
+/// with none left is left alone, with no line. Control: the same record naming an item beside
+/// those links closes on that item.
+#[test]
+fn a_link_to_a_thing_that_is_not_an_item_is_no_subject() -> Result<()> {
+    let links = format!(
+        "{TRACKER}ACME-7/comments/1, {TRACKER}ACME-7/artifacts/plan, {TRACKER}ACME-7/messages/2, \
+         {TRACKER}acme/widgets/blob/main/README.md, {TRACKER}acme/widgets/tree/main, \
+         {TRACKER}acme/widgets/commit/0123abc, {TRACKER}acme/widgets/actions/runs/9 and \
+         {TRACKER}acme/widgets/pull/5/files"
+    );
+    let table = format!(
+        "{SETTLE}not_items = ['^{TRACKER}[A-Z]+-[0-9]+/(comments|artifacts|messages)/', \
+         '^{TRACKER}[^/]+/[^/]+/(blob|tree|commit|actions)/', '^{TRACKER}[^/]+/[^/]+/pull/[0-9]+/files']\n"
+    );
+    let fixture = fixture(
+        "settle-not-items",
+        Some(&table),
+        &[
+            (
+                "commitments/only-links.md",
+                commitment("Ada Lovelace", &links),
+            ),
+            (
+                "commitments/links-and-item.md",
+                commitment("Ada Lovelace", &format!("{links} and ACME-8")),
+            ),
+        ],
+        &[("ACME-7", "merged"), ("ACME-8", "merged")],
+        &Extras::default(),
+    )?;
+    let before = fixture.text("commitments/only-links.md")?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert_eq!(fixture.text("commitments/only-links.md")?, before);
+    assert!(!run.stdout.contains("only-links.md"), "{}", ran(&run));
+    assert!(
+        run.stdout
+            .contains("settle: closed commitments/links-and-item.md: ACME-8 merged\n"),
+        "{}",
+        ran(&run)
+    );
+    assert!(
+        run.stdout
+            .ends_with("settle: 1 closed, 0 unconfirmed, 1 left, 0 unreadable\n"),
+        "{}",
+        ran(&run)
+    );
+    Ok(())
+}
 
 /// A commitment whose item merged becomes `completed`, with the line that says which item and
 /// when, and the item's web address as a tier 3 source. Control: a commitment whose item is open
@@ -143,106 +193,6 @@ fn a_question_is_judged_by_its_asks_state_not_its_issues() -> Result<()> {
     assert!(
         run.stdout
             .ends_with("settle: 1 closed, 0 unconfirmed, 1 left, 0 unreadable\n"),
-        "{}",
-        ran(&run)
-    );
-    Ok(())
-}
-
-/// A record whose body already holds a `Closed by state:` line for its item was closed by a pass
-/// and reopened since, by a person or the ingest: it stays open, with a line that says so, though
-/// its item is still settled. Control: a record never closed closes.
-#[test]
-fn a_record_reopened_after_a_pass_closed_it_stays_open() -> Result<()> {
-    let reopened = commitment("Ada Lovelace", "ACME-1")
-        + "\nClosed by state: ACME-1 is merged (read 2026-12-18)\n\nReopened: the fix it merged \
-           is incomplete, and Ada still owes the rest.\n";
-    let fixture = fixture(
-        "settle-reopened",
-        Some(SETTLE),
-        &[
-            ("commitments/reopened.md", reopened),
-            (
-                "commitments/never-closed.md",
-                commitment("Ada Lovelace", "ACME-2"),
-            ),
-        ],
-        &[("ACME-1", "merged"), ("ACME-2", "merged")],
-        &Extras::default(),
-    )?;
-    let before = fixture.text("commitments/reopened.md")?;
-    let run = fixture.settle(&ALL)?;
-
-    assert_eq!(run.exit_code, 0, "{}", ran(&run));
-    assert_eq!(fixture.text("commitments/reopened.md")?, before);
-    assert!(
-        run.stdout.contains(
-            "settle: left commitments/reopened.md: it already holds a `Closed by state:` line \
-             for ACME-1, so it was reopened after a pass closed it\n"
-        ),
-        "{}",
-        ran(&run)
-    );
-    assert_eq!(
-        fixture.status("commitments/never-closed.md")?,
-        "completed",
-        "{}",
-        ran(&run)
-    );
-    assert!(
-        run.stdout
-            .ends_with("settle: 1 closed, 0 unconfirmed, 1 left, 0 unreadable\n"),
-        "{}",
-        ran(&run)
-    );
-    Ok(())
-}
-
-/// A record that changed after its item last did stays open, with a line that says when each
-/// changed: whoever changed it saw the item's state and kept it open, as the ingest keeps a record
-/// whose cited source is newer than its context. Control: a record last changed before its item
-/// closes.
-#[test]
-fn a_record_that_changed_after_its_item_stays_open() -> Result<()> {
-    let fixture = fixture(
-        "settle-changed-after",
-        Some(SETTLE),
-        &[
-            (
-                "commitments/changed.md",
-                commitment("Ada Lovelace", "ACME-3"),
-            ),
-            (
-                "commitments/unchanged.md",
-                commitment("Ada Lovelace", "ACME-4"),
-            ),
-        ],
-        &[("ACME-3", "merged"), ("ACME-4", "merged")],
-        &Extras {
-            updated: &[("ACME-3", "2026-01-01T00:00:00Z")],
-            ..Extras::default()
-        },
-    )?;
-    let before = fixture.text("commitments/changed.md")?;
-    let run = fixture.settle(&ALL)?;
-
-    assert_eq!(run.exit_code, 0, "{}", ran(&run));
-    assert_eq!(fixture.text("commitments/changed.md")?, before);
-    assert!(
-        run.stdout
-            .contains("settle: left commitments/changed.md: it changed at "),
-        "{}",
-        ran(&run)
-    );
-    assert!(
-        run.stdout
-            .contains(", after ACME-3 last changed at 2026-01-01T00:00:00Z\n"),
-        "{}",
-        ran(&run)
-    );
-    assert_eq!(
-        fixture.status("commitments/unchanged.md")?,
-        "completed",
         "{}",
         ran(&run)
     );
@@ -809,265 +759,5 @@ fn a_record_naming_30_subjects_is_unreadable() -> Result<()> {
         "{}",
         ran(&run)
     );
-    Ok(())
-}
-
-/// A record another writer changes between the pass's read and its write is refused as
-/// `stale_record`; the pass reads it again once and writes it then, keeping the other writer's
-/// change.
-#[test]
-fn a_stale_record_is_read_again_once() -> Result<()> {
-    let path = "commitments/raced.md";
-    let fixture = fixture(
-        "settle-stale",
-        Some(SETTLE),
-        &[(path, commitment("Ada Lovelace", "ACME-1"))],
-        &[("ACME-1", "merged")],
-        &Extras::default(),
-    )?;
-    let target = fixture.server.local_address()?;
-    let raced = Arc::new(Mutex::new(false));
-    let http = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .no_proxy()
-        .build()?;
-    let before: Before = Box::new(move |request| {
-        if request.path != "/v1/records/put" {
-            return Ok(());
-        }
-        let mut once = raced.lock().map_err(|_| anyhow!("poisoned"))?;
-        if *once {
-            return Ok(());
-        }
-        *once = true;
-        another_writer(&http, target, path, "Another writer's line.")
-    });
-    let proxy = Proxy::start(target, before, Box::new(|_, answer| Ok(answer)))?;
-    let run = fixture.settle_through(&proxy.origin, &ALL)?;
-    let (text, frontmatter) = fixture.show(path)?;
-
-    assert_eq!(run.exit_code, 0, "{}", ran(&run));
-    assert_eq!(proxy.puts_of(path)?, 2, "{}", ran(&run));
-    assert_eq!(frontmatter.get("status"), Some(&json!("completed")));
-    assert!(text.contains("Another writer's line."), "{text}");
-    assert!(
-        run.stdout
-            .ends_with("settle: 1 closed, 0 unconfirmed, 0 left, 0 unreadable\n"),
-        "{}",
-        ran(&run)
-    );
-    Ok(())
-}
-
-/// `--dry-run` says what the pass would do and writes nothing.
-#[test]
-fn a_dry_run_writes_nothing() -> Result<()> {
-    let fixture = fixture(
-        "settle-dry-run",
-        Some(SETTLE),
-        &[(
-            "commitments/merged.md",
-            commitment("Ada Lovelace", "ACME-1"),
-        )],
-        &[("ACME-1", "merged")],
-        &Extras::default(),
-    )?;
-    let before = fixture.text("commitments/merged.md")?;
-    let main_before = fixture.main()?;
-    let run = fixture.settle(&["--daily", "--slice", "all", "--dry-run"])?;
-    let after = fixture.text("commitments/merged.md")?;
-
-    assert_eq!(run.exit_code, 0, "{}", ran(&run));
-    assert!(
-        run.stdout
-            .contains("settle: closed commitments/merged.md: ACME-1 merged\n"),
-        "{}",
-        ran(&run)
-    );
-    assert!(
-        run.stdout
-            .contains("settle: dry run; nothing was written\n"),
-        "{}",
-        ran(&run)
-    );
-    assert_eq!(after, before);
-    assert_eq!(fixture.main()?, main_before);
-    Ok(())
-}
-
-/// The slice of `path`: the first byte of its SHA-256, modulo 24.
-fn slice_of(path: &str) -> u8 {
-    sha2::Sha256::digest(path.as_bytes())
-        .first()
-        .map_or(0, |byte| byte % 24)
-}
-
-/// The 24 daily slices cover each open record exactly once: the record whose path's SHA-256
-/// starts with a byte that is the slice, modulo 24.
-#[test]
-fn the_24_slices_cover_each_path_exactly_once() -> Result<()> {
-    let paths: Vec<String> = (1..=30)
-        .map(|n| format!("commitments/widget-{n:02}.md"))
-        .collect();
-    let keys: Vec<String> = (0..paths.len())
-        .map(|n| format!("ACME-{}", n + 100))
-        .collect();
-    let records: Vec<(&str, String)> = paths
-        .iter()
-        .zip(&keys)
-        .map(|(path, key)| (path.as_str(), commitment("Ada Lovelace", key)))
-        .collect();
-    let states: Vec<(&str, &str)> = keys.iter().map(|key| (key.as_str(), "merged")).collect();
-    let fixture = fixture(
-        "settle-slices",
-        Some(SETTLE),
-        &records,
-        &states,
-        &Extras::default(),
-    )?;
-    let mut seen: Vec<(String, u8)> = Vec::new();
-    for slice in 0..24_u8 {
-        let run = fixture.settle(&["--daily", "--slice", &slice.to_string(), "--dry-run"])?;
-        anyhow::ensure!(run.exit_code == 0, "{}", ran(&run));
-        for line in run.stdout.lines() {
-            if let Some(rest) = line.strip_prefix("settle: closed ") {
-                let (path, _) = rest
-                    .split_once(": ")
-                    .context("a closed line names a path")?;
-                seen.push((path.to_owned(), slice));
-            }
-        }
-    }
-    seen.sort();
-    let mut expected: Vec<(String, u8)> = paths
-        .iter()
-        .map(|path| (path.clone(), slice_of(path)))
-        .collect();
-    expected.sort();
-
-    assert_eq!(seen, expected);
-    Ok(())
-}
-
-/// A server whose rules answer has no `settle`, as one older than the pass answers, makes the
-/// pass a no-op that says so and exits 0; so does a tree with no `[settle]` table.
-#[test]
-fn an_older_servers_rules_answer_makes_it_a_no_op() -> Result<()> {
-    let path = "commitments/merged.md";
-    let tabled = fixture(
-        "settle-older-server",
-        Some(SETTLE),
-        &[(path, commitment("Ada Lovelace", "ACME-1"))],
-        &[("ACME-1", "merged")],
-        &Extras::default(),
-    )?;
-    let older = Proxy::start(
-        tabled.server.local_address()?,
-        Box::new(|_| Ok(())),
-        Box::new(|request, answer| {
-            if request.path != "/v1/command"
-                || !super::argv_of(request)?.iter().any(|word| word == "rules")
-            {
-                return Ok(answer);
-            }
-            without_settle(answer)
-        }),
-    )?;
-    let before = tabled.text(path)?;
-    let run = tabled.settle_through(&older.origin, &ALL)?;
-    let after = tabled.text(path)?;
-
-    assert_eq!(run.exit_code, 0, "{}", ran(&run));
-    assert_eq!(
-        run.stdout,
-        "settle: the server names no [settle] table; nothing to do\n",
-        "{}",
-        ran(&run)
-    );
-    assert_eq!(after, before);
-
-    let untabled = fixture(
-        "settle-no-table",
-        None,
-        &[(path, commitment("Ada Lovelace", "ACME-1"))],
-        &[("ACME-1", "merged")],
-        &Extras::default(),
-    )?;
-    let before = untabled.text(path)?;
-    let run = untabled.settle(&ALL)?;
-    let after = untabled.text(path)?;
-    assert_eq!(run.exit_code, 0, "{}", ran(&run));
-    assert_eq!(
-        run.stdout,
-        "settle: the server names no [settle] table; nothing to do\n",
-        "{}",
-        ran(&run)
-    );
-    assert_eq!(after, before);
-    Ok(())
-}
-
-/// The answer to a forwarded `rules` with no `settle` in its data, as an older server gives it.
-fn without_settle(answer: super::Response) -> Result<super::Response> {
-    let mut captured: Value = serde_json::from_slice(&answer.body)?;
-    let stdout = captured
-        .get("stdout")
-        .and_then(Value::as_str)
-        .context("the rules answer printed nothing")?;
-    let mut envelope: Value = serde_json::from_str(stdout)?;
-    if let Some(data) = envelope.get_mut("data").and_then(Value::as_object_mut) {
-        data.remove("settle");
-        data.remove("settle_error");
-    }
-    if let Some(object) = captured.as_object_mut() {
-        object.insert("stdout".to_owned(), json!(format!("{envelope}\n")));
-    }
-    Ok(super::Response {
-        body: captured.to_string().into_bytes(),
-        ..answer
-    })
-}
-
-/// `--hourly` takes the open records a person the table names owns or waits on, and no other.
-#[test]
-fn the_hourly_pass_takes_the_records_of_the_tables_people() -> Result<()> {
-    let fixture = fixture(
-        "settle-hourly",
-        Some(SETTLE),
-        &[
-            ("commitments/ada.md", commitment("Ada Lovelace", "ACME-1")),
-            (
-                "questions/waits-on-ada.md",
-                question("Grace Hopper", "Ada Lovelace", "ACME-2"),
-            ),
-            ("commitments/grace.md", commitment("Grace Hopper", "ACME-8")),
-        ],
-        &[
-            ("ACME-1", "merged"),
-            ("ACME-2", "answered"),
-            ("ACME-8", "merged"),
-        ],
-        &Extras::default(),
-    )?;
-    let hourly = fixture.settle(&["--hourly"])?;
-    let ada = fixture.status("commitments/ada.md")?;
-    let waits = fixture.status("questions/waits-on-ada.md")?;
-    let grace_after_hourly = fixture.status("commitments/grace.md")?;
-    let daily = fixture.settle(&ALL)?;
-    let grace_after_daily = fixture.status("commitments/grace.md")?;
-
-    assert_eq!(hourly.exit_code, 0, "{}", ran(&hourly));
-    assert_eq!(ada, "completed");
-    assert_eq!(waits, "answered");
-    assert_eq!(grace_after_hourly, "open", "{}", ran(&hourly));
-    assert!(
-        hourly
-            .stdout
-            .ends_with("settle: 2 closed, 0 unconfirmed, 0 left, 0 unreadable\n"),
-        "{}",
-        ran(&hourly)
-    );
-    assert_eq!(daily.exit_code, 0, "{}", ran(&daily));
-    assert_eq!(grace_after_daily, "completed");
     Ok(())
 }

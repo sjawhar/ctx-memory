@@ -44,13 +44,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use chrono::{DateTime, NaiveDate, Timelike as _, Utc};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Timelike as _, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::config::{MeetingSettle, SettleConfig, TreeConfig};
-use crate::context_source::{Item, Limits, Scope, MAX_SUBJECTS};
+use crate::context_source::{Cited, Item, Limits, Scope, MAX_SUBJECTS};
 use crate::extract_toml::EXTRACT_FILE;
 use crate::open::{is_listed, OpenKind};
 use crate::output::{self, printable, Outcome, Sink};
@@ -63,6 +63,10 @@ use edit::{edited, Quote};
 /// The sentence a meeting the rule marks gains, before its read date: the ingest skill's own for
 /// that status, so both writers mark a meeting with one text.
 pub const DATE_PASSED: &str = "Date passed; no source read shows it was held or cancelled.";
+
+/// How the line a closed record gains for each item starts, `Closed by state: <ref> is <status>
+/// (read <UTC date>)`, by which a later pass knows a pass closed it.
+pub const CLOSED_BY_STATE: &str = "Closed by state:";
 
 /// The slices of the daily pass: one for each hour of a UTC day.
 pub const SLICES: u8 = 24;
@@ -138,14 +142,18 @@ pub struct Rules {
 }
 
 /// The rules answer's `settle` and `settle_error` for the tree at `tree_root` whose
-/// configuration is `config`: no table when it sets none, and, when its meeting rule cannot read
-/// the transcript list of its `extract.toml`, no table and why, naming the file. The rules answer
-/// stands either way: only `ctx settle` fails on the error.
+/// configuration is `config`: no table when it sets none, and, when a `not_items` pattern is no
+/// regular expression or its meeting rule cannot read the transcript list of its `extract.toml`,
+/// no table and why, naming the pattern or the file. The rules answer stands either way: only
+/// `ctx settle` fails on the error.
 #[must_use]
 pub fn rules(config: &TreeConfig, tree_root: &Path) -> (Option<Rules>, Option<String>) {
     let Some(table) = &config.settle else {
         return (None, None);
     };
+    if let Err(error) = not_items(table) {
+        return (None, Some(format!("{error:#}")));
+    }
     let transcript_streams = if table.meeting.is_some() {
         match crate::extract_toml::transcript_streams(tree_root) {
             Ok(streams) if !streams.is_empty() => streams,
@@ -170,6 +178,18 @@ pub fn rules(config: &TreeConfig, tree_root: &Path) -> (Option<Rules>, Option<St
         }),
         None,
     )
+}
+
+/// `table`'s `not_items`, compiled.
+fn not_items(table: &SettleConfig) -> Result<Vec<regex::Regex>> {
+    table
+        .not_items
+        .iter()
+        .map(|pattern| {
+            regex::Regex::new(pattern)
+                .with_context(|| format!("[settle] not_items pattern {pattern:?}"))
+        })
+        .collect()
 }
 
 /// What one pass did, as `ctx settle` prints it.
@@ -263,6 +283,7 @@ pub fn run(
             rules: &rules,
             read_date: Utc::now().date_naive(),
             dry_run: arguments.dry_run,
+            not_items: not_items(&rules.table)?,
         };
         let slice = arguments.daily.then(|| {
             arguments
@@ -472,6 +493,8 @@ struct Pass<'a> {
     rules: &'a Rules,
     read_date: NaiveDate,
     dry_run: bool,
+    /// The table's patterns for the subjects that are no item.
+    not_items: Vec<regex::Regex>,
 }
 
 impl Pass<'_> {
@@ -620,7 +643,7 @@ impl Pass<'_> {
                     )));
                 };
                 lines.push(format!(
-                    "Closed by state: {} is {} (read {})",
+                    "{CLOSED_BY_STATE} {} is {} (read {})",
                     item.reference, item.status, self.read_date
                 ));
                 sources.push(source.as_str());
@@ -679,9 +702,8 @@ impl Pass<'_> {
                 context.subjects_dropped
             )));
         }
-        if context.subjects.is_empty() {
-            return Err(Verdict::Left);
-        }
+        // The subjects that are links to a thing that is no item weigh nothing; the 30-subject
+        // cap is over every subject the read sent.
         if context.subjects.len() >= MAX_SUBJECTS {
             return Err(unreadable(format!(
                 "its context names {} subjects, as many as one read sends, so an item of the \
@@ -689,8 +711,21 @@ impl Pass<'_> {
                 context.subjects.len()
             )));
         }
+        let subjects: Vec<&String> = context
+            .subjects
+            .iter()
+            .filter(|subject| {
+                !self
+                    .not_items
+                    .iter()
+                    .any(|pattern| pattern.is_match(subject))
+            })
+            .collect();
+        if subjects.is_empty() {
+            return Err(Verdict::Left);
+        }
         let mut items: Vec<&Item> = Vec::new();
-        for subject in &context.subjects {
+        for subject in subjects {
             let Some(item) = context.items.iter().find(|item| names(item, subject)) else {
                 return Err(unreadable(format!("{subject} came back with no item")));
             };
@@ -737,7 +772,7 @@ impl Pass<'_> {
                 )));
             }
         };
-        newer_than_its_items(document, &items, context.changed_at.as_deref())?;
+        says_more_than_its_items(document, &items, context.newest_cited.as_ref())?;
         Ok((status, items.into_iter().cloned().collect()))
     }
 
@@ -833,46 +868,49 @@ fn names(item: &Item, subject: &str) -> bool {
         })
 }
 
-/// Leaves `document` open, with the reason, when it was changed since its items last were, which
-/// is what the ingest skill's rule says of a newer source: whoever wrote it saw them and kept it
-/// open. A record whose text already holds a `Closed by state:` line for one of `items` was
-/// closed by a pass and reopened since; one that changed after an item's `updated_at`, as
-/// `changed_at` gives its last commit, was written after that item's state. Unreadable when
-/// either time is missing or is no RFC 3339 time.
-fn newer_than_its_items(
+/// Leaves `document` open, with the reason, when it says more than its items do, which is what
+/// the ingest skill's rule says of a newer source. A record whose text already holds a
+/// [`CLOSED_BY_STATE`] line for one of `items` was closed by a pass and reopened since. One that
+/// cites a stored message written after an item's `updated_at`, `newest_cited` being the newest it
+/// cites, rests on a source newer than that item's state. Unreadable when an item gives no
+/// `updated_at` to weigh a cited message against, or one that is no RFC 3339 time.
+fn says_more_than_its_items(
     document: &Doc,
     items: &[&Item],
-    changed_at: Option<&str>,
+    newest_cited: Option<&Cited>,
 ) -> std::result::Result<(), Verdict> {
     if let Some(item) = items.iter().find(|item| {
         document
             .raw
-            .contains(&format!("Closed by state: {} is ", item.reference))
+            .contains(&format!("{CLOSED_BY_STATE} {} is ", item.reference))
     }) {
         return Err(Verdict::Kept(format!(
-            "it already holds a `Closed by state:` line for {}, so it was reopened after a pass \
-             closed it",
+            "it already holds a `{CLOSED_BY_STATE}` line for {}, so it was reopened after a \
+             pass closed it",
             item.reference
         )));
     }
-    let time = |text: &str, what: &str| {
-        DateTime::parse_from_rfc3339(text)
-            .map_err(|_| unreadable(format!("{what} is {text}, which is no RFC 3339 time")))
+    let Some(cited) = newest_cited else {
+        return Ok(());
     };
-    let changed_at =
-        changed_at.ok_or_else(|| unreadable("the server gives no time the record last changed"))?;
-    let changed = time(changed_at, "the record's last change")?;
+    let written = cited.ts.to_rfc3339_opts(SecondsFormat::Secs, true);
     for item in items {
         let updated_at = item.updated_at.as_deref().ok_or_else(|| {
             unreadable(format!(
-                "{} gives no updated_at to compare the record's last change with",
+                "{} gives no updated_at to weigh {}, written at {written}, against",
+                item.reference, cited.pointer
+            ))
+        })?;
+        let updated = DateTime::parse_from_rfc3339(updated_at).map_err(|_| {
+            unreadable(format!(
+                "{}'s updated_at is {updated_at}, which is no RFC 3339 time",
                 item.reference
             ))
         })?;
-        if changed > time(updated_at, &format!("{}'s updated_at", item.reference))? {
+        if cited.ts > updated {
             return Err(Verdict::Kept(format!(
-                "it changed at {changed_at}, after {} last changed at {updated_at}",
-                item.reference
+                "it cites {}, written at {written}, after {} last changed at {updated_at}",
+                cited.pointer, item.reference
             )));
         }
     }

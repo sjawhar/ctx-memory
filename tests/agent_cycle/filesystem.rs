@@ -479,7 +479,7 @@ fn the_cycle_refuses_to_start_its_session_without_root_to_drop() -> Result<()> {
 }
 
 /// Without the model API's address the session would have nowhere its calls may go; the cycle
-/// stops before anything else, rather than start one that calls a model somewhere else.
+/// stops before it starts one, rather than start one that calls a model somewhere else.
 #[test]
 fn the_cycle_refuses_to_start_without_the_model_gateway_address() -> Result<()> {
     let rig = CycleRig::new("gateway-unset")?;
@@ -501,7 +501,7 @@ fn the_cycle_refuses_to_start_without_the_model_gateway_address() -> Result<()> 
 }
 
 /// The deployment names the model provider file and the model the session selects; the runner
-/// has no default for either, so a cycle without them stops before anything else.
+/// has no default for either, so a cycle without them stops before it starts a session.
 #[test]
 fn the_cycle_refuses_to_start_without_its_model_provider_and_model() -> Result<()> {
     let rig = CycleRig::new("model-unset")?;
@@ -679,6 +679,7 @@ fn the_cycle_refuses_a_model_provider_file_that_routes_a_call_or_a_key_elsewhere
 #[test]
 fn the_cycle_takes_only_an_http_origin_as_the_model_gateway_address() -> Result<()> {
     let rig = CycleRig::new("gateway-malformed")?;
+    rig.pretend_root()?;
     let mut result = Ok(());
     for wrong in [
         "gateway.example.internal:4000",
@@ -716,9 +717,13 @@ fn the_cycle_takes_only_an_http_origin_as_the_model_gateway_address() -> Result<
             .env("CTX_MODEL_BASE_URL", origin)
             .output()
             .context("running run-cycle.sh")?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
         result = result.and_then(|()| {
-            assert_refused(&rig, &output, "must start as root")
-                .with_context(|| format!("CTX_MODEL_BASE_URL {origin:?}"))
+            ensure!(
+                !stderr.contains("CTX_MODEL_BASE_URL must"),
+                "CTX_MODEL_BASE_URL {origin:?} was refused: {stderr}"
+            );
+            Ok(())
         });
     }
     rig.remove()?;

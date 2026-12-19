@@ -147,6 +147,12 @@ pub struct SettleConfig {
     /// status listed here keeps the record open even when a map names it.
     #[serde(default = "default_open")]
     pub open: Vec<String>,
+    /// Regular expressions for the subjects that are no item: a link to a thing inside or beside
+    /// one, such as a comment, a file or a commit. A record is judged on its other subjects, and
+    /// one with none left is left alone. Each is searched for in the subject, so anchor it to
+    /// match a whole path segment.
+    #[serde(default)]
+    pub not_items: Vec<String>,
     /// An item status, as the context source answers it, to the status an open commitment
     /// takes once every item it tracks has a status this maps; when its items map to more than
     /// one status, one other than `closed` wins over `closed`.
