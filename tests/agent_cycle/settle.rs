@@ -372,7 +372,7 @@ fn the_settle_pass_runs_alone_under_its_own_lease() -> Result<()> {
         .find("\nif [ \"$settle_only\" = true ]; then\n")
         .context("run-cycle.sh never runs the settle pass alone")?;
     let pending = script
-        .find("if pending=\"$(ctx pending --json \"$@\")\"; then")
+        .find("if pending=\"$(job_ctx pending --json \"$@\")\"; then")
         .context("run-cycle.sh never reads the pending windows")?;
     ensure!(
         protocol < alone && alone < pending,

@@ -27,7 +27,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context as _, Result};
+use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -563,6 +563,29 @@ pub fn ctx_local(tree: &Path, arguments: &[&str]) -> Result<Local> {
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         exit_code: output.status.code().unwrap_or(-1),
     })
+}
+
+/// Empties the state directory of `tree`'s server, as a container starts with one empty, so the
+/// server rebuilds its record index from the share, and returns the path of that index's store.
+pub fn empty_state(tree: &Path) -> Result<PathBuf> {
+    let paths = ctx_local(tree, &["--json", "state", "path"])?;
+    ensure!(
+        paths.exit_code == 0,
+        "ctx state path failed: {}",
+        paths.stderr
+    );
+    let paths: Value = serde_json::from_str(&paths.stdout)?;
+    let state = paths
+        .pointer("/data/state_dir")
+        .and_then(Value::as_str)
+        .context("ctx state path named no state_dir")?;
+    let store = paths
+        .pointer("/data/store")
+        .and_then(Value::as_str)
+        .context("ctx state path named no store")?;
+    std::fs::remove_dir_all(state)?;
+    std::fs::create_dir_all(state)?;
+    Ok(PathBuf::from(store))
 }
 
 /// Runs `ctx` as a remote client: no tree, a working directory that holds none, the

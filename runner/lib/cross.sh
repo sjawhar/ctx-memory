@@ -43,7 +43,7 @@ Otherwise end with: $(cross_complete_line)"
 # Resolve returns the newest stored version of a message, or each message of a cited thread.
 # Its fixed-precision UTC timestamps sort in source-time order.
 cite_source_time() {
-	ctx --json resolve "$1" 2>/dev/null | jq -er '
+	job_ctx --json resolve "$1" 2>/dev/null | jq -er '
 		[.data.results[]? | select(.error==null) | .records[]? | .ts | strings
 			| select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{9}Z$"))]
 		| if length>0 then max else empty end'
@@ -56,7 +56,7 @@ cite_gate_candidates() {
 	while IFS= read -r note; do
 		path="$(printf '%s' "$note" | jq -r '.record')"
 		pointer="$(printf '%s' "$note" | jq -r '.pointer')"
-		shown="$(ctx --json record show "$path" 2>/dev/null)" || continue
+		shown="$(job_ctx --json record show "$path" 2>/dev/null)" || continue
 		printf '%s' "$shown" | jq -e --arg pointer "$pointer" '
 			(.data.frontmatter.status|IN("open","deferred","proposed"))
 			and (.data.cites|arrays|index($pointer)==null)' >/dev/null || continue
@@ -104,7 +104,7 @@ EOF
 		case "$reason" in already-recorded|conflict) continue ;; esac
 		if [ "$(printf '%s' "$ack" | jq -r '.disposition//""')" = record ] &&
 			printf '%s' "$changes" | jq -e --arg path "$path" 'any(.[]; .path==$path and .changed)' >/dev/null &&
-			shown="$(ctx --json record show "$path" 2>/dev/null)" &&
+			shown="$(job_ctx --json record show "$path" 2>/dev/null)" &&
 			printf '%s' "$shown" | jq -e --arg pointer "$pointer" '.data.cites|arrays|index($pointer)!=null' >/dev/null; then
 			continue
 		fi
@@ -187,7 +187,7 @@ the last paragraph of that step instead."
 		gate_pointer="$(printf '%s' "$gate_note" | jq -r '.pointer')"
 		gate_cited=false
 		if printf '%s' "$gate_changes" | jq -e --arg path "$gate_path" 'any(.[]; .path==$path and .changed)' >/dev/null &&
-			gate_shown="$(ctx --json record show "$gate_path" 2>/dev/null)" &&
+			gate_shown="$(job_ctx --json record show "$gate_path" 2>/dev/null)" &&
 			printf '%s' "$gate_shown" | jq -e --arg pointer "$gate_pointer" '.data.cites|arrays|index($pointer)!=null' >/dev/null; then
 			gate_cited=true
 			echo "run-cycle: round $round: cite gate cited $gate_pointer on $gate_path" >&2
@@ -301,7 +301,7 @@ run_cross_steps() {
 	cross_uncounted="$round_notes"
 	note_sessions="$(printf '%s' "${round_gate_items:-[]}" | jq -c 'map({thread,record,pointer,for,session:(.thread|ltrimstr("review:"))})')" || return 1
 	cross_dir="$CTX_DATA_DIR/agent-sessions/$run_name.r${round}x"
-	cross_rules="$(ctx rules --json)" || return 1
+	cross_rules="$(job_ctx rules --json)" || return 1
 	cycle_log="$(printf '%s' "$cross_rules" | jq -c '.data.cycle_log//null')" || return 1
 	if [ "${replay_mode:-false}" = true ] ||
 		{ [ "$round_notes" = '[]' ] && [ "$(printf '%s' "$round_changes" | jq '[.[][]|select(.changed)]|length')" -eq 0 ]; }; then
@@ -311,7 +311,7 @@ run_cross_steps() {
 		# The sweep is the round's own count of the tree's findings. A finding starts no session:
 		# the server refuses every write that adds one, so what the sweep finds was in the tree
 		# before, and no session could see or fix it. The cite gate runs either way.
-		if ! round_sweep="$(ctx sweep --json)"; then
+		if ! round_sweep="$(job_ctx sweep --json)"; then
 			echo "run-cycle: round sweep found problems ($(sweep_findings "$round_sweep")); no session repairs them: the server refuses any write that adds one" >&2
 		fi
 		# A termination during the sweep ends the round, as it ends one before any session: the

@@ -158,7 +158,7 @@ pass_marker_moved=
 check_pass_marker() {
 	pass_marker_moved=
 	marker_status=0
-	marker_after="$(ctx marker show --json)" || marker_status=$?
+	marker_after="$(job_ctx marker show --json)" || marker_status=$?
 	if [ "$marker_status" -ne 0 ]; then
 		printf '%s\n' "$marker_after" >&2
 		echo "run-cycle: ctx marker show failed $1 of the $pass pass (exit $marker_status)" >&2
@@ -266,7 +266,7 @@ $(pass_complete_line "$1")"
 run_pass() {
 	read_marker_before
 	pass_open_status=0
-	pass_open="$(ctx open --json --threads)" || pass_open_status=$?
+	pass_open="$(job_ctx open --json --threads)" || pass_open_status=$?
 	if [ "$pass_open_status" -ne 0 ]; then
 		printf '%s\n' "$pass_open" >&2
 		echo "run-cycle: ctx open failed before the $pass pass (exit $pass_open_status)" >&2

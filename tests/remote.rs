@@ -10,9 +10,10 @@ mod support;
 use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{bail, ensure, Context as _, Result};
 use serde_json::json;
 
 use support::fake_http::FakeHttp;
@@ -75,6 +76,8 @@ fn run_client(args: &[&str], input: Option<&str>, environment: &[(&str, &str)]) 
         "NO_PROXY",
         "no_proxy",
         "CTX_TEST_REQUEST_TIMEOUT_MS",
+        "CTX_TEST_RETRY_PAUSE_MS",
+        "CTX_TEST_RETRY_BUDGET_MS",
     ] {
         command.env_remove(name);
     }
@@ -458,6 +461,66 @@ fn ctx_protocol_fails_when_no_answer_names_a_version() -> Result<()> {
     Ok(())
 }
 
+/// `ctx protocol` is a probe: a script asks it in a loop until a starting server answers, and
+/// checks between two asks that the server is still running. So it asks once, whatever it gets:
+/// a gateway's `503` that names no version fails it at once, as before, though the client's
+/// budget would let it send again.
+#[test]
+fn ctx_protocol_asks_once_even_after_a_gateway_answer() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json("/v1/protocol", 503, "upstream connect error")?;
+
+    let client = run_client(
+        &["protocol"],
+        None,
+        &[("CTX_SERVER", &server.url("")), QUICK_PAUSE, SHORT_BUDGET],
+    )?;
+
+    let printed = format!("{}{}", client.stdout, client.stderr);
+    assert_eq!(client.exit_code, 2, "{printed}");
+    assert_eq!(server.hits("/v1/protocol")?, 1, "{printed}");
+    assert!(printed.contains("naming no protocol version"), "{printed}");
+    assert!(!printed.contains(SENT_AGAIN_AFTER), "{printed}");
+    Ok(())
+}
+
+/// The ask for the server's protocol that a guarded put makes before it sends is part of that
+/// put: a gateway's answer to it is asked again within the put's budget, and the put lands.
+#[test]
+fn a_guarded_puts_protocol_ask_is_sent_again_after_a_gateway_answer() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json(
+        "/v1/protocol",
+        502,
+        "<html><body>502 Bad Gateway</body></html>",
+    )?;
+    server.then_json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
+    server.json(
+        "/v1/records/put",
+        200,
+        &json!({ "commit": "c0ffee" }).to_string(),
+    )?;
+
+    let client = run_client(
+        &[
+            "record",
+            "put",
+            "decisions/cadence.md",
+            "-",
+            "--expect-sha256",
+            "absent",
+        ],
+        Some("a record"),
+        &[("CTX_SERVER", &server.url("")), QUICK_PAUSE],
+    )?;
+
+    assert_eq!(client.exit_code, 0, "{}{}", client.stdout, client.stderr);
+    assert_eq!(server.hits("/v1/protocol")?, 2, "{}", client.stderr);
+    assert_eq!(server.hits("/v1/records/put")?, 1, "{}", client.stderr);
+    assert_eq!(client.stdout, "c0ffee decisions/cadence.md\n");
+    Ok(())
+}
+
 /// A token says which server it is for, and the server that receives one minted for another
 /// could call that one as the caller. So a `CTX_SERVER_AUDIENCE` that names another server is
 /// refused before a token is minted or a request is sent.
@@ -526,7 +589,8 @@ fn plain_http_to_a_host_off_this_machine_is_refused() -> Result<()> {
 /// keeps the record and the token from being read on the way. A proxy named by `HTTP_PROXY`
 /// or `ALL_PROXY` would carry both outside that, unencrypted, so plain HTTP goes to the server
 /// direct (round-4 review of d5655fc, N4-6). The tailnet name here resolves nowhere, so that
-/// request fails; what matters is that the proxy never saw it.
+/// request gets no answer, and with no budget to send it again it fails; what matters is that
+/// the proxy never saw it. A send again would go through the same client, which takes no proxy.
 #[test]
 fn plain_http_never_goes_through_a_proxy() -> Result<()> {
     let proxy = FakeHttp::start()?;
@@ -547,7 +611,10 @@ fn plain_http_never_goes_through_a_proxy() -> Result<()> {
 
     let tailnet = search(
         &[
-            &[("CTX_SERVER", "http://ctx-memory.example.ts.net")][..],
+            &[
+                ("CTX_SERVER", "http://ctx-memory.example.ts.net"),
+                NO_BUDGET,
+            ][..],
             &proxied[..],
         ]
         .concat(),
@@ -834,11 +901,12 @@ fn a_deferred_write_is_given_up_once_the_next_pause_would_pass_the_bound() -> Re
     Ok(())
 }
 
-/// Only a deferral is sent again. A `503` with no `Retry-After` is the server saying it cannot
-/// tell whether the write landed, which a second send could write twice; and a read is never
-/// sent again, whatever it is answered.
+/// A write that is not safe to send again is sent again only when it is deferred. A `503` with
+/// no `Retry-After` is the server saying it cannot tell whether the write landed, which a second
+/// send of an unguarded put could write twice. A read is safe to send again whatever it is
+/// answered: one deferred is sent again after the pause it was asked to wait.
 #[test]
-fn only_a_deferred_write_is_sent_again() -> Result<()> {
+fn an_unguarded_write_is_sent_again_only_when_it_is_deferred() -> Result<()> {
     let server = FakeHttp::start()?;
     server.json(
         "/v1/records/put",
@@ -851,6 +919,7 @@ fn only_a_deferred_write_is_sent_again() -> Result<()> {
         &[("Retry-After", "1")],
         &json!({ "error": "busy" }).to_string(),
     )?;
+    server.then_json("/v1/command", 200, &answered())?;
 
     let unknown = run_client(
         &["record", "put", "decisions/cadence.md", "-"],
@@ -861,11 +930,19 @@ fn only_a_deferred_write_is_sent_again() -> Result<()> {
 
     assert_ne!(unknown.exit_code, 0, "{}", unknown.stdout);
     assert_eq!(server.hits("/v1/records/put")?, 1, "{}", unknown.stderr);
-    assert_ne!(read.exit_code, 0, "{}", read.stdout);
-    assert_eq!(server.hits("/v1/command")?, 1, "{}", read.stderr);
-    for client in [&unknown, &read] {
-        assert!(!client.stderr.contains(SENT_AGAIN), "{}", client.stderr);
-    }
+    assert!(!unknown.stderr.contains(SENT_AGAIN), "{}", unknown.stderr);
+    assert_eq!(read.exit_code, 0, "{}{}", read.stdout, read.stderr);
+    assert_eq!(read.stdout, "answered\n", "{}", read.stderr);
+    assert_eq!(server.hits("/v1/command")?, 2, "{}", read.stderr);
+    assert_eq!(
+        read.stderr
+            .lines()
+            .filter(|line| line.contains(SENT_AGAIN))
+            .count(),
+        1,
+        "{}",
+        read.stderr
+    );
     Ok(())
 }
 
@@ -1131,10 +1208,11 @@ fn a_guarded_put_to_a_protocol_1_server_is_refused_before_it_is_sent() -> Result
 }
 
 /// Runs one guarded put and one guarded batch against `fake`, each naming `expect` for
-/// `decisions/g.md`: the single put with `--json`, the batch as text.
+/// `decisions/g.md`: the single put with `--json`, the batch as text. A protocol ask answered
+/// `503` naming no version fails at once: these runs leave no budget to ask again.
 fn guarded_puts(fake: &FakeHttp, expect: &str) -> Result<[(&'static str, Local); 2]> {
     let server = fake.url("");
-    let environment = [("CTX_SERVER", server.as_str())];
+    let environment = [("CTX_SERVER", server.as_str()), NO_BUDGET];
     let batch =
         json!([{ "path": "decisions/g.md", "content": "a record", "expect_sha256": expect }])
             .to_string();
@@ -1536,9 +1614,608 @@ const SHORT_TIMEOUT: (&str, &str) = ("CTX_TEST_REQUEST_TIMEOUT_MS", "1000");
 /// client gives up on it first.
 const HELD: Duration = Duration::from_secs(4);
 
-/// The words of the line a client writes on standard error each time it sends a request again
-/// after a timeout or a connection error.
+/// The words of the line a client writes on standard error each time it sends a request that is
+/// safe to send again after no answer — a timeout, a connection error — or a gateway's `502`,
+/// `503` or `504`.
 const SENT_AGAIN_AFTER: &str = "sending the same request again";
+
+/// The test-only setting that shortens the pause before the client first sends a request again,
+/// 5 s in a release build, in milliseconds. The pause doubles at each send, to at most twelve
+/// times itself, as 5 s doubles to 60 s.
+const QUICK_PAUSE: (&str, &str) = ("CTX_TEST_RETRY_PAUSE_MS", "100");
+
+/// The test-only setting that shortens the time within which the client sends a request again,
+/// 15 minutes in a release build, to 3 s.
+const SHORT_BUDGET: (&str, &str) = ("CTX_TEST_RETRY_BUDGET_MS", "3000");
+
+/// What a client's error says when it stops sending a request again because the next send
+/// would pass [`SHORT_BUDGET`]. A line that says a request is sent again names the budget too
+/// (`of the 3 s budget spent`), so this is only in the error.
+const PAST_THE_BUDGET: &str = "past the 3 s budget";
+
+/// The error a client failed with: the last line it wrote on standard error, after every line
+/// that said a request was sent again.
+fn final_error(stderr: &str) -> &str {
+    stderr.lines().next_back().unwrap_or_default()
+}
+
+/// The test-only setting that leaves the client no time to send a request again, for a test
+/// whose checks hold on the first answer: a request that would be sent again fails at once, as
+/// it does once a longer budget is spent.
+const NO_BUDGET: (&str, &str) = ("CTX_TEST_RETRY_BUDGET_MS", "0");
+
+/// What Cloud Run's front end answers, in text, to a request that outlived its timeout there.
+const GATEWAY_TIMEOUT: &str = "upstream request timeout";
+
+/// The bodies of the requests `server` got at `route`, oldest first.
+fn bodies_at(server: &FakeHttp, route: &str) -> Result<Vec<String>> {
+    Ok(server
+        .requests()?
+        .into_iter()
+        .filter(|request| request.path == route)
+        .map(|request| request.body)
+        .collect())
+}
+
+/// What Cloud Run's front end answers when it has no instance free to take a request: `429`, and
+/// a `500` in HTML. The server answers every `500` of its own in JSON.
+const NO_INSTANCE: [(u16, &str); 2] = [
+    (429, "Rate exceeded."),
+    (
+        500,
+        "<html><body>The request failed because no instance was available.</body></html>",
+    ),
+];
+
+/// Every request that is safe to send again — a read, a put, batch or change whose every record
+/// names its hash, and an advance to a window named by its id — is sent again after a
+/// gateway's `502`, a `503` with `Retry-After` or without it, a `504`, and Cloud Run's `429` and
+/// HTML `500` ([`NO_INSTANCE`]), the same request each time. The client then reports the
+/// server's answer as it reports one the server gave at once.
+#[test]
+fn every_request_safe_to_send_again_is_sent_again_after_a_gateway_answer() -> Result<()> {
+    let committed = json!({ "commit": "c0ffee" }).to_string();
+    let batch = json!([
+        { "path": "decisions/cadence.md", "content": "a record", "expect_sha256": "absent" },
+    ])
+    .to_string();
+    let page = support::scratch("remote-gateway-change")?;
+    let file = page.join("p.md");
+    std::fs::write(&file, "---\ntype: index\n---\n# Page\n")?;
+    let file_text = file.to_str().context("a UTF-8 path")?.to_owned();
+    let (hash, page_hash) = (sha256("the record"), sha256("the page as it was read"));
+    let change: Vec<&str> = vec![
+        "record",
+        "rm",
+        "decisions/gone.md",
+        "--expect-sha256",
+        &hash,
+        "--put",
+        "projects/p.md",
+        &file_text,
+        &page_hash,
+    ];
+    let marker = advanced_marker();
+    let read = answered();
+    let requests: [(&[&str], Option<&str>, &str, &str); 5] = [
+        (&["search", "quarterly"], None, "/v1/command", &read),
+        (
+            &[
+                "record",
+                "put",
+                "decisions/cadence.md",
+                "-",
+                "--expect-sha256",
+                "absent",
+            ],
+            Some("a record"),
+            "/v1/records/put",
+            &committed,
+        ),
+        (
+            &["record", "put", "--batch", "-"],
+            Some(&batch),
+            "/v1/records/put-batch",
+            &committed,
+        ),
+        (change.as_slice(), None, "/v1/records/change", &committed),
+        (
+            &["marker", "advance", "20260102T000000Z-0000"],
+            None,
+            "/v1/marker/advance",
+            &marker,
+        ),
+    ];
+    let outcome = requests
+        .into_iter()
+        .try_for_each(|(args, input, route, answer)| {
+            sent_again_through_gateways(args, input, route, answer)
+        });
+    support::remove_scratch(&page)?;
+    outcome
+}
+
+/// Runs `args`, with `input` on standard input, once against a server whose `route` answers
+/// `answer` at once, and once against one whose `route` first gives every gateway's answer
+/// [`every_request_safe_to_send_again_is_sent_again_after_a_gateway_answer`] names, then `answer`.
+/// The second run must send the same request again after each of them, write one line each
+/// time, and report what the first run reported.
+fn sent_again_through_gateways(
+    args: &[&str],
+    input: Option<&str>,
+    route: &str,
+    answer: &str,
+) -> Result<()> {
+    let direct = FakeHttp::start()?;
+    direct.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
+    direct.json(route, 200, answer)?;
+    let at_once = run_client(args, input, &[("CTX_SERVER", &direct.url(""))])?;
+    ensure!(
+        at_once.exit_code == 0 && !at_once.stdout.is_empty(),
+        "control: {route} answered at once: {}{}",
+        at_once.stdout,
+        at_once.stderr
+    );
+
+    let server = FakeHttp::start()?;
+    server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
+    server.json(route, 502, "<html><body>502 Bad Gateway</body></html>")?;
+    server.then_json(
+        route,
+        503,
+        &json!({ "error": "no copy is ready" }).to_string(),
+    )?;
+    server.then_json_with_headers(
+        route,
+        503,
+        &[("Retry-After", "1")],
+        &json!({ "error": "the server lease is held by server@old-copy" }).to_string(),
+    )?;
+    server.then_json(route, 504, GATEWAY_TIMEOUT)?;
+    for (status, body) in NO_INSTANCE {
+        server.then_json(route, status, body)?;
+    }
+    server.then_json(route, 200, answer)?;
+
+    let client = run_client(args, input, &[("CTX_SERVER", &server.url("")), QUICK_PAUSE])?;
+
+    ensure!(
+        client.exit_code == 0,
+        "{route}: {}{}",
+        client.stdout,
+        client.stderr
+    );
+    let sends = 5 + NO_INSTANCE.len();
+    ensure!(
+        server.hits(route)? == sends,
+        "{route}: {} sends: {}",
+        server.hits(route)?,
+        client.stderr
+    );
+    let resent = client
+        .stderr
+        .lines()
+        .filter(|line| line.contains(SENT_AGAIN_AFTER) || line.contains(SENT_AGAIN))
+        .count();
+    ensure!(
+        resent == sends - 1,
+        "{route}: {resent} lines say it was sent again: {}",
+        client.stderr
+    );
+    ensure!(
+        client.stdout == at_once.stdout,
+        "{route}: the client reported {:?}, not what it reports for the same answer given at \
+         once, {:?}",
+        client.stdout,
+        at_once.stdout
+    );
+    let bodies = bodies_at(&server, route)?;
+    ensure!(
+        bodies.iter().all(|body| Some(body) == bodies.first()),
+        "{route}: a send was not the same request: {bodies:?}"
+    );
+    Ok(())
+}
+
+/// A request that is not safe to send again, as a test runs it: its arguments, its standard
+/// input, its route, and each read its error names, in backticks.
+type UnsafeRequest<'a> = (&'a [&'a str], Option<&'a str>, &'a str, &'a [&'a str]);
+
+/// A request that is not safe to send again — a put or batch with a record that names no hash,
+/// a delete, a page record, and `marker advance newest` — fails at once on a gateway's `502`, a
+/// `503` with no `Retry-After`, a `504`, and Cloud Run's `429` and HTML `500`, as on no answer:
+/// the server may have run it, and a second send could replace a later write, record a page twice
+/// or move the marker past a window no session read. Its error says so, as after no answer: the
+/// write may still be applied, and the read that shows whether it was comes before writing again.
+#[test]
+fn a_request_not_safe_to_send_again_fails_at_once_on_a_gateway_answer() -> Result<()> {
+    let batch = json!([
+        { "path": "decisions/guarded.md", "content": "guarded", "expect_sha256": "absent" },
+        { "path": "decisions/cadence.md", "content": "a record" },
+    ])
+    .to_string();
+    let cadence = "`ctx record show decisions/cadence.md`";
+    let requests: [UnsafeRequest<'_>; 5] = [
+        (
+            &["record", "put", "decisions/cadence.md", "-"],
+            Some("a record"),
+            "/v1/records/put",
+            &[cadence],
+        ),
+        (
+            &["record", "put", "--batch", "-"],
+            Some(&batch),
+            "/v1/records/put-batch",
+            &["`ctx record show decisions/guarded.md`", cadence],
+        ),
+        (
+            &["record", "rm", "decisions/cadence.md"],
+            None,
+            "/v1/records/delete",
+            &[cadence],
+        ),
+        (
+            &[
+                "marker",
+                "page",
+                "20260102T000000Z-0000",
+                "echo:C0EXAMPLE01/record",
+            ],
+            None,
+            "/v1/marker/page",
+            &["`ctx marker show`"],
+        ),
+        (
+            &["marker", "advance", "newest"],
+            None,
+            "/v1/marker/advance",
+            &["`ctx marker show`"],
+        ),
+    ];
+    let gateways: [(u16, &str); 5] = [
+        (502, "<html><body>502 Bad Gateway</body></html>"),
+        (503, r#"{"error": "no copy is ready"}"#),
+        (504, GATEWAY_TIMEOUT),
+        NO_INSTANCE[0],
+        NO_INSTANCE[1],
+    ];
+    for (args, input, route, reads) in requests {
+        for (status, body) in gateways {
+            let server = FakeHttp::start()?;
+            server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
+            server.json(route, status, body)?;
+            server.then_json(route, 200, &json!({ "commit": "c0ffee" }).to_string())?;
+
+            let client = run_client(args, input, &[("CTX_SERVER", &server.url("")), QUICK_PAUSE])?;
+
+            let what = format!("{route} answered {status}");
+            assert_ne!(
+                client.exit_code, 0,
+                "{what}: {}{}",
+                client.stdout, client.stderr
+            );
+            assert_eq!(server.hits(route)?, 1, "{what}: {}", client.stderr);
+            assert!(
+                !client.stderr.contains(SENT_AGAIN_AFTER),
+                "{what}: {}",
+                client.stderr
+            );
+            let error = final_error(&client.stderr);
+            let words = [
+                status.to_string(),
+                "so this write may still be applied".to_owned(),
+            ];
+            for word in words
+                .iter()
+                .map(String::as_str)
+                .chain(reads.iter().copied())
+            {
+                assert!(
+                    error.contains(word),
+                    "{what}: the error does not say {word:?}: {}",
+                    client.stderr
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The server answers every `500` of its own in JSON, for a request it could not carry out, and
+/// a request safe to send again ends on it: sent once, with the server's reason in its error.
+#[test]
+fn a_server_error_in_json_ends_a_request_safe_to_send_again() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
+    let route = "/v1/records/put";
+    server.json(
+        route,
+        500,
+        &json!({ "error": "the write could not be committed" }).to_string(),
+    )?;
+    server.then_json(route, 200, &json!({ "commit": "c0ffee" }).to_string())?;
+
+    let client = run_client(
+        &[
+            "record",
+            "put",
+            "decisions/cadence.md",
+            "-",
+            "--expect-sha256",
+            "absent",
+        ],
+        Some("a record"),
+        &[("CTX_SERVER", &server.url("")), QUICK_PAUSE],
+    )?;
+
+    assert_ne!(client.exit_code, 0, "{}{}", client.stdout, client.stderr);
+    assert_eq!(server.hits(route)?, 1, "{}", client.stderr);
+    assert!(
+        !client.stderr.contains(SENT_AGAIN_AFTER),
+        "{}",
+        client.stderr
+    );
+    assert!(
+        final_error(&client.stderr).contains("the write could not be committed"),
+        "{}",
+        client.stderr
+    );
+    Ok(())
+}
+
+/// A guarded put whose server stays unavailable is sent again only while the next send would
+/// start inside the client's budget, and then fails, naming the budget and the last answer.
+#[test]
+fn a_guarded_put_whose_server_stays_unavailable_fails_once_its_budget_is_spent() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
+    let route = "/v1/records/put";
+    server.json(
+        route,
+        503,
+        &json!({ "error": "no copy is ready" }).to_string(),
+    )?;
+
+    let started = Instant::now();
+    let client = run_client(
+        &[
+            "record",
+            "put",
+            "decisions/cadence.md",
+            "-",
+            "--expect-sha256",
+            "absent",
+        ],
+        Some("a record"),
+        &[("CTX_SERVER", &server.url("")), QUICK_PAUSE, SHORT_BUDGET],
+    )?;
+    let took = started.elapsed();
+
+    assert_ne!(client.exit_code, 0, "{}{}", client.stdout, client.stderr);
+    let sends = server.hits(route)?;
+    assert!(sends >= 3, "sent {sends} times: {}", client.stderr);
+    assert_eq!(
+        client
+            .stderr
+            .lines()
+            .filter(|line| line.contains(SENT_AGAIN_AFTER))
+            .count(),
+        sends - 1,
+        "{}",
+        client.stderr
+    );
+    for words in [PAST_THE_BUDGET, "503", "no copy is ready"] {
+        assert!(
+            final_error(&client.stderr).contains(words),
+            "the error does not say {words:?}: {}",
+            client.stderr
+        );
+    }
+    assert!(
+        took < Duration::from_secs(15),
+        "the client went on past its budget: {took:?}"
+    );
+    Ok(())
+}
+
+/// A gateway in front of a real server at `server`, as Cloud Run's front end is: it hands each
+/// request on and the server's answer back, except that it answers the first request for `lost`
+/// `504` once the server has answered it, as Cloud Run answers a request that outlived its
+/// timeout there while the server went on to finish it. `after_lost` runs between the server's
+/// answer to that request and the `504`. Returns its address and how many requests for `lost` it
+/// has handed on.
+fn losing_gateway(
+    server: std::net::SocketAddr,
+    lost: &'static str,
+    after_lost: Box<dyn Fn() -> Result<()> + Send + Sync>,
+) -> Result<(std::net::SocketAddr, std::sync::Arc<AtomicUsize>)> {
+    use support::fake_http::{serve, Recorded, Response};
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let sent = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&sent);
+    let address = serve(
+        "the gateway",
+        move |request: &Recorded, body: &[u8]| -> Result<Response> {
+            let method = reqwest::Method::from_bytes(request.method.as_bytes())?;
+            let mut handed = http
+                .request(method, format!("http://{server}{}", request.target))
+                .body(body.to_vec());
+            for (name, value) in &request.headers {
+                if !matches!(
+                    name.as_str(),
+                    "host" | "content-length" | "connection" | "transfer-encoding"
+                ) {
+                    handed = handed.header(name.as_str(), value.as_str());
+                }
+            }
+            let answer = handed.send()?;
+            let status = answer.status().as_u16();
+            let headers = answer
+                .headers()
+                .iter()
+                .filter(|(name, _)| {
+                    !matches!(
+                        name.as_str(),
+                        "content-length" | "connection" | "transfer-encoding"
+                    )
+                })
+                .filter_map(|(name, value)| {
+                    Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+                })
+                .collect();
+            let body = answer.bytes()?.to_vec();
+            if request.path == lost && counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                after_lost()?;
+                return Ok(Response {
+                    status: 504,
+                    headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    body: GATEWAY_TIMEOUT.as_bytes().to_vec(),
+                });
+            }
+            Ok(Response {
+                status,
+                headers,
+                body,
+            })
+        },
+    )?;
+    Ok((address, sent))
+}
+
+/// A guarded put whose commit landed while a gateway lost its answer is sent again, and the
+/// server answers the second send as written: the commit that holds the record, the record
+/// marked `sent-again`, and no second commit.
+#[test]
+fn a_guarded_put_sent_again_after_its_commit_landed_makes_no_second_commit() -> Result<()> {
+    let tree = support::fixture_clone("remote-gateway-again")?;
+    support::fetch_window(&tree)?;
+    let bare = support::remote_of(&tree)?;
+    let server = support::Server::start(&tree, &LOCAL_DOOR)?;
+    let record = support::cited_record();
+    let route = "/v1/records/put";
+    let outcome = (|| -> Result<_> {
+        let (gateway, sent) = losing_gateway(server.local_address()?, route, Box::new(|| Ok(())))?;
+        let origin = format!("http://{gateway}");
+        let before: usize = support::git(&bare, &["rev-list", "--count", "main"])?.parse()?;
+        let client = run_client(
+            &[
+                "--json",
+                "record",
+                "put",
+                "--expect-sha256",
+                "absent",
+                "decisions/g.md",
+                "-",
+            ],
+            Some(&record),
+            &[("CTX_SERVER", origin.as_str()), QUICK_PAUSE],
+        )?;
+        let after: usize = support::git(&bare, &["rev-list", "--count", "main"])?.parse()?;
+        let head = support::git(&bare, &["rev-parse", "main"])?;
+        let touched = support::git(
+            &bare,
+            &["log", "--format=%H", "main", "--", "decisions/g.md"],
+        )?;
+        Ok((
+            client,
+            sent.load(Ordering::SeqCst),
+            before,
+            after,
+            head,
+            touched,
+        ))
+    })();
+    drop(server);
+    support::remove_fixture(&tree)?;
+    let (client, sends, before, after, head, touched) = outcome?;
+
+    assert_eq!(client.exit_code, 0, "{}{}", client.stdout, client.stderr);
+    assert_eq!(sends, 2, "{}", client.stderr);
+    assert_eq!(after, before + 1, "not one commit: {}", client.stderr);
+    assert_eq!(touched.lines().count(), 1, "{touched}");
+    let answer: serde_json::Value = serde_json::from_str(client.stdout.trim())
+        .with_context(|| format!("decoding the put's answer: {}", client.stdout))?;
+    assert_eq!(answer.pointer("/data/commit"), Some(&json!(head)));
+    assert_eq!(
+        answer.pointer("/data/changes"),
+        Some(&json!([{ "path": "decisions/g.md", "changed": true, "kept": ["sent-again"] }])),
+        "{}",
+        client.stdout
+    );
+    Ok(())
+}
+
+/// A guarded put whose commit landed while a gateway lost its answer, and whose record another
+/// writer changed before the client sent it again, is refused as stale on that second send. The
+/// refusal alone reads as if this write had changed nothing; so it also says that an earlier send
+/// of this write may be the change, after the `stale_record:` a session's tool reads.
+#[test]
+fn a_stale_refusal_after_a_resend_says_the_earlier_send_may_have_landed() -> Result<()> {
+    let tree = support::fixture_clone("remote-gateway-stale")?;
+    support::fetch_window(&tree)?;
+    let server = support::Server::start(&tree, &LOCAL_DOOR)?;
+    let record = support::cited_record();
+    let route = "/v1/records/put";
+    let outcome = (|| -> Result<_> {
+        let direct = format!("http://{}", server.local_address()?);
+        let later = format!("{record}\nA line another writer added.\n");
+        let changed = Box::new(move || -> Result<()> {
+            let put = run_client(
+                &["record", "put", "decisions/g.md", "-"],
+                Some(&later),
+                &[("CTX_SERVER", direct.as_str())],
+            )?;
+            ensure!(
+                put.exit_code == 0,
+                "the other writer's put failed: {}{}",
+                put.stdout,
+                put.stderr
+            );
+            Ok(())
+        });
+        let (gateway, sent) = losing_gateway(server.local_address()?, route, changed)?;
+        let origin = format!("http://{gateway}");
+        let client = run_client(
+            &[
+                "--json",
+                "record",
+                "put",
+                "--expect-sha256",
+                "absent",
+                "decisions/g.md",
+                "-",
+            ],
+            Some(&record),
+            &[("CTX_SERVER", origin.as_str()), QUICK_PAUSE],
+        )?;
+        Ok((client, sent.load(Ordering::SeqCst)))
+    })();
+    drop(server);
+    support::remove_fixture(&tree)?;
+    let (client, sends) = outcome?;
+
+    assert_ne!(client.exit_code, 0, "{}{}", client.stdout, client.stderr);
+    assert_eq!(sends, 2, "{}", client.stderr);
+    let first = client.stdout.lines().next().unwrap_or_default();
+    let answer: serde_json::Value = serde_json::from_str(first)
+        .with_context(|| format!("decoding the put's answer: {}", client.stdout))?;
+    let message = answer
+        .pointer("/error/message")
+        .and_then(serde_json::Value::as_str)
+        .with_context(|| format!("the answer carries no error message: {first}"))?;
+    assert!(message.starts_with("stale_record: "), "{message}");
+    assert!(
+        message.contains(
+            "an earlier send of this write got no answer or a gateway's answer and may be the \
+             write that changed it"
+        ),
+        "{message}"
+    );
+    Ok(())
+}
 
 /// A guarded put that times out is sent again: the hash prevents a second send from replacing
 /// text another writer committed after the first send.
@@ -1560,7 +2237,7 @@ fn a_put_that_times_out_is_sent_again_and_answered_as_written() -> Result<()> {
             "absent",
         ],
         Some("a record"),
-        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT],
+        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT, QUICK_PAUSE],
     )?;
 
     assert_eq!(client.exit_code, 0, "{}", client.stderr);
@@ -1606,21 +2283,31 @@ fn a_put_that_times_out_is_sent_again_and_answered_as_written() -> Result<()> {
     Ok(())
 }
 
-/// A request sent again keeps getting no answer: the client sends it twice more and no more,
-/// three sends in all, then fails with the last error and prints nothing as an answer.
+/// A request sent again keeps getting no answer: the client sends it again while the next send
+/// would start inside its budget, then fails with the last error, names the budget and prints
+/// nothing as an answer. The last error is reqwest's whole chain, `operation timed out`
+/// included, which the job log reads as a timeout.
 #[test]
-fn a_read_that_never_gets_an_answer_is_sent_three_times_in_all() -> Result<()> {
+fn a_read_that_never_gets_an_answer_is_given_up_once_its_budget_is_spent() -> Result<()> {
     let server = FakeHttp::start()?;
     server.held_json("/v1/command", HELD, 200, &answered())?;
 
+    let started = Instant::now();
     let client = run_client(
         &["search", "quarterly"],
         None,
-        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT],
+        &[
+            ("CTX_SERVER", &server.url("")),
+            SHORT_TIMEOUT,
+            QUICK_PAUSE,
+            SHORT_BUDGET,
+        ],
     )?;
+    let took = started.elapsed();
 
     assert_ne!(client.exit_code, 0, "{}", client.stdout);
-    assert_eq!(server.hits("/v1/command")?, 3, "{}", client.stderr);
+    let sends = server.hits("/v1/command")?;
+    assert!(sends >= 2, "sent {sends} times: {}", client.stderr);
     assert_eq!(client.stdout, "", "{}", client.stderr);
     assert_eq!(
         client
@@ -1628,9 +2315,20 @@ fn a_read_that_never_gets_an_answer_is_sent_three_times_in_all() -> Result<()> {
             .lines()
             .filter(|line| line.contains(SENT_AGAIN_AFTER))
             .count(),
-        2,
+        sends - 1,
         "{}",
         client.stderr
+    );
+    for words in [PAST_THE_BUDGET, "operation timed out"] {
+        assert!(
+            final_error(&client.stderr).contains(words),
+            "the error does not say {words:?}: {}",
+            client.stderr
+        );
+    }
+    assert!(
+        took < Duration::from_secs(15),
+        "the client went on past its budget: {took:?}"
     );
     Ok(())
 }
@@ -1761,7 +2459,7 @@ fn a_guarded_change_that_times_out_is_sent_again() -> Result<()> {
             &page_hash,
         ],
         None,
-        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT],
+        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT, QUICK_PAUSE],
     );
     support::remove_scratch(&page)?;
     let client = outcome?;
@@ -1772,12 +2470,7 @@ fn a_guarded_change_that_times_out_is_sent_again() -> Result<()> {
         client.stdout,
         "c0ffee decisions/gone.md\nc0ffee projects/p.md\n"
     );
-    let bodies: Vec<String> = server
-        .requests()?
-        .into_iter()
-        .filter(|request| request.path == route)
-        .map(|request| request.body)
-        .collect();
+    let bodies = bodies_at(&server, route)?;
     assert_eq!(
         bodies.first(),
         bodies.get(1),
@@ -1819,23 +2512,22 @@ fn a_page_record_that_times_out_is_not_sent_again() -> Result<()> {
     Ok(())
 }
 
-/// "At most twice" counts the request, not each try between two deferrals: a guarded put that
-/// times out, is sent again and deferred, then times out twice more, is sent four times in
-/// all, with two lines that say it was sent again, and fails.
+/// One budget covers every way a request safe to send again is sent again: a guarded put that
+/// times out, is sent again and deferred for 1 s, then deferred for a pause past what is left of
+/// its budget, is not sent a fourth time. It fails at once, naming the budget and the server's
+/// reason, with one line for the send after the timeout and one for the deferral it waited.
 #[test]
-fn a_write_is_sent_again_at_most_twice_across_deferrals() -> Result<()> {
+fn a_guarded_write_counts_timeouts_and_deferrals_against_one_budget() -> Result<()> {
     let server = FakeHttp::start()?;
     server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
     let route = "/v1/records/put";
     let committed = json!({"commit": "c0ffee"}).to_string();
+    let handing = json!({"error": "a server is handing its write lease over"}).to_string();
     server.held_json(route, HELD, 200, &committed)?;
-    server.then_json_with_headers(
-        route,
-        503,
-        &[("Retry-After", "1")],
-        &json!({"error": "a server is handing its write lease over"}).to_string(),
-    )?;
-    server.then_held_json(route, HELD, 200, &committed)?;
+    server.then_json_with_headers(route, 503, &[("Retry-After", "1")], &handing)?;
+    server.then_json_with_headers(route, 503, &[("Retry-After", "179")], &handing)?;
+    server.then_json(route, 200, &committed)?;
+    let started = Instant::now();
     let client = run_client(
         &[
             "record",
@@ -1846,20 +2538,39 @@ fn a_write_is_sent_again_at_most_twice_across_deferrals() -> Result<()> {
             "absent",
         ],
         Some("a record"),
-        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT],
+        &[
+            ("CTX_SERVER", &server.url("")),
+            SHORT_TIMEOUT,
+            QUICK_PAUSE,
+            SHORT_BUDGET,
+        ],
     )?;
+    let took = started.elapsed();
 
     assert_ne!(client.exit_code, 0, "{}{}", client.stdout, client.stderr);
-    assert_eq!(server.hits(route)?, 4, "{}", client.stderr);
-    assert_eq!(
-        client
-            .stderr
-            .lines()
-            .filter(|line| line.contains(SENT_AGAIN_AFTER))
-            .count(),
-        2,
-        "{}",
-        client.stderr
+    assert_eq!(server.hits(route)?, 3, "{}", client.stderr);
+    for (words, lines) in [(SENT_AGAIN_AFTER, 1), (SENT_AGAIN, 1)] {
+        assert_eq!(
+            client
+                .stderr
+                .lines()
+                .filter(|line| line.contains(words))
+                .count(),
+            lines,
+            "{words}: {}",
+            client.stderr
+        );
+    }
+    for words in [PAST_THE_BUDGET, "handing its write lease over"] {
+        assert!(
+            final_error(&client.stderr).contains(words),
+            "the error does not say {words:?}: {}",
+            client.stderr
+        );
+    }
+    assert!(
+        took < Duration::from_secs(15),
+        "the client waited a pause past its budget: {took:?}"
     );
     Ok(())
 }
@@ -1882,7 +2593,7 @@ fn a_fully_guarded_batch_that_times_out_is_sent_again() -> Result<()> {
     let client = run_client(
         &["record", "put", "--batch", "-"],
         Some(&batch),
-        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT],
+        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT, QUICK_PAUSE],
     )?;
     assert_eq!(client.exit_code, 0, "{}{}", client.stdout, client.stderr);
     assert_eq!(server.hits(route)?, 2, "{}", client.stderr);
@@ -1891,12 +2602,7 @@ fn a_fully_guarded_batch_that_times_out_is_sent_again() -> Result<()> {
         "{}",
         client.stderr
     );
-    let bodies: Vec<String> = server
-        .requests()?
-        .into_iter()
-        .filter(|request| request.path == route)
-        .map(|request| request.body)
-        .collect();
+    let bodies = bodies_at(&server, route)?;
     assert_eq!(bodies.first(), bodies.get(1));
     Ok(())
 }
@@ -1940,7 +2646,7 @@ fn a_read_that_times_out_is_sent_again() -> Result<()> {
     let client = run_client(
         &["search", "quarterly"],
         None,
-        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT],
+        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT, QUICK_PAUSE],
     )?;
 
     assert_eq!(client.exit_code, 0, "{}", client.stderr);
@@ -1966,7 +2672,7 @@ fn a_read_whose_answer_is_cut_off_is_sent_again() -> Result<()> {
     let client = run_client(
         &["search", "quarterly"],
         None,
-        &[("CTX_SERVER", &server.url(""))],
+        &[("CTX_SERVER", &server.url("")), QUICK_PAUSE],
     )?;
 
     assert_eq!(client.exit_code, 0, "{}", client.stderr);
@@ -2089,7 +2795,7 @@ fn an_advance_to_a_named_window_that_times_out_is_sent_again() -> Result<()> {
     let client = run_client(
         &["marker", "advance", "20260102T000000Z-0000"],
         None,
-        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT],
+        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT, QUICK_PAUSE],
     )?;
 
     assert_eq!(client.exit_code, 0, "{}", client.stderr);

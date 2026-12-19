@@ -3002,9 +3002,10 @@ fn review_queue(root: &Path, events: &str) -> Result<Value> {
     let out = Command::new("sh")
         .args(["-eu", "-c"])
         .arg(format!(
-            "{}\nround=1\nnonce=0123456789abcdef0123456789abcdef\n{}\n{}\nctx() {{ printf '%s\\n' '{{\"data\":{{\"frontmatter\":{{\"type\":\"decision\",\"status\":\"open\"}}}}}}'; }}\nreview_items \"$1/worker\" 0",
+            "{}\nround=1\nnonce=0123456789abcdef0123456789abcdef\n{}\n{}\n{}\nctx() {{ printf '%s\\n' '{{\"data\":{{\"frontmatter\":{{\"type\":\"decision\",\"status\":\"open\"}}}}}}'; }}\nreview_items \"$1/worker\" 0",
             crate::fixtures::runner_lib_setting(),
             crate::fixtures::script_function("report_unbalanced_wrappers")?,
+            crate::fixtures::script_function("job_ctx")?,
             crate::fixtures::script_function("review_items")?
         ))
         .arg("sh")

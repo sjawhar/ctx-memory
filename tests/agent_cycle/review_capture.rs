@@ -102,7 +102,7 @@ fn run_two_reviews(label: &str, control: bool) -> Result<()> {
     let definitions = functions(
         &[
             SESSION_FUNCTIONS,
-            &["write_session_result", "review_inputs"],
+            &["write_session_result", "job_ctx", "review_inputs"],
         ]
         .concat(),
     )?;

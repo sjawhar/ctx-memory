@@ -1064,9 +1064,10 @@ fn each_windows_session_is_given_its_stop_threshold() -> Result<()> {
 /// are fewer than a session's 50: its `minutes_left` and stop threshold then tell it the truth. A
 /// job that started at second 1000 with a 3,600-second timeout, whose first session started at
 /// second 1100, has 20 whole minutes and the reserve left at second 3220; one second later, the
-/// reserve takes a minute, and it has 19; at second 4570 it has none, starts no fresh session and
-/// says so. Its control: with no job timeout set, the fresh session gets the 50 minutes it always
-/// had.
+/// reserve takes a minute, and it has 19; at second 4500 it has none, starts no fresh session and
+/// says so. At second 4570, 30 seconds before the job's timeout, the runner starts no `ctx` call
+/// at all (`job_ctx`), so it ends at its marker check and starts no fresh session either. Its
+/// control: with no job timeout set, the fresh session gets the 50 minutes it always had.
 #[test]
 fn a_fresh_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
     let refused = refused();
@@ -1100,7 +1101,7 @@ fn a_fresh_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
     let none_left = verdict(
         &attempts,
         &Around {
-            job_clock: Some((1000, 3600, 1100, 4570)),
+            job_clock: Some((1000, 3600, 1100, 4500)),
             ..Around::default()
         },
     )?;
@@ -1112,6 +1113,23 @@ fn a_fresh_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
         "a job with no minute left started a fresh session, or said nothing: {:?} {}",
         none_left.limits,
         none_left.stderr
+    );
+    let at_the_end = verdict(
+        &attempts,
+        &Around {
+            job_clock: Some((1000, 3600, 1100, 4570)),
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        at_the_end.limits == ["50"]
+            && at_the_end.stderr.contains(
+                "run-cycle: ctx marker show --json not started: the job is 30 s or less from its \
+                 timeout"
+            ),
+        "a job 30 s from its timeout made a ctx call, or started a fresh session: {:?} {}",
+        at_the_end.limits,
+        at_the_end.stderr
     );
     let unbounded = runner_verdict(&attempts)?;
     ensure!(

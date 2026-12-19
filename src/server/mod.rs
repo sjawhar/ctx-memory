@@ -108,9 +108,10 @@ pub struct ServeArgs {
     #[arg(long, value_name = "SECONDS", default_value_t = 90)]
     pub index_wait: u64,
 
-    /// Seconds from when the listeners open during which a write that finds the lease held by
-    /// another copy is a rollout's handover: answered `503` with `Retry-After` and logged
-    /// `write deferred:`, not `write failed:`, while this copy has never held the lease.
+    /// Seconds from when this copy's record index build ends — when `/v1/ready` starts to answer
+    /// `200` — during which a write that finds the lease held by another copy is a rollout's
+    /// handover: answered `503` with `Retry-After` and logged `write deferred:`, not
+    /// `write failed:`, while this copy has never held the lease.
     #[arg(long, value_name = "SECONDS", default_value_t = 300)]
     pub handover: u64,
 
@@ -211,8 +212,8 @@ pub struct Shared {
     /// waited for that build would make every later request wait behind it, which is the
     /// whole of what this copy must not do.
     index: tokio::sync::watch::Sender<bool>,
-    /// When this copy's handover ends: when its listeners open, plus `--handover` seconds.
-    /// Unset until then, and then nothing is a handover.
+    /// When this copy's handover ends: when the index build it started as it came up is over,
+    /// plus `--handover` seconds. Unset until then, and then nothing is a handover.
     handover: OnceLock<Instant>,
     places: Places,
 }
@@ -355,9 +356,9 @@ impl Shared {
         })
     }
 
-    /// Starts this copy's handover, which a copy does as its listeners bind: for `window`, a
-    /// write that finds the lease held by another copy is the copy this one replaces still
-    /// holding it, not two writers.
+    /// Starts this copy's handover, which a copy does as the index build it started as it came
+    /// up ends: for `window`, a write that finds the lease held by another copy is the copy this
+    /// one replaces still holding it, not two writers.
     fn open_handover(&self, window: Duration) {
         // A window too long for the clock to hold is no window anyone means: no handover.
         if let Some(ends) = Instant::now().checked_add(window) {
@@ -696,12 +697,9 @@ async fn run(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Re
     // which took the first caller after a restart 12.8 s while the next took 29 ms. Those
     // deltas are read here too, beside the index build and under the same bound, so the
     // first caller finds them read ([`warm_open`]).
-    warm_index(Arc::clone(&shared));
+    warm_index(Arc::clone(&shared), Duration::from_secs(arguments.handover));
     let open = warm_open(Arc::clone(&shared));
     wait_for_warm_up(&shared, open, arguments.index_wait).await;
-    // A rollout moves traffic to this copy before it stops the copy this one replaces, which
-    // holds the write lease until it stops, so this copy's handover starts as it can be reached.
-    shared.open_handover(Duration::from_secs(arguments.handover));
     let mut servers = Vec::new();
     // A container runtime stops this copy with SIGTERM before the copy that replaces it
     // writes. Every listener stops on that signal, and the lease is given up afterwards.
@@ -970,9 +968,14 @@ fn follow(shared: Arc<Shared>, interval: u64) -> tokio::task::JoinHandle<()> {
 /// one whose `ctx.toml` names no `id` — is such a failure, and the copy serves what needs
 /// none. A search index that failed to build is built by the first search, as before.
 ///
+/// The copy's handover, `handover` long, starts as the build ends, before any request waiting
+/// for the build goes on: no write reaches the tree sooner, whether a startup probe on
+/// `/v1/ready` held traffic until now or a request waited out the rest of the build
+/// ([`Shared::open_handover`]).
+///
 /// Which directories it reads is taken under the tree lock, as a follow pass takes them, and
 /// the lock is given back before the record index's build.
-fn warm_index(shared: Arc<Shared>) {
+fn warm_index(shared: Arc<Shared>, handover: Duration) {
     tokio::spawn(async move {
         let building = Arc::clone(&shared);
         let indexed = tokio::task::spawn_blocking(move || {
@@ -1000,6 +1003,7 @@ fn warm_index(shared: Arc<Shared>) {
             ),
             Err(error) => eprintln!("building the record index: the build stopped: {error}"),
         }
+        shared.open_handover(handover);
         shared.index_done();
     });
 }

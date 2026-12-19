@@ -3,10 +3,38 @@
 # lib beside it after its checks, for both of its modes: the marker read before a session and
 # checked after it, a cycle's window-result lines, the ledger lines the runner writes and the
 # completeness it reads back, and the moves that take the marker past the windows the ledger
-# covers. Its jq programs include runner_lib's contract.jq for the disposition vocabulary. The
+# covers; and job_ctx, which bounds each ctx call the runner makes around its sessions by the
+# job's timeout. Its jq programs include runner_lib's contract.jq for the disposition vocabulary. The
 # settings and state it reads beyond its own (runner_lib, ledger_dir, pending, session_dir, nonce)
 # are the entrypoint's, set before it calls these functions, which a check of this file alone
 # cannot see; so it leaves SC2154 out.
+
+# Runs `ctx "$@"`, and when the job has a timeout (CTX_JOB_TIMEOUT_SECONDS, counted from
+# job_started_at) ends it with `timeout --foreground` once the job is 30 seconds from that timeout.
+# The client sends a read, a guarded write or an advance to a named window again for up to 15
+# minutes while no server copy answers, as during a restart: longer than the job keeps for its work
+# after a session (JOB_RESERVE_SECONDS). So the runner, not the platform, ends such a call: it fails
+# with status 124, its caller prints its failure line, and the runner exits in time for
+# `ctx lease run` to give its lease up. A call made with no time left fails at once, with 124.
+# `--foreground` keeps the call in the runner's process group, which `ctx lease run` kills.
+job_ctx() {
+	if [ -z "${CTX_JOB_TIMEOUT_SECONDS-}" ]; then
+		ctx "$@"
+		return
+	fi
+	job_end_seconds=30
+	job_ctx_left=$((job_started_at + CTX_JOB_TIMEOUT_SECONDS - job_end_seconds - $(date +%s)))
+	if [ "$job_ctx_left" -le 0 ]; then
+		echo "run-cycle: ctx $* not started: the job is $job_end_seconds s or less from its timeout" >&2
+		return 124
+	fi
+	job_ctx_status=0
+	timeout --foreground "$job_ctx_left" ctx "$@" || job_ctx_status=$?
+	if [ "$job_ctx_status" -eq 124 ]; then
+		echo "run-cycle: ctx $* ended after $job_ctx_left s, $job_end_seconds s before the job's timeout" >&2
+	fi
+	return "$job_ctx_status"
+}
 
 # No session moves the marker or records a page: after a cycle's session the runner moves the
 # marker itself, only past what the disposition ledger covers (pass_listed_windows), and a
@@ -18,7 +46,7 @@
 # fresh session. The wait for the server reads the marker before this, and reads nothing else.
 marker_before=
 read_marker_before() {
-	if marker_before="$(ctx marker show --json)"; then
+	if marker_before="$(job_ctx marker show --json)"; then
 		:
 	else
 		marker_status=$?
@@ -39,7 +67,7 @@ read_marker_before() {
 # with status 1.
 marker_moved=
 check_session_marker() {
-	if marker_after="$(ctx marker show --json)"; then
+	if marker_after="$(job_ctx marker show --json)"; then
 		:
 	else
 		marker_status=$?
@@ -151,7 +179,7 @@ window_result() {
 missing_records() {
 	missing='[]'
 	for record in $(printf '%s' "$1" | jq -r '[.[] | strings] | unique[]'); do
-		if ! ctx record show "$record" --json >/dev/null 2>&1; then
+		if ! job_ctx record show "$record" --json >/dev/null 2>&1; then
 			missing="$(printf '%s' "$missing" | jq -c --arg record "$record" '. + [$record]')"
 		fi
 	done
@@ -319,7 +347,7 @@ move_marker() {
 		page) set -- marker page "$window" "$ends_at" ;;
 		*) continue ;;
 		esac
-		if moved="$(ctx --json "$@")"; then
+		if moved="$(job_ctx --json "$@")"; then
 			echo "run-cycle: ran ctx $*"
 		else
 			move_status=$?

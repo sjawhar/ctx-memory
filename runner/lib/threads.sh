@@ -553,7 +553,7 @@ record_changes() {
 read_thread_pending() {
 	set -- pending --threads --json
 	[ -z "${CTX_CYCLE_MAX_WINDOWS-}" ] || set -- "$@" --limit "$CTX_CYCLE_MAX_WINDOWS"
-	if pending="$(ctx "$@")"; then
+	if pending="$(job_ctx "$@")"; then
 		validate_pending "$pending"
 		report_backlog "$pending"
 	else
@@ -577,7 +577,7 @@ read_replay_threads() {
 		for replay_pointer in $(printf '%s' "$replay_pointers" | jq -r --argjson offset "$replay_offset" '.[$offset:$offset+50][]'); do
 			set -- "$@" "$replay_pointer"
 		done
-		replay_answer="$(ctx "$@")" || return 1
+		replay_answer="$(job_ctx "$@")" || return 1
 		replay_entries="$(printf '%s\n' "$replay_entries" "$replay_answer" | jq -cs '.[0]+.[1].data.threads|unique_by(.thread_key)')"
 		replay_offset=$((replay_offset+50))
 	done

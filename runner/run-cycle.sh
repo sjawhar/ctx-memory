@@ -111,7 +111,8 @@
 #                        with at least MIN_SESSION_MINUTES or not at all, a fresh one with at
 #                        least a whole minute, and its context reads end a minute before the
 #                        reserve. Unset, each gets a session's limit less the time the cycle's
-#                        context reads took past one read's CONTEXT_SECONDS + 5
+#                        context reads took past one read's CONTEXT_SECONDS + 5. Set, the ctx
+#                        calls around the sessions end 30 seconds before it (job_ctx)
 #   ANTHROPIC_API_KEY    the key the session's model calls carry, as a secret environment
 #                        variable of the job; this script moves it to a file and unsets it
 #   CTX_EXECUTION        a name unique to this execution, which names the session directory and,
@@ -593,7 +594,7 @@ if [ -z "$pass" ] && [ -z "$replay_file" ] && [ "$review_only" != true ]; then
 	# would read a failed read of the marker as "no pending windows" and the cycle would exit 0.
 	# ctx writes its JSON error envelope to stdout, so that capture also holds the reason a failed
 	# run has, and it is printed here rather than ending in a variable nobody reads.
-	if pending="$(ctx pending --json "$@")"; then
+	if pending="$(job_ctx pending --json "$@")"; then
 		validate_pending "$pending"
 		report_backlog "$pending"
 		windows="$(printf '%s' "$pending" | jq '.data.windows | length')"
@@ -679,7 +680,7 @@ done
 # read that fails stops the cycle with that read's own status, and an answer that is not JSON
 # with status 1, each in one line that says when it was read ($1).
 read_marker_window() {
-	if marker_read="$(ctx marker show --json)"; then
+	if marker_read="$(job_ctx marker show --json)"; then
 		:
 	else
 		marker_status=$?
@@ -1378,7 +1379,7 @@ if [ -n "$retry_reason" ]; then
 	retry_ready=1
 	context_file="$CTX_DATA_DIR/agent-sessions/$run_name-retry.context.json"
 	refuse_unreadable_windows "$marker_window"
-	if pending="$(ctx pending --json ${CTX_CYCLE_MAX_WINDOWS:+--limit "$CTX_CYCLE_MAX_WINDOWS"})"; then
+	if pending="$(job_ctx pending --json ${CTX_CYCLE_MAX_WINDOWS:+--limit "$CTX_CYCLE_MAX_WINDOWS"})"; then
 		validate_pending "$pending"
 		report_backlog "$pending"
 	else
