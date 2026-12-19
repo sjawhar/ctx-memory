@@ -1809,7 +1809,7 @@ mod tests {
     }
 
     /// Sends `body` to `route` at `address`, or a `GET` of `route` when there is no body, on a
-    /// thread of its own, speaking protocol 5 as a client of this release does and naming
+    /// thread of its own, speaking this release's protocol as its client does and naming
     /// `deadline` when it is given; the handle answers the status.
     fn send(
         address: std::net::SocketAddr,
@@ -1826,7 +1826,7 @@ mod tests {
                 Some(body) => client.post(url).json(&body),
                 None => client.get(url),
             };
-            request = request.header("X-Ctx-Protocol", "5");
+            request = request.header("X-Ctx-Protocol", crate::protocol::VERSION.to_string());
             if let Some(deadline) = deadline {
                 request = request.header("X-Ctx-Deadline-Ms", deadline);
             }

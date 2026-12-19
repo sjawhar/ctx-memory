@@ -247,6 +247,12 @@ impl Front {
     pub fn extra_str(&self, key: &str) -> Option<&str> {
         self.extra.get(key).and_then(serde_json::Value::as_str)
     }
+
+    /// Whether the record is a meeting.
+    #[must_use]
+    pub fn is_meeting(&self) -> bool {
+        self.kind.as_deref() == Some("meeting")
+    }
 }
 
 #[derive(Debug)]

@@ -20,6 +20,7 @@ pub mod git;
 pub mod index;
 pub mod lag;
 pub mod lease;
+pub mod ledger;
 pub mod marker;
 pub mod open;
 pub mod output;
@@ -46,6 +47,7 @@ pub mod store;
 pub mod sweep;
 pub mod thread;
 pub mod tree;
+pub mod unit;
 pub mod windows;
 
 #[cfg(test)]
