@@ -483,3 +483,98 @@ fn no_rewind_applies_without_the_fetch_lease() -> Result<()> {
     assert_eq!(stream(second, PRIMARY)?.used, Some(handed(times.from)));
     Ok(())
 }
+
+/// A fetch given a window older than the one that set the calendar's cursor (`ctx fetch
+/// --window-end <earlier>`) would read one run from `from` and then have its cursor move
+/// refused, so the rest of the gap would never be read. It leaves the rewind waiting, records
+/// nothing, and says so; the next fetch whose window is later applies it.
+#[test]
+fn a_fetch_older_than_the_cursors_window_leaves_the_rewind_for_a_later_one() -> Result<()> {
+    let times = times();
+    let api = calendar_api(&times)?;
+    let root = scratch("rewind-calendar-backdated")?;
+    let tree = tree_with(&root, "")?;
+    let data = root.join("data");
+    let first = fetch(&root, &tree, &api, times.ends[2])?;
+    tree_with(
+        &root,
+        &entry(times.from, times.ends[0] - Duration::minutes(5)),
+    )?;
+    let older = fetch(&root, &tree, &api, times.ends[0])?;
+    let record_after_older = std::fs::read(data.join("rewinds.json")).ok();
+    let last = fetch(&root, &tree, &api, times.ends[3])?;
+    let windows = manifests(&data);
+    remove_scratch(&root)?;
+
+    for output in [&first, &older, &last] {
+        assert_ok(output);
+    }
+    let said = rewind_lines(&older);
+    assert!(
+        said.iter()
+            .any(|line| line.contains("waits: the window that set its cursor")),
+        "{said:?}"
+    );
+    assert!(
+        record_after_older.is_none(),
+        "the older fetch recorded a rewind it did not apply"
+    );
+    assert_rewound(&rewind_lines(&last), times.from)?;
+    let windows = windows?;
+    let newest = windows.last().context("no window")?;
+    assert_eq!(stream(newest, PRIMARY)?.used, Some(handed(times.from)));
+    Ok(())
+}
+
+/// A calendar with no cursor reads from its backfill start, so a `from` later than that start
+/// would step over what lies between: the fetch leaves the entry alone, naming that start, and
+/// records nothing. Control: a `from` before the backfill start applies, to a calendar that had
+/// no cursor.
+#[test]
+fn a_from_later_than_a_new_calendars_backfill_start_is_not_applied() -> Result<()> {
+    let times = times();
+    let end = times.ends[0];
+    for (label, from, applies) in [
+        ("rewind-calendar-new-later", end - Duration::hours(1), false),
+        (
+            "rewind-calendar-new-earlier",
+            end - Duration::hours(25),
+            true,
+        ),
+    ] {
+        let api = calendar_api(&times)?;
+        let root = scratch(label)?;
+        let tree = tree_with(&root, &entry(from, end - Duration::minutes(30)))?;
+        let output = fetch(&root, &tree, &api, end)?;
+        let record = std::fs::read(root.join("data/rewinds.json")).ok();
+        remove_scratch(&root)?;
+
+        assert_ok(&output);
+        let lines = rewind_lines(&output);
+        if applies {
+            assert!(
+                lines.iter().any(|line| line.contains("; it had no cursor")),
+                "{label}: {lines:?}"
+            );
+            assert!(
+                record.is_some(),
+                "{label}: the applied rewind was not recorded"
+            );
+        } else {
+            let expected = format!(
+                "is not rewound: from {} is later than where it stands, {} (the start of its backfill, as it has no cursor)",
+                rfc3339(from),
+                rfc3339(end - Duration::hours(24))
+            );
+            assert!(
+                lines.iter().any(|line| line.contains(&expected)),
+                "{label}: {lines:?}"
+            );
+            assert!(
+                record.is_none(),
+                "{label}: a rewind left alone was recorded"
+            );
+        }
+    }
+    Ok(())
+}
