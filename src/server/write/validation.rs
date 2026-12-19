@@ -491,10 +491,10 @@ pub(super) fn in_the_way(root: &Path, path: &str, batch: &[String]) -> Option<Fi
     None
 }
 
-/// What `ctx sweep` found wrong with this one written record itself: a schema violation or
-/// frontmatter that does not parse. Those refuse the record whether or not the tree held them
-/// before, since the write states the record whole; every other structural finding is checked
-/// against the base ([`new_structural_findings`]).
+/// What `ctx sweep` found wrong with this one written record itself: a schema violation,
+/// frontmatter that does not parse, or a body that says nothing. Those refuse the record
+/// whether or not the tree held them before, since the write states the record whole; every
+/// other structural finding is checked against the base ([`new_structural_findings`]).
 fn own_findings(sweep: &sweep::Findings, path: &str) -> Vec<Finding> {
     let about = |kind: &str, detail: String| Finding {
         kind: kind.to_owned(),
@@ -521,6 +521,16 @@ fn own_findings(sweep: &sweep::Findings, path: &str) -> Vec<Finding> {
         .filter(|invalid| invalid.path == path)
     {
         findings.push(about(sweep::FRONTMATTER_INVALID, invalid.error.clone()));
+    }
+    for empty in sweep.empty_bodies.iter().filter(|empty| empty.path == path) {
+        findings.push(about(
+            sweep::EMPTY_BODY,
+            format!(
+                "{}: a put replaces the whole record, so send the record's real body with it \
+                 (`ctx record show` prints a record whole)",
+                empty.describe()
+            ),
+        ));
     }
     findings
 }

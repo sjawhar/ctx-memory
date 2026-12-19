@@ -890,6 +890,137 @@ fn a_scalar_waiting_on_is_frontmatter_invalid() -> Result<()> {
     Ok(())
 }
 
+/// The frontmatter of a settled decision that every check but the body's passes, and that no
+/// date makes stale.
+const BODYLESS_DECISION: &str = "---\ntype: decision\nstatus: decided\ntitle: Example\ntier: 3\nquote: the stream confirmed the cadence\nsource: planning summary\n---\n";
+
+/// The paths the sweep of a tree holding `decisions/x.md` as `record` reports as having an
+/// empty or placeholder body.
+fn empty_body_paths(label: &str, record: &str) -> Result<Vec<String>> {
+    let root = test_root(label)?;
+    write(
+        &root,
+        "rules.md",
+        "---\ntype: rules\n---\n# Rules\n\nSee [[decisions/x]].\n",
+    )?;
+    write(&root, "decisions/x.md", record)?;
+    let result = findings(&root);
+    remove_test_root(&root)?;
+    let result = result?;
+    let paths: Vec<String> = result
+        .empty_bodies
+        .iter()
+        .map(|finding| finding.path.clone())
+        .collect();
+    assert!(
+        result.structural_clean(),
+        "an empty body is a warning, and nothing else in this tree is a finding: {result:?}"
+    );
+    assert_eq!(result.clean(), paths.is_empty(), "{result:?}");
+    Ok(paths)
+}
+
+/// A record must say something. One with no body, or whose body holds only a word that stands
+/// in for content, however it is spelled or decorated, is listed as an empty body. A record
+/// with no frontmatter at all is all body, and is checked the same way.
+#[test]
+fn a_record_whose_body_is_empty_or_a_placeholder_is_listed() -> Result<()> {
+    for (label, record) in [
+        ("frontmatter-only", BODYLESS_DECISION.to_owned()),
+        ("blank-body", format!("{BODYLESS_DECISION}\n  \n\t\n")),
+        ("bare-placeholder", "PLACEHOLDER".to_owned()),
+        (
+            "placeholder-body",
+            format!("{BODYLESS_DECISION}PLACEHOLDER\n"),
+        ),
+        ("bracketed", format!("{BODYLESS_DECISION}[placeholder]\n")),
+        ("angled", format!("{BODYLESS_DECISION}<TODO>\n")),
+        (
+            "todo-fill",
+            format!("{BODYLESS_DECISION}TODO: fill in later.\n"),
+        ),
+        ("heading-tbd", format!("{BODYLESS_DECISION}# TBD\n")),
+        (
+            "lorem",
+            format!("{BODYLESS_DECISION}Lorem ipsum dolor sit amet.\n"),
+        ),
+        (
+            "content-here",
+            format!("{BODYLESS_DECISION}Content goes here.\n"),
+        ),
+        ("ellipsis", format!("{BODYLESS_DECISION}…\n")),
+    ] {
+        assert_eq!(
+            empty_body_paths(label, &record)?,
+            ["decisions/x.md"],
+            "{label}: {record:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A short body that says something is a body: a heading, one sentence, a sentence that
+/// starts with a placeholder word, or a link to another record.
+#[test]
+fn a_short_body_that_says_something_is_not_an_empty_body() -> Result<()> {
+    for (label, body) in [
+        ("heading", "# Example\n"),
+        (
+            "sentence",
+            "The vendor renewal keeps the quarterly cadence.\n",
+        ),
+        ("todo-list", "TODO list for the launch: ship the docs.\n"),
+        ("none-of", "None of the three vendors replied.\n"),
+        ("link-only", "[[rules]]\n"),
+    ] {
+        assert_eq!(
+            empty_body_paths(label, &format!("{BODYLESS_DECISION}{body}"))?,
+            Vec::<String>::new(),
+            "{label}: {body:?}"
+        );
+    }
+    Ok(())
+}
+
+/// `ctx sweep` names the record and what its body holds, as a warning that leaves its exit
+/// status as it was; `--json` lists it under `empty_bodies`.
+#[test]
+fn ctx_sweep_warns_of_an_empty_body_and_still_passes() -> Result<()> {
+    let root = test_root("empty-body-cli")?;
+    write(
+        &root,
+        "rules.md",
+        "---\ntype: rules\n---\n# Rules\n\nSee [[decisions/x]].\n",
+    )?;
+    write(&root, "decisions/x.md", "PLACEHOLDER")?;
+    let root_text = root.to_str().context("test tree path is not valid UTF-8")?;
+    let printed = run_ctx(root_text, &["sweep"]);
+    let swept = run_ctx(root_text, &["--json", "sweep"]);
+    remove_test_root(&root)?;
+
+    let printed = printed?;
+    let text = String::from_utf8_lossy(&printed.stdout);
+    assert!(printed.status.success(), "{text}");
+    assert!(
+        text.contains("EMPTY — records whose body is empty or a placeholder (1); a warning")
+            && text.contains("decisions/x.md — the body is only \"PLACEHOLDER\"")
+            && text
+                .contains("structure clean — 0 stale item(s) need review, 1 empty body warning(s)"),
+        "{text}"
+    );
+    let swept = swept?;
+    assert!(swept.status.success());
+    let listed = json_data(&swept)?
+        .get("empty_bodies")
+        .cloned()
+        .context("sweep response lists empty bodies")?;
+    assert_eq!(
+        listed,
+        serde_json::json!([{"kind": "empty-body", "path": "decisions/x.md", "body": "PLACEHOLDER"}])
+    );
+    Ok(())
+}
+
 #[test]
 fn clean_sweep_summary_says_no_findings() -> Result<()> {
     let root = test_root("clean-summary")?;

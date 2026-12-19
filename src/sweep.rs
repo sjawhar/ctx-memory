@@ -49,6 +49,31 @@ pub struct InvalidFront {
     pub error: String,
 }
 
+/// A record whose body says nothing: it is empty, or it holds only words that stand in for
+/// content, such as `PLACEHOLDER` or `TODO`. A put states a record whole, so such a record is
+/// one whose content a write replaced with nothing. The server refuses a put of one; the sweep
+/// lists the ones a tree holds as a warning, which does not fail it.
+#[derive(Debug, Serialize)]
+pub struct EmptyBody {
+    /// The finding kind, for callers that read the JSON envelope.
+    pub kind: &'static str,
+    pub path: String,
+    /// What the body holds, trimmed and cut to one short line; empty when it holds nothing.
+    pub body: String,
+}
+
+impl EmptyBody {
+    /// What the body holds, as one phrase of report text.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        if self.body.is_empty() {
+            "the body is empty".to_owned()
+        } else {
+            format!("the body is only \"{}\"", self.body)
+        }
+    }
+}
+
 /// A universal negative a record states without naming the source it checked, at the line
 /// that states it.
 ///
@@ -73,6 +98,7 @@ impl Negative {
 }
 
 pub const FRONTMATTER_INVALID: &str = "frontmatter-invalid";
+pub const EMPTY_BODY: &str = "empty-body";
 
 #[derive(Debug, Default, Serialize)]
 pub struct Findings {
@@ -90,11 +116,12 @@ pub struct Findings {
     pub ingest_notes_invalid: Option<String>,
     pub schema_violations: Vec<SchemaViolation>,
     pub frontmatter_invalid: Vec<InvalidFront>,
+    pub empty_bodies: Vec<EmptyBody>,
 }
 
 impl Findings {
-    /// Structural findings are defects in the graph. Stale records remain visible without
-    /// making the command fail.
+    /// Structural findings are defects in the graph. Stale records and empty bodies remain
+    /// visible without making the command fail.
     #[must_use]
     pub const fn structural_clean(&self) -> bool {
         self.gaps.is_empty()
@@ -111,10 +138,10 @@ impl Findings {
             && self.frontmatter_invalid.is_empty()
     }
 
-    /// Nothing to report at all: structure is clean and no record is stale.
+    /// Nothing to report at all: structure is clean, no record is stale and no body is empty.
     #[must_use]
     pub const fn clean(&self) -> bool {
-        self.structural_clean() && self.stale.is_empty()
+        self.structural_clean() && self.stale.is_empty() && self.empty_bodies.is_empty()
     }
 }
 
@@ -305,6 +332,86 @@ fn snippet(text: &str, start: usize) -> Result<String> {
         .collect())
 }
 
+/// Words that stand in for a record's content rather than being any of it. A body whose every
+/// word is one of these says nothing however it is spelled or decorated: `PLACEHOLDER`,
+/// `[TODO]`, `TODO: fill in later.`, `Lorem ipsum dolor sit amet.`, `Content goes here.`
+const PLACEHOLDER_WORDS: &[&str] = &[
+    "a",
+    "added",
+    "adipiscing",
+    "amet",
+    "be",
+    "body",
+    "coming",
+    "consectetur",
+    "content",
+    "contents",
+    "determined",
+    "dolor",
+    "draft",
+    "elit",
+    "empty",
+    "fill",
+    "filled",
+    "fixme",
+    "follow",
+    "goes",
+    "here",
+    "holder",
+    "in",
+    "ipsum",
+    "it",
+    "later",
+    "lorem",
+    "me",
+    "n",
+    "na",
+    "nil",
+    "none",
+    "null",
+    "pending",
+    "place",
+    "placeholder",
+    "record",
+    "sit",
+    "soon",
+    "stub",
+    "tba",
+    "tbc",
+    "tbd",
+    "text",
+    "this",
+    "tk",
+    "to",
+    "todo",
+    "wip",
+    "written",
+    "xxx",
+];
+
+/// The finding for `doc` when its body says nothing: the body, which is the whole file when
+/// there is no frontmatter, holds no word but [`PLACEHOLDER_WORDS`] and links no record. A
+/// link is content, as on an index page, and so is any other word.
+fn empty_body(doc: &Doc) -> Result<Option<EmptyBody>> {
+    let body = doc.body().trim();
+    let says_nothing = body
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .all(|word| {
+            PLACEHOLDER_WORDS
+                .iter()
+                .any(|stand_in| word.eq_ignore_ascii_case(stand_in))
+        });
+    if !says_nothing || !wikilinks(body).is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(EmptyBody {
+        kind: EMPTY_BODY,
+        path: doc.rel.to_string_lossy().into_owned(),
+        body: snippet(body, 0)?,
+    }))
+}
+
 struct Links {
     linked: HashSet<usize>,
     gaps: Vec<Gap>,
@@ -444,6 +551,10 @@ pub fn run(tree: &Tree) -> Result<Findings> {
             })
         })
         .collect();
+    let mut empty_bodies = Vec::new();
+    for doc in &tree.docs {
+        empty_bodies.extend(empty_body(doc)?);
+    }
 
     Ok(Findings {
         files: tree.docs.len(),
@@ -463,6 +574,7 @@ pub fn run(tree: &Tree) -> Result<Findings> {
             .map(|error| format!("{error:#}")),
         schema_violations,
         frontmatter_invalid,
+        empty_bodies,
     })
 }
 
@@ -563,11 +675,15 @@ pub fn print(findings: &Findings, out: &mut dyn Write) -> std::io::Result<()> {
     if findings.clean() {
         writeln!(out, "{}", "no findings".green())?;
     } else if findings.structural_clean() {
+        let empty = match findings.empty_bodies.len() {
+            0 => String::new(),
+            count => format!(", {count} empty body warning(s)"),
+        };
         writeln!(
             out,
             "{}",
             format!(
-                "structure clean — {} stale item(s) need review",
+                "structure clean — {} stale item(s) need review{empty}",
                 findings.stale.len()
             )
             .green()
@@ -643,6 +759,27 @@ fn print_rules_findings(findings: &Findings, out: &mut dyn Write) -> std::io::Re
         }
         writeln!(out)?;
     }
+    if !findings.empty_bodies.is_empty() {
+        writeln!(
+            out,
+            "{}",
+            format!(
+                "EMPTY — records whose body is empty or a placeholder ({}); a warning, which \
+                 does not fail the sweep, and the server refuses a put of one",
+                findings.empty_bodies.len()
+            )
+            .bold()
+        )?;
+        for empty in &findings.empty_bodies {
+            writeln!(
+                out,
+                "  {} — {}",
+                printable(&empty.path).yellow(),
+                printable(&empty.describe())
+            )?;
+        }
+        writeln!(out)?;
+    }
     Ok(())
 }
 
@@ -707,6 +844,22 @@ mod tests {
         assert!(!findings.clean());
     }
 
+    /// An empty body is a warning in the sweep: listed, and so not clean, but it does not fail
+    /// the structural gate. The server refuses a put of one.
+    #[test]
+    fn empty_bodies_pass_the_structural_gate_but_are_not_clean() {
+        let findings = Findings {
+            files: 1,
+            empty_bodies: vec![EmptyBody {
+                kind: EMPTY_BODY,
+                path: "decisions/example.md".to_owned(),
+                body: "PLACEHOLDER".to_owned(),
+            }],
+            ..Findings::default()
+        };
+        assert!(findings.structural_clean());
+        assert!(!findings.clean());
+    }
     #[test]
     fn stale_items_do_not_mask_structural_findings() {
         let findings = Findings {

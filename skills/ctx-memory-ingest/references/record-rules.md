@@ -115,6 +115,10 @@ Before writing or judging a metric, follow
   `owner_note` that names the handoff, as a person leaves `waiting_on` when a source hands the
   item away. It keeps every `tracked_by` entry people wrote; the cycle only adds one,
   as `skill://ctx-memory-ingest/references/context.md` allows.
+- Every record's body says what its sources say. A put that names a record writes all of
+  it, so a body left empty, or holding only a stand-in such as `PLACEHOLDER`, `TODO` or
+  `TBD` to fill in later, replaces the record's content with nothing; the server refuses it
+  as `empty-body`. Write each record of a batch whole in the call that writes it.
 - Give decisions/questions `revisit_by` and commitments `due`, including after closure.
   Use a date the source states; resolve relative dates against the source message's time
   and stated timezone, not the run's date. Retain the existing cited or operational date

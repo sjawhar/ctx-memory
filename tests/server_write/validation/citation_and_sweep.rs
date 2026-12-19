@@ -177,6 +177,80 @@ fn put_breaking_its_types_schema_is_422_and_names_where_the_schema_is() -> Resul
     Ok(())
 }
 
+/// A put writes a record whole, so a put whose body is only a placeholder replaces the record
+/// with nothing. The server refuses it, alone or beside a good record in a batch, and the
+/// record stays as it was.
+#[test]
+fn put_replacing_a_record_with_a_placeholder_is_422_and_keeps_the_record() -> Result<()> {
+    let tree = fixture_clone("write-placeholder")?;
+    fetch_window(&tree)?;
+    let bare = remote_of(&tree)?;
+    let server = Server::start(&tree, &[])?;
+    let first = server.post_as(
+        "ada@example.com",
+        "/v1/records/put",
+        &put_body("decisions/plain.md", &good_record(), "session-placeholder"),
+    )?;
+    let written = git(&bare, &["rev-parse", "main"])?;
+    let alone = server.post_as(
+        "ada@example.com",
+        "/v1/records/put",
+        &put_body("decisions/plain.md", "PLACEHOLDER", "session-placeholder"),
+    )?;
+    let batched = server.post_as(
+        "ada@example.com",
+        "/v1/records/put-batch",
+        &json!({
+            "records": [
+                {"path": "decisions/usable.md",
+                 "content": good_record().replace("Keep the echo cadence", "A second record")},
+                {"path": "decisions/plain.md", "content": "PLACEHOLDER"},
+            ],
+            "session": "session-placeholder",
+        }),
+    )?;
+    drop(server);
+    let head = git(&bare, &["rev-parse", "main"])?;
+    let stored = git(&bare, &["show", "main:decisions/plain.md"])?;
+    let status = git(&tree, &["status", "--porcelain"])?;
+    remove_fixture(&tree)?;
+
+    assert_eq!(first.status, 200, "unexpected body: {}", first.body);
+    for reply in [&alone, &batched] {
+        assert_eq!(reply.status, 422, "unexpected body: {}", reply.body);
+        assert_eq!(
+            finding_kinds(&reply.body)?,
+            ["empty-body"],
+            "{}",
+            reply.body
+        );
+        let findings = reply
+            .field("findings")?
+            .as_array()
+            .context("findings is a list")?;
+        let finding = findings.first().context("the refusal names a finding")?;
+        assert_eq!(
+            finding.get("path").and_then(Value::as_str),
+            Some("decisions/plain.md")
+        );
+        let detail = finding
+            .get("detail")
+            .and_then(Value::as_str)
+            .context("the finding carries its detail")?;
+        // The caller is a session that cannot read this code, so the finding says what the
+        // body holds and what to send instead.
+        assert!(
+            detail.contains("the body is only \"PLACEHOLDER\"")
+                && detail.contains("`ctx record show` prints a record whole"),
+            "the finding does not say what to write: {detail}"
+        );
+    }
+    assert_eq!(head, written, "a refused placeholder moved main");
+    assert_eq!(stored, good_record().trim_end(), "the record was replaced");
+    assert_eq!(status, "", "the rejected write left the tree dirty");
+    Ok(())
+}
+
 /// A record whose quote does not verify must be refused with 422, even when the server first
 /// learned the cited source only after its store was built.
 ///
