@@ -193,9 +193,9 @@ impl Staging {
         &self.path
     }
 
-    /// Gives up the name once the link removed it. A rebuild in another PID namespace with the
-    /// same pid can claim the freed name while this rebuild opens the store, and the guard's
-    /// removal would then delete that rebuild's live replay.
+    /// Gives up the name once the link removed it ([`move_into_place`], the one caller). A
+    /// rebuild in another PID namespace with the same pid can claim the freed name while this
+    /// rebuild opens the store, and the guard's removal would then delete that rebuild's replay.
     fn release(&mut self) {
         self.released = true;
     }
@@ -561,11 +561,7 @@ impl Store {
                 // The replay wrote with no sync, and a link must not give the store pages that
                 // are still only in memory.
                 sync_file(staging.path())?;
-                let linked = move_into_place(staging.path(), &path)?;
-                if linked {
-                    staging.release();
-                }
-                linked
+                move_into_place(&mut staging, &path)?
             } else {
                 publish(&store.conn, &path)?;
                 false
@@ -1323,7 +1319,7 @@ fn publish(replay: &Connection, path: &Path) -> Result<()> {
     }
 }
 
-/// Makes the closed, complete replay at `staging` the store at `path`, where the rebuild found
+/// Makes the closed, complete replay in `staging` the store at `path`, where the rebuild found
 /// no store, and reports whether it did.
 ///
 /// A hard link gives the store the replay's own file, so the disk holds the index once rather
@@ -1331,17 +1327,19 @@ fn publish(replay: &Connection, path: &Path) -> Result<()> {
 /// file that appears after that makes the link fail. When the link is not made, because the
 /// path names a store again or because the link fails, as on a file system with no hard links,
 /// [`publish`] copies the replay into the store at `path` instead. The staging name of a linked
-/// replay is removed here; that of a copied one is left to the caller.
-fn move_into_place(staging: &Path, path: &Path) -> Result<bool> {
+/// replay is removed here, and the guard released with it, so a removed name and a released
+/// guard go together; that of a copied one is left to the guard.
+fn move_into_place(staging: &mut Staging, path: &Path) -> Result<bool> {
     if missing_or_empty(path)? {
         remove_file(path)?;
-        if fs::hard_link(staging, path).is_ok() {
-            remove_file(staging)?;
+        if fs::hard_link(staging.path(), path).is_ok() {
+            remove_file(staging.path())?;
+            staging.release();
             return Ok(true);
         }
     }
-    let replay = Connection::open(staging)
-        .with_context(|| format!("opening the replay at {}", staging.display()))?;
+    let replay = Connection::open(staging.path())
+        .with_context(|| format!("opening the replay at {}", staging.path().display()))?;
     publish(&replay, path)?;
     Ok(false)
 }
@@ -2711,28 +2709,36 @@ mod tests {
         Ok(())
     }
 
-    /// Where there is no store, the replay becomes the store's own file, not a copy of it.
+    /// Where there is no store, the replay becomes the store's own file, not a copy of it, and
+    /// the staging guard is released along with the name the link removed.
     #[cfg(unix)]
     #[test]
     fn a_missing_store_gets_the_replays_own_file() -> Result<()> {
         let root = scratch("link-replay")?;
         let sources = root.join("sources.json");
         let resolved = root.join("resolved");
-        let staging = root.join("store.rebuilding-0-0");
+        let mut staging = Staging::new(root.join("store.rebuilding-0-0"));
         let path = root.join("store.sqlite3");
-        closed_replay(&staging, &sources, &resolved)?;
-        let log = companion(&staging, "-wal").exists() || companion(&staging, "-shm").exists();
-        let replayed = inode(&staging)?;
+        closed_replay(staging.path(), &sources, &resolved)?;
+        let log = companion(staging.path(), "-wal").exists()
+            || companion(staging.path(), "-shm").exists();
+        let replayed = inode(staging.path())?;
 
-        let moved = move_into_place(&staging, &path)?;
+        let moved = move_into_place(&mut staging, &path)?;
+        let released = staging.released;
         let linked = inode(&path)?;
-        let left_behind = staging.exists();
+        let left_behind = staging.path().exists();
+        drop(staging);
         let store = Store::open(&path, &sources, &resolved)?;
         let found = store.get(&pointer("slack:C0EXAMPLE01/1")?)?;
         drop(store);
         remove_scratch(&root)?;
 
         assert!(moved, "the replay was copied instead of linked");
+        assert!(
+            released,
+            "the link removed the staging name and kept the guard"
+        );
         assert!(
             !log,
             "a closed replay leaves no write-ahead log or shared-memory file beside it"
@@ -2847,7 +2853,7 @@ mod tests {
         let root = scratch("link-race")?;
         let sources = root.join("sources.json");
         let resolved = root.join("resolved");
-        let staging = Staging::new(root.join("store.rebuilding-0-0"));
+        let mut staging = Staging::new(root.join("store.rebuilding-0-0"));
         let path = root.join("store.sqlite3");
         closed_replay(staging.path(), &sources, &resolved)?;
         let other = Store::open(&path, &sources, &resolved)?;
@@ -2858,7 +2864,8 @@ mod tests {
         )?;
         let existing = inode(&path)?;
 
-        let moved = move_into_place(staging.path(), &path)?;
+        let moved = move_into_place(&mut staging, &path)?;
+        let released = staging.released;
         let copied = inode(&path)?;
         let replayed = other.get(&pointer("slack:C0EXAMPLE01/1")?)?;
         let overwritten = other.get(&pointer("slack:C0EXAMPLE01/2")?)?;
@@ -2869,6 +2876,10 @@ mod tests {
         remove_scratch(&root)?;
 
         assert!(!moved, "the replay was linked over a store that exists");
+        assert!(
+            !released,
+            "the copy released the guard of a staging name that still exists"
+        );
         assert_eq!(
             copied, existing,
             "the replay replaced a store another process made instead of copying into it"
