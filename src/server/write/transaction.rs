@@ -818,7 +818,7 @@ fn sent_again_changes(edits: &[Edit<'_>], held: &[Option<Vec<u8>>]) -> Vec<Recor
 }
 
 /// What a record's change evidence names in `kept` when a resend found it already written.
-const SENT_AGAIN: &str = "sent-again";
+pub(super) const SENT_AGAIN: &str = "sent-again";
 
 /// The message of the commit that publishes a write. Its subject names the one record it
 /// changes, or how many records a batch puts, which the body lists; the session is the last
