@@ -207,7 +207,8 @@ pub enum Command {
     },
     /// Resolve citation pointers from the local store. Exits 1 when a pointer is invalid,
     /// names no configured source, names no message without --thread, or its source fails to
-    /// resolve it.
+    /// resolve it; a --thread of a thread the store holds whose messages the eligibility rule
+    /// drops all exits 0 even then, and gives the source's failure as `live_error`.
     Resolve {
         #[arg(long)]
         thread: bool,

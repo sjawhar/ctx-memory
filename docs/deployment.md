@@ -236,9 +236,11 @@ thread-trial.sh --tree-remote <url> --data <data-dir> --threads <pointers.txt> \
 Each input file has one pointer or record path per line, except the settling map, whose lines
 each contain a record path, a tab and a settling pointer. A record may have multiple pointers.
 The map's record paths must match the C3 file when both are given. The optional records file
-and settling map add their threads to the replay. A thread with no stored message the eligibility
-rule keeps (`ctx thread --json`'s `stored_messages` is 0), such as a commit's, is replayed by no
-run: the trial prints `thread-trial: thread <key> has no eligible messages; not replayed`.
+and settling map add their threads to the replay. No run replays a thread with no stored message
+the eligibility rule keeps (`ctx thread --json`'s `stored_messages` is 0). For a thread whose stored
+messages the rule drops all (`dropped_messages` is not 0), such as a commit's, the trial prints
+`thread-trial: thread <key> has no eligible messages; not replayed`; for a thread the share holds
+no message of, `thread-trial: thread <key> has no stored message in the share; not replayed`.
 The optional C3 file selects the records for the windows-mode negative control. It runs first;
 the S1 release must have `bin/ctx`, `runner/` and
 `skills/` under `--windows-root` (default `/opt/ctx-memory-s1`) and its root-owned omp

@@ -256,7 +256,7 @@ pub fn open(spec: &SourceConfig, scheme: &str) -> Result<Box<dyn Source>> {
 /// The operations a built-in source declares in its hello, by kind: the same declaration its
 /// fetch and its resolve send. `None` for any other kind, whose source declares its own.
 #[must_use]
-pub fn builtin_ops(kind: &str) -> Option<&'static [Op]> {
+pub(crate) fn builtin_ops(kind: &str) -> Option<&'static [Op]> {
     match kind {
         "slack" => Some(slack::OPS),
         "gmail" => Some(gmail::OPS),

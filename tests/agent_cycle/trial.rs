@@ -293,6 +293,7 @@ mod driver {
             .env_remove("CTX_IMPERSONATE_SA")
             .env_remove("TEST_BUILD_SECONDS")
             .env_remove("TEST_UMASK");
+            crate::support::without_google_credential(&mut cmd);
             if control {
                 cmd.arg("--c3-records").arg(self.root.join("records.txt"));
             }
@@ -396,7 +397,6 @@ resolve)
   *C0EXAMPLE03*) jq -nc '{data:{results:[{text:"Later",records:[{pointer:"echo:C0EXAMPLE03/later",ts:"2026-11-27T04:00:00Z"}]}]}}'; exit 0 ;;
  esac
  exec env -u CTX_SERVER -u CTX_SERVER_AUDIENCE -u CTX_MEMORY -u CTX_MEMORY_REMOTE \
-  -u CTX_SECRET_GOOGLE -u CTX_CREDENTIAL_GOOGLE -u CTX_CREDENTIAL_GOOGLE_FILE \
   CTX_DATA_DIR="$TEST_ROOT/resolve-data" CTX_STATE_DIR="$TEST_ROOT/resolve-state" \
   CTX_GITHUB_API=http://127.0.0.1:9 \
   "$TEST_CTX_BIN" --memory "$TEST_ROOT/resolve-tree" resolve "$@" ;;

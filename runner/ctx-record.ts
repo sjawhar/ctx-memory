@@ -629,8 +629,9 @@ export default function (pi: ExtensionAPI) {
 			"Read the messages that pointers name: `ctx --json resolve [--thread] [--newest <n>] -- " +
 			"<pointer>…`. With thread, the messages of each pointer's thread the eligibility rule keeps; " +
 			"with newest too, only its newest messages, and omitted_messages counts the rest. A thread " +
-			"whose stored messages the rule drops all answers with none, and dropped_messages counts them; " +
-			"live_error beside it says why a live read of that thread failed, and the answer still stands. " +
+			"with no message but dropped_messages means the store holds that many messages of it and the " +
+			"rule keeps none; live_error beside it means the live read of the thread failed too, so its " +
+			"source may hold messages the store has not fetched yet. " +
 			"It returns ctx's JSON answer whole. An " +
 			`answer over ${READ_LIMIT_BYTES} bytes to one pointer without thread comes back in parts: ` +
 			"each part is JSON, {pointer, sha256, part, parts, minutes_left, stop_at_minutes, text}, and the " +

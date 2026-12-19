@@ -452,13 +452,13 @@ fn a_mail_thread_the_rule_drops_all_is_asked_of_gmail_and_answered_from_the_stor
     );
     assert!(!asked_mail.exists(), "ctx thread asked the Gmail source");
 
-    let asked = fixture
-        .ctx_command()
-        .args(["--json", "resolve", "--thread", MAIL_THREAD])
-        .env_remove("CTX_SECRET_GOOGLE")
-        .env_remove("CTX_CREDENTIAL_GOOGLE")
-        .env_remove("CTX_CREDENTIAL_GOOGLE_FILE")
-        .output()?;
+    let resolve_thread = |arguments: &[&str]| {
+        support::without_google_credential(&mut fixture.ctx_command())
+            .args(arguments)
+            .args(["resolve", "--thread", MAIL_THREAD])
+            .output()
+    };
+    let asked = resolve_thread(&["--json"])?;
     assert_eq!(asked.status.code(), Some(0), "{asked:?}");
     let mut result = data_of(&asked)?
         .pointer("/results/0")
@@ -479,13 +479,7 @@ fn a_mail_thread_the_rule_drops_all_is_asked_of_gmail_and_answered_from_the_stor
         json!({"input": MAIL_THREAD, "pointer": MAIL_THREAD, "text": null, "records": [],
             "error": null, "dropped_messages": 2})
     );
-    let printed = fixture
-        .ctx_command()
-        .args(["resolve", "--thread", MAIL_THREAD])
-        .env_remove("CTX_SECRET_GOOGLE")
-        .env_remove("CTX_CREDENTIAL_GOOGLE")
-        .env_remove("CTX_CREDENTIAL_GOOGLE_FILE")
-        .output()?;
+    let printed = resolve_thread(&[])?;
     assert!(printed.status.success(), "{printed:?}");
     let printed = String::from_utf8(printed.stdout)?;
     assert!(

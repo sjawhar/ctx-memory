@@ -648,6 +648,42 @@ fn thread_trial_replays_no_thread_without_an_eligible_message() -> Result<()> {
     Ok(())
 }
 
+/// A thread the share holds no message of is no thread whose messages the rule drops: no run
+/// replays it, and the trial names it as such, `thread-trial: thread <key> has no stored message in
+/// the share; not replayed`, not as one with no eligible messages. Control: the cited commit's
+/// thread, whose stored message the rule drops, is still named as one with no eligible messages.
+#[test]
+fn thread_trial_names_a_thread_the_share_does_not_hold_apart_from_one_the_rule_drops() -> Result<()>
+{
+    let trial = Trial::new()?;
+    trial.cite_a_commit()?;
+    let unheld = "echo:C0EXAMPLE02/unheld";
+    std::fs::write(
+        trial.root.join("threads.txt"),
+        format!("echo:C0EXAMPLE01/reply\necho:C0EXAMPLE02/reply\n{COMMIT}\n{unheld}\n"),
+    )?;
+    let out = trial.run()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "the trial failed: {stdout}{stderr}");
+    let replayed = std::fs::read_to_string(trial.root.join("replayed"))?;
+    ensure!(!replayed.contains(unheld), "{replayed}");
+    for line in [
+        format!("thread-trial: thread {unheld} has no stored message in the share; not replayed\n"),
+        format!("thread-trial: thread {COMMIT} has no eligible messages; not replayed\n"),
+    ] {
+        ensure!(
+            stdout.matches(&line).count() == 1,
+            "not one line {line:?}: {stdout}"
+        );
+    }
+    ensure!(
+        !stdout.contains(&format!("thread {unheld} has no eligible messages")),
+        "{stdout}"
+    );
+    Ok(())
+}
+
 /// At no moment does the trial hold two stores of the whole share: the servers before and after
 /// the reset to the base commit index the share once between them, and the record threads the
 /// last step compares come from a server, not from a third index. The count is read after every

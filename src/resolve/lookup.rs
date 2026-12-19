@@ -104,10 +104,7 @@ fn default_verbatim(source: Option<&SourceConfig>, scheme: &str) -> bool {
 }
 
 fn is_builtin_source(source: &SourceConfig) -> bool {
-    matches!(
-        source.kind.as_str(),
-        "slack" | "gmail" | "drive" | "calendar" | "github" | "matrix"
-    )
+    source::builtin_ops(&source.kind).is_some()
 }
 
 /// Whether `source` may answer a pointer live: a built-in source when its hello declares
@@ -214,23 +211,22 @@ pub(super) fn resolve_with_live(
             live_error: None,
         });
     };
-    let stored = dropped_messages.is_some();
-    let outcome = match live_outcome(context, source, pointer, schemes, stored)? {
-        Ok(outcome) => outcome,
+    let outcome = resolve_from_source(context, source, &pointer.scheme, pointer, schemes)?;
+    if let Some(error) = outcome.error.as_deref() {
         // A thread the store holds, whose messages the rule drops all, answers from the store
         // when the live read fails: that read was an extra one of a thread the store answers.
-        Err(error) => {
-            return Ok(ResolvedText {
-                text: None,
-                records: Vec::new(),
-                verbatim: source_verbatim.unwrap_or(default_verbatim),
-                source_error: (!stored).then(|| error.clone()),
-                omitted_messages: None,
-                dropped_messages,
-                live_error: stored.then_some(error),
-            });
-        }
-    };
+        let error = format!("source {} resolve failed: {error}", source.id);
+        let stored = dropped_messages.is_some();
+        return Ok(ResolvedText {
+            text: None,
+            records: Vec::new(),
+            verbatim: source_verbatim.unwrap_or(default_verbatim),
+            source_error: (!stored).then(|| error.clone()),
+            omitted_messages: None,
+            dropped_messages,
+            live_error: stored.then_some(error),
+        });
+    }
     let verbatim = outcome.verbatim.unwrap_or(default_verbatim);
     // A read keeps its evidence on this machine: the shared data directory has one writer, the
     // fetch job, and a rebuild of this machine's index replays what is kept here.
@@ -250,27 +246,6 @@ pub(super) fn resolve_with_live(
         dropped_messages,
         live_error: None,
     })
-}
-
-/// The source's live answer for `pointer`, or why it failed, as `source <id> resolve failed: …`.
-/// A source that cannot start is such a failure when `tolerated`, and an error otherwise.
-fn live_outcome(
-    context: &Context,
-    source: &SourceConfig,
-    pointer: &Pointer,
-    schemes: &Schemes,
-    tolerated: bool,
-) -> Result<std::result::Result<crate::source::SourceOutcome, String>> {
-    let failed =
-        |error: &dyn std::fmt::Display| format!("source {} resolve failed: {error}", source.id);
-    match resolve_from_source(context, source, &pointer.scheme, pointer, schemes) {
-        Ok(outcome) => Ok(match outcome.error.as_deref() {
-            Some(error) => Err(failed(&error)),
-            None => Ok(outcome),
-        }),
-        Err(error) if tolerated => Ok(Err(failed(&format!("{error:#}")))),
-        Err(error) => Err(error),
-    }
 }
 
 fn resolve_from_source(
