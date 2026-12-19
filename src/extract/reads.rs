@@ -54,9 +54,11 @@ impl Rules {
     /// Returns an error when the server cannot answer, the answer lacks the rules page, or a
     /// schema of the tree does not compile.
     pub fn read(client: &Client) -> Result<Self> {
-        let answer: RulesAnswer =
-            serde_json::from_value(command_data(client, &["--json", "rules"])?)
-                .context("reading the rules answer")?;
+        let answer: RulesAnswer = Failure::decode(
+            command_data(client, &["--json", "rules"])?,
+            None,
+            "the rules answer",
+        )?;
         let (ingest_notes, invalid_notes) = match answer.ingest_notes {
             None => (None, None),
             Some(path) => {
@@ -146,8 +148,7 @@ pub fn read_page(client: &Client, path: &str) -> Result<Page> {
             shown: None,
         });
     }
-    let shown: Shown = serde_json::from_value(data_of(&argv, &captured, printed)?)
-        .with_context(|| format!("reading {path}"))?;
+    let shown: Shown = Failure::decode(data_of(&argv, &captured, printed)?, None, path)?;
     Ok(Page {
         path: path.to_owned(),
         shown: Some(shown),
@@ -175,11 +176,5 @@ pub fn read_unit(
     let (captured, printed) = run_json(client, &argv)?;
     write!(sink.err, "{}", captured.stderr)?;
     let data = data_of(&argv, &captured, printed).context("the server built no unit")?;
-    serde_json::from_value(data).map_err(|error| {
-        Failure::error(
-            Cause::Malformed,
-            None,
-            format!("reading the thread's unit: {error}"),
-        )
-    })
+    Failure::decode(data, None, "the thread's unit")
 }

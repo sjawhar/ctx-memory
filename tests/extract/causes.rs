@@ -11,20 +11,21 @@ use super::{extract_lines, World};
 const SERVER_WORDS: &str = "the record says the launch moves to the secret date";
 
 /// The thread each cause comes from, and the held line's cause.
-const THREADS: [(&str, &str); 6] = [
+const THREADS: [(&str, &str); 7] = [
     ("slack:C0EXAMPLE01/1792000001.000100", "refused (400)"),
     ("slack:C0EXAMPLE01/1792000002.000100", "malformed (200)"),
     ("slack:C0EXAMPLE01/1792000003.000100", "refused (exit 2)"),
     ("slack:C0EXAMPLE01/1792000004.000100", "timeout"),
     ("slack:C0EXAMPLE01/1792000005.000100", "unavailable (503)"),
     ("slack:C0EXAMPLE01/1792000006.000100", "refused (413)"),
+    ("slack:C0EXAMPLE01/1792000007.000100", "malformed (200)"),
 ];
 
 /// A stand-in server of protocol 6: every answer names its protocol, `ctx rules` answers with
 /// `rules`, the rules answer's `data`, and each thread's unit read is answered as its cause
 /// needs: `400` with an error, `200` with HTML, a command that exits `2` printing an error, an
-/// answer held past the client's timeout, `503` from a gateway, and `413` in text, as axum
-/// refuses a body over its limit.
+/// answer held past the client's timeout, `503` from a gateway, `413` in text, as axum refuses a
+/// body over its limit, and JSON that is no command's answer.
 fn stand_in(rules: Value) -> Result<String> {
     let address = fake_http::serve("the stand-in ctx server", move |request, body| {
         let protocol = |response: Response| response.header("X-Ctx-Protocol", "6");
@@ -75,6 +76,7 @@ fn stand_in(rules: Value) -> Result<String> {
                     headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
                     body: format!("length limit exceeded: {SERVER_WORDS}").into_bytes(),
                 },
+                Some(6) => Response::json(200, r#"{"nope": 1}"#),
                 _ => Response::json(503, error),
             },
         ))
@@ -84,11 +86,12 @@ fn stand_in(rules: Value) -> Result<String> {
 
 /// Each thread whose unit the server fails is held with its cause: a refusal by status or by
 /// the command's exit, a success that is not JSON, no answer within the client's timeout, a
-/// gateway's answer past the resend budget, and an error answered in text, which is read by its
-/// status, not as malformed. The run goes on to every key, and no held line carries the
-/// server's words. Controls: a build that names no cause prints the bare "the server built no
-/// unit for it"; one that reads every answer that is not JSON as malformed prints
-/// `malformed (413)`.
+/// gateway's answer past the resend budget, an error answered in text, which is read by its
+/// status, not as malformed, and a command answer of another shape, which is malformed. The run
+/// goes on to every key, and no held line carries the server's words. Controls: a build that
+/// names no cause prints the bare "the server built no unit for it"; one that reads every
+/// answer that is not JSON as malformed prints `malformed (413)`; one that decodes a command's
+/// answer with no cause prints `unknown`.
 #[test]
 fn a_held_line_names_the_cause_the_server_failed_the_thread_with() -> Result<()> {
     let world = World::new("extract-causes")?;

@@ -414,14 +414,18 @@ impl Client {
     ///
     /// Returns an error when the server cannot be reached or refuses the command.
     pub fn command(&self, argv: &[String], drafts: &[Draft]) -> Result<Captured> {
-        let value = self.post(
+        let (status, value) = self.post(
             COMMAND_ROUTE,
             &CommandRequest {
                 argv: argv.to_vec(),
                 drafts: drafts.to_vec(),
             },
         )?;
-        serde_json::from_value(value).context("decoding the server's answer")
+        Failure::decode(
+            value,
+            Some(Status::Http(status.as_u16())),
+            "the server's answer",
+        )
     }
 
     /// Writes one record through the server. With `expect_sha256`, the hash of the record the
@@ -648,8 +652,11 @@ impl Client {
         if !status.is_success() {
             return Err(Failure::answered(status, error_text(status, &value)));
         }
-        let answer: MarkerResponse = serde_json::from_value(value)
-            .context("decoding the marker the server answered with")?;
+        let answer: MarkerResponse = Failure::decode(
+            value,
+            Some(Status::Http(status.as_u16())),
+            "the marker the server answered with",
+        )?;
         Ok(answer.marker)
     }
 
@@ -672,8 +679,11 @@ impl Client {
         if !status.is_success() {
             return Err(Failure::answered(status, error_text(status, &value)));
         }
-        let answer: PageResponse = serde_json::from_value(value)
-            .context("decoding the page record the server answered with")?;
+        let answer: PageResponse = Failure::decode(
+            value,
+            Some(Status::Http(status.as_u16())),
+            "the page record the server answered with",
+        )?;
         Ok(answer.page)
     }
 
@@ -719,16 +729,15 @@ impl Client {
         let text = response
             .text()
             .with_context(|| format!("reading the answer to {path} ({status})"))?;
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
-            bail!(
-                "the server answered {status} to {path}, not in JSON: {}",
-                body_start(&text)
-            );
-        };
+        let value = answer_body(&path, status, &text)?;
         if !status.is_success() {
             return Err(Failure::answered(status, error_text(status, &value)));
         }
-        serde_json::from_value(value).context("decoding the context the server answered with")
+        Failure::decode(
+            value,
+            Some(Status::Http(status.as_u16())),
+            "the context the server answered with",
+        )
     }
 
     /// Sends one write and reads its answer as a write's: a commit, a refusal, or a stale record.
@@ -759,13 +768,13 @@ impl Client {
         Ok(Written::Committed(committed))
     }
 
-    fn post(&self, path: &str, body: &impl Serialize) -> Result<Value> {
+    fn post(&self, path: &str, body: &impl Serialize) -> Result<(reqwest::StatusCode, Value)> {
         // `/v1/command` carries reads only, so one sent twice changes nothing.
         let (status, value, _) = self.answer_again(path, body)?;
         if !status.is_success() {
             return Err(Failure::answered(status, error_text(status, &value)));
         }
-        Ok(value)
+        Ok((status, value))
     }
 
     /// Sends a write that is not safe to send again ([`Resend::Never`]) and reads the answer,

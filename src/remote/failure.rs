@@ -90,6 +90,26 @@ impl Failure {
         }
     }
 
+    /// `value` read as `T`, or a malformed failure naming `what` and `status` when it has
+    /// another shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns the malformed failure.
+    pub fn decode<T: serde::de::DeserializeOwned>(
+        value: serde_json::Value,
+        status: Option<Status>,
+        what: &str,
+    ) -> anyhow::Result<T> {
+        serde_json::from_value(value).map_err(|error| {
+            Self::error(
+                Cause::Malformed,
+                status,
+                format!("decoding {what}: {error}"),
+            )
+        })
+    }
+
     /// The cause and status as a log line names them: `refused (400)`, `refused (exit 2)`,
     /// `timeout`.
     #[must_use]
