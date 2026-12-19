@@ -1,9 +1,10 @@
 //! A meeting record's `notes_stored`: whether the store holds its own notes or transcript among
-//! what it cites (design 2.9). With a Calendar event, notes count when their title's time, read
-//! in its zone, and a transcript when its start, matches the event: inside its span or within
-//! 60 minutes of its start. With no event, notes count when the record's date is the title's day
-//! as written or its UTC day, and a transcript when it is its start's day in `[meetings] zone`
-//! or in UTC. Notes in a zone that cannot be read keep the written day only.
+//! the threads it cites (design 2.9), by `ctx settle`'s test. With a Calendar event, notes count
+//! when their title's time, read in its zone, and a transcript when its start, matches the event:
+//! inside its span or within 60 minutes of its start. With no event, notes count when the
+//! record's date is the title's day as written or its UTC day, and a transcript when it is its
+//! start's day in `[meetings] zone` or in UTC. Notes in a zone that cannot be read keep the
+//! written day only.
 
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};

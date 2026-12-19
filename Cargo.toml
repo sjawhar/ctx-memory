@@ -40,7 +40,6 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "signal", "t
 toml = "0.8"
 unicode-general-category = "1"
 unicode-normalization = "0.1"
-chrono-tz = "0.10"
 
 [dev-dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }

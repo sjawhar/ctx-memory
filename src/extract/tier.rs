@@ -11,7 +11,7 @@
 
 use super::config::Config;
 use crate::eligibility::AuthorKind;
-use crate::unit::joins;
+use crate::thread::notes_title;
 
 /// What a quote's tier is read from: the facts the unit gives of its message.
 #[derive(Clone, Copy, Debug)]
@@ -67,7 +67,7 @@ pub fn generated(facts: &Facts<'_>, config: &Config) -> bool {
         || (facts.kind == Some("drive")
             && facts
                 .title
-                .is_some_and(|title| matches!(crate::thread::notes_title(title), Ok(Some(_)))))
+                .is_some_and(|title| matches!(notes_title(title), Ok(Some(_)))))
 }
 
 /// The tier of a quote of the message `facts` describes.

@@ -10,7 +10,7 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::{anyhow, Context as _, Result};
 
 /// The file's name at the tree root.
 pub const EXTRACT_FILE: &str = "extract.toml";
