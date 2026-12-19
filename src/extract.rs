@@ -46,7 +46,7 @@ use crate::config::UserConfig;
 use crate::ledger;
 use crate::output::{Outcome, Sink};
 use crate::protocol::{RecordFile, Refused, ThreadStamp, LEDGER_SINCE};
-use crate::remote::{self, Client, Stamped};
+use crate::remote::{self, failure, Client, Stamped};
 use crate::schema::today_utc;
 use crate::unit::Unit;
 
@@ -270,9 +270,25 @@ fn again(paths: &str) -> String {
     format!("{paths} changed again since the unit was built a second time")
 }
 
-/// Why a thread is held when a page could not be read.
-fn unread(path: &str) -> String {
-    format!("reading {path} from the server failed")
+/// The container page at `path` and `index.md`, as the server's tree holds them now, or why a
+/// thread is held when either cannot be read, with the cause.
+fn pages(client: &Client, path: &str) -> Result<(Page, Page), String> {
+    read_page(client, path)
+        .and_then(|page| Ok((page, read_page(client, "index.md")?)))
+        .map_err(|error| {
+            format!(
+                "reading {path} or index.md from the server failed: {}",
+                failure::named(&error)
+            )
+        })
+}
+
+/// Why a thread is held when the record at `path` could not be read, with the cause.
+fn unread(path: &str, error: &anyhow::Error) -> String {
+    format!(
+        "reading {path} from the server failed: {}",
+        failure::named(error)
+    )
 }
 
 impl Extraction<'_> {
@@ -344,9 +360,15 @@ impl Extraction<'_> {
         };
         for build in 0..2 {
             let args = self.arguments;
-            let Ok(unit) = read_unit(self.client, thread.key, args.max_tokens, args.replay, sink)
-            else {
-                return Ok(Ending::Held("the server built no unit for it".to_owned()));
+            let unit = match read_unit(self.client, thread.key, args.max_tokens, args.replay, sink)
+            {
+                Ok(unit) => unit,
+                Err(error) => {
+                    return Ok(Ending::Held(format!(
+                        "the server built no unit for it: {}",
+                        failure::named(&error)
+                    )))
+                }
             };
             let dropped: Vec<(&str, &str)> = unit
                 .messages
@@ -372,11 +394,9 @@ impl Extraction<'_> {
                 .format("%Y-%m")
                 .to_string();
             let (page_path, page_title) = links::container_page(thread.key, &month);
-            let (Ok(page), Ok(index)) = (
-                read_page(self.client, &page_path),
-                read_page(self.client, "index.md"),
-            ) else {
-                return Ok(Ending::Held(unread(&format!("{page_path} or index.md"))));
+            let (page, index) = match pages(self.client, &page_path) {
+                Ok(pages) => pages,
+                Err(why) => return Ok(Ending::Held(why)),
             };
             let links = Links {
                 page,
@@ -455,7 +475,10 @@ impl Extraction<'_> {
             Ok(Stamped::Stale(_)) => {
                 Ending::Held("the server answered the filtered stamp as stale".to_owned())
             }
-            Err(_) => Ending::Held("sending the filtered stamp to the server failed".to_owned()),
+            Err(error) => Ending::Held(format!(
+                "sending the filtered stamp to the server failed: {}",
+                failure::named(&error)
+            )),
         };
         Ok(Some(ending))
     }
@@ -497,14 +520,9 @@ impl Extraction<'_> {
                         .iter()
                         .all(|path| *path == links.page.path || *path == links.index.path) =>
                 {
-                    let (Ok(page), Ok(index)) = (
-                        read_page(self.client, &links.page.path),
-                        read_page(self.client, &links.index.path),
-                    ) else {
-                        return Sent::Ended(Ending::Held(unread(&format!(
-                            "{} or index.md",
-                            links.page.path
-                        ))));
+                    let (page, index) = match pages(self.client, &links.page.path) {
+                        Ok(pages) => pages,
+                        Err(why) => return Sent::Ended(Ending::Held(why)),
                     };
                     links.page = page;
                     links.index = index;
@@ -513,10 +531,11 @@ impl Extraction<'_> {
                 Ok(Stamped::Refused(refused)) => {
                     return Sent::Ended(Ending::Held(refusal(&refused)))
                 }
-                Err(_) => {
-                    return Sent::Ended(Ending::Held(
-                        "sending the change to the server failed".to_owned(),
-                    ))
+                Err(error) => {
+                    return Sent::Ended(Ending::Held(format!(
+                        "sending the change to the server failed: {}",
+                        failure::named(&error)
+                    )))
                 }
             }
         }
@@ -695,8 +714,8 @@ impl Extraction<'_> {
         };
         let mut taken = Vec::new();
         for file in &plan.new {
-            let page =
-                read_page(self.client, &file.path).map_err(|_| Stop::Held(unread(&file.path)))?;
+            let page = read_page(self.client, &file.path)
+                .map_err(|error| Stop::Held(unread(&file.path, &error)))?;
             if page.text.is_some() {
                 taken.push(Reason::new(
                     "path-taken",
@@ -716,8 +735,8 @@ impl Extraction<'_> {
             if texts.contains_key(&edit.path) {
                 continue;
             }
-            let page =
-                read_page(self.client, &edit.path).map_err(|_| Stop::Held(unread(&edit.path)))?;
+            let page = read_page(self.client, &edit.path)
+                .map_err(|error| Stop::Held(unread(&edit.path, &error)))?;
             match page.text {
                 Some(text) if render::is_read(&text, &edit.sha256) => {
                     texts.insert(edit.path.clone(), text);

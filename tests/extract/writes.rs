@@ -295,12 +295,12 @@ fn a_new_path_still_taken_on_the_second_answer_holds_the_thread() -> Result<()> 
 /// change route's `Bytes` body takes axum's default (`DEFAULT_LIMIT` in axum-core 0.5.6).
 const BODY_LIMIT: usize = 2_097_152;
 
-/// A server error on the change's send holds that thread with its held line, and the run goes
-/// on to its next key, which is written. Here the promise's commitment renders a change over
-/// the server's body limit, so the server takes none of it. The hold is asserted, not a status:
-/// the server may answer `413` or close the connection while the body is still being sent,
-/// which the client sends again and then gives up on. Control: a build that ends the run on the
-/// error prints no held line and never writes the next key.
+/// A server error on the change's send holds that thread with its held line, which names the
+/// cause, and the run goes on to its next key, which is written. Here the promise's commitment
+/// renders a change over the server's body limit, so the server takes none of it. Which cause
+/// is not asserted: the server may answer `413` or close the connection while the body is still
+/// being sent, which the client sends again and then gives up on. Control: a build that ends
+/// the run on the error prints no held line and never writes the next key.
 #[test]
 fn a_server_error_on_the_send_holds_that_thread_and_the_run_goes_on() -> Result<()> {
     let mut world = World::new("extract-send-error")?;
@@ -335,11 +335,19 @@ fn a_server_error_on_the_send_holds_that_thread_and_the_run_goes_on() -> Result<
     let output = world.extract(&["--session", "test-run", PROMISE, ROOT_Q])?;
     assert_eq!(output.exit_code, 1, "{output:?}");
     assert_eq!(outcome(&output, PROMISE)?, "held");
+    let held = extract_lines(&output, PROMISE)
+        .into_iter()
+        .find_map(|line| {
+            line.strip_prefix(&format!(
+                "ctx extract: {PROMISE} held: sending the change to the server failed: "
+            ))
+        })
+        .with_context(|| format!("no send held line: {output:?}"))?;
     assert!(
-        extract_lines(&output, PROMISE)
+        ["refused (413)", "unavailable", "timeout"]
             .iter()
-            .any(|line| line.starts_with(&format!("ctx extract: {PROMISE} held: "))),
-        "{output:?}"
+            .any(|cause| held.starts_with(cause)),
+        "{held}"
     );
     assert_eq!(world.entry(PROMISE)?, None);
     assert!(!world.tree().join(COMMITMENT).exists());

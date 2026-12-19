@@ -5,6 +5,8 @@
 
 mod support;
 
+#[path = "extract/causes.rs"]
+mod causes;
 #[path = "extract/flow.rs"]
 mod flow;
 #[path = "extract/writes.rs"]
@@ -323,7 +325,17 @@ impl World {
     /// Runs `ctx extract` as the runner does: a remote client of the server, with the model's
     /// address, key file, model and model file.
     fn extract(&self, arguments: &[&str]) -> Result<Local> {
-        let origin = self.origin()?;
+        self.extract_at(&self.origin()?, arguments, &[])
+    }
+
+    /// Runs `ctx extract` as [`World::extract`] does, against the server at `origin`, with
+    /// `environment` added.
+    fn extract_at(
+        &self,
+        origin: &str,
+        arguments: &[&str],
+        environment: &[(&str, &str)],
+    ) -> Result<Local> {
         let model = self.model.url();
         let key = self.root.join("model-key");
         let key = key.to_str().context("the key path is UTF-8")?;
@@ -331,18 +343,15 @@ impl World {
         let models = models.to_str().context("the model file path is UTF-8")?;
         let mut argv = vec!["extract"];
         argv.extend_from_slice(arguments);
-        ctx_remote(
-            &self.root,
-            &[
-                ("CTX_SERVER", &origin),
-                ("CTX_MODEL_BASE_URL", &model),
-                ("CTX_MODEL", MODEL),
-                ("CTX_MODELS_FILE", models),
-                ("CTX_MODEL_KEY_FILE", key),
-            ],
-            &argv,
-            None,
-        )
+        let mut all = vec![
+            ("CTX_SERVER", origin),
+            ("CTX_MODEL_BASE_URL", model.as_str()),
+            ("CTX_MODEL", MODEL),
+            ("CTX_MODELS_FILE", models),
+            ("CTX_MODEL_KEY_FILE", key),
+        ];
+        all.extend_from_slice(environment);
+        ctx_remote(&self.root, &all, &argv, None)
     }
 
     /// The thread's ledger entry, as the server wrote it.

@@ -1,0 +1,114 @@
+//! A thread the server fails is held, and its held line names why by a fixed cause and the
+//! status of the server's last answer: never the server's own words, which may quote a record.
+
+use anyhow::{Context as _, Result};
+use serde_json::{json, Value};
+
+use super::support::fake_http::{self, Response};
+use super::{extract_lines, World};
+
+/// Words the stand-in server puts in each of its error answers, which no held line may carry.
+const SERVER_WORDS: &str = "the record says the launch moves to the secret date";
+
+/// The thread each cause comes from, and the held line's cause.
+const THREADS: [(&str, &str); 5] = [
+    ("slack:C0EXAMPLE01/1792000001.000100", "refused (400)"),
+    ("slack:C0EXAMPLE01/1792000002.000100", "malformed (200)"),
+    ("slack:C0EXAMPLE01/1792000003.000100", "refused (exit 2)"),
+    ("slack:C0EXAMPLE01/1792000004.000100", "timeout"),
+    ("slack:C0EXAMPLE01/1792000005.000100", "unavailable (503)"),
+];
+
+/// A stand-in server of protocol 6: every answer names its protocol, `ctx rules` answers a
+/// rules page, and each thread's unit read is answered as its cause needs: `400` with an error,
+/// `200` with HTML, a command that exits `2` printing an error, an answer held past the client's
+/// timeout, and `503` from a gateway.
+fn stand_in() -> Result<String> {
+    let address = fake_http::serve("the stand-in ctx server", move |request, body| {
+        let protocol = |response: Response| response.header("X-Ctx-Protocol", "6");
+        if request.path != "/v1/command" {
+            return Ok(protocol(Response::json(200, r#"{"protocol":6}"#)));
+        }
+        let asked: Value = serde_json::from_slice(body)?;
+        let argv: Vec<&str> = asked
+            .get("argv")
+            .and_then(Value::as_array)
+            .context("a command carries its argv")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let answered = |stdout: &Value, exit_code: i32| {
+            json!({"stdout": format!("{stdout}\n"), "stderr": "", "exit_code": exit_code})
+                .to_string()
+        };
+        if argv.contains(&"rules") {
+            let rules =
+                json!({"ok": true, "data": {"text": "# Rules\n", "schemas": [], "extract": null}});
+            return Ok(protocol(Response::json(200, answered(&rules, 0))));
+        }
+        let key = argv
+            .iter()
+            .skip_while(|word| **word != "--unit")
+            .nth(1)
+            .copied()
+            .unwrap_or_default();
+        let error = json!({"error": SERVER_WORDS}).to_string();
+        Ok(protocol(
+            match THREADS.iter().position(|(thread, _)| *thread == key) {
+                Some(0) => Response::json(400, error),
+                Some(1) => Response {
+                    status: 200,
+                    headers: vec![("Content-Type".to_owned(), "text/html".to_owned())],
+                    body: format!("<html>{SERVER_WORDS}</html>").into_bytes(),
+                },
+                Some(2) => Response::json(
+                    200,
+                    answered(&json!({"ok": false, "error": {"message": SERVER_WORDS}}), 2),
+                ),
+                Some(3) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    Response::json(200, answered(&json!({"ok": true, "data": null}), 0))
+                }
+                _ => Response::json(503, error),
+            },
+        ))
+    })?;
+    Ok(format!("http://{address}"))
+}
+
+/// Each thread whose unit the server fails is held with its cause: a refusal by status or by
+/// the command's exit, an answer that is not JSON, no answer within the client's timeout, and a
+/// gateway's answer past the resend budget. The run goes on to every key, and no held line
+/// carries the server's words. Control: a build that names no cause prints the bare "the server
+/// built no unit for it".
+#[test]
+fn a_held_line_names_the_cause_the_server_failed_the_thread_with() -> Result<()> {
+    let world = World::new("extract-causes")?;
+    let origin = stand_in()?;
+    let keys: Vec<&str> = THREADS.iter().map(|(key, _)| *key).collect();
+    let mut arguments = vec!["--session", "test-run"];
+    arguments.extend_from_slice(&keys);
+    let output = world.extract_at(
+        &origin,
+        &arguments,
+        &[
+            ("CTX_TEST_REQUEST_TIMEOUT_MS", "500"),
+            ("CTX_TEST_RETRY_PAUSE_MS", "100"),
+            ("CTX_TEST_RETRY_BUDGET_MS", "3000"),
+        ],
+    )?;
+    assert_eq!(output.exit_code, 1, "{output:?}");
+    for (key, cause) in THREADS {
+        let held = extract_lines(&output, key)
+            .into_iter()
+            .find(|line| line.starts_with(&format!("ctx extract: {key} held: ")))
+            .with_context(|| format!("{key} has no held line: {output:?}"))?;
+        assert_eq!(
+            held,
+            format!("ctx extract: {key} held: the server built no unit for it: {cause}"),
+            "{output:?}"
+        );
+    }
+    assert!(!output.stdout.contains(SERVER_WORDS), "{output:?}");
+    Ok(())
+}

@@ -1,7 +1,7 @@
 //! What `ctx extract` reads from the server, each through `/v1/command` as a remote `ctx`
 //! reads: the rules answer, a record as `record show` gives it, and a thread's unit.
 
-use anyhow::{anyhow, bail, Context as _, Result};
+use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -9,7 +9,7 @@ use super::links::Page;
 use crate::output::Sink;
 use crate::protocol::Captured;
 use crate::records_schema::{SchemaFile, Validators};
-use crate::remote::Client;
+use crate::remote::{Cause, Client, Failure, Status};
 use crate::tree::NO_RECORD;
 use crate::unit::Unit;
 
@@ -86,15 +86,23 @@ fn run_json(client: &Client, argv: &[&str]) -> Result<(Captured, Value)> {
     Ok((captured, printed))
 }
 
-/// The `data` of the JSON answer a read command printed, or the error it printed.
+/// The `data` of the JSON answer a read command printed, or the error it printed: refused, by
+/// its exit code, when the command failed, and malformed when it printed no data.
 fn data_of(argv: &[&str], captured: &Captured, mut printed: Value) -> Result<Value> {
     if captured.exit_code != 0 {
-        bail!("{}", command_error(&printed, &captured.stderr));
+        return Err(Failure::error(
+            Cause::Refused,
+            Some(Status::Exit(captured.exit_code)),
+            command_error(&printed, &captured.stderr),
+        ));
     }
-    printed
-        .get_mut("data")
-        .map(Value::take)
-        .ok_or_else(|| anyhow!("`ctx {}` printed no data", argv.join(" ")))
+    printed.get_mut("data").map(Value::take).ok_or_else(|| {
+        Failure::error(
+            Cause::Malformed,
+            None,
+            format!("`ctx {}` printed no data", argv.join(" ")),
+        )
+    })
 }
 
 /// The `data` of a read command's JSON answer.
@@ -163,5 +171,11 @@ pub fn read_unit(
     let (captured, printed) = run_json(client, &argv)?;
     write!(sink.err, "{}", captured.stderr)?;
     let data = data_of(&argv, &captured, printed).context("the server built no unit")?;
-    serde_json::from_value(data).context("reading the thread's unit")
+    serde_json::from_value(data).map_err(|error| {
+        Failure::error(
+            Cause::Malformed,
+            None,
+            format!("reading the thread's unit: {error}"),
+        )
+    })
 }
