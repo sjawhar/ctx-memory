@@ -113,9 +113,13 @@ fn a_capped_unit_covers_no_less_than_its_ledger_entry() -> Result<()> {
     Ok(())
 }
 
-/// A root and seven replies of about 2,000 estimated tokens each, all delivered in one window,
-/// as a backfill or a mail thread fetched at once arrives.
-fn one_window_thread(f: &Fixture) -> Result<()> {
+/// The window a fixture delivers a thread in first, and the window after it.
+const FIRST: &str = "20261102T100000Z-0000";
+const SECOND: &str = "20261103T100000Z-0000";
+
+/// A root and seven replies of about 2,000 estimated tokens each, as a backfill or a mail
+/// thread fetched at once delivers them in one window.
+fn one_window_records() -> Vec<(&'static str, Value)> {
     let body = "word ".repeat(920);
     let mut stored = vec![(
         "slack",
@@ -136,14 +140,19 @@ fn one_window_thread(f: &Fixture) -> Result<()> {
             ),
         ));
     }
-    f.window("20261102T100000Z-0000", &stored)
+    stored
+}
+
+/// The thread of [`one_window_records`], delivered in [`FIRST`].
+fn one_window_thread(f: &Fixture) -> Result<()> {
+    f.window(FIRST, &one_window_records())
 }
 
 /// In a named replay every message is new, and the cap still trims the oldest messages no
-/// record cites. With no ledger entry the unit covers the newest window it kept before the
-/// first message it trimmed, never the marker: the first trimmed message shares the root's
-/// window, so that window. Control: a replay unit over its cap that trims nothing fails, and so
-/// does one that floors at the marker, which gives 20261103.
+/// record cites. With no ledger entry the marker is the boundary: no message it trimmed is after
+/// the marker, so the unit covers the newest window it kept, and never the marker itself, which
+/// is no floor. Control: a replay unit over its cap that trims nothing fails, and so does one
+/// that floors at the marker, which gives 20261103.
 #[test]
 fn a_replay_unit_counts_every_message_new_and_still_trims_the_oldest() -> Result<()> {
     let f = Fixture::new()?;
@@ -238,10 +247,145 @@ fn a_long_context_answer_counts_inside_the_cap() -> Result<()> {
     Ok(())
 }
 
+/// A replay of a thread whose every message was delivered again after its ledger entry, so all
+/// are new by the entry, covers only the entry when the cap trims some of them: eight messages
+/// of about 2,000 tokens delivered in the 2nd and again in the 3rd, the entry at the 2nd and a
+/// cap of 9,500 omit 4 and cover the 2nd. Control: a unit that falls back to the trimmed
+/// messages' own window covers the 3rd, and with it the 4 messages no model saw.
+#[test]
+fn a_replay_delivered_again_after_its_entry_covers_only_the_entry() -> Result<()> {
+    let f = Fixture::new()?;
+    one_window_thread(&f)?;
+    f.window(SECOND, &one_window_records())?;
+    f.ledger(ROOT, FIRST)?;
+    let (unit, _) = f.unit(ROOT, &["--replay", "--max-tokens", "9500"])?;
+    assert_eq!(unit.get("omitted"), Some(&json!(4)), "{unit}");
+    assert_eq!(unit.get("covered_through"), Some(&json!(FIRST)), "{unit}");
+    Ok(())
+}
+
+/// A replay of a thread with no ledger entry, every message in one window after the marker, so
+/// all are new by the marker, covers only the marker's window when the cap trims some: the
+/// thread in the 3rd and the marker on the 2nd omit 4 and cover the 2nd. Control: a unit that
+/// falls back to the trimmed messages' own window covers the 3rd.
+#[test]
+fn a_trimmed_one_window_replay_covers_the_marker_before_it() -> Result<()> {
+    let f = Fixture::new()?;
+    f.window(FIRST, &[])?;
+    f.window(SECOND, &one_window_records())?;
+    f.marker(FIRST)?;
+    let (unit, _) = f.unit(ROOT, &["--replay", "--max-tokens", "9500"])?;
+    assert_eq!(unit.get("omitted"), Some(&json!(4)), "{unit}");
+    assert_eq!(unit.get("covered_through"), Some(&json!(FIRST)), "{unit}");
+    Ok(())
+}
+
+/// With no ledger entry and no marker there is no boundary, so a replay that trims messages of
+/// a one-window thread covers no window at all: `covered_through` is `null`, and what is done
+/// with that is the extraction's. Control: a unit that falls back to the trimmed messages' own
+/// window answers the 2nd, covering the messages it left out.
+#[test]
+fn a_trimmed_replay_with_no_entry_and_no_marker_covers_nothing() -> Result<()> {
+    let f = Fixture::new()?;
+    one_window_thread(&f)?;
+    let (unit, _) = f.unit(ROOT, &["--replay", "--max-tokens", "9500"])?;
+    assert!(
+        unit.get("omitted")
+            .and_then(Value::as_u64)
+            .is_some_and(|omitted| omitted > 0),
+        "{unit}"
+    );
+    assert_eq!(unit.get("covered_through"), Some(&Value::Null), "{unit}");
+    Ok(())
+}
+
+/// Old messages the cap trims at or before the boundary hold no coverage back: with the old
+/// messages in the 2nd, the marker on the 2nd, one new reply in the 3rd and no entry, a
+/// production read omits old messages and covers the 3rd, and so does a replay, whose trimmed
+/// messages are not after the marker. Control: a unit that holds coverage back for every
+/// trimmed message gives the 2nd for the replay.
+#[test]
+fn old_messages_trimmed_before_the_marker_hold_no_coverage_back() -> Result<()> {
+    let f = Fixture::new()?;
+    one_window_thread(&f)?;
+    f.window(
+        SECOND,
+        &[(
+            "slack",
+            with(
+                message(
+                    "slack:C0EXAMPLE01/1793000120.000100",
+                    "C0EXAMPLE01",
+                    "2026-11-01T20:00:00Z",
+                    "bo",
+                    "A new reply.",
+                ),
+                &json!({ "thread": ROOT }),
+            ),
+        )],
+    )?;
+    f.marker(FIRST)?;
+    for flags in [
+        &["--max-tokens", "9500"][..],
+        &["--replay", "--max-tokens", "9500"],
+    ] {
+        let (unit, _) = f.unit(ROOT, flags)?;
+        assert!(
+            unit.get("omitted")
+                .and_then(Value::as_u64)
+                .is_some_and(|omitted| omitted > 0),
+            "{flags:?}: {unit}"
+        );
+        assert_eq!(
+            unit.get("covered_through"),
+            Some(&json!(SECOND)),
+            "{flags:?}: {unit}"
+        );
+    }
+    Ok(())
+}
+
+/// A replay whose first message was edited into a later window than the replies it trims never
+/// covers those replies: with no entry, the marker at the 1st, the root posted in the 2nd and
+/// edited into the 3rd, and seven replies in the 2nd, a cap of 9,500 keeps the root and replies 5
+/// to 7, leaves out replies 1 to 4, and covers the 1st, the marker. Controls: a unit that falls
+/// back to the first message's window covers the 3rd, and one that falls back to the first
+/// omitted message's window covers the 2nd; both cover replies 1 to 4.
+#[test]
+fn a_replay_with_an_edited_root_never_covers_the_replies_it_trimmed() -> Result<()> {
+    let f = Fixture::new()?;
+    let marker = "20261101T100000Z-0000";
+    f.window(marker, &[])?;
+    one_window_thread(&f)?;
+    f.window(
+        SECOND,
+        &[(
+            "slack",
+            message(
+                ROOT,
+                "C0EXAMPLE01",
+                "2026-11-01T09:00:00Z",
+                "ana",
+                &format!("{}edited", "word ".repeat(920)),
+            ),
+        )],
+    )?;
+    f.marker(marker)?;
+    let (unit, _) = f.unit(ROOT, &["--replay", "--max-tokens", "9500"])?;
+    let reply = |n: usize| format!("slack:C0EXAMPLE01/17930001{n:02}.000100");
+    assert_eq!(
+        pointers(&unit)?,
+        vec![ROOT.to_owned(), reply(5), reply(6), reply(7)],
+        "{unit}"
+    );
+    assert_eq!(unit.get("covered_through"), Some(&json!(marker)), "{unit}");
+    Ok(())
+}
+
 /// A capped replay of a thread with no ledger entry covers only the windows before its first
-/// trimmed message, whatever the marker says: the root in the 2nd, a large reply trimmed in the
-/// 3rd and two replies kept in the 4th, with the marker on the 4th, cover through the 2nd.
-/// Control: a unit that floors at the marker covers the 4th, past the trimmed reply.
+/// message left out after the marker, and the marker is no floor: the root in the 2nd, the marker
+/// on the 3rd, a large reply trimmed in the 4th and two replies kept in the 5th cover through the
+/// 2nd. Control: a unit that floors at the marker covers the 3rd.
 #[test]
 fn a_trimmed_replay_with_no_entry_covers_only_before_its_first_trimmed_message() -> Result<()> {
     let f = Fixture::new()?;
@@ -256,7 +400,7 @@ fn a_trimmed_replay_with_no_entry_covers_only_before_its_first_trimmed_message()
     };
     let large = "slack:C0EXAMPLE01/1793000101.000100";
     f.window(
-        "20261102T100000Z-0000",
+        FIRST,
         &[(
             "slack",
             message(
@@ -268,12 +412,13 @@ fn a_trimmed_replay_with_no_entry_covers_only_before_its_first_trimmed_message()
             ),
         )],
     )?;
+    f.window(SECOND, &[])?;
     f.window(
-        "20261103T100000Z-0000",
+        "20261104T100000Z-0000",
         &[reply(large, "2026-11-01T10:00:00Z", &"word ".repeat(5000))],
     )?;
     f.window(
-        "20261104T100000Z-0000",
+        "20261105T100000Z-0000",
         &[
             reply(
                 "slack:C0EXAMPLE01/1793000102.000100",
@@ -287,38 +432,11 @@ fn a_trimmed_replay_with_no_entry_covers_only_before_its_first_trimmed_message()
             ),
         ],
     )?;
-    f.marker("20261104T100000Z-0000")?;
+    f.marker(SECOND)?;
     let (unit, _) = f.unit(ROOT, &["--replay", "--max-tokens", "9500"])?;
     assert!(!pointers(&unit)?.contains(&large.to_owned()), "{unit}");
     assert_eq!(unit.get("omitted"), Some(&json!(1)), "{unit}");
-    assert_eq!(
-        unit.get("covered_through"),
-        Some(&json!("20261102T100000Z-0000")),
-        "{unit}"
-    );
-    Ok(())
-}
-
-/// A replay of a thread with no ledger entry whose messages are all in one window, trimmed,
-/// covers the first message's window, which the trimmed messages share: never null, so its
-/// stamp can name a window. Control: a unit that covers only the windows before the first
-/// trimmed message answers `null`.
-#[test]
-fn a_trimmed_one_window_replay_with_no_entry_covers_the_first_messages_window() -> Result<()> {
-    let f = Fixture::new()?;
-    one_window_thread(&f)?;
-    let (unit, _) = f.unit(ROOT, &["--replay", "--max-tokens", "9500"])?;
-    assert!(
-        unit.get("omitted")
-            .and_then(Value::as_u64)
-            .is_some_and(|omitted| omitted > 0),
-        "{unit}"
-    );
-    assert_eq!(
-        unit.get("covered_through"),
-        Some(&json!("20261102T100000Z-0000")),
-        "{unit}"
-    );
+    assert_eq!(unit.get("covered_through"), Some(&json!(FIRST)), "{unit}");
     Ok(())
 }
 

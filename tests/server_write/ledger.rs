@@ -115,8 +115,9 @@ fn server_version(server: &Server, key: &str) -> Result<String> {
 /// even when the marker is past every message of the thread: with the thread's only message in
 /// the first window and the marker on the second, the unit covers the first, and an `unchanged`
 /// stamp and a `written` stamp with one put at that window are both answered 200. Control: a
-/// unit that floors at the marker covers the second window, and both stamps are refused as
-/// covering messages that do not exist.
+/// unit that floors at the marker and has no cap at the thread's newest stored window, as at
+/// `ff090f1`, covers the second window, and both stamps are refused as covering messages that do
+/// not exist. Either rule alone fixes this case; the next test separates the floor.
 #[test]
 fn a_replay_with_no_entry_covers_its_own_window_not_the_marker() -> Result<()> {
     let tree = fixture_clone("ledger-replay-floor")?;
@@ -165,6 +166,117 @@ fn a_replay_with_no_entry_covers_its_own_window_not_the_marker() -> Result<()> {
         after.and_then(|entry| entry.get("covered_through").cloned()),
         Some(json!(first))
     );
+    Ok(())
+}
+
+/// Writes the window `id` into the data directory beside `tree`, holding the echo source's
+/// `records`, as a fetch would.
+fn write_window(tree: &Path, id: &str, at: &str, records: &[Value]) -> Result<()> {
+    let dir = tree
+        .parent()
+        .context("a fixture tree has a parent")?
+        .join("data")
+        .join("windows")
+        .join(id);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("manifest.json"),
+        json!({
+            "version": 1, "window": id, "generated_at": at, "window_end": at,
+            "sources": {}, "warnings": [], "exit_status": "ok"
+        })
+        .to_string(),
+    )?;
+    let mut lines = String::new();
+    for record in records {
+        lines.push_str(&json!({ "source": "echo", "record": record }).to_string());
+        lines.push('\n');
+    }
+    std::fs::write(dir.join("records.jsonl"), lines)?;
+    std::fs::write(dir.join("rendered.md"), "# Window\n")?;
+    Ok(())
+}
+
+/// A reply of the echo thread at `ts`, with `text`.
+fn echo_reply(pointer: &str, ts: &str, text: &str) -> Value {
+    json!({
+        "pointer": pointer, "stream": "C0EXAMPLE01", "thread": THREAD, "ts": ts, "text": text,
+        "raw": null
+    })
+}
+
+/// The marker is never a floor, even where the cap at the thread's newest stored window cannot
+/// hide it: the root in the first window, a large reply the cap trims in the marker's window and
+/// a last reply between them cover the last reply's window, below the marker; and an `unchanged`
+/// stamp and a `written` stamp at that window are both answered 200. Control: a unit that floors
+/// at the marker covers the marker's window, which the thread's trimmed reply puts within the
+/// cap.
+#[test]
+fn a_trimmed_message_in_the_markers_window_does_not_lift_coverage_to_it() -> Result<()> {
+    let tree = fixture_clone("ledger-marker-window")?;
+    fetch_at(&tree, "2026-01-01T00:00:00Z", "v1")?;
+    let between = "20260101T120000Z-0000";
+    let marker = "20260102T000000Z-0000";
+    write_window(
+        &tree,
+        between,
+        "2026-01-01T12:00:00Z",
+        &[echo_reply(
+            "echo:C0EXAMPLE01/last",
+            "2026-01-01T11:00:00Z",
+            "The last reply.",
+        )],
+    )?;
+    write_window(
+        &tree,
+        marker,
+        "2026-01-02T00:00:00Z",
+        &[echo_reply(
+            "echo:C0EXAMPLE01/large",
+            "2026-01-01T05:00:00Z",
+            &"word ".repeat(5000),
+        )],
+    )?;
+    let data = tree
+        .parent()
+        .context("a fixture tree has a parent")?
+        .join("data");
+    std::fs::write(
+        data.join("marker.json"),
+        json!({
+            "version": 1, "window": marker, "advanced_at": "2026-01-02T00:00:00Z", "by": "test"
+        })
+        .to_string(),
+    )?;
+    let server = Server::start(&tree, &[])?;
+    let flags = ["--replay", "--max-tokens", "9500"];
+    let covered = unit_field(&server, THREAD, &flags, "covered_through")?;
+    let omitted = unit_field(&server, THREAD, &flags, "omitted")?;
+    let window = covered.as_str().unwrap_or_default().to_owned();
+    let unchanged = server.post_as(
+        "ada@example.com",
+        CHANGE,
+        &json!({
+            "deletes": [], "puts": [], "session": "extract-9",
+            "thread": stamp("unchanged", Some(&window), None),
+        }),
+    )?;
+    let written = server.post_as(
+        "ada@example.com",
+        CHANGE,
+        &json!({
+            "deletes": [],
+            "puts": [{"path": "decisions/a.md", "content": good_record(), "expect_sha256": "absent"}],
+            "session": "extract-9",
+            "thread": stamp("written", Some(&window), None),
+        }),
+    )?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(omitted, json!(1), "the cap trimmed no reply");
+    assert_eq!(covered, json!(between), "the replay covered {covered}");
+    assert_eq!(unchanged.status, 200, "{}", unchanged.body);
+    assert_eq!(written.status, 200, "{}", written.body);
     Ok(())
 }
 
@@ -520,6 +632,23 @@ fn a_stamp_that_cannot_be_an_entry_is_refused() -> Result<()> {
         assert_eq!(reply.status, 400, "{}", reply.body);
     }
     assert_eq!(written, None);
+    Ok(())
+}
+
+/// A tree with no context source gives every caller's unit `context: null` with
+/// `context_withheld: false`: nothing was withheld, there was nothing to give. Control: a server
+/// that reads a missing source as a caller it may not answer says `context_withheld: true`.
+#[test]
+fn a_tree_with_no_context_source_withholds_nothing() -> Result<()> {
+    let tree = fixture_clone("ledger-no-context-source")?;
+    fetch_window(&tree)?;
+    let server = Server::start(&tree, &[])?;
+    let context = unit_field(&server, THREAD, &[], "context")?;
+    let withheld = unit_field(&server, THREAD, &[], "context_withheld")?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(context, Value::Null);
+    assert_eq!(withheld, json!(false));
     Ok(())
 }
 
