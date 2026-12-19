@@ -30,12 +30,14 @@ pub const REMOTE_ENV: &str = "CTX_MEMORY_REMOTE";
 /// [`REMOTE_ENV`]. It holds the remote's URL. git never commits or shows it.
 const CLONE_MARK: &str = "ctx-memory-clone";
 
-/// How long one call to the remote — a fetch, a pull or a push — may take before git is
-/// stopped.
+/// How long one call to the remote — a fetch or a push — may take before git is asked to stop.
 ///
 /// The write lease lets another copy take over 30 seconds after the last check this copy
-/// passed, and the writer checks the lease again right before each push. A push bounded to
-/// less than that lands, if it lands at all, while this copy is still the one writer.
+/// passed, and the writer checks the lease again right before each push. A push stopped at this
+/// limit is asked to stop (SIGTERM) and killed a second later if it has not
+/// ([`crate::proc`]), so it ends within 26 seconds, and lands, if it lands at all, while this
+/// copy is still the one writer. Local work — a rebase, a fast-forward, a checkout — has no
+/// limit, as a commit has none: stopped part way it would leave the clone half changed.
 pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// How long a first clone may take. It carries the whole history, and no lease waits on it.
@@ -440,6 +442,20 @@ impl Repo {
         git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists()
     }
 
+    /// The files git could not join and left for a person to resolve, as
+    /// `git diff --name-only --diff-filter=U` names them: empty when nothing conflicts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when git cannot list them.
+    pub fn unmerged(&self) -> Result<Vec<String>> {
+        Ok(self
+            .run(&["diff", "--name-only", "--diff-filter=U"])?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
     /// Abandons a rebase git stopped part-way through, if there is one.
     ///
     /// "There was none" is not a failure, and neither is a rebase git will not abandon: the
@@ -616,19 +632,27 @@ impl Repo {
             .collect())
     }
 
-    /// Fast-forwards the current branch from `remote`, doing nothing when there is no remote.
+    /// Fast-forwards the current branch onto its upstream, doing nothing when there is no
+    /// remote: fetches, then `git merge --ff-only @{upstream}`, as `git pull --ff-only` does.
     ///
-    /// `--no-rebase` keeps a machine whose git config sets `pull.rebase` from turning this
-    /// into a rebase.
+    /// Only the fetch talks to the remote, so only the fetch is bounded ([`NETWORK_TIMEOUT`]),
+    /// as [`Repo::pull_rebase`]'s is. The fast-forward is local work: stopped part way it would
+    /// leave the working tree half checked out or a ref lock behind, and would buy nothing.
+    ///
+    /// A branch with no upstream is refused, as `git pull` refuses it. [`Repo::unpublished`]
+    /// sees a commit the remote lacks only through the upstream, so this refusal is what stops a
+    /// write from publishing a person's own commit on such a branch.
     ///
     /// # Errors
     ///
-    /// Returns an error when the pull fails or would need a merge.
+    /// Returns an error when the fetch fails, the branch has no upstream, or the fast-forward
+    /// fails or would need a merge.
     pub fn pull_ff_only(&self) -> Result<()> {
         if !self.has_remote()? {
             return Ok(());
         }
-        self.run_bounded(&["pull", "--ff-only", "--no-rebase", "--quiet"], &[])?;
+        self.fetch()?;
+        self.run(&["merge", "--ff-only", "--quiet", "@{upstream}"])?;
         Ok(())
     }
 
@@ -1012,7 +1036,13 @@ pub fn clone_when_empty(root: &Path) -> Result<()> {
     clone_into(&remote, root, credential.as_ref(), CLONE_TIMEOUT)
 }
 
-/// Clones `remote` into `root`, marks the clone as `ctx`'s own, and gives up after `timeout`.
+/// Clones `remote` into `root`, marks the clone as `ctx`'s own, and checks out its files.
+///
+/// Only the clone itself talks to the remote, so only it is bounded, by `timeout`, and it
+/// checks out nothing (`--no-checkout`). The mark is written next, and the checkout runs
+/// after it with no limit, as local work does: a checkout stopped part way leaves a clone that
+/// is marked as `ctx`'s own, which the next start puts back the way the remote has it
+/// ([`clone_when_empty`]), where an unmarked one would read as a person's tree and stop it.
 fn clone_into(
     remote: &str,
     root: &Path,
@@ -1023,6 +1053,7 @@ fn clone_into(
     command
         .arg("clone")
         .arg("--quiet")
+        .arg("--no-checkout")
         .arg(remote)
         .arg(root)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1040,6 +1071,15 @@ fn clone_into(
     }
     let mark = root.join(".git").join(CLONE_MARK);
     std::fs::write(&mark, remote).with_context(|| format!("writing {}", mark.display()))?;
+    let repo = Repo::open(root)?;
+    // An empty remote's clone has no commit to check out.
+    if repo
+        .run(&["rev-parse", "--verify", "--quiet", "HEAD"])
+        .is_ok()
+    {
+        repo.run(&["reset", "--hard", "--quiet"])
+            .with_context(|| format!("checking out the clone of {remote}"))?;
+    }
     Ok(())
 }
 
