@@ -427,6 +427,82 @@ fn a_rebase_that_cannot_reach_the_remote_is_not_a_conflict() -> Result<()> {
     Ok(())
 }
 
+/// A rebase git stopped for a reason other than a conflict is the server's trouble, not a race
+/// the caller lost. Here git cannot write the replayed commit: once the look at the remote after
+/// the refused push has fetched the newer main, the clone's object store turns read-only, so the
+/// rebase stops part way with no conflicting file. The caller gets 500, not 409, and the clone
+/// is put back.
+#[test]
+fn a_rebase_that_stops_with_no_conflicting_file_is_not_a_conflict() -> Result<()> {
+    let tree = fixture_clone("write-rebase-unwritable")?;
+    fetch_window(&tree)?;
+    merge_during_the_push(
+        &tree,
+        "decisions/merged.md",
+        "---\ntype: decision\nstatus: open\ntitle: Merged elsewhere\n---\nA person merged this.\n",
+    )?;
+    let root = tree.parent().context("the fixture has a root")?;
+    let marker = root.join("read-only");
+    install_hook(
+        &tree.join(".git"),
+        "reference-transaction",
+        &format!(
+            "#!/bin/sh\n\
+             refs=$(cat)\n\
+             [ \"$1\" = committed ] || exit 0\n\
+             case \"$refs\" in *' refs/remotes/origin/main'*) ;; *) exit 0 ;; esac\n\
+             [ -e '{marker}' ] && exit 0\n\
+             : > '{marker}'\n\
+             chmod -R a-w \"$(git rev-parse --git-dir)/objects\"\n",
+            marker = marker.display()
+        ),
+    )?;
+    let before = git(&tree, &["rev-parse", "HEAD"])?;
+
+    let server = Server::start(&tree, &["--pull-interval", "3600"])?;
+    let reply = server.post_as(
+        "ada@example.com",
+        "/v1/records/put",
+        &put_body("decisions/raced.md", &good_record(), "session-unwritable"),
+    )?;
+    drop(server);
+    let made_read_only = marker.exists();
+    let objects = tree.join(".git/objects");
+    // The fixture is removed after this, which needs the object store writable again.
+    let restored = std::process::Command::new("chmod")
+        .args(["-R", "u+w"])
+        .arg(&objects)
+        .status()?;
+    anyhow::ensure!(
+        restored.success(),
+        "making {} writable failed",
+        objects.display()
+    );
+    let after = git(&tree, &["rev-parse", "HEAD"])?;
+    let status = git(&tree, &["status", "--porcelain"])?;
+    let rebasing =
+        tree.join(".git/rebase-merge").exists() || tree.join(".git/rebase-apply").exists();
+    remove_fixture(&tree)?;
+
+    assert!(
+        made_read_only,
+        "the object store never turned read-only, so this test checks nothing"
+    );
+    assert_eq!(reply.status, 500, "unexpected body: {}", reply.body);
+    assert!(
+        reply
+            .body
+            .to_string()
+            .contains("stopped with no conflicting file"),
+        "{}",
+        reply.body
+    );
+    assert!(!rebasing, "a rebase was left in the clone");
+    assert_eq!(after, before, "the clone kept the failed write");
+    assert_eq!(status, "", "the failed write left the clone dirty");
+    Ok(())
+}
+
 /// A follow pass that cannot mint the token its pull needs has followed nothing. It used to
 /// take the failure for "this tree is not a clone" and pass in silence, so a copy that had
 /// stopped seeing merges answered every probe as if nothing were wrong.

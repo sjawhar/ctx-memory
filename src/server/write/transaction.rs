@@ -164,7 +164,9 @@ pub(super) fn apply(
             tree.replace(Context::open(&root)?);
         }
     }
-    // Nothing has been written yet, so a failed pull needs no undoing.
+    // Nothing has been written yet, so a failed pull needs no undoing: a fetch stopped at its
+    // limit is asked to stop first and removes its locks, and the fast-forward after it is never
+    // stopped part way (`Repo::pull_ff_only`).
     repo.pull_ff_only()?;
     // Where the clone stands before this write touches it. Every way out of `attempt` that is
     // not a published commit comes back here, which removes exactly what this write added.
@@ -565,12 +567,19 @@ fn attempt(
             if let Some(stale) = guard(tree)? {
                 return Ok(stale);
             }
-            // A record a person edited on GitHub and this write touch the same lines. git
-            // stopped part-way through the rebase and is waiting for a person, which no
-            // caller of this server can be: the clone goes back to where this write found
-            // it, and the caller is told it lost the race rather than that the server broke.
-            // No time limit stops a rebase part-way (`Repo::pull_rebase`), so a rebase left in
-            // progress is git's own stop, never a slow disk's.
+            // git stopped part-way through the rebase. When it names files it could not join,
+            // a record a person edited on GitHub and this write touch the same lines, and git
+            // is waiting for a person, which no caller of this server can be: the clone goes
+            // back to where this write found it, and the caller is told it lost the race. A
+            // rebase that stopped with no such file stopped for another reason, such as a
+            // repository git cannot write to, which is the server's trouble. No time limit stops
+            // a rebase part-way (`Repo::pull_rebase`), so neither is ever a slow disk's.
+            let unmerged = repo.unmerged().map_err(ApplyError::Server)?;
+            if unmerged.is_empty() {
+                return Err(ApplyError::Server(error.context(
+                    "rebasing the write onto the newer main stopped with no conflicting file",
+                )));
+            }
             let why = format!(
                 "the write was rebased onto a newer main and conflicted ({why}): {error:#}"
             );
