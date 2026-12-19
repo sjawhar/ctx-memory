@@ -604,7 +604,7 @@ pub(super) fn record_sources(
     schemes: &Schemes,
     source_pointers: Vec<Pointer>,
 ) -> Result<RecordSources> {
-    let texts = document.source_texts()?;
+    let texts = record_source_texts(document)?;
     if texts.is_empty() {
         return Ok(RecordSources {
             texts,
@@ -620,6 +620,41 @@ pub(super) fn record_sources(
     Ok(RecordSources { texts, pointers })
 }
 
+/// Every non-empty string the record writes under `source` and `sources`.
+fn record_source_texts(document: &Doc) -> Result<Vec<String>> {
+    let frontmatter = document.frontmatter_json()?;
+    let mut texts = Vec::new();
+    let Some(fields) = frontmatter.as_object() else {
+        return Ok(texts);
+    };
+    for field in ["source", "sources"] {
+        if let Some(value) = fields.get(field) {
+            collect_source_texts(value, &mut texts);
+        }
+    }
+    Ok(texts)
+}
+
+fn collect_source_texts(value: &Value, texts: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            if !text.trim().is_empty() {
+                texts.push(text.clone());
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                collect_source_texts(value, texts);
+            }
+        }
+        Value::Object(values) => {
+            for value in values.values() {
+                collect_source_texts(value, texts);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
 /// What one claim's declared provenance amounts to.
 ///
 /// A `quotes` entry is judged on the source it names alone: another entry's verbatim citation

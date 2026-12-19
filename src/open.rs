@@ -95,10 +95,11 @@ pub struct OpenItemView {
 
 /// What `ctx open --kind meeting` names of each meeting beside what every item carries: its
 /// `date`, `null` in JSON when it has none, and in `sources` the frontmatter's source strings,
-/// as written, which may be free text: each string under its `source` and its `sources` list,
-/// then the `source` of each of its `quotes`, each once. They leave out the pointers the record
-/// writes elsewhere, its body among them; `--threads` is the list of the threads it cites. A
-/// meeting still `open` or `scheduled` may cite its notes or its transcript.
+/// as written, which may be free text: its top-level `source`, the `pointer` and `source` of
+/// each entry of its `sources` list, then the `source` of each of its `quotes`, each once. They
+/// leave out the pointers the record writes elsewhere, its body among them; `--threads` is the
+/// list of the threads it cites. A meeting still `open` or `scheduled` may cite its notes or
+/// its transcript.
 #[derive(Debug, Serialize)]
 pub struct MeetingView {
     pub date: Option<NaiveDate>,
@@ -128,8 +129,8 @@ pub fn open_items_at(tree: &Tree, today: NaiveDate) -> Vec<OpenItemView> {
 ///
 /// # Errors
 ///
-/// Returns an error when a linked target's frontmatter or a listed meeting's cannot be read or
-/// `linked` is used as an owner or a person waited on without at least one linked-record filter.
+/// Returns an error when a linked target's frontmatter cannot be read or `linked` is used
+/// as an owner or a person waited on without at least one linked-record filter.
 pub fn open_items_with_filters(
     tree: &Tree,
     filter: &OpenFilter<'_>,
@@ -201,7 +202,7 @@ pub fn open_items_with_filters(
         if filter.kind == Some(OpenKind::Meeting) {
             item.meeting = Some(MeetingView {
                 date: document.front.date,
-                sources: cited_sources(document)?,
+                sources: cited_sources(document),
             });
         }
         items.push(item);
@@ -258,28 +259,34 @@ fn open_item(document: &Doc, today: NaiveDate) -> OpenItemView {
     }
 }
 
-/// The frontmatter's source strings, as written: every string under its `source` and `sources`,
-/// as the citation check reads them ([`Doc::source_texts`]), then the `source` of each of its
-/// `quotes`, each once, in the order first written.
-fn cited_sources(document: &Doc) -> Result<Vec<String>> {
-    let quoted = document
-        .front
+/// The frontmatter's source strings, as written, which may be free text: its top-level `source`
+/// (one string, or each string of a list), the `pointer` and the `source` of each entry of its
+/// `sources` list, then the `source` of each of its `quotes`, in that order, each kept where it
+/// first appears. A tier, a note or any other field of a `sources` entry is left out.
+fn cited_sources(document: &Doc) -> Vec<String> {
+    let front = &document.front;
+    let top = match front.extra.get("source") {
+        Some(Value::Array(values)) => values.as_slice(),
+        Some(value) => std::slice::from_ref(value),
+        None => &[],
+    }
+    .iter()
+    .filter_map(Value::as_str);
+    let listed = front.source_entries().iter().flat_map(|entry| {
+        ["pointer", "source"]
+            .into_iter()
+            .filter_map(|key| entry.get(key).and_then(Value::as_str))
+    });
+    let quoted = front
         .quotes
         .iter()
-        .filter_map(|entry| entry.source.clone());
-    let written: Vec<String> = document.source_texts()?.into_iter().chain(quoted).collect();
-    let first: Vec<bool> = {
-        let mut seen = HashSet::new();
-        written
-            .iter()
-            .map(|source| seen.insert(source.as_str()))
-            .collect()
-    };
-    Ok(written
-        .into_iter()
-        .zip(first)
-        .filter_map(|(source, first)| first.then_some(source))
-        .collect())
+        .filter_map(|entry| entry.source.as_deref());
+    let mut seen = HashSet::new();
+    top.chain(listed)
+        .chain(quoted)
+        .filter(|source| !source.trim().is_empty() && seen.insert(*source))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// How many days past its deadline an item is on `today`; none on the deadline itself.

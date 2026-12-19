@@ -1060,17 +1060,20 @@ fn kind_meeting_names_the_source_strings_of_its_frontmatter() -> Result<()> {
     Ok(())
 }
 
-/// `sources` names the strings of a meeting's structured `sources:` list too, after its
-/// top-level `source`, as the citation check reads them: every string written there.
+/// `sources` names the pointers of a meeting's structured `sources:` list too, after its
+/// top-level `source`: the `pointer` or `source` of each entry, and never its tier or a note
+/// written beside it, even one written as a string.
 #[test]
-fn kind_meeting_names_the_strings_of_its_sources_list() -> Result<()> {
+fn kind_meeting_names_the_pointers_of_its_sources_list() -> Result<()> {
     let root = test_root("meeting-sources-list")?;
     write(&root, "ctx.toml", "version = 1\n")?;
     write(
         &root,
         "meetings/listed.md",
         "---\ntype: meeting\nstatus: scheduled\ndate: 2026-11-06\nsource: gmail:invite-9\n\
-         sources:\n  - pointer: drive:transcript-9\n    tier: 3\n---\nThe invite and the transcript.\n",
+         sources:\n  - pointer: drive:transcript-9\n    tier: \"3\"\n\
+         \x20   note: the generated transcript\n  - source: slack:C0EXAMPLE01/9\n    tier: \"2\"\n\
+         ---\nThe invite, the transcript and a message.\n",
     )?;
     let response = ctx(&root, &["--kind", "meeting"]);
     remove_test_root(&root)?;
@@ -1078,7 +1081,11 @@ fn kind_meeting_names_the_strings_of_its_sources_list() -> Result<()> {
 
     assert_eq!(
         response.pointer("/data/items/0/sources"),
-        Some(&serde_json::json!(["gmail:invite-9", "drive:transcript-9"])),
+        Some(&serde_json::json!([
+            "gmail:invite-9",
+            "drive:transcript-9",
+            "slack:C0EXAMPLE01/9"
+        ])),
         "{response}"
     );
     Ok(())
