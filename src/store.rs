@@ -55,6 +55,11 @@ static REBUILDING: Mutex<()> = Mutex::new(());
 /// locked. One batch holds the store for well under a second.
 const PUBLISH_PATIENCE: Duration = Duration::from_secs(60);
 
+/// The journal mode, synchronous level and page cache setting each rebuild's replay connection
+/// stored windows with, by the store it rebuilt, so a test can read what its replay wrote with.
+#[cfg(test)]
+static REPLAY_SETTINGS: Mutex<BTreeMap<PathBuf, (String, i64, i64)>> = Mutex::new(BTreeMap::new());
+
 /// The staging database of one rebuild, which that rebuild removes on every way out.
 ///
 /// The file belongs to the call that made it: its name carries this process's id and a counter,
@@ -295,6 +300,8 @@ impl Store {
             }
             resolved.sort_by_key(|entry| entry.fetched_at);
             let mut resolved = resolved.into_iter().peekable();
+            #[cfg(test)]
+            store.note_replay_settings(&path)?;
             for (fetched_at, window) in order {
                 // A resolved record of an earlier fetch goes in first, as it would have in a
                 // store that read the fetches one at a time.
@@ -471,6 +478,26 @@ impl Store {
                 params![window.as_str()],
             )
             .with_context(|| format!("noting window {window} as indexed"))?;
+        Ok(())
+    }
+
+    /// Notes this connection's journal mode, synchronous level and page cache setting as the
+    /// replay that rebuilds the store at `store` ([`REPLAY_SETTINGS`]).
+    #[cfg(test)]
+    fn note_replay_settings(&self, store: &Path) -> Result<()> {
+        let journal: String = self
+            .conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        let synchronous: i64 = self
+            .conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        let cache: i64 = self
+            .conn
+            .pragma_query_value(None, "cache_size", |row| row.get(0))?;
+        REPLAY_SETTINGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(store.to_path_buf(), (journal, synchronous, cache));
         Ok(())
     }
 
@@ -1774,9 +1801,11 @@ mod tests {
                 &[record("slack:C0EXAMPLE01/1", &format!("at {hour}"))],
             )?;
         }
-        let before = crate::windows::RECORDS_READ.with(std::cell::Cell::get);
+        // The rebuild may read on threads other than this one, so the reads are counted for this
+        // test's share wherever they ran.
+        let before = crate::windows::read_probe::reads(&data.windows()).begun;
         let store = Store::rebuild(&data, &state)?;
-        let read = crate::windows::RECORDS_READ.with(std::cell::Cell::get) - before;
+        let read = crate::windows::read_probe::reads(&data.windows()).begun - before;
         let newest = store
             .get(&pointer("slack:C0EXAMPLE01/1")?)?
             .map(|record| record.text);
@@ -2667,6 +2696,575 @@ mod tests {
             None,
             "a record of the stray log's own index was read into the rebuilt one"
         );
+        Ok(())
+    }
+
+    /// A record with a thread, an author id and a raw payload, so the replay fills every column
+    /// and every index the record table has.
+    fn message(pointer: &str, text: &str, thread: Option<&str>, author: &str) -> Record {
+        Record {
+            pointer: pointer.to_owned(),
+            stream: "C0EXAMPLE01".to_owned(),
+            ts: at(12),
+            label: None,
+            author: Some(author.to_owned()),
+            author_id: Some(format!("U-{author}")),
+            thread: thread.map(str::to_owned),
+            title: None,
+            url: None,
+            text: text.to_owned(),
+            aliases: Vec::new(),
+            context: false,
+            raw: serde_json::json!({ "text": text, "author": author }),
+        }
+    }
+
+    /// Writes a completed window whose records come from the sources named beside them.
+    fn window_of_sources(
+        data: &DataDir,
+        id: &str,
+        generated_at: DateTime<Utc>,
+        records: &[(&str, Record)],
+    ) -> Result<()> {
+        window(data, id, generated_at, &[])?;
+        let mut jsonl = Vec::new();
+        for (source, record) in records {
+            serde_json::to_writer(
+                &mut jsonl,
+                &SourcedRecord {
+                    source: (*source).to_owned(),
+                    record: record.clone(),
+                },
+            )?;
+            jsonl.push(b'\n');
+        }
+        std::fs::write(data.windows().join(id).join("records.jsonl"), jsonl)?;
+        Ok(())
+    }
+
+    /// Stores the window `id` the way a replay stores one window: each source's records, then
+    /// the window noted as read.
+    fn store_window(store: &Store, data: &DataDir, id: &str) -> Result<()> {
+        let window = crate::windows::Window {
+            id: crate::windows::WindowId::parse(id)?,
+            dir: data.windows().join(id),
+        };
+        let (fetched_at, by_source) = window.records_by_source()?;
+        for (source, records) in by_source {
+            store.put_all(&source, &records, fetched_at)?;
+        }
+        store.mark_indexed(&window.id)
+    }
+
+    /// Everything that makes two indexes the same index: the schema version, the schema, and
+    /// every row of every table in rowid order, each value as SQLite holds it.
+    fn index_rows(path: &Path) -> Result<Vec<String>> {
+        let conn = rusqlite::Connection::open(path)?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let mut rows = vec![format!("user_version {version}")];
+        let mut schema = conn.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY name")?;
+        for entry in schema.query_map([], |row| {
+            Ok(format!(
+                "schema {} {} {:?}",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?
+            ))
+        })? {
+            rows.push(entry?);
+        }
+        for table in ["record", "indexed", "source_metadata"] {
+            let mut statement =
+                conn.prepare(&format!("SELECT rowid, * FROM {table} ORDER BY rowid"))?;
+            let columns = statement.column_count();
+            let mut found = statement.query([])?;
+            while let Some(row) = found.next()? {
+                let mut fields = vec![table.to_owned()];
+                for column in 0..columns {
+                    let value: rusqlite::types::Value = row.get(column)?;
+                    fields.push(format!("{value:?}"));
+                }
+                rows.push(fields.join(" | "));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The five windows of the share two rebuild tests replay, in the order a fetch wrote them:
+    /// two sources, threads, an edit, a record that comes again unchanged, a context record, and
+    /// a backfilled window, `20261025T090000Z-0000`, whose identifier is the oldest and whose
+    /// fetch time is the fourth.
+    fn share_of_five(data: &DataDir) -> Result<Vec<&'static str>> {
+        window_of_sources(
+            data,
+            "20261025T100000Z-0000",
+            at(10),
+            &[
+                (
+                    "slack",
+                    message("slack:C0EXAMPLE01/1", "first text", None, "alice"),
+                ),
+                (
+                    "github",
+                    message(
+                        "github:example/repo#1",
+                        "an issue",
+                        Some("github:example/repo#1"),
+                        "bob",
+                    ),
+                ),
+            ],
+        )?;
+        window_of_sources(
+            data,
+            "20261025T110000Z-0000",
+            at(11),
+            &[
+                (
+                    "slack",
+                    message("slack:C0EXAMPLE01/1", "edited text", None, "alice"),
+                ),
+                (
+                    "slack",
+                    message(
+                        "slack:C0EXAMPLE01/2",
+                        "a reply",
+                        Some("slack:C0EXAMPLE01/1"),
+                        "bob",
+                    ),
+                ),
+                (
+                    "github",
+                    message(
+                        "github:example/repo#1/comment/5",
+                        "a comment",
+                        Some("github:example/repo#1"),
+                        "carol",
+                    ),
+                ),
+            ],
+        )?;
+        let mut context = message("github:example/repo#2", "context only", None, "dave");
+        context.context = true;
+        window_of_sources(
+            data,
+            "20261025T120000Z-0000",
+            at(12),
+            &[
+                (
+                    "github",
+                    message(
+                        "github:example/repo#1",
+                        "an edited issue",
+                        Some("github:example/repo#1"),
+                        "bob",
+                    ),
+                ),
+                ("github", context),
+            ],
+        )?;
+        window_of_sources(
+            data,
+            "20261025T090000Z-0000",
+            at(13),
+            &[
+                (
+                    "slack",
+                    message("slack:C0EXAMPLE01/0", "an older message", None, "carol"),
+                ),
+                (
+                    "slack",
+                    message("slack:C0EXAMPLE01/1", "first text", None, "alice"),
+                ),
+            ],
+        )?;
+        window_of_sources(
+            data,
+            "20261025T140000Z-0001",
+            at(14),
+            &[(
+                "slack",
+                message("slack:C0EXAMPLE01/3", "the last message", None, "alice"),
+            )],
+        )?;
+        Ok(vec![
+            "20261025T100000Z-0000",
+            "20261025T110000Z-0000",
+            "20261025T120000Z-0000",
+            "20261025T090000Z-0000",
+            "20261025T140000Z-0001",
+        ])
+    }
+
+    /// A rebuild makes the index that storing the share's windows one at a time, in fetch
+    /// order, on a store opened as every live store is, makes: the same schema and the same
+    /// rows in the same rowid order, a live resolution's record and the share's declarations
+    /// included. The windows are read slowly and unevenly, so a rebuild that reads ahead has
+    /// several reads under way. Controls: an index missing one window, and one that stored two
+    /// windows the other way round, both compare unequal.
+    #[test]
+    fn a_rebuild_makes_the_index_that_storing_each_window_in_fetch_order_makes() -> Result<()> {
+        let root = scratch("same-index")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        let fetch_order = share_of_five(&data)?;
+        super::write_source_verbatim(&data.sources(), "slack", true)?;
+        // A live resolution's record, fetched between the second and the third windows.
+        let resolved_at = at(11) + chrono::Duration::minutes(30);
+        let resolver = Store::open(
+            &root.join("resolver.sqlite3"),
+            &data.sources(),
+            &state.resolved(),
+        )?;
+        resolver.put_resolved(
+            "echo",
+            Some(true),
+            &[message("echo:x", "resolved", None, "eve")],
+            resolved_at,
+        )?;
+        drop(resolver);
+        for (id, millis) in fetch_order.iter().zip([120, 10, 60, 5, 30]) {
+            crate::windows::read_probe::slow_down(
+                &data.windows().join(id),
+                std::time::Duration::from_millis(millis),
+            );
+        }
+
+        let stored = |path: &Path, order: &[&str]| -> Result<Vec<String>> {
+            let store = Store::open(path, &data.sources(), &state.resolved())?;
+            store.cache_source_verbatim("echo", true)?;
+            for id in order {
+                if *id == "20261025T120000Z-0000" {
+                    store.put_all(
+                        "echo",
+                        &[message("echo:x", "resolved", None, "eve")],
+                        resolved_at,
+                    )?;
+                }
+                store_window(&store, &data, id)?;
+            }
+            drop(store);
+            index_rows(path)
+        };
+        let expected = stored(&root.join("one-at-a-time.sqlite3"), &fetch_order)?;
+        let missing = stored(
+            &root.join("missing.sqlite3"),
+            fetch_order.get(..4).unwrap_or_default(),
+        )?;
+        let mut swapped_order = fetch_order.clone();
+        swapped_order.swap(2, 3);
+        let swapped = stored(&root.join("swapped.sqlite3"), &swapped_order)?;
+
+        drop(Store::rebuild(&data, &state)?);
+        let rebuilt = index_rows(&state.store())?;
+        remove_scratch(&root)?;
+
+        assert!(
+            expected
+                .iter()
+                .filter(|row| row.starts_with("record |"))
+                .count()
+                >= 9,
+            "the fixture fills the record table: {expected:#?}"
+        );
+        assert_ne!(
+            missing, expected,
+            "control: an index missing one window compares equal"
+        );
+        assert_ne!(
+            swapped, expected,
+            "control: an index in another rowid order compares equal"
+        );
+        assert_eq!(
+            rebuilt, expected,
+            "the rebuilt index is not the one-at-a-time index"
+        );
+        Ok(())
+    }
+
+    /// A rebuild's replay writes its private staging file with no journal, no sync and a large
+    /// page cache, and the store it publishes is still a write-ahead-log database with no
+    /// journal or staging file beside it, whether the replay becomes the store's own file
+    /// (a cold rebuild) or is copied into a store that exists and is held open.
+    #[cfg(unix)]
+    #[test]
+    fn a_replay_with_no_journal_is_published_as_a_write_ahead_log_store() -> Result<()> {
+        let root = scratch("no-journal-replay")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        window(
+            &data,
+            "20261025T120000Z-0000",
+            at(12),
+            &[record("slack:C0EXAMPLE01/1", "the window text")],
+        )?;
+        let settings = || {
+            super::REPLAY_SETTINGS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&state.store())
+                .cloned()
+        };
+        // Bytes 18 and 19 of a database file are 2 and 2 in write-ahead-log mode.
+        let header_mode = |path: &Path| -> Result<Option<(u8, u8)>> {
+            let bytes = std::fs::read(path)?;
+            Ok(bytes.get(18).copied().zip(bytes.get(19).copied()))
+        };
+        let beside = |path: &Path| {
+            ["-wal", "-shm", "-journal"].map(|suffix| companion(path, suffix).exists())
+        };
+
+        let cold = Store::rebuild(&data, &state)?;
+        let cold_linked = cold.rebuilt().map(|rebuilt| rebuilt.linked);
+        drop(cold);
+        let cold_settings = settings();
+        let cold_header = header_mode(&state.store())?;
+        let cold_beside = beside(&state.store());
+        let cold_staging = staging_files(&state)?;
+
+        window(
+            &data,
+            "20261025T130000Z-0000",
+            at(13),
+            &[record("slack:C0EXAMPLE01/2", "a later text")],
+        )?;
+        let held = Store::open(&state.store(), &data.sources(), &state.resolved())?;
+        let warm = Store::rebuild(&data, &state)?;
+        let warm_linked = warm.rebuilt().map(|rebuilt| rebuilt.linked);
+        drop(warm);
+        let warm_settings = settings();
+        let seen_by_held = held
+            .get(&pointer("slack:C0EXAMPLE01/2")?)?
+            .map(|found| found.text);
+        drop(held);
+        let mode: String = rusqlite::Connection::open(state.store())?.pragma_query_value(
+            None,
+            "journal_mode",
+            |row| row.get(0),
+        )?;
+        let warm_staging = staging_files(&state)?;
+        remove_scratch(&root)?;
+
+        let replay = Some(("off".to_owned(), 0, -262_144));
+        assert_eq!(cold_settings, replay, "the cold replay's settings");
+        assert_eq!(warm_settings, replay, "the warm replay's settings");
+        assert_eq!(
+            cold_linked,
+            Some(true),
+            "the cold replay became the store's own file"
+        );
+        assert_eq!(
+            cold_header,
+            Some((2, 2)),
+            "the linked store is in write-ahead-log mode"
+        );
+        assert_eq!(
+            cold_beside,
+            [false, false, false],
+            "a file was left beside the linked store"
+        );
+        assert_eq!(cold_staging, Vec::<String>::new());
+        assert_eq!(
+            warm_linked,
+            Some(false),
+            "the warm replay was copied into the store"
+        );
+        assert_eq!(
+            mode, "wal",
+            "the copied-into store left write-ahead-log mode"
+        );
+        assert_eq!(seen_by_held.as_deref(), Some("a later text"));
+        assert_eq!(warm_staging, Vec::<String>::new());
+        Ok(())
+    }
+
+    /// A rebuild reads windows ahead of the one it stores, several at a time, as it must over a
+    /// network file system where each read waits on the server, and no more at a time than its
+    /// readers (four). Each read here is slowed by 40 ms. It still reads each window once.
+    #[test]
+    fn a_rebuild_reads_several_windows_at_a_time_and_each_once() -> Result<()> {
+        let root = scratch("read-ahead")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        for hour in 0..12 {
+            let id = format!("20261025T{hour:02}0000Z-0000");
+            window(
+                &data,
+                &id,
+                at(hour),
+                &[record(&format!("slack:C0EXAMPLE01/{hour}"), "text")],
+            )?;
+            crate::windows::read_probe::slow_down(
+                &data.windows().join(&id),
+                std::time::Duration::from_millis(40),
+            );
+        }
+
+        drop(Store::rebuild(&data, &state)?);
+        let reads = crate::windows::read_probe::reads(&data.windows());
+        remove_scratch(&root)?;
+
+        assert_eq!(reads.begun, 12, "each window's records are read once");
+        assert!(
+            reads.most_at_once >= 2,
+            "the rebuild read one window at a time ({} at most)",
+            reads.most_at_once
+        );
+        assert!(
+            reads.most_at_once <= 4,
+            "the rebuild had {} reads under way, more than its four readers",
+            reads.most_at_once
+        );
+        Ok(())
+    }
+
+    /// Reads that finish in another order than the fetches ran do not change the order the
+    /// replay stores in: the windows go in by fetch time, backfills included, with the reads of
+    /// the earliest fetches slowest so the later ones finish first. One pointer alternates
+    /// between two texts, and a version keeps the fetch time of the first window stored with
+    /// it, so a window stored early would show in the versions as well as in the rows.
+    #[test]
+    fn backfilled_windows_stay_in_fetch_order_when_reads_finish_out_of_order() -> Result<()> {
+        let root = scratch("read-order")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        // Identifiers by hour, fetch times by `fetched`, so identifier order and fetch order
+        // differ both ways: window 00 was fetched at 3, after windows 01 and 02, as a backfill
+        // is, and window 12 at 2, before windows 03 to 11.
+        let fetched = [3, 0, 1, 7, 4, 5, 11, 8, 9, 15, 12, 13, 2, 6, 10, 14];
+        let mut fetch_order = Vec::new();
+        for (hour, fetch_hour) in fetched.iter().enumerate() {
+            let id = format!("20261025T{hour:02}0000Z-0000");
+            let text = if fetch_hour % 2 == 0 { "even" } else { "odd" };
+            window(
+                &data,
+                &id,
+                at(*fetch_hour),
+                &[
+                    record("slack:C0EXAMPLE01/edited", text),
+                    record(&format!("slack:C0EXAMPLE01/{hour}"), "once"),
+                ],
+            )?;
+            fetch_order.push((*fetch_hour, id));
+        }
+        fetch_order.sort();
+        for (position, (_, id)) in fetch_order.iter().enumerate() {
+            let slower = u64::try_from(fetch_order.len() - position)?;
+            crate::windows::read_probe::slow_down(
+                &data.windows().join(id),
+                std::time::Duration::from_millis(5 * slower),
+            );
+        }
+        let ids = fetch_order
+            .iter()
+            .map(|(_, id)| id.as_str())
+            .collect::<Vec<_>>();
+        let expected = {
+            let path = root.join("one-at-a-time.sqlite3");
+            let store = Store::open(&path, &data.sources(), &state.resolved())?;
+            for id in &ids {
+                store_window(&store, &data, id)?;
+            }
+            drop(store);
+            index_rows(&path)?
+        };
+
+        let rebuilt = Store::rebuild(&data, &state)?;
+        let versions = rebuilt
+            .versions(&pointer("slack:C0EXAMPLE01/edited")?)?
+            .into_iter()
+            .map(|(fetched_at, found)| (fetched_at, found.text))
+            .collect::<Vec<_>>();
+        drop(rebuilt);
+        let found = index_rows(&state.store())?;
+        remove_scratch(&root)?;
+
+        assert_eq!(
+            versions,
+            vec![(at(0), "even".to_owned()), (at(1), "odd".to_owned())],
+            "each version keeps the time of the first fetch that saw it"
+        );
+        assert_eq!(
+            found, expected,
+            "the rebuilt index is not the one stored in fetch order"
+        );
+        Ok(())
+    }
+
+    /// A window whose records cannot be read stops the rebuild part way, while windows after
+    /// it are still being read: the rebuild fails within a minute, publishes nothing, leaves no
+    /// staging file, and a store that existed keeps every row it had.
+    #[test]
+    fn a_rebuild_that_fails_part_way_publishes_nothing() -> Result<()> {
+        let root = scratch("fails-part-way")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        for hour in 0..8 {
+            let id = format!("20261025T{hour:02}0000Z-0000");
+            window(
+                &data,
+                &id,
+                at(hour),
+                &[record(&format!("slack:C0EXAMPLE01/{hour}"), "text")],
+            )?;
+            if hour > 3 {
+                crate::windows::read_probe::slow_down(
+                    &data.windows().join(&id),
+                    std::time::Duration::from_millis(50),
+                );
+            }
+        }
+        std::fs::write(
+            data.windows()
+                .join("20261025T030000Z-0000")
+                .join("records.jsonl"),
+            b"{ not a record\n",
+        )?;
+        let rebuild_within_a_minute = |root: &Path| -> Result<bool> {
+            let (sent, received) = std::sync::mpsc::channel();
+            let data_root = root.join("data");
+            let state_root = root.join("state");
+            std::thread::spawn(move || {
+                let outcome = Store::rebuild(&DataDir::new(data_root), &StateDir::new(state_root));
+                let _ = sent.send(outcome.is_ok());
+            });
+            received
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .context("the rebuild did not end within a minute")
+        };
+
+        let cold_succeeded = rebuild_within_a_minute(&root)?;
+        let cold_store = state.store().exists();
+        let cold_staging = staging_files(&state)?;
+
+        let existing = Store::open(&state.store(), &data.sources(), &state.resolved())?;
+        existing.put_all(
+            "slack",
+            &[record("slack:C0EXAMPLE01/kept", "a kept text")],
+            at(1),
+        )?;
+        drop(existing);
+        let before = index_rows(&state.store())?;
+        let warm_succeeded = rebuild_within_a_minute(&root)?;
+        let after = index_rows(&state.store())?;
+        let warm_staging = staging_files(&state)?;
+        remove_scratch(&root)?;
+
+        assert!(
+            !cold_succeeded,
+            "a rebuild with an unreadable window succeeded"
+        );
+        assert!(!cold_store, "a failed cold rebuild published a store");
+        assert_eq!(cold_staging, Vec::<String>::new());
+        assert!(
+            !warm_succeeded,
+            "a rebuild with an unreadable window succeeded"
+        );
+        assert_eq!(
+            after, before,
+            "a failed rebuild changed the store that existed"
+        );
+        assert_eq!(warm_staging, Vec::<String>::new());
         Ok(())
     }
 }

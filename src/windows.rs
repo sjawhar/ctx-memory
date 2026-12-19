@@ -24,6 +24,76 @@ thread_local! {
     pub(crate) static COMPLETION_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// What tests read of the window reads a rebuild makes on threads other than the test's own:
+/// how many reads of a share's records began, and the most that were under way at one time. A
+/// test can also make the read of one window's records slow, as a read over a network file
+/// system is. Each share is a directory of its own test, so tests that run at the same time do
+/// not see each other's reads.
+#[cfg(test)]
+pub(crate) mod read_probe {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::time::Duration;
+
+    /// The reads of the records of the windows in one windows directory.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct Reads {
+        /// Reads that began.
+        pub(crate) begun: usize,
+        /// Reads under way now.
+        under_way: usize,
+        /// The most reads that were under way at one time.
+        pub(crate) most_at_once: usize,
+    }
+
+    static READS: Mutex<BTreeMap<PathBuf, Reads>> = Mutex::new(BTreeMap::new());
+    static DELAYS: Mutex<BTreeMap<PathBuf, Duration>> = Mutex::new(BTreeMap::new());
+
+    fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes each read of the records of the window at `dir` take `delay` longer.
+    pub(crate) fn slow_down(dir: &Path, delay: Duration) {
+        locked(&DELAYS).insert(dir.to_path_buf(), delay);
+    }
+
+    /// The reads of records made so far in the windows directory `windows`.
+    pub(crate) fn reads(windows: &Path) -> Reads {
+        locked(&READS).get(windows).copied().unwrap_or_default()
+    }
+
+    /// One read of a window's records, under way until it is dropped.
+    pub(crate) struct Reading(PathBuf);
+
+    impl Reading {
+        pub(crate) fn begin(dir: &Path) -> Self {
+            let windows = dir.parent().map(Path::to_path_buf).unwrap_or_default();
+            {
+                let mut reads = locked(&READS);
+                let share = reads.entry(windows.clone()).or_default();
+                share.begun += 1;
+                share.under_way += 1;
+                share.most_at_once = share.most_at_once.max(share.under_way);
+            }
+            let delay = locked(&DELAYS).get(dir).copied();
+            if let Some(delay) = delay {
+                std::thread::sleep(delay);
+            }
+            Self(windows)
+        }
+    }
+
+    impl Drop for Reading {
+        fn drop(&mut self) {
+            if let Some(share) = locked(&READS).get_mut(&self.0) {
+                share.under_way = share.under_way.saturating_sub(1);
+            }
+        }
+    }
+}
+
 /// A collision-resistant identifier for one bounded fetch window.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
@@ -126,6 +196,8 @@ impl Window {
     pub fn records(&self) -> Result<Vec<SourcedRecord>> {
         #[cfg(test)]
         RECORDS_READ.with(|read| read.set(read.get() + 1));
+        #[cfg(test)]
+        let _reading = read_probe::Reading::begin(&self.dir);
         let path = self.dir.join("records.jsonl");
         let file = fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
         let mut records = Vec::new();
