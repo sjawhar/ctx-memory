@@ -257,12 +257,80 @@ fn clone_ctx_makes(
     Ok((seed, bare, clone))
 }
 
-/// Commits a record straight into a clone, as a write whose rollback failed leaves it.
-fn strand_a_commit(clone: &Path) -> Result<()> {
+/// Commits a record straight into a clone, as a write whose rollback failed leaves it, and
+/// returns the commit.
+///
+/// A server may be following the clone meanwhile, and its follow pass runs git there too: a
+/// `git status`, which takes `.git/index.lock` to refresh the index when it can, and a reset
+/// once it sees a commit made half-way. Two git processes in one clone take turns on that lock,
+/// and the one that finds it held fails at once rather than wait. So this takes the lock itself
+/// as git does, waiting while a server git holds it; makes the commit on a copy of the index;
+/// and puts the copy in place by writing it into the lock and renaming the lock over the index,
+/// as git does. A reset takes the lock before it moves anything, so no follow pass can undo the
+/// commit before it is whole, and the commit read under the lock is the one in place.
+fn strand_a_commit(clone: &Path) -> Result<String> {
+    let git_dir = clone.join(".git");
+    let lock_path = git_dir.join("index.lock");
+    let mut lock = within(60, || {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(lock) => Ok(Some(lock)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    })
+    .context("taking the clone's index lock")?;
+    let index = clone
+        .parent()
+        .context("the clone has a parent")?
+        .join("stranding-index");
+    std::fs::copy(git_dir.join("index"), &index)?;
     std::fs::create_dir_all(clone.join("decisions"))?;
     std::fs::write(clone.join("decisions/stranded.md"), good_record())?;
-    git(clone, &["add", "decisions/stranded.md"])?;
-    commit(clone, "a write whose caller was told it failed")?;
+    git_on_index(clone, &index, &["add", "decisions/stranded.md"])?;
+    git_on_index(
+        clone,
+        &index,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--message",
+            "a write whose caller was told it failed",
+        ],
+    )?;
+    let stranded = git(clone, &["rev-parse", "HEAD"])?;
+    std::io::Write::write_all(&mut lock, &std::fs::read(&index)?)?;
+    lock.sync_all()?;
+    drop(lock);
+    std::fs::rename(&lock_path, git_dir.join("index"))?;
+    std::fs::remove_file(&index)?;
+    Ok(stranded)
+}
+
+/// Runs git in `directory` on the index file `index` instead of the repository's own.
+fn git_on_index(directory: &Path, index: &Path, arguments: &[&str]) -> Result<()> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(arguments)
+        .env("GIT_INDEX_FILE", index)
+        .output()
+        .with_context(|| format!("running git {}", arguments.join(" ")))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git {} failed: {}",
+        arguments.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
     Ok(())
 }
 
@@ -310,7 +378,8 @@ fn a_stranded_commit_in_a_clone_ctx_made_is_never_published() -> Result<()> {
 }
 
 /// A copy that writes nothing still serves its tree, so the follow loop puts a clone `ctx`
-/// made back the way the remote has it rather than wait for the next write.
+/// made back the way the remote has it rather than wait for the next write. The commit is
+/// stranded while the loop runs (`strand_a_commit`).
 #[test]
 fn the_follow_loop_throws_away_a_stranded_commit() -> Result<()> {
     let (seed, bare, clone) = clone_ctx_makes("follow-stranded")?;
@@ -320,7 +389,7 @@ fn the_follow_loop_throws_away_a_stranded_commit() -> Result<()> {
         &["--pull-interval", "1"],
         &[("CTX_MEMORY_REMOTE", bare_text)],
     )?;
-    strand_a_commit(&clone)?;
+    let stranded = strand_a_commit(&clone)?;
     let remote_head = git(&bare, &["rev-parse", "main"])?;
     let healed = within(60, || {
         let head = git(&clone, &["rev-parse", "HEAD"])?;
@@ -328,8 +397,12 @@ fn the_follow_loop_throws_away_a_stranded_commit() -> Result<()> {
         Ok((head == remote_head && health.status == 200).then_some(()))
     });
     drop(server);
+    let left = clone.join("decisions/stranded.md").exists();
     remove_fixture(&seed)?;
-    healed
+    healed?;
+    assert_ne!(stranded, remote_head, "no commit was stranded");
+    assert!(!left, "the stranded commit's record is still in the clone");
+    Ok(())
 }
 
 /// Only a rebase git stopped part-way through is a race the caller lost. A pull that never
