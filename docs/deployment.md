@@ -705,7 +705,7 @@ The Google sources read with an `authorized_user` credential, `{"client_id": "â€
 | Scope | Requests |
 | --- | --- |
 | `https://www.googleapis.com/auth/gmail.readonly` | `gmail/v1/users/me/messages` with a query, `messages/{id}` and `threads/{id}` with `format=full`, `history` and `profile`. `gmail.metadata` allows neither the query nor `format=full`. |
-| `https://www.googleapis.com/auth/drive.readonly` | `drive/v3/changes/startPageToken`, `drive/v3/changes`, `drive/v3/files` and `drive/v3/files/{id}/export`. Of the scopes the export takes, `drive.file` reaches only the files the app itself opened. |
+| `https://www.googleapis.com/auth/drive.readonly` | `drive/v3/changes/startPageToken`, `drive/v3/changes`, `drive/v3/files`, `drive/v3/files/{id}/export` and `drive/v3/files/{id}` with `alt=media`. Of the scopes the export and the download take, `drive.file` reaches only the files the app itself opened. |
 | `https://www.googleapis.com/auth/calendar.readonly` | `calendar/v3/calendars/{id}/events`, which `calendar.events.readonly` also allows. |
 
 The Slack source does not keep working on such a machine. `ctx slack login` saves its sign-in to Secret Manager (`CTX_SECRET_SLACK`), and only a fetch that holds the fetch lease renews the 12-hour token, so with no lease bucket every Slack fetch fails from an hour before the token expires until someone signs in again ([sources.md](sources.md#refreshing-and-revoked-tokens)).

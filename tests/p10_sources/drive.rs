@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use crate::fixtures::{
     fetch_from, fetch_request, remove_scratch, run_conformance, scratch, source_spec, timestamp,
 };
-use crate::support::fake_google::{clear_google_environment, FakeGoogle};
+use crate::support::fake_google::{clear_google_environment, FakeGoogle, Route};
 
 #[test]
 fn drive_first_fetch_takes_a_start_page_token_and_exports_text() -> Result<()> {
@@ -945,6 +945,166 @@ fn a_configured_shared_drive_is_listed_then_followed_with_its_own_http_cursor() 
             .any(|request| request.contains("/changes/startPageToken")
                 || request.contains("/drive/v3/files?")),
         "{requests:?}"
+    );
+    Ok(())
+}
+
+/// A plain-text file a meeting recorder uploads, and one Drive names longer than the cap.
+const TEXT_FILE: &str = "1WeeklySyncOriginalTextExampl";
+const LONG_TEXT_FILE: &str = "1LongSyncOriginalTextExample";
+
+/// What a `ctx fetch` of one Drive source, then a `ctx --json resolve` on its data, gave.
+struct FetchedThenResolved {
+    fetched: std::process::Output,
+    resolved: std::process::Output,
+    /// Every request the fake Google API answered, as `GET /path?query`.
+    requests: Vec<String>,
+}
+
+/// Runs a text-mode `ctx fetch` of one Drive source, with `meet = false` and `settings`, against
+/// `routes`, for the window that ends at 2026-10-25T18:00:00Z, then `ctx --json resolve` of
+/// `pointers` on the data the fetch wrote.
+fn fetch_then_resolve(
+    label: &str,
+    routes: Vec<Route>,
+    settings: &str,
+    pointers: &[&str],
+) -> Result<FetchedThenResolved> {
+    let root = scratch(label)?;
+    let tree = root.join("tree");
+    std::fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
+    std::fs::write(
+        tree.join("ctx.toml"),
+        format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"drive\"\nkind = \"drive\"\nmeet = false\n{settings}"),
+    )?;
+    let server = FakeGoogle::start_answering(routes)?;
+    let ctx = |arguments: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ctx"))
+            .arg("--memory")
+            .arg(&tree)
+            .args(arguments)
+            .env("CTX_STATE_DIR", root.join("state"))
+            .env("CTX_DATA_DIR", root.join("data"))
+            .env("CTX_GOOGLE_API_BASE", server.base())
+            .env("CTX_CREDENTIAL_GOOGLE", "ya29.drive-test")
+            .output()
+    };
+    let fetched = ctx(&["fetch", "--window-end", "2026-10-25T18:00:00Z"]);
+    let resolved = ctx(&[&["--json", "resolve"], pointers].concat());
+    let requests = server.requests();
+    remove_scratch(&root)?;
+    Ok(FetchedThenResolved {
+        fetched: fetched.context("running the Drive fetch")?,
+        resolved: resolved.context("running the resolve")?,
+        requests: requests?,
+    })
+}
+
+/// A plain-text file the listing names is downloaded (`alt=media`) and stored as its text, so
+/// `ctx resolve` answers that text. A text file Drive names longer than `max_export_bytes` is not
+/// downloaded: it is stored by name and type, and the fetch's log carries one warning line that
+/// names it. Neither is exported.
+#[test]
+fn a_text_file_is_downloaded_stored_and_resolved() -> Result<()> {
+    let transcript = "Ada: we ship in March.\nGrace: agreed, March it is.";
+    let uploaded = |id: &str, name: &str, size: usize| {
+        json!({
+            "id": id,
+            "name": name,
+            "mimeType": "text/plain",
+            "modifiedTime": "2026-10-25T17:00:00Z",
+            "size": size.to_string()
+        })
+    };
+    let routes = vec![
+        (
+            "/drive/v3/changes/startPageToken",
+            200,
+            json!({"startPageToken": "token-1"}).to_string(),
+        ),
+        (
+            "/drive/v3/files/1WeeklySyncOriginalTextExampl?alt=media",
+            200,
+            transcript.to_owned(),
+        ),
+        (
+            "/drive/v3/files?",
+            200,
+            json!({"files": [
+                uploaded(TEXT_FILE, "Weekly sync 2026-10-25_original.txt", transcript.len()),
+                uploaded(LONG_TEXT_FILE, "Long sync 2026-10-25_original.txt", 65),
+            ]})
+            .to_string(),
+        ),
+    ];
+    let text_pointer = format!("drive:{TEXT_FILE}");
+    let long_pointer = format!("drive:{LONG_TEXT_FILE}");
+    let FetchedThenResolved {
+        fetched,
+        resolved,
+        requests,
+    } = fetch_then_resolve(
+        "drive-text-file",
+        routes,
+        "max_export_bytes = 64\n",
+        &[&text_pointer, &long_pointer],
+    )?;
+
+    let log = String::from_utf8(fetched.stdout)?;
+    assert!(
+        fetched.status.success(),
+        "{log}{}",
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    let downloads: Vec<&String> = requests
+        .iter()
+        .filter(|request| request.contains("alt=media"))
+        .collect();
+    assert_eq!(downloads.len(), 1, "{requests:?}");
+    assert!(
+        downloads
+            .iter()
+            .all(|request| request
+                .starts_with(&format!("GET /drive/v3/files/{TEXT_FILE}?alt=media"))),
+        "{requests:?}"
+    );
+    assert!(
+        !requests.iter().any(|request| request.contains("/export")),
+        "{requests:?}"
+    );
+    let warned: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains(&long_pointer))
+        .collect();
+    let [line] = warned.as_slice() else {
+        anyhow::bail!("want one log line naming {long_pointer}: {log}");
+    };
+    assert!(line.starts_with("warning: "), "{line}");
+    for named in ["Long sync 2026-10-25_original.txt", "65", "64 bytes"] {
+        assert!(line.contains(named), "{named}: {line}");
+    }
+    assert!(!log.contains(&text_pointer), "{log}");
+
+    assert!(
+        resolved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    let answer: Value = serde_json::from_slice(&resolved.stdout)?;
+    let text_of = |index: usize| {
+        answer
+            .pointer(&format!("/data/results/{index}/text"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    assert!(
+        text_of(0).is_some_and(|text| text.contains(transcript)),
+        "{answer}"
+    );
+    assert!(
+        text_of(1)
+            .is_some_and(|text| text.contains("Long sync 2026-10-25_original.txt (text/plain)")),
+        "{answer}"
     );
     Ok(())
 }
