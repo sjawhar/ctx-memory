@@ -787,12 +787,11 @@ fn too_old_for_change(server: u32) -> String {
     )
 }
 
-/// Why `dossier --named` was not sent to a server of protocol `server`.
-fn too_old_for_named(server: u32) -> String {
+/// Why `<command> <flag>` was not sent to a server of protocol `server`, older than `since`.
+fn too_old_for_flag(command: &str, flag: &str, since: u32, server: u32) -> String {
     format!(
-        "server too old for dossier --named: it speaks protocol {server}, --named needs {}; \
-         nothing was asked",
-        protocol::NAMED_SINCE
+        "server too old for {command} {flag}: it speaks protocol {server}, {flag} needs {since}; \
+         nothing was asked"
     )
 }
 
@@ -943,12 +942,24 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
     }
 }
 
-/// Runs a read command on the server and prints its answer; `dossier --named` goes only to a
-/// server of [`protocol::NAMED_SINCE`] or later, and an older one is asked nothing.
+/// The flag of a read command that a server takes only from a newer protocol than the command
+/// itself: the command's name, the flag, and the oldest protocol that takes it.
+fn later_flag(command: &Command) -> Option<(&'static str, &'static str, u32)> {
+    match command {
+        Command::Dossier { named: true, .. } => Some(("dossier", "--named", protocol::NAMED_SINCE)),
+        Command::Open { kind: Some(_), .. } => Some(("open", "--kind", protocol::OPEN_KIND_SINCE)),
+        _ => None,
+    }
+}
+
+/// Runs a read command on the server and prints its answer. A command whose flag only a later
+/// protocol takes ([`later_flag`]: `dossier --named`, `open --kind`) goes only to a server of
+/// that protocol or later, and an older one is asked nothing.
 fn forward(cli: &Cli, client: &Client, sink: &mut Sink<'_>) -> Result<Outcome> {
-    if matches!(cli.command, Command::Dossier { named: true, .. }) {
-        if let Some(server) = client.too_old_for(protocol::NAMED_SINCE)? {
-            return report_unwritten(too_old_for_named(server), cli.json, "dossier", sink);
+    if let Some((command, flag, since)) = later_flag(&cli.command) {
+        if let Some(server) = client.too_old_for(since)? {
+            let reason = too_old_for_flag(command, flag, since, server);
+            return report_unwritten(reason, cli.json, command, sink);
         }
     }
     let argv = forwarded_argv()?;

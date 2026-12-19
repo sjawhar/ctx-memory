@@ -46,6 +46,7 @@ command marker page
   arg <ENDS_AT>: positional 2, one value, <ENDS_AT>, num_args 1, required
 command marker show
 command open
+  arg --kind: one value, <KIND>, num_args 1, one of meeting
   arg --linked: values, repeatable, <FIELD=VALUE[,VALUE…]>, num_args 1
   arg --overdue: flag
   arg --owner: values, repeatable, <NAME>, num_args 1, split at ','
@@ -253,6 +254,7 @@ values marker show --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b"
 probe open: open -> runs
 probe open --content-net: open --content-net -> runs
 probe open --json: open --json -> runs
+probe open --kind: open --kind meeting -> runs
 probe open --linked: open --linked x=y -> runs
 probe open --memory: open --memory x -> refused, parsed as forward
 probe open --overdue: open --overdue -> runs
@@ -260,18 +262,26 @@ probe open --owner: open --owner x -> runs
 probe open --threads: open --threads -> runs
 probe open --waiting-on: open --waiting-on x -> runs
 pair open --content-net --json: open --content-net --json -> runs
+pair open --content-net --kind: open --content-net --kind meeting -> runs
 pair open --content-net --linked: open --content-net --linked x=y -> runs
 pair open --content-net --memory: open --content-net --memory x -> refused, parsed as forward
 pair open --content-net --overdue: open --content-net --overdue -> runs
 pair open --content-net --owner: open --content-net --owner x -> runs
 pair open --content-net --threads: open --content-net --threads -> runs
 pair open --content-net --waiting-on: open --content-net --waiting-on x -> runs
+pair open --json --kind: open --json --kind meeting -> runs
 pair open --json --linked: open --json --linked x=y -> runs
 pair open --json --memory: open --json --memory x -> refused, parsed as forward
 pair open --json --overdue: open --json --overdue -> runs
 pair open --json --owner: open --json --owner x -> runs
 pair open --json --threads: open --json --threads -> runs
 pair open --json --waiting-on: open --json --waiting-on x -> runs
+pair open --kind --linked: no argv parses
+pair open --kind --memory: open --kind meeting --memory meeting -> refused, parsed as forward
+pair open --kind --overdue: open --kind meeting --overdue -> runs
+pair open --kind --owner: open --kind meeting --owner meeting -> runs
+pair open --kind --threads: open --kind meeting --threads -> runs
+pair open --kind --waiting-on: open --kind meeting --waiting-on meeting -> runs
 pair open --linked --memory: open --linked x=y --memory x=y -> refused, parsed as forward
 pair open --linked --overdue: open --linked x=y --overdue -> runs
 pair open --linked --owner: open --linked x=y --owner x=y -> runs
@@ -287,6 +297,7 @@ pair open --overdue --waiting-on: open --overdue --waiting-on x -> runs
 pair open --owner --threads: open --owner x --threads -> runs
 pair open --owner --waiting-on: open --owner x --waiting-on x -> runs
 pair open --threads --waiting-on: open --threads --waiting-on x -> runs
+values open --kind: "meeting"
 values open --linked: "x=y"
 values open --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 values open --owner: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"

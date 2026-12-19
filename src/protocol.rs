@@ -32,7 +32,9 @@ use crate::marker;
 /// - 3: [`CHANGE_ROUTE`] deletes records and puts records in one commit ([`ChangeRequest`]), so
 ///   a record a page links goes together with the page's put that takes the link out.
 /// - 4: `ctx dossier --named` lists only the records whose `name` or one of whose `aliases` is
-///   the entity, through [`COMMAND_ROUTE`]; a client sends it only from [`NAMED_SINCE`].
+///   the entity, and `ctx open --kind meeting` lists the meetings still `open` or `scheduled`,
+///   both through [`COMMAND_ROUTE`]; a client sends them only from [`NAMED_SINCE`] and
+///   [`OPEN_KIND_SINCE`].
 pub const VERSION: u32 = 4;
 
 /// The header in which a request names its deadline: the milliseconds its client will still
@@ -67,6 +69,11 @@ pub const CHANGED_SINCE: u32 = 3;
 /// as an argument it does not know, which reads as if the client lacked it, so a client sends
 /// `dossier --named` only to a server of this protocol or later.
 pub const NAMED_SINCE: u32 = 4;
+
+/// The oldest server protocol that takes `ctx open --kind`. An older server refuses the flag as
+/// an argument it does not know, as it refuses `--named`, so a client sends `open --kind` only to
+/// a server of this protocol or later.
+pub const OPEN_KIND_SINCE: u32 = 4;
 
 /// The `expect_sha256` of a writer that found no record at the path: the put creates it, and is
 /// stale if a record is there.
