@@ -280,14 +280,17 @@ if [ -n "$records" ]; then
     done <"$records"
 fi
 awk -F '\t' '$1 == "keep" { print $2 }' "$scratch/thread-answers" | sort -u >"$scratch/threads"
-awk -F '\t' '$1 == "drop" { print $2 }' "$scratch/thread-answers" | sort -u | comm -23 - "$scratch/threads" |
-    while IFS= read -r key; do
-        printf 'thread-trial: thread %s has no eligible messages; not replayed\n' "$key"
-    done
-awk -F '\t' '$1 == "unheld" { print $2 }' "$scratch/thread-answers" | sort -u | comm -23 - "$scratch/threads" |
-    while IFS= read -r key; do
-        printf 'thread-trial: thread %s has no stored message in the share; not replayed\n' "$key"
-    done
+# Prints `thread-trial: thread <key> <why>; not replayed` for each thread classified <label> that
+# no run replays.
+not_replayed() {
+    awk -F '\t' -v label="$1" '$1 == label { print $2 }' "$scratch/thread-answers" | sort -u |
+        comm -23 - "$scratch/threads" |
+        while IFS= read -r key; do
+            printf 'thread-trial: thread %s %s; not replayed\n' "$key" "$2"
+        done
+}
+not_replayed drop 'has no eligible messages'
+not_replayed unheld 'has no stored message in the share'
 # A replay call takes as many threads as its workers take in one round, and each call is a task
 # attempt of its run, numbered 0 to 99 (run-cycle.sh), with up to REVIEW_DRAINS more calls after
 # the last to drain the reviews still waiting; so run A, one thread a session to each of four
