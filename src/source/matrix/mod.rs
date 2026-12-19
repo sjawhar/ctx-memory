@@ -130,16 +130,5 @@ fn parse_config(value: &Value, scheme: &str) -> Result<MatrixConfig> {
     Ok(config)
 }
 
-/// Checks that `stream` is a room id, the shape of a Matrix source's streams
-/// ([`records::is_room_id`]). Which rooms the source reads it learns as it fetches. Each room's
-/// cursor reads a bare RFC 3339 time as the time to read from (`Walk::start` in `fetch.rs`,
-/// `TokenCursor::Time`).
-pub(super) fn check_rewind_stream(stream: &str) -> Result<()> {
-    if records::is_room_id(stream) {
-        return Ok(());
-    }
-    bail!("a matrix source's streams are room ids, such as !room:example.org, not {stream}")
-}
-
 #[cfg(test)]
 mod tests;

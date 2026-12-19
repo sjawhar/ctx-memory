@@ -112,8 +112,8 @@ fn a_homeserver_without_timestamp_to_event_is_read_back_from_the_end() -> Result
     Ok(())
 }
 
-/// A room read from a time on a homeserver without `/timestamp_to_event`, as a rewound room
-/// is, pages back from the room's end at most `BACKWARD_PAGES` pages. A room busier than that
+/// A room read from a time on a homeserver without `/timestamp_to_event` pages back from the
+/// room's end at most `BACKWARD_PAGES` pages. A room busier than that
 /// since the time leaves events unread, and the warning names the span they lie in, from the
 /// time to the oldest event the pages reached.
 #[test]

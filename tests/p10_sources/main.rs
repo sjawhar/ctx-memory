@@ -7,3 +7,4 @@ mod drive;
 mod drive_job_log;
 mod fixtures;
 mod gmail;
+mod rewind;

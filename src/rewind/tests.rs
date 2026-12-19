@@ -154,11 +154,11 @@ fn the_first_window_at_or_after_at_reads_the_stream_from_its_time() -> Result<()
     Ok(())
 }
 
-/// A Drive, Gmail or Calendar stream keeps the token its cursor carries, a Matrix room the event
-/// its cursor names, and a GitHub stream the head it held, so what changed since the last fetch
-/// that no listing by time names is still read. A stream rewound in the middle of a catch-up
-/// keeps that catch-up's start when it is earlier than `from`, for a token that expires to list
-/// again from. Control: a Slack channel, whose cursor is a time, is handed the bare time.
+/// A Drive, Gmail or Calendar stream keeps the token its cursor carries, and a GitHub stream the
+/// head it held, so what changed since the last fetch that no listing by time names is still
+/// read. A stream rewound in the middle of a catch-up keeps that catch-up's start when it is
+/// earlier than `from`, for a token that expires to list again from. Control: a Slack channel,
+/// whose cursor is a time, is handed the bare time.
 #[test]
 fn a_rewind_keeps_the_token_of_a_stream_whose_cursor_carries_one() -> Result<()> {
     let cases = [
@@ -185,12 +185,6 @@ fn a_rewind_keeps_the_token_of_a_stream_whose_cursor_carries_one() -> Result<()>
             "me",
             "2026-10-25T00:00:00Z/2026-11-28T00:00:00Z#9001",
             "2026-10-25T00:00:00Z/2026-11-01T00:00:00Z#9001",
-        ),
-        (
-            "matrix",
-            "!family:example.org",
-            "$ev0001@2026-11-30T23:45:00Z",
-            "2026-11-01T00:00:00Z/2026-11-01T00:00:00Z#$ev0001",
         ),
         (
             "github",
@@ -229,6 +223,44 @@ fn a_rewind_keeps_the_token_of_a_stream_whose_cursor_carries_one() -> Result<()>
             "{source}"
         );
     }
+    Ok(())
+}
+
+/// A fetch never rewinds a Matrix room, should an entry for one reach it past the load's check:
+/// it leaves the entry alone, says why, and the room keeps its cursor.
+#[test]
+fn a_fetch_never_rewinds_a_matrix_room() -> Result<()> {
+    let rewinds = [entry(
+        "matrix",
+        "!family:example.org",
+        "2026-11-01T00:00:00Z",
+        "2026-12-01T00:00:00Z",
+    )];
+    let kept = "$ev0001@2026-11-30T23:45:00Z";
+    let mut cursors = stored_in("matrix", "!family:example.org", kept, BEFORE);
+    let window = WindowId::parse(AT)?;
+    let rewound = apply(
+        &rewinds,
+        &sources()?,
+        &Record::default(),
+        &mut cursors,
+        &window,
+        everywhere,
+    )?;
+    assert!(rewound.applied.is_empty(), "{rewound:?}");
+    let [line] = rewound.skipped.as_slice() else {
+        anyhow::bail!("{:?} is not one line", rewound.skipped);
+    };
+    assert!(
+        line.starts_with(
+            "source matrix stream !family:example.org is not rewound: source matrix is a Matrix source: a Matrix room's timeline order"
+        ),
+        "{line}"
+    );
+    assert_eq!(
+        cursor_in(&cursors, "matrix", "!family:example.org"),
+        Some((kept, BEFORE))
+    );
     Ok(())
 }
 

@@ -118,9 +118,9 @@ fn the_sources_alone_load() -> Result<()> {
     Ok(())
 }
 
-/// Every stream a built-in source reads takes a bare RFC 3339 time as its cursor, so each can
-/// be rewound: the Drive changes feed, its Meet folder and each shared drive, the Gmail mailbox,
-/// each listed calendar, a Slack channel, a GitHub repository and a Matrix room.
+/// Every stream a rewound kind reads takes a bare RFC 3339 time as its cursor, so each can be
+/// rewound: the Drive changes feed, its Meet folder and each shared drive, the Gmail mailbox,
+/// each listed calendar, a Slack channel and a GitHub repository.
 #[test]
 fn each_built_in_kind_takes_a_rewind_of_a_stream_it_reads() -> Result<()> {
     let rewinds = [
@@ -132,7 +132,6 @@ fn each_built_in_kind_takes_a_rewind_of_a_stream_it_reads() -> Result<()> {
         ("slack", "C0EXAMPLE01"),
         ("slack", "G0EXAMPLE02"),
         ("github", "github:example-org/example"),
-        ("matrix", "!family:example.org"),
     ]
     .iter()
     .map(|(source, stream)| rewind(source, stream))
@@ -166,7 +165,6 @@ fn a_rewind_of_a_stream_its_kind_cannot_have_fails_the_load_naming_the_entry() -
         // A direct message is read only with direct_messages = true.
         ("slack", "D0EXAMPLE03", "Slack conversation id"),
         ("github", "example-org/example", "github:<owner>/<name>"),
-        ("matrix", "#family:example.org", "room id"),
     ];
     for (source, stream, why) in cases {
         let output = load(&rewind(source, stream))?;
@@ -197,6 +195,25 @@ fn a_rewind_of_a_stream_the_source_no_longer_reads_loads() -> Result<()> {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    Ok(())
+}
+
+/// A Matrix source is never rewound: a room's timeline order and its message dates disagree
+/// when a bridge delivers late, so a rewind could not promise to lose nothing. The load fails,
+/// naming the entry and why, for any stream, a room id included.
+#[test]
+fn a_rewind_of_a_matrix_source_fails_the_load_naming_why() -> Result<()> {
+    for stream in ["!family:example.org", "#family:example.org"] {
+        let output = load(&rewind("matrix", stream))?;
+        assert_refused(
+            &output,
+            &[
+                &format!("ingest.rewind entry 1 (source matrix, stream {stream})"),
+                "source matrix is a Matrix source",
+                "timeline order and its message dates disagree when a bridge delivers messages late",
+            ],
+        );
+    }
     Ok(())
 }
 

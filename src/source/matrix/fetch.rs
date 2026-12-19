@@ -23,7 +23,7 @@ use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::{
     emit_stream, emit_stream_with_stop, latest_believable, token_cursor, FetchRequest, Message,
-    SliceCursor, TokenCursor, Warning, CLOCK_SKEW_MARGIN, PROTOCOL_VERSION,
+    TokenCursor, Warning, CLOCK_SKEW_MARGIN, PROTOCOL_VERSION,
 };
 
 use super::homeserver::{members, Direction, Found, Reader};
@@ -643,16 +643,6 @@ struct Walk<'w, 'c> {
     believable: DateTime<Utc>,
 }
 
-/// What a read back from a point in a room reached ([`Walk::back`]).
-#[derive(Default)]
-struct Back {
-    /// The events it read, oldest first.
-    events: Vec<Value>,
-    /// When it stopped at [`BACKWARD_PAGES`] short of its time, the words that name the span it
-    /// left unread.
-    short: Option<String>,
-}
-
 fn is_message_type(event: &Value) -> bool {
     matches!(
         event.get("type").and_then(Value::as_str),
@@ -661,14 +651,9 @@ fn is_message_type(event: &Value) -> bool {
 }
 
 impl Walk<'_, '_> {
-    /// Reads on from the cursor: after its event, from its time, or from the backfill start. A
-    /// rewound cursor, a sliced one, reads from its time and on past the event it keeps
-    /// ([`Self::read_rewound`]).
+    /// Reads on from the cursor: after its event, from its time, or from the backfill start.
     fn start(&mut self, cursor: Option<&str>) -> Result<()> {
         let room = self.room.id;
-        if let Some(rewound) = cursor.and_then(SliceCursor::parse) {
-            return self.read_rewound(rewound.token, rewound.through);
-        }
         match cursor.map(TokenCursor::parse) {
             Some(TokenCursor::Token {
                 token,
@@ -703,40 +688,32 @@ impl Walk<'_, '_> {
     /// Reads from `time`: from the first event dated at or after it, and from the events placed
     /// before that one that are dated after it, which a bridge's late delivery puts there.
     fn read_from_time(&mut self, time: DateTime<Utc>) -> Result<()> {
-        match self.reader.timestamp_to_event(self.room.id, time)? {
-            Err(_) => self.halt = Some(Halt::Stopped),
-            Ok(found) => self.read_from_found(found, time)?,
-        }
-        Ok(())
-    }
-
-    /// [`Self::read_from_time`], from what `/timestamp_to_event` found for `time`.
-    fn read_from_found(&mut self, found: Found, time: DateTime<Utc>) -> Result<()> {
         let room = self.room.id;
-        match found {
-            Found::Nothing => {
+        match self.reader.timestamp_to_event(room, time)? {
+            Err(_) => self.halt = Some(Halt::Stopped),
+            Ok(Found::Nothing) => {
                 self.position = Position::Time(time);
                 self.reached_end = true;
             }
-            Found::Unsupported => self.read_back_from_end(time)?,
-            Found::Event(first) => {
+            Ok(Found::Unsupported) => self.read_back_from_end(time)?,
+            Ok(Found::Event(first)) => {
                 match self.reader.context(room, &first)? {
                     Err(_) => self.halt = Some(Halt::Stopped),
                     Ok(None) => {
                         self.warnings.push(Warning::about(
-                        pointer(self.room.scheme, room, &first),
-                        format!(
-                            "the homeserver named {first} as the first event at {} and then served no context for it; reading back from the room's end",
-                            rfc3339(time)
-                        ),
-                    ));
+                            pointer(self.room.scheme, room, &first),
+                            format!(
+                                "the homeserver named {first} as the first event at {} and then served no context for it; reading back from the room's end",
+                                rfc3339(time)
+                            ),
+                        ));
                         self.read_back_from_end(time)?;
                     }
                     Ok(Some(context)) => {
                         self.learn(&context.state);
                         let earlier = match context.start {
                             Some(start) => match self.back(Some(start), time)? {
-                                Some(back) => self.said_short(back),
+                                Some(events) => events,
                                 None => return Ok(()),
                             },
                             None => Vec::new(),
@@ -756,79 +733,10 @@ impl Walk<'_, '_> {
         Ok(())
     }
 
-    /// Reads a room a rewind handed `kept`, the event its stored cursor named, and `time`
-    /// ([`crate::rewind`]). Back from `kept`, it reads each event placed before it and dated at
-    /// or after `time`; then `kept` itself, and on from it to the end of the timeline exactly as
-    /// a cursor that names it reads, so an event placed after it is read whatever its date, such
-    /// as a batch a bridge delivered late.
-    ///
-    /// The read back stops after [`BACKWARD_PAGES`] pages. When it stops short of `time` on a
-    /// homeserver with `/timestamp_to_event`, the room is read from `time` instead
-    /// ([`Self::read_from_found`]): forward from the first event dated at or after `time`,
-    /// [`ROOM_PAGES`] pages a run with the cursor moving each run, past `kept` with no date
-    /// filter, so the whole span is read and the late batch too. A homeserver without it keeps
-    /// what the read back reached, with the warning that names the span left unread. A homeserver
-    /// that no longer serves `kept` is read from `time`.
-    fn read_rewound(&mut self, kept: &str, time: DateTime<Utc>) -> Result<()> {
-        let room = self.room.id;
-        match self.reader.context(room, kept)? {
-            Err(_) => self.halt = Some(Halt::Stopped),
-            Ok(None) => {
-                self.warnings.push(Warning::about(
-                    pointer(self.room.scheme, room, kept),
-                    format!(
-                        "the homeserver no longer serves {kept}, the event this room's cursor names; reading from {}",
-                        rfc3339(time)
-                    ),
-                ));
-                self.read_from_time(time)?;
-            }
-            Ok(Some(context)) => {
-                self.learn(&context.state);
-                let back = match context.start {
-                    Some(start) => match self.back(Some(start), time)? {
-                        Some(back) => back,
-                        None => return Ok(()),
-                    },
-                    None => Back::default(),
-                };
-                if back.short.is_some() {
-                    match self.reader.timestamp_to_event(room, time)? {
-                        Err(_) => {
-                            self.halt = Some(Halt::Stopped);
-                            return Ok(());
-                        }
-                        Ok(Found::Unsupported) => {}
-                        Ok(found) => return self.read_from_found(found, time),
-                    }
-                }
-                let mut earlier = self.said_short(back);
-                earlier.push(context.event);
-                if self.replay(&earlier, time)? {
-                    let end = context.end.ok_or_else(|| {
-                        anyhow!("the homeserver's context of {kept} in {room} has no end token")
-                    })?;
-                    self.forward(end)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The events a read back reached, oldest first, after saying, when it stopped short of its
-    /// time, which span it left unread.
-    fn said_short(&mut self, back: Back) -> Vec<Value> {
-        if let Some(short) = back.short {
-            self.warnings.push(Warning::new(short));
-        }
-        back.events
-    }
-
     /// Reads back from the room's end past `time`, then on from there, for a homeserver that
     /// cannot say where `time` falls in the room.
     fn read_back_from_end(&mut self, time: DateTime<Utc>) -> Result<()> {
-        if let Some(back) = self.back(None, time)? {
-            let events = self.said_short(back);
+        if let Some(events) = self.back(None, time)? {
             if self.replay(&events, time)? {
                 self.reached_end = true;
             }
@@ -872,9 +780,8 @@ impl Walk<'_, '_> {
 
     /// Pages back from `from`, or from the room's end, until a page holds only events dated
     /// before `time` or the room's start, for at most [`BACKWARD_PAGES`] pages. The events it
-    /// read come back oldest first, with the words that name the span it left unread when it
-    /// stopped at that limit ([`Back::short`]); `None` when the run stopped.
-    fn back(&mut self, from: Option<String>, time: DateTime<Utc>) -> Result<Option<Back>> {
+    /// read come back oldest first; `None` when the run stopped.
+    fn back(&mut self, from: Option<String>, time: DateTime<Utc>) -> Result<Option<Vec<Value>>> {
         let mut events = Vec::new();
         let mut from = from;
         for _ in 0..BACKWARD_PAGES {
@@ -895,10 +802,7 @@ impl Walk<'_, '_> {
             let next = page.end.filter(|end| Some(end) != from.as_ref());
             if older || next.is_none() {
                 events.reverse();
-                return Ok(Some(Back {
-                    events,
-                    short: None,
-                }));
+                return Ok(Some(events));
             }
             from = next;
         }
@@ -906,15 +810,12 @@ impl Walk<'_, '_> {
             .last()
             .and_then(sent_at)
             .map_or_else(|| "its start".to_owned(), rfc3339);
-        let short = format!(
+        self.warnings.push(Warning::new(format!(
             "{BACKWARD_PAGES} pages back from where this room's read starts reach only to {reached}: the events dated from {} to {reached} are not read",
             rfc3339(time)
-        );
+        )));
         events.reverse();
-        Ok(Some(Back {
-            events,
-            short: Some(short),
-        }))
+        Ok(Some(events))
     }
 
     /// Reads `events`, oldest first, leaving out those dated before `time`, which are older
