@@ -312,7 +312,7 @@ fn validate_source_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserConfig {
     pub memory: Option<String>,

@@ -141,11 +141,9 @@ impl Gate {
 
 /// A served clone whose share holds windows of one echo message each, served at the local door
 /// once [`Share::serve`] is called. Dropped, it opens every gate before it stops serving, so no
-/// command is left waiting on one, and removes its directories.
+/// command is left waiting on one, and removes its directory.
 struct Share {
     root: PathBuf,
-    /// The state directory of the tree as a write reopens it, which holds its record index.
-    reopened: PathBuf,
     shared: Arc<Shared>,
     ids: Vec<String>,
     gates: Vec<(usize, Gate)>,
@@ -154,12 +152,9 @@ struct Share {
 
 impl Share {
     /// `count` windows, oldest first; the delta of the window at each place `gated` names is a
-    /// [`Gate`]. The tree's `ctx.toml` names the share, so a tree a write reopens reads it too.
-    ///
-    /// A write checks its records against the record index of the tree as it reopens it, which
-    /// keeps its state in the user's state directory, not in this test's, and builds an index
-    /// there from the whole share when it finds none. That index is built here, before anything
-    /// is timed, as a server builds its own when it starts, and it goes with the share.
+    /// [`Gate`]. The tree's `ctx.toml` names the share. The record index holds every window
+    /// before anything is timed, as a server's does once it has started: a write reads into it
+    /// only the windows it lacks.
     fn new(label: &str, count: usize, gated: &[usize]) -> Result<Self> {
         Self::build(label, count, gated, false)
     }
@@ -210,19 +205,6 @@ impl Share {
             &["commit", "--quiet", "--all", "-m", "name the share"],
         )?;
         git(&tree, &["push", "--quiet"])?;
-        let (read, index) = dirs_of(&Context::open(&tree)?)?;
-        anyhow::ensure!(
-            read.root() == data,
-            "the tree reads its windows from {}, not from this test's {}",
-            read.root().display(),
-            data.display()
-        );
-        let reopened = index.root().to_path_buf();
-        anyhow::ensure!(
-            reopened.ends_with(&id),
-            "the reopened tree keeps its state in {}, which is not this test's own",
-            reopened.display()
-        );
         let shared = Arc::new(Shared::new(Context::open_isolated(
             &tree,
             &root.join("state"),
@@ -230,15 +212,18 @@ impl Share {
         shared.index_done();
         let mut share = Self {
             root,
-            reopened,
             shared,
             ids: Vec::new(),
             gates: Vec::new(),
             runtime: None,
         };
-        if share.reopened.exists() {
-            std::fs::remove_dir_all(&share.reopened)?;
-        }
+        let (read, index) = dirs_of(&*share.shared.tree()?)?;
+        anyhow::ensure!(
+            read.root() == data,
+            "the tree reads its windows from {}, not from this test's {}",
+            read.root().display(),
+            data.display()
+        );
         for place in 0..count {
             let (id, delta) = window(&data, place)?;
             let path = data.join("windows").join(&id).join("delta.json");
@@ -338,12 +323,8 @@ impl Drop for Share {
             }
         }
         drop(self.runtime.take());
-        for directory in [&self.root, &self.reopened] {
-            if let Err(error) = std::fs::remove_dir_all(directory) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("removing {}: {error}", directory.display());
-                }
-            }
+        if let Err(error) = std::fs::remove_dir_all(&self.root) {
+            eprintln!("removing {}: {error}", self.root.display());
         }
     }
 }
@@ -440,9 +421,6 @@ fn finishes_within<T>(handle: &std::thread::JoinHandle<T>, bound: Duration) -> b
 /// window, so it has listed the share and read every other window by then. The write must land
 /// within [`WRITE_BOUND`]; held behind the command, it would wait until the test opens the gate.
 /// The command's answer is what a local run prints.
-///
-/// The write is the test's only one: a write reloads the tree, and a tree reloaded outside a
-/// test's own state directory would build a record index of its own from the whole share.
 #[test]
 fn a_long_eligible_beside_a_write_does_not_hold_the_write_back() -> Result<()> {
     let mut share = Share::new("eligible-beside-a-write", WINDOWS, &[WINDOWS - 1])?;

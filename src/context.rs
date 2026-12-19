@@ -19,6 +19,10 @@ pub struct Context {
     pub tree: Tree,
     pub json: bool,
     user: UserConfig,
+    /// The directory the caller named to keep this tree's state under, when it named one rather
+    /// than leaving it to the user configuration and the environment. [`Context::reopen`] keeps
+    /// it.
+    state_base: Option<PathBuf>,
     state: OnceCell<StateDir>,
     data: OnceCell<DataDir>,
     index: OnceCell<Index>,
@@ -117,18 +121,18 @@ impl Context {
         root: &std::path::Path,
         json: bool,
         user: UserConfig,
-        initial_state_base: Option<PathBuf>,
+        state_base: Option<PathBuf>,
     ) -> Result<Self> {
         let config = TreeConfig::load(root)?;
         let tree = Tree::load(root, &config)?;
         let state = OnceCell::new();
-        if let Some(initial_state_base) = initial_state_base {
+        if let Some(state_base) = &state_base {
             let id = config
                 .id
                 .as_deref()
                 .ok_or_else(|| anyhow!("ctx.toml id is required to resolve plugin state"))?;
             state
-                .set(StateDir::new(initial_state_base.join(id)))
+                .set(StateDir::new(state_base.join(id)))
                 .map_err(|_| anyhow!("plugin state directory was not retained"))?;
         }
         let citations = Citations::of(&tree);
@@ -137,12 +141,41 @@ impl Context {
             tree,
             json,
             user,
+            state_base,
             state,
             data: OnceCell::new(),
             index: OnceCell::new(),
             embedding: OnceCell::new(),
             citations,
         })
+    }
+
+    /// This tree read again from its root as it was opened: with the same user configuration,
+    /// output format and state base. A server reloads its tree this way after a write, a pull or
+    /// a recovery, so the tree it serves after keeps the state directory it was started with.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tree configuration or the tree cannot be loaded.
+    pub fn reopen(&self) -> Result<Self> {
+        Self::load_at(
+            &self.tree.root,
+            self.json,
+            self.user.clone(),
+            self.state_base.clone(),
+        )
+    }
+
+    /// Puts this tree, read again ([`Context::reopen`]), in its own place ([`Context::replace`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tree configuration or the tree cannot be loaded; this context
+    /// is then left as it was.
+    pub fn reload(&mut self) -> Result<()> {
+        let next = self.reopen()?;
+        self.replace(next);
+        Ok(())
     }
 
     /// Returns this tree's full-text index, building it on first use.
@@ -412,6 +445,7 @@ mod tests {
             tree,
             json: false,
             user: UserConfig::default(),
+            state_base: None,
             state: OnceCell::new(),
             data: OnceCell::new(),
             index: OnceCell::new(),
