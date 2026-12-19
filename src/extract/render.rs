@@ -28,8 +28,10 @@ use crate::protocol::{sha256_hex, RecordFile, ABSENT};
 use crate::unit::joins::{normalized as one_line, FoundBy, Meeting};
 use crate::unit::Unit;
 
-/// The renderer's version, part of the extractor version: a change to what it writes changes
-/// this.
+/// The version of what the extractor does with an answer, kept by hand: what the renderer
+/// writes, what the checks refuse and the tier each quote takes. It is part of the extractor
+/// version. `tests/extract_rules/golden.rs` records it beside what all three give a fixed unit,
+/// and fails when that output changes with no bump.
 pub const RENDERER_VERSION: u32 = 1;
 
 /// The `owner_note` of a new record that names no owner, when the model gives none.

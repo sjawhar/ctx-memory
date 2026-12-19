@@ -1,0 +1,21 @@
+{
+  "refusals": [
+    "quote slack:C0EXAMPLE01/1793003600.000100: r1's evidence: the quote \"not in the reply\" is not in the text of slack:C0EXAMPLE01/1793003600.000100; copy it word for word",
+    "state-pointer r1: r1 (questions/launch-date.md): the state answered differs from the record's status open, so it needs state_pointer and state_quote",
+    "uncited slack:C0EXAMPLE01/1793000000.000100: the new message slack:C0EXAMPLE01/1793000000.000100 has no evidence, new record or disposition; give it one"
+  ],
+  "rendered": {
+    "commitments/announce-the-launch.md": "---\ntype: commitment\nstatus: open\ntitle: \"Announce the launch\"\nwhat: \"Announce the launch date.\"\ndue: 2026-11-13\nowner: \"Kim Lee\"\nquotes:\n  - quote: \"The widget release launches on November 12\"\n    source: \"slack:C0EXAMPLE01/1793003600.000100\"\n    tier: 2\n---\nAnnounce the launch date.\n\nNo date stated; review by 2026-11-13\n",
+    "questions/launch-date.md": "---\ntype: question\nstatus: answered\ntitle: 'When does the widget release launch?'\nquestion: When does the widget release launch?\nrevisit_by: 2026-11-13\nowner: Kim Lee\nquotes:\n  - quote: \"Could someone confirm the launch date for the widget release?\"\n    source: \"slack:C0EXAMPLE01/1793000000.000100\"\n    tier: 1\n  - quote: \"The widget release launches on November 12\"\n    source: \"slack:C0EXAMPLE01/1793003600.000100\"\n    tier: 2\n---\nAsked in the release channel.\n\n## Changes\n\n- 2026-10-30 answered: \"The widget release launches on November 12\" (slack:C0EXAMPLE01/1793003600.000100)\n"
+  },
+  "renderer_version": 1,
+  "thread": "slack:C0EXAMPLE01/1793000000.000100",
+  "tiers": {
+    "agent": 3,
+    "calendar": 3,
+    "mail colleague": 2,
+    "slack colleague": 2,
+    "slack other": 1,
+    "transcript": 3
+  }
+}

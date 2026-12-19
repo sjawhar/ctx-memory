@@ -4,6 +4,8 @@
 
 #[path = "extract_rules/checks.rs"]
 mod checks;
+#[path = "extract_rules/golden.rs"]
+mod golden;
 #[path = "extract_rules/render.rs"]
 mod render;
 #[path = "extract_rules/tiers.rs"]
