@@ -334,132 +334,187 @@ fn snippet(text: &str, start: usize) -> Result<String> {
         .collect())
 }
 
-/// Words that stand in for a record's content rather than being any of it. A body whose every
-/// word is one of these says nothing however it is spelled or decorated: `PLACEHOLDER`,
-/// `[TODO]`, `TODO: write this.`, `The body goes here.`, the lorem ipsum filler, or the
-/// shorthand a writer leaves for the part of a record it did not send, `[rest of record
-/// unchanged]`, `<existing content>`, `(same as before)`.
-const PLACEHOLDER_WORDS: &[&str] = &[
-    "a",
-    "ad",
-    "add",
-    "added",
-    "adipiscing",
-    "aliqua",
-    "aliquip",
-    "amet",
-    "as",
-    "be",
-    "before",
-    "body",
-    "coming",
-    "commodo",
-    "consectetur",
-    "consequat",
+/// Words that mark a body as a stand-in for content: alone or beside the other stand-in words,
+/// they say nothing. `PLACEHOLDER`, `[TODO]`, `TBD.`, `<existing content>`, `[rest of record
+/// unchanged]`, the lorem ipsum filler.
+const MARKER_WORDS: &[&str] = &[
     "content",
     "contents",
+    "fixme",
+    "ipsum",
+    "lorem",
+    "placeholder",
+    "platzhalter",
+    "stub",
+    "tba",
+    "tbc",
+    "tbd",
+    "tk",
+    "todo",
+    "unchanged",
+    "wip",
+    "xxx",
+];
+
+/// Short words that say nothing on their own either: a body of nothing else, `None.`,
+/// `Pending.`, `Coming soon.`, `To be written.`, `# Draft`, `(empty)`, is no record.
+const FILLER_WORDS: &[&str] = &[
+    "a",
+    "added",
+    "be",
+    "body",
+    "coming",
     "determined",
-    "do",
-    "dolor",
-    "dolore",
     "draft",
-    "ea",
-    "eiusmod",
-    "elit",
     "empty",
-    "enim",
-    "et",
-    "ex",
-    "exercitation",
-    "existing",
     "fill",
     "filled",
-    "fixme",
     "follow",
     "goes",
     "here",
     "holder",
     "in",
-    "incididunt",
-    "insert",
-    "ipsum",
     "it",
-    "labore",
-    "laboris",
     "later",
-    "lorem",
-    "magna",
     "me",
-    "minim",
     "n",
     "na",
     "nil",
-    "nisi",
     "none",
-    "nostrud",
     "null",
-    "of",
     "pending",
     "place",
-    "placeholder",
-    "platzhalter",
-    "quis",
     "record",
+    "soon",
+    "text",
+    "this",
+    "to",
+    "written",
+];
+
+/// Words a stand-in uses beside a marker, which say something without one: `TODO: write
+/// this.`, `Placeholder; will be rewritten.`, `## Summary` over `TBD`, the rest of the lorem
+/// ipsum filler are stand-ins, and `Write the draft.`, `Will do.`, `# Summary` are not.
+const MARKED_WORDS: &[&str] = &[
+    "ad",
+    "add",
+    "adipiscing",
+    "aliqua",
+    "aliquip",
+    "amet",
+    "as",
+    "before",
+    "commodo",
+    "consectetur",
+    "consequat",
+    "do",
+    "dolor",
+    "dolore",
+    "ea",
+    "eiusmod",
+    "elit",
+    "enim",
+    "et",
+    "ex",
+    "exercitation",
+    "existing",
+    "incididunt",
+    "insert",
+    "labore",
+    "laboris",
+    "magna",
+    "minim",
+    "nisi",
+    "nostrud",
+    "of",
+    "quis",
     "rest",
     "rewritten",
     "same",
     "sed",
     "sit",
-    "soon",
-    "stub",
     "summary",
-    "tba",
-    "tbc",
-    "tbd",
     "tempor",
-    "text",
     "the",
-    "this",
-    "tk",
-    "to",
-    "todo",
     "ullamco",
-    "unchanged",
     "ut",
     "veniam",
     "will",
-    "wip",
     "write",
-    "written",
-    "xxx",
 ];
 
-/// Whether `word` is one of [`PLACEHOLDER_WORDS`], in any letter case and in any width: a word
+/// Runs of words that mark a body as a stand-in as a marker word does: `To do.`, `(same as
+/// before)`, `The body goes here.`
+const MARKER_PHRASES: &[&[&str]] = &[&["to", "do"], &["same", "as", "before"], &["goes", "here"]];
+
+/// Which kind of stand-in a word is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StandIn {
+    Marker,
+    Filler,
+    Marked,
+}
+
+/// The kind of stand-in `word` is, if it is one, in any letter case and in any width: a word
 /// that is not ASCII is compared in its compatibility form (NFKC), so full-width
 /// `ＰＬＡＣＥＨＯＬＤＥＲ` is `PLACEHOLDER`.
-fn stands_in(word: &str) -> bool {
-    let listed = |word: &str| {
-        PLACEHOLDER_WORDS
-            .iter()
-            .any(|stand_in| word.eq_ignore_ascii_case(stand_in))
+fn stand_in(word: &str) -> Option<StandIn> {
+    let kind = |word: &str| {
+        let listed = |list: &[&str]| list.iter().any(|listed| word.eq_ignore_ascii_case(listed));
+        if listed(MARKER_WORDS) {
+            Some(StandIn::Marker)
+        } else if listed(FILLER_WORDS) {
+            Some(StandIn::Filler)
+        } else if listed(MARKED_WORDS) {
+            Some(StandIn::Marked)
+        } else {
+            None
+        }
     };
     if word.is_ascii() {
-        listed(word)
+        kind(word)
     } else {
-        listed(&word.nfkc().collect::<String>())
+        kind(&word.nfkc().collect::<String>())
     }
 }
 
-/// The finding for `doc` when its body says nothing: the body, which is the whole file when
-/// there is no frontmatter, holds no word but [`PLACEHOLDER_WORDS`] and links no record. A
-/// link is content, as on an index page, and so is any other word.
+/// Whether `body` says nothing: every word in it is a stand-in, and a [`MARKED_WORDS`] word
+/// counts as one only when a marker word or a [`MARKER_PHRASES`] run is in the body too. The
+/// first word that is no stand-in ends the check, so a body that says something costs one word.
+fn says_nothing(body: &str) -> bool {
+    let words = || {
+        body.split(|character: char| !character.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+    };
+    let mut has_marker = false;
+    let mut needs_marker = false;
+    for word in words() {
+        match stand_in(word) {
+            None => return false,
+            Some(StandIn::Marker) => has_marker = true,
+            Some(StandIn::Marked) => needs_marker = true,
+            Some(StandIn::Filler) => {}
+        }
+    }
+    if !needs_marker || has_marker {
+        return true;
+    }
+    let words: Vec<&str> = words().collect();
+    MARKER_PHRASES.iter().any(|phrase| {
+        words.windows(phrase.len()).any(|run| {
+            run.iter()
+                .zip(phrase.iter())
+                .all(|(word, listed)| word.eq_ignore_ascii_case(listed))
+        })
+    })
+}
+
+/// The finding for `doc` when its body says nothing ([`says_nothing`]): the body is the whole
+/// file when there is no frontmatter, and a body that links a record says something, as an
+/// index page does.
 fn empty_body(doc: &Doc) -> Result<Option<EmptyBody>> {
     let body = doc.body().trim();
-    let says_nothing = body
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .all(stands_in);
-    if !says_nothing || !wikilinks(body).is_empty() {
+    if !says_nothing(body) || !wikilinks(body).is_empty() {
         return Ok(None);
     }
     Ok(Some(EmptyBody {

@@ -991,8 +991,9 @@ fn a_record_whose_body_is_empty_or_a_placeholder_is_listed() -> Result<()> {
 }
 
 /// A short body that says something is a body: a heading, one sentence, a question, a link, a
-/// quotation, a number, a body in another script, or a sentence that starts with a placeholder
-/// word.
+/// quotation, a number, a body in another script, a sentence that starts with a placeholder
+/// word, or a short instruction made of words a placeholder also uses (`Write the draft.`,
+/// `Will do.`, `# Summary`), which count as stand-ins only beside a placeholder marker.
 #[test]
 fn a_short_body_that_says_something_is_not_an_empty_body() -> Result<()> {
     for body in [
@@ -1011,6 +1012,16 @@ fn a_short_body_that_says_something_is_not_an_empty_body() -> Result<()> {
         "The vendor renewal keeps the quarterly cadence.\n",
         "TODO list for the launch: ship the docs.\n",
         "None of the three vendors replied.\n",
+        "Write the draft.\n",
+        "Draft the summary.\n",
+        "Add a summary.\n",
+        "Will do.\n",
+        "Do it later.\n",
+        "Write the record.\n",
+        "Insert the text.\n",
+        "Summary of the draft.\n",
+        "# Summary\n",
+        "Ex.\n",
     ] {
         assert_eq!(
             empty_body_paths("said-something", &format!("{BODYLESS_DECISION}{body}"))?,
