@@ -160,9 +160,9 @@ fn force_kill_program(dir: &Path, test: u32) -> Vec<OsString> {
     ["sh", "-c", script.as_str()].map(Into::into).to_vec()
 }
 
-/// How long after this test's takeover a supervisor that stops the program correctly may still be
-/// stopping it: its first check after the clock move, a second at most, sends SIGTERM, and the
-/// next, another second, kills the program, with a second more for a loaded machine.
+/// How long after this test's clock move a supervisor that stops the program correctly may still
+/// be stopping it: its first check after the move, a second at most, sends SIGTERM, and the next,
+/// another second, kills the program, with a second more for a loaded machine.
 const STOPPING: Wait = Wait::from_secs(3);
 
 /// When the first write after this test's takeover that names an older generation arrived, and
@@ -182,22 +182,22 @@ fn refused_renewal(cloud: &Cloud, took: Instant, taken: i64) -> Result<Option<(I
         }))
 }
 
-/// Whether a renewal refused at `refused` came so soon after this test's takeover at `took` that a
-/// supervisor that stops the program correctly may still have been stopping it: no later than
-/// [`STOPPING`] after the takeover. The refusal's kill then came first, so the run cannot show the
-/// stop before takeover, and this test stalled until just before the renewal.
-fn within_stop(refused: Instant, took: Instant) -> bool {
-    refused <= took + STOPPING
+/// Whether a renewal refused at `refused` came no later than [`STOPPING`] after this test's clock
+/// move at `moved`, while a supervisor that stops the program correctly may still have been
+/// stopping it, or before the move. The refusal's kill may then have come first, so the run cannot
+/// show the stop before takeover, and this test stalled until the renewal was due.
+fn within_stop(refused: Instant, moved: Instant) -> bool {
+    refused <= moved + STOPPING
 }
 
 /// The failure for the program of
 /// [`lease_loss_force_kills_a_term_ignoring_program_and_its_descendant`] when it never saw
 /// SIGTERM, from the supervisor's renewal that storage refused after this test's takeover
-/// ([`refused_renewal`]). A refusal [`within_stop`] of the takeover means this test stalled until
-/// just before the renewal, which came before the supervisor's checks could send SIGTERM. A later
-/// refusal came when the supervisor should already have sent SIGTERM at its first check after
-/// the clock move (`moved`), once a second: either its thread stalled past that check or it sent
-/// no SIGTERM there, and both are named. With no refused write, `error` stands.
+/// ([`refused_renewal`]). A refusal [`within_stop`] of the clock move (`moved`) means this test
+/// stalled until the renewal was due, which came before the supervisor's checks after the move
+/// could send SIGTERM. A later refusal came when the supervisor should already have sent SIGTERM
+/// at its first check after the move, once a second: either its thread stalled past that check or
+/// it sent no SIGTERM there, and both are named. With no refused write, `error` stands.
 fn no_sigterm(
     error: anyhow::Error,
     cloud: &Cloud,
@@ -210,14 +210,14 @@ fn no_sigterm(
         return error;
     };
     let after_takeover = refused.duration_since(took);
-    if within_stop(refused, took) {
+    if within_stop(refused, moved) {
         let around_move = if refused <= moved {
             format!("{:?} before", moved.duration_since(refused))
         } else {
             format!("{:?} after", refused.duration_since(moved))
         };
         return anyhow!(
-            "this test stalled until just before the supervisor's renewal, due 30 s after it took the lease: the renewal arrived {after_takeover:?} after the takeover and {around_move} the clock move, within the {STOPPING:?} a supervisor that stops the program correctly may take to send SIGTERM and kill it, naming generation {named} where the takeover had written {taken}. Storage refused it, so the supervisor killed the program at once with no SIGTERM, as it must once another copy holds the lease (the run ended {ended:?}). The shutdown grace this test checks was never reached: {error:#}"
+            "this test stalled until the supervisor's renewal was due, 30 s after it took the lease: the renewal arrived {after_takeover:?} after the takeover and {around_move} the clock move, not later than the {STOPPING:?} after the move a supervisor that stops the program correctly may take to send SIGTERM and kill it, naming generation {named} where the takeover had written {taken}. Storage refused it, so the supervisor killed the program at once with no SIGTERM, as it must once another copy holds the lease (the run ended {ended:?}). The shutdown grace this test checks was never reached: {error:#}"
         );
     }
     anyhow!(
@@ -244,22 +244,24 @@ fn still_running(error: &anyhow::Error, pid: &str, descendant: &str) -> anyhow::
 
 /// The failure for a run that returned after the supervisor's renewal was refused at `refused`,
 /// naming generation `named`, whose kill may then have ended the run rather than the supervisor's
-/// stop before takeover. A refusal after [`within_stop`] of the takeover at `took` came when a
-/// correct supervisor would already have stopped the program, so the stop before takeover did not
-/// happen. One within it means this test stalled until just before the renewal, and the run
+/// stop before takeover. A refusal later than [`within_stop`] of the clock move at `moved` came
+/// when a correct supervisor would already have stopped the program, so the stop before takeover
+/// did not happen. One within it means this test stalled until the renewal was due, and the run
 /// cannot show which stop came first.
 fn stopped_by_refusal(
     refused: Instant,
     named: i64,
     took: Instant,
     taken: i64,
+    moved: Instant,
     returned: Instant,
 ) -> anyhow::Error {
     let after_takeover = refused.duration_since(took);
     let before_return = returned.duration_since(refused);
-    if within_stop(refused, took) {
+    if within_stop(refused, moved) {
         return anyhow!(
-            "this test stalled until just before the supervisor's renewal, due 30 s after it took the lease: the renewal arrived {after_takeover:?} after the takeover, naming generation {named} where the takeover had written {taken}, and storage refused it {before_return:?} before the run returned. A supervisor that stops the program before takeover needs up to {STOPPING:?} after the takeover, so this run cannot show whether it did or the refusal's kill ended the run"
+            "this test stalled until the supervisor's renewal was due, 30 s after it took the lease: the renewal arrived {after_takeover:?} after the takeover and {:?} after the clock move, naming generation {named} where the takeover had written {taken}, and storage refused it {before_return:?} before the run returned. A supervisor that stops the program before takeover needs up to {STOPPING:?} after the move, so this run cannot show whether it did or the refusal's kill ended the run",
+            refused.saturating_duration_since(moved)
         );
     }
     anyhow!(
@@ -367,7 +369,9 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
     if let Some((refused, named)) =
         refused_renewal(&cloud, took, taken)?.filter(|&(at, _)| at < returned)
     {
-        return Err(stopped_by_refusal(refused, named, took, taken, returned));
+        return Err(stopped_by_refusal(
+            refused, named, took, taken, moved, returned,
+        ));
     }
     assert!(
         parent_killed && descendant_killed,
