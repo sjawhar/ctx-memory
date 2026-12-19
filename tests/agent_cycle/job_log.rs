@@ -716,6 +716,12 @@ fn failed_writes() -> Vec<FailedWrite> {
         "detail": "no page links to decisions/q.md once this write is in"
     }]}})
     .to_string();
+    let refused_empty = json!({"data": {"findings": [{
+        "kind": "empty-body",
+        "path": "decisions/q.md",
+        "detail": "the body is only \"PLACEHOLDER\": a put replaces the whole record"
+    }]}})
+    .to_string();
     let stale = |paths: &[&str]| record_put(json!({"paths": paths, "result": "stale"}));
     vec![
         (put(&["decisions/ok.md"]), stale_one.clone(), "INFO", stale(&["decisions/ok.md"])),
@@ -774,6 +780,19 @@ fn failed_writes() -> Vec<FailedWrite> {
                 .to_owned(),
             "WARNING",
             record_put(json!({"paths": ["decisions/q.md"], "result": "refused", "refusals": ["orphan"]})),
+        ),
+        (
+            put(&["decisions/q.md"]),
+            refused_empty,
+            "WARNING",
+            record_put(json!({"paths": ["decisions/q.md"], "result": "refused", "refusals": ["empty-body"]})),
+        ),
+        (
+            put(&["decisions/q.md"]),
+            "refused decisions/q.md\n  empty-body — the body is only \"PLACEHOLDER\": a put replaces the whole record"
+                .to_owned(),
+            "WARNING",
+            record_put(json!({"paths": ["decisions/q.md"], "result": "refused", "refusals": ["empty-body"]})),
         ),
         (
             put(&["decisions/ok.md"]),

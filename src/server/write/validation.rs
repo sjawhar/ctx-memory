@@ -45,7 +45,9 @@ pub(super) fn inside_the_tree(root: &Path, path: &str) -> Result<PathBuf> {
 /// starts from. No key holds a candidate list or a line number, so an ambiguous link that gains
 /// a candidate, or an unsourced negative that moves to another line, is the finding it was.
 /// `ctx sweep`'s STALE and UNDATED lists are no structural findings, and its schema,
-/// frontmatter and rules findings are checked otherwise ([`check`]).
+/// frontmatter and rules findings are checked otherwise ([`check`]). An empty body is a warning
+/// in `ctx sweep` and a finding here: a write that empties a body, or adds a record with none,
+/// is refused, and one that leaves an already empty body as it was is not.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::server) enum Key {
     Gap { from: String, target: String },
@@ -54,6 +56,7 @@ pub(in crate::server) enum Key {
     Unquoted(String),
     Negative { path: String, snippet: String },
     Orphan(String),
+    EmptyBody(String),
 }
 
 impl From<&sweep::Gap> for Key {
@@ -97,6 +100,12 @@ pub(super) fn structure(sweep: &sweep::Findings) -> Structure {
         .chain(sweep.unquoted.iter().cloned().map(Key::Unquoted))
         .chain(sweep.negatives.iter().map(Key::from))
         .chain(sweep.orphans.iter().cloned().map(Key::Orphan))
+        .chain(
+            sweep
+                .empty_bodies
+                .iter()
+                .map(|empty| Key::EmptyBody(empty.path.clone())),
+        )
         .collect()
 }
 
@@ -324,6 +333,7 @@ fn new_structural_findings(
             ));
         }
     }
+    findings.extend(empty_body_findings(sweep, base, edits, added));
     let orphaned: Vec<&String> = sweep
         .orphans
         .iter()
@@ -331,6 +341,38 @@ fn new_structural_findings(
         .collect();
     findings.extend(orphan_findings(tree, &orphaned, edits, added));
     findings
+}
+
+/// One finding for each record whose body says nothing in the tree a write leaves (`sweep`) and
+/// did not in the tree it starts from: the write emptied the body, or added the record with no
+/// body. A record whose stored body already said nothing is no finding of the write.
+fn empty_body_findings(
+    sweep: &sweep::Findings,
+    base: Base<'_>,
+    edits: &[Edit<'_>],
+    added: &[String],
+) -> Vec<Finding> {
+    sweep
+        .empty_bodies
+        .iter()
+        .filter(|empty| {
+            base.lacks(
+                &Key::EmptyBody(empty.path.clone()),
+                &empty.path,
+                edits,
+                added,
+            )
+        })
+        .map(|empty| Finding {
+            kind: sweep::EMPTY_BODY.to_owned(),
+            path: empty.path.clone(),
+            detail: format!(
+                "{}: a put replaces the whole record, so send the record's real body with it \
+                 (`ctx record show`, or the `ctx_record_show` tool, prints a record whole)",
+                empty.describe()
+            ),
+        })
+        .collect()
 }
 
 /// One finding for each record of `orphaned`, which the write leaves with no page linking it.
@@ -491,10 +533,10 @@ pub(super) fn in_the_way(root: &Path, path: &str, batch: &[String]) -> Option<Fi
     None
 }
 
-/// What `ctx sweep` found wrong with this one written record itself: a schema violation,
-/// frontmatter that does not parse, or a body that says nothing. Those refuse the record
-/// whether or not the tree held them before, since the write states the record whole; every
-/// other structural finding is checked against the base ([`new_structural_findings`]).
+/// What `ctx sweep` found wrong with this one written record itself: a schema violation or
+/// frontmatter that does not parse. Those refuse the record whether or not the tree held them
+/// before, since the write states the record whole; every other structural finding, an empty
+/// body among them, is checked against the base ([`new_structural_findings`]).
 fn own_findings(sweep: &sweep::Findings, path: &str) -> Vec<Finding> {
     let about = |kind: &str, detail: String| Finding {
         kind: kind.to_owned(),
@@ -521,16 +563,6 @@ fn own_findings(sweep: &sweep::Findings, path: &str) -> Vec<Finding> {
         .filter(|invalid| invalid.path == path)
     {
         findings.push(about(sweep::FRONTMATTER_INVALID, invalid.error.clone()));
-    }
-    for empty in sweep.empty_bodies.iter().filter(|empty| empty.path == path) {
-        findings.push(about(
-            sweep::EMPTY_BODY,
-            format!(
-                "{}: a put replaces the whole record, so send the record's real body with it \
-                 (`ctx record show` prints a record whole)",
-                empty.describe()
-            ),
-        ));
     }
     findings
 }

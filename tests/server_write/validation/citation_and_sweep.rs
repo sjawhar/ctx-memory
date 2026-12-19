@@ -238,16 +238,90 @@ fn put_replacing_a_record_with_a_placeholder_is_422_and_keeps_the_record() -> Re
             .and_then(Value::as_str)
             .context("the finding carries its detail")?;
         // The caller is a session that cannot read this code, so the finding says what the
-        // body holds and what to send instead.
+        // body holds and what to send instead, by the command and by the ingest's tool.
         assert!(
             detail.contains("the body is only \"PLACEHOLDER\"")
-                && detail.contains("`ctx record show` prints a record whole"),
+                && detail.contains(
+                    "(`ctx record show`, or the `ctx_record_show` tool, prints a record whole)"
+                ),
             "the finding does not say what to write: {detail}"
         );
     }
     assert_eq!(head, written, "a refused placeholder moved main");
     assert_eq!(stored, good_record().trim_end(), "the record was replaced");
     assert_eq!(status, "", "the rejected write left the tree dirty");
+    Ok(())
+}
+
+/// A record with no body, when the write adds its path, is refused as the write's own: there
+/// was no content to keep, and the write brings none.
+#[test]
+fn put_of_a_new_record_with_no_body_is_422() -> Result<()> {
+    let tree = fixture_clone("write-new-empty")?;
+    fetch_window(&tree)?;
+    let bare = remote_of(&tree)?;
+    let start = git(&bare, &["rev-parse", "main"])?;
+    let server = Server::start(&tree, &[])?;
+    let reply = server.post_as(
+        "ada@example.com",
+        "/v1/records/put",
+        &put_body(
+            "decisions/new.md",
+            "---\ntype: note\ntitle: A new note\n---\n",
+            "session-new-empty",
+        ),
+    )?;
+    drop(server);
+    let head = git(&bare, &["rev-parse", "main"])?;
+    remove_fixture(&tree)?;
+
+    assert_eq!(reply.status, 422, "unexpected body: {}", reply.body);
+    assert_eq!(
+        finding_kinds(&reply.body)?,
+        ["empty-body"],
+        "{}",
+        reply.body
+    );
+    assert_eq!(head, start, "a refused new record moved main");
+    Ok(())
+}
+
+/// A record whose stored body already says nothing can still be written with a body that says
+/// nothing: the write takes away no content, as when a pass changes only `waiting_on`. The
+/// sweep keeps listing the record, so it is not lost from view.
+#[test]
+fn put_to_a_record_whose_stored_body_already_says_nothing_is_committed() -> Result<()> {
+    let tree = fixture_clone("write-already-empty")?;
+    // git keeps no empty folder, so the clone has no `decisions/` until a record is in it.
+    std::fs::create_dir_all(tree.join("decisions"))?;
+    std::fs::write(
+        tree.join("decisions/doubled.md"),
+        "---\ntype: note\ntitle: An empty note\n---\n",
+    )?;
+    git(&tree, &["add", "decisions/doubled.md"])?;
+    crate::support::commit(&tree, "a note with no body")?;
+    git(&tree, &["push", "--quiet", "origin", "main"])?;
+    fetch_window(&tree)?;
+    let bare = remote_of(&tree)?;
+    let server = Server::start(&tree, &[])?;
+    let reply = server.post_as(
+        "ada@example.com",
+        "/v1/records/put",
+        &put_body(
+            "decisions/doubled.md",
+            "---\ntype: note\ntitle: An empty note, retitled\n---\n",
+            "session-already-empty",
+        ),
+    )?;
+    drop(server);
+    let stored = git(&bare, &["show", "main:decisions/doubled.md"])?;
+    remove_fixture(&tree)?;
+
+    assert_eq!(reply.status, 200, "unexpected body: {}", reply.body);
+    assert_eq!(
+        stored,
+        "---\ntype: note\ntitle: An empty note, retitled\n---"
+    );
     Ok(())
 }
 

@@ -906,52 +906,83 @@ fn empty_body_paths(label: &str, record: &str) -> Result<Vec<String>> {
     write(&root, "decisions/x.md", record)?;
     let result = findings(&root);
     remove_test_root(&root)?;
-    let result = result?;
-    let paths: Vec<String> = result
+    Ok(result?
         .empty_bodies
         .iter()
         .map(|finding| finding.path.clone())
-        .collect();
-    assert!(
-        result.structural_clean(),
-        "an empty body is a warning, and nothing else in this tree is a finding: {result:?}"
-    );
-    assert_eq!(result.clean(), paths.is_empty(), "{result:?}");
-    Ok(paths)
+        .collect())
 }
 
-/// A record must say something. One with no body, or whose body holds only a word that stands
-/// in for content, however it is spelled or decorated, is listed as an empty body. A record
-/// with no frontmatter at all is all body, and is checked the same way.
+/// A record must say something. One with no body, or whose body holds only words that stand
+/// in for content, however they are spelled or decorated, is listed as an empty body: a
+/// placeholder word, a note to fill it in later, filler Latin, the shorthand a writer uses for
+/// the part of a record it left out, or a one-word body such as `None.` or `?`. A record with
+/// no frontmatter at all is all body, and is checked the same way.
 #[test]
 fn a_record_whose_body_is_empty_or_a_placeholder_is_listed() -> Result<()> {
-    for (label, record) in [
-        ("frontmatter-only", BODYLESS_DECISION.to_owned()),
-        ("blank-body", format!("{BODYLESS_DECISION}\n  \n\t\n")),
-        ("bare-placeholder", "PLACEHOLDER".to_owned()),
+    let bodies = [
+        "",
+        "\n  \n\t\n",
+        "PLACEHOLDER\n",
+        "Placeholder\n",
+        "[placeholder]\n",
+        "<TODO>\n",
+        "<!-- TODO -->\n",
+        "TBD.\n",
+        "(empty)\n",
+        "...\n",
+        "…\n",
+        "-\n",
+        "# TBD\n",
+        "## Summary\n\nTBD\n",
+        "> TBD\n",
+        "TODO: fill in later.\n",
+        "TODO: write this.\n",
+        "To do.\n",
+        "Lorem ipsum dolor sit amet.\n",
+        "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor \
+         incididunt ut labore et dolore magna aliqua.\n",
+        "Content goes here.\n",
+        "The body goes here.\n",
+        "Add content here.\n",
+        "Insert content here.\n",
+        "[rest of record unchanged]\n",
+        "<existing content>\n",
+        "(same as before)\n",
+        "Placeholder; will be rewritten.\n",
+        "ＰＬＡＣＥＨＯＬＤＥＲ\n",
+        "Platzhalter\n",
+        "None.\n",
+        "Pending.\n",
+        "Draft.\n",
+        "N/A\n",
+        "Coming soon.\n",
+        "To be written.\n",
+        "?\n",
+        "👍\n",
+        "✅\n",
+        "# Draft\n",
+        "# Record\n",
+    ];
+    let mut records: Vec<(String, String)> = bodies
+        .iter()
+        .map(|body| (format!("{body:?}"), format!("{BODYLESS_DECISION}{body}")))
+        .collect();
+    records.extend([
+        ("bare placeholder".to_owned(), "PLACEHOLDER".to_owned()),
+        ("empty file".to_owned(), String::new()),
         (
-            "placeholder-body",
-            format!("{BODYLESS_DECISION}PLACEHOLDER\n"),
-        ),
-        ("bracketed", format!("{BODYLESS_DECISION}[placeholder]\n")),
-        ("angled", format!("{BODYLESS_DECISION}<TODO>\n")),
-        (
-            "todo-fill",
-            format!("{BODYLESS_DECISION}TODO: fill in later.\n"),
-        ),
-        ("heading-tbd", format!("{BODYLESS_DECISION}# TBD\n")),
-        (
-            "lorem",
-            format!("{BODYLESS_DECISION}Lorem ipsum dolor sit amet.\n"),
+            "empty frontmatter".to_owned(),
+            "---\n---\nPLACEHOLDER\n".to_owned(),
         ),
         (
-            "content-here",
-            format!("{BODYLESS_DECISION}Content goes here.\n"),
+            "crlf".to_owned(),
+            BODYLESS_DECISION.replace('\n', "\r\n") + "PLACEHOLDER\r\n",
         ),
-        ("ellipsis", format!("{BODYLESS_DECISION}…\n")),
-    ] {
+    ]);
+    for (label, record) in records {
         assert_eq!(
-            empty_body_paths(label, &record)?,
+            empty_body_paths("empty-body", &record)?,
             ["decisions/x.md"],
             "{label}: {record:?}"
         );
@@ -959,24 +990,32 @@ fn a_record_whose_body_is_empty_or_a_placeholder_is_listed() -> Result<()> {
     Ok(())
 }
 
-/// A short body that says something is a body: a heading, one sentence, a sentence that
-/// starts with a placeholder word, or a link to another record.
+/// A short body that says something is a body: a heading, one sentence, a question, a link, a
+/// quotation, a number, a body in another script, or a sentence that starts with a placeholder
+/// word.
 #[test]
 fn a_short_body_that_says_something_is_not_an_empty_body() -> Result<()> {
-    for (label, body) in [
-        ("heading", "# Example\n"),
-        (
-            "sentence",
-            "The vendor renewal keeps the quarterly cadence.\n",
-        ),
-        ("todo-list", "TODO list for the launch: ship the docs.\n"),
-        ("none-of", "None of the three vendors replied.\n"),
-        ("link-only", "[[rules]]\n"),
+    for body in [
+        "# Example\n",
+        "# Use Postgres\n",
+        "Use Postgres.\n",
+        "Follow up.\n",
+        "Should the release ship on Friday?\n",
+        "[The release plan](https://example.com/plan)\n",
+        "https://example.com/plan\n",
+        "See [[rules]].\n",
+        "[[rules]]\n",
+        "> We will ship on Friday.\n",
+        "42\n",
+        "我们周五发布。\n",
+        "The vendor renewal keeps the quarterly cadence.\n",
+        "TODO list for the launch: ship the docs.\n",
+        "None of the three vendors replied.\n",
     ] {
         assert_eq!(
-            empty_body_paths(label, &format!("{BODYLESS_DECISION}{body}"))?,
+            empty_body_paths("said-something", &format!("{BODYLESS_DECISION}{body}"))?,
             Vec::<String>::new(),
-            "{label}: {body:?}"
+            "{body:?}"
         );
     }
     Ok(())

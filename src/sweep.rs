@@ -10,6 +10,7 @@ use chrono::NaiveDate;
 use owo_colors::OwoColorize as _;
 use regex::Regex;
 use serde::Serialize;
+use unicode_normalization::UnicodeNormalization as _;
 
 use crate::config::RULES_FILE;
 use crate::output::printable;
@@ -51,8 +52,9 @@ pub struct InvalidFront {
 
 /// A record whose body says nothing: it is empty, or it holds only words that stand in for
 /// content, such as `PLACEHOLDER` or `TODO`. A put states a record whole, so such a record is
-/// one whose content a write replaced with nothing. The server refuses a put of one; the sweep
-/// lists the ones a tree holds as a warning, which does not fail it.
+/// one whose content a write replaced with nothing. The server refuses a write that empties a
+/// body or adds a record with none; the sweep lists the ones a tree holds as a warning, which
+/// does not fail it.
 #[derive(Debug, Serialize)]
 pub struct EmptyBody {
     /// The finding kind, for callers that read the JSON envelope.
@@ -334,23 +336,42 @@ fn snippet(text: &str, start: usize) -> Result<String> {
 
 /// Words that stand in for a record's content rather than being any of it. A body whose every
 /// word is one of these says nothing however it is spelled or decorated: `PLACEHOLDER`,
-/// `[TODO]`, `TODO: fill in later.`, `Lorem ipsum dolor sit amet.`, `Content goes here.`
+/// `[TODO]`, `TODO: write this.`, `The body goes here.`, the lorem ipsum filler, or the
+/// shorthand a writer leaves for the part of a record it did not send, `[rest of record
+/// unchanged]`, `<existing content>`, `(same as before)`.
 const PLACEHOLDER_WORDS: &[&str] = &[
     "a",
+    "ad",
+    "add",
     "added",
     "adipiscing",
+    "aliqua",
+    "aliquip",
     "amet",
+    "as",
     "be",
+    "before",
     "body",
     "coming",
+    "commodo",
     "consectetur",
+    "consequat",
     "content",
     "contents",
     "determined",
+    "do",
     "dolor",
+    "dolore",
     "draft",
+    "ea",
+    "eiusmod",
     "elit",
     "empty",
+    "enim",
+    "et",
+    "ex",
+    "exercitation",
+    "existing",
     "fill",
     "filled",
     "fixme",
@@ -359,35 +380,75 @@ const PLACEHOLDER_WORDS: &[&str] = &[
     "here",
     "holder",
     "in",
+    "incididunt",
+    "insert",
     "ipsum",
     "it",
+    "labore",
+    "laboris",
     "later",
     "lorem",
+    "magna",
     "me",
+    "minim",
     "n",
     "na",
     "nil",
+    "nisi",
     "none",
+    "nostrud",
     "null",
+    "of",
     "pending",
     "place",
     "placeholder",
+    "platzhalter",
+    "quis",
     "record",
+    "rest",
+    "rewritten",
+    "same",
+    "sed",
     "sit",
     "soon",
     "stub",
+    "summary",
     "tba",
     "tbc",
     "tbd",
+    "tempor",
     "text",
+    "the",
     "this",
     "tk",
     "to",
     "todo",
+    "ullamco",
+    "unchanged",
+    "ut",
+    "veniam",
+    "will",
     "wip",
+    "write",
     "written",
     "xxx",
 ];
+
+/// Whether `word` is one of [`PLACEHOLDER_WORDS`], in any letter case and in any width: a word
+/// that is not ASCII is compared in its compatibility form (NFKC), so full-width
+/// `ＰＬＡＣＥＨＯＬＤＥＲ` is `PLACEHOLDER`.
+fn stands_in(word: &str) -> bool {
+    let listed = |word: &str| {
+        PLACEHOLDER_WORDS
+            .iter()
+            .any(|stand_in| word.eq_ignore_ascii_case(stand_in))
+    };
+    if word.is_ascii() {
+        listed(word)
+    } else {
+        listed(&word.nfkc().collect::<String>())
+    }
+}
 
 /// The finding for `doc` when its body says nothing: the body, which is the whole file when
 /// there is no frontmatter, holds no word but [`PLACEHOLDER_WORDS`] and links no record. A
@@ -397,11 +458,7 @@ fn empty_body(doc: &Doc) -> Result<Option<EmptyBody>> {
     let says_nothing = body
         .split(|character: char| !character.is_alphanumeric())
         .filter(|word| !word.is_empty())
-        .all(|word| {
-            PLACEHOLDER_WORDS
-                .iter()
-                .any(|stand_in| word.eq_ignore_ascii_case(stand_in))
-        });
+        .all(stands_in);
     if !says_nothing || !wikilinks(body).is_empty() {
         return Ok(None);
     }
@@ -765,7 +822,7 @@ fn print_rules_findings(findings: &Findings, out: &mut dyn Write) -> std::io::Re
             "{}",
             format!(
                 "EMPTY — records whose body is empty or a placeholder ({}); a warning, which \
-                 does not fail the sweep, and the server refuses a put of one",
+                 does not fail the sweep, and the server refuses a write that empties a body",
                 findings.empty_bodies.len()
             )
             .bold()
@@ -845,7 +902,7 @@ mod tests {
     }
 
     /// An empty body is a warning in the sweep: listed, and so not clean, but it does not fail
-    /// the structural gate. The server refuses a put of one.
+    /// the structural gate. The server refuses a write that empties a body.
     #[test]
     fn empty_bodies_pass_the_structural_gate_but_are_not_clean() {
         let findings = Findings {
