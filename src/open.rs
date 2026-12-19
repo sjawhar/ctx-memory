@@ -1,6 +1,6 @@
 //! Open-item retrieval.
 
-use std::collections::{hash_map::Entry, BTreeMap, HashMap};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
 use std::io::Write;
 
 use anyhow::{anyhow, bail, Result};
@@ -94,10 +94,11 @@ pub struct OpenItemView {
 }
 
 /// What `ctx open --kind meeting` names of each meeting beside what every item carries: its
-/// `date`, `null` in JSON when it has none, and in `sources` every pointer its frontmatter cites,
-/// its top-level `source` and then the `source` of each of its `quotes`, each once. A meeting
-/// still `open` or `scheduled` may cite its notes or its transcript among them; `--threads` adds
-/// every thread the record cites anywhere in its text.
+/// `date`, `null` in JSON when it has none, and in `sources` the frontmatter's source strings,
+/// as written, which may be free text: each string under its `source` and its `sources` list,
+/// then the `source` of each of its `quotes`, each once. They leave out the pointers the record
+/// writes elsewhere, its body among them; `--threads` is the list of the threads it cites. A
+/// meeting still `open` or `scheduled` may cite its notes or its transcript.
 #[derive(Debug, Serialize)]
 pub struct MeetingView {
     pub date: Option<NaiveDate>,
@@ -117,7 +118,7 @@ pub fn open_items_at(tree: &Tree, today: NaiveDate) -> Vec<OpenItemView> {
         .docs
         .iter()
         .filter(|document| is_listed(document, None))
-        .map(|document| open_item(document, None, today))
+        .map(|document| open_item(document, today))
         .collect();
     sort_items(&mut items);
     items
@@ -127,8 +128,8 @@ pub fn open_items_at(tree: &Tree, today: NaiveDate) -> Vec<OpenItemView> {
 ///
 /// # Errors
 ///
-/// Returns an error when a linked target's frontmatter cannot be read or `linked` is used
-/// as an owner or a person waited on without at least one linked-record filter.
+/// Returns an error when a linked target's frontmatter or a listed meeting's cannot be read or
+/// `linked` is used as an owner or a person waited on without at least one linked-record filter.
 pub fn open_items_with_filters(
     tree: &Tree,
     filter: &OpenFilter<'_>,
@@ -196,7 +197,14 @@ pub fn open_items_with_filters(
         {
             continue;
         }
-        items.push(open_item(document, filter.kind, today));
+        let mut item = open_item(document, today);
+        if filter.kind == Some(OpenKind::Meeting) {
+            item.meeting = Some(MeetingView {
+                date: document.front.date,
+                sources: cited_sources(document)?,
+            });
+        }
+        items.push(item);
     }
     match filter.kind {
         None => sort_items(&mut items),
@@ -231,7 +239,7 @@ fn is_listed(document: &Doc, kind: Option<OpenKind>) -> bool {
             .is_some_and(|status| states.contains(&status))
 }
 
-fn open_item(document: &Doc, kind: Option<OpenKind>, today: NaiveDate) -> OpenItemView {
+fn open_item(document: &Doc, today: NaiveDate) -> OpenItemView {
     OpenItemView {
         path: document.rel.to_string_lossy().into_owned(),
         sha256: crate::protocol::sha256_hex(document.raw.as_bytes()),
@@ -246,28 +254,32 @@ fn open_item(document: &Doc, kind: Option<OpenKind>, today: NaiveDate) -> OpenIt
         title: document.label(),
         unreviewed: None,
         threads: None,
-        meeting: kind.map(|OpenKind::Meeting| MeetingView {
-            date: document.front.date,
-            sources: cited_sources(document),
-        }),
+        meeting: None,
     }
 }
 
-/// The pointers a record's frontmatter cites: its top-level `source`, then the `source` of each
-/// of its `quotes`, each once, in that order.
-fn cited_sources(document: &Doc) -> Vec<String> {
-    let front = &document.front;
-    let quoted = front
+/// The frontmatter's source strings, as written: every string under its `source` and `sources`,
+/// as the citation check reads them ([`Doc::source_texts`]), then the `source` of each of its
+/// `quotes`, each once, in the order first written.
+fn cited_sources(document: &Doc) -> Result<Vec<String>> {
+    let quoted = document
+        .front
         .quotes
         .iter()
-        .filter_map(|entry| entry.source.as_deref());
-    let mut sources: Vec<String> = Vec::new();
-    for source in front.extra_str("source").into_iter().chain(quoted) {
-        if !sources.iter().any(|known| known == source) {
-            sources.push(source.to_owned());
-        }
-    }
-    sources
+        .filter_map(|entry| entry.source.clone());
+    let written: Vec<String> = document.source_texts()?.into_iter().chain(quoted).collect();
+    let first: Vec<bool> = {
+        let mut seen = HashSet::new();
+        written
+            .iter()
+            .map(|source| seen.insert(source.as_str()))
+            .collect()
+    };
+    Ok(written
+        .into_iter()
+        .zip(first)
+        .filter_map(|(source, first)| first.then_some(source))
+        .collect())
 }
 
 /// How many days past its deadline an item is on `today`; none on the deadline itself.

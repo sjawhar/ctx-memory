@@ -345,6 +345,27 @@ impl Doc {
         )
     }
 
+    /// Every non-empty string the record writes under `source` and `sources`, in that order:
+    /// the provenance it declares for itself. The citation check reads its pointers here, and
+    /// `ctx open --kind meeting` lists them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the frontmatter cannot be read again as YAML.
+    pub(crate) fn source_texts(&self) -> Result<Vec<String>> {
+        let frontmatter = self.frontmatter_json()?;
+        let mut texts = Vec::new();
+        let Some(fields) = frontmatter.as_object() else {
+            return Ok(texts);
+        };
+        for field in ["source", "sources"] {
+            if let Some(value) = fields.get(field) {
+                collect_strings(value, &mut texts);
+            }
+        }
+        Ok(texts)
+    }
+
     #[must_use]
     pub fn stem(&self) -> String {
         self.rel.with_extension("").to_string_lossy().into_owned()
@@ -711,6 +732,28 @@ impl LinkIndex {
             || first.map_or(Resolution::Missing, Resolution::Found),
             Resolution::Ambiguous,
         )
+    }
+}
+
+/// Every non-empty string in `value`, in a list or a map at any depth, in order.
+fn collect_strings(value: &serde_json::Value, texts: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => {
+            if !text.trim().is_empty() {
+                texts.push(text.clone());
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_strings(value, texts);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            for value in values.values() {
+                collect_strings(value, texts);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
     }
 }
 

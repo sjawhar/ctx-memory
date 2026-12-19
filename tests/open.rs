@@ -976,12 +976,12 @@ fn kind_meeting_text_names_each_meeting_s_date_and_source() -> Result<()> {
     Ok(())
 }
 
-/// `--kind meeting` names every pointer a meeting cites, in `sources`: its top-level `source`,
-/// then the `source` of each of its `quotes`, each once. A meeting that cites its sources only
-/// under `quotes`, as notes and a transcript kept on one record do, names those; one that cites
-/// none names none.
+/// `--kind meeting` names, in `sources`, the frontmatter's source strings as written: its
+/// top-level `source`, then the `source` of each of its `quotes`, each once (its `sources` list
+/// is the next test's). A meeting that cites its sources only under `quotes`, as notes and a
+/// transcript kept on one record do, names those; one that writes none names none.
 #[test]
-fn kind_meeting_names_every_pointer_a_meeting_cites() -> Result<()> {
+fn kind_meeting_names_the_source_strings_of_its_frontmatter() -> Result<()> {
     let root = test_root("meeting-sources")?;
     write(&root, "ctx.toml", "version = 1\n")?;
     write(
@@ -1057,6 +1057,30 @@ fn kind_meeting_names_every_pointer_a_meeting_cites() -> Result<()> {
         );
     }
     assert_eq!(stdout.matches("     source ").count(), 5, "{stdout}");
+    Ok(())
+}
+
+/// `sources` names the strings of a meeting's structured `sources:` list too, after its
+/// top-level `source`, as the citation check reads them: every string written there.
+#[test]
+fn kind_meeting_names_the_strings_of_its_sources_list() -> Result<()> {
+    let root = test_root("meeting-sources-list")?;
+    write(&root, "ctx.toml", "version = 1\n")?;
+    write(
+        &root,
+        "meetings/listed.md",
+        "---\ntype: meeting\nstatus: scheduled\ndate: 2026-11-06\nsource: gmail:invite-9\n\
+         sources:\n  - pointer: drive:transcript-9\n    tier: 3\n---\nThe invite and the transcript.\n",
+    )?;
+    let response = ctx(&root, &["--kind", "meeting"]);
+    remove_test_root(&root)?;
+    let response = response?;
+
+    assert_eq!(
+        response.pointer("/data/items/0/sources"),
+        Some(&serde_json::json!(["gmail:invite-9", "drive:transcript-9"])),
+        "{response}"
+    );
     Ok(())
 }
 
