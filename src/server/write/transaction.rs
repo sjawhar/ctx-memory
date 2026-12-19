@@ -202,17 +202,29 @@ pub(super) fn apply(
         }
     }
     // A stamped change's thread entry is written once its commit is published, still under the
-    // tree and the lease. If it cannot be, the commit stands: the caller is told, and the same
-    // change sent again finds its records written and writes the entry then.
+    // tree, and once this copy has checked again that it holds the lease. If the entry cannot be
+    // written, the commit stands: the caller is told, and the same change sent again finds its
+    // records written and writes the entry then.
     match (outcome, change.stamp()) {
-        (Ok(Applied::Committed(committed)), Some(stamp)) => {
-            match super::stamp::write_committed(&tree, stamp, &committed) {
-                Ok(entry) => Ok(Applied::Stamped(committed, entry)),
-                Err(error) => Err(ApplyError::Server(error.context(format!(
+        (Ok(Applied::Committed(committed)), Some(stamped)) => {
+            let unwritten = |why: &str| {
+                format!(
                     "the change was committed as {}, but its thread's ledger entry was not \
-                     written",
+                     written: {why}",
                     committed.commit
-                )))),
+                )
+            };
+            if let Err(error) = shared.hold_lease() {
+                return Err(ApplyError::Unheld(anyhow!(unwritten(&format!(
+                    "{error:#}"
+                )))));
+            }
+            let by = format!("{} ({session})", caller.email);
+            match super::stamp::write_committed(&tree, stamped, &committed, &by) {
+                Ok(entry) => Ok(Applied::Stamped(committed, entry)),
+                Err(error) => Err(ApplyError::Server(anyhow!(unwritten(&format!(
+                    "{error:#}"
+                ))))),
             }
         }
         (outcome, _) => outcome,
@@ -787,7 +799,7 @@ const SENT_AGAIN: &str = "sent-again";
 fn commit_message(change: &Change, paths: &[String], session: &str) -> String {
     let trailers = change
         .stamp()
-        .map(super::stamp::trailers)
+        .map(|stamped| super::stamp::trailers(&stamped.stamp))
         .unwrap_or_default();
     match paths {
         [path] => format!("{} {path}\n\nSession: {session}{trailers}", change.verb()),

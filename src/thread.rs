@@ -105,10 +105,13 @@ pub struct ThreadInfo {
     pub streams: Vec<String>,
 }
 
-/// Which records cite which threads, in both directions.
+/// Which records cite which threads, in both directions, with the pointers each record cites
+/// and the thread key of each.
 pub struct Citing {
     records: BTreeMap<String, BTreeSet<String>>,
     keys: BTreeMap<String, BTreeSet<String>>,
+    pointers: BTreeMap<String, BTreeSet<String>>,
+    key_of: BTreeMap<String, String>,
 }
 
 impl Citing {
@@ -121,11 +124,20 @@ impl Citing {
         let mut citing = Self {
             records: BTreeMap::new(),
             keys: BTreeMap::new(),
+            pointers: BTreeMap::new(),
+            key_of: BTreeMap::new(),
         };
         for document in &tree.docs {
             let path = document.rel.to_string_lossy().into_owned();
-            for pointer in cited_pointers(document, schemes) {
-                let key = key_in_configured(store, schemes, &pointer)?;
+            let pointers = cited_pointers(&document.raw, schemes);
+            for pointer in &pointers {
+                let key = if let Some(key) = citing.key_of.get(pointer) {
+                    key.clone()
+                } else {
+                    let key = key_in_configured(store, schemes, pointer)?;
+                    citing.key_of.insert(pointer.clone(), key.clone());
+                    key
+                };
                 citing
                     .records
                     .entry(key.clone())
@@ -133,6 +145,7 @@ impl Citing {
                     .insert(path.clone());
                 citing.keys.entry(path.clone()).or_default().insert(key);
             }
+            citing.pointers.insert(path, pointers);
         }
         Ok(citing)
     }
@@ -153,6 +166,21 @@ impl Citing {
             .into_iter()
             .flatten()
             .map(String::as_str)
+    }
+
+    /// The pointers the record at `path` cites.
+    pub fn pointers_of<'a>(&'a self, path: &str) -> impl Iterator<Item = &'a str> + 'a {
+        self.pointers
+            .get(path)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    }
+
+    /// The thread key of a pointer some record cites, or `None` for one no record cites.
+    #[must_use]
+    pub fn key_of(&self, pointer: &str) -> Option<&str> {
+        self.key_of.get(pointer).map(String::as_str)
     }
 }
 

@@ -100,6 +100,7 @@ fn the_protocol_is_5_since_the_thread_ledger() {
 
 fn ledger_entry() -> Result<Entry> {
     Ok(Entry {
+        version: 1,
         thread_key: "slack:C1/1.2".to_owned(),
         thread_version: "tv".to_owned(),
         extractor_version: "xv".to_owned(),
@@ -107,6 +108,7 @@ fn ledger_entry() -> Result<Entry> {
         outcome: Outcome::Written,
         commit: Some("c0ffee".to_owned()),
         reason: None,
+        by: "ada@example.com (s)".to_owned(),
         at: Utc
             .with_ymd_and_hms(2026, 10, 28, 1, 2, 3)
             .single()
@@ -145,7 +147,7 @@ fn a_stamped_change_request_keeps_its_bytes() -> Result<()> {
 /// keeps it, beside the commit and its changes when it committed.
 #[test]
 fn a_stamped_change_answer_keeps_its_bytes() -> Result<()> {
-    let old = r#"{"commit":"c0ffee","ledger":{"thread_key":"slack:C1/1.2","thread_version":"tv","extractor_version":"xv","covered_through":"20261028T000000Z-0001","outcome":"written","commit":"c0ffee","reason":null,"at":"2026-10-28T01:02:03Z"}}"#;
+    let old = r#"{"commit":"c0ffee","ledger":{"version":1,"thread_key":"slack:C1/1.2","thread_version":"tv","extractor_version":"xv","covered_through":"20261028T000000Z-0001","outcome":"written","commit":"c0ffee","reason":null,"by":"ada@example.com (s)","at":"2026-10-28T01:02:03Z"}}"#;
     same_bytes(
         &StampedChange {
             commit: Some("c0ffee".to_owned()),
@@ -155,7 +157,7 @@ fn a_stamped_change_answer_keeps_its_bytes() -> Result<()> {
         old,
     )?;
     let unchanged: StampedChange = serde_json::from_str(
-        r#"{"ledger":{"thread_key":"k","thread_version":"tv","extractor_version":"xv","covered_through":"20261028T000000Z-0001","outcome":"unchanged","commit":null,"reason":null,"at":"2026-10-28T01:02:03Z"}}"#,
+        r#"{"ledger":{"version":1,"thread_key":"k","thread_version":"tv","extractor_version":"xv","covered_through":"20261028T000000Z-0001","outcome":"unchanged","commit":null,"reason":null,"by":"b","at":"2026-10-28T01:02:03Z"}}"#,
     )?;
     assert_eq!(unchanged.commit, None);
     assert_eq!(unchanged.ledger.outcome, Outcome::Unchanged);

@@ -1,6 +1,6 @@
 //! The thread ledger: one entry per thread, saying which versions of its messages and of the
-//! extraction rules its last extraction saw, the newest window that extraction covered, and
-//! what came of it.
+//! extraction rules its last extraction saw, the newest window that extraction covered, what
+//! came of it, and who sent it.
 //!
 //! Only the server writes an entry, when it answers a change to `/v1/records/change` that
 //! carries the thread's stamp ([`crate::protocol::ThreadStamp`]): after the commit for a change
@@ -9,13 +9,16 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context as _, Result};
+use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_replace;
 use crate::config::DataDir;
 use crate::protocol::sha256_hex;
+
+/// The version of an entry's shape, which a reader checks as it reads the marker's.
+pub const ENTRY_VERSION: u32 = 1;
 
 /// What came of one thread's extraction.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -56,6 +59,8 @@ impl Outcome {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
+    /// [`ENTRY_VERSION`].
+    pub version: u32,
     pub thread_key: String,
     /// The thread's version when its unit was read ([`crate::unit`]).
     pub thread_version: String,
@@ -69,6 +74,9 @@ pub struct Entry {
     /// The commit a `written` entry's change published.
     pub commit: Option<String>,
     pub reason: Option<String>,
+    /// Who sent the change: the signed-in caller and the session it named, as the marker names
+    /// who moved it.
+    pub by: String,
     /// When the server wrote the entry.
     pub at: DateTime<Utc>,
 }
@@ -93,9 +101,16 @@ pub fn read(data: &DataDir, key: &str) -> Result<Option<Entry>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .with_context(|| format!("decoding the ledger entry {}", path.display()))
+    let entry: Entry = serde_json::from_slice(&bytes)
+        .with_context(|| format!("decoding the ledger entry {}", path.display()))?;
+    if entry.version != ENTRY_VERSION {
+        bail!(
+            "{} has unsupported ledger entry version {}",
+            path.display(),
+            entry.version
+        );
+    }
+    Ok(Some(entry))
 }
 
 /// Replaces the entry of `entry.thread_key` with `entry`, whole and durably.

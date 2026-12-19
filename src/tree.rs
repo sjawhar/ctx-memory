@@ -247,6 +247,26 @@ impl Front {
     pub fn extra_str(&self, key: &str) -> Option<&str> {
         self.extra.get(key).and_then(serde_json::Value::as_str)
     }
+
+    /// Whether the record is an open item: a decision, commitment or question whose status is
+    /// `open`, `deferred` or `proposed` ([`crate::schema::OPEN_KINDS`],
+    /// [`crate::schema::OPEN_STATES`]).
+    #[must_use]
+    pub fn is_open_item(&self) -> bool {
+        self.kind
+            .as_deref()
+            .is_some_and(|kind| crate::schema::OPEN_KINDS.contains(&kind))
+            && self
+                .status
+                .as_deref()
+                .is_some_and(|status| crate::schema::OPEN_STATES.contains(&status))
+    }
+
+    /// Whether the record is a meeting.
+    #[must_use]
+    pub fn is_meeting(&self) -> bool {
+        self.kind.as_deref() == Some("meeting")
+    }
 }
 
 #[derive(Debug)]

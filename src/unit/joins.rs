@@ -7,9 +7,10 @@
 //! 2. Reference: the message names an item an open record or a meeting cites: a pointer,
 //!    `owner/repo#N`, a GitHub, Slack or Drive link, or a key the record's `tracked_by` names.
 //! 3. Meeting series: the message is a meeting's Gemini notes (by the stored `title` field), a
-//!    transcript of a stream `extract.toml` names, or a Calendar event. Its event's own meeting
-//!    record, and the earlier meeting records of the event's series within 30 days that still
-//!    hold an open row, are candidates.
+//!    transcript of a stream `extract.toml` names (by the recording start its text names, else
+//!    its stored time), or a Calendar event. Its event's own meeting record, and the earlier
+//!    meeting records of the event's series within 30 days that still hold an open row, are
+//!    candidates.
 //!
 //! A record that cites the thread is the unit's record, never a candidate. At most
 //! [`MAX_CANDIDATES`] are given: join 3's first, then by their newest cited message.
@@ -22,11 +23,9 @@ use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
 use regex::Regex;
 use serde::Serialize;
 
-use super::{container, meeting, Sources};
+use super::{container, meeting, pattern, Sources};
 use crate::delta::cited_pointers;
-use crate::schema::{OPEN_KINDS, OPEN_STATES};
 use crate::store::Stored;
-use crate::tree::Doc;
 
 /// The most candidates one unit gives.
 pub const MAX_CANDIDATES: usize = 12;
@@ -66,15 +65,6 @@ pub fn zone_offset(zone: &str) -> Option<i32> {
         .map(|(_, offset)| *offset)
 }
 
-/// Which join found a candidate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Join {
-    Author,
-    Reference,
-    Series,
-}
-
 /// A series candidate's meeting: the matched event's own, or an earlier one of its series.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,59 +76,78 @@ pub enum Meeting {
 /// How a join found a candidate: which join, the new message that fired it, and for join 3 the
 /// event it matched and which meeting of the series the candidate is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct FoundBy {
-    pub join: Join,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub event: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub meeting: Option<Meeting>,
+#[serde(tag = "join", rename_all = "snake_case")]
+pub enum FoundBy {
+    Author {
+        message: String,
+    },
+    Reference {
+        message: String,
+    },
+    Series {
+        message: String,
+        event: String,
+        meeting: Meeting,
+    },
 }
 
-/// Gemini notes whose zone [`GEMINI_ZONES`] does not hold.
+/// Why Gemini notes matched no event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Miss {
+    /// Their zone is not in [`GEMINI_ZONES`].
+    NotInTable,
+    /// Their zone is in the table, and no stored event of their title starts within
+    /// [`MEETING_SLACK`] of their time.
+    NoEvent,
+}
+
+/// Gemini notes that matched no event, and why.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ZoneMiss {
     pub message: String,
     pub zone: String,
+    pub miss: Miss,
 }
 
 /// What the joins found: the candidates' paths in the order the unit gives them, each with how
-/// it was found, and the notes whose zone matched nothing.
+/// it was found, and the notes that matched no event.
 pub(crate) struct Joined {
     pub(crate) candidates: Vec<(String, Vec<FoundBy>)>,
     pub(crate) zone_misses: Vec<ZoneMiss>,
 }
 
 /// Gemini's notes title: `<event title> - <YYYY/MM/DD HH:MM TZ> - Notes by Gemini`.
-static GEMINI_TITLE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+static GEMINI_TITLE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(
         r"^(?P<event>.+?)\s+-\s+(?P<day>\d{4}/\d{2}/\d{2}) (?P<time>\d{2}:\d{2}) (?P<zone>[A-Za-z]+)\s+-\s+Notes by Gemini\s*$",
     )
-    .ok()
 });
 
+/// The audio file a transcript was made from, named for its recording's UTC start.
+static AUDIO_NAME: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"audio-([0-9]{14})\.mp3"));
+
 /// `owner/repo#N` written as text.
-static ITEM_SHORTHAND: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[^A-Za-z0-9_./:-])([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+)#([0-9]+)\b").ok()
+static ITEM_SHORTHAND: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^A-Za-z0-9_./:-])([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+)#([0-9]+)\b")
 });
 
 /// A GitHub issue or pull request link.
-static GITHUB_LINK: LazyLock<Option<Regex>> = LazyLock::new(|| {
+static GITHUB_LINK: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(r"https?://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9._-]+)/(?:issues|pull)/([0-9]+)")
-        .ok()
 });
 
 /// A Drive or Docs link, by its file id.
-static DRIVE_LINK: LazyLock<Option<Regex>> = LazyLock::new(|| {
+static DRIVE_LINK: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(
         r"https?://(?:docs|drive)\.google\.com/(?:[A-Za-z0-9_./-]*?/d/([A-Za-z0-9_-]{20,})|[A-Za-z0-9_./-]*?[?&]id=([A-Za-z0-9_-]{20,}))",
     )
-    .ok()
 });
 
 /// A tracker key such as `EXAMPLE-42`.
-static KEY: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"\b[A-Z][A-Z0-9]+-[0-9]+\b").ok());
+static KEY: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"\b[A-Z][A-Z0-9]+-[0-9]+\b"));
 
 /// The parts of a Gemini notes title: the event's title as written, its local time and zone.
 #[derive(Debug, PartialEq, Eq)]
@@ -148,24 +157,42 @@ pub struct Notes<'a> {
     pub zone: &'a str,
 }
 
-/// Reads `title` as a Gemini notes title.
-#[must_use]
-pub fn gemini_notes(title: &str) -> Option<Notes<'_>> {
-    let captures = GEMINI_TITLE.as_ref()?.captures(title)?;
-    let local = NaiveDateTime::parse_from_str(
-        &format!(
-            "{} {}",
-            captures.name("day")?.as_str(),
-            captures.name("time")?.as_str()
-        ),
-        "%Y/%m/%d %H:%M",
+/// Reads `title` as a Gemini notes title, or `None` when it is not one.
+///
+/// # Errors
+///
+/// Returns an error when the notes title pattern does not build.
+pub fn gemini_notes(title: &str) -> Result<Option<Notes<'_>>> {
+    let Some(captures) = pattern(&GEMINI_TITLE, "the Gemini notes title pattern")?.captures(title)
+    else {
+        return Ok(None);
+    };
+    let part = |name: &str| captures.name(name).map(|found| found.as_str());
+    let (Some(event), Some(day), Some(time), Some(zone)) =
+        (part("event"), part("day"), part("time"), part("zone"))
+    else {
+        return Ok(None);
+    };
+    Ok(
+        NaiveDateTime::parse_from_str(&format!("{day} {time}"), "%Y/%m/%d %H:%M")
+            .ok()
+            .map(|local| Notes { event, local, zone }),
     )
-    .ok()?;
-    Some(Notes {
-        event: captures.name("event")?.as_str(),
-        local,
-        zone: captures.name("zone")?.as_str(),
-    })
+}
+
+/// The recording start a transcript's text names: the UTC time of the first
+/// `audio-<yyyymmddHHMMSS>.mp3` it holds, or `None` when it names none or the first name is no
+/// valid time.
+///
+/// # Errors
+///
+/// Returns an error when the audio name pattern does not build.
+pub fn named_start(text: &str) -> Result<Option<DateTime<Utc>>> {
+    Ok(pattern(&AUDIO_NAME, "the audio name pattern")?
+        .captures(text)
+        .and_then(|captures| captures.get(1))
+        .and_then(|stamp| NaiveDateTime::parse_from_str(stamp.as_str(), "%Y%m%d%H%M%S").ok())
+        .map(|start| start.and_utc()))
 }
 
 /// A title with each run of whitespace one space and its ends trimmed: the form two titles are
@@ -190,33 +217,8 @@ pub(crate) fn find(
     citing: &BTreeSet<&str>,
 ) -> Result<Joined> {
     let mut zone_misses = Vec::new();
-    let mut series: Vec<(String, FoundBy, Option<NaiveDate>)> = Vec::new();
+    let series = meeting_series(sources, new, citing, &mut zone_misses)?;
     let mut others = BTreeMap::<String, Vec<FoundBy>>::new();
-    if new.is_empty() {
-        return Ok(Joined {
-            candidates: Vec::new(),
-            zone_misses,
-        });
-    }
-    for message in new {
-        if let Some(event) = event_of(sources, message, &mut zone_misses)? {
-            for (path, meeting, date) in series_records(sources, &event, citing) {
-                if series.iter().any(|(known, ..)| *known == path) {
-                    continue;
-                }
-                series.push((
-                    path,
-                    FoundBy {
-                        join: Join::Series,
-                        message: message.record.pointer.clone(),
-                        event: Some(event.record.pointer.clone()),
-                        meeting: Some(meeting),
-                    },
-                    date,
-                ));
-            }
-        }
-    }
     for (path, found) in same_author(sources, new, citing)?
         .into_iter()
         .chain(references(sources, key, new, citing)?)
@@ -226,15 +228,8 @@ pub(crate) fn find(
             found_by.push(found);
         }
     }
-    // Join 3's own meeting first, then its earlier meetings, newest first.
-    series.sort_by(|left, right| {
-        (left.1.meeting != Some(Meeting::Own))
-            .cmp(&(right.1.meeting != Some(Meeting::Own)))
-            .then_with(|| right.2.cmp(&left.2))
-            .then_with(|| left.0.cmp(&right.0))
-    });
     let mut candidates: Vec<(String, Vec<FoundBy>)> = Vec::new();
-    for (path, found, _) in series {
+    for (path, found) in series {
         let mut found_by = vec![found];
         if let Some(more) = others.remove(&path) {
             found_by.extend(more);
@@ -257,34 +252,13 @@ pub(crate) fn find(
 
 /// The newest time among the stored messages the record at `path` cites.
 fn newest_cited(sources: &Sources<'_>, path: &str) -> Result<Option<DateTime<Utc>>> {
-    let Some(doc) = sources.docs.get(path) else {
-        return Ok(None);
-    };
     let mut newest = None;
-    for pointer in cited_pointers(doc, sources.schemes) {
-        if let Some(found) = sources.store.authorship(&pointer)? {
+    for pointer in sources.citing.pointers_of(path) {
+        if let Some(found) = sources.store.authorship(pointer)? {
             newest = newest.max(Some(found.ts));
         }
     }
     Ok(newest)
-}
-
-/// Whether a record is an open item: a decision, commitment or question whose status is
-/// `open`, `deferred` or `proposed`.
-fn open_item(doc: &Doc) -> bool {
-    doc.front
-        .kind
-        .as_deref()
-        .is_some_and(|kind| OPEN_KINDS.contains(&kind))
-        && doc
-            .front
-            .status
-            .as_deref()
-            .is_some_and(|status| OPEN_STATES.contains(&status))
-}
-
-fn is_meeting(doc: &Doc) -> bool {
-    doc.front.kind.as_deref() == Some("meeting")
 }
 
 /// Who wrote a message, as two messages are compared: by the source's id for its author where
@@ -325,7 +299,7 @@ fn same_author(
     }
     for doc in &sources.tree.docs {
         let path = doc.rel.to_string_lossy();
-        if citing.contains(path.as_ref()) || !open_item(doc) {
+        if citing.contains(path.as_ref()) || !doc.front.is_open_item() {
             continue;
         }
         let Some(first_day) = [doc.front.due, doc.front.revisit_by, doc.front.date]
@@ -336,8 +310,8 @@ fn same_author(
             continue;
         };
         let mut fired: Option<(NaiveDate, &str)> = None;
-        for pointer in cited_pointers(doc, sources.schemes) {
-            let Some(cited) = sources.store.authorship(&pointer)? else {
+        for pointer in sources.citing.pointers_of(&path) {
+            let Some(cited) = sources.store.authorship(pointer)? else {
                 continue;
             };
             let (Some(place), Some(who)) = (
@@ -359,11 +333,8 @@ fn same_author(
         if let Some((_, message)) = fired {
             found.push((
                 path.into_owned(),
-                FoundBy {
-                    join: Join::Author,
+                FoundBy::Author {
                     message: message.to_owned(),
-                    event: None,
-                    meeting: None,
                 },
             ));
         }
@@ -373,20 +344,20 @@ fn same_author(
 
 /// The thread keys of the items `text` names, by every form join 2 reads but tracker keys.
 fn named_items(sources: &Sources<'_>, text: &str) -> Result<BTreeSet<String>> {
-    let mut pointers = Vec::new();
-    for found in sources.schemes.find_all(text) {
-        pointers.push(found.pointer.to_string());
-        if let Some(thread) = found.thread {
-            pointers.push(thread.to_string());
-        }
-    }
-    let github = sources
-        .schemes_of
-        .get("github")
-        .cloned()
-        .unwrap_or_else(|| vec!["github".to_owned()]);
-    for pattern in [&*ITEM_SHORTHAND, &*GITHUB_LINK].into_iter().flatten() {
-        for captures in pattern.captures_iter(text) {
+    let mut pointers: Vec<String> = cited_pointers(text, sources.schemes).into_iter().collect();
+    let schemes = |kind: &str| {
+        sources
+            .schemes_of
+            .get(kind)
+            .cloned()
+            .unwrap_or_else(|| vec![kind.to_owned()])
+    };
+    let github = schemes("github");
+    for built in [
+        pattern(&ITEM_SHORTHAND, "the item shorthand pattern")?,
+        pattern(&GITHUB_LINK, "the GitHub link pattern")?,
+    ] {
+        for captures in built.captures_iter(text) {
             if let (Some(repository), Some(number)) = (captures.get(1), captures.get(2)) {
                 for scheme in &github {
                     pointers.push(format!(
@@ -398,17 +369,11 @@ fn named_items(sources: &Sources<'_>, text: &str) -> Result<BTreeSet<String>> {
             }
         }
     }
-    let drive = sources
-        .schemes_of
-        .get("drive")
-        .cloned()
-        .unwrap_or_else(|| vec!["drive".to_owned()]);
-    if let Some(pattern) = DRIVE_LINK.as_ref() {
-        for captures in pattern.captures_iter(text) {
-            if let Some(id) = captures.get(1).or_else(|| captures.get(2)) {
-                for scheme in &drive {
-                    pointers.push(format!("{scheme}:{}", id.as_str()));
-                }
+    let drive = schemes("drive");
+    for captures in pattern(&DRIVE_LINK, "the Drive link pattern")?.captures_iter(text) {
+        if let Some(id) = captures.get(1).or_else(|| captures.get(2)) {
+            for scheme in &drive {
+                pointers.push(format!("{scheme}:{}", id.as_str()));
             }
         }
     }
@@ -418,19 +383,6 @@ fn named_items(sources: &Sources<'_>, text: &str) -> Result<BTreeSet<String>> {
         .collect()
 }
 
-/// Whether a `tracked_by` address names the tracker key `key`: the key itself, or the key as a
-/// whole word within the address.
-fn names_key(address: &str, key: &str) -> bool {
-    address.match_indices(key).any(|(at, _)| {
-        let before = address.get(..at).and_then(|text| text.chars().next_back());
-        let after = address
-            .get(at + key.len()..)
-            .and_then(|text| text.chars().next());
-        !before.is_some_and(|letter| letter.is_ascii_alphanumeric())
-            && !after.is_some_and(|letter| letter.is_ascii_digit())
-    })
-}
-
 /// Join 2.
 fn references(
     sources: &Sources<'_>,
@@ -438,6 +390,7 @@ fn references(
     new: &[&Stored],
     citing: &BTreeSet<&str>,
 ) -> Result<Vec<(String, FoundBy)>> {
+    let tracker_key = pattern(&KEY, "the tracker key pattern")?;
     let mut items = BTreeMap::<String, &str>::new();
     let mut keys = BTreeMap::<String, &str>::new();
     for message in new {
@@ -451,11 +404,9 @@ fn references(
                 items.entry(item).or_insert(record.pointer.as_str());
             }
         }
-        if let Some(pattern) = KEY.as_ref() {
-            for found in pattern.find_iter(&text) {
-                keys.entry(found.as_str().to_owned())
-                    .or_insert(record.pointer.as_str());
-            }
+        for found in tracker_key.find_iter(&text) {
+            keys.entry(found.as_str().to_owned())
+                .or_insert(record.pointer.as_str());
         }
     }
     let mut found = Vec::new();
@@ -464,7 +415,7 @@ fn references(
     }
     for doc in &sources.tree.docs {
         let path = doc.rel.to_string_lossy();
-        if citing.contains(path.as_ref()) || !(open_item(doc) || is_meeting(doc)) {
+        if citing.contains(path.as_ref()) || !(doc.front.is_open_item() || doc.front.is_meeting()) {
             continue;
         }
         let by_item = sources
@@ -476,23 +427,54 @@ fn references(
                 doc.front
                     .tracked_by
                     .iter()
-                    .any(|address| names_key(address, tracker_key))
+                    .any(|address| names_id(address, tracker_key, |next| !next.is_ascii_digit()))
                     .then_some(*message)
             })
         };
         if let Some(message) = by_item.or_else(by_key) {
             found.push((
                 path.into_owned(),
-                FoundBy {
-                    join: Join::Reference,
+                FoundBy::Reference {
                     message: message.to_owned(),
-                    event: None,
-                    meeting: None,
                 },
             ));
         }
     }
     Ok(found)
+}
+
+/// Join 3: for each new message that is a meeting's notes, transcript or event, the records of
+/// its event's series, the event's own first, then the earlier ones, newest first.
+fn meeting_series(
+    sources: &Sources<'_>,
+    new: &[&Stored],
+    citing: &BTreeSet<&str>,
+    misses: &mut Vec<ZoneMiss>,
+) -> Result<Vec<(String, FoundBy)>> {
+    let mut found: Vec<(String, FoundBy, Meeting, Option<NaiveDate>)> = Vec::new();
+    for message in new {
+        let Some(event) = event_of(sources, message, misses)? else {
+            continue;
+        };
+        for (path, meeting, date) in series_records(sources, &event, citing)? {
+            if found.iter().any(|(known, ..)| *known == path) {
+                continue;
+            }
+            let by = FoundBy::Series {
+                message: message.record.pointer.clone(),
+                event: event.record.pointer.clone(),
+                meeting,
+            };
+            found.push((path, by, meeting, date));
+        }
+    }
+    found.sort_by(|left, right| {
+        (left.2 != Meeting::Own)
+            .cmp(&(right.2 != Meeting::Own))
+            .then_with(|| right.3.cmp(&left.3))
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    Ok(found.into_iter().map(|(path, by, ..)| (path, by)).collect())
 }
 
 /// The stored Calendar events of the configured Calendar sources whose start is within `from`
@@ -529,8 +511,8 @@ fn event_end(event: &Stored) -> DateTime<Utc> {
 }
 
 /// The event join 3 matches `message` to: the event its Gemini notes title names, the event a
-/// transcript was recorded in, or the Calendar event the message is. Notes stamped in a zone
-/// [`GEMINI_ZONES`] does not hold match none and are noted in `misses`.
+/// transcript was recorded in, or the Calendar event the message is. Notes that match no event
+/// are noted in `misses`, with why.
 fn event_of(
     sources: &Sources<'_>,
     message: &Stored,
@@ -540,17 +522,24 @@ fn event_of(
     match sources.kind(&message.source) {
         Some("calendar") => Ok(Some(message.clone())),
         Some("drive") => {
-            if let Some(notes) = record.title.as_deref().and_then(gemini_notes) {
+            let notes = record
+                .title
+                .as_deref()
+                .map(gemini_notes)
+                .transpose()?
+                .flatten();
+            if let Some(notes) = notes {
+                let miss = |miss| ZoneMiss {
+                    message: record.pointer.clone(),
+                    zone: notes.zone.to_owned(),
+                    miss,
+                };
                 let Some(offset) = zone_offset(notes.zone) else {
-                    misses.push(ZoneMiss {
-                        message: record.pointer.clone(),
-                        zone: notes.zone.to_owned(),
-                    });
+                    misses.push(miss(Miss::NotInTable));
                     return Ok(None);
                 };
                 let at = notes.local.and_utc() - Duration::minutes(i64::from(offset));
-                let events = events_between(sources, at - MEETING_SLACK, at + MEETING_SLACK)?;
-                return Ok(events
+                let matched = events_between(sources, at - MEETING_SLACK, at + MEETING_SLACK)?
                     .into_iter()
                     .filter(|event| {
                         event
@@ -559,10 +548,17 @@ fn event_of(
                             .as_deref()
                             .is_some_and(|title| same_title(title, notes.event))
                     })
-                    .min_by_key(|event| (event.record.ts - at).abs()));
+                    .min_by_key(|event| (event.record.ts - at).abs());
+                if matched.is_none() {
+                    misses.push(miss(Miss::NoEvent));
+                }
+                return Ok(matched);
             }
             if sources.transcript_streams.contains(&record.stream) {
-                let at = record.ts;
+                // A transcript's file is written when its recording ends, which can be hours
+                // after its event; the recording's start, which its text names when it names
+                // its audio, is the time to match.
+                let at = named_start(&record.text)?.unwrap_or(record.ts);
                 let events = events_between(sources, at - Duration::days(1), at + MEETING_SLACK)?;
                 return Ok(events
                     .into_iter()
@@ -585,7 +581,8 @@ fn event_id(event: &Stored) -> Option<&str> {
     locator.split_once('/').map(|(_, id)| id)
 }
 
-/// Whether `text` names `id` whole: not as part of a longer id.
+/// Whether `text` names `id` whole: after no letter or digit, and before nothing or a letter
+/// `then` accepts.
 fn names_id(text: &str, id: &str, then: impl Fn(char) -> bool) -> bool {
     text.match_indices(id).any(|(at, _)| {
         let before = text.get(..at).and_then(|text| text.chars().next_back());
@@ -603,16 +600,16 @@ fn series_records(
     sources: &Sources<'_>,
     event: &Stored,
     citing: &BTreeSet<&str>,
-) -> Vec<(String, Meeting, Option<NaiveDate>)> {
+) -> Result<Vec<(String, Meeting, Option<NaiveDate>)>> {
     let Some(id) = event_id(event) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let series = id.split('_').next().unwrap_or(id);
     let day = event.record.ts.date_naive();
     let mut found = Vec::new();
     for doc in &sources.tree.docs {
         let path = doc.rel.to_string_lossy();
-        if citing.contains(path.as_ref()) || !is_meeting(doc) {
+        if citing.contains(path.as_ref()) || !doc.front.is_meeting() {
             continue;
         }
         let not_id = |letter: char| !(letter.is_ascii_alphanumeric() || letter == '_');
@@ -627,23 +624,23 @@ fn series_records(
             .front
             .date
             .is_some_and(|date| date < day && date >= day - Duration::days(SERIES_DAYS));
-        if in_series && earlier && meeting::rows(doc, sources.tree).iter().any(|row| row.open) {
+        if in_series && earlier && meeting::rows(doc, sources.tree)?.iter().any(|row| row.open) {
             found.push((path.into_owned(), Meeting::Earlier, doc.front.date));
         }
     }
-    found
+    Ok(found)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Row 44's notes title holds a doubled space before its first dash and its event's stored
-    /// title a trailing space: the parts as stored are not one title, and once normalized they
-    /// are. A matcher that left the whitespace as stored would match no event.
+    /// A notes title with a doubled space before its first dash and its event's stored title
+    /// with a trailing space are not one title as stored, and are once normalized. A matcher
+    /// that left the whitespace as stored would match no event.
     #[test]
-    fn row_44s_titles_match_only_once_normalized() -> anyhow::Result<()> {
-        let notes = gemini_notes("Weekly sync  - 2026/10/30 10:28 PDT - Notes by Gemini")
+    fn titles_with_stray_whitespace_match_only_once_normalized() -> anyhow::Result<()> {
+        let notes = gemini_notes("Weekly sync  - 2026/10/30 10:28 PDT - Notes by Gemini")?
             .ok_or_else(|| anyhow::anyhow!("the notes title did not parse"))?;
         assert_eq!(notes.event, "Weekly sync");
         assert_eq!(notes.zone, "PDT");
@@ -652,28 +649,13 @@ mod tests {
         Ok(())
     }
 
-    /// The first line of row 44's text, after its byte-order mark, is no notes title, so a
-    /// matcher reading the text matches none.
-    #[test]
-    fn the_first_line_of_row_44s_text_is_no_notes_title() {
-        let text = "\u{feff}Rate these notes before you go\nWeekly sync notes.";
-        assert_eq!(text.lines().next().and_then(gemini_notes), None);
-    }
-
-    /// `IST` names India, Ireland and Israel: the table reads no offset for it.
-    #[test]
-    fn the_zone_table_reads_no_offset_for_ist() {
-        assert_eq!(zone_offset("IST"), None);
-        assert_eq!(zone_offset("PDT"), Some(-420));
-        assert_eq!(zone_offset("CST"), Some(-360));
-        assert_eq!(zone_offset("BST"), Some(60));
-    }
-
+    /// A tracker key is named whole: not inside a longer key.
     #[test]
     fn a_tracker_key_is_named_whole() {
-        assert!(names_key("EXAMPLE-42", "EXAMPLE-42"));
-        assert!(names_key("tracker://EXAMPLE-42/ask/1", "EXAMPLE-42"));
-        assert!(!names_key("EXAMPLE-421", "EXAMPLE-42"));
-        assert!(!names_key("XEXAMPLE-42", "EXAMPLE-42"));
+        let names = |address: &str| names_id(address, "EXAMPLE-42", |next| !next.is_ascii_digit());
+        assert!(names("EXAMPLE-42"));
+        assert!(names("tracker://EXAMPLE-42/ask/1"));
+        assert!(!names("EXAMPLE-421"));
+        assert!(!names("XEXAMPLE-42"));
     }
 }

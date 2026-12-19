@@ -2450,6 +2450,66 @@ fn a_protocol_3_server_is_sent_no_open_kind() -> Result<()> {
     Ok(())
 }
 
+/// `ctx thread --unit` is protocol 5's: the client asks the server's protocol first and sends
+/// nothing to a server of protocol 4, which would refuse `--unit` as an argument it does not
+/// know; it exits 1 and says the server is too old for `thread --unit`. A plain `ctx thread`
+/// still goes to that server, and asks no protocol first.
+#[test]
+fn a_protocol_4_server_is_sent_no_thread_unit() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "4")], "{}")?;
+    server.json("/v1/command", 200, &answered())?;
+    let origin = server.url("");
+    let unit = run_client(
+        &["thread", "--unit", "slack:C1/1.2"],
+        None,
+        &[("CTX_SERVER", &origin)],
+    )?;
+    let unit_hits = (server.hits("/v1/protocol")?, server.hits("/v1/command")?);
+    let plain = run_client(
+        &["thread", "slack:C1/1.2"],
+        None,
+        &[("CTX_SERVER", &origin)],
+    )?;
+    let plain_hits = (server.hits("/v1/protocol")?, server.hits("/v1/command")?);
+
+    assert_eq!(unit.exit_code, 1, "{}{}", unit.stdout, unit.stderr);
+    assert!(
+        format!("{}{}", unit.stdout, unit.stderr).contains("server too old for thread --unit"),
+        "{}{}",
+        unit.stdout,
+        unit.stderr
+    );
+    assert_eq!(unit_hits, (1, 0));
+    assert_eq!(plain.exit_code, 0, "{}{}", plain.stdout, plain.stderr);
+    assert_eq!(plain.stdout, "answered\n");
+    assert_eq!(plain_hits, (1, 1));
+    Ok(())
+}
+
+/// The join 3 lines a server's `thread --unit` prints reach the remote caller's standard error
+/// as printed: the zone the table does not hold, and the table zone that matched no event.
+#[test]
+fn a_remote_thread_unit_passes_on_its_join_three_lines() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "5")], "{}")?;
+    let lines = "ctx thread: drive:1a join 3: zone IST not in GEMINI_ZONES\nctx thread: drive:1b join 3: no event for zone CST\n";
+    server.json(
+        "/v1/command",
+        200,
+        &json!({ "stdout": "{}\n", "stderr": lines, "exit_code": 0 }).to_string(),
+    )?;
+    let origin = server.url("");
+    let run = run_client(
+        &["thread", "--unit", "drive:1a"],
+        None,
+        &[("CTX_SERVER", &origin)],
+    )?;
+    assert_eq!(run.exit_code, 0, "{}{}", run.stdout, run.stderr);
+    assert!(run.stderr.contains(lines), "{}", run.stderr);
+    Ok(())
+}
+
 /// `ctx record rm <path> --expect-sha256 <h> --put <page> <file> <hash>` sends one change to a
 /// server of protocol 3: the delete with its hash and each put with its text, read from its
 /// file, and the hash of the text it replaces, and prints the commit with each path.

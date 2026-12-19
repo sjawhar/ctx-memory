@@ -25,9 +25,22 @@ use crate::windows::{self, Window, WindowId};
 /// Schema 6 is schema 5 with each record's thread key (`thread_key` and its index).
 /// Schema 7 keeps schema 6's tables and recomputes every thread key, so a configured GitHub
 /// scheme's records group under their item.
-/// Schema 8 is schema 7 with the window that last delivered each version (`window`), which a
-/// thread's unit and its ledger entry name ([`crate::unit`], [`crate::ledger`]).
+/// Schema 8 is schema 7 with the window that last delivered each version as a new message
+/// (`window`), which a thread's unit and its ledger entry name ([`crate::unit`],
+/// [`crate::ledger`]), and an index by source and time for the Calendar events join 3 reads.
 const SCHEMA_VERSION: u32 = 8;
+
+/// The condition that keeps, of each pointer, only the newest version a fetch saw: a query
+/// names its table `newest`.
+macro_rules! newest_version {
+    () => {
+        "rowid = (
+             SELECT rowid FROM record
+             WHERE pointer = newest.pointer
+             ORDER BY last_seen DESC, rowid DESC
+             LIMIT 1)"
+    };
+}
 
 /// Numbers the staging files of rebuilds that run at the same time in one process.
 static NEXT_REBUILD: AtomicUsize = AtomicUsize::new(0);
@@ -190,6 +203,7 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS record_thread ON record(thread);
             CREATE INDEX IF NOT EXISTS record_thread_key ON record(thread_key, ts);
+            CREATE INDEX IF NOT EXISTS record_source_ts ON record(source, ts);
             CREATE INDEX IF NOT EXISTS record_author
                 ON record(json_extract(json, '$.author_id'), ts);
             CREATE TABLE IF NOT EXISTS source_metadata (
@@ -338,8 +352,11 @@ impl Store {
     }
 
     /// [`Store::put_all`] for the records of a window: each version notes `window` as the window
-    /// that last delivered it, as long as no later fetch has seen it. A version only a live
-    /// resolution stored, `window` `None`, keeps the window it had.
+    /// that last delivered it as a new message, as long as no later fetch has seen it. A window
+    /// that carries a version again only as context for a new message (`context`, such as a
+    /// thread's parent beside a new reply) delivers nothing new of it, so the version keeps the
+    /// window it had; a version seen for the first time takes this window either way. A version
+    /// only a live resolution stored, `window` `None`, keeps the window it had.
     fn put_delivered(
         &self,
         source: &str,
@@ -399,7 +416,7 @@ impl Store {
                             record.pointer,
                             version,
                             fetched_at.to_rfc3339(),
-                            window
+                            (!record.context).then_some(window).flatten()
                         ])
                         .with_context(|| {
                             format!("recording this fetch of record {}", record.pointer)
@@ -620,20 +637,9 @@ impl Store {
     ///
     /// Returns an error when SQLite cannot read the record or its stored JSON is invalid.
     pub fn get_sourced(&self, pointer: &str) -> Result<Option<(String, Record)>> {
-        let found = self
-            .conn
-            .query_row(
-                "SELECT source, json FROM record WHERE pointer = ?1
-                 ORDER BY last_seen DESC, rowid DESC
-                 LIMIT 1",
-                [pointer],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()
-            .context("reading record from store")?;
-        found
-            .map(|(source, json)| Ok((source, decode_record(&json)?)))
-            .transpose()
+        Ok(self
+            .stored(pointer)?
+            .map(|stored| (stored.source, stored.record)))
     }
 
     /// Returns every stored version of one pointer with the fetch time that first saw it,
@@ -674,16 +680,12 @@ impl Store {
         let thread = thread.to_string();
         let mut statement = self
             .conn
-            .prepare(
+            .prepare(concat!(
                 "SELECT json FROM record AS newest
-                 WHERE (pointer = ?1 OR thread = ?1)
-                   AND rowid = (
-                       SELECT rowid FROM record
-                       WHERE pointer = newest.pointer
-                       ORDER BY last_seen DESC, rowid DESC
-                       LIMIT 1)
-                 ORDER BY ts ASC, pointer ASC",
-            )
+                 WHERE (pointer = ?1 OR thread = ?1) AND ",
+                newest_version!(),
+                " ORDER BY ts ASC, pointer ASC"
+            ))
             .context("preparing thread lookup")?;
         let rows = statement
             .query_map([thread], |row| row.get::<_, String>(0))
@@ -702,25 +704,15 @@ impl Store {
     ///
     /// Returns an error when SQLite cannot read or a stored record cannot be decoded.
     pub fn thread_records(&self, key: &str) -> Result<Vec<Record>> {
-        let mut statement = self
-            .conn
-            .prepare_cached(
-                "SELECT json FROM record AS newest
-             WHERE thread_key = ?1
-               AND rowid = (
-                   SELECT rowid FROM record
-                   WHERE pointer = newest.pointer
-                   ORDER BY last_seen DESC, rowid DESC
-                   LIMIT 1)
-             ORDER BY ts ASC, pointer ASC",
-            )
-            .context("preparing thread-key lookup")?;
-        let rows = statement.query_map([key], |row| row.get::<_, String>(0))?;
-        rows.map(|row| decode_record(&row?)).collect()
+        Ok(self
+            .thread_stored(key)?
+            .into_iter()
+            .map(|stored| stored.record)
+            .collect())
     }
 
     /// The newest version of each message in a thread, in source-time order, with the source
-    /// that delivered it and the window that last did.
+    /// that delivered it and the window that last delivered it as a new message.
     ///
     /// # Errors
     ///
@@ -728,23 +720,18 @@ impl Store {
     pub fn thread_stored(&self, key: &str) -> Result<Vec<Stored>> {
         let mut statement = self
             .conn
-            .prepare_cached(
-                "SELECT source, window, json FROM record AS newest
-             WHERE thread_key = ?1
-               AND rowid = (
-                   SELECT rowid FROM record
-                   WHERE pointer = newest.pointer
-                   ORDER BY last_seen DESC, rowid DESC
-                   LIMIT 1)
-             ORDER BY ts ASC, pointer ASC",
-            )
+            .prepare_cached(concat!(
+                "SELECT source, window, json FROM record AS newest WHERE thread_key = ?1 AND ",
+                newest_version!(),
+                " ORDER BY ts ASC, pointer ASC"
+            ))
             .context("preparing the stored thread lookup")?;
         let rows = statement.query_map([key], stored_row)?;
         rows.map(|row| decode_stored(row?)).collect()
     }
 
     /// The newest version of one message, with its source and the window that last delivered
-    /// it, or `None` when the store holds none.
+    /// it as a new message, or `None` when the store holds none.
     ///
     /// # Errors
     ///
@@ -829,14 +816,9 @@ impl Store {
             .conn
             .prepare(&format!(
                 "SELECT source, window, json FROM record AS newest
-                 WHERE source IN ({in_sources})
-                   AND ts >= ?1 AND ts <= ?2
-                   AND rowid = (
-                       SELECT rowid FROM record
-                       WHERE pointer = newest.pointer
-                       ORDER BY last_seen DESC, rowid DESC
-                       LIMIT 1)
-                 ORDER BY ts ASC, pointer ASC"
+                 WHERE source IN ({in_sources}) AND ts >= ?1 AND ts <= ?2 AND {}
+                 ORDER BY ts ASC, pointer ASC",
+                newest_version!()
             ))
             .context("preparing the lookup by time")?;
         // The stored times are RFC 3339 text, which sorts as time only when it is written
@@ -1245,7 +1227,7 @@ fn decode_record(json: &str) -> Result<Record> {
 }
 
 /// One stored message: its newest version, the source that delivered it, and the window that
-/// last delivered that version, `None` for one only a live resolution stored.
+/// last delivered that version as a new message, `None` for one only a live resolution stored.
 #[derive(Clone, Debug)]
 pub struct Stored {
     pub source: String,

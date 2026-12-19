@@ -15,7 +15,7 @@ use unicode_normalization::UnicodeNormalization as _;
 use crate::config::RULES_FILE;
 use crate::output::printable;
 use crate::records_schema::{self, SchemaViolation};
-use crate::schema::{today_utc, NEEDS_QUOTE, NEEDS_TIER, OPEN_KINDS, OPEN_STATES};
+use crate::schema::{today_utc, NEEDS_QUOTE, NEEDS_TIER};
 use crate::tree::{wikilinks, Doc, Resolution, Tree};
 
 #[derive(Debug, Serialize)]
@@ -198,15 +198,7 @@ fn describe_deadline(
 }
 
 fn is_closeable(doc: &Doc) -> bool {
-    doc.front
-        .kind
-        .as_deref()
-        .is_some_and(|kind| OPEN_KINDS.contains(&kind))
-        && doc
-            .front
-            .status
-            .as_deref()
-            .is_some_and(|status| OPEN_STATES.contains(&status))
+    doc.front.is_open_item()
 }
 
 /// Scan a document for universal negatives that do not name a direct source.

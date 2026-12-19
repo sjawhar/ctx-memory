@@ -11,6 +11,9 @@ use anyhow::{bail, Context as _, Result};
 use serde_json::{json, Value};
 use sha2::Digest as _;
 
+#[path = "thread_unit/joins.rs"]
+mod joins;
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// One source of each built-in kind the joins read, and a GitHub person with an agent login
@@ -95,6 +98,29 @@ impl Fixture {
         Ok(())
     }
 
+    /// Gives the tree a context source: a program that ignores what it is asked and prints
+    /// `items` items of about 600 bytes each, for the thread's messages' word `word`.
+    fn context_source(&self, items: usize) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let program = self.root.join("context-stub");
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\ncat > /dev/null\npad=$(printf '%0190d' 0)\nprintf '{{\"items\":['\ni=0\nwhile [ $i -lt {items} ]; do\n  [ $i -gt 0 ] && printf ','\n  printf '{{\"ref\":\"OPS-%d\",\"title\":\"%s\",\"status\":\"%s\"}}' $i \"$pad\" \"$pad\"\n  i=$((i+1))\ndone\nprintf ']}}'\n"
+            ),
+        )?;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
+        let config = fs::read_to_string(self.tree().join("ctx.toml"))?;
+        fs::write(
+            self.tree().join("ctx.toml"),
+            format!(
+                "{config}\n[context_source]\ncommand = ['{}']\ncallers = ['cycle@example.com']\nkey_pattern = 'wor[d]'\n",
+                program.display()
+            ),
+        )?;
+        Ok(())
+    }
+
     /// Writes a completed window `id` holding `records`, each `(source id, record)`.
     fn window(&self, id: &str, records: &[(&str, Value)]) -> Result<()> {
         let dir = self.data().join("windows").join(id);
@@ -138,9 +164,10 @@ impl Fixture {
         fs::write(
             dir.join(name),
             json!({
-                "thread_key": key, "thread_version": "v", "extractor_version": "x",
-                "covered_through": covered_through, "outcome": "unchanged", "commit": null,
-                "reason": null, "at": "2026-12-01T00:00:00Z"
+                "version": 1, "thread_key": key, "thread_version": "v",
+                "extractor_version": "x", "covered_through": covered_through,
+                "outcome": "unchanged", "commit": null, "reason": null, "by": "test",
+                "at": "2026-12-01T00:00:00Z"
             })
             .to_string(),
         )?;
@@ -358,23 +385,41 @@ fn long_thread(f: &Fixture) -> Result<Vec<String>> {
     Ok(replies)
 }
 
-/// A production unit over its cap keeps the first message, the newest, every new message,
-/// every message a record cites and the newest others, and counts what it leaves out. With no
-/// ledger entry the messages after the marker are the new ones. Control: a unit that dropped the
-/// new reply, which is not the newest, fails.
+/// A production unit over its cap keeps the first message, the newest, the messages of the
+/// newest window, every new message, every message a record cites and the newest others, and
+/// counts what it leaves out. With no ledger entry the messages after the marker are the new
+/// ones. The edited fifth reply is the newest window's; the edited third is new and in no
+/// newest window. Control: a unit that dropped the third reply fails.
 #[test]
 fn a_production_unit_over_its_cap_keeps_first_new_cited_and_newest() -> Result<()> {
     let f = Fixture::new()?;
     let replies = long_thread(&f)?;
+    let fifth = replies.get(4).context("the fifth reply")?;
+    f.window(
+        "20261104T100000Z-0000",
+        &[(
+            "slack",
+            with(
+                message(
+                    fifth,
+                    "C0EXAMPLE01",
+                    "2026-11-01T15:00:00Z",
+                    "bo",
+                    &format!("{}edited", "word ".repeat(920)),
+                ),
+                &json!({ "thread": ROOT }),
+            ),
+        )],
+    )?;
     f.marker("20261102T100000Z-0000")?;
     let (unit, _) = f.unit(ROOT, &["--max-tokens", "9500"])?;
     let reply = |n: usize| replies.get(n - 1).cloned().context("reply");
     assert_eq!(
         pointers(&unit)?,
-        vec![ROOT.to_owned(), reply(2)?, reply(3)?, reply(7)?],
+        vec![ROOT.to_owned(), reply(2)?, reply(3)?, reply(5)?, reply(7)?],
         "{unit}"
     );
-    assert_eq!(unit.get("omitted"), Some(&json!(4)), "{unit}");
+    assert_eq!(unit.get("omitted"), Some(&json!(3)), "{unit}");
     assert_eq!(
         unit.get("omitted_from"),
         Some(&json!("2026-11-01T11:00:00Z"))
@@ -384,10 +429,10 @@ fn a_production_unit_over_its_cap_keeps_first_new_cited_and_newest() -> Result<(
         .iter()
         .map(|message| message.get("new") == Some(&json!(true)))
         .collect();
-    assert_eq!(new, vec![false, false, true, false], "{unit}");
+    assert_eq!(new, vec![false, false, true, true, false], "{unit}");
     assert_eq!(
         unit.get("covered_through"),
-        Some(&json!("20261103T100000Z-0000"))
+        Some(&json!("20261104T100000Z-0000"))
     );
     Ok(())
 }
@@ -420,7 +465,8 @@ fn the_ledger_entry_says_which_messages_are_new() -> Result<()> {
 }
 
 /// In a named replay every message is new, and the cap still trims the oldest messages no
-/// record cites. Control: a replay unit over its cap that trims nothing fails.
+/// record cites; the messages of the thread's newest window are always kept, so the unit covers
+/// that window. Control: a replay unit over its cap that trims nothing fails.
 #[test]
 fn a_replay_unit_counts_every_message_new_and_still_trims_the_oldest() -> Result<()> {
     let f = Fixture::new()?;
@@ -430,7 +476,7 @@ fn a_replay_unit_counts_every_message_new_and_still_trims_the_oldest() -> Result
     let reply = |n: usize| replies.get(n - 1).cloned().context("reply");
     assert_eq!(
         pointers(&unit)?,
-        vec![ROOT.to_owned(), reply(2)?, reply(6)?, reply(7)?],
+        vec![ROOT.to_owned(), reply(2)?, reply(3)?, reply(7)?],
         "{unit}"
     );
     assert_eq!(unit.get("omitted"), Some(&json!(4)), "{unit}");
@@ -438,6 +484,129 @@ fn a_replay_unit_counts_every_message_new_and_still_trims_the_oldest() -> Result
         .iter()
         .all(|message| message.get("new") == Some(&json!(true))));
     assert_eq!(unit.get("replay"), Some(&json!(true)));
+    assert_eq!(
+        unit.get("covered_through"),
+        Some(&json!("20261103T100000Z-0000")),
+        "{unit}"
+    );
+    Ok(())
+}
+
+/// A replay that trims a message newer than the thread's ledger entry does not cover that
+/// message's window: with the entry at the 2nd, the edited reply of the 3rd left out and a new
+/// reply of the 4th kept, the unit covers through the 2nd only.
+#[test]
+fn a_replay_unit_covers_no_window_whose_new_message_it_trimmed() -> Result<()> {
+    let f = Fixture::new()?;
+    let replies = long_thread(&f)?;
+    let eighth = "slack:C0EXAMPLE01/1793000108.000100";
+    f.window(
+        "20261104T100000Z-0000",
+        &[(
+            "slack",
+            with(
+                message(
+                    eighth,
+                    "C0EXAMPLE01",
+                    "2026-11-01T18:00:00Z",
+                    "bo",
+                    &"word ".repeat(920),
+                ),
+                &json!({ "thread": ROOT }),
+            ),
+        )],
+    )?;
+    f.ledger(ROOT, "20261102T100000Z-0000")?;
+    let (unit, _) = f.unit(ROOT, &["--replay", "--max-tokens", "9500"])?;
+    let reply = |n: usize| replies.get(n - 1).cloned().context("reply");
+    assert_eq!(
+        pointers(&unit)?,
+        vec![ROOT.to_owned(), reply(2)?, reply(7)?, eighth.to_owned()],
+        "{unit}"
+    );
+    assert_eq!(
+        unit.get("covered_through"),
+        Some(&json!("20261102T100000Z-0000")),
+        "{unit}"
+    );
+    Ok(())
+}
+
+/// A window that carries an old message again only as context for a new reply delivers no new
+/// version of it: the root stays old, and its text, which names an item a record cites, brings
+/// in no candidate. Control: the same windows without the context copy give the same unit.
+#[test]
+fn a_context_copy_of_an_old_root_is_not_new() -> Result<()> {
+    let f = Fixture::new()?;
+    let root = "slack:C0EXAMPLE07/1793001000.000100";
+    let post = |pointer: &str, at: &str, text: &str| {
+        with(
+            message(pointer, "C0EXAMPLE07", at, "ana", text),
+            &json!({ "thread": root }),
+        )
+    };
+    let root_message = post(
+        root,
+        "2026-11-01T09:00:00Z",
+        "The plan rests on example-org/gears#9.",
+    );
+    f.window(
+        "20261102T100000Z-0000",
+        &[
+            ("slack", root_message.clone()),
+            (
+                "slack",
+                post(
+                    "slack:C0EXAMPLE07/1793001100.000100",
+                    "2026-11-01T10:00:00Z",
+                    "Agreed.",
+                ),
+            ),
+        ],
+    )?;
+    f.record(
+        "questions/gears.md",
+        "---\ntype: question\nstatus: open\nquestion: Is gears ready?\nsource: github:example-org/gears#9\n---\nAsked.\n",
+    )?;
+    f.ledger(root, "20261102T100000Z-0000")?;
+    f.window(
+        "20261103T100000Z-0000",
+        &[
+            ("slack", with(root_message, &json!({ "context": true }))),
+            (
+                "slack",
+                post(
+                    "slack:C0EXAMPLE07/1793001200.000100",
+                    "2026-11-02T10:00:00Z",
+                    "Shipped.",
+                ),
+            ),
+        ],
+    )?;
+    let (unit, _) = f.unit(root, &[])?;
+    let new: Vec<(String, bool)> = array(&unit, "messages")?
+        .iter()
+        .map(|message| {
+            (
+                message
+                    .get("pointer")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                message.get("new") == Some(&json!(true)),
+            )
+        })
+        .collect();
+    assert_eq!(
+        new,
+        vec![
+            (root.to_owned(), false),
+            ("slack:C0EXAMPLE07/1793001100.000100".to_owned(), false),
+            ("slack:C0EXAMPLE07/1793001200.000100".to_owned(), true),
+        ],
+        "{unit}"
+    );
+    assert_eq!(array(&unit, "candidates")?, &Vec::<Value>::new(), "{unit}");
     Ok(())
 }
 
@@ -555,582 +724,90 @@ fn a_commit_a_record_cites_is_always_in_cited() -> Result<()> {
     Ok(())
 }
 
+/// A message the eligibility rule drops in a thread it keeps others of, such as an agent's
+/// comment on a person's issue, has a unit of its own, so its excerpt counts against the cited
+/// budget like any other: the oldest, it is the one left out.
+#[test]
+fn an_agent_message_in_a_kept_thread_counts_against_the_cited_budget() -> Result<()> {
+    let f = Fixture::new()?;
+    let gears = "github:example-org/gears#3";
+    let agent = "github:example-org/gears#3/comment/401";
+    let mut stored = vec![
+        (
+            "github",
+            github(
+                ISSUE,
+                "issue",
+                "2026-11-01T09:00:00Z",
+                "ada",
+                "The widget crashes.",
+            ),
+        ),
+        (
+            "github",
+            github(
+                gears,
+                "issue",
+                "2026-09-01T08:00:00Z",
+                "ada",
+                "Gears stall.",
+            ),
+        ),
+        (
+            "github",
+            github(
+                agent,
+                "comment",
+                "2026-09-01T09:00:00Z",
+                "build-agent",
+                "Automated triage: the gears stall in start.",
+            ),
+        ),
+    ];
+    let mut cites = vec![ISSUE.to_owned(), agent.to_owned()];
+    let long = "context ".repeat(400);
+    for n in 0..25 {
+        let pointer = format!("slack:C0EXAMPLE09/17930002{n:02}.000100");
+        stored.push((
+            "slack",
+            message(
+                &pointer,
+                "C0EXAMPLE09",
+                &format!("2026-11-01T10:{n:02}:00Z"),
+                "bo",
+                &long,
+            ),
+        ));
+        cites.push(pointer);
+    }
+    f.window("20261102T100000Z-0000", &stored)?;
+    f.record(
+        "questions/fix.md",
+        &format!(
+            "---\ntype: question\nstatus: open\nquestion: Does the fix hold?\nsource: {ISSUE}\n---\n{}\n",
+            cites.join("\n")
+        ),
+    )?;
+    let (unit, _) = f.unit(ISSUE, &[])?;
+    let given: Vec<&str> = array(&unit, "cited")?
+        .iter()
+        .filter_map(|entry| entry.get("pointer").and_then(Value::as_str))
+        .collect();
+    assert!(!given.contains(&agent), "{unit}");
+    assert!(
+        unit.get("cited_omitted")
+            .and_then(Value::as_u64)
+            .is_some_and(|omitted| omitted > 0),
+        "the cited budget was not reached: {unit}"
+    );
+    Ok(())
+}
+
 fn slack_post(channel: &str, ts: &str, at: &str, author: &str, id: &str, text: &str) -> Value {
     with(
         message(&format!("slack:{channel}/{ts}"), channel, at, author, text),
         &json!({ "author_id": id }),
     )
-}
-
-fn commitment(status: &str, due: &str, cites: &str) -> String {
-    format!(
-        "---\ntype: commitment\nstatus: {status}\nowner: Ana\nwhat: Post the update.\ndue: {due}\nsource: {cites}\n---\nPromised in {cites}.\n"
-    )
-}
-
-/// Join 1: a record that cites a post its author wrote in the same channel, and names a day on
-/// or before the new message's, is a candidate. Another day before, another author, another
-/// channel, a closed record and the thirteenth by newest cited post are not.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one fixture of fourteen records, each a case the join must take or leave"
-)]
-#[test]
-fn join_one_finds_the_same_authors_record_in_the_same_channel_on_or_after_its_day() -> Result<()> {
-    let f = Fixture::new()?;
-    let post = |ts: &str, at: &str, author: &str, id: &str| {
-        slack_post("C0EXAMPLE02", ts, at, author, id, "An update.")
-    };
-    let mut old = vec![
-        (
-            "slack",
-            post("1793000200.000100", "2026-10-20T10:00:00Z", "Ana", "U0ANA"),
-        ),
-        (
-            "slack",
-            post("1793000150.000100", "2026-10-20T09:50:00Z", "Ana", "U0ANA"),
-        ),
-        (
-            "slack",
-            post("1793000001.000100", "2026-10-20T08:00:00Z", "Ana", "U0ANA"),
-        ),
-        (
-            "slack",
-            post("1793000300.000100", "2026-10-20T10:30:00Z", "Bo", "U0BO"),
-        ),
-        (
-            "slack",
-            slack_post(
-                "C0EXAMPLE03",
-                "1793000400.000100",
-                "2026-10-20T09:00:00Z",
-                "Ana",
-                "U0ANA",
-                "Elsewhere.",
-            ),
-        ),
-    ];
-    let a = |ts: &str| format!("slack:C0EXAMPLE02/{ts}");
-    f.record(
-        "commitments/due-today.md",
-        &commitment("open", "2026-10-30", &a("1793000200.000100")),
-    )?;
-    f.record(
-        "commitments/due-earlier.md",
-        &commitment("open", "2026-10-29", &a("1793000150.000100")),
-    )?;
-    f.record(
-        "commitments/due-tomorrow.md",
-        &commitment("open", "2026-10-31", &a("1793000200.000100")),
-    )?;
-    f.record(
-        "commitments/other-author.md",
-        &commitment("open", "2026-10-29", &a("1793000300.000100")),
-    )?;
-    f.record(
-        "commitments/other-channel.md",
-        &commitment("open", "2026-10-29", "slack:C0EXAMPLE03/1793000400.000100"),
-    )?;
-    f.record(
-        "commitments/closed.md",
-        &commitment("completed", "2026-10-29", &a("1793000150.000100")),
-    )?;
-    f.record(
-        "commitments/past-the-cap.md",
-        &commitment("open", "2026-10-29", &a("1793000001.000100")),
-    )?;
-    let mut expected = vec![
-        "commitments/due-today.md".to_owned(),
-        "commitments/due-earlier.md".to_owned(),
-    ];
-    for n in (1..=10).rev() {
-        let ts = format!("1793000{:03}.000100", n * 10);
-        let at = format!("2026-10-20T09:{:02}:00Z", n * 4);
-        old.push(("slack", post(&ts, &at, "Ana", "U0ANA")));
-        let path = format!("commitments/filler-{n:02}.md");
-        f.record(&path, &commitment("open", "2026-10-29", &a(&ts)))?;
-        expected.push(path);
-    }
-    f.window("20261021T100000Z-0000", &old)?;
-    f.marker("20261021T100000Z-0000")?;
-    let new = "slack:C0EXAMPLE02/1793372400.000100";
-    f.window(
-        "20261030T160000Z-0000",
-        &[(
-            "slack",
-            slack_post(
-                "C0EXAMPLE02",
-                "1793372400.000100",
-                "2026-10-30T15:00:00Z",
-                "Ana",
-                "U0ANA",
-                "Today's update: done.",
-            ),
-        )],
-    )?;
-    let (unit, _) = f.unit(new, &[])?;
-    assert_eq!(paths(&unit, "candidates")?, expected, "{unit}");
-    for candidate in array(&unit, "candidates")? {
-        assert_eq!(
-            candidate.pointer("/found_by/0"),
-            Some(&json!({ "join": "author", "message": new })),
-            "{candidate}"
-        );
-    }
-    Ok(())
-}
-
-/// Join 2: a new message that names an item a record cites — `owner/repo#N`, a GitHub link, a
-/// Slack link, or a key a record's `tracked_by` names — makes that record a candidate.
-#[test]
-fn join_two_finds_the_records_of_the_items_a_new_message_names() -> Result<()> {
-    let f = Fixture::new()?;
-    f.window(
-        "20261102T100000Z-0000",
-        &[
-            (
-                "github",
-                github(ISSUE, "issue", "2026-11-01T09:00:00Z", "ada", "A crash."),
-            ),
-            (
-                "github",
-                github(
-                    "github:example-org/gears#9",
-                    "issue",
-                    "2026-11-01T09:00:00Z",
-                    "ada",
-                    "Gears.",
-                ),
-            ),
-            (
-                "slack",
-                slack_post(
-                    "C0EXAMPLE04",
-                    "1793000500.000100",
-                    "2026-11-01T09:00:00Z",
-                    "Bo",
-                    "U0BO",
-                    "A plan.",
-                ),
-            ),
-        ],
-    )?;
-    let question = |source: &str, extra: &str| {
-        format!("---\ntype: question\nstatus: open\nquestion: Is it done?\nsource: {source}\n{extra}---\nAsked.\n")
-    };
-    f.record("questions/widgets.md", &question(ISSUE, ""))?;
-    f.record(
-        "questions/gears.md",
-        &question("github:example-org/gears#9", ""),
-    )?;
-    f.record(
-        "questions/plan.md",
-        &question("slack:C0EXAMPLE04/1793000500.000100", ""),
-    )?;
-    f.record(
-        "questions/tracked.md",
-        &question(
-            "slack:C0EXAMPLE04/1793000500.000100",
-            "tracked_by: [\"EXAMPLE-42\"]\n",
-        ),
-    )?;
-    f.record(
-        "questions/unnamed.md",
-        &question("github:example-org/gears#10", ""),
-    )?;
-    let new = "slack:C0EXAMPLE05/1793372400.000100";
-    f.window(
-        "20261103T100000Z-0000",
-        &[(
-            "slack",
-            slack_post(
-                "C0EXAMPLE05",
-                "1793372400.000100",
-                "2026-11-03T09:00:00Z",
-                "Bo",
-                "U0BO",
-                "Fixed example-org/widgets#7; see https://github.com/example-org/gears/issues/9 and https://example.slack.com/archives/C0EXAMPLE04/p1793000500000100 (EXAMPLE-42).",
-            ),
-        )],
-    )?;
-    let (unit, _) = f.unit(new, &[])?;
-    let mut found = paths(&unit, "candidates")?;
-    found.sort();
-    assert_eq!(
-        found,
-        vec![
-            "questions/gears.md".to_owned(),
-            "questions/plan.md".to_owned(),
-            "questions/tracked.md".to_owned(),
-            "questions/widgets.md".to_owned(),
-        ],
-        "{unit}"
-    );
-    for candidate in array(&unit, "candidates")? {
-        assert_eq!(
-            candidate.pointer("/found_by/0/join"),
-            Some(&json!("reference"))
-        );
-    }
-    Ok(())
-}
-
-const EVENT_28: &str = "gcal:primary/stand0series_20261028T173000Z";
-const EVENT_30: &str = "gcal:primary/stand0series_20261030T173000Z";
-const TRANSCRIPTS: &str = "shared-drive:0AEXAMPLETRANSCRIPTS";
-
-fn event(pointer: &str, start: &str, end: &str, title: &str) -> Value {
-    with(
-        message(
-            pointer,
-            "primary",
-            start,
-            "Ada",
-            &format!("When: {start} to {end}\nAttendees: ada@example.com, grace@example.com"),
-        ),
-        &json!({
-            "label": "primary",
-            "title": title,
-            "raw": { "start": { "dateTime": start }, "end": { "dateTime": end } }
-        }),
-    )
-}
-
-fn notes(id: &str, stream: &str, at: &str, title: &str, text: &str) -> Value {
-    with(
-        message(&format!("drive:{id}"), stream, at, "Ada", text),
-        &json!({ "label": "drive", "title": title }),
-    )
-}
-
-/// Row 44's text: a byte-order mark, then a line no notes pattern matches.
-const NOTES_TEXT: &str =
-    "\u{feff}Rate these notes before you go\nWeekly sync notes: the release is on track.";
-
-/// A recurring standup: the 28th's record holds three decisions with no outcome, the 27th's
-/// rows all carry outcomes, the 25 September record is past 30 days, and the 30th has its own
-/// record, which names its event. Its events are stored, the 30th's after the marker.
-fn standup(f: &Fixture) -> Result<()> {
-    f.window(
-        "20261028T180000Z-0000",
-        &[
-            (
-                "calendar",
-                event(
-                    EVENT_28,
-                    "2026-10-28T17:30:00Z",
-                    "2026-10-28T17:45:00Z",
-                    "Weekly sync ",
-                ),
-            ),
-            (
-                "calendar",
-                event(
-                    "gcal:primary/stand0series_20261027T173000Z",
-                    "2026-10-27T17:30:00Z",
-                    "2026-10-27T17:45:00Z",
-                    "Weekly sync ",
-                ),
-            ),
-        ],
-    )?;
-    f.marker("20261028T180000Z-0000")?;
-    f.window(
-        "20261030T170000Z-0000",
-        &[(
-            "calendar",
-            event(
-                EVENT_30,
-                "2026-10-30T17:30:00Z",
-                "2026-10-30T17:45:00Z",
-                "Weekly sync ",
-            ),
-        )],
-    )?;
-    f.window(
-        "20261031T170000Z-0000",
-        &[(
-            "calendar",
-            event(
-                "gcal:primary/stand0series_20261031T173000Z",
-                "2026-10-31T17:30:00Z",
-                "2026-10-31T17:45:00Z",
-                "Weekly sync ",
-            ),
-        )],
-    )?;
-    f.record(
-        "meetings/2026-10-28-weekly-sync.md",
-        &format!("---\ntype: meeting\nstatus: held\ntitle: Weekly sync 2026-10-28\ndate: 2026-10-28\nattendees: [ada, grace]\nattendees_source: {EVENT_28}\n---\n# Weekly sync\n\n## Decisions\n\n1. Ship the widget on Friday.\n2. Keep the old parser one more week.\n3. Ask the partner for the test logs.\n"),
-    )?;
-    f.record(
-        "meetings/2026-10-27-weekly-sync.md",
-        "---\ntype: meeting\nstatus: held\ntitle: Weekly sync 2026-10-27\ndate: 2026-10-27\nattendees: [ada]\nsource: gcal:primary/stand0series_20261027T173000Z\n---\n# Weekly sync\n\n## Decisions\n\n1. Rename the gear module.\n   Outcome 2026-10-28: done (gcal:primary/stand0series_20261028T173000Z)\n\n## Actions\n\n| Owner | Action |\n| --- | --- |\n| Ada | Write the notes ; outcome 2026-10-28: written (gcal:primary/stand0series_20261028T173000Z) |\n",
-    )?;
-    f.record(
-        "meetings/2026-09-25-weekly-sync.md",
-        "---\ntype: meeting\nstatus: held\ntitle: Weekly sync 2026-09-25\ndate: 2026-09-25\nattendees: [ada]\nsource: gcal:primary/stand0series_20260925T173000Z\n---\n# Weekly sync\n\n## Decisions\n\n1. Start the widget.\n",
-    )?;
-    f.record(
-        "meetings/2026-10-30-weekly-sync.md",
-        &format!("---\ntype: meeting\nstatus: scheduled\ntitle: Weekly sync 2026-10-30\ndate: 2026-10-30\nattendees: [ada, grace]\nevent: {EVENT_30}\n---\n# Weekly sync\n"),
-    )?;
-    f.file(
-        "extract.toml",
-        &format!("[meetings]\ntranscript_streams = [\"{TRANSCRIPTS}\"]\n"),
-    )?;
-    Ok(())
-}
-
-fn series_candidates(unit: &Value) -> Result<Vec<(String, String)>> {
-    array(unit, "candidates")?
-        .iter()
-        .map(|candidate| {
-            let path = candidate
-                .get("path")
-                .and_then(Value::as_str)
-                .context("path")?;
-            let found = candidate.pointer("/found_by/0").context("found_by")?;
-            assert_eq!(found.get("join"), Some(&json!("series")), "{candidate}");
-            assert_eq!(found.get("event"), Some(&json!(EVENT_30)), "{candidate}");
-            let meeting = found
-                .get("meeting")
-                .and_then(Value::as_str)
-                .context("meeting")?;
-            Ok((path.to_owned(), meeting.to_owned()))
-        })
-        .collect()
-}
-
-fn own_and_earlier() -> Vec<(String, String)> {
-    vec![
-        (
-            "meetings/2026-10-30-weekly-sync.md".to_owned(),
-            "own".to_owned(),
-        ),
-        (
-            "meetings/2026-10-28-weekly-sync.md".to_owned(),
-            "earlier".to_owned(),
-        ),
-    ]
-}
-
-/// Join 3 on row 44's shape: Gemini notes through stream `drive`, whose `title` field holds a
-/// doubled space and whose `text` starts with a byte-order mark and another line, match the
-/// stored event whose `title` field ends in a space and that starts two minutes later. The
-/// candidates are that event's own record and the 28th's, which holds open rows; not the 27th's,
-/// whose rows all carry outcomes, nor the one older than 30 days. The same notes through `meet`
-/// and through a shared drive match too.
-#[test]
-fn join_three_matches_gemini_notes_in_row_44s_shape_from_any_drive_stream() -> Result<()> {
-    let f = Fixture::new()?;
-    standup(&f)?;
-    let title = "Weekly sync  - 2026/10/30 10:28 PDT - Notes by Gemini";
-    let streams = ["drive", "meet", "shared-drive:0AEXAMPLEDRIVE"];
-    let mut stored = Vec::new();
-    for (n, stream) in streams.iter().enumerate() {
-        stored.push((
-            "drive",
-            notes(
-                &format!("1notes{n}00000000000000000000"),
-                stream,
-                "2026-10-30T18:05:00Z",
-                title,
-                NOTES_TEXT,
-            ),
-        ));
-    }
-    f.window("20261030T190000Z-0000", &stored)?;
-    for (n, stream) in streams.iter().enumerate() {
-        let (unit, _) = f.unit(&format!("drive:1notes{n}00000000000000000000"), &[])?;
-        assert_eq!(
-            series_candidates(&unit)?,
-            own_and_earlier(),
-            "{stream}: {unit}"
-        );
-    }
-    let (unit, _) = f.unit(&format!("drive:1notes{}00000000000000000000", 0), &[])?;
-    let rows = array(
-        array(&unit, "candidates")?
-            .get(1)
-            .context("the 28th's record")?,
-        "rows",
-    )?;
-    assert_eq!(
-        rows,
-        &vec![
-            json!({ "id": "d1", "text": "Ship the widget on Friday.", "open": true }),
-            json!({ "id": "d2", "text": "Keep the old parser one more week.", "open": true }),
-            json!({ "id": "d3", "text": "Ask the partner for the test logs.", "open": true }),
-        ]
-    );
-    Ok(())
-}
-
-/// A notes pattern in the first line of the text, under a title that is not one, matches no
-/// event: only the stored `title` field is read.
-#[test]
-fn join_three_reads_the_title_field_not_the_text() -> Result<()> {
-    let f = Fixture::new()?;
-    standup(&f)?;
-    f.window(
-        "20261030T190000Z-0000",
-        &[(
-            "drive",
-            notes(
-                "1untitled0000000000000000000",
-                "drive",
-                "2026-10-30T18:05:00Z",
-                "Untitled document",
-                "Weekly sync - 2026/10/30 10:28 PDT - Notes by Gemini\nThe release is on track.",
-            ),
-        )],
-    )?;
-    let (unit, _) = f.unit(&format!("drive:{}", "1untitled0000000000000000000"), &[])?;
-    assert_eq!(array(&unit, "candidates")?, &Vec::<Value>::new(), "{unit}");
-    Ok(())
-}
-
-/// A meeting transcript (a message of a stream `extract.toml` names) matches the event whose
-/// span holds its start, and a Calendar event message is its own event: its own record cites it,
-/// so only the earlier series record is a candidate.
-#[test]
-fn join_three_fires_for_a_transcript_and_for_a_calendar_event() -> Result<()> {
-    let f = Fixture::new()?;
-    standup(&f)?;
-    f.window(
-        "20261030T190000Z-0000",
-        &[(
-            "drive",
-            notes(
-                "1transcript00000000000000000",
-                TRANSCRIPTS,
-                "2026-10-30T17:35:00Z",
-                "Standup transcript",
-                "Ada: the release is on track.",
-            ),
-        )],
-    )?;
-    let (unit, _) = f.unit(&format!("drive:{}", "1transcript00000000000000000"), &[])?;
-    assert_eq!(series_candidates(&unit)?, own_and_earlier(), "{unit}");
-    let (unit, _) = f.unit(EVENT_30, &[])?;
-    assert_eq!(
-        paths(&unit, "records")?,
-        vec!["meetings/2026-10-30-weekly-sync.md".to_owned()]
-    );
-    assert_eq!(
-        series_candidates(&unit)?,
-        vec![(
-            "meetings/2026-10-28-weekly-sync.md".to_owned(),
-            "earlier".to_owned()
-        )],
-        "{unit}"
-    );
-    Ok(())
-}
-
-/// Each zone of `GEMINI_ZONES` reads its fixed offset: notes stamped 17:28 UTC in that zone's
-/// local time match the 30th's event. `IST` names three zones, so notes stamped in it match no
-/// event and the unit read says so. Control: a table that guessed an offset for `IST` matches.
-#[test]
-fn each_gemini_zone_reads_its_offset_and_ist_matches_no_event() -> Result<()> {
-    let f = Fixture::new()?;
-    standup(&f)?;
-    let zones = [
-        ("UTC", "17:28"),
-        ("GMT", "17:28"),
-        ("BST", "18:28"),
-        ("CET", "18:28"),
-        ("CEST", "19:28"),
-        ("EST", "12:28"),
-        ("EDT", "13:28"),
-        ("CST", "11:28"),
-        ("CDT", "12:28"),
-        ("MST", "10:28"),
-        ("MDT", "11:28"),
-        ("PST", "09:28"),
-        ("PDT", "10:28"),
-        ("IST", "22:58"),
-    ];
-    let mut stored = Vec::new();
-    for (zone, local) in zones {
-        stored.push((
-            "drive",
-            notes(
-                &format!("1zone{zone:0<4}0000000000000000000"),
-                "drive",
-                "2026-10-30T18:05:00Z",
-                &format!("Weekly sync - 2026/10/30 {local} {zone} - Notes by Gemini"),
-                NOTES_TEXT,
-            ),
-        ));
-    }
-    f.window("20261030T190000Z-0000", &stored)?;
-    for (zone, _) in zones {
-        let key = format!("drive:1zone{zone:0<4}0000000000000000000");
-        let (unit, stderr) = f.unit(&key, &[])?;
-        if zone == "IST" {
-            assert_eq!(array(&unit, "candidates")?, &Vec::<Value>::new(), "{unit}");
-            assert_eq!(
-                unit.get("zone_misses"),
-                Some(&json!([{ "message": key, "zone": "IST" }]))
-            );
-            assert!(
-                stderr.contains(&format!("{key} join 3: zone IST not in GEMINI_ZONES")),
-                "{stderr}"
-            );
-        } else {
-            assert_eq!(
-                series_candidates(&unit)?,
-                own_and_earlier(),
-                "{zone}: {unit}"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// The notes match their event within 60 minutes of its start, and no event further off: notes
-/// stamped 59 minutes before the 30th's start match it, 61 minutes before match none, and the
-/// 31st's instance of the series is never theirs.
-#[test]
-fn gemini_notes_match_their_event_within_sixty_minutes_and_no_other() -> Result<()> {
-    let f = Fixture::new()?;
-    standup(&f)?;
-    f.record(
-        "meetings/2026-10-31-weekly-sync.md",
-        "---\ntype: meeting\nstatus: scheduled\ntitle: Weekly sync 2026-10-31\ndate: 2026-10-31\nattendees: [ada]\nevent: gcal:primary/stand0series_20261031T173000Z\n---\n# Weekly sync\n",
-    )?;
-    f.window(
-        "20261030T190000Z-0000",
-        &[
-            (
-                "drive",
-                notes(
-                    "1early590000000000000000000",
-                    "drive",
-                    "2026-10-30T18:05:00Z",
-                    "Weekly sync - 2026/10/30 09:31 PDT - Notes by Gemini",
-                    NOTES_TEXT,
-                ),
-            ),
-            (
-                "drive",
-                notes(
-                    "1early610000000000000000000",
-                    "drive",
-                    "2026-10-30T18:05:00Z",
-                    "Weekly sync - 2026/10/30 09:29 PDT - Notes by Gemini",
-                    NOTES_TEXT,
-                ),
-            ),
-        ],
-    )?;
-    let (unit, _) = f.unit(&format!("drive:{}", "1early590000000000000000000"), &[])?;
-    assert_eq!(series_candidates(&unit)?, own_and_earlier(), "{unit}");
-    let (unit, _) = f.unit(&format!("drive:{}", "1early610000000000000000000"), &[])?;
-    assert_eq!(array(&unit, "candidates")?, &Vec::<Value>::new(), "{unit}");
-    Ok(())
 }
 
 /// A thread in a channel that current metric records cite lists each series there with its
@@ -1230,27 +907,47 @@ fn the_thread_version_moves_with_messages_and_not_with_records() -> Result<()> {
 }
 
 /// The rules answer carries the tree's `extract.toml` parsed, as `extract`, and `null` when the
-/// tree has none.
+/// tree has none. A file that does not parse leaves `rules` answering, with `extract` `null` and
+/// `extract_error` saying why, and fails `thread --unit`, which reads it.
 #[test]
 fn the_rules_answer_carries_extract_toml() -> Result<()> {
     let f = Fixture::new()?;
+    long_thread(&f)?;
     let rules = |f: &Fixture| -> Result<Value> {
         let output = f.ctx(&["rules"])?;
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let answer: Value = serde_json::from_slice(&output.stdout)?;
-        answer.pointer("/data/extract").cloned().context("extract")
+        answer.get("data").cloned().context("data")
     };
-    assert_eq!(rules(&f)?, Value::Null);
+    let answer = rules(&f)?;
+    assert_eq!(answer.get("extract"), Some(&Value::Null));
+    assert_eq!(answer.get("extract_error"), None, "{answer}");
     f.file(
         "extract.toml",
         "[tiers]\nemail_domains = [\"example.com\"]\n\n[[rules]]\nname = \"farm\"\npattern = \"^Build request\"\n",
     )?;
     assert_eq!(
-        rules(&f)?,
-        json!({
+        rules(&f)?.get("extract"),
+        Some(&json!({
             "tiers": { "email_domains": ["example.com"] },
             "rules": [{ "name": "farm", "pattern": "^Build request" }]
-        })
+        }))
+    );
+    f.file("extract.toml", "[meetings\ntranscript_streams = 3\n")?;
+    let answer = rules(&f)?;
+    assert_eq!(answer.get("extract"), Some(&Value::Null), "{answer}");
+    assert!(
+        answer
+            .get("extract_error")
+            .and_then(Value::as_str)
+            .is_some_and(|error| error.contains("extract.toml")),
+        "{answer}"
+    );
+    let output = f.ctx(&["thread", "--unit", ROOT])?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("extract.toml"),
+        "{output:?}"
     );
     Ok(())
 }
@@ -1266,5 +963,34 @@ fn a_thread_the_store_does_not_hold_is_refused() -> Result<()> {
         String::from_utf8_lossy(&output.stdout).contains("holds no message of thread"),
         "{output:?}"
     );
+    Ok(())
+}
+
+/// The context source's answer for the thread is part of the unit and counts inside its cap: a
+/// long answer leaves old uncited messages out, so the whole unit stays under `--max-tokens`.
+/// Control: a unit that counted the context outside the cap would keep every message and go
+/// over it.
+#[test]
+fn a_long_context_answer_counts_inside_the_cap() -> Result<()> {
+    let f = Fixture::new()?;
+    long_thread(&f)?;
+    f.marker("20261103T100000Z-0000")?;
+    f.context_source(100)?;
+    let (unit, _) = f.unit(ROOT, &["--max-tokens", "31000"])?;
+    assert!(
+        unit.pointer("/context/items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.len() > 20),
+        "{unit}"
+    );
+    assert_eq!(unit.get("context_withheld"), Some(&json!(false)));
+    assert!(
+        unit.get("omitted")
+            .and_then(Value::as_u64)
+            .is_some_and(|omitted| omitted > 0),
+        "{unit}"
+    );
+    let tokens = (serde_json::to_vec(&unit)?.len() * 10).div_ceil(23);
+    assert!(tokens <= 31_000, "{tokens} estimated tokens");
     Ok(())
 }

@@ -19,7 +19,6 @@ use crate::index;
 use crate::output;
 use crate::pointer::Schemes;
 use crate::record::Record;
-use crate::schema::{OPEN_KINDS, OPEN_STATES};
 use crate::source::slack::Mentions;
 use crate::source::{self, MAX_POINTER_BYTES};
 use crate::tree::{Doc, Tree};
@@ -776,7 +775,7 @@ fn open_flags(
 }
 
 fn cited(document: &Doc, schemes: &Schemes) -> Cited {
-    let pointers = cited_pointers(document, schemes);
+    let pointers = cited_pointers(&document.raw, schemes);
     Cited {
         rel: document.rel.to_string_lossy().into_owned(),
         pointers,
@@ -785,9 +784,10 @@ fn cited(document: &Doc, schemes: &Schemes) -> Cited {
     }
 }
 
-pub(crate) fn cited_pointers(document: &Doc, schemes: &Schemes) -> BTreeSet<String> {
+/// Every pointer `text` names, by a scheme of `schemes`, with the thread of each that names one.
+pub(crate) fn cited_pointers(text: &str, schemes: &Schemes) -> BTreeSet<String> {
     schemes
-        .find_all(&document.raw)
+        .find_all(text)
         .into_iter()
         .flat_map(|found| {
             let mut pointers = vec![found.pointer.to_string()];
@@ -800,16 +800,7 @@ pub(crate) fn cited_pointers(document: &Doc, schemes: &Schemes) -> BTreeSet<Stri
 }
 
 fn is_open(document: &Doc) -> bool {
-    document
-        .front
-        .kind
-        .as_deref()
-        .is_some_and(|kind| OPEN_KINDS.contains(&kind))
-        && document
-            .front
-            .status
-            .as_deref()
-            .is_some_and(|status| OPEN_STATES.contains(&status))
+    document.front.is_open_item()
 }
 
 fn tokens(text: &str) -> BTreeSet<String> {

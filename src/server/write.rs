@@ -35,6 +35,7 @@ use self::response::{
     bad_request, deferred, failed, log_failure, not_written, remote_failed, stale, too_old,
     unauthorized, unheld,
 };
+use self::stamp::{Checked, Contradicted, Covers, Stamped};
 use self::transaction::{apply, ApplyError};
 
 mod noop;
@@ -108,7 +109,7 @@ enum Change {
     Together {
         deletes: Vec<DeleteFile>,
         puts: Vec<RecordFile>,
-        thread: Option<ThreadStamp>,
+        thread: Option<Stamped>,
     },
 }
 
@@ -160,12 +161,12 @@ impl Change {
     }
 
     /// The thread stamp a change carries, if any.
-    const fn stamp(&self) -> Option<&ThreadStamp> {
+    const fn stamp(&self) -> Option<&Stamped> {
         match self {
             Self::Together {
-                thread: Some(stamp),
+                thread: Some(stamped),
                 ..
-            } => Some(stamp),
+            } => Some(stamped),
             Self::Put(_) | Self::Delete { .. } | Self::Together { .. } => None,
         }
     }
@@ -290,19 +291,27 @@ pub async fn change(
             .chain(request.puts.iter().map(|record| record.path.as_str())),
     );
     let files = request.deletes.len() + request.puts.len();
-    if let Some(stamp) = &request.thread {
-        if let Some(why) = stamp::refusal(stamp, files) {
-            return bad_request(&listener.shared, CHANGE_ROUTE, &why);
+    let thread = match request.thread.map(|stamp| stamp::checked(stamp, files)) {
+        None => None,
+        Some(Err(why)) => return bad_request(&listener.shared, CHANGE_ROUTE, &why),
+        Some(Ok(Checked::Written(stamped))) => Some(stamped),
+        Some(Ok(Checked::Recorded(stamp, covers))) => {
+            return write_outcome(
+                &listener,
+                caller,
+                stamp,
+                covers,
+                request.session,
+                deadline,
+                &note,
+            )
+            .await
         }
-        if files == 0 {
-            return write_outcome(&listener, caller, request.thread, request.session, deadline)
-                .await;
-        }
-    }
+    };
     let change = Change::Together {
         deletes: request.deletes,
         puts: request.puts,
-        thread: request.thread,
+        thread,
     };
     write(
         listener,
@@ -316,40 +325,36 @@ pub async fn change(
     .await
 }
 
-/// Writes the ledger entry of a stamped change with no puts, under the write lease, as a marker
-/// move is made: nothing is committed.
+/// Writes the ledger entry of a stamped change with no puts, under the write lease, once the
+/// store agrees with it ([`stamp::write_outcome`]): nothing is committed.
 async fn write_outcome(
     listener: &Listener,
     caller: Caller,
-    stamp: Option<ThreadStamp>,
+    stamp: ThreadStamp,
+    covers: Covers,
     session: Option<String>,
     deadline: Option<Deadline>,
+    note: &Note,
 ) -> Response {
     let shared = &listener.shared;
-    let Some(stamp) = stamp else {
-        return bad_request(shared, CHANGE_ROUTE, "the change names no record");
-    };
     let findings = match stamp::credential_findings(&stamp, "the thread stamp") {
         Ok(findings) => findings,
         Err(error) => return failed(shared, CHANGE_ROUTE, &format!("{error:#}")),
     };
     if !findings.is_empty() {
-        log_failure(
-            CHANGE_ROUTE,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "refused: credential",
-        );
-        return (StatusCode::UNPROCESSABLE_ENTITY, Json(Refused { findings })).into_response();
+        return refused(shared, CHANGE_ROUTE, findings, note);
     }
     let answering = Arc::clone(shared);
-    move_marker(
+    under_lease(
         shared,
         caller,
         CHANGE_ROUTE,
         session,
         deadline,
-        move |context, _by| {
-            Ok(match stamp::write_outcome(context, &stamp)? {
+        move |context, by| {
+            let written =
+                stamp::write_outcome(context, stamp, covers, by, || answering.hold_lease())?;
+            Ok(match written {
                 Ok(ledger) => (
                     StatusCode::OK,
                     Json(StampedChange {
@@ -359,11 +364,40 @@ async fn write_outcome(
                     }),
                 )
                     .into_response(),
-                Err(why) => bad_request(&answering, CHANGE_ROUTE, &why),
+                Err(Contradicted::Caller(why)) => bad_request(&answering, CHANGE_ROUTE, &why),
+                Err(Contradicted::Stale(why)) => {
+                    not_written(&answering, CHANGE_ROUTE, StatusCode::CONFLICT, &why)
+                }
+                Err(Contradicted::Unheld(why)) => unheld(&answering, CHANGE_ROUTE, &why),
             })
         },
     )
     .await
+}
+
+/// The answer to a write its checks refused, with the refusal codes `note` carries to the request
+/// log and its `write failed:` line. A finding quotes what a check said, which can name the
+/// server's own files, so those are named by their placeholders.
+fn refused(shared: &Shared, route: &str, findings: Vec<Finding>, note: &Note) -> Response {
+    let kinds: Vec<&str> = findings
+        .iter()
+        .map(|finding| finding.kind.as_str())
+        .collect();
+    note.refused(kinds.iter().copied());
+    log_failure(
+        route,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        &format!("refused: {}", kinds.join(", ")),
+    );
+    let findings: Vec<Finding> = findings
+        .into_iter()
+        .map(|finding| Finding {
+            path: shared.hide_paths(&finding.path),
+            detail: shared.hide_paths(&finding.detail),
+            kind: finding.kind,
+        })
+        .collect();
+    (StatusCode::UNPROCESSABLE_ENTITY, Json(Refused { findings })).into_response()
 }
 
 /// Answers `POST /v1/marker/advance`.
@@ -387,7 +421,7 @@ pub async fn marker_advance(
     {
         Ok((caller, client, MarkerRequest { session, window }, deadline)) => {
             let shared = Arc::clone(&listener.shared);
-            move_marker(
+            under_lease(
                 &listener.shared,
                 caller,
                 MARKER_ROUTE,
@@ -443,7 +477,7 @@ pub async fn marker_page(
             },
             deadline,
         )) => {
-            move_marker(
+            under_lease(
                 &listener.shared,
                 caller,
                 PAGE_ROUTE,
@@ -565,10 +599,11 @@ fn client_protocol(headers: &HeaderMap) -> std::result::Result<u32, String> {
         .ok_or_else(|| format!("{VERSION_HEADER} is not a protocol version, a whole number"))
 }
 
-/// Moves the marker, or records a page of the window after it, for a caller already
-/// identified: `change` does it on the tree, under the write lease, as `by`. A request whose
-/// `deadline` passes while it waits for the index or the tree does nothing ([`dropped`]).
-async fn move_marker(
+/// Changes what the share holds beside the tree — the marker, a page of the window after it, or
+/// a thread's ledger entry — for a caller already identified: `change` does it on the tree,
+/// under the write lease, as `by`. A request whose `deadline` passes while it waits for the
+/// index or the tree does nothing ([`dropped`]).
+async fn under_lease(
     shared: &Arc<Shared>,
     caller: Caller,
     route: &'static str,
@@ -576,10 +611,10 @@ async fn move_marker(
     deadline: Option<Deadline>,
     change: impl FnOnce(&Context, &str) -> Result<Response> + Send + 'static,
 ) -> Response {
-    // A local move names the session that made it; through the server the marker and the page
-    // name the signed-in caller and the session it says it is. Both are on the share every copy
-    // and the fetch job read, so a session holding a credential is refused as a write's is,
-    // without repeating it.
+    // A local move names the session that made it; through the server the marker, the page and
+    // the ledger entry name the signed-in caller and the session it says it is. All are on the
+    // share every copy and the fetch job read, so a session holding a credential is refused as a
+    // write's is, without repeating it.
     let session = session_label(session.as_deref());
     match session.as_deref().map(credentials_in).transpose() {
         Ok(Some(kinds)) if !kinds.is_empty() => {
@@ -587,8 +622,8 @@ async fn move_marker(
                 shared,
                 route,
                 &format!(
-                    "the session holds what has the shape of {}; a credential never goes into \
-                     the marker: take it out, and revoke it if it is real",
+                    "the session holds what has the shape of {}; a credential never goes onto \
+                     the share: take it out, and revoke it if it is real",
                     kinds.join(" and ")
                 ),
             );
@@ -606,7 +641,7 @@ async fn move_marker(
     if deadline.is_some_and(Deadline::passed) {
         return dropped(shared, route);
     }
-    // The answer, and the `write failed:` line of a marker that did not move, are made in the
+    // The answer, and the `write failed:` line of a change that did not happen, are made in the
     // blocking task: hyper drops a request whose caller hung up, not the task, and the line
     // must still come.
     let moving = Arc::clone(shared);
@@ -616,7 +651,11 @@ async fn move_marker(
     })
     .await;
     answered.unwrap_or_else(|error| {
-        failed(shared, route, &format!("moving the marker failed: {error}"))
+        failed(
+            shared,
+            route,
+            &format!("the change under the write lease failed: {error}"),
+        )
     })
 }
 
@@ -710,37 +749,19 @@ fn answer_write(
 ) -> Response {
     match applied {
         Ok(Applied::Committed(committed)) => (StatusCode::OK, Json(committed)).into_response(),
+        // A stamped change whose records already held what it wrote committed nothing, so its
+        // answer names no commit, as its entry does.
         Ok(Applied::Stamped(committed, ledger)) => (
             StatusCode::OK,
             Json(StampedChange {
-                commit: Some(committed.commit),
+                commit: (ledger.outcome == crate::ledger::Outcome::Written)
+                    .then_some(committed.commit),
                 changes: committed.changes,
                 ledger,
             }),
         )
             .into_response(),
-        Ok(Applied::Refused(findings)) => {
-            let kinds: Vec<&str> = findings
-                .iter()
-                .map(|finding| finding.kind.as_str())
-                .collect();
-            note.refused(kinds.iter().copied());
-            log_failure(
-                route,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                &format!("refused: {}", kinds.join(", ")),
-            );
-            // A finding quotes what a check said, which can name the server's own files.
-            let findings: Vec<Finding> = findings
-                .into_iter()
-                .map(|finding| Finding {
-                    path: shared.hide_paths(&finding.path),
-                    detail: shared.hide_paths(&finding.detail),
-                    kind: finding.kind,
-                })
-                .collect();
-            (StatusCode::UNPROCESSABLE_ENTITY, Json(Refused { findings })).into_response()
-        }
+        Ok(Applied::Refused(findings)) => refused(shared, route, findings, note),
         Ok(Applied::Conflict(why)) => not_written(shared, route, StatusCode::CONFLICT, &why),
         Ok(Applied::Stale(paths)) => stale(shared, route, paths),
         Ok(Applied::Unheld(refusal)) => refuse(shared, route, &refusal),

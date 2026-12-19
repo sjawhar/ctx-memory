@@ -42,6 +42,17 @@ pub fn as_json(tree_root: &Path) -> Result<serde_json::Value> {
     })
 }
 
+/// The file as the rules answer gives it: parsed, `null` when the tree has none, and, when it
+/// cannot be read, `null` with why. The rules answer stands either way: every reader of it but
+/// the thread ingest ignores this file, and the thread ingest fails on it in `thread --unit`.
+#[must_use]
+pub fn for_rules(tree_root: &Path) -> (serde_json::Value, Option<String>) {
+    match as_json(tree_root) {
+        Ok(value) => (value, None),
+        Err(error) => (serde_json::Value::Null, Some(format!("{error:#}"))),
+    }
+}
+
 /// `[meetings] transcript_streams`: the streams whose every message is a meeting transcript.
 ///
 /// # Errors

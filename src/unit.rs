@@ -3,28 +3,34 @@
 //! It holds the thread's eligible messages, oldest first, each marked new or not; every record
 //! that cites the thread; the records of other threads three fixed joins find ([`joins`]); the
 //! text of what those records cite outside the thread; the metric series of the thread's channel
-//! or repository; and the thread's ledger entry. The server answers it from its store and tree
-//! in one read, so the thread ingest never searches.
+//! or repository; the context source's answer for the thread, when the caller may read it; and
+//! the thread's ledger entry. The server answers it from its store and tree in one read, so the
+//! thread ingest never searches.
 //!
 //! A message is new when it is in a window after the thread's ledger entry's `covered_through`,
 //! or, for a thread with no entry, after the marker. In a named replay every message is new.
 //!
-//! The unit has a cap in estimated tokens. Over it, the unit keeps the first message, the newest,
-//! every new message (none is protected as new in a replay), every message a record cites, and
-//! then the newest others while they fit, and counts what it leaves out. Records are never cut.
+//! The unit has a cap in estimated tokens, which the context answer counts inside. Over it, the
+//! unit keeps the first message, the newest, the messages of the thread's newest window, every
+//! new message (none is protected as new in a replay), every message a record cites, and then
+//! the newest others while they fit, and counts what it leaves out. Records are never cut. A
+//! replay that leaves out a message newer than the ledger entry covers no window from that
+//! message's on.
 
 pub mod joins;
 pub mod meeting;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::sync::LazyLock;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use serde::Serialize;
 
 use crate::context::Context;
-use crate::delta::cited_pointers;
+use crate::context_source::{self, Scope, WindowContext};
 use crate::eligibility::Eligibility;
 use crate::ledger;
 use crate::output::printable;
@@ -44,11 +50,25 @@ pub const CITED_EXCERPT_TOKENS: usize = 1_000;
 /// whose thread has no unit of its own, such as commits, which are always given.
 pub const CITED_TOKENS: usize = 20_000;
 
-/// The tokens a count of bytes is estimated at: 2.3 bytes a token, as the unit's JSON measured
+/// Tenths of a byte a token is estimated at: 2.3 bytes a token, as the unit's JSON measured
 /// against a model's own count.
+const TOKEN_TENTHS_OF_BYTES: usize = 23;
+
+/// The tokens a count of bytes is estimated at ([`TOKEN_TENTHS_OF_BYTES`]).
 #[must_use]
 pub const fn estimated_tokens(bytes: usize) -> usize {
-    (bytes * 10).div_ceil(23)
+    (bytes * 10).div_ceil(TOKEN_TENTHS_OF_BYTES)
+}
+
+/// A built pattern, or why it did not build.
+pub(crate) fn pattern(
+    built: &'static LazyLock<Result<Regex, regex::Error>>,
+    what: &str,
+) -> Result<&'static Regex> {
+    built
+        .as_ref()
+        .map_err(Clone::clone)
+        .with_context(|| format!("building {what}"))
 }
 
 /// What one unit read is asked for.
@@ -60,18 +80,33 @@ pub struct Options {
     pub max_tokens: usize,
 }
 
+/// What a unit may say of the thread's context source.
+pub enum ContextAccess {
+    /// Ask it here: a local run, whose user may run the context source's program anyway.
+    Read,
+    /// The server asked it for a caller `context_source.callers` names, before it took the tree
+    /// for the unit, so the program ran without the tree; `None` when the tree has no context
+    /// source.
+    Given(Option<WindowContext>),
+    /// The caller is not one `context_source.callers` names, so the unit carries no answer.
+    Withheld,
+}
+
 /// One thread's unit.
 #[derive(Debug, Serialize)]
 pub struct Unit {
     pub thread_key: String,
     /// The SHA-256 of the thread's eligible messages as the store holds them, each as its
-    /// pointer, the window that last delivered it and the SHA-256 of its text, sorted.
+    /// pointer, the window that last delivered it as a new message and the SHA-256 of its text,
+    /// sorted.
     pub thread_version: String,
     /// The thread's stored messages the eligibility rule keeps.
     pub stored_messages: usize,
     pub replay: bool,
-    /// The newest window among the messages the unit holds: what the thread's ledger entry
-    /// names as covered once the unit is worked.
+    /// The newest window the unit covers: what the thread's ledger entry names once the unit is
+    /// worked. It is the newest window among the messages the unit holds, unless the cap left
+    /// out a message newer than the ledger entry, in which case it stops before that message's
+    /// window.
     pub covered_through: Option<String>,
     pub messages: Vec<Message>,
     /// How many of the thread's eligible messages the cap left out, and the times they span.
@@ -88,7 +123,12 @@ pub struct Unit {
     pub candidates: Vec<Candidate>,
     /// The metric series of the thread's channel or repository.
     pub series: Vec<Series>,
-    /// The Gemini notes whose time zone [`joins::GEMINI_ZONES`] does not hold.
+    /// The context source's answer for the thread: `null` when the tree has none, or when the
+    /// caller is not one `context_source.callers` names.
+    pub context: Option<WindowContext>,
+    /// Whether the answer was left out because the caller may not read it.
+    pub context_withheld: bool,
+    /// The Gemini notes that matched no event, and why.
     pub zone_misses: Vec<joins::ZoneMiss>,
     /// The thread's ledger entry, if it has one.
     pub ledger: Option<ledger::Entry>,
@@ -98,7 +138,7 @@ pub struct Unit {
 #[derive(Clone, Debug, Serialize)]
 pub struct Message {
     pub pointer: String,
-    /// The window that last delivered this version of it.
+    /// The window that last delivered this version of it as a new message.
     pub window: Option<String>,
     pub ts: DateTime<Utc>,
     pub stream: String,
@@ -193,8 +233,8 @@ pub struct Cited {
     pub title: Option<String>,
     /// At most [`CITED_EXCERPT_TOKENS`] of its text, around the quote that cites it.
     pub excerpt: String,
-    /// Whether the eligibility rule keeps it. One it drops, such as a commit, has no unit of its
-    /// own, so its excerpt is always given.
+    /// Whether the eligibility rule keeps it. One it drops in a thread with no message it keeps,
+    /// such as a commit, has no unit of its own, so its excerpt is always given.
     pub eligible: bool,
 }
 
@@ -205,6 +245,40 @@ pub struct Series {
     pub as_of: String,
     pub value: Option<serde_json::Value>,
     pub unit: Option<String>,
+}
+
+/// What the store holds of one thread, as a stamp with no puts is checked against it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    /// The thread's version, as its unit names it.
+    pub version: String,
+    /// The newest window of its stored messages, `None` when no window delivered one.
+    pub newest_window: Option<String>,
+}
+
+/// What the store holds of the thread `key`, or `None` when it holds no message of it.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read or the tree's eligibility rule cannot be
+/// built.
+pub fn held(context: &Context, store: &Store, key: &str) -> Result<Option<Held>> {
+    let stored = store.thread_stored(key)?;
+    if stored.is_empty() {
+        return Ok(None);
+    }
+    let eligibility = Eligibility::configured(&context.config)?;
+    let eligible: Vec<&Stored> = stored
+        .iter()
+        .filter(|stored| eligibility.admits(&stored.record))
+        .collect();
+    Ok(Some(Held {
+        version: thread_version(&eligible),
+        newest_window: stored
+            .iter()
+            .filter_map(|stored| stored.window.clone())
+            .max(),
+    }))
 }
 
 /// What a unit is built from, read once.
@@ -221,31 +295,72 @@ pub(crate) struct Sources<'a> {
     pub(crate) docs: BTreeMap<String, &'a Doc>,
 }
 
-impl Sources<'_> {
+impl<'a> Sources<'a> {
+    fn of(
+        context: &'a Context,
+        store: &'a Store,
+        schemes: &'a Schemes,
+        citing: &'a Citing,
+    ) -> Result<Self> {
+        let mut kinds = BTreeMap::new();
+        let mut schemes_of = BTreeMap::<String, Vec<String>>::new();
+        for source in &context.config.sources {
+            kinds.insert(source.id.clone(), source.kind.clone());
+            schemes_of
+                .entry(source.kind.clone())
+                .or_default()
+                .push(crate::source::scheme(source)?);
+        }
+        Ok(Self {
+            tree: &context.tree,
+            store,
+            schemes,
+            citing,
+            kinds,
+            schemes_of,
+            transcript_streams: crate::extract_toml::transcript_streams(&context.tree.root)?,
+            docs: context
+                .tree
+                .docs
+                .iter()
+                .map(|doc| (doc.rel.to_string_lossy().into_owned(), doc))
+                .collect(),
+        })
+    }
+
     pub(crate) fn kind(&self, source: &str) -> Option<&str> {
         self.kinds.get(source).map(String::as_str)
     }
 
+    /// The thread key of `pointer`: the one [`Citing`] found when a record cites it, read from
+    /// the store otherwise.
     pub(crate) fn key_of(&self, pointer: &str) -> Result<String> {
-        key_in_configured(self.store, self.schemes, pointer)
+        match self.citing.key_of(pointer) {
+            Some(key) => Ok(key.to_owned()),
+            None => key_in_configured(self.store, self.schemes, pointer),
+        }
     }
 }
 
 /// Builds the unit of the thread `input` names: a thread key, or the pointer of any of its
-/// messages.
+/// messages. `access` says what it may say of the context source.
 ///
 /// # Errors
 ///
 /// Returns an error when the store holds no message of the thread, or the store, the tree's
-/// configuration, `extract.toml`, the marker or the ledger cannot be read.
-pub fn build(context: &Context, input: &str, options: Options) -> Result<Unit> {
+/// configuration, `extract.toml`, the marker, the ledger or a local context source cannot be
+/// read.
+pub fn build(
+    context: &Context,
+    input: &str,
+    options: Options,
+    access: ContextAccess,
+) -> Result<Unit> {
     let data = context.data()?;
     let store = Store::load(data, context.state()?)?;
     let schemes = crate::source::configured_schemes(&context.config.sources)?;
     let eligibility = Eligibility::configured(&context.config)?;
-    let key = store
-        .thread_key_of(input)?
-        .unwrap_or_else(|| input.to_owned());
+    let key = key_in_configured(&store, &schemes, input)?;
     let stored = store.thread_stored(&key)?;
     if stored.is_empty() {
         bail!("the store holds no message of thread {key}");
@@ -267,7 +382,12 @@ pub fn build(context: &Context, input: &str, options: Options) -> Result<Unit> {
             || stored
                 .window
                 .as_deref()
-                .is_some_and(|window| boundary.as_deref().is_none_or(|boundary| window > boundary))
+                .is_some_and(|window| after(window, boundary.as_deref()))
+    };
+    let (context_answer, context_withheld) = match access {
+        ContextAccess::Read => (read_context(context, input)?, false),
+        ContextAccess::Given(answer) => (answer, false),
+        ContextAccess::Withheld => (None, true),
     };
 
     let citing_paths: Vec<&str> = citing.records(&key).collect();
@@ -330,44 +450,28 @@ pub fn build(context: &Context, input: &str, options: Options) -> Result<Unit> {
         cited_omitted,
         candidates,
         series: series(&sources, &eligible)?,
+        context: context_answer,
+        context_withheld,
         zone_misses: joined.zone_misses,
         ledger: entry,
     };
-    fit(unit, messages, options)
+    fit(unit, messages, options, boundary.as_deref())
 }
 
-impl<'a> Sources<'a> {
-    fn of(
-        context: &'a Context,
-        store: &'a Store,
-        schemes: &'a Schemes,
-        citing: &'a Citing,
-    ) -> Result<Self> {
-        let mut kinds = BTreeMap::new();
-        let mut schemes_of = BTreeMap::<String, Vec<String>>::new();
-        for source in &context.config.sources {
-            kinds.insert(source.id.clone(), source.kind.clone());
-            schemes_of
-                .entry(source.kind.clone())
-                .or_default()
-                .push(crate::source::scheme(source)?);
-        }
-        Ok(Self {
-            tree: &context.tree,
-            store,
-            schemes,
-            citing,
-            kinds,
-            schemes_of,
-            transcript_streams: crate::extract_toml::transcript_streams(&context.tree.root)?,
-            docs: context
-                .tree
-                .docs
-                .iter()
-                .map(|doc| (doc.rel.to_string_lossy().into_owned(), doc))
-                .collect(),
-        })
-    }
+/// Whether `window` is after `boundary`: every window is after none.
+fn after(window: &str, boundary: Option<&str>) -> bool {
+    boundary.is_none_or(|boundary| window > boundary)
+}
+
+/// The context source's answer for the thread `input` names, read here, or `None` when the tree
+/// has no context source.
+fn read_context(context: &Context, input: &str) -> Result<Option<WindowContext>> {
+    Ok(context_source::scope::prepare(
+        context,
+        Scope::Thread(input),
+        context_source::Limits::default(),
+    )?
+    .map(context_source::read))
 }
 
 /// The views of the records at `paths`, which cite the thread `key`, and the pointers of the
@@ -383,9 +487,9 @@ fn citing_records(
         let Some(doc) = sources.docs.get(*path) else {
             continue;
         };
-        for pointer in cited_pointers(doc, sources.schemes) {
-            if sources.key_of(&pointer)? == key {
-                cited_here.insert(pointer);
+        for pointer in sources.citing.pointers_of(path) {
+            if sources.key_of(pointer)? == key {
+                cited_here.insert(pointer.to_owned());
             }
         }
         records.push(view(sources, doc, key)?);
@@ -393,33 +497,63 @@ fn citing_records(
     Ok((records, cited_here))
 }
 
-/// `unit` with the `messages` its cap keeps, what it left out counted, and the newest window it
-/// holds as `covered_through`.
-fn fit(mut unit: Unit, messages: Vec<Message>, options: Options) -> Result<Unit> {
-    let fixed = estimated_tokens(serde_json::to_vec(&unit)?.len());
+/// The longest a window id is written, which the unit reserves room for before it knows which
+/// window it covers.
+const WINDOW_ROOM: usize = 32;
+
+/// `unit` with the `messages` its cap keeps, what it left out counted, and the window it covers,
+/// `boundary` the window after which a message is new by the ledger entry or the marker.
+fn fit(
+    mut unit: Unit,
+    messages: Vec<Message>,
+    options: Options,
+    boundary: Option<&str>,
+) -> Result<Unit> {
+    // The fields set after the cut are counted at their widest, and the commas between the
+    // messages beside them, so the whole unit stays under the cap.
+    unit.covered_through = Some("0".repeat(WINDOW_ROOM));
+    unit.omitted = usize::MAX;
+    unit.omitted_from = Some(DateTime::<Utc>::MAX_UTC);
+    unit.omitted_to = Some(DateTime::<Utc>::MAX_UTC);
+    let fixed = estimated_tokens(serde_json::to_vec(&unit)?.len() + messages.len());
     let kept = within_cap(&messages, fixed, options)?;
     let mut omitted = Vec::new();
     for (message, keep) in messages.into_iter().zip(kept) {
         if keep {
             unit.messages.push(message);
         } else {
-            omitted.push(message.ts);
+            omitted.push(message);
         }
     }
     unit.omitted = omitted.len();
-    unit.omitted_from = omitted.iter().min().copied();
-    unit.omitted_to = omitted.iter().max().copied();
-    unit.covered_through = unit
+    unit.omitted_from = omitted.iter().map(|message| message.ts).min();
+    unit.omitted_to = omitted.iter().map(|message| message.ts).max();
+    // A message left out that is new by the ledger was seen by no one, so the unit covers no
+    // window from its on. Only a replay leaves such a message out.
+    let first_unseen = omitted
+        .iter()
+        .filter_map(|message| message.window.as_deref())
+        .filter(|window| after(window, boundary))
+        .min();
+    let kept_windows = unit
         .messages
         .iter()
-        .filter_map(|message| message.window.clone())
-        .max();
+        .filter_map(|message| message.window.as_deref());
+    unit.covered_through = match first_unseen {
+        None => kept_windows.max().map(str::to_owned),
+        Some(unseen) => kept_windows
+            .filter(|window| *window < unseen)
+            .max()
+            .or(boundary)
+            .map(str::to_owned),
+    };
     Ok(unit)
 }
 
 /// Which messages the unit keeps under its cap, `fixed` the estimated tokens of everything but
-/// the messages. Over the cap it keeps the first and the newest message, every new message
-/// outside a replay, every cited one, then the newest others while they fit.
+/// the messages. Over the cap it keeps the first and the newest message, the messages of the
+/// newest window, every new message outside a replay, every cited one, then the newest others
+/// while they fit.
 fn within_cap(messages: &[Message], fixed: usize, options: Options) -> Result<Vec<bool>> {
     let sizes = messages
         .iter()
@@ -429,11 +563,19 @@ fn within_cap(messages: &[Message], fixed: usize, options: Options) -> Result<Ve
         return Ok(vec![true; messages.len()]);
     }
     let last = messages.len().saturating_sub(1);
+    let newest_window = messages
+        .iter()
+        .filter_map(|message| message.window.as_deref())
+        .max();
     let mut kept: Vec<bool> = messages
         .iter()
         .enumerate()
         .map(|(index, message)| {
-            index == 0 || index == last || message.cited || (message.new && !options.replay)
+            index == 0
+                || index == last
+                || message.cited
+                || (message.new && !options.replay)
+                || (message.window.is_some() && message.window.as_deref() == newest_window)
         })
         .collect();
     let mut used = fixed
@@ -457,7 +599,7 @@ fn within_cap(messages: &[Message], fixed: usize, options: Options) -> Result<Ve
 }
 
 /// The SHA-256 of `eligible` as the store holds it: one line a message, its pointer, the window
-/// that last delivered it and the SHA-256 of its text, the lines sorted.
+/// that last delivered it as a new message and the SHA-256 of its text, the lines sorted.
 fn thread_version(eligible: &[&Stored]) -> String {
     let mut lines: Vec<String> = eligible
         .iter()
@@ -558,13 +700,17 @@ pub(crate) fn view(sources: &Sources<'_>, doc: &Doc, key: &str) -> Result<Record
         first_source,
         quotes: here,
         other_quotes: other,
-        rows: (front.kind.as_deref() == Some("meeting")).then(|| meeting::rows(doc, sources.tree)),
+        rows: front
+            .is_meeting()
+            .then(|| meeting::rows(doc, sources.tree))
+            .transpose()?,
     })
 }
 
 /// The excerpts of what the records at `paths` cite outside the thread `key`: every message
-/// the eligibility rule drops, then the newest others within [`CITED_TOKENS`]. Answers them
-/// oldest first, and how many the budget left out.
+/// whose thread holds no message the eligibility rule keeps, which has no unit of its own, then
+/// the newest others within [`CITED_TOKENS`]. Answers them oldest first, and how many the budget
+/// left out.
 fn cited_excerpts<'p>(
     sources: &Sources<'_>,
     eligibility: &Eligibility,
@@ -577,15 +723,15 @@ fn cited_excerpts<'p>(
             continue;
         };
         let quotes = quotes_of(doc);
-        for pointer in cited_pointers(doc, sources.schemes) {
-            if sources.key_of(&pointer)? == key {
+        for pointer in sources.citing.pointers_of(path) {
+            if sources.key_of(pointer)? == key {
                 continue;
             }
             let quote = quotes
                 .iter()
                 .find(|quote| quote.pointer == pointer)
                 .and_then(|quote| quote.quote.clone());
-            let entry = by_pointer.entry(pointer).or_default();
+            let entry = by_pointer.entry(pointer.to_owned()).or_default();
             if !entry.0.iter().any(|known| known == path) {
                 entry.0.push(path.to_owned());
             }
@@ -594,35 +740,58 @@ fn cited_excerpts<'p>(
             }
         }
     }
+    // Whether each cited thread holds a message the eligibility rule keeps, read once a thread.
+    let mut has_unit = BTreeMap::<String, bool>::new();
     let mut found = Vec::new();
     for (pointer, (cited_by, quote)) in by_pointer {
         let Some(stored) = sources.store.stored(&pointer)? else {
             continue;
         };
+        let thread = sources.key_of(&pointer)?;
+        let own_unit = if let Some(known) = has_unit.get(&thread) {
+            *known
+        } else {
+            let kept = sources
+                .store
+                .thread_stored(&thread)?
+                .iter()
+                .any(|message| eligibility.admits(&message.record));
+            has_unit.insert(thread, kept);
+            kept
+        };
         let record = stored.record;
-        found.push(Cited {
-            excerpt: excerpt(&record.text, quote.as_deref()),
-            eligible: eligibility.admits(&record),
-            pointer,
-            cited_by,
-            ts: record.ts,
-            stream: record.stream,
-            author: record.author,
-            title: record.title,
-        });
+        found.push((
+            own_unit,
+            Cited {
+                excerpt: excerpt(&record.text, quote.as_deref()),
+                eligible: eligibility.admits(&record),
+                pointer,
+                cited_by,
+                ts: record.ts,
+                stream: record.stream,
+                author: record.author,
+                title: record.title,
+            },
+        ));
     }
-    found.sort_by_key(|cited| std::cmp::Reverse(cited.ts));
+    found.sort_by_key(|(_, cited)| std::cmp::Reverse(cited.ts));
+    // The budget takes the newest excerpts while they fit and stops at the first that does not,
+    // as the cap on messages does, so no older excerpt is given in place of a newer one.
     let mut used = 0;
+    let mut full = false;
     let mut omitted = 0;
     let mut kept = Vec::new();
-    for cited in found {
-        let size = estimated_tokens(serde_json::to_vec(&cited)?.len());
-        if !cited.eligible {
+    for (own_unit, cited) in found {
+        if !own_unit {
             kept.push(cited);
-        } else if used + size <= CITED_TOKENS {
+            continue;
+        }
+        let size = estimated_tokens(serde_json::to_vec(&cited)?.len());
+        if !full && used + size <= CITED_TOKENS {
             used += size;
             kept.push(cited);
         } else {
+            full = true;
             omitted += 1;
         }
     }
@@ -633,7 +802,7 @@ fn cited_excerpts<'p>(
 /// At most [`CITED_EXCERPT_TOKENS`] of `text`, centred on `quote` where the text holds it, and
 /// from its start otherwise.
 fn excerpt(text: &str, quote: Option<&str>) -> String {
-    let limit = CITED_EXCERPT_TOKENS * 23 / 10;
+    let limit = CITED_EXCERPT_TOKENS * TOKEN_TENTHS_OF_BYTES / 10;
     if text.len() <= limit {
         return text.to_owned();
     }
@@ -687,8 +856,8 @@ fn series(sources: &Sources<'_>, eligible: &[&Stored]) -> Result<Vec<Series>> {
             continue;
         };
         let mut in_here = false;
-        for pointer in cited_pointers(doc, sources.schemes) {
-            if let Some(found) = sources.store.authorship(&pointer)? {
+        for pointer in sources.citing.pointers_of(&doc.rel.to_string_lossy()) {
+            if let Some(found) = sources.store.authorship(pointer)? {
                 if container(
                     sources.kind(&found.source),
                     &found.stream,

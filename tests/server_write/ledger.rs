@@ -36,6 +36,14 @@ fn entry(tree: &Path, key: &str) -> Result<Option<Value>> {
     }
 }
 
+/// `stamp` with its field `name` set to `value`.
+fn set(mut stamp: Value, name: &str, value: Value) -> Value {
+    if let Some(object) = stamp.as_object_mut() {
+        object.insert(name.to_owned(), value);
+    }
+    stamp
+}
+
 fn stamp(outcome: &str, covered_through: Option<&str>, reason: Option<&str>) -> Value {
     let mut stamp = json!({
         "key": THREAD, "version": "thread-v1", "extractor": "extractor-v1", "outcome": outcome,
@@ -81,6 +89,22 @@ fn fetch_at(tree: &Path, end: &str, version: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("fetch printed no window: {value}"))
 }
 
+/// The thread version the server computes for `key`: what its `thread --unit` answers.
+fn server_version(server: &Server, key: &str) -> Result<String> {
+    let reply = server.post_as(
+        "ada@example.com",
+        "/v1/command",
+        &json!({ "argv": ["--json", "thread", "--unit", key] }),
+    )?;
+    let printed: Value = serde_json::from_str(reply.text("stdout")?)
+        .with_context(|| format!("thread --unit printed no JSON: {}", reply.body))?;
+    printed
+        .pointer("/data/thread_version")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("no thread_version: {printed}"))
+}
+
 /// A stamped change that commits writes its thread's entry once the commit is published: the
 /// outcome `written`, the commit `main` now holds, the window it covered and both versions; and
 /// the commit carries `Ctx-Thread` and `Ctx-Extractor` beside its session.
@@ -118,6 +142,11 @@ fn a_stamped_change_writes_its_entry_after_the_commit_with_both_trailers() -> Re
     assert_eq!(written.get("outcome"), Some(&json!("written")));
     assert_eq!(written.get("commit"), Some(&json!(head)));
     assert_eq!(written.get("reason"), Some(&Value::Null));
+    assert_eq!(written.get("version"), Some(&json!(1)));
+    assert_eq!(
+        written.get("by"),
+        Some(&json!("ada@example.com (extract-1)"))
+    );
     assert!(written
         .get("at")
         .and_then(Value::as_str)
@@ -127,6 +156,117 @@ fn a_stamped_change_writes_its_entry_after_the_commit_with_both_trailers() -> Re
             "Session: extract-1\nCtx-Thread: echo:C0EXAMPLE01/record\nCtx-Extractor: extractor-v1"
         ),
         "{message}"
+    );
+    Ok(())
+}
+
+/// A stamped `written` change whose put holds what `main` already holds commits nothing: the
+/// server answers its entry as `unchanged`, with no commit, and `main` does not move.
+#[test]
+fn a_written_stamp_that_changes_nothing_is_recorded_unchanged() -> Result<()> {
+    let tree = fixture_clone("ledger-same")?;
+    let window = fetch_window(&tree)?;
+    let server = Server::start(&tree, &[])?;
+    let send = |expect: &str| {
+        server.post_as(
+            "ada@example.com",
+            CHANGE,
+            &json!({
+                "deletes": [],
+                "puts": [{"path": "decisions/a.md", "content": good_record(), "expect_sha256": expect}],
+                "session": "extract-5",
+                "thread": stamp("written", Some(&window), None),
+            }),
+        )
+    };
+    let first = send("absent")?;
+    let head = git(&remote_of(&tree)?, &["rev-parse", "main"])?;
+    let sha = format!("{:x}", sha2::Sha256::digest(good_record().as_bytes()));
+    let again = send(&sha)?;
+    let after = git(&remote_of(&tree)?, &["rev-parse", "main"])?;
+    let written = entry(&tree, THREAD)?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.body.get("commit"), None, "{}", again.body);
+    assert_eq!(
+        again.body.pointer("/ledger/outcome"),
+        Some(&json!("unchanged"))
+    );
+    assert_eq!(again.body.pointer("/ledger/commit"), Some(&Value::Null));
+    assert_eq!(after, head, "an unchanged put moved main");
+    assert_eq!(
+        written.and_then(|entry| entry.get("outcome").cloned()),
+        Some(json!("unchanged"))
+    );
+    Ok(())
+}
+
+/// A stamp with no puts is checked against the store, under the write lease, before its entry
+/// is written: one that covers a window after the thread's newest stored message, or names a
+/// thread the store holds no message of, is refused; and a release whose thread version is not
+/// the one the server computes is answered `409`, since messages arrived after its caller read
+/// the thread. Control: the release that names the server's version is written.
+#[test]
+fn a_stamp_the_store_contradicts_is_refused() -> Result<()> {
+    let tree = fixture_clone("ledger-forged")?;
+    let window = fetch_window(&tree)?;
+    let server = Server::start(&tree, &[])?;
+    let send = |thread: Value| {
+        server.post_as(
+            "ada@example.com",
+            CHANGE,
+            &json!({ "deletes": [], "puts": [], "session": "extract-6", "thread": thread }),
+        )
+    };
+    let future = send(stamp("unchanged", Some("99991231T235959Z-ffff"), None))?;
+    let unknown = set(
+        stamp("filtered", Some(&window), Some("farm requests")),
+        "key",
+        json!("slack:C0NOSUCH/1.000000"),
+    );
+    let unknown = send(unknown)?;
+    let after_refusals = entry(&tree, THREAD)?;
+    let after_unknown = entry(&tree, "slack:C0NOSUCH/1.000000")?;
+    let stale = send(stamp("released", None, Some("passed by hand")))?;
+    let after_stale = entry(&tree, THREAD)?;
+    let version = server_version(&server, THREAD)?;
+    let current = set(
+        stamp("released", None, Some("passed by hand")),
+        "version",
+        json!(version),
+    );
+    let released = send(current)?;
+    let after_release = entry(&tree, THREAD)?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(future.status, 400, "{}", future.body);
+    assert!(
+        future.body.to_string().contains("after the newest window"),
+        "{}",
+        future.body
+    );
+    assert_eq!(unknown.status, 400, "{}", unknown.body);
+    assert!(
+        unknown
+            .body
+            .to_string()
+            .contains("holds no message of thread"),
+        "{}",
+        unknown.body
+    );
+    assert_eq!(after_refusals, None);
+    assert_eq!(after_unknown, None);
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    assert_eq!(after_stale, None);
+    assert_eq!(released.status, 200, "{}", released.body);
+    let after_release = after_release.context("no entry after the release")?;
+    assert_eq!(after_release.get("thread_version"), Some(&json!(version)));
+    assert_eq!(after_release.get("covered_through"), Some(&json!(window)));
+    assert_eq!(
+        after_release.get("by"),
+        Some(&json!("ada@example.com (extract-6)"))
     );
     Ok(())
 }
@@ -195,7 +335,12 @@ fn a_change_with_no_puts_writes_the_outcome_it_is_stamped_with() -> Result<()> {
     let after_no_reason = entry(&tree, THREAD)?;
     let filtered = send(stamp("filtered", Some(&first), Some("farm requests")))?;
     let after_filtered = entry(&tree, THREAD)?;
-    let released = send(stamp("released", None, Some("held twice; passed by hand")))?;
+    let release = set(
+        stamp("released", None, Some("held twice; passed by hand")),
+        "version",
+        json!(server_version(&server, THREAD)?),
+    );
+    let released = send(release)?;
     let after_released = entry(&tree, THREAD)?;
     let after = git(&remote_of(&tree)?, &["rev-parse", "main"])?;
     drop(server);

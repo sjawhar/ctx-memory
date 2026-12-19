@@ -6,9 +6,11 @@
 
 use std::sync::LazyLock;
 
+use anyhow::Result;
 use regex::Regex;
 use serde::Serialize;
 
+use super::pattern;
 use crate::tree::{wikilinks, Doc, Resolution, Tree};
 
 /// One row, with the id a unit gives it (`d1`, `d2`, …, `a1`, …).
@@ -19,17 +21,17 @@ pub struct Row {
     pub open: bool,
 }
 
-static NUMBERED: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^[0-9]+[.)]\s+(.*)$").ok());
+static NUMBERED: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"^[0-9]+[.)]\s+(.*)$"));
 
-static ROW_OUTCOME: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^Outcome [0-9]{4}-[0-9]{2}-[0-9]{2}:").ok());
+static ROW_OUTCOME: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"^Outcome [0-9]{4}-[0-9]{2}-[0-9]{2}:"));
 
-static CELL_OUTCOME: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r";\s*outcome [0-9]{4}-[0-9]{2}-[0-9]{2}:").ok());
+static CELL_OUTCOME: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r";\s*outcome [0-9]{4}-[0-9]{2}-[0-9]{2}:"));
 
-static SEPARATOR: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$").ok());
+static SEPARATOR: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$"));
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -39,16 +41,15 @@ enum Section {
 }
 
 /// The rows of the meeting record `doc`, in the order its body holds them.
-#[must_use]
-pub fn rows(doc: &Doc, tree: &Tree) -> Vec<Row> {
-    let (Some(numbered), Some(row_outcome), Some(cell_outcome), Some(separator)) = (
-        NUMBERED.as_ref(),
-        ROW_OUTCOME.as_ref(),
-        CELL_OUTCOME.as_ref(),
-        SEPARATOR.as_ref(),
-    ) else {
-        return Vec::new();
-    };
+///
+/// # Errors
+///
+/// Returns an error when a row pattern does not build.
+pub fn rows(doc: &Doc, tree: &Tree) -> Result<Vec<Row>> {
+    let numbered = pattern(&NUMBERED, "the numbered row pattern")?;
+    let row_outcome = pattern(&ROW_OUTCOME, "the row outcome pattern")?;
+    let cell_outcome = pattern(&CELL_OUTCOME, "the cell outcome pattern")?;
+    let separator = pattern(&SEPARATOR, "the table separator pattern")?;
     let mut rows = Vec::new();
     let mut section = Section::Other;
     let (mut decisions, mut actions) = (0, 0);
@@ -109,7 +110,7 @@ pub fn rows(doc: &Doc, tree: &Tree) -> Vec<Row> {
             Section::Actions | Section::Other => {}
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// Whether a link in `line` names a record whose status is not `open`.
