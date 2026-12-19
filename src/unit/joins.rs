@@ -21,7 +21,7 @@ use std::sync::LazyLock;
 use anyhow::Result;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{container, meeting, pattern, Sources};
 use crate::delta::cited_pointers;
@@ -66,7 +66,7 @@ pub fn zone_offset(zone: &str) -> Option<i32> {
 }
 
 /// A series candidate's meeting: the matched event's own, or an earlier one of its series.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Meeting {
     Own,
@@ -75,7 +75,7 @@ pub enum Meeting {
 
 /// How a join found a candidate: which join, the new message that fired it, and for join 3 the
 /// event it matched and which meeting of the series the candidate is.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "join", rename_all = "snake_case")]
 pub enum FoundBy {
     Author {
@@ -92,7 +92,7 @@ pub enum FoundBy {
 }
 
 /// Why Gemini notes matched no event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Miss {
     /// Their zone is not in [`GEMINI_ZONES`].
@@ -103,7 +103,7 @@ pub enum Miss {
 }
 
 /// Gemini notes that matched no event, and why.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ZoneMiss {
     pub message: String,
     pub zone: String,

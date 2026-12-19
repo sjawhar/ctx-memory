@@ -9,7 +9,7 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{Context as _, Result};
 
 /// The file's name at the tree root.
 pub const EXTRACT_FILE: &str = "extract.toml";
@@ -53,26 +53,21 @@ pub fn for_rules(tree_root: &Path) -> (serde_json::Value, Option<String>) {
     }
 }
 
+/// The file's settings as the thread ingest reads them, empty when the tree has none.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read or is not the settings' shape.
+pub fn config(tree_root: &Path) -> Result<crate::extract::config::Config> {
+    crate::extract::config::Config::from_json(&as_json(tree_root)?)
+        .with_context(|| format!("{EXTRACT_FILE} is not the thread ingest's settings"))
+}
+
 /// `[meetings] transcript_streams`: the streams whose every message is a meeting transcript.
 ///
 /// # Errors
 ///
-/// Returns an error when the file cannot be read, or the setting is not a list of strings.
+/// Returns an error when the file cannot be read, or is not the settings' shape.
 pub fn transcript_streams(tree_root: &Path) -> Result<Vec<String>> {
-    let Some(table) = load(tree_root)? else {
-        return Ok(Vec::new());
-    };
-    let Some(streams) = table
-        .get("meetings")
-        .and_then(|meetings| meetings.get("transcript_streams"))
-    else {
-        return Ok(Vec::new());
-    };
-    let wrong = || anyhow!("{EXTRACT_FILE}: meetings.transcript_streams is not a list of strings");
-    streams
-        .as_array()
-        .ok_or_else(wrong)?
-        .iter()
-        .map(|stream| stream.as_str().map(str::to_owned).ok_or_else(wrong))
-        .collect()
+    Ok(config(tree_root)?.meetings.transcript_streams)
 }

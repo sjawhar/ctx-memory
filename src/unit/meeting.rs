@@ -8,13 +8,13 @@ use std::sync::LazyLock;
 
 use anyhow::Result;
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::pattern;
 use crate::tree::{wikilinks, Doc, Resolution, Tree};
 
 /// One row, with the id a unit gives it (`d1`, `d2`, …, `a1`, …).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Row {
     pub id: String,
     pub text: String,
@@ -40,23 +40,67 @@ enum Section {
     Other,
 }
 
+/// How a row is written: a numbered item, whose outcome goes on an indented line under it, or a
+/// table row, whose outcome goes at the end of its last cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowKind {
+    Numbered,
+    Table,
+}
+
+/// One row as a body holds it: its id, the index of its line in the body's lines, how it is
+/// written, its text, and whether it carries an outcome the thread ingest wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowLine {
+    pub id: String,
+    pub line: usize,
+    pub kind: RowKind,
+    pub text: String,
+    pub settled: bool,
+}
+
 /// The rows of the meeting record `doc`, in the order its body holds them.
 ///
 /// # Errors
 ///
 /// Returns an error when a row pattern does not build.
 pub fn rows(doc: &Doc, tree: &Tree) -> Result<Vec<Row>> {
+    let lines: Vec<&str> = doc.body().lines().collect();
+    Ok(row_lines(doc.body())?
+        .into_iter()
+        .map(|row| {
+            let linked = !row.settled
+                && row.kind == RowKind::Table
+                && lines
+                    .get(row.line)
+                    .is_some_and(|line| links_a_settled_record(doc, tree, line));
+            Row {
+                id: row.id,
+                text: row.text,
+                open: !row.settled && !linked,
+            }
+        })
+        .collect())
+}
+
+/// The rows of a meeting record's `body`, each with its line: each numbered item under a
+/// heading that holds "Decision", and each table row under a heading that holds "Action".
+///
+/// # Errors
+///
+/// Returns an error when a row pattern does not build.
+pub fn row_lines(body: &str) -> Result<Vec<RowLine>> {
     let numbered = pattern(&NUMBERED, "the numbered row pattern")?;
     let row_outcome = pattern(&ROW_OUTCOME, "the row outcome pattern")?;
     let cell_outcome = pattern(&CELL_OUTCOME, "the cell outcome pattern")?;
     let separator = pattern(&SEPARATOR, "the table separator pattern")?;
-    let mut rows = Vec::new();
+    let mut rows: Vec<RowLine> = Vec::new();
     let mut section = Section::Other;
     let (mut decisions, mut actions) = (0, 0);
     // The table rows seen in this section so far: its first is the header, its second the
     // separator.
     let mut table_lines = 0;
-    for line in doc.body().lines() {
+    for (index, line) in body.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') {
             let heading = trimmed.to_lowercase();
@@ -76,15 +120,17 @@ pub fn rows(doc: &Doc, tree: &Tree) -> Result<Vec<Row>> {
                 if !indented {
                     if let Some(text) = numbered.captures(trimmed).and_then(|found| found.get(1)) {
                         decisions += 1;
-                        rows.push(Row {
+                        rows.push(RowLine {
                             id: format!("d{decisions}"),
+                            line: index,
+                            kind: RowKind::Numbered,
                             text: text.as_str().trim().to_owned(),
-                            open: true,
+                            settled: false,
                         });
                     }
                 } else if row_outcome.is_match(trimmed) {
-                    if let Some(row) = rows.last_mut().filter(|row| row.id.starts_with('d')) {
-                        row.open = false;
+                    if let Some(row) = rows.last_mut().filter(|row| row.kind == RowKind::Numbered) {
+                        row.settled = true;
                     }
                 }
             }
@@ -98,13 +144,13 @@ pub fn rows(doc: &Doc, tree: &Tree) -> Result<Vec<Row>> {
                     .split('|')
                     .map(str::trim)
                     .collect();
-                let settled = cells.last().is_some_and(|last| cell_outcome.is_match(last))
-                    || links_a_settled_record(doc, tree, trimmed);
                 actions += 1;
-                rows.push(Row {
+                rows.push(RowLine {
                     id: format!("a{actions}"),
+                    line: index,
+                    kind: RowKind::Table,
                     text: cells.join(" | "),
-                    open: !settled,
+                    settled: cells.last().is_some_and(|last| cell_outcome.is_match(last)),
                 });
             }
             Section::Actions | Section::Other => {}

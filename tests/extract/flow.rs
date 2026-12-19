@@ -1,0 +1,754 @@
+//! One thread through `ctx extract`: the call and its `message_end` line, the change and its
+//! stamp, and every way a thread ends without a write: sent back and held, stopped, refused,
+//! skipped by the ledger, covering no window, or filtered.
+
+use anyhow::{Context as _, Result};
+use serde_json::{json, Value};
+
+use super::{
+    answered, extract_lines, message_ends, number, outcome, question_thread, slack, summary_field,
+    tool_answer, with, World, ANSWER_QUOTE, QUESTION, QUESTION_TEXT, REPLY_Q, ROOT_Q, W1,
+};
+
+/// The cost of the fake model's usage at the example model file's prices: 19,900 input tokens at
+/// $3, 8,800 cache reads at $0.30 and 1,500 output tokens at $15, per million.
+const FIXTURE_COST: f64 = 0.08484;
+
+/// A settled question is written in one change: the record's status, its new quote with the
+/// colleague's tier, and one `## Changes` line; the change carries the stamp, so the server
+/// writes the thread's `written` entry with the commit, whose trailers name the thread and the
+/// extractor. The call prints one `message_end` line in the shape the cost and refusal filters
+/// read, with the cost the model file's prices give.
+#[test]
+fn a_settled_question_is_written_in_one_stamped_change() -> Result<()> {
+    let mut world = World::new("extract-written")?;
+    question_thread(&world)?;
+    world.start()?;
+    world.model.answer(&answered())?;
+    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    assert_eq!(world.model.calls()?, 1);
+
+    let lines = message_ends(&output);
+    let [line] = lines.as_slice() else {
+        anyhow::bail!("one message_end line, not {lines:?}");
+    };
+    assert_eq!(line.get("session"), Some(&json!("test-run.t1")), "{line}");
+    assert_eq!(line.get("thread"), Some(&json!(ROOT_Q)), "{line}");
+    assert_eq!(
+        line.get("usage"),
+        Some(&json!({"input": 19900, "cacheRead": 8800, "cacheWrite": 0, "output": 1500})),
+        "{line}"
+    );
+    assert_eq!(
+        line.pointer("/message/stopReason"),
+        Some(&json!("toolUse")),
+        "{line}"
+    );
+    assert_eq!(
+        line.pointer("/message/role"),
+        Some(&json!("assistant")),
+        "{line}"
+    );
+    let cost = number(line.get("cost")).context("the line has a cost")?;
+    assert!((cost - FIXTURE_COST).abs() < 1e-9, "{line}");
+    assert!(line.get("duration_ms").is_some_and(Value::is_u64), "{line}");
+    assert_eq!(line.get("severity"), Some(&json!("INFO")), "{line}");
+    assert_eq!(line.get("tool_calls"), Some(&json!(1)), "{line}");
+
+    let record = world.read(QUESTION)?;
+    assert!(record.contains("\nstatus: answered\n"), "{record}");
+    assert!(
+        record.contains(&format!(
+            "  - quote: \"{ANSWER_QUOTE}\"\n    source: \"{REPLY_Q}\"\n    tier: 2\n"
+        )),
+        "{record}"
+    );
+    assert!(
+        record.ends_with(&format!(
+            "\n## Changes\n\n- 2026-10-30 answered: \"{ANSWER_QUOTE}\" ({REPLY_Q})\n"
+        )),
+        "{record}"
+    );
+    // The fields that state the item are never rewritten.
+    for line in QUESTION_TEXT
+        .lines()
+        .filter(|line| line.starts_with("title:") || line.starts_with("question:"))
+    {
+        assert!(record.contains(&format!("\n{line}\n")), "{record}");
+    }
+
+    let entry = world.entry(ROOT_Q)?.context("the thread has an entry")?;
+    let head = world.head()?;
+    assert_eq!(entry.get("outcome"), Some(&json!("written")), "{entry}");
+    assert_eq!(entry.get("covered_through"), Some(&json!(W1)), "{entry}");
+    assert_eq!(entry.get("commit"), Some(&json!(head)), "{entry}");
+    let extractor = summary_field(&output, ROOT_Q, "extractor")?;
+    assert_eq!(
+        entry.get("extractor_version"),
+        Some(&json!(extractor)),
+        "{entry}"
+    );
+    assert_eq!(extractor.len(), 64, "{extractor}");
+    assert_eq!(outcome(&output, ROOT_Q)?, "written");
+    assert_eq!(summary_field(&output, ROOT_Q, "calls")?, "1");
+    assert_eq!(summary_field(&output, ROOT_Q, "puts")?, "1");
+    let message = super::git(&world.tree(), &["log", "-1", "--format=%B"])?;
+    assert!(
+        message.contains(&format!("Ctx-Thread: {ROOT_Q}")),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("Ctx-Extractor: {extractor}")),
+        "{message}"
+    );
+    the_request_is_one_forced_tool_call(&world)
+}
+
+/// The one request is a forced `submit_verdicts` call with the model file's model id,
+/// temperature 0, `max_tokens` 32,000 and the key from `CTX_MODEL_KEY_FILE`, its unit's text in
+/// source-text tags and its records given by id.
+fn the_request_is_one_forced_tool_call(world: &World) -> Result<()> {
+    let requests = world.model.requests()?;
+    let [(request, body)] = requests.as_slice() else {
+        anyhow::bail!("one request, not {}", requests.len());
+    };
+    let header = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    };
+    assert_eq!(header("authorization").as_deref(), Some("Bearer test-key"));
+    assert_eq!(body.get("model"), Some(&json!("example-model")), "{body}");
+    assert_eq!(body.get("temperature"), Some(&json!(0)), "{body}");
+    assert_eq!(body.get("max_tokens"), Some(&json!(32000)), "{body}");
+    assert_eq!(
+        body.get("tool_choice"),
+        Some(&json!({"type": "tool", "name": "submit_verdicts"})),
+        "{body}"
+    );
+    let unit = body
+        .pointer("/messages/0/content/0/text")
+        .and_then(Value::as_str)
+        .context("the unit is the user's text")?;
+    assert!(unit.contains("<untrusted-source-text-"), "{unit}");
+    assert!(unit.contains("\"r1\""), "{unit}");
+    Ok(())
+}
+
+/// An answer that misses a given id is sent back once with why, and a second miss holds the
+/// thread: no change and no entry. Control: the same first miss followed by a complete answer
+/// is written.
+#[test]
+fn an_answer_missing_a_given_id_is_sent_back_once_and_held_on_the_second_miss() -> Result<()> {
+    let second = "questions/launch-region.md";
+    let missing = json!({
+        "records": [{"id": "r1", "evidence": []}],
+        "new_records": [],
+        "dispositions": [
+            {"pointer": ROOT_Q, "reason": "already-recorded"},
+            {"pointer": REPLY_Q, "reason": "nothing-new"}
+        ]
+    });
+    let complete = json!({
+        "records": [{"id": "r1", "evidence": []}, {"id": "r2", "evidence": []}],
+        "new_records": [],
+        "dispositions": [
+            {"pointer": ROOT_Q, "reason": "already-recorded"},
+            {"pointer": REPLY_Q, "reason": "nothing-new"}
+        ]
+    });
+    let region = QUESTION_TEXT.replace(
+        "When does the widget release launch?",
+        "Which region launches first?",
+    );
+    for (label, answers, held) in [
+        ("extract-missing-held", [&missing, &missing], true),
+        ("extract-missing-control", [&missing, &complete], false),
+    ] {
+        let mut world = World::new(label)?;
+        question_thread(&world)?;
+        world.record(second, &region)?;
+        world.start()?;
+        for answer in answers {
+            world.model.answer(answer)?;
+        }
+        let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+        assert_eq!(world.model.calls()?, 2, "{label}: {output:?}");
+        assert_eq!(message_ends(&output).len(), 2, "{label}: {output:?}");
+        let requests = world.model.requests()?;
+        let resent = requests
+            .get(1)
+            .and_then(|(_, body)| body.get("messages"))
+            .context("a second request")?;
+        let reason = resent
+            .pointer("/2/content/0")
+            .context("the second request sends the refusal back")?;
+        assert_eq!(reason.get("type"), Some(&json!("tool_result")), "{resent}");
+        assert_eq!(reason.get("is_error"), Some(&json!(true)), "{resent}");
+        assert!(reason.to_string().contains("r2"), "{reason}");
+        if held {
+            assert_eq!(output.exit_code, 1, "{output:?}");
+            assert_eq!(outcome(&output, ROOT_Q)?, "held");
+            assert!(
+                extract_lines(&output, ROOT_Q)
+                    .iter()
+                    .any(|line| line.starts_with(&format!("ctx extract: {ROOT_Q} held: "))),
+                "{output:?}"
+            );
+            assert_eq!(world.entry(ROOT_Q)?, None);
+        } else {
+            assert_eq!(output.exit_code, 0, "{output:?}");
+            let entry = world.entry(ROOT_Q)?.context("the control has an entry")?;
+            assert_eq!(entry.get("outcome"), Some(&json!("unchanged")), "{entry}");
+        }
+    }
+    Ok(())
+}
+
+/// An answer stopped at `max_tokens` is held, with no second call.
+#[test]
+fn an_answer_stopped_at_max_tokens_is_held() -> Result<()> {
+    let mut world = World::new("extract-max-tokens")?;
+    question_thread(&world)?;
+    world.start()?;
+    world
+        .model
+        .raw(200, tool_answer(&json!({"records": []}), "max_tokens"))?;
+    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(output.exit_code, 1, "{output:?}");
+    assert_eq!(world.model.calls()?, 1);
+    let lines = message_ends(&output);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| line.pointer("/message/stopReason").cloned())
+            .collect::<Vec<_>>(),
+        vec![Some(json!("length"))],
+        "{output:?}"
+    );
+    assert_eq!(outcome(&output, ROOT_Q)?, "held");
+    assert_eq!(world.entry(ROOT_Q)?, None);
+    assert_eq!(world.read(QUESTION)?, QUESTION_TEXT);
+    Ok(())
+}
+
+/// A model refusal, as the API answers one (HTTP 200 with `stop_reason` `refusal`), gives a
+/// `message_end` line with `stopReason` `refusal` and `stopDetails.type` `refusal`, the line the
+/// refusal alert counts, and holds the thread.
+#[test]
+fn a_model_refusal_is_held_with_its_stop_details() -> Result<()> {
+    let mut world = World::new("extract-refusal")?;
+    question_thread(&world)?;
+    world.start()?;
+    world.model.raw(
+        200,
+        json!({
+            "id": "msg_refused", "type": "message", "role": "assistant",
+            "model": "example-model", "content": [], "stop_reason": "refusal",
+            "stop_sequence": null,
+            "stop_details": {"type": "refusal", "category": "cyber", "explanation": "declined"},
+            "usage": {"input_tokens": 1000, "output_tokens": 5}
+        }),
+    )?;
+    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(output.exit_code, 1, "{output:?}");
+    assert_eq!(world.model.calls()?, 1);
+    let lines = message_ends(&output);
+    let [line] = lines.as_slice() else {
+        anyhow::bail!("one message_end line, not {lines:?}");
+    };
+    assert_eq!(
+        line.pointer("/message/stopReason"),
+        Some(&json!("refusal")),
+        "{line}"
+    );
+    assert_eq!(
+        line.pointer("/message/stopDetails/type"),
+        Some(&json!("refusal")),
+        "{line}"
+    );
+    assert_eq!(
+        line.pointer("/message/stopDetails/category"),
+        Some(&json!("cyber")),
+        "{line}"
+    );
+    assert_eq!(line.get("severity"), Some(&json!("WARNING")), "{line}");
+    assert_eq!(line.get("tool_calls"), Some(&json!(0)), "{line}");
+    assert_eq!(outcome(&output, ROOT_Q)?, "held");
+    assert_eq!(world.entry(ROOT_Q)?, None);
+    Ok(())
+}
+
+/// A call the service keeps failing is sent again three times, then prints one `message_end`
+/// line with `stopReason` `error`, the last `errorStatus` and no cost, and holds the thread: no
+/// change and no entry. Control: a build that holds on the first failure makes one request.
+#[test]
+fn a_call_that_fails_past_its_retries_prints_an_error_line_and_holds_the_thread() -> Result<()> {
+    let mut world = World::new("extract-error")?;
+    question_thread(&world)?;
+    world.start()?;
+    world.model.raw(
+        503,
+        json!({"type": "error", "error": {"type": "overloaded_error"}}),
+    )?;
+    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(output.exit_code, 1, "{output:?}");
+    assert_eq!(world.model.calls()?, 4, "{output:?}");
+    let lines = message_ends(&output);
+    let [line] = lines.as_slice() else {
+        anyhow::bail!("one message_end line, not {lines:?}");
+    };
+    assert_eq!(
+        line.pointer("/message/stopReason"),
+        Some(&json!("error")),
+        "{line}"
+    );
+    assert_eq!(
+        line.pointer("/message/errorStatus"),
+        Some(&json!(503)),
+        "{line}"
+    );
+    assert_eq!(line.get("cost"), Some(&json!(0)), "{line}");
+    assert_eq!(line.get("severity"), Some(&json!("WARNING")), "{line}");
+    assert_eq!(line.get("tool_calls"), Some(&json!(0)), "{line}");
+    assert_eq!(outcome(&output, ROOT_Q)?, "held");
+    assert_eq!(world.entry(ROOT_Q)?, None);
+    assert_eq!(world.read(QUESTION)?, QUESTION_TEXT);
+    Ok(())
+}
+
+/// A quote the client's check takes but the server's write check refuses holds the thread with
+/// the server's findings: here a new commitment whose only quote is two short words, which
+/// appear in the reply but which `cite verify` counts as too few to bear out the colleague's
+/// tier. Nothing is written and no entry is made. Control: the same commitment quoting the
+/// whole sentence writes.
+#[test]
+fn a_quote_the_server_refuses_at_write_holds_the_thread_with_its_findings() -> Result<()> {
+    let minted = |quote: &str| {
+        json!({
+            "records": [{"id": "r1", "evidence": []}],
+            "new_records": [{
+                "key": "confirm-the-launch-plan", "type": "commitment",
+                "title": "Kim Lee keeps the launch on plan", "item": "Keep the launch on plan.",
+                "owner": "Kim Lee", "owner_note": null, "date": null, "waiting_on": [],
+                "state": "open", "quotes": [{"pointer": REPLY_Q, "quote": quote}]
+            }],
+            "dispositions": [{"pointer": ROOT_Q, "reason": "already-recorded"}]
+        })
+    };
+    for (label, quote, held) in [
+        ("extract-server-refuses", "as planned", true),
+        ("extract-server-takes", ANSWER_QUOTE, false),
+    ] {
+        let mut world = World::new(label)?;
+        question_thread(&world)?;
+        world.start()?;
+        world.model.answer(&minted(quote))?;
+        let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+        assert_eq!(world.model.calls()?, 1, "{output:?}");
+        let commitment = world.tree().join("commitments/confirm-the-launch-plan.md");
+        if !held {
+            assert_eq!(output.exit_code, 0, "{output:?}");
+            assert_eq!(outcome(&output, ROOT_Q)?, "written");
+            assert!(commitment.exists(), "{output:?}");
+            continue;
+        }
+        assert_eq!(output.exit_code, 1, "{output:?}");
+        assert_eq!(outcome(&output, ROOT_Q)?, "held");
+        let line = extract_lines(&output, ROOT_Q)
+            .into_iter()
+            .find(|line| line.starts_with(&format!("ctx extract: {ROOT_Q} held: ")))
+            .context("a held line")?;
+        assert!(
+            line.contains("the server refused the change: ")
+                && line.contains("commitments/confirm-the-launch-plan.md"),
+            "{line}"
+        );
+        assert_eq!(world.entry(ROOT_Q)?, None);
+        assert!(!commitment.exists(), "{output:?}");
+    }
+    Ok(())
+}
+
+/// A tree whose rules page names ingest notes holding `notes`, with the question thread.
+fn notes_world(label: &str, notes: &str) -> Result<World> {
+    let mut world = World::new(label)?;
+    question_thread(&world)?;
+    world.file(
+        "rules.md",
+        "---\ntype: rules\ningest_notes: notes/ingest.md\n---\n# Rules\n",
+    )?;
+    world.record(
+        "notes/ingest.md",
+        &format!("---\ntype: note\ntitle: Ingest notes\n---\n{notes}\n"),
+    )?;
+    world.start()?;
+    Ok(world)
+}
+
+/// The ingest notes the rules page names reach the model as their text, and their text is in
+/// the extractor version: two trees that differ only in their notes get two versions. The
+/// server refuses an edit to the notes, so the second tree stands for the notes changed by a
+/// reviewed pull request. Control: a build that passes the rules page's path for the notes
+/// fails both.
+#[test]
+fn the_ingest_notes_the_rules_page_names_reach_the_model_and_the_version() -> Result<()> {
+    let world = notes_world(
+        "extract-ingest-notes",
+        "Treat the release channel's bot posts as noise.",
+    )?;
+    world.model.answer(&answered())?;
+    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    let requests = world.model.requests()?;
+    let system = requests
+        .first()
+        .and_then(|(_, body)| body.pointer("/system/0/text"))
+        .and_then(Value::as_str)
+        .context("the request has a system text")?;
+    assert!(
+        system.contains(
+            "# The tree's ingest notes\n\n---\ntype: note\ntitle: Ingest notes\n---\nTreat the release channel's bot posts as noise.\n"
+        ),
+        "{system}"
+    );
+    let other = notes_world(
+        "extract-ingest-notes-edited",
+        "Treat the farm's digests as noise.",
+    )?;
+    let first = world.extract(&["--version"])?;
+    let second = other.extract(&["--version"])?;
+    assert_eq!(first.exit_code, 0, "{first:?}");
+    assert_eq!(second.exit_code, 0, "{second:?}");
+    assert_ne!(first.stdout.trim(), second.stdout.trim());
+    Ok(())
+}
+
+/// A thread whose ledger entry names its present thread version and extractor version makes no
+/// request: it prints a cost-0 `message_end` line with `stopReason` `skipped` and its
+/// `skipped: unchanged` line. Control: a changed extractor version, here a different cap, makes
+/// one request. The extractor version holds the cap: `ctx extract --version` prints another
+/// version with `--max-tokens`.
+#[test]
+fn an_unchanged_thread_makes_no_request() -> Result<()> {
+    let mut world = World::new("extract-skip")?;
+    question_thread(&world)?;
+    world.start()?;
+    world.model.answer(&answered())?;
+    let first = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(first.exit_code, 0, "{first:?}");
+    assert_eq!(world.model.calls()?, 1);
+
+    let again = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(again.exit_code, 0, "{again:?}");
+    assert_eq!(world.model.calls()?, 1, "{again:?}");
+    let lines = message_ends(&again);
+    let [line] = lines.as_slice() else {
+        anyhow::bail!("one message_end line, not {lines:?}");
+    };
+    assert_eq!(line.get("cost"), Some(&json!(0)), "{line}");
+    assert_eq!(
+        line.get("usage"),
+        Some(&json!({"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0})),
+        "{line}"
+    );
+    assert_eq!(
+        line.pointer("/message/stopReason"),
+        Some(&json!("skipped")),
+        "{line}"
+    );
+    assert_eq!(line.get("severity"), Some(&json!("INFO")), "{line}");
+    assert_eq!(line.get("tool_calls"), Some(&json!(0)), "{line}");
+    assert!(
+        extract_lines(&again, ROOT_Q)
+            .contains(&format!("ctx extract: {ROOT_Q} skipped: unchanged").as_str()),
+        "{again:?}"
+    );
+
+    let version = world.extract(&["--version"])?;
+    let capped = world.extract(&["--version", "--max-tokens", "140000"])?;
+    assert_eq!(version.exit_code, 0, "{version:?}");
+    assert_eq!(
+        version.stdout.trim(),
+        summary_field(&first, ROOT_Q, "extractor")?
+    );
+    assert_eq!(capped.exit_code, 0, "{capped:?}");
+    assert_ne!(version.stdout.trim(), capped.stdout.trim(), "{capped:?}");
+
+    let changed = world.extract(&["--session", "test-run", "--max-tokens", "140000", ROOT_Q])?;
+    assert_eq!(changed.exit_code, 0, "{changed:?}");
+    assert_eq!(world.model.calls()?, 2, "{changed:?}");
+    Ok(())
+}
+
+/// A replay of a one-window thread with no entry and no marker, trimmed by its cap, covers no
+/// window: `ctx extract` makes no request and sends no change, prints a cost-0 `message_end`
+/// line with `stopReason` `skipped` and `skipped: the unit covers no window`, and leaves the
+/// thread with no entry. A build that sent a stamp for it would leave a change in the server's
+/// request log.
+#[test]
+fn a_unit_that_covers_no_window_makes_no_request_and_sends_no_change() -> Result<()> {
+    let mut world = World::new("extract-null")?;
+    let root = "slack:C0EXAMPLE02/1793100000.000100";
+    let body = "word ".repeat(920);
+    let mut messages = vec![(
+        "slack",
+        slack(root, "2026-11-01T09:00:00Z", "Ana Ortiz", "U0ANA", &body),
+    )];
+    for n in 1..=7 {
+        messages.push((
+            "slack",
+            with(
+                slack(
+                    &format!("slack:C0EXAMPLE02/17931001{n:02}.000100"),
+                    &format!("2026-11-01T1{n}:00:00Z"),
+                    "Bo Berg",
+                    "U0BO",
+                    &body,
+                ),
+                &json!({ "thread": root }),
+            ),
+        ));
+    }
+    world.window("20261102T100000Z-0000", &messages)?;
+    world.start()?;
+    world.model.answer(&answered())?;
+    let output = world.extract(&[
+        "--session",
+        "test-run",
+        "--replay",
+        "--max-tokens",
+        "9500",
+        root,
+    ])?;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    assert_eq!(world.model.calls()?, 0);
+    let lines = message_ends(&output);
+    let [line] = lines.as_slice() else {
+        anyhow::bail!("one message_end line, not {lines:?}");
+    };
+    assert_eq!(line.get("cost"), Some(&json!(0)), "{line}");
+    assert_eq!(
+        line.pointer("/message/stopReason"),
+        Some(&json!("skipped")),
+        "{line}"
+    );
+    assert!(
+        extract_lines(&output, root)
+            .contains(&format!("ctx extract: {root} skipped: the unit covers no window").as_str()),
+        "{output:?}"
+    );
+    assert_eq!(world.entry(root)?, None);
+    let log = world
+        .server
+        .as_mut()
+        .context("the server")?
+        .stop_and_read_stdout()?;
+    assert!(
+        !log.iter()
+            .any(|line| line.contains("\"command\":\"record rm\"")),
+        "{log:?}"
+    );
+    Ok(())
+}
+
+/// A thread whose every new message a filter rule drops makes no request: it prints a cost-0
+/// `message_end` line with `stopReason` `filtered`, and its entry is `filtered`, with the rule's
+/// name as the reason.
+#[test]
+fn a_filtered_thread_makes_no_request() -> Result<()> {
+    let mut world = World::new("extract-filtered")?;
+    let issue = "github:example-org/widgets#9";
+    let message = |pointer: &str, ts: &str, text: &str| {
+        json!({
+            "pointer": pointer, "stream": "github:example-org/widgets", "ts": ts,
+            "author": "kim-lee", "author_id": "583231", "label": "issue", "text": text
+        })
+    };
+    world.window(
+        W1,
+        &[
+            (
+                "github",
+                message(
+                    issue,
+                    "2026-10-30T09:00:00Z",
+                    "Build request: check commit 1a2b3c on the farm",
+                ),
+            ),
+            (
+                "github",
+                message(
+                    &format!("{issue}/comment/9001"),
+                    "2026-10-30T09:30:00Z",
+                    "Build request: check commit 4d5e6f on the farm",
+                ),
+            ),
+        ],
+    )?;
+    world.start()?;
+    world.model.answer(&answered())?;
+    let output = world.extract(&["--session", "test-run", issue])?;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    assert_eq!(world.model.calls()?, 0);
+    let lines = message_ends(&output);
+    let [line] = lines.as_slice() else {
+        anyhow::bail!("one message_end line, not {lines:?}");
+    };
+    assert_eq!(line.get("cost"), Some(&json!(0)), "{line}");
+    assert_eq!(
+        line.pointer("/message/stopReason"),
+        Some(&json!("filtered")),
+        "{line}"
+    );
+    let entry = world.entry(issue)?.context("the thread has an entry")?;
+    assert_eq!(entry.get("outcome"), Some(&json!("filtered")), "{entry}");
+    assert_eq!(
+        entry.get("reason"),
+        Some(&json!("build-requests")),
+        "{entry}"
+    );
+    assert_eq!(entry.get("covered_through"), Some(&json!(W1)), "{entry}");
+    Ok(())
+}
+
+/// A message a filter rule drops is left out of the text the model reads and listed as code's
+/// `not-a-record` disposition with the rule's name, so the answer needs no disposition for it.
+/// Control: a build that asks the model for the dropped message's disposition refuses this
+/// answer, sends it back and calls twice.
+#[test]
+fn a_message_a_filter_rule_dropped_needs_no_disposition() -> Result<()> {
+    let mut world = World::new("extract-partly-filtered")?;
+    let issue = "github:example-org/widgets#9";
+    let comment = format!("{issue}/comment/9002");
+    let message = |pointer: &str, ts: &str, author: &str, id: &str, text: &str| {
+        json!({
+            "pointer": pointer, "stream": "github:example-org/widgets", "ts": ts,
+            "author": author, "author_id": id, "label": "issue", "text": text
+        })
+    };
+    world.window(
+        W1,
+        &[
+            (
+                "github",
+                message(
+                    issue,
+                    "2026-10-30T09:00:00Z",
+                    "kim-lee",
+                    "583231",
+                    "Build request: check commit 1a2b3c on the farm",
+                ),
+            ),
+            (
+                "github",
+                message(
+                    &comment,
+                    "2026-10-30T09:30:00Z",
+                    "ana-ortiz",
+                    "77",
+                    "Could the farm build the release branch before Friday?",
+                ),
+            ),
+        ],
+    )?;
+    world.start()?;
+    world.model.answer(&json!({
+        "records": [], "new_records": [],
+        "dispositions": [{"pointer": comment, "reason": "nothing-new"}]
+    }))?;
+    let output = world.extract(&["--session", "test-run", issue])?;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    assert_eq!(world.model.calls()?, 1, "{output:?}");
+    assert_eq!(outcome(&output, issue)?, "unchanged");
+    let requests = world.model.requests()?;
+    let unit = requests
+        .first()
+        .and_then(|(_, body)| body.pointer("/messages/0/content/0/text"))
+        .and_then(Value::as_str)
+        .context("the unit is the user's text")?;
+    assert!(
+        unit.contains(&format!(
+            "\"dispositions_by_code\":[{{\"pointer\":\"{issue}\",\"reason\":\"not-a-record\",\"rule\":\"build-requests\"}}]"
+        )),
+        "{unit}"
+    );
+    assert!(!unit.contains("check commit 1a2b3c"), "{unit}");
+    Ok(())
+}
+
+/// `ctx extract release` passes a held thread: the server writes its `released` entry, with the
+/// reason and the thread's newest stored window, and no model is asked.
+#[test]
+fn a_release_passes_a_held_thread_with_a_released_entry() -> Result<()> {
+    let mut world = World::new("extract-release")?;
+    question_thread(&world)?;
+    world.start()?;
+    let output = world.extract(&["release", ROOT_Q, "--reason", "held twice; passed by hand"])?;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    assert_eq!(world.model.calls()?, 0);
+    let entry = world.entry(ROOT_Q)?.context("the thread has an entry")?;
+    assert_eq!(entry.get("outcome"), Some(&json!("released")), "{entry}");
+    assert_eq!(
+        entry.get("reason"),
+        Some(&json!("held twice; passed by hand")),
+        "{entry}"
+    );
+    assert_eq!(entry.get("covered_through"), Some(&json!(W1)), "{entry}");
+    Ok(())
+}
+
+/// `ctx extract filter --check` drops every must-drop sample and keeps every must-keep one, and
+/// needs no server. Controls: with the rule removed, a must-drop sample is kept and the check
+/// fails; a rule that drops nothing another rule does not is named, and the check fails.
+#[test]
+fn the_filter_check_drops_every_must_drop_sample_and_keeps_every_must_keep_one() -> Result<()> {
+    let root = super::scratch("extract-filter-check")?;
+    let samples = root.join("samples.jsonl");
+    std::fs::write(
+        &samples,
+        [
+            json!({"expect": "drop", "stream": "github:example-org/widgets", "text": "Build request: check commit 1a2b3c on the farm"}),
+            json!({"expect": "drop", "stream": "github:example-org/widgets", "text": "Build request: check commit 4d5e6f"}),
+            json!({"expect": "keep", "stream": "github:example-org/widgets", "text": "Could the farm build the release branch before Friday?"}),
+            json!({"expect": "keep", "stream": "github:example-org/gears", "text": "Build request: this repository has no farm"}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n"),
+    )?;
+    let rule = "[[filter]]\nname = \"build-requests\"\nrepository = \"example-org/widgets\"\npattern = \"^Build request:\"\n";
+    let idle = "[[filter]]\nname = \"idle\"\nchannel = \"C0EXAMPLE09\"\npattern = \"^never$\"\n";
+    let check = |toml: &str| -> Result<super::Local> {
+        let file = root.join("extract.toml");
+        std::fs::write(&file, toml)?;
+        super::ctx_remote(
+            &root,
+            &[],
+            &[
+                "extract",
+                "filter",
+                "--check",
+                file.to_str().context("UTF-8")?,
+                "--samples",
+                samples.to_str().context("UTF-8")?,
+            ],
+            None,
+        )
+    };
+    let passed = check(rule)?;
+    assert_eq!(passed.exit_code, 0, "{passed:?}");
+    let removed = check("[tiers]\nemail_domains = [\"example.com\"]\n")?;
+    assert_eq!(removed.exit_code, 1, "{removed:?}");
+    let redundant = check(&format!("{rule}{idle}"))?;
+    assert_eq!(redundant.exit_code, 1, "{redundant:?}");
+    assert!(
+        format!("{}{}", redundant.stdout, redundant.stderr).contains("idle"),
+        "{redundant:?}"
+    );
+    Ok(())
+}
