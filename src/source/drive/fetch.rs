@@ -10,8 +10,7 @@ use serde_json::Value;
 use crate::record::Record;
 use crate::source::{
     emit_stream_with_stop, slice_cursor, slice_end, token_cursor, window_start, FetchRequest,
-    Message, Op, ResolveRequest, SliceCursor, TokenCursor, Warning, MAX_SLICE_DAYS,
-    PROTOCOL_VERSION,
+    Message, ResolveRequest, SliceCursor, TokenCursor, Warning, MAX_SLICE_DAYS, PROTOCOL_VERSION,
 };
 
 use super::super::content_net::{self, Hit};
@@ -61,7 +60,7 @@ pub(super) fn emit_fetch_hello(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch],
+        ops: super::OPS.to_vec(),
         verbatim: true,
         streams: fetch_streams(config),
         unlisted: false,
@@ -75,7 +74,7 @@ pub(super) fn emit_resolve_hello(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch],
+        ops: super::OPS.to_vec(),
         verbatim: false,
         streams: Vec::new(),
         unlisted: false,

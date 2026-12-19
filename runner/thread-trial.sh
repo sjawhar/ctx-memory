@@ -240,14 +240,17 @@ start_server ctx "$scratch/tree.git" A 8181 "$data" "$share_state"
 pid_main="$new_pid"
 export CTX_SERVER=http://127.0.0.1:8181
 [ -z "$bucket" ] || export CTX_SERVER_AUDIENCE=http://127.0.0.1:8181
-# Each thread of the `ctx thread --json` answer on stdin or in $1, as `keep <key>` when the
-# eligibility rule keeps a stored message of it and `drop <key>` when it keeps none: the ingest
-# never sees a thread of no eligible message (a commit's, say), so no run replays one, and none
-# counts in a run's cost or throughput.
+# Each thread of the `ctx thread --json` answer on stdin or in $1: `keep <key>` when the
+# eligibility rule keeps a stored message of it, `drop <key>` when the share holds messages of it
+# and the rule keeps none (`dropped_messages`), and `unheld <key>` when the share holds none. The
+# ingest never sees a thread of no eligible message (a commit's, say), so no run replays one, and
+# none counts in a run's cost or throughput.
 classify_threads() {
     jq -r '.data.threads[]
         | if (.stored_messages|type) != "number" then error("no stored_messages for \(.thread_key)")
-          elif .stored_messages > 0 then "keep\t\(.thread_key)" else "drop\t\(.thread_key)" end' "$@"
+          elif .stored_messages > 0 then "keep\t\(.thread_key)"
+          elif (.dropped_messages // 0) > 0 then "drop\t\(.thread_key)"
+          else "unheld\t\(.thread_key)" end' "$@"
 }
 : >"$scratch/thread-answers"
 while IFS= read -r pointer || [ -n "$pointer" ]; do
@@ -277,10 +280,17 @@ if [ -n "$records" ]; then
     done <"$records"
 fi
 awk -F '\t' '$1 == "keep" { print $2 }' "$scratch/thread-answers" | sort -u >"$scratch/threads"
-awk -F '\t' '$1 == "drop" { print $2 }' "$scratch/thread-answers" | sort -u | comm -23 - "$scratch/threads" |
-    while IFS= read -r key; do
-        printf 'thread-trial: thread %s has no eligible messages; not replayed\n' "$key"
-    done
+# Prints `thread-trial: thread <key> <why>; not replayed` for each thread classified <label> that
+# no run replays.
+not_replayed() {
+    awk -F '\t' -v label="$1" '$1 == label { print $2 }' "$scratch/thread-answers" | sort -u |
+        comm -23 - "$scratch/threads" |
+        while IFS= read -r key; do
+            printf 'thread-trial: thread %s %s; not replayed\n' "$key" "$2"
+        done
+}
+not_replayed drop 'has no eligible messages'
+not_replayed unheld 'has no stored message in the share'
 # A replay call takes as many threads as its workers take in one round, and each call is a task
 # attempt of its run, numbered 0 to 99 (run-cycle.sh), with up to REVIEW_DRAINS more calls after
 # the last to drain the reviews still waiting; so run A, one thread a session to each of four
@@ -380,12 +390,10 @@ if [ -n "$c3" ]; then
         record_at "$scratch/tree.git" "$base" "$record" | jq -r '.cites[]' >"$scratch/cited"
         [ -s "$scratch/cited" ] || fail "no cited source in $record for the windows control"
         : >"$scratch/cited-messages"
-        pointers_read=1
         while IFS= read -r pointer; do
             if ! answer="$(ctx resolve --json "$pointer")" ||
                 ! printf '%s' "$answer" | resolved_messages >>"$scratch/cited-messages"; then
                 printf '%s cites %s\n' "$record" "$pointer" >>"$scratch/unread"
-                pointers_read=
             fi
         done <"$scratch/cited"
         if ! latest="$(jq -ser 'map(.ts)|max//empty' "$scratch/cited-messages")"; then
@@ -397,12 +405,9 @@ if [ -n "$c3" ]; then
             # Judged by what it prints: a resolve that asked a source live and failed exits 1
             # with the same JSON.
             resolved="$(ctx resolve --json --thread "$key")" || :
-            # No message, with every pointer the record cites read above: the share holds the
-            # thread, and the rule keeps none of it. Resolve asks the source live only then, so a
-            # source's error there says nothing of the share: GitHub's source resolves nothing
-            # live ("source does not support Resolve"), so a commit's thread answers with that.
-            if [ -n "$pointers_read" ] &&
-                printf '%s' "$resolved" | jq -e '.data.results|type=="array" and length>0 and all(.[];.pointer!=null and .records==[])' >/dev/null 2>&1; then
+            # No message and a count of the messages the rule drops (`dropped_messages`): the
+            # share holds the thread, and the rule keeps none of it.
+            if printf '%s' "$resolved" | jq -e '.data.results|type=="array" and length>0 and all(.[];.pointer!=null and .records==[] and .error==null and (.dropped_messages//0)>0)' >/dev/null 2>&1; then
                 printf 'thread-trial: control thread %s of %s has no eligible messages\n' "$key" "$record"
                 continue
             fi

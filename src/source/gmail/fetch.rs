@@ -10,8 +10,8 @@ use crate::api::client;
 use crate::api::google::{self, Google};
 use crate::source::{
     emit_stream_with_stop, latest_believable, slice_cursor, slice_end, token_cursor, window_start,
-    FetchRequest, Message, Op, ResolveRequest, SliceCursor, TokenCursor, Warning,
-    CLOCK_SKEW_MARGIN, MAX_SLICE_DAYS, PROTOCOL_VERSION,
+    FetchRequest, Message, ResolveRequest, SliceCursor, TokenCursor, Warning, CLOCK_SKEW_MARGIN,
+    MAX_SLICE_DAYS, PROTOCOL_VERSION,
 };
 
 use super::super::content_net::{self, ContentNet, Hit};
@@ -241,7 +241,7 @@ pub(super) fn emit_fetch_hello(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch, Op::Resolve],
+        ops: super::OPS.to_vec(),
         verbatim: true,
         streams: vec![STREAM.to_owned()],
         unlisted: false,
@@ -255,7 +255,7 @@ pub(super) fn emit_resolve_hello(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch, Op::Resolve],
+        ops: super::OPS.to_vec(),
         verbatim: true,
         streams: Vec::new(),
         unlisted: false,

@@ -627,8 +627,12 @@ export default function (pi: ExtensionAPI) {
 		label: "Resolve",
 		description:
 			"Read the messages that pointers name: `ctx --json resolve [--thread] [--newest <n>] -- " +
-			"<pointer>…`. With thread, each pointer's whole thread; with newest too, only its newest " +
-			"messages, and omitted_messages counts the rest. It returns ctx's JSON answer whole. An " +
+			"<pointer>…`. With thread, the messages of each pointer's thread the eligibility rule keeps; " +
+			"with newest too, only its newest messages, and omitted_messages counts the rest. A thread " +
+			"with no message but dropped_messages means the store holds that many messages of it and the " +
+			"rule keeps none; live_error beside it means the live read of the thread failed too, so its " +
+			"source may hold messages the store has not fetched yet. " +
+			"It returns ctx's JSON answer whole. An " +
 			`answer over ${READ_LIMIT_BYTES} bytes to one pointer without thread comes back in parts: ` +
 			"each part is JSON, {pointer, sha256, part, parts, minutes_left, stop_at_minutes, text}, and the " +
 			"texts of parts 1 to parts, joined in that order, are ctx's whole JSON answer, whose sha256 that " +
@@ -649,7 +653,7 @@ export default function (pi: ExtensionAPI) {
 				.min(1)
 				.max(50)
 				.describe(`The pointers to read, such as echo:C0EXAMPLE01/1, each at most ${POINTER_CHARACTERS} characters`),
-			thread: z.boolean().optional().describe("Read each pointer's whole thread"),
+			thread: z.boolean().optional().describe("Read the messages of each pointer's thread the eligibility rule keeps"),
 			newest: z
 				.number()
 				.int()

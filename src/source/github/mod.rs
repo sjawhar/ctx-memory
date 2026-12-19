@@ -63,6 +63,10 @@ pub(crate) use watch::record_item;
 use watch::Watch;
 pub use watch::{github_item, seed_watch};
 
+/// The operations this source's hello declares, for a fetch and a resolve alike: it fetches,
+/// and resolves nothing live.
+pub(super) const OPS: &[Op] = &[Op::Fetch];
+
 /// The installations to read, one id per comma, when the configuration names none.
 const INSTALLATIONS_ENV: &str = "CTX_GITHUB_INSTALLATIONS";
 /// GitHub's ids of repositories the source never reads, one per comma, added to the
@@ -345,7 +349,7 @@ fn emit_resolve_hello(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch],
+        ops: OPS.to_vec(),
         verbatim: false,
         streams: Vec::new(),
         unlisted: false,

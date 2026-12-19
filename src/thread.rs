@@ -100,7 +100,11 @@ pub struct Delivered {
 pub struct ThreadInfo {
     pub input: String,
     pub thread_key: String,
+    /// The thread's stored messages the eligibility rule keeps.
     pub stored_messages: usize,
+    /// The thread's stored messages the eligibility rule drops, such as a bot's: a thread whose
+    /// `stored_messages` is 0 is still stored when this is not.
+    pub dropped_messages: usize,
     pub records: Vec<String>,
     pub streams: Vec<String>,
 }
@@ -156,16 +160,31 @@ impl Citing {
     }
 }
 
-fn stored(store: &Store, key: &str, eligibility: &Eligibility) -> Result<(usize, Vec<String>)> {
-    let mut count = 0;
+/// The thread's stored messages: how many the eligibility rule keeps, how many it drops, and the
+/// streams of the ones it keeps.
+struct Stored {
+    kept: usize,
+    dropped: usize,
+    streams: Vec<String>,
+}
+
+fn stored(store: &Store, key: &str, eligibility: &Eligibility) -> Result<Stored> {
+    let mut kept = 0;
+    let mut dropped = 0;
     let mut streams = BTreeSet::new();
     for record in store.thread_records(key)? {
         if eligibility.admits(&record) {
-            count += 1;
+            kept += 1;
             streams.insert(record.stream);
+        } else {
+            dropped += 1;
         }
     }
-    Ok((count, streams.into_iter().collect()))
+    Ok(Stored {
+        kept,
+        dropped,
+        streams: streams.into_iter().collect(),
+    })
 }
 
 /// Groups exactly the messages an answer lists, each with the window it is in, preserving
@@ -187,14 +206,14 @@ pub fn view<'a>(
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let key = entry.key();
-                let (stored_messages, streams) = stored(store, key, eligibility)?;
+                let Stored { kept, streams, .. } = stored(store, key, eligibility)?;
                 let thread = ThreadView {
                     thread_key: key.clone(),
                     new_pointers: Vec::new(),
                     delivered: Vec::new(),
                     windows: Vec::new(),
                     records: citing.records(key).map(str::to_owned).collect(),
-                    stored_messages,
+                    stored_messages: kept,
                     streams,
                 };
                 entry.insert((thread, BTreeSet::new()))
@@ -253,12 +272,17 @@ pub fn inspect(
     inputs
         .into_iter()
         .map(|(input, thread_key)| {
-            let (stored_messages, streams) = stored(&store, &thread_key, &eligibility)?;
+            let Stored {
+                kept,
+                dropped,
+                streams,
+            } = stored(&store, &thread_key, &eligibility)?;
             Ok(ThreadInfo {
                 input,
                 records: citing.records(&thread_key).map(str::to_owned).collect(),
                 thread_key,
-                stored_messages,
+                stored_messages: kept,
+                dropped_messages: dropped,
                 streams,
             })
         })
@@ -274,10 +298,11 @@ pub fn print(threads: &[ThreadInfo], out: &mut dyn Write) -> std::io::Result<()>
     for thread in threads {
         writeln!(
             out,
-            "{}: {} ({} stored messages)",
+            "{}: {} (stored messages: {} the eligibility rule keeps, {} it drops)",
             printable(&thread.input),
             printable(&thread.thread_key),
-            thread.stored_messages
+            thread.stored_messages,
+            thread.dropped_messages
         )?;
         for path in &thread.records {
             writeln!(out, "  {}", printable(path))?;

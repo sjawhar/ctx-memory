@@ -253,6 +253,21 @@ pub fn open(spec: &SourceConfig, scheme: &str) -> Result<Box<dyn Source>> {
     .with_context(|| format!("opening source {} for scheme {scheme}", spec.id))
 }
 
+/// The operations a built-in source declares in its hello, by kind: the same declaration its
+/// fetch and its resolve send. `None` for any other kind, whose source declares its own.
+#[must_use]
+pub(crate) fn builtin_ops(kind: &str) -> Option<&'static [Op]> {
+    match kind {
+        "slack" => Some(slack::OPS),
+        "gmail" => Some(gmail::OPS),
+        "drive" => Some(drive::OPS),
+        "calendar" => Some(calendar::OPS),
+        "github" => Some(github::OPS),
+        "matrix" => Some(matrix::OPS),
+        _ => None,
+    }
+}
+
 /// Resolves the pointer scheme assigned to a configured source.
 ///
 /// # Errors

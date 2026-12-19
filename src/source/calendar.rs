@@ -37,6 +37,10 @@ use super::{
     TokenCursor, Warning, PROTOCOL_VERSION,
 };
 
+/// The operations this source's hello declares, for a fetch and a resolve alike: it fetches,
+/// and resolves nothing live.
+pub(super) const OPS: &[Op] = &[Op::Fetch];
+
 /// How far past its window end a fetch records a calendar's events: 400 days, a year and a
 /// month to spare.
 ///
@@ -237,7 +241,7 @@ fn emit_fetch_hello(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch],
+        ops: OPS.to_vec(),
         verbatim: false,
         streams: planned(request, config)?
             .into_iter()
@@ -272,7 +276,7 @@ fn emit_resolve_hello(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch],
+        ops: OPS.to_vec(),
         verbatim: false,
         streams: Vec::new(),
         unlisted: false,

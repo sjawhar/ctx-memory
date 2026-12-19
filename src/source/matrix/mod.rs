@@ -24,6 +24,9 @@ use crate::api::matrix::{homeserver_base, MatrixClient};
 use super::{Message, Op, Request, Source, PROTOCOL_VERSION};
 use rooms::Selection;
 
+/// The operations this source's hello declares, for a fetch and a resolve alike.
+pub(super) const OPS: &[Op] = &[Op::Fetch, Op::Resolve];
+
 /// The pointer scheme a Matrix source's records use. Its pointers hold the `!` and `$` of
 /// Matrix ids, which only this scheme's parser reads.
 const SCHEME: &str = "matrix";
@@ -62,7 +65,7 @@ impl Source for MatrixSource {
                 sink(Message::Hello {
                     protocol: PROTOCOL_VERSION,
                     scheme: request.source.scheme.clone(),
-                    ops: vec![Op::Fetch, Op::Resolve],
+                    ops: OPS.to_vec(),
                     verbatim: true,
                     streams: Vec::new(),
                     unlisted: false,

@@ -511,6 +511,15 @@ pub fn binary() -> Command {
     command
 }
 
+/// Removes from `command` every variable a Google credential is read from, so a Gmail source it
+/// runs finds none and never reaches Google.
+pub fn without_google_credential(command: &mut Command) -> &mut Command {
+    command
+        .env_remove("CTX_SECRET_GOOGLE")
+        .env_remove("CTX_CREDENTIAL_GOOGLE")
+        .env_remove("CTX_CREDENTIAL_GOOGLE_FILE")
+}
+
 /// What one local `ctx` run produced.
 pub struct Local {
     pub stdout: String,
