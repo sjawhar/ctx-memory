@@ -29,7 +29,7 @@ pub struct Recorded {
     pub query: HashMap<String, String>,
     pub authorization: Option<String>,
     pub body: String,
-    /// When the request arrived.
+    /// When the whole request had arrived.
     pub at: Instant,
 }
 
@@ -47,7 +47,7 @@ impl Recorded {
             query: query(&request.target),
             authorization: request.headers.get("authorization").cloned(),
             body: request.body.clone(),
-            at: Instant::now(),
+            at: request.at,
         }
     }
 }

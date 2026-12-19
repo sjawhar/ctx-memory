@@ -9,7 +9,7 @@ use anyhow::{bail, Context as _, Result};
 use chrono::{Duration, Utc};
 use ctx_memory::lease::Lease;
 
-use crate::fixtures::{frozen, Cloud, BUCKET};
+use crate::fixtures::{frozen, process_state, remove, running, wait_for, Cloud, BUCKET};
 use crate::support::{binary, scratch};
 
 /// `ctx lease run <arguments…>` started in `dir` with `environment` added, its streams captured.
@@ -32,33 +32,6 @@ fn stderr_of(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// The text of `/proc/<pid>/<file>`, or none once the process is gone. A process that goes
-/// between the open and the read fails the read with ESRCH, not ENOENT.
-fn proc_file(pid: &str, file: &str) -> Result<Option<String>> {
-    match std::fs::read_to_string(format!("/proc/{pid}/{file}")) {
-        Ok(text) => Ok(Some(text)),
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                || error.raw_os_error() == Some(libc::ESRCH) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error).with_context(|| format!("reading /proc/{pid}/{file}")),
-    }
-}
-
-fn process_state(pid: &str) -> Result<Option<char>> {
-    let Some(stat) = proc_file(pid.trim(), "stat")? else {
-        return Ok(None);
-    };
-    let state = stat
-        .rsplit_once(')')
-        .and_then(|(_, rest)| rest.split_whitespace().next())
-        .and_then(|field| field.chars().next())
-        .context("the test process stat has no state")?;
-    Ok(Some(state))
-}
-
 fn cpu_ticks(pid: &str) -> Result<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let mut fields = stat
@@ -75,210 +48,6 @@ fn cpu_ticks(pid: &str) -> Result<u64> {
         .context("the test process stat has no system CPU time")?
         .parse()?;
     Ok(user + system)
-}
-
-/// Waits until `done` answers true, for at most `seconds`; `failure` says what did not happen.
-fn wait_until(seconds: u64, failure: &str, mut done: impl FnMut() -> Result<bool>) -> Result<()> {
-    let deadline = Instant::now() + Wait::from_secs(seconds);
-    while !done()? {
-        if Instant::now() > deadline {
-            bail!("{failure} within {seconds} s");
-        }
-        std::thread::sleep(Wait::from_millis(50));
-    }
-    Ok(())
-}
-
-/// Waits until `path` exists, for at most `seconds`.
-fn wait_for(path: &Path, seconds: u64) -> Result<()> {
-    wait_until(
-        seconds,
-        &format!("{} did not appear", path.display()),
-        || Ok(path.exists()),
-    )
-}
-
-/// Waits until `path` holds a whole line, for at most `seconds`, and answers it without its
-/// newline. A shell's `echo $$ > path` creates the file before it writes the line.
-fn wait_for_line(path: &Path, seconds: u64) -> Result<String> {
-    let mut text = String::new();
-    wait_until(
-        seconds,
-        &format!("{} got no whole line", path.display()),
-        || {
-            text = match std::fs::read_to_string(path) {
-                Ok(text) => text,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(error) => {
-                    return Err(error).with_context(|| format!("reading {}", path.display()))
-                }
-            };
-            Ok(text.ends_with('\n'))
-        },
-    )?;
-    text.pop();
-    Ok(text)
-}
-
-/// The size of `path` in bytes; a file not yet created has none.
-fn file_size(path: &Path) -> Result<u64> {
-    match std::fs::metadata(path) {
-        Ok(metadata) => Ok(metadata.len()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(error) => Err(error).with_context(|| format!("sizing {}", path.display())),
-    }
-}
-
-/// Whether the process `pid` can run no more of its own code: it is gone, a zombie, or SIGKILL
-/// is pending for it. The kernel queues SIGKILL before `kill` returns, and no process blocks or
-/// handles it, but a process acts on it only once the kernel next runs it, which a loaded machine
-/// can put off for longer than any fixed wait.
-fn killed(pid: &str) -> Result<bool> {
-    let Some(status) = proc_file(pid, "status")? else {
-        return Ok(true);
-    };
-    let field = |name: &str| {
-        status
-            .lines()
-            .find_map(|line| line.strip_prefix(name))
-            .map(str::trim)
-            .with_context(|| format!("the test process status has no {name}"))
-    };
-    if field("State:")?.starts_with(['Z', 'X']) {
-        return Ok(true);
-    }
-    // The kernel lists pending signals in hexadecimal, signal n at bit n - 1: the thread's own in
-    // SigPnd, and in ShdPnd those sent to its whole process, as a process group's are. A thread
-    // that starts to exit clears its own SIGKILL, but the whole process's stays until it is reaped.
-    let sigkill = 1_u64 << (libc::SIGKILL - 1);
-    for pending in ["SigPnd:", "ShdPnd:"] {
-        if u64::from_str_radix(field(pending)?, 16)? & sigkill != 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether the process `pid` is there and not a zombie.
-fn running(pid: &str) -> Result<bool> {
-    Ok(process_state(pid)?.is_some_and(|state| !matches!(state, 'Z' | 'X')))
-}
-
-/// Sends SIGKILL to the process group that `pid` leads, to clean up after a failed check.
-fn kill_group(pid: &str) {
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{pid}")])
-        .stderr(Stdio::null())
-        .status();
-}
-
-/// Makes this process the reaper of every process orphaned below it, so a descendant whose parent
-/// has gone becomes this process's child, and its wait status says how it ended.
-fn reap_orphans() -> Result<()> {
-    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("making the test process a subreaper");
-    }
-    Ok(())
-}
-
-/// How this process's child `pid` ended, reaping it: `signal N`, `exit N`, `running`, or
-/// `reaped elsewhere` when it is not, or is no longer, this process's to reap.
-fn reap(pid: &str) -> Result<String> {
-    let pid: libc::pid_t = pid
-        .parse()
-        .with_context(|| format!("reading pid {pid:?}"))?;
-    let mut status = 0;
-    let reaped = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
-    if reaped < 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ECHILD) {
-            return Ok("reaped elsewhere".to_owned());
-        }
-        return Err(error).with_context(|| format!("reaping {pid}"));
-    }
-    Ok(match reaped {
-        0 => "running".to_owned(),
-        _ if libc::WIFSIGNALED(status) => format!("signal {}", libc::WTERMSIG(status)),
-        _ => format!("exit {}", libc::WEXITSTATUS(status)),
-    })
-}
-
-/// The program [`lease_loss_force_kills_a_term_ignoring_program_and_its_descendant`] runs in
-/// `dir`. It writes `term` on SIGTERM and runs on, and starts a descendant in its process group
-/// that ignores SIGTERM and appends to `activity` 20 times a second. It then ignores every other
-/// signal that ends a process by default, so only SIGKILL can end it. The descendant starts from
-/// a subshell that exits at once, so the process `test`, which reaps orphans, is its parent and
-/// the only one that can read its wait status: a shell that waited for it could reap it first.
-/// Both loops end once `test` is gone, so a test that fails early leaves nothing running.
-fn force_kill_program(dir: &Path, test: u32) -> Vec<std::ffi::OsString> {
-    let descendant = format!(
-        "trap \"\" TERM; echo $$ > descendant; while kill -0 {test} 2>/dev/null; do echo alive >> activity; sleep 0.05; done"
-    );
-    let script = format!(
-        "cd '{}' && trap 'echo term > term' TERM; (sh -c '{descendant}' &); trap '' 1 2 3 4 5 6 7 8 10 11 12 13 14 16 24 25 26 27 29 30 31; echo $$ > pid; while kill -0 {test} 2>/dev/null; do sleep 0.1; done",
-        dir.display()
-    );
-    ["sh", "-c", script.as_str()].map(Into::into).to_vec()
-}
-
-/// The failure for the program of
-/// [`lease_loss_force_kills_a_term_ignoring_program_and_its_descendant`] when it never saw SIGTERM.
-/// The supervisor renews its lease 30 s after it takes it, and sends SIGTERM at its first check,
-/// once a second, after the test moves the clock (`moved`). A test that stalls so that the renewal
-/// arrives after its takeover and before that SIGTERM has the takeover refuse the renewal; the
-/// supervisor then kills the program at once with no SIGTERM, as it must once another copy holds
-/// the lease. That case is named, with what the supervisor did; any other keeps `error`.
-fn no_sigterm(
-    error: anyhow::Error,
-    cloud: &Cloud,
-    moved: Instant,
-    ended: &dyn std::fmt::Debug,
-) -> anyhow::Error {
-    let holder = |body: &str| {
-        serde_json::from_str::<serde_json::Value>(body)
-            .ok()
-            .and_then(|written| {
-                written
-                    .get("holder")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-    };
-    let (Ok(writes), Ok(Some((current, _)))) =
-        (cloud.storage.writes(), cloud.storage.object("ingest"))
-    else {
-        return error;
-    };
-    let Some((takeover, taken)) = writes
-        .iter()
-        .enumerate()
-        .find(|(_, write)| holder(&write.body).as_deref() == Some("ingest@takeover"))
-    else {
-        return error;
-    };
-    // The supervisor's write after the takeover, naming a generation older than the lease's, so
-    // its precondition refused it, and early enough to come before the SIGTERM: 5 s after the
-    // clock move leaves a loaded machine four seconds past the supervisor's check.
-    let Some(refused) = writes.iter().skip(takeover + 1).find(|write| {
-        holder(&write.body).as_deref() != Some("ingest@takeover")
-            && write.at <= moved + Wait::from_secs(5)
-            && write
-                .parameter("ifGenerationMatch")
-                .and_then(|named| named.parse::<i64>().ok())
-                .is_some_and(|named| named < current)
-    }) else {
-        return error;
-    };
-    let around_move = if refused.at <= moved {
-        format!("{:?} before", moved.duration_since(refused.at))
-    } else {
-        format!("{:?} after", refused.at.duration_since(moved))
-    };
-    anyhow::anyhow!(
-        "this test stalled between its takeover and the program's SIGTERM: the supervisor's renewal, due 30 s after it took the lease, arrived {:?} after the takeover and {around_move} the clock move, naming generation {} while the lease was at {current}. Storage refused it, so the supervisor killed the program at once with no SIGTERM, as it must once another copy holds the lease (the run ended {ended:?}). The shutdown grace this test checks was never reached: {error:#}",
-        refused.at.saturating_duration_since(taken.at),
-        refused.parameter("ifGenerationMatch").unwrap_or_default()
-    )
 }
 
 /// Waits for `child` to exit, for at most `seconds`. One that does not is killed, with the
@@ -305,10 +74,6 @@ fn finish(mut child: Child, seconds: u64, dir: &Path) -> Result<Output> {
         std::thread::sleep(Wait::from_millis(100));
     }
     child.wait_with_output().context("reading ctx lease run")
-}
-
-fn remove(dir: &Path) -> Result<()> {
-    std::fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))
 }
 
 #[test]
@@ -494,7 +259,7 @@ fn lease_run_stops_descendants_before_releasing_a_signalled_programs_lease() -> 
     wait_for(&dir.join("pid"), 30)?;
     let descendant = std::fs::read_to_string(dir.join("descendant"))?;
     assert!(
-        process_state(&descendant)?.is_some_and(|state| state != 'Z'),
+        running(&descendant)?,
         "control: the program never started its descendant"
     );
     let signalled = Command::new("kill")
@@ -503,7 +268,7 @@ fn lease_run_stops_descendants_before_releasing_a_signalled_programs_lease() -> 
     let output = finish(child, 30, &dir)?;
     let deadline = Instant::now() + Wait::from_secs(2);
     let still_running = loop {
-        let running = process_state(&descendant)?.is_some_and(|state| state != 'Z');
+        let running = running(&descendant)?;
         if !running || Instant::now() >= deadline {
             break running;
         }
@@ -715,7 +480,7 @@ fn a_taken_over_lease_kills_the_program_before_its_term_trap_writes() -> Result<
         dir.join("moves").exists(),
     );
     let pid = std::fs::read_to_string(dir.join("pid")).unwrap_or_default();
-    let running = process_state(&pid)?.is_some_and(|state| state != 'Z');
+    let running = running(&pid)?;
     remove(&dir)?;
     let takeover = taken?;
     let output = finished?;
@@ -808,125 +573,6 @@ fn slow_ownership_reads_do_not_postpone_the_local_stop_deadline() -> Result<()> 
         reads.load(Ordering::SeqCst),
         2,
         "the supervisor waited on ownership reads instead of its local renewal deadline"
-    );
-    Ok(())
-}
-
-/// A lease that goes unrenewed for 88 seconds gets its program SIGTERM and the shutdown grace;
-/// a program that ignores the SIGTERM is killed with its descendant once the grace ends. The
-/// supervisor runs in this process with a clock the test moves: 88 seconds on, so the lease is
-/// lost by age, and once the program has seen SIGTERM, to 3 seconds before takeover, so the grace
-/// ends within a second instead of 30. Renewals come every 30 seconds, after this test is over,
-/// so another copy's takeover meanwhile never refuses one, unless the test stalls past the first:
-/// then the program gets no grace at all, as a refused write must
-/// ([`a_taken_over_lease_kills_the_program_before_its_term_trap_writes`]), and the test fails
-/// naming the stall ([`no_sigterm`]). Whether the run killed both processes is read from the
-/// kernel the moment it returns: each must be gone, a zombie, or have SIGKILL pending. The test
-/// then waits for both to exit, since a loaded machine can be slow to run a killed process, and
-/// checks that the descendant's work has stopped. The program ignores every signal but SIGKILL
-/// that would end it, so the run ends only if SIGKILL reached it; this process reaps the
-/// descendant, whose wait status must name SIGKILL.
-#[test]
-fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result<()> {
-    use std::sync::atomic::{AtomicI64, Ordering};
-    use std::sync::{mpsc, Arc};
-
-    use ctx_memory::lease::{run_with, Clock};
-
-    if !crate::support::test_environment::isolate()? {
-        return Ok(());
-    }
-
-    let cloud = Cloud::start()?;
-    let dir = scratch("lease-run-force-kill")?;
-    let skew = Arc::new(AtomicI64::new(0));
-    let skewed = Arc::clone(&skew);
-    let clock =
-        Clock::from_fn(move || Utc::now() + Duration::seconds(skewed.load(Ordering::SeqCst)));
-    reap_orphans()?;
-    let program = force_kill_program(&dir, std::process::id());
-    let (send, receive) = mpsc::channel();
-    let supervisor = std::thread::spawn(move || {
-        let ended = run_with(Some(BUCKET), "ingest", 3, &program, &clock);
-        let _ = send.send(ended.map_err(|error| format!("{error:#}")));
-    });
-    // The program writes its pid after it starts the descendant, which can write first.
-    let pid = wait_for_line(&dir.join("pid"), 30)?;
-    let descendant = wait_for_line(&dir.join("descendant"), 30)?;
-    let activity = dir.join("activity");
-    let seen = file_size(&activity)?;
-    wait_until(
-        30,
-        "the descendant control never did observable work",
-        || Ok(file_size(&activity)? > seen),
-    )?;
-    // Control: before the stop, the readings taken after the run see both processes running and
-    // not killed.
-    anyhow::ensure!(
-        running(&pid)? && running(&descendant)? && !killed(&pid)? && !killed(&descendant)?,
-        "control: the program and its descendant did not read as running before the stop"
-    );
-    let takeover = Lease::acquire_with(
-        BUCKET,
-        "ingest",
-        "ingest@takeover",
-        frozen(Utc::now() + Duration::seconds(121)),
-    )?;
-    skew.store(88, Ordering::SeqCst);
-    let moved = Instant::now();
-    let terminated = wait_for(&dir.join("term"), 30);
-    let started = Instant::now();
-    skew.store(117, Ordering::SeqCst);
-    let ended = receive.recv_timeout(if terminated.is_ok() {
-        Wait::from_secs(60)
-    } else {
-        Wait::ZERO
-    });
-    // These readings come before this test kills anything itself: they show whether either
-    // process could still run once the run returned.
-    let killed_on_return = killed(&pid).and_then(|parent| Ok((parent, killed(&descendant)?)));
-    if ended.is_err() {
-        kill_group(&pid);
-    }
-    supervisor
-        .join()
-        .map_err(|_| anyhow::anyhow!("the supervisor panicked"))?;
-    terminated.map_err(|error| no_sigterm(error, &cloud, moved, &ended))?;
-    let elapsed = started.elapsed();
-    let (parent_killed, descendant_killed) = killed_on_return?;
-    // A killed process exits once the kernel next runs it, however long a loaded machine takes.
-    let exited = wait_until(30, "forced shutdown left processes running", || {
-        Ok(!running(&pid)? && !running(&descendant)?)
-    });
-    let parent_running = running(&pid)?;
-    let descendant_running = running(&descendant)?;
-    let written = file_size(&activity)?;
-    std::thread::sleep(Wait::from_millis(200));
-    let written_later = file_size(&activity)?;
-    let descendant_end = reap(&descendant)?;
-    if exited.is_err() {
-        kill_group(&pid);
-    }
-    takeover.check()?;
-    remove(&dir)?;
-    assert_eq!(ended, Ok(Ok(1)), "the run did not end as a lost lease");
-    assert!(
-        elapsed < Wait::from_secs(15),
-        "the program had the whole shutdown grace instead of being killed before takeover: {elapsed:?}"
-    );
-    assert!(
-        parent_killed && descendant_killed,
-        "the run returned before it killed the program and its descendant: parent {parent_killed}, descendant {descendant_killed}"
-    );
-    assert!(!parent_running && !descendant_running, "forced shutdown left processes running: parent {parent_running}, descendant {descendant_running}");
-    assert_eq!(
-        descendant_end,
-        format!("signal {}", libc::SIGKILL),
-        "the descendant was not ended by SIGKILL"
-    );
-    assert_eq!(
-        written, written_later,
-        "the descendant kept working after forced shutdown"
     );
     Ok(())
 }
