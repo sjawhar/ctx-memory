@@ -1,6 +1,7 @@
-//! Guards against crediting a read-back for a parent that only a no-hold fetch's required
-//! history shows, around a catch-up boundary. These chains cross the held run's boundaries, so
-//! they guard the credit rule and are not the aligned R1 comparison.
+//! A hold whose catch-up straddles a slice boundary keeps every record the fetches without a
+//! hold store, among them the late reply to Q, a message 48 hours and more before the cursor
+//! that the index does not follow. These chains cross the held run's boundaries, so they are not
+//! the aligned R1 comparison.
 
 use super::fixtures::*;
 use super::pagination::{assert_held_keeps, fetch_once, record_at, CHANNEL};
@@ -71,7 +72,7 @@ fn assert_preserved(
 }
 
 #[test]
-fn a_fetch_straddling_a_held_slice_cannot_fund_old_replies_with_a_future_parent() -> Result<()> {
+fn a_fetch_straddling_a_held_slice_keeps_the_late_reply_to_an_old_message() -> Result<()> {
     let c = at("2026-10-01T00:00:00Z")?;
     let s = c + Duration::days(7);
     let window_end = c + Duration::days(10);
@@ -106,9 +107,12 @@ fn a_fetch_straddling_a_held_slice_cannot_fund_old_replies_with_a_future_parent(
         &threads,
         &[(window_end, s), (window_end, window_end), (post, post)],
     )?;
-    // No no-hold fetch reaches Q, so neither stores its reply.
+    // Every fetch reads the history back to its thread horizon, past Q, so the fetch whose
+    // window holds Q's reply stores it, with Q as context.
     let expected = vec![
         record_at(c + Duration::minutes(2), false),
+        record_at(c - Duration::hours(48) - Duration::seconds(1_500), true),
+        record_at(q_reply, false),
         record_at(z, false),
         record_at(z_reply, false),
     ];
@@ -116,7 +120,7 @@ fn a_fetch_straddling_a_held_slice_cannot_fund_old_replies_with_a_future_parent(
 }
 
 #[test]
-fn a_recent_parent_added_to_the_no_hold_index_cannot_fund_a_lost_old_reply() -> Result<()> {
+fn a_hold_keeps_the_late_reply_to_an_old_message_beside_a_recent_thread() -> Result<()> {
     let c = at("2026-10-01T00:00:00Z")?;
     let window_end = c + Duration::days(4);
     let post = window_end + Duration::minutes(15);
@@ -142,12 +146,14 @@ fn a_recent_parent_added_to_the_no_hold_index_cannot_fund_a_lost_old_reply() -> 
     let no_hold = fetch_chain(c, &threads, &no_hold_steps)?;
     let held = fetch_chain(c, &threads, &[(window_end, window_end), (post, post)])?;
     // Y is an ordinary record of the fetch to Y and context of the fetch that stores its reply;
-    // no no-hold fetch reaches Q.
+    // Q is context of the fetch that stores its late reply.
     let expected = vec![
         record_at(c + Duration::minutes(2), false),
+        record_at(c - Duration::hours(48) - Duration::seconds(1_500), true),
         record_at(y, false),
         record_at(y, true),
         record_at(y_reply, false),
+        record_at(q_reply, false),
     ];
     assert_preserved(c, expected, no_hold, &held)
 }

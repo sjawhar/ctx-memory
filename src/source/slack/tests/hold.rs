@@ -138,10 +138,9 @@ fn a_forty_five_day_hold_loses_no_reply() -> Result<()> {
     Ok(())
 }
 
-/// The 45-day hold of U's thread alone, on its own state: no older followed thread reads the
-/// history back past U. The first catch-up finds the thread and saves it in the index. The
-/// second's initial history read starts 48 hours before its cursor, after U was posted. Only
-/// U's retained index entry makes read-back reach U and read U3.
+/// The 45-day hold of U's thread alone, on its own state. The first catch-up finds the thread
+/// and saves it in the index. The second reads the history back to its thread horizon, 30 days
+/// before its cursor, which shows U with its newest reply, U3.
 fn isolated_thread_reports(
     c: DateTime<Utc>,
     channel: &str,

@@ -284,7 +284,7 @@ fn an_archived_channel_whose_history_shows_no_archive_is_read_once() -> Result<(
     assert_eq!(
         archive_lines(),
         [format!(
-            "ctx fetch: source slack: Slack channel {ARCHIVED} is archived, and this fetch read it through the window end, as its history from 2026-12-13T01:30:00Z shows no archive event that still holds (2026-12-15T02:00:00Z); later fetches leave it out"
+            "ctx fetch: source slack: Slack channel {ARCHIVED} is archived, and this fetch read it through the window end, as its history from 2026-11-15T01:30:00Z shows no archive event that still holds (2026-12-15T02:00:00Z); later fetches leave it out"
         )]
     );
 
@@ -676,22 +676,22 @@ fn an_archive_undone_by_an_unarchive_is_not_recorded() -> Result<()> {
 #[test]
 fn a_long_archived_channel_logs_how_far_back_its_last_read_looked() -> Result<()> {
     // The archive is in the first seven-day slice; the last read, through the window end,
-    // looks back 48 hours from its cursor and no further.
+    // looks back `thread_poll_days` from its cursor and no further.
     let root = scratch("archived-long-ago")?;
     let end = at("2026-12-15T02:00:00Z")?;
-    let cursor = end - Duration::days(30);
+    let cursor = end - Duration::days(45);
     let api = api_with(
         vec![event(cursor + Duration::hours(2), "channel_archive")],
         true,
     );
     archive_lines();
 
-    fetches(&first_fetch(&root, end, cursor, &[LIVE, ARCHIVED]), &api, 6)?;
+    fetches(&first_fetch(&root, end, cursor, &[LIVE, ARCHIVED]), &api, 7)?;
 
     assert_eq!(
         archive_lines(),
         [format!(
-            "ctx fetch: source slack: Slack channel {ARCHIVED} is archived, and this fetch read it through the window end, as its history from 2026-12-11T02:00:00Z shows no archive event that still holds (2026-12-15T03:00:00Z); later fetches leave it out"
+            "ctx fetch: source slack: Slack channel {ARCHIVED} is archived, and this fetch read it through the window end, as its history from 2026-11-12T02:00:00Z shows no archive event that still holds (2026-12-15T03:30:00Z); later fetches leave it out"
         )]
     );
     Ok(())

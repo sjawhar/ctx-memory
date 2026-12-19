@@ -16,10 +16,10 @@ fn with_a_one_day_thread_poll_the_first_replies_are_counted_one_day_from_the_cur
 }
 
 /// S is followed, and its parent is old enough that only a thread horizon counted from the cursor
-/// still reaches it. The read-back from cursor C toward S shows Q again once Q's first reply has
-/// come; a fetch that counts its horizons from the window end never shows Q again.
+/// still reaches it. Q, posted ten days before cursor C, gets its first reply after C: the history
+/// read back to the thread horizon shows Q again with it.
 #[test]
-fn with_no_hold_a_read_back_toward_a_followed_thread_shows_an_old_message_again() -> Result<()> {
+fn with_no_hold_a_message_ten_days_old_is_shown_again_with_its_first_reply() -> Result<()> {
     let c = at("2026-10-01T00:00:00Z")?;
     let s = c - Duration::days(30) + Duration::minutes(5);
     let s_reply = c - Duration::days(2);
@@ -92,7 +92,8 @@ fn no_hold(thread_poll_days: u32) -> Result<()> {
     let w = c + Duration::minutes(15);
     let w2 = c + Duration::minutes(30);
     let poll = Duration::days(i64::from(thread_poll_days));
-    let h = Duration::hours(48).min(poll);
+    // The history is read back the whole thread horizon.
+    let h = poll;
     let channel = "C0EXAMPLE01";
     let other = "C0EXAMPLE02";
     let root = scratch(&format!("no-hold-{thread_poll_days}"))?;

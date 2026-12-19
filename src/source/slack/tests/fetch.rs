@@ -948,7 +948,7 @@ fn a_first_reply_to_a_message_read_without_replies_is_fetched_next_run() -> Resu
 
 #[test]
 fn a_first_reply_is_looked_for_only_within_the_thread_poll_horizon() -> Result<()> {
-    // The horizon bounds the read-back: a message older than `thread_poll_days` is neither
+    // The horizon bounds the history read: a message older than `thread_poll_days` is neither
     // read again nor polled, so the fetch never polls every message forever.
     let root = scratch("first-reply-horizon")?;
     let end = at("2026-10-25T18:00:00Z")?;
@@ -1030,12 +1030,13 @@ fn a_message_just_before_a_fractional_window_end_is_read_once() -> Result<()> {
 }
 
 /// What a fetch of a channel with a message answered a day after it was posted, one answered
-/// three days after, and, when `followed`, a thread the index follows whose parent is 20 days
-/// old, read and stored: its history calls, the pointers it stored, and the threads it read.
-type ReadBack = (Vec<HistoryCall>, Vec<String>, Vec<(String, String)>);
+/// three days after, and one 20 days old answered again, which the index follows when
+/// `followed`, read and stored: its history calls, the pointers it stored, and the threads it
+/// read.
+type HorizonRead = (Vec<HistoryCall>, BTreeSet<String>, Vec<(String, String)>);
 
-fn read_back_with(followed: bool) -> Result<ReadBack> {
-    let root = scratch("first-reply-48h")?;
+fn read_to_the_horizon(followed: bool) -> Result<HorizonRead> {
+    let root = scratch("history-horizon")?;
     let end = at("2026-10-25T18:00:00Z")?;
     let channel = "C0EXAMPLE01".to_owned();
     let recent = slack_ts(end - Duration::days(1));
@@ -1088,65 +1089,35 @@ fn read_back_with(followed: bool) -> Result<ReadBack> {
 }
 
 #[test]
-fn history_is_read_back_48_hours_for_first_replies() -> Result<()> {
-    // The history is read back 48 hours before the cursor, an hour before the window end here,
-    // so a message nobody had answered is shown again with its first reply.
+fn history_is_read_back_to_the_thread_horizon_in_one_call() -> Result<()> {
+    // The history is read back `thread_poll_days` before the cursor, an hour before the window
+    // end here, so a message nobody had answered when an earlier run read it is shown again
+    // with its first reply, however late it came, and whether or not the index follows it.
     let end = at("2026-10-25T18:00:00Z")?;
-    let (history, stored, read) = read_back_with(false)?;
+    let cursor = end - Duration::hours(1);
+    // Each parent as context, and each reply.
+    let expected: BTreeSet<String> = [
+        Duration::days(1),
+        Duration::days(3),
+        Duration::days(20),
+        Duration::minutes(10),
+        Duration::minutes(20),
+        Duration::minutes(30),
+    ]
+    .into_iter()
+    .map(|before| format!("slack:C0EXAMPLE01/{}", slack_ts(end - before)))
+    .collect();
+    for followed in [false, true] {
+        let (history, stored, read) = read_to_the_horizon(followed)?;
 
-    assert_eq!(
-        history,
-        vec![("C0EXAMPLE01".to_owned(), end - Duration::hours(49), end)]
-    );
-    assert_eq!(
-        stored,
-        vec![
-            format!("slack:C0EXAMPLE01/{}", slack_ts(end - Duration::days(1))),
-            format!(
-                "slack:C0EXAMPLE01/{}",
-                slack_ts(end - Duration::minutes(20))
-            ),
-        ]
-    );
-    // The cost: a message posted more than 48 hours before the cursor is not shown again, so
-    // its first reply is not read, in a channel whose history is read no further back.
-    assert_eq!(
-        read,
-        vec![("C0EXAMPLE01".to_owned(), slack_ts(end - Duration::days(1)))]
-    );
-    Ok(())
-}
-
-#[test]
-fn history_is_read_back_to_a_followed_threads_parent() -> Result<()> {
-    // A thread with replies is followed for `thread_poll_days` after its last reply, counted
-    // from the cursor, and the history is read back to its parent to see whether it has a new
-    // one. That read also shows the `latest_reply` of every message on the way, so a message
-    // posted more than 48 hours before the cursor has its first reply read there too.
-    let end = at("2026-10-25T18:00:00Z")?;
-    let (history, stored, read) = read_back_with(true)?;
-
-    assert_eq!(
-        history,
-        vec![
-            ("C0EXAMPLE01".to_owned(), end - Duration::hours(49), end),
-            (
-                "C0EXAMPLE01".to_owned(),
-                end - Duration::days(20),
-                end - Duration::hours(49) - Duration::microseconds(1)
-            ),
-        ]
-    );
-    let reply = |minutes| {
-        format!(
-            "slack:C0EXAMPLE01/{}",
-            slack_ts(end - Duration::minutes(minutes))
-        )
-    };
-    for minutes in [10, 20, 30] {
-        assert!(stored.contains(&reply(minutes)), "{stored:?}");
+        assert_eq!(
+            history,
+            vec![("C0EXAMPLE01".to_owned(), cursor - Duration::days(30), end)],
+            "followed: {followed}"
+        );
+        assert_eq!(stored, expected, "followed: {followed}");
+        assert_eq!(read.len(), 3, "followed: {followed}: {read:?}");
     }
-    assert_eq!(read.len(), 3, "{read:?}");
     Ok(())
 }
 
@@ -1195,7 +1166,7 @@ fn a_long_gap_in_a_channel_is_read_one_slice_at_a_time() -> Result<()> {
     );
     assert_eq!(
         *api.history_calls.borrow(),
-        vec![(channel.clone(), start - Duration::hours(48), slice_end)]
+        vec![(channel.clone(), start - Duration::days(30), slice_end)]
     );
     Ok(())
 }

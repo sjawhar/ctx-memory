@@ -1,4 +1,4 @@
-//! Record preservation across paginated read-back and a held cursor.
+//! Record preservation across a paginated history read and a held cursor.
 
 use super::fixtures::*;
 use super::replies::{slack_as_of, Generated};
@@ -34,7 +34,7 @@ fn paginated_fixture(
             replies: Vec::new(),
         },
     ];
-    // A ends E's first read-back page; the extra post above E shifts A and Q onto L's second.
+    // Each of E and Q has 998 posts just below it, so A and Q lie pages back in the history.
     for second in 1..=998 {
         for parent in [e - Duration::seconds(second), q - Duration::seconds(second)] {
             threads.push(Generated {
@@ -63,13 +63,11 @@ fn paginated_fixture(
     Ok((threads, index))
 }
 
-/// What one fetch of [`CHANNEL`] stored, and the history pages and thread reads it took.
+/// What one fetch of [`CHANNEL`] stored, and the history pages it took under a page plan.
 pub(super) struct Fetched {
     pub(super) records: Vec<(String, bool)>,
     /// The `latest` and length of each page Slack delivered under a page plan.
     pub(super) delivered_pages: Vec<(DateTime<Utc>, usize)>,
-    pub(super) history_pages: usize,
-    pub(super) reply_calls: Vec<(String, String)>,
 }
 
 /// Fetches [`CHANNEL`] from `cursor` to `end` as Slack shows `threads` then, with `planned` as
@@ -103,8 +101,6 @@ pub(super) fn fetch_once(
             .map(|record| (record.pointer.clone(), record.context))
             .collect(),
         delivered_pages: api.delivered_pages.into_inner(),
-        history_pages: api.history_pages.get(),
-        reply_calls: api.reply_calls.into_inner(),
     })
 }
 
@@ -297,7 +293,7 @@ fn a_paginated_hold_keeps_replies_discovered_after_its_index_grows() -> Result<(
 
 /// The ordinary message at `normal` and `rows` messages below 48 hours before `c`, row n at n
 /// seconds below it, each plain unless `answered_rows` gives it a reply.
-pub(super) fn rows_below_first_reply_horizon(
+fn rows_below_two_days(
     c: DateTime<Utc>,
     normal: DateTime<Utc>,
     rows: i64,
@@ -346,9 +342,9 @@ fn fetch_chain_at(
     Ok(found)
 }
 
-/// P has no reply after the cursor, but the first no-hold fetch indexes it at row 999. The
-/// second no-hold fetch counts P and reaches Q, so the held fetch must count P when its own
-/// read-back reaches it, not only parents with a reply after the cursor.
+/// P has no reply after the cursor, but the first no-hold fetch indexes it at row 999. Q, at row
+/// 1,500, gets its first reply after the cursor, and the held fetch stores it as the no-hold
+/// fetches do.
 #[test]
 fn a_paginated_hold_keeps_records_after_an_inactive_parent_enters_the_index() -> Result<()> {
     let c = at("2026-10-01T00:00:00Z")?;
@@ -357,7 +353,7 @@ fn a_paginated_hold_keeps_records_after_an_inactive_parent_enters_the_index() ->
     let q_reply = c + Duration::minutes(20);
     let answered_rows = [(999, latest), (1_500, q_reply), (3_000, latest)];
     let normal = c + Duration::minutes(2);
-    let threads = rows_below_first_reply_horizon(c, normal, 3_000, &answered_rows);
+    let threads = rows_below_two_days(c, normal, 3_000, &answered_rows);
     let oldest = e - Duration::seconds(3_000);
     let index = index_following(&[(oldest, latest)])?;
     let mut no_hold = fetch_chain_at(c, &threads, &index, &no_hold_ends(c))?;
@@ -381,11 +377,11 @@ fn a_paginated_hold_keeps_records_after_an_inactive_parent_enters_the_index() ->
     assert_held_keeps(&no_hold, &held, c, normal)
 }
 
-/// Only B is followed. A at row 999 is answered at C+10m, so the hold counts it and reads on to
-/// Q′ and Q″ just below, whose first replies came at C+5m and C+20m. No read-back over B alone
-/// reaches them, but the no-hold fetches store both replies once A is in their index.
+/// Only B is followed. A at row 999 is answered at C+10m, and Q′ and Q″ just below it got their
+/// first replies at C+5m and C+20m. The history read back to the thread horizon shows all three,
+/// so the hold stores each reply as the no-hold fetches do.
 #[test]
-fn a_hold_keeps_a_reply_found_beside_a_counted_parent() -> Result<()> {
+fn a_hold_keeps_the_first_replies_beside_an_answered_parent() -> Result<()> {
     let c = at("2026-10-01T00:00:00Z")?;
     let e = c - Duration::hours(48);
     let latest = c - Duration::days(1);
@@ -399,7 +395,7 @@ fn a_hold_keeps_a_reply_found_beside_a_counted_parent() -> Result<()> {
         (2_000, latest),
     ];
     let normal = c + Duration::minutes(2);
-    let threads = rows_below_first_reply_horizon(c, normal, 2_000, &answered_rows);
+    let threads = rows_below_two_days(c, normal, 2_000, &answered_rows);
     let index = index_following(&[(e - Duration::seconds(2_000), latest)])?;
     let mut no_hold = fetch_chain_at(c, &threads, &index, &no_hold_ends(c))?;
     let mut held = fetch_chain_at(
@@ -431,17 +427,17 @@ fn a_hold_keeps_a_reply_found_beside_a_counted_parent() -> Result<()> {
     assert_held_keeps(&no_hold, &held, c, normal)
 }
 
-/// Without a cursor, reaching A leaves only B beyond the first page, so the existing
-/// page-based bound leaves Q unread. A cursor-specific repair must preserve that choice.
+/// Without a cursor, the history is read back to the thread horizon, page by page, past the
+/// followed parents A and B, so Q's first reply is read though the index does not follow Q.
 #[test]
-fn a_paginated_fetch_without_a_cursor_stops_before_the_unindexed_parent() -> Result<()> {
+fn a_paginated_fetch_without_a_cursor_reads_back_past_the_unindexed_parent() -> Result<()> {
     let window_end = at("2026-10-01T00:00:00Z")?;
     let e = window_end - Duration::hours(48);
     let latest = window_end - Duration::days(1);
     let q_reply = window_end - Duration::minutes(5);
     let answered_rows = [(999, latest), (1_000, q_reply), (3_000, latest)];
     let normal = window_end - Duration::minutes(10);
-    let threads = rows_below_first_reply_horizon(window_end, normal, 3_000, &answered_rows);
+    let threads = rows_below_two_days(window_end, normal, 3_000, &answered_rows);
     let first_page_parent = e - Duration::seconds(999);
     let oldest = e - Duration::seconds(3_000);
     let index = index_following(&[(first_page_parent, latest), (oldest, latest)])?;
@@ -460,14 +456,23 @@ fn a_paginated_fetch_without_a_cursor_stops_before_the_unindexed_parent() -> Res
         .into_iter()
         .map(|record| (record.pointer.clone(), record.context))
         .collect();
-    assert_eq!(actual, vec![record_at(normal, false)]);
-    let calls = api.history_calls.borrow();
-    let [mandatory, secondary] = calls.as_slice() else {
-        bail!("expected one mandatory and one secondary history call: {calls:?}");
-    };
-    assert_eq!(mandatory, &(CHANNEL.to_owned(), e, window_end));
-    assert_eq!(secondary.0, CHANNEL);
-    assert!(secondary.2 < e, "the secondary read stays below E");
-    assert_eq!(api.history_pages.get(), 2);
+    assert_eq!(
+        actual,
+        vec![
+            record_at(e - Duration::seconds(1_000), true),
+            record_at(normal, false),
+            record_at(q_reply, false),
+        ]
+    );
+    // One read from the thread horizon: 3,001 messages in pages of 999.
+    assert_eq!(
+        *api.history_calls.borrow(),
+        vec![(
+            CHANNEL.to_owned(),
+            window_end - Duration::days(30),
+            window_end
+        )]
+    );
+    assert_eq!(api.history_pages.get(), 4);
     Ok(())
 }
