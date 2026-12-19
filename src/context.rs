@@ -603,6 +603,7 @@ mod tests {
                 ("CTX_TEST_OUTPUT_DESCENDANT", "child"),
                 ("CTX_TEST_OUTPUT_SOCKET", socket),
             ],
+            &[],
         );
         let connected = connected_rx.recv_timeout(std::time::Duration::from_secs(120));
         let _ = release_tx.send(());
