@@ -19,11 +19,11 @@ const THREADS: [(&str, &str); 5] = [
     ("slack:C0EXAMPLE01/1792000005.000100", "unavailable (503)"),
 ];
 
-/// A stand-in server of protocol 6: every answer names its protocol, `ctx rules` answers a
-/// rules page, and each thread's unit read is answered as its cause needs: `400` with an error,
-/// `200` with HTML, a command that exits `2` printing an error, an answer held past the client's
-/// timeout, and `503` from a gateway.
-fn stand_in() -> Result<String> {
+/// A stand-in server of protocol 6: every answer names its protocol, `ctx rules` answers with
+/// `rules`, the rules answer's `data`, and each thread's unit read is answered as its cause
+/// needs: `400` with an error, `200` with HTML, a command that exits `2` printing an error, an
+/// answer held past the client's timeout, and `503` from a gateway.
+fn stand_in(rules: Value) -> Result<String> {
     let address = fake_http::serve("the stand-in ctx server", move |request, body| {
         let protocol = |response: Response| response.header("X-Ctx-Protocol", "6");
         if request.path != "/v1/command" {
@@ -42,8 +42,7 @@ fn stand_in() -> Result<String> {
                 .to_string()
         };
         if argv.contains(&"rules") {
-            let rules =
-                json!({"ok": true, "data": {"text": "# Rules\n", "schemas": [], "extract": null}});
+            let rules = json!({"ok": true, "data": rules});
             return Ok(protocol(Response::json(200, answered(&rules, 0))));
         }
         let key = argv
@@ -84,7 +83,7 @@ fn stand_in() -> Result<String> {
 #[test]
 fn a_held_line_names_the_cause_the_server_failed_the_thread_with() -> Result<()> {
     let world = World::new("extract-causes")?;
-    let origin = stand_in()?;
+    let origin = stand_in(json!({"text": "# Rules\n", "schemas": [], "extract": null}))?;
     let keys: Vec<&str> = THREADS.iter().map(|(key, _)| *key).collect();
     let mut arguments = vec!["--session", "test-run"];
     arguments.extend_from_slice(&keys);
@@ -110,5 +109,42 @@ fn a_held_line_names_the_cause_the_server_failed_the_thread_with() -> Result<()>
         );
     }
     assert!(!output.stdout.contains(SERVER_WORDS), "{output:?}");
+    Ok(())
+}
+
+/// Settings that hold every thread of the run are read once, from the rules answer: an
+/// `extract.toml` that does not parse, and one that is not the settings' shape, each hold every
+/// key with its reason before any unit is read. Control: a build that reads a unit first holds
+/// them with "the server built no unit for it" instead.
+#[test]
+fn settings_that_hold_the_run_hold_every_thread_before_any_unit_is_read() -> Result<()> {
+    let world = World::new("extract-run-settings")?;
+    let keys = [THREADS[0].0, THREADS[1].0];
+    for (extract, extract_error, held) in [
+        (
+            Value::Null,
+            json!("parsing extract.toml"),
+            "extract.toml does not parse",
+        ),
+        (
+            json!({"tiers": {"nobody": []}}),
+            Value::Null,
+            "extract.toml is not the thread ingest's settings",
+        ),
+    ] {
+        let origin = stand_in(json!({
+            "text": "# Rules\n", "schemas": [], "extract": extract, "extract_error": extract_error
+        }))?;
+        let output =
+            world.extract_at(&origin, &["--session", "test-run", keys[0], keys[1]], &[])?;
+        assert_eq!(output.exit_code, 1, "{output:?}");
+        for key in keys {
+            assert!(
+                extract_lines(&output, key)
+                    .contains(&format!("ctx extract: {key} held: {held}").as_str()),
+                "{output:?}"
+            );
+        }
+    }
     Ok(())
 }

@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::links::Page;
+use crate::extract_toml::Config;
 use crate::output::Sink;
 use crate::protocol::Captured;
 use crate::records_schema::{SchemaFile, Validators};
@@ -30,21 +31,23 @@ struct RulesAnswer {
 }
 
 /// What the server's rules answer gives the extractor: the rules page, the text of the ingest
-/// notes it names, the tree's schemas, each compiled once, and `extract.toml`.
+/// notes it names, the tree's schemas, each compiled once, `extract.toml` as the version hashes
+/// it, and the run's settings.
 pub struct Rules {
     pub text: String,
     pub ingest_notes: Option<String>,
-    /// The rules page's `ingest_notes` setting, when it names no record the server can read.
-    pub invalid_notes: Option<String>,
     pub validators: Validators,
     pub extract: Value,
-    pub extract_error: Option<String>,
+    /// `extract.toml`'s settings, or why every thread of the run is held: the file does not
+    /// parse, the rules page's `ingest_notes` setting names no record the server can read, or
+    /// the file is not the settings' shape.
+    pub settings: std::result::Result<Config, String>,
 }
 
 impl Rules {
     /// The rules answer, with the text of the ingest notes record the rules page names. A rules
     /// page with no `ingest_notes` setting gives no notes; a setting that names no record the
-    /// server can read is kept in `invalid_notes`, which holds every thread of the run.
+    /// server can read holds every thread of the run.
     ///
     /// # Errors
     ///
@@ -66,13 +69,23 @@ impl Rules {
                 }
             }
         };
+        let settings = if answer.extract_error.is_some() {
+            Err("extract.toml does not parse".to_owned())
+        } else if let Some(setting) = invalid_notes {
+            Err(format!(
+                "the rules page's ingest_notes setting, {setting}, names no record the server can \
+                 read, so no thread is extracted until it does"
+            ))
+        } else {
+            Config::from_json(&answer.extract)
+                .map_err(|_| "extract.toml is not the thread ingest's settings".to_owned())
+        };
         Ok(Self {
             text: answer.text,
             ingest_notes,
-            invalid_notes,
             validators: Validators::build(&answer.schemas)?,
             extract: answer.extract,
-            extract_error: answer.extract_error,
+            settings,
         })
     }
 }

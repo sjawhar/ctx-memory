@@ -42,7 +42,7 @@ use self::render::Plan;
 use self::verdict::{Reason, Verdict, TOOL};
 use crate::cli::{ExtractArgs, ExtractCommand};
 use crate::config::UserConfig;
-use crate::extract_toml::Config;
+use crate::extract_toml::{Config, Filter};
 use crate::ledger;
 use crate::output::{Outcome, Sink};
 use crate::protocol::{RecordFile, Refused, ThreadStamp, LEDGER_SINCE};
@@ -92,11 +92,19 @@ pub fn run(arguments: &ExtractArgs, sink: &mut Sink<'_>) -> Result<Outcome> {
         bail!("ctx extract names no thread; give each thread's key");
     }
     let model = Model::from_env()?;
+    let settings = match &rules.settings {
+        Ok(config) => config
+            .filter()
+            .map(|filter| (config, filter))
+            .map_err(|_| "extract.toml's filter rules do not build".to_owned()),
+        Err(why) => Err(why.clone()),
+    };
     let extraction = Extraction {
         client: &client,
         model: &model,
         system: prompt::system_text(&rules),
         rules: &rules,
+        settings,
         version,
         arguments,
     };
@@ -215,6 +223,8 @@ struct Extraction<'a> {
     model: &'a Model,
     system: String,
     rules: &'a Rules,
+    /// The run's settings and filter rules, built once, or why every thread is held.
+    settings: std::result::Result<(&'a Config, Filter<'a>), String>,
     version: String,
     arguments: &'a ExtractArgs,
 }
@@ -339,24 +349,9 @@ impl Extraction<'_> {
         tally: &mut Tally,
         sink: &mut Sink<'_>,
     ) -> Result<Ending> {
-        if self.rules.extract_error.is_some() {
-            return Ok(Ending::Held("extract.toml does not parse".to_owned()));
-        }
-        if let Some(setting) = &self.rules.invalid_notes {
-            return Ok(Ending::Held(format!(
-                "the rules page's ingest_notes setting, {setting}, names no record the server can \
-                 read, so no thread is extracted until it does"
-            )));
-        }
-        let Ok(config) = Config::from_json(&self.rules.extract) else {
-            return Ok(Ending::Held(
-                "extract.toml is not the thread ingest's settings".to_owned(),
-            ));
-        };
-        let Ok(filter) = config.filter() else {
-            return Ok(Ending::Held(
-                "extract.toml's filter rules do not build".to_owned(),
-            ));
+        let (config, filter) = match &self.settings {
+            Ok((config, filter)) => (*config, filter),
+            Err(why) => return Ok(Ending::Held(why.clone())),
         };
         for build in 0..2 {
             let args = self.arguments;
@@ -403,7 +398,7 @@ impl Extraction<'_> {
                 title: page_title,
                 index,
             };
-            let changed = match self.converse(thread, &unit, &config, &dropped, tally, sink) {
+            let changed = match self.converse(thread, &unit, config, &dropped, tally, sink) {
                 Ok(writes) => match self.send(thread, &unit, &writes, links, tally) {
                     Sent::Ended(ending) => return Ok(ending),
                     Sent::Rebuild(paths) => paths,
