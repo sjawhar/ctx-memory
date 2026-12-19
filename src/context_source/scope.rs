@@ -190,15 +190,15 @@ fn newest_cited(
     context: &crate::context::Context,
     document: &crate::tree::Doc,
     schemes: &Schemes,
-) -> Result<Option<super::Cited>> {
+) -> Result<Option<super::CitedMessage>> {
     let store = Store::load(context.data()?, context.state()?)?;
-    let mut newest: Option<super::Cited> = None;
+    let mut newest: Option<super::CitedMessage> = None;
     for pointer in crate::delta::cited_pointers(document, schemes) {
         let Some((_, record)) = store.get_sourced(&pointer)? else {
             continue;
         };
         if newest.as_ref().is_none_or(|known| record.ts > known.ts) {
-            newest = Some(super::Cited {
+            newest = Some(super::CitedMessage {
                 pointer,
                 ts: record.ts,
             });

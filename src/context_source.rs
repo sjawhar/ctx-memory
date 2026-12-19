@@ -163,7 +163,7 @@ pub struct WindowContext {
     /// For a tracked record: the newest stored message it cites, by its pointer and time. `None`
     /// for any other scope, or a record that cites no stored message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub newest_cited: Option<Cited>,
+    pub newest_cited: Option<CitedMessage>,
     /// Why there is no context: the program failed, or said it could not answer. No change
     /// may rest on context while this is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,7 +172,7 @@ pub struct WindowContext {
 
 /// A stored message a record cites: its pointer and when it was written.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Cited {
+pub struct CitedMessage {
     pub pointer: String,
     pub ts: DateTime<Utc>,
 }
@@ -292,7 +292,7 @@ pub struct Prepared {
     pub subjects_dropped: usize,
     pub schemes: Schemes,
     pub seconds: u64,
-    pub newest_cited: Option<Cited>,
+    pub newest_cited: Option<CitedMessage>,
 }
 
 /// Runs the context source for one window and answers with what it said, cleaned, or with
@@ -318,7 +318,7 @@ pub fn read(prepared: Prepared) -> WindowContext {
         items: Vec::new(),
         dropped: usize::MAX,
         subjects_dropped: usize::MAX,
-        newest_cited: Some(Cited {
+        newest_cited: Some(CitedMessage {
             pointer: "x".repeat(LINK_CHARS),
             ts: DateTime::<Utc>::MAX_UTC,
         }),

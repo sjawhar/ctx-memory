@@ -110,17 +110,19 @@ fn meeting(status: &str, date: Option<&str>, cites: &str) -> String {
 /// The stand-in context source's program, for jq: it answers each subject it is sent that
 /// `$states` knows, by the item's `ref`, with that item, and nothing for any other subject, as the
 /// production program answers no item for a target it cannot find. A key, or the key's page under
-/// [`TRACKER`] with or without a fragment, is the key's own item, whose one link is that page. An
-/// ask, as the pointer `tracker://<key>/ask/<id>` or as its page `<TRACKER><key>/asks/<id>`, is
-/// the ask's item, `ref` the pointer, whose links are its page and its key's page, as the
-/// production program gives an ask. Each item's `updated_at` is `$updated`'s for its `ref`, or
-/// the moment the program runs.
+/// [`TRACKER`] with or without a fragment, is the key's own item, whose one link is that page; so
+/// is a page under it, such as a comment, as the production program reads an address with a path
+/// after the item's. An ask, as the pointer `tracker://<key>/ask/<id>` or as its page
+/// `<TRACKER><key>/asks/<id>`, is the ask's item, `ref` the pointer, whose links are its page and
+/// its key's page, as the production program gives an ask. Each item's `updated_at` is
+/// `$updated`'s for its `ref`, or the moment the program runs.
 const STUB_PROGRAM: &str = r##"
 def ref_of:
   sub("#.*$"; "")
   | if startswith($tracker) then .[($tracker | length):]
       | if test("^[A-Z]+-[0-9]+/asks/") then
           (capture("^(?<key>[A-Z]+-[0-9]+)/asks/(?<id>.+)$") | "tracker://\(.key)/ask/\(.id)")
+        elif test("^[A-Z]+-[0-9]+/") then capture("^(?<key>[A-Z]+-[0-9]+)/").key
         else . end
     else . end;
 def links_of:

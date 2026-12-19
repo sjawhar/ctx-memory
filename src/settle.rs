@@ -38,19 +38,20 @@
 //! modulo 24, so a day of slices covers each once.
 
 mod edit;
+mod judge;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use chrono::{DateTime, NaiveDate, SecondsFormat, Timelike as _, Utc};
+use chrono::{NaiveDate, Timelike as _, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::config::{MeetingSettle, SettleConfig, TreeConfig};
-use crate::context_source::{Cited, Item, Limits, Scope, MAX_SUBJECTS};
+use crate::context_source::{Item, Limits, Scope};
 use crate::extract_toml::EXTRACT_FILE;
 use crate::open::{is_listed, OpenKind};
 use crate::output::{self, printable, Outcome, Sink};
@@ -151,7 +152,7 @@ pub fn rules(config: &TreeConfig, tree_root: &Path) -> (Option<Rules>, Option<St
     let Some(table) = &config.settle else {
         return (None, None);
     };
-    if let Err(error) = not_items(table) {
+    if let Err(error) = judge::not_items(table) {
         return (None, Some(format!("{error:#}")));
     }
     let transcript_streams = if table.meeting.is_some() {
@@ -178,18 +179,6 @@ pub fn rules(config: &TreeConfig, tree_root: &Path) -> (Option<Rules>, Option<St
         }),
         None,
     )
-}
-
-/// `table`'s `not_items`, compiled.
-fn not_items(table: &SettleConfig) -> Result<Vec<regex::Regex>> {
-    table
-        .not_items
-        .iter()
-        .map(|pattern| {
-            regex::Regex::new(pattern)
-                .with_context(|| format!("[settle] not_items pattern {pattern:?}"))
-        })
-        .collect()
 }
 
 /// What one pass did, as `ctx settle` prints it.
@@ -283,7 +272,7 @@ pub fn run(
             rules: &rules,
             read_date: Utc::now().date_naive(),
             dry_run: arguments.dry_run,
-            not_items: not_items(&rules.table)?,
+            not_items: judge::not_items(&rules.table)?,
         };
         let slice = arguments.daily.then(|| {
             arguments
@@ -684,96 +673,13 @@ impl Pass<'_> {
             .client
             .context(Scope::Tracked(path.as_ref()), Limits::default())
             .map_err(|error| unreadable(format!("{error:#}")))?;
-        if let Some(why) = context.unavailable {
-            return Err(unreadable(format!(
-                "the context source is unavailable: {why}"
-            )));
-        }
-        if context.dropped > 0 {
-            return Err(unreadable(format!(
-                "the context source left out {} item(s)",
-                context.dropped
-            )));
-        }
-        if context.subjects_dropped > 0 {
-            return Err(unreadable(format!(
-                "the server left out {} subject(s) past one read's limits, so an item of the \
-                 record's may be among them",
-                context.subjects_dropped
-            )));
-        }
-        // The subjects that are links to a thing that is no item weigh nothing; the 30-subject
-        // cap is over every subject the read sent.
-        if context.subjects.len() >= MAX_SUBJECTS {
-            return Err(unreadable(format!(
-                "its context names {} subjects, as many as one read sends, so an item of the \
-                 record's may be left out",
-                context.subjects.len()
-            )));
-        }
-        let subjects: Vec<&String> = context
-            .subjects
-            .iter()
-            .filter(|subject| {
-                !self
-                    .not_items
-                    .iter()
-                    .any(|pattern| pattern.is_match(subject))
-            })
-            .collect();
-        if subjects.is_empty() {
-            return Err(Verdict::Left);
-        }
-        let mut items: Vec<&Item> = Vec::new();
-        for subject in subjects {
-            let Some(item) = context.items.iter().find(|item| names(item, subject)) else {
-                return Err(unreadable(format!("{subject} came back with no item")));
-            };
-            if !items.iter().any(|known| known.reference == item.reference) {
-                items.push(item);
-            }
-        }
-        if items
-            .iter()
-            .any(|item| self.rules.table.open.contains(&item.status))
-        {
-            return Err(Verdict::Left);
-        }
-        if let Some(item) = items.iter().find(|item| item.status == "unknown") {
-            return Err(unreadable(format!("{} is unknown", item.reference)));
-        }
-        let mut mapped = Vec::with_capacity(items.len());
-        for item in &items {
-            let Some(status) = rule.get(&item.status) else {
-                return Err(unreadable(format!(
-                    "{} is {}, which [settle] maps to no status for a {kind} and does not list \
-                     as open",
-                    item.reference, item.status
-                )));
-            };
-            mapped.push((*item, status));
-        }
-        let statuses: BTreeSet<&String> = mapped
-            .iter()
-            .map(|(_, status)| *status)
-            .filter(|status| status.as_str() != CLOSED)
-            .collect();
-        let status = match statuses.into_iter().collect::<Vec<_>>()[..] {
-            [] => CLOSED.to_owned(),
-            [status] => status.clone(),
-            _ => {
-                let each: Vec<String> = mapped
-                    .iter()
-                    .map(|(item, status)| format!("{} {} ({status})", item.reference, item.status))
-                    .collect();
-                return Err(unreadable(format!(
-                    "its items settle to more than one status: {}",
-                    each.join(", ")
-                )));
-            }
+        let rule = judge::Rule {
+            kind,
+            map: rule,
+            open: &self.rules.table.open,
+            not_items: &self.not_items,
         };
-        says_more_than_its_items(document, &items, context.newest_cited.as_ref())?;
-        Ok((status, items.into_iter().cloned().collect()))
+        judge::decide(&rule, document, &context)
     }
 
     /// Marks a meeting dated before `marker_day` that no stored notes or transcript shows was
@@ -857,66 +763,6 @@ impl Pass<'_> {
     }
 }
 
-/// Whether the context source answered `item` for `subject`: its reference is the subject, or
-/// one of its web addresses is, alone or with a fragment or query after it.
-fn names(item: &Item, subject: &str) -> bool {
-    item.reference == subject
-        || item.links.iter().any(|link| {
-            subject
-                .strip_prefix(link.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['#', '?']))
-        })
-}
-
-/// Leaves `document` open, with the reason, when it says more than its items do, which is what
-/// the ingest skill's rule says of a newer source. A record whose text already holds a
-/// [`CLOSED_BY_STATE`] line for one of `items` was closed by a pass and reopened since. One that
-/// cites a stored message written after an item's `updated_at`, `newest_cited` being the newest it
-/// cites, rests on a source newer than that item's state. Unreadable when an item gives no
-/// `updated_at` to weigh a cited message against, or one that is no RFC 3339 time.
-fn says_more_than_its_items(
-    document: &Doc,
-    items: &[&Item],
-    newest_cited: Option<&Cited>,
-) -> std::result::Result<(), Verdict> {
-    if let Some(item) = items.iter().find(|item| {
-        document
-            .raw
-            .contains(&format!("{CLOSED_BY_STATE} {} is ", item.reference))
-    }) {
-        return Err(Verdict::Kept(format!(
-            "it already holds a `{CLOSED_BY_STATE}` line for {}, so it was reopened after a \
-             pass closed it",
-            item.reference
-        )));
-    }
-    let Some(cited) = newest_cited else {
-        return Ok(());
-    };
-    let written = cited.ts.to_rfc3339_opts(SecondsFormat::Secs, true);
-    for item in items {
-        let updated_at = item.updated_at.as_deref().ok_or_else(|| {
-            unreadable(format!(
-                "{} gives no updated_at to weigh {}, written at {written}, against",
-                item.reference, cited.pointer
-            ))
-        })?;
-        let updated = DateTime::parse_from_rfc3339(updated_at).map_err(|_| {
-            unreadable(format!(
-                "{}'s updated_at is {updated_at}, which is no RFC 3339 time",
-                item.reference
-            ))
-        })?;
-        if cited.ts > updated {
-            return Err(Verdict::Kept(format!(
-                "it cites {}, written at {written}, after {} last changed at {updated_at}",
-                cited.pointer, item.reference
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Why the server refused a write, in one line.
 fn refusal(refused: &Refused) -> String {
     let findings: Vec<String> = refused
@@ -929,8 +775,7 @@ fn refusal(refused: &Refused) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{names, parse_slice, slice_of, Slice};
-    use crate::context_source::Item;
+    use super::{parse_slice, slice_of, Slice};
     use crate::thread::is_notes_title;
 
     /// One matcher for a meeting assistant's notes title, as the thread ingest's matches it, which
@@ -969,33 +814,5 @@ mod tests {
         assert!(parse_slice("-1").is_err());
         // The SHA-256 of `commitments/widget.md` starts with 0x31, 49, which is 1 modulo 24.
         assert_eq!(slice_of("commitments/widget.md"), 1);
-    }
-
-    /// An item answers a subject that is its reference or one of its web addresses, with a
-    /// fragment or query after it at most: another page under the address is another subject.
-    #[test]
-    fn an_item_answers_its_reference_and_its_addresses() {
-        let item = Item {
-            reference: "o/r#5".to_owned(),
-            title: "A fix".to_owned(),
-            status: "merged".to_owned(),
-            updated_at: None,
-            links: vec!["https://code.example/o/r/pull/5".to_owned()],
-        };
-        for subject in [
-            "o/r#5",
-            "https://code.example/o/r/pull/5",
-            "https://code.example/o/r/pull/5#discussion_r1",
-            "https://code.example/o/r/pull/5?tab=files",
-        ] {
-            assert!(names(&item, subject), "{subject}");
-        }
-        for subject in [
-            "o/r#50",
-            "https://code.example/o/r/pull/50",
-            "https://code.example/o/r/pull/5/files",
-        ] {
-            assert!(!names(&item, subject), "{subject}");
-        }
     }
 }

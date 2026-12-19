@@ -8,23 +8,18 @@ use super::{
     Extras, Proxy, ALL, SETTLE, TRACKER,
 };
 
-/// A link to a thing that is not an item, such as a comment, an artifact or a message on an
-/// issue, or a file, tree, commit, action run or a pull request's files, is no subject of a record
-/// when the table's `not_items` names its form: a record is judged on its other subjects, and one
-/// with none left is left alone, with no line. Control: the same record naming an item beside
-/// those links closes on that item.
+/// A link to a thing that has no state of its own, such as a file, a tree, a commit or an action
+/// run, is no subject of a record when the table's `not_items` names its form: a record is judged
+/// on its other subjects, and one with none left is left alone, with no line. Control: the same
+/// record naming an item beside those links closes on that item.
 #[test]
 fn a_link_to_a_thing_that_is_not_an_item_is_no_subject() -> Result<()> {
     let links = format!(
-        "{TRACKER}ACME-7/comments/1, {TRACKER}ACME-7/artifacts/plan, {TRACKER}ACME-7/messages/2, \
-         {TRACKER}acme/widgets/blob/main/README.md, {TRACKER}acme/widgets/tree/main, \
-         {TRACKER}acme/widgets/commit/0123abc, {TRACKER}acme/widgets/actions/runs/9 and \
-         {TRACKER}acme/widgets/pull/5/files"
+        "{TRACKER}acme/widgets/blob/main/README.md, {TRACKER}acme/widgets/tree/main, \
+         {TRACKER}acme/widgets/commit/0123abc and {TRACKER}acme/widgets/actions/runs/9"
     );
-    let table = format!(
-        "{SETTLE}not_items = ['^{TRACKER}[A-Z]+-[0-9]+/(comments|artifacts|messages)/', \
-         '^{TRACKER}[^/]+/[^/]+/(blob|tree|commit|actions)/', '^{TRACKER}[^/]+/[^/]+/pull/[0-9]+/files']\n"
-    );
+    let table =
+        format!("{SETTLE}not_items = ['^{TRACKER}[^/]+/[^/]+/(blob|tree|commit|actions)/']\n");
     let fixture = fixture(
         "settle-not-items",
         Some(&table),
@@ -38,7 +33,7 @@ fn a_link_to_a_thing_that_is_not_an_item_is_no_subject() -> Result<()> {
                 commitment("Ada Lovelace", &format!("{links} and ACME-8")),
             ),
         ],
-        &[("ACME-7", "merged"), ("ACME-8", "merged")],
+        &[("ACME-8", "merged")],
         &Extras::default(),
     )?;
     let before = fixture.text("commitments/only-links.md")?;
@@ -56,6 +51,53 @@ fn a_link_to_a_thing_that_is_not_an_item_is_no_subject() -> Result<()> {
     assert!(
         run.stdout
             .ends_with("settle: 1 closed, 0 unconfirmed, 1 left, 0 unreadable\n"),
+        "{}",
+        ran(&run)
+    );
+    Ok(())
+}
+
+/// A page under an item, such as a comment, an artifact or a message on an issue, names that item,
+/// as the context source answers it: a record that names an open item only through such a page
+/// stays open, with no line, and closes once that item is settled too.
+#[test]
+fn a_page_under_an_item_is_that_item() -> Result<()> {
+    let record = commitment(
+        "Ada Lovelace",
+        &format!("{TRACKER}ACME-7/comments/1, {TRACKER}ACME-7/messages/2 and ACME-8"),
+    );
+    let open = fixture(
+        "settle-page-open",
+        Some(SETTLE),
+        &[("commitments/via-comment.md", record.clone())],
+        &[("ACME-7", "open"), ("ACME-8", "merged")],
+        &Extras::default(),
+    )?;
+    let before = open.text("commitments/via-comment.md")?;
+    let run = open.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert_eq!(open.text("commitments/via-comment.md")?, before);
+    assert!(!run.stdout.contains("via-comment.md"), "{}", ran(&run));
+    assert!(
+        run.stdout
+            .ends_with("settle: 0 closed, 0 unconfirmed, 1 left, 0 unreadable\n"),
+        "{}",
+        ran(&run)
+    );
+
+    let settled = fixture(
+        "settle-page-settled",
+        Some(SETTLE),
+        &[("commitments/via-comment.md", record)],
+        &[("ACME-7", "merged"), ("ACME-8", "merged")],
+        &Extras::default(),
+    )?;
+    let run = settled.settle(&ALL)?;
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert!(
+        run.stdout
+            .contains("settle: closed commitments/via-comment.md: ACME-7 merged, ACME-8 merged\n"),
         "{}",
         ran(&run)
     );
