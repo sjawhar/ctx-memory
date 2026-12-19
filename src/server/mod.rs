@@ -627,7 +627,12 @@ fn clean_after_taint(shared: &Shared, repo: Option<&Repo>) -> Result<bool> {
 /// # Errors
 ///
 /// Returns an error when a listener cannot be bound or an HTTP server stops with one.
-pub fn serve(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Result<Outcome> {
+pub fn serve(
+    context: Context,
+    arguments: &ServeArgs,
+    sink: &mut Sink<'_>,
+    held: Option<std::fs::File>,
+) -> Result<Outcome> {
     std::panic::set_hook(Box::new(|info| {
         let location = info.location().map(ToString::to_string);
         eprintln!("{}", panic_line(info.payload_as_str(), location.as_deref()));
@@ -636,7 +641,7 @@ pub fn serve(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Re
         .enable_all()
         .build()
         .context("starting the server runtime")?;
-    runtime.block_on(run(context, arguments, sink))?;
+    runtime.block_on(run(context, arguments, sink, held))?;
     Ok(Outcome::Pass)
 }
 
@@ -651,7 +656,12 @@ fn panic_line(payload: Option<&str>, location: Option<&str>) -> String {
     one_line(&line)
 }
 
-async fn run(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Result<()> {
+async fn run(
+    context: Context,
+    arguments: &ServeArgs,
+    sink: &mut Sink<'_>,
+    held: Option<std::fs::File>,
+) -> Result<()> {
     if arguments.listen.is_none()
         && arguments.tailnet_listen.is_none()
         && arguments.local_listen.is_none()
@@ -677,6 +687,22 @@ async fn run(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Re
              and the write lease is what keeps one of them the only writer"
         );
     }
+    // Two copies on one clone would reset it under each other's writes, so `ctx` took the
+    // clone for this copy before it touched anything (`git::try_hold_clone`). Holding the file
+    // open here holds that lock for as long as this copy runs. On Cloud Run each copy has a
+    // filesystem of its own, so this is for a clone that persists.
+    //
+    // A copy that found its tree through the working directory or the user configuration,
+    // rather than `--memory`, reaches here with none: nothing had a root to take then. It
+    // takes the clone now, before the reset below. Taking it a second time in this process
+    // would refuse this very copy, so it is taken only when none was passed in.
+    let _serving = match held {
+        Some(held) => Some(held),
+        None => match Repo::open_optional(&context.tree.root)? {
+            Some(repo) => Some(repo.hold_as_the_owner("serve")?),
+            None => None,
+        },
+    };
     // A copy that stopped mid-write leaves files behind; the remote is the record.
     let credentials = context.config.credentials.clone();
     let context = reset_clone(context, &credentials)?;
@@ -869,9 +895,14 @@ async fn terminated() -> Result<()> {
 /// not have.
 ///
 /// A copy can stop mid-write and leave uncommitted files, a rebase git stopped part-way
-/// through, or a commit the remote does not have. In a clone made from `CTX_MEMORY_REMOTE`, as
-/// a container's is, none of that is anybody's work: the remote is the record, and a commit
-/// left behind is one whose caller was told the write failed. So all of it goes.
+/// through, a commit the remote does not have, or the lock file of a git it was killed in. In a
+/// clone made from `CTX_MEMORY_REMOTE`, as a container's is, none of that is anybody's work:
+/// the remote is the record, and a commit left behind is one whose caller was told the write
+/// failed. So all of it goes, the lock files first, since a lock left there would fail the
+/// reset that puts the clone back. A lock a git still holds is kept: this copy is the only
+/// `ctx serve` in the clone ([`Repo::hold_as_the_server`]) and nothing else of `ctx`'s is
+/// running, but a person's own git may be, and a killed copy's git outlives it, so only a lock
+/// old enough to be nobody's goes ([`Repo::remove_stale_locks`]).
 ///
 /// In a tree somebody keeps and works in, the same things are theirs. Resetting it once cost
 /// a person every uncommitted change in their checkout, and a commit they had not pushed would
@@ -895,6 +926,12 @@ fn reset_clone(context: Context, credentials: &crate::credentials::Config) -> Re
             );
         }
         return Ok(context);
+    }
+    for lock in repo.remove_stale_locks()? {
+        eprintln!(
+            "ctx serve: removed {}, a lock file a stopped git left in the clone",
+            lock.display()
+        );
     }
     if repo.wedged()?.is_none() && repo.uncommitted()?.is_empty() {
         return Ok(context);

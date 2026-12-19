@@ -855,6 +855,11 @@ impl Server {
             .ok_or_else(|| anyhow!("this server has no local listener"))
     }
 
+    /// The `ctx serve` process's id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Stops the server the way Cloud Run does, and waits for it to finish.
     pub fn terminate(&mut self) -> Result<()> {
         if self

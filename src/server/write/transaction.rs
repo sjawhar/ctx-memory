@@ -65,14 +65,14 @@ const PUSH_PAUSE: Duration = Duration::from_secs(2);
 /// The client gives up on a request after 120 seconds, and a write its caller gave up on runs
 /// on: a retry that landed after that would publish a record whose caller was told the request
 /// timed out. Each push, and the fetch after a failed one, may take up to
-/// `git::NETWORK_TIMEOUT` (25 s), and the lease check before each push reads Cloud Storage, so
-/// a retry is not bounded by its own count. Instead a push is made again only when the request
-/// has been in the server less than this, the identification of its caller and its waits for
-/// the index and the tree included, checked right before the push, after the pause and the
-/// lease check. A retry's push and its fetch then end within 30 + 25 + 25 = 80 seconds of the
-/// request reaching the server, inside the client's 120. A remote that fails fast, as the one
-/// that refused with `(failure)` did, is retried; a write that got there slowly is deferred to
-/// the client at once.
+/// `git::NETWORK_TIMEOUT` (25 s) and then a second while git is asked to stop, and the lease
+/// check before each push reads Cloud Storage, so a retry is not bounded by its own count.
+/// Instead a push is made again only when the request has been in the server less than this,
+/// the identification of its caller and its waits for the index and the tree included, checked
+/// right before the push, after the pause and the lease check. A retry's push and its fetch
+/// then end within 30 + 26 + 26 = 82 seconds of the request reaching the server, inside the
+/// client's 120. A remote that fails fast, as the one that refused with `(failure)` did, is
+/// retried; a write that got there slowly is deferred to the client at once.
 const RETRY_DEADLINE: Duration = Duration::from_secs(30);
 
 /// What one write may still spend on pushes made again: when its request reached the
@@ -164,7 +164,9 @@ pub(super) fn apply(
             tree.replace(Context::open(&root)?);
         }
     }
-    // Nothing has been written yet, so a failed pull needs no undoing.
+    // Nothing has been written yet, so a failed pull needs no undoing: a fetch stopped at its
+    // limit is asked to stop first and removes its locks, and the fast-forward after it is never
+    // stopped part way (`Repo::pull_ff_only`).
     repo.pull_ff_only()?;
     // Where the clone stands before this write touches it. Every way out of `attempt` that is
     // not a published commit comes back here, which removes exactly what this write added.
@@ -553,9 +555,9 @@ fn attempt(
         let guard = |tree: &mut Context| stale_upstream(repo, tree, root, before, &upstream, edits);
         if let Err(error) = repo.pull_rebase(&author) {
             if !repo.rebase_in_progress() {
-                // No rebase started: the pull never reached the remote, or failed before it
-                // replayed anything. That is the server's trouble, not a race the caller lost,
-                // and `apply` puts the clone back.
+                // No rebase started: the fetch never reached the remote, or the rebase failed
+                // before it replayed anything. That is the server's trouble, not a race the
+                // caller lost, and `apply` puts the clone back.
                 return Err(ApplyError::Server(
                     error.context("rebasing the write onto the newer main"),
                 ));
@@ -565,10 +567,19 @@ fn attempt(
             if let Some(stale) = guard(tree)? {
                 return Ok(stale);
             }
-            // A record a person edited on GitHub and this write touch the same lines. git
-            // stopped part-way through the rebase and is waiting for a person, which no
-            // caller of this server can be: the clone goes back to where this write found
-            // it, and the caller is told it lost the race rather than that the server broke.
+            // git stopped part-way through the rebase. When it names files it could not join,
+            // a record a person edited on GitHub and this write touch the same lines, and git
+            // is waiting for a person, which no caller of this server can be: the clone goes
+            // back to where this write found it, and the caller is told it lost the race. A
+            // rebase that stopped with no such file stopped for another reason, such as a
+            // repository git cannot write to, which is the server's trouble. No time limit stops
+            // a rebase part-way (`Repo::pull_rebase`), so neither is ever a slow disk's.
+            let unmerged = repo.unmerged().map_err(ApplyError::Server)?;
+            if unmerged.is_empty() {
+                return Err(ApplyError::Server(error.context(
+                    "rebasing the write onto the newer main stopped with no conflicting file",
+                )));
+            }
             let why = format!(
                 "the write was rebased onto a newer main and conflicted ({why}): {error:#}"
             );
