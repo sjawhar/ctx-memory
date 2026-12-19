@@ -6,12 +6,14 @@ use serde_json::Value;
 use crate::api::client;
 use crate::api::google::{self, Google, Text};
 
-/// The file fields every listing asks for. `description`, `permissions(emailAddress)`,
+/// The file fields every listing asks for. `size` tells a text file longer than
+/// `max_export_bytes` before any of it is downloaded, and `capabilities(canDownload)` a text file
+/// Drive would not let the caller download. `description`, `permissions(emailAddress)`,
 /// `sharingUser` and `driveId` are asked for the content net alone, and the record stores none
 /// of them, nor `lastModifyingUser`'s address.
-const FILE_FIELDS: &str = "files(id,name,mimeType,modifiedTime,webViewLink,owners(displayName,emailAddress),lastModifyingUser(displayName,emailAddress),sharingUser(displayName,emailAddress),parents,driveId,description,permissions(emailAddress)),nextPageToken";
+const FILE_FIELDS: &str = "files(id,name,mimeType,size,capabilities(canDownload),modifiedTime,webViewLink,owners(displayName,emailAddress),lastModifyingUser(displayName,emailAddress),sharingUser(displayName,emailAddress),parents,driveId,description,permissions(emailAddress)),nextPageToken";
 /// The change fields the changes feed asks for.
-const CHANGE_FIELDS: &str = "changes(removed,fileId,file(id,name,mimeType,modifiedTime,trashed,webViewLink,owners(displayName,emailAddress),lastModifyingUser(displayName,emailAddress),sharingUser(displayName,emailAddress),parents,driveId,description,permissions(emailAddress))),nextPageToken,newStartPageToken";
+const CHANGE_FIELDS: &str = "changes(removed,fileId,file(id,name,mimeType,size,capabilities(canDownload),modifiedTime,trashed,webViewLink,owners(displayName,emailAddress),lastModifyingUser(displayName,emailAddress),sharingUser(displayName,emailAddress),parents,driveId,description,permissions(emailAddress))),nextPageToken,newStartPageToken";
 
 /// One page of the changes feed: the files it carries and the token that follows it.
 #[derive(Clone, Debug, Default)]
@@ -59,8 +61,10 @@ pub(super) trait DriveApi {
     fn start_page_token(&self, corpus: Corpus<'_>) -> Result<String>;
     fn changes(&self, corpus: Corpus<'_>, page_token: &str) -> Result<Option<Changes>>;
     fn files(&self, corpus: Corpus<'_>, query: &str) -> Result<Vec<Value>>;
-    /// The text export of one file, or Drive's refusal to make it.
+    /// The text export of one Google document, or Drive's refusal to make it.
     fn export(&self, id: &str, mime: &str, limit: usize) -> Result<Text>;
+    /// The content of one uploaded file, read up to `limit` bytes, or Drive's refusal to give it.
+    fn download(&self, id: &str, limit: usize) -> Result<Text>;
     /// The permissions on the file, or the shared drive, `id` names: what a listing leaves out
     /// for a shared-drive file or one the caller may only view, or Drive's refusal to list them.
     fn permissions(&self, id: &str) -> Result<Permissions>;
@@ -169,6 +173,17 @@ impl DriveApi for GoogleDriveApi {
         )
     }
 
+    fn download(&self, id: &str, limit: usize) -> Result<Text> {
+        self.google.get_text(
+            &format!("drive/v3/files/{}", client::percent_encode(id)),
+            &[
+                ("alt", "media".to_owned()),
+                ("supportsAllDrives", "true".to_owned()),
+            ],
+            limit,
+        )
+    }
+
     fn permissions(&self, id: &str) -> Result<Permissions> {
         let listed = self.google.paginate_unless_refused(
             &format!("drive/v3/files/{}/permissions", client::percent_encode(id)),
@@ -205,6 +220,18 @@ mod tests {
                 ",driveId,",
                 ",description,permissions(emailAddress))",
             ] {
+                assert!(fields.contains(wanted), "{wanted}: {fields}");
+            }
+        }
+    }
+
+    /// Both listings ask Drive for each file's size, which tells a text file longer than
+    /// `max_export_bytes` before any of it is downloaded, and whether the caller may download
+    /// it, which tells a download Drive would refuse before it is asked for.
+    #[test]
+    fn both_listings_ask_for_each_files_size_and_whether_it_may_be_downloaded() {
+        for fields in [FILE_FIELDS, CHANGE_FIELDS] {
+            for wanted in [",size,", ",capabilities(canDownload),"] {
                 assert!(fields.contains(wanted), "{wanted}: {fields}");
             }
         }

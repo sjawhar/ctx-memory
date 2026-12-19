@@ -40,26 +40,39 @@ const RETRY_FIRST_PAUSE: Duration = Duration::from_secs(1);
 const RETRY_MAX_PAUSE: Duration = Duration::from_secs(60);
 /// A page request asks for this many items.
 const PAGE_SIZE: u32 = 100;
-/// The refusals of a text export that are about the file itself, as Drive names them: the
-/// owner turned off download (`cannotExportFile`), the export would pass Drive's 10 MB limit
-/// (`exportSizeLimitExceeded`), the file is of a kind Drive does not export (`fileNotExportable`),
+/// The refusals of a text export or download that are about the file itself, as Drive names
+/// them: the owner turned off download (`cannotExportFile`), the export would pass Drive's 10 MB
+/// limit (`exportSizeLimitExceeded`), the file is of a kind Drive does not export
+/// (`fileNotExportable`), the owner, a shared drive's rule or a data loss prevention rule turned
+/// off its download, or it is one of Meet's own chat files (`cannotDownloadFile`), Drive flags
+/// the file as malware or spam, which only its owner may download (`cannotDownloadAbusiveFile`),
 /// the user may not read this file (`insufficientFilePermissions`), or the file is gone
-/// (`notFound`). Every other refusal — a spent daily limit (`dailyLimitExceeded`), a token
-/// without the Drive scope (`insufficientPermissions`), an export format the request chose badly
-/// (`badRequest`), a `403` from a proxy with no reason at all — is about the caller, and the
-/// file's text is still there for a later run.
+/// (`notFound`). Every other refusal — a spent daily limit (`dailyLimitExceeded`), a download
+/// quota spent for the day (`downloadQuotaExceeded`), a token without the Drive scope
+/// (`insufficientPermissions`), an export format the request chose badly (`badRequest`), a `403`
+/// from a proxy with no reason at all — is about the caller or passes, and the file's text is
+/// still there for a later run.
 ///
 /// Drive documents `fileNotExportable`, `insufficientFilePermissions`, `notFound` and the
 /// caller's reasons at <https://developers.google.com/workspace/drive/api/guides/handle-errors>.
 /// `exportSizeLimitExceeded` is not on that page; Google's issue tracker shows Drive answering
-/// it (<https://issuetracker.google.com/issues/36761333>). Drive has answered
-/// `fileNotExportable` live for a plain-text file and a folder, and `notFound` for an unknown
-/// id. No reply with `cannotExportFile` has been seen, because no Drive checked so far held a
-/// document with download turned off.
-const FILE_REFUSALS: [(u16, &str); 5] = [
+/// it (<https://issuetracker.google.com/issues/36761333>). Drive answers `cannotDownloadFile`
+/// ("This file cannot be downloaded by the user.") to a download its owner turned off
+/// (<https://stackoverflow.com/questions/59966159>) and to a Meet chat file
+/// (<https://forum.rclone.org/t/google-drive-error-403-this-file-cannot-be-downloaded-by-the-user-cannotdownloadfile/52280>).
+/// Drive's download guide says a file it flags as abusive downloads only for its owner, with
+/// `acknowledgeAbuse` (<https://developers.google.com/workspace/drive/api/guides/manage-downloads>);
+/// rclone's Drive backend names the reason Drive then answers, `cannotDownloadAbusiveFile`.
+/// Drive has answered `fileNotExportable` live for a plain-text file and a folder, and `notFound`
+/// for an unknown id. No reply with `cannotExportFile`, `cannotDownloadFile` or
+/// `cannotDownloadAbusiveFile` has been seen here, because no Drive checked so far held such a
+/// file.
+const FILE_REFUSALS: [(u16, &str); 7] = [
     (403, "cannotExportFile"),
     (403, "exportSizeLimitExceeded"),
     (403, "fileNotExportable"),
+    (403, "cannotDownloadFile"),
+    (403, "cannotDownloadAbusiveFile"),
     (403, "insufficientFilePermissions"),
     (404, "notFound"),
 ];
@@ -229,12 +242,12 @@ impl Google {
         })
     }
 
-    /// Exports `path` as text, reading at most `limit` bytes of it, and at most 64 KiB of an
-    /// error reply.
+    /// Reads `path` as text, an export or a download, reading at most `limit` bytes of it, and at
+    /// most 64 KiB of an error reply.
     ///
     /// A reply Google asks a client to back off from is sent again, as [`Self::reply`] does. A
     /// refusal whose reason is the file itself comes back as [`Text::Refused`], so the caller can
-    /// tell a file Google will not export from a failed call.
+    /// tell a file Google will not give from a failed call.
     ///
     /// # Errors
     ///
@@ -249,7 +262,7 @@ impl Google {
             || {
                 let (status, _headers, bytes, truncated) =
                     client::get_bytes(&url, &self.token, query, limit, ERROR_REPLY_BYTES)
-                        .with_context(|| format!("exporting Google {path}"))?;
+                        .with_context(|| format!("reading Google {path}"))?;
                 if status.is_success() {
                     body = Some((bytes, truncated));
                     return Ok((status.as_u16(), Value::Null));
@@ -266,9 +279,9 @@ impl Google {
 /// error replies are a few hundred bytes of JSON.
 const ERROR_REPLY_BYTES: usize = 64 * 1024;
 
-/// Reads the final reply of a text export: the body of a success, or the refusal of a client
-/// error whose reason is the file itself. Any other reply is an error, so the stream that asked
-/// ends with it and its cursor stays where it was.
+/// Reads the final reply of a text export or download: the body of a success, as [`decoded`]
+/// reads it, or the refusal of a client error whose reason is the file itself. Any other reply is
+/// an error, so the stream that asked ends with it and its cursor stays where it was.
 fn text_reply(
     path: &str,
     status: u16,
@@ -279,7 +292,7 @@ fn text_reply(
         let (bytes, truncated) =
             body.ok_or_else(|| anyhow!("Google {path} returned {status} without a body"))?;
         return Ok(Text::Body {
-            text: String::from_utf8_lossy(&bytes).into_owned(),
+            text: decoded(&bytes),
             truncated,
         });
     }
@@ -287,6 +300,32 @@ fn text_reply(
         return Ok(Text::Refused { status, message });
     }
     bail!("Google {path} returned {status}: {}", error_message(error))
+}
+
+/// The text of a body: UTF-16 when it begins with a UTF-16 byte-order mark, which the text does
+/// not keep, as a text file a recorder or a Windows program saves can be; UTF-8 otherwise, as
+/// Drive's exports are. Each unit that is neither, and a trailing odd byte of UTF-16, reads as
+/// U+FFFD.
+fn decoded(bytes: &[u8]) -> String {
+    if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        utf16(body, u16::from_le_bytes)
+    } else if let Some(body) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        utf16(body, u16::from_be_bytes)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+/// `body` as UTF-16, each unit read from its two bytes by `unit`.
+fn utf16(body: &[u8], unit: fn([u8; 2]) -> u16) -> String {
+    let (pairs, odd) = body.as_chunks::<2>();
+    let mut text: String = char::decode_utf16(pairs.iter().map(|pair| unit(*pair)))
+        .map(|decoded| decoded.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect();
+    if !odd.is_empty() {
+        text.push(char::REPLACEMENT_CHARACTER);
+    }
+    text
 }
 
 /// The refusal `status` and `body` are, when one of `refusals` names that status and the body's
@@ -921,6 +960,40 @@ mod tests {
         Ok(())
     }
 
+    /// Drive's answers to a download it will not give for a reason that is the file itself, so a
+    /// later run gets the same answer: a file whose owner, a shared drive's rule or a data loss
+    /// prevention rule turned off download, and Meet's own text files of a meeting's chat
+    /// (`cannotDownloadFile`); and a file Drive flags as malware or spam, which only its owner may
+    /// download, with `acknowledgeAbuse` (`cannotDownloadAbusiveFile`).
+    #[test]
+    fn a_download_drive_will_not_give_for_this_file_is_a_refusal() -> Result<()> {
+        for (reason, message) in [
+            (
+                "cannotDownloadFile",
+                "This file cannot be downloaded by the user.",
+            ),
+            (
+                "cannotDownloadAbusiveFile",
+                "This file has been identified as malware or spam and cannot be downloaded.",
+            ),
+        ] {
+            assert_eq!(
+                text_reply(
+                    "drive/v3/files/a",
+                    403,
+                    &drive_error(403, reason, message),
+                    None
+                )?,
+                Text::Refused {
+                    status: 403,
+                    message: message.to_owned()
+                },
+                "{reason}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn an_export_refused_for_a_reason_that_is_not_the_file_is_an_error() {
         // Each of these says nothing about the file: storing it as its name would move the
@@ -941,6 +1014,15 @@ mod tests {
             (
                 403,
                 drive_error(403, "userRateLimitExceeded", "User Rate Limit Exceeded"),
+            ),
+            // A download quota Drive counts over a day: spent now, so a later run downloads it.
+            (
+                403,
+                drive_error(
+                    403,
+                    "downloadQuotaExceeded",
+                    "The download quota for this file has been exceeded.",
+                ),
             ),
             (
                 403,
@@ -990,6 +1072,39 @@ mod tests {
                 truncated: true
             }
         );
+        Ok(())
+    }
+
+    /// A body that begins with a UTF-16 byte-order mark is UTF-16, as a text file a recorder or a
+    /// Windows program saves can be, and the text does not keep the mark; read as UTF-8, each of
+    /// its characters would come with a NUL. A trailing odd byte reads as U+FFFD. Control: a body
+    /// with no such mark is UTF-8, its own byte-order mark kept as before.
+    #[test]
+    fn a_body_marked_as_utf16_is_read_as_utf16() -> Result<()> {
+        let text = "Ada: ship it in März.";
+        let be: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for (body, read) in [
+            ([&[0xFE, 0xFF][..], &be].concat(), text.to_owned()),
+            ([&[0xFF, 0xFE][..], &le].concat(), text.to_owned()),
+            (
+                [&[0xFE, 0xFF][..], &be, &[0x00]].concat(),
+                format!("{text}\u{FFFD}"),
+            ),
+            (
+                [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat(),
+                format!("\u{FEFF}{text}"),
+            ),
+            (text.as_bytes().to_vec(), text.to_owned()),
+        ] {
+            assert_eq!(
+                text_reply("drive/v3/files/a", 200, &Value::Null, Some((body, false)))?,
+                Text::Body {
+                    text: read,
+                    truncated: false
+                }
+            );
+        }
         Ok(())
     }
 }

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use crate::fixtures::{
     fetch_from, fetch_request, remove_scratch, run_conformance, scratch, source_spec, timestamp,
 };
-use crate::support::fake_google::{clear_google_environment, FakeGoogle};
+use crate::support::fake_google::{clear_google_environment, FakeGoogle, Route};
 
 #[test]
 fn drive_first_fetch_takes_a_start_page_token_and_exports_text() -> Result<()> {
@@ -945,6 +945,297 @@ fn a_configured_shared_drive_is_listed_then_followed_with_its_own_http_cursor() 
             .any(|request| request.contains("/changes/startPageToken")
                 || request.contains("/drive/v3/files?")),
         "{requests:?}"
+    );
+    Ok(())
+}
+
+/// A plain-text file a meeting recorder uploads, and one Drive names longer than the cap.
+const TEXT_FILE: &str = "1WeeklySyncOriginalTextExampl";
+const LONG_TEXT_FILE: &str = "1LongSyncOriginalTextExample";
+
+/// What a `ctx fetch` of one Drive source, then a `ctx --json resolve` on its data, gave.
+struct FetchedThenResolved {
+    fetched: std::process::Output,
+    resolved: std::process::Output,
+    /// Every request the fake Google API answered, as `GET /path?query`.
+    requests: Vec<String>,
+}
+
+/// Runs a text-mode `ctx fetch` of one Drive source, with `meet = false` and `settings`, against
+/// `routes`, for the window that ends at 2026-10-25T18:00:00Z, then `ctx --json resolve` of
+/// `pointers` on the data the fetch wrote.
+fn fetch_then_resolve(
+    label: &str,
+    routes: Vec<Route>,
+    settings: &str,
+    pointers: &[&str],
+) -> Result<FetchedThenResolved> {
+    let root = scratch(label)?;
+    let tree = root.join("tree");
+    std::fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
+    std::fs::write(
+        tree.join("ctx.toml"),
+        format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"drive\"\nkind = \"drive\"\nmeet = false\n{settings}"),
+    )?;
+    let server = FakeGoogle::start_answering(routes)?;
+    let ctx = |arguments: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ctx"))
+            .arg("--memory")
+            .arg(&tree)
+            .args(arguments)
+            .env("CTX_STATE_DIR", root.join("state"))
+            .env("CTX_DATA_DIR", root.join("data"))
+            .env("CTX_GOOGLE_API_BASE", server.base())
+            .env("CTX_CREDENTIAL_GOOGLE", "ya29.drive-test")
+            .output()
+    };
+    let fetched = ctx(&["fetch", "--window-end", "2026-10-25T18:00:00Z"]);
+    let resolved = ctx(&[&["--json", "resolve"], pointers].concat());
+    let requests = server.requests();
+    remove_scratch(&root)?;
+    Ok(FetchedThenResolved {
+        fetched: fetched.context("running the Drive fetch")?,
+        resolved: resolved.context("running the resolve")?,
+        requests: requests?,
+    })
+}
+
+/// A plain-text file the listing names is downloaded (`alt=media`) and stored as its text, so
+/// `ctx resolve` answers that text. A text file Drive names longer than `max_export_bytes` is not
+/// downloaded: it is stored by name and type, and the fetch's log carries one warning line that
+/// names it. Neither is exported.
+#[test]
+fn a_text_file_is_downloaded_stored_and_resolved() -> Result<()> {
+    let transcript = "Ada: we ship in March.\nGrace: agreed, March it is.";
+    let uploaded = |id: &str, name: &str, size: usize| {
+        json!({
+            "id": id,
+            "name": name,
+            "mimeType": "text/plain",
+            "modifiedTime": "2026-10-25T17:00:00Z",
+            "size": size.to_string()
+        })
+    };
+    let routes = vec![
+        (
+            "/drive/v3/changes/startPageToken",
+            200,
+            json!({"startPageToken": "token-1"}).to_string(),
+        ),
+        (
+            "/drive/v3/files/1WeeklySyncOriginalTextExampl?alt=media",
+            200,
+            transcript.to_owned(),
+        ),
+        (
+            "/drive/v3/files?",
+            200,
+            json!({"files": [
+                uploaded(TEXT_FILE, "Weekly sync 2026-10-25_original.txt", transcript.len()),
+                uploaded(LONG_TEXT_FILE, "Long sync 2026-10-25_original.txt", 65),
+            ]})
+            .to_string(),
+        ),
+    ];
+    let text_pointer = format!("drive:{TEXT_FILE}");
+    let long_pointer = format!("drive:{LONG_TEXT_FILE}");
+    let FetchedThenResolved {
+        fetched,
+        resolved,
+        requests,
+    } = fetch_then_resolve(
+        "drive-text-file",
+        routes,
+        "max_export_bytes = 64\n",
+        &[&text_pointer, &long_pointer],
+    )?;
+
+    let log = String::from_utf8(fetched.stdout)?;
+    assert!(
+        fetched.status.success(),
+        "{log}{}",
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    let downloads: Vec<&String> = requests
+        .iter()
+        .filter(|request| request.contains("alt=media"))
+        .collect();
+    assert_eq!(downloads.len(), 1, "{requests:?}");
+    assert!(
+        downloads
+            .iter()
+            .all(|request| request
+                .starts_with(&format!("GET /drive/v3/files/{TEXT_FILE}?alt=media"))),
+        "{requests:?}"
+    );
+    assert!(
+        !requests.iter().any(|request| request.contains("/export")),
+        "{requests:?}"
+    );
+    let warned: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains(&long_pointer))
+        .collect();
+    let [line] = warned.as_slice() else {
+        anyhow::bail!("want one log line naming {long_pointer}: {log}");
+    };
+    assert!(line.starts_with("warning: "), "{line}");
+    for named in ["Long sync 2026-10-25_original.txt", "65", "64 bytes"] {
+        assert!(line.contains(named), "{named}: {line}");
+    }
+    assert!(!log.contains(&text_pointer), "{log}");
+
+    assert!(
+        resolved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    let answer: Value = serde_json::from_slice(&resolved.stdout)?;
+    let text_of = |index: usize| {
+        answer
+            .pointer(&format!("/data/results/{index}/text"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    assert!(
+        text_of(0).is_some_and(|text| text.contains(transcript)),
+        "{answer}"
+    );
+    assert!(
+        text_of(1)
+            .is_some_and(|text| text.contains("Long sync 2026-10-25_original.txt (text/plain)")),
+        "{answer}"
+    );
+    Ok(())
+}
+
+/// The routes of [`a_text_file_drive_will_not_download_moves_the_cursor_on_every_run`]: a
+/// listing, then a changes feed, that name a text file Drive refuses to download with `403
+/// cannotDownloadFile`, beside a Google document.
+fn cannot_download_routes() -> Vec<Route> {
+    let refusal = json!({"error": {
+        "code": 403,
+        "errors": [{"domain": "global", "reason": "cannotDownloadFile",
+            "message": "This file cannot be downloaded by the user."}],
+        "message": "This file cannot be downloaded by the user."
+    }})
+    .to_string();
+    let chat = |modified: &str| {
+        json!({
+            "id": TEXT_FILE,
+            "name": "Weekly sync - Chat",
+            "mimeType": "text/plain",
+            "modifiedTime": modified,
+            "size": "64"
+        })
+    };
+    vec![
+        (
+            "/drive/v3/changes/startPageToken",
+            200,
+            json!({"startPageToken": "token-1"}).to_string(),
+        ),
+        (
+            "/drive/v3/changes?pageToken=token-1&",
+            200,
+            json!({
+                "changes": [
+                    {"fileId": TEXT_FILE, "file": chat("2026-10-25T18:30:00Z")},
+                    {"fileId": "1QuarterlyPlanExample0000000",
+                     "file": google_document_at("1QuarterlyPlanExample0000000", "Quarterly plan", "2026-10-25T18:30:00Z")}
+                ],
+                "newStartPageToken": "token-2"
+            })
+            .to_string(),
+        ),
+        (
+            "/drive/v3/files/1WeeklySyncOriginalTextExampl?alt=media",
+            403,
+            refusal,
+        ),
+        (
+            "/drive/v3/files/1QuarterlyPlanExample0000000/export",
+            200,
+            json!("The plan is to ship in March.").to_string(),
+        ),
+        (
+            "/drive/v3/files?",
+            200,
+            json!({"files": [
+                chat("2026-10-25T17:00:00Z"),
+                google_document("1QuarterlyPlanExample0000000", "Quarterly plan"),
+            ]})
+            .to_string(),
+        ),
+    ]
+}
+
+/// A text file Drive will not let the caller download, `403 cannotDownloadFile` (its owner, a
+/// shared drive's rule or a data loss prevention rule turned download off, or it is one of Meet's
+/// chat files), is stored by name and type with a warning, and the stream's cursor moves past it:
+/// on the first fetch, which lists it, and on the next, whose changes feed names it again beside
+/// a Google document.
+#[test]
+fn a_text_file_drive_will_not_download_moves_the_cursor_on_every_run() -> Result<()> {
+    let routes = cannot_download_routes();
+    let root = scratch("drive-text-cannot-download")?;
+    let tree = root.join("tree");
+    std::fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
+    std::fs::write(
+        tree.join("ctx.toml"),
+        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"drive\"\nkind = \"drive\"\nmeet = false\n",
+    )?;
+    let server = FakeGoogle::start_answering(routes)?;
+    let ctx = |arguments: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ctx"))
+            .arg("--memory")
+            .arg(&tree)
+            .args(arguments)
+            .env("CTX_STATE_DIR", root.join("state"))
+            .env("CTX_DATA_DIR", root.join("data"))
+            .env("CTX_GOOGLE_API_BASE", server.base())
+            .env("CTX_CREDENTIAL_GOOGLE", "ya29.drive-test")
+            .output()
+    };
+    let first = ctx(&["fetch", "--window-end", "2026-10-25T18:00:00Z"]);
+    let second = ctx(&["fetch", "--window-end", "2026-10-25T19:00:00Z"]);
+    let resolved = ctx(&["--json", "resolve", &format!("drive:{TEXT_FILE}")]);
+    remove_scratch(&root)?;
+
+    for (run, fetched, cursor) in [
+        ("first", first?, "token-1@2026-10-25T18:00:00Z"),
+        ("second", second?, "token-2@2026-10-25T19:00:00Z"),
+    ] {
+        let log = String::from_utf8(fetched.stdout)?;
+        assert!(
+            fetched.status.success(),
+            "{run}: {log}{}",
+            String::from_utf8_lossy(&fetched.stderr)
+        );
+        assert!(
+            log.contains(&format!("advanced drive drive {cursor}")),
+            "{run}: {log}"
+        );
+        let warned: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains(&format!("drive:{TEXT_FILE}")))
+            .collect();
+        let [line] = warned.as_slice() else {
+            anyhow::bail!("{run}: want one log line naming the file: {log}");
+        };
+        assert!(
+            line.contains("could not be downloaded (Drive answered 403)"),
+            "{run}: {line}"
+        );
+    }
+    let resolved = resolved?;
+    let answer: Value = serde_json::from_slice(&resolved.stdout)?;
+    assert!(
+        answer
+            .pointer("/data/results/0/text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains("Weekly sync - Chat (text/plain)")),
+        "{answer}"
     );
     Ok(())
 }

@@ -121,12 +121,14 @@ impl Collected {
     /// Reads `file` into a record of `stream` and keeps it, with the warnings reading it raised,
     /// unless the content net (`config.net`) withholds it: then neither is kept, so the window
     /// holds nothing of the file, not even a warning naming it, and the drop is logged by its
-    /// pointer ([`content_net::withheld`]). Before anything is exported, a file is withheld when
-    /// its metadata (its name, its description or any other field the listing gives) names a key
-    /// or term, or an excluded address takes part in it ([`Collected::address_hit`]); after, when
-    /// its export, read up to Drive's own export limit though the record keeps
-    /// `max_export_bytes` of it, or its record names one. A file that is not a Google document,
-    /// or whose export Drive refuses, is stored as its metadata alone, which the net checks.
+    /// pointer ([`content_net::withheld`]). Before anything is exported or downloaded, a file is
+    /// withheld when its metadata (its name, its description or any other field the listing
+    /// gives) names a key or term, or an excluded address takes part in it
+    /// ([`Collected::address_hit`]); after, when its export, read up to Drive's own export limit
+    /// though the record keeps `max_export_bytes` of it, its downloaded text, or its record names
+    /// one. A file that is neither a Google document nor a text file of at most
+    /// `max_export_bytes`, or whose export or download Drive refuses, is stored as its metadata
+    /// alone, which the net checks.
     fn read<C: DriveApi + ?Sized>(
         &mut self,
         file: &Value,

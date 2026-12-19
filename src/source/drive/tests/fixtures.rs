@@ -31,12 +31,16 @@ pub(super) struct FakeDriveApi {
     /// Shared drive id and query substring to the files that drive's corpus answers with.
     pub(super) drive_files: Vec<(String, String, Vec<Value>)>,
     pub(super) exports: BTreeMap<String, (String, bool)>,
-    /// Files Drive will not export, with the status it answers.
+    /// The bytes a download of each uploaded file answers with, and whether the file was longer
+    /// than the limit asked.
+    pub(super) downloads: BTreeMap<String, (String, bool)>,
+    /// Files Drive will not export or download, with the status it answers.
     pub(super) refused: BTreeMap<String, u16>,
-    /// Files whose export fails, with the error the client returns: a refusal that is not
-    /// about the file, which `google::text_reply` turns into an error.
+    /// Files whose export or download fails, with the error the client returns: a refusal that is
+    /// not about the file, which `google::text_reply` turns into an error.
     pub(super) failed: BTreeMap<String, String>,
     pub(super) export_limits: RefCell<Vec<usize>>,
+    pub(super) download_limits: RefCell<Vec<usize>>,
     /// The addresses holding a permission on each file or shared drive, by id.
     pub(super) permission_lists: BTreeMap<String, Vec<String>>,
     /// Files or shared drives whose permissions Drive refuses to list.
@@ -109,6 +113,25 @@ impl DriveApi for FakeDriveApi {
             .ok_or_else(|| anyhow!("missing fake Drive export {id}"))
     }
 
+    fn download(&self, id: &str, limit: usize) -> Result<Text> {
+        self.calls.borrow_mut().push(format!("download {id}"));
+        self.download_limits.borrow_mut().push(limit);
+        if let Some(error) = self.failed.get(id) {
+            return Err(anyhow!("{error}"));
+        }
+        if let Some(status) = self.refused.get(id) {
+            return Ok(Text::Refused {
+                status: *status,
+                message: "refused by the fake".to_owned(),
+            });
+        }
+        self.downloads
+            .get(id)
+            .cloned()
+            .map(|(text, truncated)| Text::Body { text, truncated })
+            .ok_or_else(|| anyhow!("missing fake Drive download {id}"))
+    }
+
     fn permissions(&self, id: &str) -> Result<Permissions> {
         self.calls.borrow_mut().push(format!("permissions {id}"));
         if self.permission_refusals.contains(id) {
@@ -144,6 +167,24 @@ pub(super) fn document_at(id: &str, name: &str, modified: &str) -> Value {
         "webViewLink": format!("https://docs.google.com/document/d/{id}"),
         "lastModifyingUser": {"displayName": "Ada Lovelace"}
     })
+}
+
+/// A file uploaded to Drive, not a Google document: of `mime`, and `size` bytes when Drive names
+/// its size.
+pub(super) fn uploaded(id: &str, name: &str, mime: &str, size: Option<usize>) -> Value {
+    let mut file = json!({
+        "id": id,
+        "name": name,
+        "mimeType": mime,
+        "modifiedTime": "2026-10-25T17:00:00Z",
+        "webViewLink": format!("https://drive.google.com/file/d/{id}/view"),
+        "lastModifyingUser": {"displayName": "Ada Lovelace"}
+    });
+    if let (Some(size), Some(fields)) = (size, file.as_object_mut()) {
+        // Drive gives a file's size as a decimal string.
+        fields.insert("size".to_owned(), json!(size.to_string()));
+    }
+    file
 }
 
 pub(super) fn request(config: Value, cursor: Option<(&str, &str)>) -> Result<FetchRequest> {
