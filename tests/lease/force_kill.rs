@@ -160,17 +160,36 @@ fn force_kill_program(dir: &Path, test: u32) -> Vec<OsString> {
     ["sh", "-c", script.as_str()].map(Into::into).to_vec()
 }
 
+/// How long after this test's takeover a supervisor that stops the program correctly may still be
+/// stopping it: its first check after the clock move, a second at most, sends SIGTERM, and the
+/// next, another second, kills the program, with a second more for a loaded machine.
+const STOPPING: Wait = Wait::from_secs(3);
+
+/// When the first write after this test's takeover that names an older generation arrived, and
+/// the generation it named. The takeover returned at `took` and wrote generation `taken`; only the
+/// supervisor holds an older one, and its renewal, 30 s after it took the lease, is such a write.
+/// Storage refuses it, since the lease has moved on, and the supervisor then kills the program at
+/// once, with no SIGTERM and no grace, as it must once another copy holds the lease.
+fn refused_renewal(cloud: &Cloud, took: Instant, taken: i64) -> Result<Option<(Instant, i64)>> {
+    Ok(cloud
+        .storage
+        .writes()?
+        .iter()
+        .filter(|write| write.at > took)
+        .find_map(|write| {
+            let named = write.parameter("ifGenerationMatch")?.parse::<i64>().ok()?;
+            (named < taken).then_some((write.at, named))
+        }))
+}
+
 /// The failure for the program of
 /// [`lease_loss_force_kills_a_term_ignoring_program_and_its_descendant`] when it never saw
-/// SIGTERM, from the first write of the supervisor's that storage refused after this test's
-/// takeover. The takeover returned at `took` and wrote generation `taken`; a write naming an
-/// older generation came from the supervisor, whose renewal, 30 s after it took the lease, the
-/// takeover refuses, and the supervisor then kills the program at once with no SIGTERM, as it
-/// must once another copy holds the lease. A refusal before the clock move (`moved`) means this
-/// test stalled between its takeover and the move. A refusal after the move, however long after,
-/// came when the supervisor should already have sent SIGTERM at its first check, once a second:
-/// either its thread stalled past that check or it sent no SIGTERM there, and both are named.
-/// With no refused write, `error` stands.
+/// SIGTERM, from the supervisor's renewal that storage refused after this test's takeover
+/// ([`refused_renewal`]). A refusal before the clock move (`moved`) means this test stalled
+/// between its takeover and the move. A refusal after the move, however long after, came when the
+/// supervisor should already have sent SIGTERM at its first check, once a second: either its
+/// thread stalled past that check or it sent no SIGTERM there, and both are named. With no
+/// refused write, `error` stands.
 fn no_sigterm(
     error: anyhow::Error,
     cloud: &Cloud,
@@ -179,29 +198,60 @@ fn no_sigterm(
     moved: Instant,
     ended: &Ended,
 ) -> anyhow::Error {
-    let Ok(writes) = cloud.storage.writes() else {
+    let Ok(Some((refused, named))) = refused_renewal(cloud, took, taken) else {
         return error;
     };
-    let Some((refused, named)) = writes
-        .iter()
-        .filter(|write| write.at > took)
-        .find_map(|write| {
-            let named = write.parameter("ifGenerationMatch")?.parse::<i64>().ok()?;
-            (named < taken).then_some((write, named))
-        })
-    else {
-        return error;
-    };
-    let after_takeover = refused.at.duration_since(took);
-    if refused.at <= moved {
+    let after_takeover = refused.duration_since(took);
+    if refused <= moved {
         return anyhow!(
             "this test stalled between its takeover and its clock move: the supervisor's renewal, due 30 s after it took the lease, arrived {after_takeover:?} after the takeover and {:?} before the move, naming generation {named} where the takeover had written {taken}. Storage refused it, so the supervisor killed the program at once with no SIGTERM, as it must once another copy holds the lease (the run ended {ended:?}). The shutdown grace this test checks was never reached: {error:#}",
-            moved.duration_since(refused.at)
+            moved.duration_since(refused)
         );
     }
     anyhow!(
         "the program saw no SIGTERM. The supervisor's renewal, due 30 s after it took the lease, arrived {after_takeover:?} after this test's takeover and {:?} after its clock move, naming generation {named} where the takeover had written {taken}, and storage refused it (the run ended {ended:?}). The supervisor's first check after the move, at most a second after it, should have sent SIGTERM: either its thread stalled past that check, or it sent no SIGTERM there: {error:#}",
-        refused.at.duration_since(moved)
+        refused.duration_since(moved)
+    )
+}
+
+/// The failure of the wait for the program `pid` and its descendant to exit, `error`, with which of
+/// them still runs.
+fn still_running(error: &anyhow::Error, pid: &str, descendant: &str) -> anyhow::Error {
+    let state = |process: &str| {
+        running(process).map_or_else(
+            |error| format!("unreadable ({error:#})"),
+            |alive| if alive { "running" } else { "gone" }.to_owned(),
+        )
+    };
+    anyhow!(
+        "{error:#}: the program is {}, the descendant {}",
+        state(pid),
+        state(descendant)
+    )
+}
+
+/// The failure for a run that returned after the supervisor's renewal was refused at `refused`,
+/// naming generation `named`, whose kill may then have ended the run rather than the supervisor's
+/// stop before takeover. A refusal more than [`STOPPING`] after the takeover at `took` came when a
+/// correct supervisor would already have stopped the program, so the stop before takeover did not
+/// happen. One sooner means this test stalled until just before the renewal, and the run cannot
+/// show which stop came first.
+fn stopped_by_refusal(
+    refused: Instant,
+    named: i64,
+    took: Instant,
+    taken: i64,
+    returned: Instant,
+) -> anyhow::Error {
+    let after_takeover = refused.duration_since(took);
+    let before_return = returned.duration_since(refused);
+    if after_takeover <= STOPPING {
+        return anyhow!(
+            "this test stalled until just before the supervisor's renewal, due 30 s after it took the lease: the renewal arrived {after_takeover:?} after the takeover, naming generation {named} where the takeover had written {taken}, and storage refused it {before_return:?} before the run returned. A supervisor that stops the program before takeover needs up to {STOPPING:?} after the takeover, so this run cannot show whether it did or the refusal's kill ended the run"
+        );
+    }
+    anyhow!(
+        "the program was stopped only when its renewal was refused, not before takeover: the supervisor's renewal arrived {after_takeover:?} after this test's takeover, naming generation {named} where the takeover had written {taken}, and storage refused it {before_return:?} before the run returned"
     )
 }
 
@@ -213,13 +263,13 @@ fn no_sigterm(
 /// so another copy's takeover meanwhile never refuses one, unless the test stalls past the first:
 /// then the program gets no grace at all, as a refused write must
 /// (`a_taken_over_lease_kills_the_program_before_its_term_trap_writes`), and the test fails
-/// naming the stall ([`no_sigterm`]). The run must also end before the supervisor's first
-/// renewal, which a supervisor that gave the whole grace would outlast. Whether the run killed
-/// both processes is read from the kernel the moment it returns: each must be gone, a zombie, or
-/// have SIGKILL pending. The test then waits for both to exit, since a loaded machine can be slow
-/// to run a killed process. The program ignores every signal but SIGKILL that would end it, so
-/// the run ends only if SIGKILL reached it; this process reaps the descendant, whose wait status
-/// must name SIGKILL.
+/// naming the stall ([`no_sigterm`]). The run must end by the supervisor's own stop before
+/// takeover, not by the kill a refused renewal brings, which ends a supervisor that gave the whole
+/// grace ([`stopped_by_refusal`]). Whether the run killed both processes is read from the kernel
+/// the moment it returns: each must be gone, a zombie, or have SIGKILL pending. The test then
+/// waits for both to exit, since a loaded machine can be slow to run a killed process. The program
+/// ignores every signal but SIGKILL that would end it, so the run ends only if SIGKILL reached it;
+/// this process reaps the descendant, whose wait status must name SIGKILL.
 #[test]
 fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
@@ -235,7 +285,6 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
     reap_orphans()?;
     let program = force_kill_program(&dir, std::process::id());
     let (send, receive) = mpsc::channel();
-    let launched = Instant::now();
     let supervisor = std::thread::spawn(move || {
         let ended = run_with(Some(BUCKET), "ingest", 3, &program, &clock);
         let _ = send.send(ended.map_err(|error| format!("{error:#}")));
@@ -290,7 +339,8 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
     // A killed process exits once the kernel next runs it, however long a loaded machine takes.
     let exited = wait_until(30, "forced shutdown left processes running", || {
         Ok(!running(&pid)? && !running(&descendant)?)
-    });
+    })
+    .map_err(|error| still_running(&error, &pid, &descendant));
     let descendant_end = reap(&descendant);
     if exited.is_err() {
         kill_group(&pid);
@@ -302,11 +352,11 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
         elapsed < Wait::from_secs(15),
         "the program had the whole shutdown grace instead of being killed before takeover: {elapsed:?}"
     );
-    assert!(
-        returned < launched + Wait::from_secs(30),
-        "the program was stopped only when its renewal was refused, not before takeover: the run returned {:?} after the supervisor started",
-        returned.duration_since(launched)
-    );
+    if let Some((refused, named)) =
+        refused_renewal(&cloud, took, taken)?.filter(|&(at, _)| at < returned)
+    {
+        return Err(stopped_by_refusal(refused, named, took, taken, returned));
+    }
     assert!(
         parent_killed && descendant_killed,
         "the run returned before it killed the program and its descendant: parent {parent_killed}, descendant {descendant_killed}"

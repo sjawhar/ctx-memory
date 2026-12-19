@@ -268,9 +268,9 @@ fn lease_run_stops_descendants_before_releasing_a_signalled_programs_lease() -> 
     let output = finish(child, 30, &dir)?;
     let deadline = Instant::now() + Wait::from_secs(2);
     let still_running = loop {
-        let running = running(&descendant)?;
-        if !running || Instant::now() >= deadline {
-            break running;
+        let alive = running(&descendant)?;
+        if !alive || Instant::now() >= deadline {
+            break alive;
         }
         std::thread::sleep(Wait::from_millis(20));
     };
@@ -480,7 +480,7 @@ fn a_taken_over_lease_kills_the_program_before_its_term_trap_writes() -> Result<
         dir.join("moves").exists(),
     );
     let pid = std::fs::read_to_string(dir.join("pid")).unwrap_or_default();
-    let running = running(&pid)?;
+    let alive = running(&pid)?;
     remove(&dir)?;
     let takeover = taken?;
     let output = finished?;
@@ -495,7 +495,7 @@ fn a_taken_over_lease_kills_the_program_before_its_term_trap_writes() -> Result<
         wrote == (false, false),
         "the program wrote after another copy took its lease (ledger, moves): {wrote:?}"
     );
-    assert!(!running, "the program outlived the lease it ran under");
+    assert!(!alive, "the program outlived the lease it ran under");
     Ok(())
 }
 
