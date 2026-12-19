@@ -159,6 +159,7 @@ fn committed(shared: &super::Shared, change: &super::Change) -> Result<()> {
     let result = super::apply(
         shared,
         &ada(),
+        "ada@example.com (cache-test)",
         change,
         "cache-test",
         std::time::Instant::now(),

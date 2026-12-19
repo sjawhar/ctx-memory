@@ -532,7 +532,7 @@ pub fn open_snapshot(tree: &Tree, generated_at: DateTime<Utc>) -> OpenSnapshot {
     let mut open = tree
         .docs
         .iter()
-        .filter(|document| is_open(document))
+        .filter(|document| document.front.is_open_item())
         .map(|document| OpenRecord {
             path: document.rel.to_string_lossy().into_owned(),
             kind: document.front.kind.clone().unwrap_or_default(),
@@ -736,7 +736,7 @@ fn flag_matches(
         let Some(document) = docs.get(&matched.record) else {
             continue;
         };
-        if is_open(document)
+        if document.front.is_open_item()
             && is_after_review(arrival.record.ts.date_naive(), document.front.last_reviewed)
         {
             flagged
@@ -797,10 +797,6 @@ pub(crate) fn cited_pointers(text: &str, schemes: &Schemes) -> BTreeSet<String> 
             pointers
         })
         .collect()
-}
-
-fn is_open(document: &Doc) -> bool {
-    document.front.is_open_item()
 }
 
 fn tokens(text: &str) -> BTreeSet<String> {
@@ -944,7 +940,7 @@ fn state_changes(
         .iter()
         .filter_map(|was| {
             let now = docs.get(&was.path);
-            (!now.is_some_and(|document| is_open(document))).then(|| StatusChange {
+            (!now.is_some_and(|document| document.front.is_open_item())).then(|| StatusChange {
                 record: was.path.clone(),
                 title: was.title.clone(),
                 was: was.status.clone(),
@@ -956,7 +952,7 @@ fn state_changes(
     let mut opened = tree
         .docs
         .iter()
-        .filter(|document| is_open(document))
+        .filter(|document| document.front.is_open_item())
         .map(|document| document.rel.to_string_lossy().into_owned())
         .filter(|path| !previously_open.contains(path.as_str()))
         .collect::<Vec<_>>();
@@ -1529,7 +1525,7 @@ pub fn staleness(
     let reviewed = tree
         .docs
         .iter()
-        .filter(|document| is_open(document))
+        .filter(|document| document.front.is_open_item())
         .map(|document| {
             (
                 document.rel.to_string_lossy().into_owned(),

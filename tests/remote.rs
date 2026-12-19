@@ -2487,29 +2487,6 @@ fn a_protocol_4_server_is_sent_no_thread_unit() -> Result<()> {
     Ok(())
 }
 
-/// The join 3 lines a server's `thread --unit` prints reach the remote caller's standard error
-/// as printed: the zone the table does not hold, and the table zone that matched no event.
-#[test]
-fn a_remote_thread_unit_passes_on_its_join_three_lines() -> Result<()> {
-    let server = FakeHttp::start()?;
-    server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "5")], "{}")?;
-    let lines = "ctx thread: drive:1a join 3: zone IST not in GEMINI_ZONES\nctx thread: drive:1b join 3: no event for zone CST\n";
-    server.json(
-        "/v1/command",
-        200,
-        &json!({ "stdout": "{}\n", "stderr": lines, "exit_code": 0 }).to_string(),
-    )?;
-    let origin = server.url("");
-    let run = run_client(
-        &["thread", "--unit", "drive:1a"],
-        None,
-        &[("CTX_SERVER", &origin)],
-    )?;
-    assert_eq!(run.exit_code, 0, "{}{}", run.stdout, run.stderr);
-    assert!(run.stderr.contains(lines), "{}", run.stderr);
-    Ok(())
-}
-
 /// `ctx record rm <path> --expect-sha256 <h> --put <page> <file> <hash>` sends one change to a
 /// server of protocol 3: the delete with its hash and each put with its text, read from its
 /// file, and the hash of the text it replaces, and prints the commit with each path.

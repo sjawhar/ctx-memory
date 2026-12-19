@@ -54,14 +54,10 @@ pub fn run_captured(
         .collect();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let mut unit_context = Some(unit_context);
     let exit_code = cli::run_reported(
         std::iter::once("ctx").chain(argv.iter().map(String::as_str)),
         &mut Sink::new(&mut stdout, &mut stderr),
-        |parsed, sink| {
-            let access = unit_context.take().unwrap_or(ContextAccess::Withheld);
-            cli::run_loaded_with(parsed, context, &drafts, access, sink)
-        },
+        move |parsed, sink| cli::run_loaded_with(parsed, context, &drafts, unit_context, sink),
     );
     Captured {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),

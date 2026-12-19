@@ -203,6 +203,60 @@ fn a_written_stamp_that_changes_nothing_is_recorded_unchanged() -> Result<()> {
     Ok(())
 }
 
+/// A `written` stamp is checked against the store before anything is committed, as a stamp
+/// with no puts is: a change that puts a record, or whose put changes nothing, covering a
+/// window after the thread's newest stored one is answered `400`, writes no entry and commits
+/// nothing. Control: the same two changes at the thread's real window are answered `200`.
+#[test]
+fn a_written_stamp_the_store_contradicts_is_refused() -> Result<()> {
+    let tree = fixture_clone("ledger-written-forged")?;
+    let window = fetch_window(&tree)?;
+    let server = Server::start(&tree, &[])?;
+    let before = git(&remote_of(&tree)?, &["rev-parse", "main"])?;
+    let send = |path: &str, expect: &str, covered: &str| {
+        server.post_as(
+            "ada@example.com",
+            CHANGE,
+            &json!({
+                "deletes": [],
+                "puts": [{"path": path, "content": good_record(), "expect_sha256": expect}],
+                "session": "extract-7",
+                "thread": stamp("written", Some(covered), None),
+            }),
+        )
+    };
+    let future = "99991231T235959Z-ffff";
+    let sha = format!("{:x}", sha2::Sha256::digest(good_record().as_bytes()));
+    let put = send("decisions/a.md", "absent", future)?;
+    let after_put = entry(&tree, THREAD)?;
+    let landed = send("decisions/a.md", "absent", &window)?;
+    let head = git(&remote_of(&tree)?, &["rev-parse", "main"])?;
+    let no_op = send("decisions/a.md", &sha, future)?;
+    let after_no_op = entry(&tree, THREAD)?;
+    let no_op_landed = send("decisions/a.md", &sha, &window)?;
+    let after = git(&remote_of(&tree)?, &["rev-parse", "main"])?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(put.status, 400, "{}", put.body);
+    assert!(
+        put.body.to_string().contains("after the newest window"),
+        "{}",
+        put.body
+    );
+    assert_eq!(after_put, None);
+    assert_eq!(landed.status, 200, "{}", landed.body);
+    assert_ne!(head, before, "the control change committed nothing");
+    assert_eq!(no_op.status, 400, "{}", no_op.body);
+    assert_eq!(
+        after_no_op.and_then(|written| written.get("covered_through").cloned()),
+        Some(json!(window)),
+        "the refused change changed the entry"
+    );
+    assert_eq!(no_op_landed.status, 200, "{}", no_op_landed.body);
+    assert_eq!(after, head, "a put that changes nothing moved main");
+    Ok(())
+}
+
 /// A stamp with no puts is checked against the store, under the write lease, before its entry
 /// is written: one that covers a window after the thread's newest stored message, or names a
 /// thread the store holds no message of, is refused; and a release whose thread version is not

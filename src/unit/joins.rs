@@ -444,14 +444,14 @@ fn references(
 }
 
 /// Join 3: for each new message that is a meeting's notes, transcript or event, the records of
-/// its event's series, the event's own first, then the earlier ones, newest first.
+/// its event's series.
 fn meeting_series(
     sources: &Sources<'_>,
     new: &[&Stored],
     citing: &BTreeSet<&str>,
     misses: &mut Vec<ZoneMiss>,
 ) -> Result<Vec<(String, FoundBy)>> {
-    let mut found: Vec<(String, FoundBy, Meeting, Option<NaiveDate>)> = Vec::new();
+    let mut found: Vec<(String, FoundBy, Option<NaiveDate>)> = Vec::new();
     for message in new {
         let Some(event) = event_of(sources, message, misses)? else {
             continue;
@@ -465,16 +465,28 @@ fn meeting_series(
                 event: event.record.pointer.clone(),
                 meeting,
             };
-            found.push((path, by, meeting, date));
+            found.push((path, by, date));
         }
     }
+    // The event's own meeting first, then the earlier meetings of its series, newest first.
     found.sort_by(|left, right| {
-        (left.2 != Meeting::Own)
-            .cmp(&(right.2 != Meeting::Own))
-            .then_with(|| right.3.cmp(&left.3))
+        own_first(&left.1)
+            .cmp(&own_first(&right.1))
+            .then_with(|| right.2.cmp(&left.2))
             .then_with(|| left.0.cmp(&right.0))
     });
-    Ok(found.into_iter().map(|(path, by, ..)| (path, by)).collect())
+    Ok(found.into_iter().map(|(path, by, _)| (path, by)).collect())
+}
+
+/// How a series candidate sorts: the event's own meeting before the earlier ones.
+fn own_first(found: &FoundBy) -> bool {
+    !matches!(
+        found,
+        FoundBy::Series {
+            meeting: Meeting::Own,
+            ..
+        }
+    )
 }
 
 /// The stored Calendar events of the configured Calendar sources whose start is within `from`

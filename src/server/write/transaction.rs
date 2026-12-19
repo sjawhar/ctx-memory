@@ -101,6 +101,7 @@ impl From<anyhow::Error> for ApplyError {
 pub(super) fn apply(
     shared: &Shared,
     caller: &Caller,
+    by: &str,
     change: &Change,
     session: &str,
     started: Instant,
@@ -122,6 +123,7 @@ pub(super) fn apply(
         return Ok(Applied::Expired);
     }
     protect_ingest_notes(&tree, &edits)?;
+    stamp_agrees(&tree, change)?;
     // The lease is checked once the tree is this write's, and before the clone is touched: a
     // check made before the wait for the tree could be stale by the time the write starts, and
     // a copy that may not write leaves the tree and the remote exactly as it found them.
@@ -219,8 +221,7 @@ pub(super) fn apply(
                     "{error:#}"
                 )))));
             }
-            let by = format!("{} ({session})", caller.email);
-            match super::stamp::write_committed(&tree, stamped, &committed, &by) {
+            match super::stamp::write_committed(&tree, stamped, &committed, by) {
                 Ok(entry) => Ok(Applied::Stamped(committed, entry)),
                 Err(error) => Err(ApplyError::Server(anyhow!(unwritten(&format!(
                     "{error:#}"
@@ -228,6 +229,25 @@ pub(super) fn apply(
             }
         }
         (outcome, _) => outcome,
+    }
+}
+
+/// Checks a stamped change's thread against the store before anything is committed, as a stamp
+/// with no puts is checked: a thread the store holds no message of, or a window after its
+/// newest stored one, is the caller's mistake, and an entry of it would tell the marker that
+/// messages nobody read are covered.
+fn stamp_agrees(tree: &Context, change: &Change) -> Result<(), ApplyError> {
+    let Some(stamped) = change.stamp() else {
+        return Ok(());
+    };
+    let covers = super::stamp::Covers::Window(stamped.covered_through.clone());
+    match super::stamp::covered(tree, &stamped.stamp, covers) {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(
+            super::stamp::Contradicted::Stale(why) | super::stamp::Contradicted::Caller(why),
+        )) => Err(ApplyError::Caller(anyhow!(why))),
+        Ok(Err(super::stamp::Contradicted::Unheld(why))) => Err(ApplyError::Unheld(anyhow!(why))),
+        Err(error) => Err(ApplyError::Server(error)),
     }
 }
 

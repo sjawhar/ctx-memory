@@ -197,10 +197,6 @@ fn describe_deadline(
     }
 }
 
-fn is_closeable(doc: &Doc) -> bool {
-    doc.front.is_open_item()
-}
-
 /// Scan a document for universal negatives that do not name a direct source.
 ///
 /// The frontmatter is not prose: the fields that state the record's claim are checked one by
@@ -615,7 +611,7 @@ pub fn run(tree: &Tree) -> Result<Findings> {
     let mut unquoted = Vec::new();
     for doc in &tree.docs {
         let path = doc.rel.to_string_lossy().into_owned();
-        if is_closeable(doc) {
+        if doc.front.is_open_item() {
             if let Some((why, overdue_days)) = describe_deadline(doc.front.deadline(), today) {
                 stale.push(Stale {
                     path: path.clone(),

@@ -92,6 +92,30 @@ pub enum ContextAccess {
     Withheld,
 }
 
+impl ContextAccess {
+    /// This access, leaving [`ContextAccess::Withheld`] behind. One run answers one command, so
+    /// a second read of it says nothing of the context source: never the answer, and never a
+    /// run of the program under the tree.
+    #[must_use]
+    pub fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::Withheld)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContextAccess;
+
+    /// The first take gives what the caller was granted, and every later one withholds.
+    #[test]
+    fn a_taken_context_access_leaves_withheld_behind() {
+        let mut access = ContextAccess::Read;
+        assert!(matches!(access.take(), ContextAccess::Read));
+        assert!(matches!(access.take(), ContextAccess::Withheld));
+        assert!(matches!(access, ContextAccess::Withheld));
+    }
+}
+
 /// One thread's unit.
 #[derive(Debug, Serialize)]
 pub struct Unit {
@@ -510,7 +534,7 @@ fn fit(
     boundary: Option<&str>,
 ) -> Result<Unit> {
     // The fields set after the cut are counted at their widest, and the commas between the
-    // messages beside them, so the whole unit stays under the cap.
+    // messages beside them, so what the cap bounds stays under it.
     unit.covered_through = Some("0".repeat(WINDOW_ROOM));
     unit.omitted = usize::MAX;
     unit.omitted_from = Some(DateTime::<Utc>::MAX_UTC);
@@ -529,7 +553,8 @@ fn fit(
     unit.omitted_from = omitted.iter().map(|message| message.ts).min();
     unit.omitted_to = omitted.iter().map(|message| message.ts).max();
     // A message left out that is new by the ledger was seen by no one, so the unit covers no
-    // window from its on. Only a replay leaves such a message out.
+    // window from its on; only a replay leaves such a message out. It never covers less than the
+    // ledger entry already did, which no reading of this unit can take back.
     let first_unseen = omitted
         .iter()
         .filter_map(|message| message.window.as_deref())
@@ -540,20 +565,17 @@ fn fit(
         .iter()
         .filter_map(|message| message.window.as_deref());
     unit.covered_through = match first_unseen {
-        None => kept_windows.max().map(str::to_owned),
-        Some(unseen) => kept_windows
-            .filter(|window| *window < unseen)
-            .max()
-            .or(boundary)
-            .map(str::to_owned),
-    };
+        None => kept_windows.max(),
+        Some(unseen) => kept_windows.filter(|window| *window < unseen).max(),
+    }
+    .max(boundary)
+    .map(str::to_owned);
     Ok(unit)
 }
 
 /// Which messages the unit keeps under its cap, `fixed` the estimated tokens of everything but
-/// the messages. Over the cap it keeps the first and the newest message, the messages of the
-/// newest window, every new message outside a replay, every cited one, then the newest others
-/// while they fit.
+/// the messages. Over the cap it keeps the first and the newest message, every new message
+/// outside a replay, every cited one, then the newest others while they fit.
 fn within_cap(messages: &[Message], fixed: usize, options: Options) -> Result<Vec<bool>> {
     let sizes = messages
         .iter()
@@ -563,19 +585,11 @@ fn within_cap(messages: &[Message], fixed: usize, options: Options) -> Result<Ve
         return Ok(vec![true; messages.len()]);
     }
     let last = messages.len().saturating_sub(1);
-    let newest_window = messages
-        .iter()
-        .filter_map(|message| message.window.as_deref())
-        .max();
     let mut kept: Vec<bool> = messages
         .iter()
         .enumerate()
         .map(|(index, message)| {
-            index == 0
-                || index == last
-                || message.cited
-                || (message.new && !options.replay)
-                || (message.window.is_some() && message.window.as_deref() == newest_window)
+            index == 0 || index == last || message.cited || (message.new && !options.replay)
         })
         .collect();
     let mut used = fixed

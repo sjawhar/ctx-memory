@@ -60,7 +60,8 @@ enum Applied {
     Expired,
 }
 
-/// What one marker move did: the marker moved or a page was recorded, and this is the answer.
+/// What one change under the write lease did — the marker moved, a page or a thread's ledger
+/// entry was written — and this is the answer.
 enum Moved {
     Done(Response),
     /// This copy may not write: another copy holds the write lease.
@@ -631,10 +632,7 @@ async fn under_lease(
         Ok(_) => {}
         Err(error) => return failed(shared, route, &format!("{error:#}")),
     }
-    let by = match session {
-        Some(session) => format!("{} ({session})", caller.email),
-        None => caller.email,
-    };
+    let by = who(&caller, session.as_deref());
     // A write checks its records, which reads the index this copy builds as it comes up, so
     // it waits for that build here rather than under the tree ([`Shared::index_ready`]).
     shared.index_ready().await;
@@ -677,7 +675,8 @@ fn held_change(
     Ok(Moved::Done(change(&context, by)?))
 }
 
-/// The answer to one marker move, with its `write failed:` line when the marker did not move.
+/// The answer to one change under the write lease, with its `write failed:` line when the
+/// change did not happen.
 fn answer_move(shared: &Shared, route: &str, moved: Result<Moved>) -> Response {
     match moved {
         Ok(Moved::Done(response)) => response,
@@ -692,10 +691,10 @@ fn answer_move(shared: &Shared, route: &str, moved: Result<Moved>) -> Response {
 
 /// The session a caller names, as one line of plain text, or `None` when it names none.
 ///
-/// The session goes into a commit message and the marker. A line break in it would start a
-/// line of its own, and a caller could add any trailer it liked — `Signed-off-by`,
-/// `Co-authored-by` — under a commit the server made, so every control character becomes a
-/// space.
+/// The session goes into a commit message, the marker and a thread's ledger entry. A line break
+/// in it would start a line of its own, and a caller could add any trailer it liked —
+/// `Signed-off-by`, `Co-authored-by` — under a commit the server made, so every control
+/// character becomes a space.
 fn session_label(session: Option<&str>) -> Option<String> {
     let label: String = session?
         .chars()
@@ -703,6 +702,15 @@ fn session_label(session: Option<&str>) -> Option<String> {
         .collect();
     let label = label.trim();
     (!label.is_empty()).then(|| label.to_owned())
+}
+
+/// Who a write on the share names as its writer: the signed-in caller, and the session it named
+/// where it named one. The marker, a page and a thread's ledger entry all carry it.
+fn who(caller: &Caller, session: Option<&str>) -> String {
+    match session {
+        Some(session) => format!("{} ({session})", caller.email),
+        None => caller.email.clone(),
+    }
 }
 
 /// Applies one write for a caller already identified.
@@ -730,10 +738,12 @@ async fn write(
         return dropped(shared, route);
     }
     let writing = Arc::clone(shared);
-    let session = session_label(session.as_deref()).unwrap_or_else(|| "unknown".to_owned());
+    let session = session_label(session.as_deref());
+    let by = who(&caller, session.as_deref());
+    let session = session.unwrap_or_else(|| "unknown".to_owned());
     let note = note.clone();
     let answered = tokio::task::spawn_blocking(move || {
-        let applied = apply(&writing, &caller, &change, &session, started, deadline);
+        let applied = apply(&writing, &caller, &by, &change, &session, started, deadline);
         answer_write(&writing, route, applied, &note)
     })
     .await;
@@ -750,12 +760,11 @@ fn answer_write(
     match applied {
         Ok(Applied::Committed(committed)) => (StatusCode::OK, Json(committed)).into_response(),
         // A stamped change whose records already held what it wrote committed nothing, so its
-        // answer names no commit, as its entry does.
+        // answer names the commit its entry does, which is none.
         Ok(Applied::Stamped(committed, ledger)) => (
             StatusCode::OK,
             Json(StampedChange {
-                commit: (ledger.outcome == crate::ledger::Outcome::Written)
-                    .then_some(committed.commit),
+                commit: ledger.commit.clone(),
                 changes: committed.changes,
                 ledger,
             }),

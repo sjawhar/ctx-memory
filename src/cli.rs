@@ -965,7 +965,7 @@ pub fn run_loaded_with(
             context,
             drafts,
             json: cli.json,
-            unit_context: Some(unit_context),
+            unit_context,
             sink,
         },
     )
@@ -977,7 +977,9 @@ pub struct Run<'ctx, 'sink> {
     context: &'ctx Context,
     drafts: &'ctx [Doc],
     json: bool,
-    unit_context: Option<crate::unit::ContextAccess>,
+    /// What the one `thread --unit` of this run may say of the context source; taken once, and
+    /// [`crate::unit::ContextAccess::Withheld`] after that, so no second read says more.
+    unit_context: crate::unit::ContextAccess,
     sink: &'ctx mut Sink<'sink>,
 }
 
@@ -1897,11 +1899,7 @@ fn run_unit(
         replay,
         max_tokens: max_tokens.unwrap_or(crate::unit::MAX_TOKENS),
     };
-    let access = run
-        .unit_context
-        .take()
-        .unwrap_or(crate::unit::ContextAccess::Read);
-    let unit = crate::unit::build(run.context, key, options, access)?;
+    let unit = crate::unit::build(run.context, key, options, run.unit_context.take())?;
     // Each join 3 miss is a line of its own on standard error, which a log counts by zone:
     // notes in a zone the table does not hold, and notes in a zone it holds that matched no
     // event.
