@@ -445,7 +445,7 @@ fn collect_changes<C: DriveApi + ?Sized>(
     // step over everything older than it.
     let Some(stored_through) = stored_through else {
         bail!(
-            "Drive refused changes token {token}, and the cursor names no time through which Drive is stored; give the stream the RFC 3339 time to list from with an [[ingest.rewind]] entry in ctx.toml"
+            "Drive refused changes token {token}, and the cursor names no time through which Drive is stored; give the stream a time to list from with an [[ingest.rewind]] entry in ctx.toml, no later than the end of the window that set its cursor (ctx cursor show)"
         );
     };
     let mut collected = list_changes(request, config, api, covered, feed, stored_through, None)?;

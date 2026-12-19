@@ -806,12 +806,12 @@ impl Walk<'_, '_> {
             }
             from = next;
         }
+        let reached = events
+            .last()
+            .and_then(sent_at)
+            .map_or_else(|| "its start".to_owned(), rfc3339);
         self.warnings.push(Warning::new(format!(
-            "{BACKWARD_PAGES} pages back from where this room's read starts reach only to {}: earlier events dated since {} are not read",
-            events
-                .last()
-                .and_then(sent_at)
-                .map_or_else(|| "its start".to_owned(), rfc3339),
+            "{BACKWARD_PAGES} pages back from where this room's read starts reach only to {reached}: the events dated from {} to {reached} are not read",
             rfc3339(time)
         )));
         events.reverse();

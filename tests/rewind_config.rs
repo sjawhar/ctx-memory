@@ -147,22 +147,21 @@ fn each_built_in_kind_takes_a_rewind_of_a_stream_it_reads() -> Result<()> {
     Ok(())
 }
 
-/// A stream the source's configuration does not read, or that is not a stream of its kind at
-/// all, fails the load, naming the entry by its place and what it names, and why.
+/// A stream that is not a stream of its source's kind at all fails the load, naming the entry by
+/// its place and what it names, and why. Whether the source's configuration reads the stream is
+/// checked when a fetch would apply the entry, so an edit to the source cannot stop the tree
+/// from loading.
 #[test]
-fn a_rewind_of_a_stream_its_source_does_not_read_fails_the_load_naming_the_entry() -> Result<()> {
+fn a_rewind_of_a_stream_its_kind_cannot_have_fails_the_load_naming_the_entry() -> Result<()> {
     let cases = [
         (
             "drive",
-            "shared-drive:0AOTHERDRIVE02",
-            "reads the streams drive, meet, shared-drive:0AEXAMPLEDRIVE01",
+            "folder:0AEXAMPLEDRIVE01",
+            "a drive source's streams are",
         ),
+        ("drive", "shared-drive:", "a drive source's streams are"),
         ("gmail", "inbox", "one stream, me"),
-        (
-            "calendar",
-            "team@example.org",
-            "reads the calendars primary",
-        ),
+        ("calendar", "team calendar", "a calendar id"),
         ("slack", "general", "Slack conversation id"),
         // A direct message is read only with direct_messages = true.
         ("slack", "D0EXAMPLE03", "Slack conversation id"),
@@ -179,6 +178,25 @@ fn a_rewind_of_a_stream_its_source_does_not_read_fails_the_load_naming_the_entry
             ],
         );
     }
+    Ok(())
+}
+
+/// A shared drive or a calendar the source's configuration does not read now loads: a stale
+/// entry left after its stream was taken out of the source must not stop every command that
+/// loads the tree. The fetch skips such an entry with a line, which the rewind unit tests cover.
+#[test]
+fn a_rewind_of_a_stream_the_source_no_longer_reads_loads() -> Result<()> {
+    let output = load(&format!(
+        "{}{}",
+        rewind("drive", "shared-drive:0AOTHERDRIVE02"),
+        rewind("calendar", "team@example.org")
+    ))?;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }
 
@@ -210,15 +228,52 @@ fn a_rewind_of_an_external_sources_stream_fails_the_load() -> Result<()> {
     Ok(())
 }
 
+/// A time that is not RFC 3339 fails the load naming the entry, as every other refusal does.
 #[test]
-fn a_rewind_whose_time_is_not_rfc_3339_fails_the_load() -> Result<()> {
+fn a_rewind_whose_time_is_not_rfc_3339_fails_the_load_naming_the_entry() -> Result<()> {
     let output = load(&rewind_at(
         "gmail",
         "me",
         "last week",
         "2026-12-01T00:00:00Z",
     ))?;
-    assert_refused(&output, &["from = \"last week\""]);
+    assert_refused(
+        &output,
+        &[
+            "ingest.rewind entry 1 (source gmail, stream me)",
+            "from \"last week\" is not an RFC 3339 time",
+        ],
+    );
+    // A TOML date and time with no offset names no instant.
+    let output = load(
+        "\n[[ingest.rewind]]\nsource = \"gmail\"\nstream = \"me\"\nfrom = 2026-11-01T00:00:00\nat = \"2026-12-01T00:00:00Z\"\n",
+    )?;
+    assert_refused(
+        &output,
+        &[
+            "ingest.rewind entry 1 (source gmail, stream me)",
+            "from 2026-11-01T00:00:00 is not an RFC 3339 time",
+        ],
+    );
+    Ok(())
+}
+
+/// TOML's own date and time with an offset, unquoted, is the usual way to write a time in TOML,
+/// and loads as the quoted string does. Control: the quoted form loads too.
+#[test]
+fn a_rewind_takes_a_toml_date_and_time() -> Result<()> {
+    for rest in [
+        "\n[[ingest.rewind]]\nsource = \"gmail\"\nstream = \"me\"\nfrom = 2026-11-01T00:00:00Z\nat = 2026-12-01T00:00:00+01:00\n",
+        &rewind("gmail", "me"),
+    ] {
+        let output = load(rest)?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{rest}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     Ok(())
 }
 

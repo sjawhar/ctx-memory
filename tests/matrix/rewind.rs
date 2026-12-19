@@ -351,6 +351,124 @@ fn a_lost_record_applies_the_rewind_once_more_and_stores_nothing_twice() -> Resu
     run.assert_applied_again_by_the_third()
 }
 
+/// A fetch given a window older than the one that set the room's cursor (`ctx fetch
+/// --window-end <earlier>`) would read one run's worth from `from`, and then the cursor would
+/// stay where the newer window left it, so the rest of the gap would never be read. Such a fetch
+/// leaves the rewind waiting, unrecorded, and says so; the next fetch whose window is later
+/// applies it. Control: that fetch rewinds the room from `from`.
+#[test]
+fn a_fetch_older_than_the_cursors_window_leaves_the_rewind_for_a_later_one() -> Result<()> {
+    let now = Utc::now().trunc_subsecs(0);
+    let [older_end, first_end, last_end] =
+        [30, 10, 5].map(|minutes| now - Duration::minutes(minutes));
+    let from = first_end - Duration::hours(3);
+    let server = two_rooms(first_end)?;
+    let root = scratch("cli-rewind-older")?;
+    let tree = tree_with(&root, &server, "")?;
+    let data = root.join("data");
+
+    let first = fetch(&root, &tree, first_end)?;
+    tree_with(
+        &root,
+        &server,
+        &entry(FAMILY, from, older_end - Duration::minutes(10)),
+    )?;
+    let older = fetch(&root, &tree, older_end)?;
+    let record_after_older = std::fs::read(data.join("rewinds.json")).ok();
+    let last = fetch(&root, &tree, last_end)?;
+    let windows = manifests(&data);
+    remove(&root)?;
+
+    for output in [&first, &older, &last] {
+        assert_ok(output);
+    }
+    let said = rewind_lines(&older);
+    let [line] = said.as_slice() else {
+        bail!("the older fetch said {said:?}, not one rewind line");
+    };
+    assert!(
+        line.starts_with(&format!(
+            "ctx fetch: rewind: source matrix stream {FAMILY} waits: the window that set its cursor"
+        )),
+        "{line}"
+    );
+    assert!(
+        record_after_older.is_none(),
+        "the older fetch recorded a rewind it did not apply"
+    );
+    assert_rewound(&rewind_lines(&last), FAMILY, from)?;
+    let windows = windows?;
+    let newest = windows.last().context("no window")?;
+    assert_eq!(
+        room(newest, FAMILY)?.used.as_deref(),
+        Some(rfc3339(from).as_str())
+    );
+    Ok(())
+}
+
+/// A `from` later than where the room stands would step over the messages between: the fetch
+/// does not rewind, says why, records nothing, and reads on from the room's cursor, so the
+/// message sent between the stored cursor and `from` is stored. Control: so is the one after.
+#[test]
+fn a_from_later_than_the_rooms_position_is_not_applied() -> Result<()> {
+    let now = Utc::now().trunc_subsecs(0);
+    let (first_end, second_end) = (now - Duration::minutes(40), now - Duration::minutes(10));
+    let server = two_rooms(first_end)?;
+    let root = scratch("cli-rewind-later-from")?;
+    let tree = tree_with(&root, &server, "")?;
+    let data = root.join("data");
+
+    let first = fetch(&root, &tree, first_end)?;
+    server.text(
+        FAMILY,
+        ALICE,
+        (first_end + Duration::minutes(5)).timestamp_millis(),
+        "Between",
+    )?;
+    server.text(
+        FAMILY,
+        ALICE,
+        (first_end + Duration::minutes(15)).timestamp_millis(),
+        "After",
+    )?;
+    let from = first_end + Duration::minutes(10);
+    tree_with(
+        &root,
+        &server,
+        &entry(FAMILY, from, first_end + Duration::minutes(12)),
+    )?;
+    let second = fetch(&root, &tree, second_end)?;
+    let record = std::fs::read(data.join("rewinds.json")).ok();
+    let windows = manifests(&data);
+    remove(&root)?;
+
+    assert_ok(&first);
+    assert_ok(&second);
+    let said = rewind_lines(&second);
+    let [line] = said.as_slice() else {
+        bail!("the second fetch said {said:?}, not one rewind line");
+    };
+    assert!(
+        line.starts_with(&format!(
+            "ctx fetch: rewind: source matrix stream {FAMILY} is not rewound: from {} is later than where it stands",
+            rfc3339(from)
+        )),
+        "{line}"
+    );
+    assert!(
+        record.is_none(),
+        "a rewind that was not applied was recorded"
+    );
+    let windows = windows?;
+    let [_, second_window] = windows.as_slice() else {
+        bail!("{} windows were published, not two", windows.len());
+    };
+    let family = room(second_window, FAMILY)?;
+    assert_ne!(family.used.as_deref(), Some(rfc3339(from).as_str()));
+    assert_eq!(family.records, 2, "Between and After were not both stored");
+    Ok(())
+}
+
 /// An entry that reaches the fetch job after its `at` — a held change merged late, after
 /// fetches moved the room's cursor past `at` — still applies, once.
 #[test]

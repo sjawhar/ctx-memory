@@ -3,26 +3,38 @@
 //! A stream reads on from its cursor, so a gap it stepped over — a first fetch whose 24-hour
 //! backfill started after the material it should hold, say — is never read. A rewind names one
 //! stream of one source, the time to read it from (`from`), and the time it takes effect (`at`).
-//! The first fetch whose window ends at or after `at` hands the source `from`, a bare RFC 3339
-//! time, in place of the stream's stored cursor, and every built-in stream reads such a cursor as
-//! the time to read from.
+//! The first fetch whose window ends at or after `at` hands the source a cursor that reads the
+//! stream from `from` in place of its stored one ([`crate::source::rewind_cursor`]): the bare
+//! time, or, for a Drive, Gmail or Calendar stream whose cursor carries a token, a sliced cursor
+//! that keeps that token, so what changed since the last fetch that no listing by time names is
+//! still read.
+//!
+//! A fetch leaves an entry alone, saying why, when applying it would lose messages: its window
+//! is older than the one that set the stream's cursor (the cursor move would be refused, and the
+//! rest of the gap never read), `from` is later than where the stream stands (it would step over
+//! what lies between), or the source's configuration no longer reads the stream.
 //!
 //! `rewinds.json` in the data directory records each rewind a fetch applied, by its source,
-//! stream, `from` and `at`, and the window that applied it. The fetch writes that record under
-//! the fetch lease once the window is published, and then moves the cursors. A rewind counts as
-//! applied only while its record names a window no later than the one that set the stream's
-//! stored cursor: so a fetch that stops between the two writes, or whose stream did not move its
-//! cursor, leaves the rewind to apply again in the next fetch, and a record never stands for a
-//! cursor move that did not happen. A rewind is never applied twice: once its window moved the
-//! cursor, every later window that moves it is later still. A record that is lost, or that this
-//! build cannot read, applies each configured rewind once more: that fetch reads the stream again
-//! from `from`, and the store keeps no message twice ([`crate::fetch_index`]). The record keeps
-//! only the rewinds `ctx.toml` still names, so an entry taken out and put back applies again.
+//! stream, `from` and `at`, and the window that applied it. Under the fetch lease, once the
+//! window is published, the fetch writes that record, moves the cursors, and drops from the record
+//! each rewind whose stream did not move its cursor. A rewind counts as applied only while its
+//! record names a window no later than the one that set the stream's stored cursor, so a fetch
+//! that stops between the record and the cursor move leaves the rewind to apply again in the next
+//! fetch. A rewind is never applied twice: once its window moved the cursor, every later window
+//! that moves it is later still. A record that is lost, or that this build cannot read, applies
+//! each configured rewind once more, and an entry of it whose window is no window id is dropped:
+//! that fetch reads the stream again from `from`, and the store keeps no message twice
+//! ([`crate::fetch_index`]). The record keeps only the rewinds `ctx.toml` still names, so an entry
+//! changed, or taken out and put back, applies again.
+//!
+//! A stream that had no cursor is given one. If its read then fails, `backfill.json` forgets the
+//! source's unstored backfill start ([`crate::backfill`]), which matters only when the entry is
+//! taken out before the stream stores a read.
 //!
 //! A rewind changes only what the fetch hands its sources; the cursor file changes as it always
 //! does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
@@ -37,7 +49,8 @@ use crate::output::printable;
 use crate::redact::one_line;
 use crate::windows::WindowId;
 
-/// One `[[ingest.rewind]]` entry.
+/// One `[[ingest.rewind]]` entry. Each time is a string or a TOML date and time, read as an
+/// RFC 3339 time once the tree loads ([`validate`]).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rewind {
@@ -46,14 +59,49 @@ pub struct Rewind {
     /// The stream of that source, as its cursor is stored (`ctx cursor show`).
     pub stream: String,
     /// The time the stream reads from.
-    pub from: DateTime<Utc>,
+    pub from: toml::Value,
     /// The first fetch whose window ends at or after this time rewinds the stream.
-    pub at: DateTime<Utc>,
+    pub at: toml::Value,
 }
 
-/// Checks each entry: it names a configured source, a stream of that source whose cursor takes
-/// a time ([`crate::source::check_rewind_stream`]), a `from` before its `at`, and a stream no
-/// earlier entry names.
+impl Rewind {
+    /// The time the stream reads from.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `from` is not an RFC 3339 time.
+    pub fn from_time(&self) -> Result<DateTime<Utc>> {
+        instant("from", &self.from)
+    }
+
+    /// The time from which a fetch may apply the entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `at` is not an RFC 3339 time.
+    pub fn at_time(&self) -> Result<DateTime<Utc>> {
+        instant("at", &self.at)
+    }
+}
+
+/// Reads `value`, the entry's `field`, as an RFC 3339 time: a string, or a TOML date and time
+/// with an offset.
+fn instant(field: &str, value: &toml::Value) -> Result<DateTime<Utc>> {
+    let (text, shown) = match value {
+        toml::Value::String(text) => (text.clone(), format!("{text:?}")),
+        toml::Value::Datetime(time) => (time.to_string(), time.to_string()),
+        other => (String::new(), other.to_string()),
+    };
+    DateTime::parse_from_rfc3339(&text)
+        .map(|time| time.with_timezone(&Utc))
+        .map_err(|_| {
+            anyhow!("{field} {shown} is not an RFC 3339 time, such as 2026-11-01T00:00:00Z")
+        })
+}
+
+/// Checks each entry: it names a configured source, a stream a source of that kind can have
+/// whose cursor takes a time ([`crate::source::check_rewind_stream`]), two RFC 3339 times with
+/// `from` before `at`, and a stream no earlier entry names.
 ///
 /// # Errors
 ///
@@ -87,12 +135,9 @@ fn check(rewind: &Rewind, sources: &[SourceConfig]) -> Result<()> {
         .find(|spec| spec.id == rewind.source)
         .ok_or_else(|| anyhow!("no source has id {}", rewind.source))?;
     crate::source::check_rewind_stream(spec, &rewind.stream)?;
-    if rewind.from >= rewind.at {
-        bail!(
-            "from {} is not before at {}",
-            rfc3339(rewind.from),
-            rfc3339(rewind.at)
-        );
+    let (from, at) = (rewind.from_time()?, rewind.at_time()?);
+    if from >= at {
+        bail!("from {} is not before at {}", rfc3339(from), rfc3339(at));
     }
     Ok(())
 }
@@ -128,17 +173,37 @@ pub struct Spent {
 }
 
 impl Spent {
-    fn is(&self, rewind: &Rewind) -> bool {
-        self.source == rewind.source
-            && self.stream == rewind.stream
-            && self.from == rewind.from
-            && self.at == rewind.at
+    fn is(&self, key: &Key<'_>) -> bool {
+        self.source == key.source
+            && self.stream == key.stream
+            && self.from == key.from
+            && self.at == key.at
+    }
+}
+
+/// What names one rewind in the record: its source, stream, `from` and `at`.
+#[derive(Clone, Copy, Debug)]
+struct Key<'r> {
+    source: &'r str,
+    stream: &'r str,
+    from: DateTime<Utc>,
+    at: DateTime<Utc>,
+}
+
+impl<'r> Key<'r> {
+    fn of(rewind: &'r Rewind) -> Result<Self> {
+        Ok(Self {
+            source: &rewind.source,
+            stream: &rewind.stream,
+            from: rewind.from_time()?,
+            at: rewind.at_time()?,
+        })
     }
 }
 
 /// Reads the record at `path`. A missing record is empty. One this build cannot read is said on
-/// standard error and read as empty, so each configured rewind applies once more, and this
-/// fetch's record replaces it.
+/// standard error and read as empty, and so is each entry whose window is no window id, so each
+/// such rewind applies once more and this fetch's record replaces it.
 #[must_use]
 pub fn load(path: &Path) -> Record {
     let unread = |why: String| {
@@ -148,23 +213,50 @@ pub fn load(path: &Path) -> Record {
         );
         Record::default()
     };
-    match std::fs::read(path) {
+    let mut record = match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<Record>(&bytes) {
             Ok(record) if record.version == 1 => record,
-            Ok(record) => unread(format!("version {}", record.version)),
-            Err(error) => unread(one_line(&error.to_string())),
+            Ok(record) => return unread(format!("version {}", record.version)),
+            Err(error) => return unread(one_line(&error.to_string())),
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Record::default(),
-        Err(error) => unread(one_line(&error.to_string())),
-    }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Record::default(),
+        Err(error) => return unread(one_line(&error.to_string())),
+    };
+    record.applied.retain(|spent| {
+        let readable = WindowId::parse(&spent.window).is_ok();
+        if !readable {
+            eprintln!(
+                "ctx fetch: rewind: {} names window {:?} for source {} stream {}, which is no window id; that rewind applies again",
+                path.display(),
+                printable(&spent.window),
+                printable(&spent.source),
+                printable(&spent.stream)
+            );
+        }
+        readable
+    });
+    record
 }
 
 /// A stream one fetch reads from its rewind's `from`.
 #[derive(Debug)]
 pub struct Applied<'r> {
     pub rewind: &'r Rewind,
+    pub from: DateTime<Utc>,
+    pub at: DateTime<Utc>,
     /// The window that set the cursor the rewind replaced, or `None` when the stream had none.
     pub replaced: Option<String>,
+}
+
+impl Applied<'_> {
+    fn key(&self) -> Key<'_> {
+        Key {
+            source: &self.rewind.source,
+            stream: &self.rewind.stream,
+            from: self.from,
+            at: self.at,
+        }
+    }
 }
 
 impl fmt::Display for Applied<'_> {
@@ -177,7 +269,7 @@ impl fmt::Display for Applied<'_> {
             "source {} stream {} reads from {}",
             printable(&self.rewind.source),
             printable(&self.rewind.stream),
-            rfc3339(self.rewind.from)
+            rfc3339(self.from)
         )?;
         match &self.replaced {
             Some(window) => write!(
@@ -187,43 +279,100 @@ impl fmt::Display for Applied<'_> {
             )?,
             None => write!(formatter, "; it had no cursor")?,
         }
-        write!(
-            formatter,
-            " (ingest.rewind, at {})",
-            rfc3339(self.rewind.at)
-        )
+        write!(formatter, " (ingest.rewind, at {})", rfc3339(self.at))
     }
 }
 
-/// Hands each stream a rewind names `from` as its cursor, in `cursors`, the cursors the fetch
-/// gives its sources, when the source runs in this fetch (`runs`), the fetch's `window` ends at
-/// or after the rewind's `at`, and the rewind is not applied by `record`'s reading. A stream with
-/// no cursor is given one, set by `window`.
+/// What one fetch did with the tree's rewinds: the streams it rewound, and one line for each
+/// entry it left alone because applying it would lose messages.
+#[derive(Debug, Default)]
+pub struct Rewound<'r> {
+    pub applied: Vec<Applied<'r>>,
+    pub skipped: Vec<String>,
+}
+
+/// Hands each stream a rewind names a cursor that reads it from `from`
+/// ([`crate::source::rewind_cursor`]), in `cursors`, the cursors the fetch gives its sources,
+/// when the source runs in this fetch (`runs`), the fetch's `window` ends at or after the
+/// rewind's `at`, and the rewind is not applied by `record`'s reading. A stream with no cursor is
+/// given one, set by `window`.
+///
+/// It leaves a rewind alone, with a line in [`Rewound::skipped`], when the source's
+/// configuration does not read the stream, when the window that set the stream's cursor is later
+/// than `window` (the cursor move would be refused), or when `from` is later than where the
+/// stream stands: the end of that window, or the time the cursor names when that is earlier.
 ///
 /// # Errors
 ///
-/// Returns an error when the fetch's window id, a stored cursor's window id or a recorded
-/// window id names no time.
+/// Returns an error when the fetch's window id or a stored cursor's window id names no time, or
+/// an entry's time does not parse, which loading the tree refuses.
 pub fn apply<'r>(
     rewinds: &'r [Rewind],
+    sources: &[SourceConfig],
     record: &Record,
     cursors: &mut Cursors,
     window: &WindowId,
     runs: impl Fn(&str) -> bool,
-) -> Result<Vec<Applied<'r>>> {
+) -> Result<Rewound<'r>> {
     let window_end = window.time()?;
-    let mut applied = Vec::new();
+    let mut rewound = Rewound::default();
     for rewind in rewinds {
-        if rewind.at > window_end || !runs(&rewind.source) {
+        let key = Key::of(rewind)?;
+        if key.at > window_end || !runs(&rewind.source) {
             continue;
         }
+        let Some(spec) = sources.iter().find(|spec| spec.id == rewind.source) else {
+            continue;
+        };
         let stored = cursors
             .sources
             .get(&rewind.source)
             .and_then(|streams| streams.get(&rewind.stream));
-        if is_applied(rewind, record, stored)? {
+        if is_applied(&key, record, stored)? {
             continue;
         }
+        let name = || {
+            format!(
+                "source {} stream {}",
+                printable(&rewind.source),
+                printable(&rewind.stream)
+            )
+        };
+        if let Err(why) = crate::source::check_rewind_stream_read(spec, &rewind.stream) {
+            rewound.skipped.push(format!(
+                "{} is not rewound: {}",
+                name(),
+                one_line(&format!("{why:#}"))
+            ));
+            continue;
+        }
+        if let Some(stored) = stored {
+            let set_by = cursor_window(rewind, stored)?;
+            if set_by > *window {
+                rewound.skipped.push(format!(
+                    "{} waits: the window that set its cursor, {set_by}, is later than this fetch's window, {window}; a later fetch applies it",
+                    name()
+                ));
+                continue;
+            }
+            let set_at = set_by.time()?;
+            let position =
+                crate::source::cursor_time(&stored.cursor).map_or(set_at, |time| time.min(set_at));
+            if key.from > position {
+                rewound.skipped.push(format!(
+                    "{} is not rewound: from {} is later than where it stands, {} (its cursor, set by window {set_by}); reading from it would step over what lies between, so give a time no later than that",
+                    name(),
+                    rfc3339(key.from),
+                    rfc3339(position)
+                ));
+                continue;
+            }
+        }
+        let handed = crate::source::rewind_cursor(
+            &spec.kind,
+            stored.map(|stored| stored.cursor.as_str()),
+            key.from,
+        );
         let replaced = stored.map(|stored| stored.window.clone());
         cursors
             .sources
@@ -232,20 +381,34 @@ pub fn apply<'r>(
             .insert(
                 rewind.stream.clone(),
                 Cursor {
-                    cursor: rfc3339(rewind.from),
+                    cursor: handed,
                     window: window.to_string(),
                 },
             );
-        applied.push(Applied { rewind, replaced });
+        rewound.applied.push(Applied {
+            rewind,
+            from: key.from,
+            at: key.at,
+            replaced,
+        });
     }
-    Ok(applied)
+    Ok(rewound)
 }
 
-/// Whether `record` names `rewind` with a window no later than the one that set the stream's
+/// The window that set `stored`, a cursor of `rewind`'s stream.
+fn cursor_window(rewind: &Rewind, stored: &Cursor) -> Result<WindowId> {
+    WindowId::parse(&stored.window).with_context(|| {
+        format!(
+            "reading the window that set the cursor of source {} stream {}",
+            rewind.source, rewind.stream
+        )
+    })
+}
+
+/// Whether `record` names the rewind with a window no later than the one that set the stream's
 /// stored cursor: then that window's cursor move, or a later one, is stored.
-fn is_applied(rewind: &Rewind, record: &Record, stored: Option<&Cursor>) -> Result<bool> {
-    let (Some(spent), Some(stored)) =
-        (record.applied.iter().find(|spent| spent.is(rewind)), stored)
+fn is_applied(key: &Key<'_>, record: &Record, stored: Option<&Cursor>) -> Result<bool> {
+    let (Some(spent), Some(stored)) = (record.applied.iter().find(|spent| spent.is(key)), stored)
     else {
         return Ok(false);
     };
@@ -253,7 +416,7 @@ fn is_applied(rewind: &Rewind, record: &Record, stored: Option<&Cursor>) -> Resu
         WindowId::parse(id).with_context(|| {
             format!(
                 "reading a window of source {} stream {}",
-                rewind.source, rewind.stream
+                key.source, key.stream
             )
         })
     };
@@ -263,31 +426,61 @@ fn is_applied(rewind: &Rewind, record: &Record, stored: Option<&Cursor>) -> Resu
 /// The record a fetch whose window is `window` writes before it moves the cursors: the rewinds
 /// it applied, each with `window`, and every earlier entry of a rewind `rewinds` still names.
 /// `None` when that is the record as it was.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns an error when an entry's time does not parse, which loading the tree refuses.
 pub fn spend(
     rewinds: &[Rewind],
     record: &Record,
     applied: &[Applied<'_>],
     window: &WindowId,
-) -> Option<Record> {
+) -> Result<Option<Record>> {
+    let keys = rewinds.iter().map(Key::of).collect::<Result<Vec<_>>>()?;
     let mut next = Record {
         version: 1,
         applied: record
             .applied
             .iter()
-            .filter(|spent| rewinds.iter().any(|rewind| spent.is(rewind)))
-            .filter(|spent| !applied.iter().any(|now| spent.is(now.rewind)))
+            .filter(|spent| keys.iter().any(|key| spent.is(key)))
+            .filter(|spent| !applied.iter().any(|now| spent.is(&now.key())))
             .cloned()
             .collect(),
     };
     next.applied.extend(applied.iter().map(|now| Spent {
         source: now.rewind.source.clone(),
         stream: now.rewind.stream.clone(),
-        from: now.rewind.from,
-        at: now.rewind.at,
+        from: now.from,
+        at: now.at,
         window: window.to_string(),
     }));
-    (next != *record).then_some(next)
+    Ok((next != *record).then_some(next))
+}
+
+/// The record once the cursors moved (`moved`): `record` without each rewind of `applied` whose
+/// stream did not move its cursor. `None` when every one moved.
+#[must_use]
+pub fn keep_moved(
+    record: &Record,
+    applied: &[Applied<'_>],
+    moved: &AdvanceOutcome,
+) -> Option<Record> {
+    let advanced = moved
+        .advanced
+        .iter()
+        .map(|advanced| (advanced.source.as_str(), advanced.stream.as_str()))
+        .collect::<BTreeSet<_>>();
+    let unmoved = applied
+        .iter()
+        .filter(|now| !advanced.contains(&(now.rewind.source.as_str(), now.rewind.stream.as_str())))
+        .collect::<Vec<_>>();
+    if unmoved.is_empty() {
+        return None;
+    }
+    let mut next = record.clone();
+    next.applied
+        .retain(|spent| !unmoved.iter().any(|now| spent.is(&now.key())));
+    Some(next)
 }
 
 /// Writes the record, replaced whole, readable by this user alone, as the cursors are.
@@ -301,8 +494,8 @@ pub fn write(path: &Path, record: &Record) -> Result<()> {
 }
 
 /// Says each stream this fetch rewound whose cursor it did not move (`moved`): the stream
-/// failed, its source did not read it, or a later window had moved it. Its record names a
-/// window later than the one that set its cursor, so the next fetch rewinds it again.
+/// failed, or its source did not read it. Its record was dropped, so the next fetch rewinds it
+/// again.
 pub fn report_unmoved(applied: &[Applied<'_>], moved: &AdvanceOutcome) {
     for now in applied {
         let (source, stream) = (&now.rewind.source, &now.rewind.stream);
@@ -325,235 +518,4 @@ fn rfc3339(time: DateTime<Utc>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use anyhow::Result;
-    use chrono::{DateTime, Utc};
-
-    use super::{apply, spend, Record, Rewind, Spent};
-    use crate::cursor::{Cursor, Cursors};
-    use crate::windows::WindowId;
-
-    fn at(value: &str) -> Result<DateTime<Utc>> {
-        Ok(DateTime::parse_from_rfc3339(value)?.with_timezone(&Utc))
-    }
-
-    /// A rewind of the example drive's stream from 2026-11-01, at 2026-12-01T00:00:00Z.
-    fn rewind() -> Result<Rewind> {
-        Ok(Rewind {
-            source: "drive".to_owned(),
-            stream: "shared-drive:0AEXAMPLEDRIVE01".to_owned(),
-            from: at("2026-11-01T00:00:00Z")?,
-            at: at("2026-12-01T00:00:00Z")?,
-        })
-    }
-
-    /// The record of [`rewind`] applied by `window`.
-    fn spent(window: &str) -> Result<Record> {
-        let rewind = rewind()?;
-        Ok(Record {
-            version: 1,
-            applied: vec![Spent {
-                source: rewind.source,
-                stream: rewind.stream,
-                from: rewind.from,
-                at: rewind.at,
-                window: window.to_owned(),
-            }],
-        })
-    }
-
-    /// The example drive's stream, at `cursor`, set by `window`.
-    fn stored(cursor: &str, window: &str) -> Cursors {
-        Cursors {
-            version: 1,
-            sources: BTreeMap::from([(
-                "drive".to_owned(),
-                BTreeMap::from([(
-                    "shared-drive:0AEXAMPLEDRIVE01".to_owned(),
-                    Cursor {
-                        cursor: cursor.to_owned(),
-                        window: window.to_owned(),
-                    },
-                )]),
-            )]),
-        }
-    }
-
-    fn cursor_of(cursors: &Cursors) -> Option<(&str, &str)> {
-        cursors
-            .sources
-            .get("drive")
-            .and_then(|streams| streams.get("shared-drive:0AEXAMPLEDRIVE01"))
-            .map(|cursor| (cursor.cursor.as_str(), cursor.window.as_str()))
-    }
-
-    const TOKEN: &str = "4021@2026-11-30T23:45:00Z";
-    const BEFORE: &str = "20261130T234500Z-0000";
-    const AT: &str = "20261201T000000Z-0001";
-    const AFTER: &str = "20261201T001500Z-0000";
-
-    /// The fetch whose window ends at `at` hands the stream `from`, and says which window set
-    /// the cursor it replaces. Control: a stream no rewind names keeps its cursor.
-    #[test]
-    fn the_first_window_at_or_after_at_reads_the_stream_from_its_time() -> Result<()> {
-        let rewinds = [rewind()?];
-        let mut cursors = stored(TOKEN, BEFORE);
-        cursors
-            .sources
-            .entry("drive".to_owned())
-            .or_default()
-            .insert(
-                "drive".to_owned(),
-                Cursor {
-                    cursor: TOKEN.to_owned(),
-                    window: BEFORE.to_owned(),
-                },
-            );
-        let window = WindowId::parse(AT)?;
-        let applied = apply(&rewinds, &Record::default(), &mut cursors, &window, |_| {
-            true
-        })?;
-        assert_eq!(cursor_of(&cursors), Some(("2026-11-01T00:00:00Z", AT)));
-        assert_eq!(
-            cursors
-                .sources
-                .get("drive")
-                .and_then(|streams| streams.get("drive"))
-                .map(|cursor| cursor.cursor.as_str()),
-            Some(TOKEN)
-        );
-        let lines = applied.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert_eq!(
-            lines,
-            [format!(
-                "source drive stream shared-drive:0AEXAMPLEDRIVE01 reads from 2026-11-01T00:00:00Z in place of the cursor window {BEFORE} set (ingest.rewind, at 2026-12-01T00:00:00Z)"
-            )]
-        );
-        Ok(())
-    }
-
-    /// A fetch whose window ends before `at` leaves the stream's cursor as it is.
-    #[test]
-    fn a_window_before_at_leaves_the_cursor() -> Result<()> {
-        let rewinds = [rewind()?];
-        let mut cursors = stored(TOKEN, BEFORE);
-        let window = WindowId::parse("20261130T235959Z-0000")?;
-        let applied = apply(&rewinds, &Record::default(), &mut cursors, &window, |_| {
-            true
-        })?;
-        assert!(applied.is_empty(), "{applied:?}");
-        assert_eq!(cursor_of(&cursors), Some((TOKEN, BEFORE)));
-        Ok(())
-    }
-
-    /// Once the window the record names, or a later one, set the stream's cursor, no later fetch
-    /// rewinds it again: it reads on from that cursor.
-    #[test]
-    fn a_rewind_already_applied_does_nothing_on_later_runs() -> Result<()> {
-        let rewinds = [rewind()?];
-        let next = "4100@2026-11-08T00:00:00Z";
-        for set_by in [AT, AFTER] {
-            let mut cursors = stored(next, set_by);
-            let window = WindowId::parse("20261201T003000Z-0000")?;
-            let applied = apply(&rewinds, &spent(AT)?, &mut cursors, &window, |_| true)?;
-            assert!(applied.is_empty(), "{set_by}: {applied:?}");
-            assert_eq!(cursor_of(&cursors), Some((next, set_by)));
-        }
-        Ok(())
-    }
-
-    /// A fetch that stopped after it wrote the record and before it moved the cursor leaves a
-    /// record whose window is later than the one that set the cursor: the rewind did not take,
-    /// so the next fetch applies it again. Control: with the cursor move stored, it does not.
-    #[test]
-    fn a_record_whose_cursor_move_was_not_stored_applies_again() -> Result<()> {
-        let rewinds = [rewind()?];
-        let window = WindowId::parse("20261201T003000Z-0000")?;
-        let mut lost = stored(TOKEN, BEFORE);
-        let again = apply(&rewinds, &spent(AT)?, &mut lost, &window, |_| true)?;
-        assert_eq!(again.len(), 1, "{again:?}");
-        assert_eq!(
-            cursor_of(&lost),
-            Some(("2026-11-01T00:00:00Z", "20261201T003000Z-0000"))
-        );
-        let mut kept = stored("4100@2026-11-08T00:00:00Z", AT);
-        let none = apply(&rewinds, &spent(AT)?, &mut kept, &window, |_| true)?;
-        assert!(none.is_empty(), "{none:?}");
-        Ok(())
-    }
-
-    /// An entry that reaches the fetch after its `at`, by which time later windows moved the
-    /// stream's cursor, still applies once: only the record says a rewind was applied.
-    #[test]
-    fn a_rewind_first_seen_after_its_at_applies() -> Result<()> {
-        let rewinds = [rewind()?];
-        let mut cursors = stored(TOKEN, "20261205T000000Z-0000");
-        let window = WindowId::parse("20261205T001500Z-0000")?;
-        let applied = apply(&rewinds, &Record::default(), &mut cursors, &window, |_| {
-            true
-        })?;
-        assert_eq!(applied.len(), 1, "{applied:?}");
-        Ok(())
-    }
-
-    /// A stream with no cursor reads from the rewind's time rather than the backfill.
-    #[test]
-    fn a_stream_with_no_cursor_reads_from_the_rewinds_time() -> Result<()> {
-        let rewinds = [rewind()?];
-        let mut cursors = Cursors::default();
-        let window = WindowId::parse(AT)?;
-        let applied = apply(&rewinds, &Record::default(), &mut cursors, &window, |_| {
-            true
-        })?;
-        assert_eq!(cursor_of(&cursors), Some(("2026-11-01T00:00:00Z", AT)));
-        assert_eq!(
-            applied.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            ["source drive stream shared-drive:0AEXAMPLEDRIVE01 reads from 2026-11-01T00:00:00Z; it had no cursor (ingest.rewind, at 2026-12-01T00:00:00Z)"]
-        );
-        Ok(())
-    }
-
-    /// A fetch that does not run the source (`ctx fetch --only` another) leaves its stream for
-    /// a fetch that does.
-    #[test]
-    fn a_fetch_that_does_not_run_the_source_leaves_its_cursor() -> Result<()> {
-        let rewinds = [rewind()?];
-        let mut cursors = stored(TOKEN, BEFORE);
-        let window = WindowId::parse(AT)?;
-        let applied = apply(
-            &rewinds,
-            &Record::default(),
-            &mut cursors,
-            &window,
-            |source| source == "gmail",
-        )?;
-        assert!(applied.is_empty(), "{applied:?}");
-        assert_eq!(cursor_of(&cursors), Some((TOKEN, BEFORE)));
-        Ok(())
-    }
-
-    /// The record a fetch writes names each rewind it applied with its window, keeps the earlier
-    /// entries of rewinds `ctx.toml` still names, and drops the rest; a fetch that applied
-    /// nothing and drops nothing writes none.
-    #[test]
-    fn the_record_keeps_the_applied_rewinds_ctx_toml_still_names() -> Result<()> {
-        let rewinds = [rewind()?];
-        let window = WindowId::parse(AT)?;
-        let mut cursors = stored(TOKEN, BEFORE);
-        let applied = apply(&rewinds, &Record::default(), &mut cursors, &window, |_| {
-            true
-        })?;
-        assert_eq!(
-            spend(&rewinds, &Record::default(), &applied, &window),
-            Some(spent(AT)?)
-        );
-        assert_eq!(spend(&rewinds, &spent(AT)?, &[], &window), None);
-        assert_eq!(
-            spend(&[], &spent(AT)?, &[], &window),
-            Some(Record::default())
-        );
-        Ok(())
-    }
-}
+mod tests;

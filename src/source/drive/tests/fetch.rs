@@ -953,3 +953,71 @@ fn a_withheld_meet_transcript_is_exported_and_logged_once() -> Result<()> {
     }
     Ok(())
 }
+
+/// A rewind ([`crate::rewind`]) of the changes feed keeps the token it replaces: the run lists by
+/// time from the rewind's start under that token, takes no new one, and names it once its listing
+/// reaches the window end. So the next run reads the feed from the stored token, which names a
+/// file shared in the gap with an old modified time that no listing by time finds. Control: the
+/// cursor a rewind hands over for a stream with no token is the bare time.
+#[test]
+fn a_rewind_keeps_the_changes_token_it_replaces() -> Result<()> {
+    let from = DateTime::parse_from_rfc3339("2026-10-20T00:00:00Z")?.with_timezone(&Utc);
+    let handed = crate::source::rewind_cursor("drive", Some("token-9@2026-10-25T17:45:00Z"), from);
+    assert_eq!(handed, "2026-10-20T00:00:00Z/2026-10-20T00:00:00Z#token-9");
+    assert_eq!(
+        crate::source::rewind_cursor("drive", Some("2026-10-24T00:00:00Z"), from),
+        "2026-10-20T00:00:00Z"
+    );
+
+    let rewound = FakeDriveApi {
+        start_page_token: "token-10".to_owned(),
+        ..FakeDriveApi::default()
+    };
+    let messages = run_fetch(
+        &rewound,
+        &request(json!({"meet": false}), Some((STREAM_CHANGES, &handed)))?,
+    )?;
+    assert_eq!(
+        *rewound.calls.borrow(),
+        ["files modifiedTime > '2026-10-20T00:00:00Z' and trashed = false"]
+    );
+    let next = stream_cursor(&messages, STREAM_CHANGES).context("the rewound run moved on")?;
+    assert_eq!(next, "token-9@2026-10-25T18:00:00Z");
+
+    let shared_in_the_gap = document_at(
+        "1OldPlanSharedInTheGap000000",
+        "Old plan",
+        "2026-09-01T00:00:00Z",
+    );
+    let after = FakeDriveApi {
+        pages: BTreeMap::from([(
+            "token-9".to_owned(),
+            Changes {
+                files: vec![shared_in_the_gap],
+                next_page_token: "token-11".to_owned(),
+                ..Changes::default()
+            },
+        )]),
+        exports: BTreeMap::from([(
+            "1OldPlanSharedInTheGap000000".to_owned(),
+            ("Shared after the last fetch.".to_owned(), false),
+        )]),
+        ..FakeDriveApi::default()
+    };
+    let messages = run_fetch(
+        &after,
+        &request(json!({"meet": false}), Some((STREAM_CHANGES, &next)))?,
+    )?;
+    assert_eq!(
+        after.calls.borrow().first().map(String::as_str),
+        Some("changes token-9")
+    );
+    assert_eq!(
+        records(&messages)
+            .iter()
+            .map(|record| record.pointer.as_str())
+            .collect::<Vec<_>>(),
+        ["drive:1OldPlanSharedInTheGap000000"]
+    );
+    Ok(())
+}

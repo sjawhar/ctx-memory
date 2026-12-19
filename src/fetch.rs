@@ -209,8 +209,8 @@ fn load_cursors(data: &DataDir) -> Result<cursor::Cursors> {
 }
 
 /// Applies the tree's rewinds to the cursors this fetch gives its sources (`given`), saying each
-/// in one line ([`crate::rewind`]). It runs under the fetch lease, so the cursors the rewinds
-/// replace are the ones this fetch moves.
+/// it applies, and each it leaves alone and why, in one line ([`crate::rewind`]). It runs under
+/// the fetch lease, so the cursors the rewinds replace are the ones this fetch moves.
 fn begin_rewinds<'c>(
     context: &'c Context,
     data: &DataDir,
@@ -221,22 +221,27 @@ fn begin_rewinds<'c>(
     let record = rewind::load(&data.rewinds());
     let rewound = rewind::apply(
         &context.config.ingest.rewind,
+        &context.config.sources,
         &record,
         given,
         window,
         |source| only.is_empty() || only.iter().any(|selected| selected == source),
     )?;
-    for applied in &rewound {
+    for applied in &rewound.applied {
         eprintln!("ctx fetch: rewind: {applied}");
     }
-    Ok((record, rewound))
+    for skipped in &rewound.skipped {
+        eprintln!("ctx fetch: rewind: {skipped}");
+    }
+    Ok((record, rewound.applied))
 }
 
-/// Writes the record of the rewinds this fetch applied, then moves the cursor of every stream
-/// that stored its messages, both under the fetch lease. The record comes first, so no stored
-/// cursor move from a rewind stands without its record; a record whose cursor move a stopped
-/// fetch did not store names a later window than the stream's cursor, which leaves the rewind to
-/// apply again ([`crate::rewind`]).
+/// Writes the record of the rewinds this fetch applied, moves the cursor of every stream that
+/// stored its messages, then drops from the record each rewind whose stream did not move, all
+/// under the fetch lease, in that order. The record comes first, so no stored cursor move from a
+/// rewind stands without its record; a record whose cursor move a stopped fetch did not store
+/// names a later window than the stream's cursor, which leaves the rewind to apply again
+/// ([`crate::rewind`]).
 fn move_cursors(
     context: &Context,
     data: &DataDir,
@@ -246,12 +251,17 @@ fn move_cursors(
     rewound: &[rewind::Applied<'_>],
 ) -> Result<AdvanceOutcome> {
     let window = &published.window.id;
-    if let Some(next) = rewind::spend(&context.config.ingest.rewind, record, rewound, window) {
+    let written = rewind::spend(&context.config.ingest.rewind, record, rewound, window)?;
+    if let Some(next) = &written {
         check_lease(lease, "recording the rewinds")?;
-        rewind::write(&data.rewinds(), &next)?;
+        rewind::write(&data.rewinds(), next)?;
     }
     check_lease(lease, "moving the cursors")?;
     let cursors = cursor::advance(&data.cursors(), window, &published.manifest)?;
+    if let Some(kept) = rewind::keep_moved(written.as_ref().unwrap_or(record), rewound, &cursors) {
+        check_lease(lease, "dropping the rewinds whose stream did not move")?;
+        rewind::write(&data.rewinds(), &kept)?;
+    }
     rewind::report_unmoved(rewound, &cursors);
     Ok(cursors)
 }
