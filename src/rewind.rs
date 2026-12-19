@@ -5,14 +5,15 @@
 //! stream of one source, the time to read it from (`from`), and the time it takes effect (`at`).
 //! The first fetch whose window ends at or after `at` hands the source a cursor that reads the
 //! stream from `from` in place of its stored one ([`crate::source::rewind_cursor`]): the bare
-//! time, or, for a Drive, Gmail or Calendar stream whose cursor carries a token, a sliced cursor
-//! that keeps that token, so what changed since the last fetch that no listing by time names is
-//! still read.
+//! time, or, for a Drive, Gmail or Calendar stream whose cursor carries a token and a Matrix room
+//! whose cursor names an event, a sliced cursor that keeps that token or event, so what changed
+//! since the last fetch that no listing by time names is still read.
 //!
 //! A fetch leaves an entry alone, saying why, when applying it would lose messages: its window
 //! is older than the one that set the stream's cursor (the cursor move would be refused, and the
 //! rest of the gap never read), `from` is later than where the stream stands (it would step over
-//! what lies between), or the source's configuration no longer reads the stream.
+//! what lies between: where its cursor stands, or, with no cursor, where its backfill starts), or
+//! the source's configuration no longer reads the stream.
 //!
 //! `rewinds.json` in the data directory records each rewind a fetch applied, by its source,
 //! stream, `from` and `at`, and the window that applied it. Under the fetch lease, once the
@@ -293,14 +294,16 @@ pub struct Rewound<'r> {
 
 /// Hands each stream a rewind names a cursor that reads it from `from`
 /// ([`crate::source::rewind_cursor`]), in `cursors`, the cursors the fetch gives its sources,
-/// when the source runs in this fetch (`runs`), the fetch's `window` ends at or after the
-/// rewind's `at`, and the rewind is not applied by `record`'s reading. A stream with no cursor is
-/// given one, set by `window`.
+/// when the source runs in this fetch, the fetch's `window` ends at or after the rewind's `at`,
+/// and the rewind is not applied by `record`'s reading. `reach` says whether a source runs: the
+/// start of its backfill when it does, `None` when it does not. A stream with no cursor is given
+/// one, set by `window`.
 ///
 /// It leaves a rewind alone, with a line in [`Rewound::skipped`], when the source's
 /// configuration does not read the stream, when the window that set the stream's cursor is later
 /// than `window` (the cursor move would be refused), or when `from` is later than where the
-/// stream stands: the end of that window, or the time the cursor names when that is earlier.
+/// stream stands: the end of that window, or the time the cursor names when that is earlier, or,
+/// for a stream with no cursor, the start of the backfill it would read.
 ///
 /// # Errors
 ///
@@ -312,15 +315,18 @@ pub fn apply<'r>(
     record: &Record,
     cursors: &mut Cursors,
     window: &WindowId,
-    runs: impl Fn(&str) -> bool,
+    reach: impl Fn(&str) -> Option<DateTime<Utc>>,
 ) -> Result<Rewound<'r>> {
     let window_end = window.time()?;
     let mut rewound = Rewound::default();
     for rewind in rewinds {
         let key = Key::of(rewind)?;
-        if key.at > window_end || !runs(&rewind.source) {
+        if key.at > window_end {
             continue;
         }
+        let Some(backfill_start) = reach(&rewind.source) else {
+            continue;
+        };
         let Some(spec) = sources.iter().find(|spec| spec.id == rewind.source) else {
             continue;
         };
@@ -346,27 +352,34 @@ pub fn apply<'r>(
             ));
             continue;
         }
-        if let Some(stored) = stored {
-            let set_by = cursor_window(rewind, stored)?;
-            if set_by > *window {
-                rewound.skipped.push(format!(
-                    "{} waits: the window that set its cursor, {set_by}, is later than this fetch's window, {window}; a later fetch applies it",
-                    name()
-                ));
-                continue;
+        let (position, whence) = match stored {
+            Some(stored) => {
+                let set_by = cursor_window(rewind, stored)?;
+                if set_by > *window {
+                    rewound.skipped.push(format!(
+                        "{} waits: the window that set its cursor, {set_by}, is later than this fetch's window, {window}; a later fetch applies it",
+                        name()
+                    ));
+                    continue;
+                }
+                let set_at = set_by.time()?;
+                let position = crate::source::cursor_time(&stored.cursor)
+                    .map_or(set_at, |time| time.min(set_at));
+                (position, format!("its cursor, set by window {set_by}"))
             }
-            let set_at = set_by.time()?;
-            let position =
-                crate::source::cursor_time(&stored.cursor).map_or(set_at, |time| time.min(set_at));
-            if key.from > position {
-                rewound.skipped.push(format!(
-                    "{} is not rewound: from {} is later than where it stands, {} (its cursor, set by window {set_by}); reading from it would step over what lies between, so give a time no later than that",
-                    name(),
-                    rfc3339(key.from),
-                    rfc3339(position)
-                ));
-                continue;
-            }
+            None => (
+                backfill_start,
+                "the start of its backfill, as it has no cursor".to_owned(),
+            ),
+        };
+        if key.from > position {
+            rewound.skipped.push(format!(
+                "{} is not rewound: from {} is later than where it stands, {} ({whence}); reading from it would step over what lies between, so give a time no later than that",
+                name(),
+                rfc3339(key.from),
+                rfc3339(position)
+            ));
+            continue;
         }
         let handed = crate::source::rewind_cursor(
             &spec.kind,

@@ -15,7 +15,7 @@ use ctx_memory::lease::Lease;
 use serde_json::{json, Value};
 
 use crate::cli::{ctx, tree_with};
-use crate::fixtures::{homeserver, remove, scratch, ALICE, BANK, FAMILY};
+use crate::fixtures::{homeserver, remove, scratch, ALICE, BANK, BOB, FAMILY};
 use crate::support::fake_gcs::FakeGcs;
 use crate::support::fake_http::FakeHttp;
 use crate::support::fake_matrix::FakeMatrix;
@@ -23,6 +23,27 @@ use crate::support::windows::published_manifests;
 
 fn rfc3339(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// The cursor a rewind from `from` hands a room whose stored cursor was `replaced`: the time, and
+/// the event that cursor names, which the read keeps; the bare time for a room with no cursor.
+fn handed(from: DateTime<Utc>, replaced: Option<&str>) -> String {
+    let time = rfc3339(from);
+    replaced
+        .and_then(|cursor| cursor.rsplit_once('@'))
+        .map_or_else(
+            || time.clone(),
+            |(event, _)| format!("{time}/{time}#{event}"),
+        )
+}
+
+/// Asserts that `used` reads the room from `from` and keeps an event.
+fn assert_kept_event(used: Option<&str>, from: DateTime<Utc>) {
+    let time = rfc3339(from);
+    assert!(
+        used.is_some_and(|used| used.starts_with(&format!("{time}/{time}#$"))),
+        "{used:?} does not read from {time} keeping an event"
+    );
 }
 
 /// An `[[ingest.rewind]]` entry for the room `stream`.
@@ -168,7 +189,7 @@ fn each_rewind_reads_its_own_room_from_its_time_once() -> Result<()> {
     // The second fetch reads the family room from the rewind's time: it reads its message
     // again, which is not new, so the window holds no record of it.
     let (family2, bank2) = (room(w2, FAMILY)?, room(w2, BANK)?);
-    assert_eq!(family2.used.as_deref(), Some(rfc3339(from).as_str()));
+    assert_eq!(family2.used, Some(handed(from, family1.next.as_deref())));
     assert_eq!(
         family2.records, 0,
         "the family room's message was stored twice"
@@ -191,7 +212,7 @@ fn each_rewind_reads_its_own_room_from_its_time_once() -> Result<()> {
         family3.used, family2.next,
         "the spent entry rewound the family room again"
     );
-    assert_eq!(bank3.used.as_deref(), Some(rfc3339(from).as_str()));
+    assert_eq!(bank3.used, Some(handed(from, bank2.next.as_deref())));
     assert_eq!(bank3.records, 0, "the bank room's message was stored twice");
     assert_rewound(&rewind_lines(&third), BANK, from)?;
 
@@ -272,8 +293,8 @@ impl Run {
     fn assert_applied_by_the_second(&self) -> Result<()> {
         assert_rewound(&rewind_lines(&self.outputs[1]), FAMILY, self.from)?;
         assert_eq!(
-            self.family[1].used.as_deref(),
-            Some(rfc3339(self.from).as_str())
+            self.family[1].used,
+            Some(handed(self.from, self.family[0].next.as_deref()))
         );
         assert_eq!(
             self.record
@@ -296,10 +317,7 @@ impl Run {
     /// fourth read on from the cursor the third stored.
     fn assert_applied_again_by_the_third(&self) -> Result<()> {
         assert_rewound(&rewind_lines(&self.outputs[2]), FAMILY, self.from)?;
-        assert_eq!(
-            self.family[2].used.as_deref(),
-            Some(rfc3339(self.from).as_str())
-        );
+        assert_kept_event(self.family[2].used.as_deref(), self.from);
         assert_eq!(
             self.family[2].records, 0,
             "the family room's message was stored twice"
@@ -399,10 +417,7 @@ fn a_fetch_older_than_the_cursors_window_leaves_the_rewind_for_a_later_one() -> 
     assert_rewound(&rewind_lines(&last), FAMILY, from)?;
     let windows = windows?;
     let newest = windows.last().context("no window")?;
-    assert_eq!(
-        room(newest, FAMILY)?.used.as_deref(),
-        Some(rfc3339(from).as_str())
-    );
+    assert_kept_event(room(newest, FAMILY)?.used.as_deref(), from);
     Ok(())
 }
 
@@ -464,8 +479,132 @@ fn a_from_later_than_the_rooms_position_is_not_applied() -> Result<()> {
         bail!("{} windows were published, not two", windows.len());
     };
     let family = room(second_window, FAMILY)?;
-    assert_ne!(family.used.as_deref(), Some(rfc3339(from).as_str()));
+    assert!(
+        !family
+            .used
+            .as_deref()
+            .is_some_and(|used| used.contains(&rfc3339(from))),
+        "{:?}",
+        family.used
+    );
     assert_eq!(family.records, 2, "Between and After were not both stored");
+    Ok(())
+}
+
+/// A room with no cursor reads from its backfill start, so an entry whose `from` is later than
+/// that start would step over what lies between: the account joined the room after the last
+/// fetch, and the entry reads it from between its two messages. The fetch does not rewind, says
+/// why, records nothing, and reads the room's backfill, so both messages are stored.
+#[test]
+fn a_from_later_than_a_new_rooms_backfill_start_is_not_applied() -> Result<()> {
+    let now = Utc::now().trunc_subsecs(0);
+    let (first_end, second_end) = (now - Duration::minutes(40), now - Duration::minutes(10));
+    let server = homeserver()?;
+    let root = scratch("cli-rewind-new-room")?;
+    let tree = tree_with(&root, &server, "")?;
+    let data = root.join("data");
+
+    let first = fetch(&root, &tree, first_end)?;
+    server.room(BANK, Some("Bank"))?;
+    server.member(BANK, ALICE, "Alice")?;
+    server.text(
+        BANK,
+        ALICE,
+        (first_end + Duration::minutes(5)).timestamp_millis(),
+        "Early",
+    )?;
+    server.text(
+        BANK,
+        ALICE,
+        (first_end + Duration::minutes(15)).timestamp_millis(),
+        "Later",
+    )?;
+    let from = first_end + Duration::minutes(10);
+    tree_with(
+        &root,
+        &server,
+        &entry(BANK, from, first_end + Duration::minutes(12)),
+    )?;
+    let second = fetch(&root, &tree, second_end)?;
+    let record = std::fs::read(data.join("rewinds.json")).ok();
+    let windows = manifests(&data);
+    remove(&root)?;
+
+    assert_ok(&first);
+    assert_ok(&second);
+    let said = rewind_lines(&second);
+    let [line] = said.as_slice() else {
+        bail!("the second fetch said {said:?}, not one rewind line");
+    };
+    assert!(
+        line.starts_with(&format!(
+            "ctx fetch: rewind: source matrix stream {BANK} is not rewound: from {} is later than where it stands, {} (the start of its backfill, as it has no cursor)",
+            rfc3339(from),
+            rfc3339(second_end - Duration::hours(24))
+        )),
+        "{line}"
+    );
+    assert!(
+        record.is_none(),
+        "a rewind that was not applied was recorded"
+    );
+    let windows = windows?;
+    let [_, second_window] = windows.as_slice() else {
+        bail!("{} windows were published, not two", windows.len());
+    };
+    assert_eq!(
+        room(second_window, BANK)?.records,
+        2,
+        "Early and Later were not both stored"
+    );
+    Ok(())
+}
+
+/// A rewound room keeps the event its cursor named, as a Drive, Gmail or Calendar stream keeps
+/// its token: every event placed after that one in the timeline is read, whatever its date. Here
+/// a bridge delivers, after the stored event, one event dated before `from` and one dated after
+/// it; the homeserver's first event at `from` is the late one placed last, so the read by time
+/// alone would leave out the earlier-dated one. Both are stored.
+#[test]
+fn a_rewound_room_keeps_every_event_placed_after_its_cursors_event() -> Result<()> {
+    let now = Utc::now().trunc_subsecs(0);
+    let (first_end, second_end) = (now - Duration::minutes(20), now - Duration::minutes(10));
+    let server = two_rooms(first_end)?;
+    let root = scratch("cli-rewind-late-bridged")?;
+    let tree = tree_with(&root, &server, "")?;
+    let data = root.join("data");
+
+    let first = fetch(&root, &tree, first_end)?;
+    server.text(
+        FAMILY,
+        BOB,
+        (first_end - Duration::minutes(120)).timestamp_millis(),
+        "Bridged late, dated before the rewind",
+    )?;
+    server.text(
+        FAMILY,
+        BOB,
+        (first_end - Duration::minutes(75)).timestamp_millis(),
+        "Bridged late, dated after the rewind",
+    )?;
+    let from = first_end - Duration::minutes(90);
+    tree_with(&root, &server, &entry(FAMILY, from, second_end))?;
+    let second = fetch(&root, &tree, second_end)?;
+    let windows = manifests(&data);
+    remove(&root)?;
+
+    assert_ok(&first);
+    assert_ok(&second);
+    assert_rewound(&rewind_lines(&second), FAMILY, from)?;
+    let windows = windows?;
+    let [_, second_window] = windows.as_slice() else {
+        bail!("{} windows were published, not two", windows.len());
+    };
+    assert_eq!(
+        room(second_window, FAMILY)?.records,
+        2,
+        "both late events were not stored: {second_window}"
+    );
     Ok(())
 }
 
@@ -591,9 +730,6 @@ fn no_rewind_applies_without_the_fetch_lease() -> Result<()> {
     let [_, second] = windows.as_slice() else {
         bail!("{} windows were published, not two", windows.len());
     };
-    assert_eq!(
-        room(second, FAMILY)?.used.as_deref(),
-        Some(rfc3339(from).as_str())
-    );
+    assert_kept_event(room(second, FAMILY)?.used.as_deref(), from);
     Ok(())
 }

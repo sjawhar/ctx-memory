@@ -541,7 +541,7 @@ fn collect_from_listing<C: GmailApi + ?Sized>(
             } else {
                 let began_at = began.to_rfc3339_opts(SecondsFormat::Secs, true);
                 warnings.push(Warning::new(format!(
-                    "Gmail history {}, read when this listing began at {began_at}, is no longer available; listing again from {began_at} under a new history ID",
+                    "Gmail history {}, read before this listing began at {began_at} or before the rewind that started it, is no longer available; listing again from {began_at} under a new history ID",
                     slice.token
                 )));
                 (began, began, api.latest_history_id()?)

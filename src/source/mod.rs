@@ -365,21 +365,26 @@ pub fn check_rewind_stream_read(spec: &SourceConfig, stream: &str) -> Result<()>
 /// The cursor a rewind ([`crate::rewind`]) hands a stream of a source of `kind`, whose stored
 /// cursor is `stored`, so it reads from `from`.
 ///
-/// A Drive, Gmail or Calendar stream keeps the token its stored cursor carries, written as a
-/// [`SliceCursor`] that began and reaches `from`: the source lists by time from `from` under that
-/// token, takes none of its own, and follows it once its listing reaches the window end. So what
-/// changed since the last fetch that no listing by time names — a file shared with an old
-/// modified time, mail imported with an old date, an event moved out of the span — is read too.
-/// Any other stream, and one whose cursor carries no token, is handed the bare time.
+/// A Drive, Gmail or Calendar stream keeps the token its stored cursor carries, and a Matrix room
+/// the event its cursor names, written as a [`SliceCursor`] that reaches `from` and began at
+/// `from`, or at the start of the catch-up the stream was in when that is earlier. The source
+/// lists by time from `from` under that token and follows it once its listing reaches the window
+/// end, so what changed since the last fetch that no listing by time names — a file shared with
+/// an old modified time, mail imported with an old date, an event moved out of the span, a
+/// message a bridge delivered late with an old date — is read too; a token that expires lists
+/// again from where the slices began. Any other stream, and one whose cursor carries no token, is
+/// handed the bare time.
 #[must_use]
 pub fn rewind_cursor(kind: &str, stored: Option<&str>, from: DateTime<Utc>) -> String {
-    let token = stored
-        .filter(|_| matches!(kind, "drive" | "gmail" | "calendar"))
-        .and_then(cursor_token);
-    token.map_or_else(
-        || from.to_rfc3339_opts(SecondsFormat::AutoSi, true),
-        |token| slice_cursor(Some(from), from, token),
-    )
+    let kept = stored.filter(|_| matches!(kind, "drive" | "gmail" | "calendar" | "matrix"));
+    let Some(token) = kept.and_then(cursor_token) else {
+        return from.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+    };
+    let began = kept
+        .and_then(SliceCursor::parse)
+        .and_then(|slice| slice.began)
+        .map_or(from, |began| began.min(from));
+    slice_cursor(Some(began), from, token)
 }
 
 /// The token a stored cursor carries, when it carries one.

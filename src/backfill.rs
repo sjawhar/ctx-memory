@@ -66,6 +66,33 @@ impl Backfills {
         window_end: DateTime<Utc>,
         backfill_hours: u32,
     ) -> Reach {
+        let (start, reach) = self.reckon(source, window_end, backfill_hours);
+        self.sources.insert(source.to_owned(), start);
+        reach
+    }
+
+    /// Where `source`'s backfill starts in a fetch ending at `window_end`, as [`Self::begin`]
+    /// reckons it and the source reads it: `window_end` less the whole hours it asks for. It notes
+    /// nothing.
+    pub(crate) fn start(
+        &self,
+        source: &str,
+        window_end: DateTime<Utc>,
+        backfill_hours: u32,
+    ) -> DateTime<Utc> {
+        let (_, reach) = self.reckon(source, window_end, backfill_hours);
+        window_end
+            .checked_sub_signed(Duration::hours(i64::from(reach.hours)))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC)
+    }
+
+    /// The start [`Self::begin`] notes for `source`, and how far back its backfill reaches.
+    fn reckon(
+        &self,
+        source: &str,
+        window_end: DateTime<Utc>,
+        backfill_hours: u32,
+    ) -> (DateTime<Utc>, Reach) {
         let configured = window_end - Duration::hours(i64::from(backfill_hours));
         let unstored_since = self
             .sources
@@ -73,16 +100,18 @@ impl Backfills {
             .copied()
             .filter(|start| *start < configured);
         let start = unstored_since.unwrap_or(configured);
-        self.sources.insert(source.to_owned(), start);
         let span = window_end - start;
         let mut hours = span.num_hours();
         if Duration::hours(hours) < span {
             hours += 1;
         }
-        Reach {
-            hours: u32::try_from(hours).unwrap_or(u32::MAX),
-            unstored_since,
-        }
+        (
+            start,
+            Reach {
+                hours: u32::try_from(hours).unwrap_or(u32::MAX),
+                unstored_since,
+            },
+        )
     }
 
     /// Forgets the backfill start of each source of a published window whose backfill reads

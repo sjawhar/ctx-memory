@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result};
+use chrono::{DateTime, Utc};
 
 use super::{apply, keep_moved, load, spend, Record, Rewind, Spent};
 use crate::config::SourceConfig;
@@ -15,6 +16,12 @@ const BEFORE: &str = "20261130T234500Z-0000";
 const AT: &str = "20261201T000000Z-0001";
 const AFTER: &str = "20261201T001500Z-0000";
 
+/// Every source runs in the fetch, with a backfill that starts 24 hours before the window of
+/// [`AT`], so no earlier than the `from` of any test whose stream has no cursor.
+fn everywhere(_: &str) -> Option<DateTime<Utc>> {
+    "2026-11-30T00:00:00Z".parse().ok()
+}
+
 /// One source of each kind a test rewinds.
 fn sources() -> Result<Vec<SourceConfig>> {
     [
@@ -22,6 +29,7 @@ fn sources() -> Result<Vec<SourceConfig>> {
         "id = \"gmail\"\nkind = \"gmail\"",
         "id = \"calendar\"\nkind = \"calendar\"\ncalendars = [\"primary\"]",
         "id = \"slack\"\nkind = \"slack\"\nworkspace = \"example\"",
+        "id = \"matrix\"\nkind = \"matrix\"\nhomeserver = \"https://matrix.example.org\"",
     ]
     .iter()
     .map(|text| Ok(toml::from_str(text)?))
@@ -123,7 +131,7 @@ fn the_first_window_at_or_after_at_reads_the_stream_from_its_time() -> Result<()
         &Record::default(),
         &mut cursors,
         &window,
-        |_| true,
+        everywhere,
     )?;
     assert_eq!(
         cursor_of(&cursors),
@@ -145,9 +153,11 @@ fn the_first_window_at_or_after_at_reads_the_stream_from_its_time() -> Result<()
     Ok(())
 }
 
-/// A Drive, Gmail or Calendar stream keeps the token its cursor carries, so what changed since
-/// the last fetch that no listing by time names is still read once the listing is done. Control:
-/// a Slack channel, whose cursor is a time, is handed the bare time.
+/// A Drive, Gmail or Calendar stream keeps the token its cursor carries, and a Matrix room the
+/// event its cursor names, so what changed since the last fetch that no listing by time names is
+/// still read. A stream rewound in the middle of a catch-up keeps that catch-up's start when it
+/// is earlier than `from`, for a token that expires to list again from. Control: a Slack
+/// channel, whose cursor is a time, is handed the bare time.
 #[test]
 fn a_rewind_keeps_the_token_of_a_stream_whose_cursor_carries_one() -> Result<()> {
     let cases = [
@@ -168,6 +178,18 @@ fn a_rewind_keeps_the_token_of_a_stream_whose_cursor_carries_one() -> Result<()>
             "primary",
             "sync-2@2026-11-30T23:45:00Z",
             "2026-11-01T00:00:00Z/2026-11-01T00:00:00Z#sync-2",
+        ),
+        (
+            "gmail",
+            "me",
+            "2026-10-25T00:00:00Z/2026-11-28T00:00:00Z#9001",
+            "2026-10-25T00:00:00Z/2026-11-01T00:00:00Z#9001",
+        ),
+        (
+            "matrix",
+            "!family:example.org",
+            "$ev0001@2026-11-30T23:45:00Z",
+            "2026-11-01T00:00:00Z/2026-11-01T00:00:00Z#$ev0001",
         ),
         (
             "slack",
@@ -191,7 +213,7 @@ fn a_rewind_keeps_the_token_of_a_stream_whose_cursor_carries_one() -> Result<()>
             &Record::default(),
             &mut cursors,
             &window,
-            |_| true,
+            everywhere,
         )?;
         assert_eq!(rewound.applied.len(), 1, "{source}: {rewound:?}");
         assert_eq!(
@@ -215,7 +237,7 @@ fn a_window_before_at_leaves_the_cursor() -> Result<()> {
         &Record::default(),
         &mut cursors,
         &window,
-        |_| true,
+        everywhere,
     )?;
     assert!(rewound.applied.is_empty(), "{rewound:?}");
     assert!(rewound.skipped.is_empty(), "{rewound:?}");
@@ -238,7 +260,7 @@ fn a_rewind_already_applied_does_nothing_on_later_runs() -> Result<()> {
             &spent(AT)?,
             &mut cursors,
             &window,
-            |_| true,
+            everywhere,
         )?;
         assert!(rewound.applied.is_empty(), "{set_by}: {rewound:?}");
         assert!(rewound.skipped.is_empty(), "{set_by}: {rewound:?}");
@@ -261,7 +283,7 @@ fn a_record_whose_cursor_move_was_not_stored_applies_again() -> Result<()> {
         &spent(AT)?,
         &mut lost,
         &window,
-        |_| true,
+        everywhere,
     )?;
     assert_eq!(again.applied.len(), 1, "{again:?}");
     let mut kept = stored("2026-11-08T00:00:00Z#4021", AT);
@@ -271,7 +293,7 @@ fn a_record_whose_cursor_move_was_not_stored_applies_again() -> Result<()> {
         &spent(AT)?,
         &mut kept,
         &window,
-        |_| true,
+        everywhere,
     )?;
     assert!(none.applied.is_empty(), "{none:?}");
     Ok(())
@@ -290,7 +312,7 @@ fn a_rewind_first_seen_after_its_at_applies() -> Result<()> {
         &Record::default(),
         &mut cursors,
         &window,
-        |_| true,
+        everywhere,
     )?;
     assert_eq!(rewound.applied.len(), 1, "{rewound:?}");
     Ok(())
@@ -333,7 +355,7 @@ fn a_changed_entry_applies_again_once() -> Result<()> {
             &spent(AT)?,
             &mut cursors,
             &window,
-            |_| true,
+            everywhere,
         )?;
         assert_eq!(rewound.applied.len(), times, "{rewinds:?}");
         if times == 1 {
@@ -390,7 +412,7 @@ fn a_from_later_than_the_streams_position_is_not_applied() -> Result<()> {
             &Record::default(),
             &mut cursors,
             &window,
-            |_| true,
+            everywhere,
         )?;
         assert_eq!(
             rewound.applied.len(),
@@ -427,7 +449,7 @@ fn a_fetch_older_than_the_cursors_window_leaves_the_entry_waiting() -> Result<()
         &Record::default(),
         &mut cursors,
         &window,
-        |_| true,
+        everywhere,
     )?;
     assert!(rewound.applied.is_empty(), "{rewound:?}");
     assert_eq!(
@@ -461,7 +483,7 @@ fn a_stream_the_source_no_longer_reads_is_left_alone() -> Result<()> {
         &Record::default(),
         &mut cursors,
         &window,
-        |_| true,
+        everywhere,
     )?;
     assert!(rewound.applied.is_empty(), "{rewound:?}");
     let [line] = rewound.skipped.as_slice() else {
@@ -488,13 +510,52 @@ fn a_stream_with_no_cursor_reads_from_the_rewinds_time() -> Result<()> {
         &Record::default(),
         &mut cursors,
         &window,
-        |_| true,
+        everywhere,
     )?;
     assert_eq!(cursor_of(&cursors), Some(("2026-11-01T00:00:00Z", AT)));
     assert_eq!(
         rewound.applied.iter().map(ToString::to_string).collect::<Vec<_>>(),
         [format!("source drive stream {DRIVE_STREAM} reads from 2026-11-01T00:00:00Z; it had no cursor (ingest.rewind, at 2026-12-01T00:00:00Z)")]
     );
+    Ok(())
+}
+
+/// A stream with no cursor reads from its backfill start, so a `from` later than that start
+/// would step over what lies between. The fetch leaves the entry alone and says why. Control: a
+/// `from` at the backfill start applies.
+#[test]
+fn a_from_later_than_a_new_streams_backfill_start_is_not_applied() -> Result<()> {
+    let start = DateTime::parse_from_rfc3339("2026-11-30T00:00:00Z")?.with_timezone(&Utc);
+    let window = WindowId::parse(AT)?;
+    for (from, applies) in [
+        ("2026-11-30T00:00:01Z", false),
+        ("2026-11-30T00:00:00Z", true),
+    ] {
+        let rewinds = [entry("drive", DRIVE_STREAM, from, "2026-12-01T00:00:00Z")];
+        let mut cursors = Cursors::default();
+        let rewound = apply(
+            &rewinds,
+            &sources()?,
+            &Record::default(),
+            &mut cursors,
+            &window,
+            |_| Some(start),
+        )?;
+        assert_eq!(
+            rewound.applied.len(),
+            usize::from(applies),
+            "{from}: {rewound:?}"
+        );
+        if !applies {
+            assert_eq!(cursor_of(&cursors), None);
+            assert_eq!(
+                rewound.skipped,
+                [format!(
+                    "source drive stream {DRIVE_STREAM} is not rewound: from {from} is later than where it stands, 2026-11-30T00:00:00Z (the start of its backfill, as it has no cursor); reading from it would step over what lies between, so give a time no later than that"
+                )]
+            );
+        }
+    }
     Ok(())
 }
 
@@ -511,7 +572,7 @@ fn a_fetch_that_does_not_run_the_source_leaves_its_cursor() -> Result<()> {
         &Record::default(),
         &mut cursors,
         &window,
-        |source| source == "gmail",
+        |source| everywhere(source).filter(|_| source == "gmail"),
     )?;
     assert!(rewound.applied.is_empty(), "{rewound:?}");
     assert_eq!(cursor_of(&cursors), Some((TOKEN, BEFORE)));
@@ -532,7 +593,7 @@ fn the_record_keeps_the_applied_rewinds_ctx_toml_still_names() -> Result<()> {
         &Record::default(),
         &mut cursors,
         &window,
-        |_| true,
+        everywhere,
     )?;
     assert_eq!(
         spend(&rewinds, &Record::default(), &rewound.applied, &window)?,
@@ -559,7 +620,7 @@ fn the_record_drops_a_rewind_whose_stream_did_not_move() -> Result<()> {
         &Record::default(),
         &mut cursors,
         &window,
-        |_| true,
+        everywhere,
     )?;
     let record = spend(&rewinds, &Record::default(), &rewound.applied, &window)?
         .context("the record changed")?;

@@ -23,7 +23,7 @@ use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::{
     emit_stream, emit_stream_with_stop, latest_believable, token_cursor, FetchRequest, Message,
-    TokenCursor, Warning, CLOCK_SKEW_MARGIN, PROTOCOL_VERSION,
+    SliceCursor, TokenCursor, Warning, CLOCK_SKEW_MARGIN, PROTOCOL_VERSION,
 };
 
 use super::homeserver::{members, Direction, Found, Reader};
@@ -309,6 +309,7 @@ impl Pass<'_, '_> {
             position: Position::Cursor(cursor.map(str::to_owned)),
             met: BTreeSet::new(),
             halt: None,
+            kept: None,
             reached_end: false,
             believable: latest_believable(self.window.end),
         };
@@ -636,6 +637,9 @@ struct Walk<'w, 'c> {
     met: BTreeSet<String>,
     /// Why the read ended before the room's end, when it did.
     halt: Option<Halt>,
+    /// The event a rewound cursor keeps ([`crate::rewind`]): every event placed after it in the
+    /// timeline is read, whatever its date.
+    kept: Option<String>,
     reached_end: bool,
     /// The latest time an event the last page held can carry and still have been sent, taken
     /// just after that page was read: an event dated later is taken for a wrong clock and
@@ -651,9 +655,14 @@ fn is_message_type(event: &Value) -> bool {
 }
 
 impl Walk<'_, '_> {
-    /// Reads on from the cursor: after its event, from its time, or from the backfill start.
+    /// Reads on from the cursor: after its event, from its time, or from the backfill start. A
+    /// rewound cursor, a sliced one, reads from its time and keeps the event it names.
     fn start(&mut self, cursor: Option<&str>) -> Result<()> {
         let room = self.room.id;
+        if let Some(rewound) = cursor.and_then(SliceCursor::parse) {
+            self.kept = Some(rewound.token.to_owned());
+            return self.read_from_time(rewound.through);
+        }
         match cursor.map(TokenCursor::parse) {
             Some(TokenCursor::Token {
                 token,
@@ -819,12 +828,15 @@ impl Walk<'_, '_> {
     }
 
     /// Reads `events`, oldest first, leaving out those dated before `time`, which are older
-    /// than where the read starts though a bridge delivered them after it. `false` when the
-    /// read must stop.
+    /// than where the read starts though a bridge delivered them after it, unless they are placed
+    /// after the event a rewound cursor keeps, which the stream had not read past. `false` when
+    /// the read must stop.
     fn replay(&mut self, events: &[Value], time: DateTime<Utc>) -> Result<bool> {
+        let mut after_kept = false;
         for event in events {
-            match (event_id(event), sent_at(event)) {
-                (Some(id), Some(sent)) if sent < time && is_event_id(id) => {
+            let id = event_id(event);
+            match (id, sent_at(event)) {
+                (Some(id), Some(sent)) if sent < time && is_event_id(id) && !after_kept => {
                     self.position = Position::Event {
                         id: id.to_owned(),
                         ts: time,
@@ -836,6 +848,7 @@ impl Walk<'_, '_> {
                     }
                 }
             }
+            after_kept |= id.is_some() && id == self.kept.as_deref();
         }
         Ok(true)
     }

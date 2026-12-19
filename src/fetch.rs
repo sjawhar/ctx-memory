@@ -84,7 +84,8 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     // nothing staged.
     let mut backfills = backfill::load(&data.backfill())?;
     let staged = windows::stage(&data.windows(), options.window_end)?;
-    let (record, rewound) = begin_rewinds(context, data, &mut given, &staged.id, &options.only)?;
+    let (record, rewound) =
+        begin_rewinds(context, data, &mut given, &staged.id, options, &backfills)?;
     let mut lags = load_lags(data);
     let indexing = Instant::now();
     let mut index = open_index(data, state)?;
@@ -210,22 +211,28 @@ fn load_cursors(data: &DataDir) -> Result<cursor::Cursors> {
 
 /// Applies the tree's rewinds to the cursors this fetch gives its sources (`given`), saying each
 /// it applies, and each it leaves alone and why, in one line ([`crate::rewind`]). It runs under
-/// the fetch lease, so the cursors the rewinds replace are the ones this fetch moves.
+/// the fetch lease, so the cursors the rewinds replace are the ones this fetch moves. A stream
+/// with no cursor stands at the start of its source's backfill, as `backfills` reckons it.
 fn begin_rewinds<'c>(
     context: &'c Context,
     data: &DataDir,
     given: &mut cursor::Cursors,
     window: &windows::WindowId,
-    only: &[String],
+    options: &FetchOptions,
+    backfills: &backfill::Backfills,
 ) -> Result<(rewind::Record, Vec<rewind::Applied<'c>>)> {
     let record = rewind::load(&data.rewinds());
+    let backfill_hours = context.config.ingest.backfill_hours;
     let rewound = rewind::apply(
         &context.config.ingest.rewind,
         &context.config.sources,
         &record,
         given,
         window,
-        |source| only.is_empty() || only.iter().any(|selected| selected == source),
+        |source| {
+            (options.only.is_empty() || options.only.iter().any(|selected| selected == source))
+                .then(|| backfills.start(source, options.window_end, backfill_hours))
+        },
     )?;
     for applied in &rewound.applied {
         eprintln!("ctx fetch: rewind: {applied}");
