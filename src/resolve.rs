@@ -1,6 +1,6 @@
 //! Local record resolution and citation verification.
 
-mod evidence;
+pub(crate) mod evidence;
 mod lookup;
 mod provenance;
 mod quotes;

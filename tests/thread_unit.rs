@@ -734,20 +734,23 @@ fn the_unit_lists_the_metric_series_of_its_channel() -> Result<()> {
     let metric = |as_of: &str, value: u32, ts: &str| {
         format!("---\ntype: metric\nstatus: current\nname: daily spend\nvalue: {value}\nunit: USD\nas_of: {as_of}\nsource: slack:C0EXAMPLE06/{ts}\n---\nSpend.\n")
     };
-    f.record(
-        "metrics/daily-spend-2026-11-11.md",
-        &metric("2026-11-11", 110, "1794400000.000100"),
-    )?;
-    f.record(
-        "metrics/daily-spend-2026-11-12.md",
-        &metric("2026-11-12", 115, "1794500000.000100"),
-    )?;
+    let eleventh = metric("2026-11-11", 110, "1794400000.000100");
+    let twelfth = metric("2026-11-12", 115, "1794500000.000100");
+    f.record("metrics/daily-spend-2026-11-11.md", &eleventh)?;
+    f.record("metrics/daily-spend-2026-11-12.md", &twelfth)?;
+    let sha = |text: &str| format!("{:x}", sha2::Sha256::digest(text.as_bytes()));
     let (unit, _) = f.unit("slack:C0EXAMPLE06/1794600000.000100", &[])?;
+    // Every current record of the series comes with its hash, so a newer value supersedes them
+    // in the same change.
     assert_eq!(
         unit.get("series"),
-        Some(
-            &json!([{ "name": "daily spend", "as_of": "2026-11-12", "value": 115, "unit": "USD" }])
-        ),
+        Some(&json!([{
+            "name": "daily spend", "as_of": "2026-11-12", "value": 115, "unit": "USD",
+            "current": [
+                {"path": "metrics/daily-spend-2026-11-11.md", "sha256": sha(&eleventh), "as_of": "2026-11-11"},
+                {"path": "metrics/daily-spend-2026-11-12.md", "sha256": sha(&twelfth), "as_of": "2026-11-12"}
+            ]
+        }])),
         "{unit}"
     );
     Ok(())

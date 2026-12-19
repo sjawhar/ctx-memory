@@ -270,6 +270,9 @@ pub enum Command {
     /// whose date passed with no notes stored, by the tree's `[settle]` table: through the
     /// server, with no model call.
     Settle(crate::settle::SettleArgs),
+    /// Extract threads through the server: build each thread's unit, make one model call,
+    /// check the answer and write the thread's records in one stamped change.
+    Extract(ExtractArgs),
     /// Serve read commands and record writes over HTTP.
     Serve(server::ServeArgs),
     /// Print the protocol version this ctx speaks to a server and, when a server is configured,
@@ -277,6 +280,55 @@ pub enum Command {
     Protocol,
     #[command(external_subcommand)]
     External(Vec<OsString>),
+}
+
+/// Arguments of `ctx extract`.
+#[derive(clap::Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct ExtractArgs {
+    #[command(subcommand)]
+    pub command: Option<ExtractCommand>,
+    /// The threads to extract, by key, in order.
+    #[arg(value_name = "KEY")]
+    pub keys: Vec<String>,
+    /// A named replay: every message of each thread is new.
+    #[arg(long)]
+    pub replay: bool,
+    /// Each unit's cap, in estimated input tokens, which the extractor version holds.
+    #[arg(long, value_name = "N", default_value_t = crate::unit::MAX_TOKENS)]
+    pub max_tokens: usize,
+    /// The run's name: the K-th thread's `message_end` line and commits name the session
+    /// `<SESSION>.t<K>`.
+    #[arg(long, default_value = "ctx-extract")]
+    pub session: String,
+    /// The number K of the first key in the run.
+    #[arg(long, value_name = "K", default_value_t = 1)]
+    pub first: usize,
+    /// Print the extractor version and exit.
+    #[arg(long = "version")]
+    pub print_version: bool,
+}
+
+/// What `ctx extract` does besides extracting threads.
+#[derive(Subcommand, Debug)]
+pub enum ExtractCommand {
+    /// Pass a held thread: the server writes its `released` ledger entry.
+    Release {
+        key: String,
+        /// Why the thread is passed, which the entry keeps.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Check `extract.toml`'s filter rules against samples, with no server.
+    Filter {
+        /// The `extract.toml` to check.
+        #[arg(long, value_name = "TOML")]
+        check: PathBuf,
+        /// Samples, one JSON object a line: `expect` (`drop` or `keep`), `stream`, `text`, and
+        /// optionally `pointer`.
+        #[arg(long, value_name = "FILE")]
+        samples: PathBuf,
+    },
 }
 
 /// Arguments of `ctx fetch`.
@@ -563,6 +615,15 @@ impl Command {
             Self::Lease {
                 command: LeaseCommand::Run { .. },
             } => "lease run".to_owned(),
+            Self::Extract(ExtractArgs {
+                command: Some(ExtractCommand::Release { .. }),
+                ..
+            }) => "extract release".to_owned(),
+            Self::Extract(ExtractArgs {
+                command: Some(ExtractCommand::Filter { .. }),
+                ..
+            }) => "extract filter".to_owned(),
+            Self::Extract(_) => "extract".to_owned(),
             Self::Serve(_) => "serve".to_owned(),
             Self::Settle(_) => "settle".to_owned(),
             Self::Protocol => "protocol".to_owned(),
@@ -675,6 +736,8 @@ impl Command {
             | Self::Slack { .. }
             // `lease run` takes a lease and runs a program on this machine.
             | Self::Lease { .. }
+            // `extract` is a client of the server's reads and writes, never a command it runs.
+            | Self::Extract(_)
             | Self::Serve(_)
             // Its check flags name files on the caller's machine, which a server must never
             // read as its own.
@@ -959,6 +1022,11 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
         return lease::run(role, *held_status, program).map(Outcome::Code);
     }
 
+    // `extract` reaches the server through its own client, and its filter check reads no tree.
+    if let Command::Extract(arguments) = &cli.command {
+        return crate::extract::run(arguments, sink);
+    }
+
     if let Some(outcome) = remote::run(cli, sink)? {
         return Ok(outcome);
     }
@@ -1193,6 +1261,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
             "slack commands are dispatched before the tree commands"
         )),
         Command::Lease { .. } => Err(anyhow!("lease run is dispatched before the tree commands")),
+        Command::Extract(_) => Err(anyhow!("extract is dispatched before the tree commands")),
         Command::Serve(_) => Err(anyhow!("serve is dispatched before the tree commands")),
         Command::Protocol => Err(anyhow!("protocol is dispatched before the tree commands")),
         Command::External(_) => Err(anyhow!("external command dispatch failed")),

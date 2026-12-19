@@ -24,7 +24,7 @@ use crate::tree::{Doc, Tree};
 /// `GMT+01:00`, the dashes may stand between more than one space, and the title may end in
 /// spaces. Its parts are named `event`, `day`, `time` and `zone`. The one pattern every reader of
 /// notes titles uses.
-pub static NOTES_TITLE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+static NOTES_TITLE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(
         r"^(?P<event>.+?)\s+-\s+(?P<day>\d{4}/\d{2}/\d{2}) (?P<time>\d{2}:\d{2}) (?P<zone>[A-Za-z]+(?:[+-]\d{1,2}(?::\d{2})?)?)\s+-\s+Notes by Gemini\s*$",
     )
