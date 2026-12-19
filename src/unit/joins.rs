@@ -8,9 +8,10 @@
 //!    `owner/repo#N`, a GitHub, Slack or Drive link, or a key the record's `tracked_by` names.
 //! 3. Meeting series: the message is a meeting's Gemini notes (by the stored `title` field), a
 //!    transcript of a stream `extract.toml` names (by the recording start its text names, else
-//!    its stored time), or a Calendar event. Its event's own meeting record, and the earlier
-//!    meeting records of the event's series within 30 days that still hold an open row, are
-//!    candidates.
+//!    its stored time), or a Calendar event. Notes and transcripts join the event their time is
+//!    at ([`at_event`]: inside its span, or within [`MEETING_SLACK`] of its start). Its event's
+//!    own meeting record, and the earlier meeting records of the event's series within 30 days
+//!    that still hold an open row, are candidates.
 //!
 //! A record that cites the thread is the unit's record, never a candidate. At most
 //! [`MAX_CANDIDATES`] are given: join 3's first, then by their newest cited message.
@@ -67,8 +68,7 @@ pub enum FoundBy {
 pub enum Miss {
     /// Their zone is neither in [`crate::thread::NOTES_ZONES`] nor a GMT or UTC offset.
     NotInTable,
-    /// Their zone is in the table, and no stored event of their title starts within
-    /// [`MEETING_SLACK`] of their time.
+    /// Their zone gives a time, and no stored event of their title is at it ([`at_event`]).
     NoEvent,
 }
 
@@ -446,7 +446,10 @@ fn event_of(
                     misses.push(miss(Miss::NotInTable));
                     return Ok(None);
                 };
-                let matched = events_between(sources, at - MEETING_SLACK, at + MEETING_SLACK)?
+                // Notes are written during or after their meeting, which may run for hours: an
+                // event that starts up to a day before is read, and the notes join it by the one
+                // test transcripts and `ctx settle` apply.
+                let matched = events_between(sources, at - Duration::days(1), at + MEETING_SLACK)?
                     .into_iter()
                     .filter(|event| {
                         event
@@ -454,6 +457,7 @@ fn event_of(
                             .title
                             .as_deref()
                             .is_some_and(|title| same_title(title, notes.event))
+                            && at_event(event.record.ts, event_end(&event.record), at)
                     })
                     .min_by_key(|event| (event.record.ts - at).abs());
                 if matched.is_none() {

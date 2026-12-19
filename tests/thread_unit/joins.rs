@@ -761,3 +761,105 @@ fn gemini_notes_match_their_event_within_sixty_minutes_and_no_other() -> Result<
     assert_eq!(array(&unit, "candidates")?, &Vec::<Value>::new(), "{unit}");
     Ok(())
 }
+
+/// Notes join an event by the same test as a transcript (`thread::at_event`): inside its span,
+/// or within 60 minutes of its start. Notes timed 90 minutes into a three-hour planning day
+/// join it, though its start is 90 minutes off; notes timed 90 minutes after a one-hour sync's
+/// end join nothing, and the unit lists the miss. Control: a match on the start alone (60
+/// minutes either side) finds no event for the first.
+#[test]
+fn gemini_notes_join_an_event_whose_span_holds_their_time() -> Result<()> {
+    let f = Fixture::new()?;
+    let long = "gcal:primary/plan0series_20261105T150000Z";
+    let short = "gcal:primary/quick0series_20261106T150000Z";
+    f.window(
+        "20261105T120000Z-0000",
+        &[
+            (
+                "calendar",
+                event(
+                    long,
+                    "2026-11-05T15:00:00Z",
+                    "2026-11-05T18:00:00Z",
+                    "Planning day",
+                ),
+            ),
+            (
+                "calendar",
+                event(
+                    short,
+                    "2026-11-06T15:00:00Z",
+                    "2026-11-06T16:00:00Z",
+                    "Quick sync",
+                ),
+            ),
+        ],
+    )?;
+    f.marker("20261105T120000Z-0000")?;
+    for (path, date, title, pointer) in [
+        (
+            "meetings/2026-11-05-planning-day.md",
+            "2026-11-05",
+            "Planning day",
+            long,
+        ),
+        (
+            "meetings/2026-11-06-quick-sync.md",
+            "2026-11-06",
+            "Quick sync",
+            short,
+        ),
+    ] {
+        f.record(
+            path,
+            &format!("---\ntype: meeting\nstatus: scheduled\ntitle: {title} {date}\ndate: {date}\nattendees: [ada]\nevent: {pointer}\n---\n# {title}\n"),
+        )?;
+    }
+    f.window(
+        "20261106T190000Z-0000",
+        &[
+            (
+                "drive",
+                notes(
+                    "1inspan00000000000000000000",
+                    "drive",
+                    "2026-11-05T18:20:00Z",
+                    "Planning day - 2026/11/05 16:30 UTC - Notes by Gemini",
+                    NOTES_TEXT,
+                ),
+            ),
+            (
+                "drive",
+                notes(
+                    "1pastend00000000000000000000",
+                    "drive",
+                    "2026-11-06T17:40:00Z",
+                    "Quick sync - 2026/11/06 17:30 UTC - Notes by Gemini",
+                    NOTES_TEXT,
+                ),
+            ),
+        ],
+    )?;
+    let (unit, _) = f.unit("drive:1inspan00000000000000000000", &[])?;
+    let candidates: Vec<(Option<&Value>, Option<&Value>)> = array(&unit, "candidates")?
+        .iter()
+        .map(|candidate| (candidate.get("path"), candidate.pointer("/found_by/0/join")))
+        .collect();
+    assert_eq!(
+        candidates,
+        vec![(
+            Some(&json!("meetings/2026-11-05-planning-day.md")),
+            Some(&json!("series"))
+        )],
+        "{unit}"
+    );
+    let key = "drive:1pastend00000000000000000000";
+    let (unit, _) = f.unit(key, &[])?;
+    assert_eq!(array(&unit, "candidates")?, &Vec::<Value>::new(), "{unit}");
+    assert_eq!(
+        unit.get("zone_misses"),
+        Some(&json!([{ "message": key, "zone": "UTC", "miss": "no_event" }])),
+        "{unit}"
+    );
+    Ok(())
+}
