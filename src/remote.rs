@@ -81,8 +81,9 @@ pub struct Client {
     retry: Retry,
 }
 
-/// How long a client waits for one answer before it gives up, in a release build.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a client waits for one answer before it gives up, in a release build: the time a
+/// server holds a command that names no deadline to ([`protocol::REQUEST_TIMEOUT`]).
+const REQUEST_TIMEOUT: Duration = protocol::REQUEST_TIMEOUT;
 
 /// How long, from when a client is built, it goes on sending again a request that is safe to
 /// send again, in a release build. A server copy that starts answers no request until its record

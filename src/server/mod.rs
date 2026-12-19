@@ -163,9 +163,13 @@ impl Deadline {
             .ok()
             .and_then(|text| text.trim().parse().ok())
             .ok_or_else(|| format!("{header} is not milliseconds, a whole number"))?;
-        Ok(arrived
-            .checked_add(Duration::from_millis(milliseconds))
-            .map(Self))
+        Ok(Self::after(arrived, Duration::from_millis(milliseconds)))
+    }
+
+    /// The deadline `wait` after `arrived`; `None` when the clock cannot hold it.
+    #[must_use]
+    pub fn after(arrived: std::time::Instant, wait: Duration) -> Option<Self> {
+        arrived.checked_add(wait).map(Self)
     }
 
     /// Whether the deadline has passed.
@@ -179,18 +183,22 @@ impl Deadline {
 /// done, and one line on standard error, `request dropped: <route> 504 <why>`. It is not
 /// `write failed:`, which an alert matches: the server is not at fault, its caller gave up.
 pub fn dropped(shared: &Shared, route: &str) -> Response {
+    gave_up(shared, route, protocol::DEADLINE_PASSED)
+}
+
+/// The answer to a command the server stopped part-way because its deadline passed while it
+/// ran: `504`, and the line [`dropped`] prints, with its own `<why>`.
+pub fn abandoned(shared: &Shared, route: &str) -> Response {
+    gave_up(shared, route, protocol::DEADLINE_PASSED_RUNNING)
+}
+
+/// `504` with `why`, and the line `request dropped: <route> 504 <why>` on standard error.
+fn gave_up(shared: &Shared, route: &str, why: &str) -> Response {
     eprintln!(
         "{}",
-        one_line(&format!(
-            "request dropped: {route} 504 {}",
-            protocol::DEADLINE_PASSED
-        ))
+        one_line(&format!("request dropped: {route} 504 {why}"))
     );
-    command::error_response(
-        shared,
-        StatusCode::GATEWAY_TIMEOUT,
-        protocol::DEADLINE_PASSED,
-    )
+    command::error_response(shared, StatusCode::GATEWAY_TIMEOUT, why)
 }
 
 /// Everything the request handlers share: one loaded tree behind one lock, the structural
@@ -1868,7 +1876,9 @@ mod tests {
 
     /// Serves `shared` at the local door on a loopback port, on a runtime of its own, which the
     /// caller keeps for as long as it sends requests.
-    fn serving(shared: Arc<Shared>) -> Result<(std::net::SocketAddr, tokio::runtime::Runtime)> {
+    pub(super) fn serving(
+        shared: Arc<Shared>,
+    ) -> Result<(std::net::SocketAddr, tokio::runtime::Runtime)> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1888,7 +1898,7 @@ mod tests {
 
     /// A clone of a bare remote under `root`, whose `main` holds a tree with a rules page that
     /// links `index.md`.
-    fn served_clone(root: &std::path::Path) -> Result<std::path::PathBuf> {
+    pub(super) fn served_clone(root: &std::path::Path) -> Result<std::path::PathBuf> {
         let git = |directory: &std::path::Path, args: &[&str]| -> Result<()> {
             let output = std::process::Command::new("git")
                 .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
@@ -1944,7 +1954,7 @@ mod tests {
     /// Sends `body` to `route` at `address`, or a `GET` of `route` when there is no body, on a
     /// thread of its own, speaking this release's protocol as its client does and naming
     /// `deadline` when it is given; the handle answers the status.
-    fn send(
+    pub(super) fn send(
         address: std::net::SocketAddr,
         route: &'static str,
         body: Option<serde_json::Value>,
@@ -2052,7 +2062,7 @@ mod tests {
         answers
     }
 
-    fn joined(handle: std::thread::JoinHandle<Result<u16>>) -> Result<u16> {
+    pub(super) fn joined(handle: std::thread::JoinHandle<Result<u16>>) -> Result<u16> {
         handle
             .join()
             .map_err(|_| anyhow::anyhow!("a request thread panicked"))?

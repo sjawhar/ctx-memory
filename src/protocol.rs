@@ -4,6 +4,8 @@
 //! their keys sorted. Their fields are declared in that order, so each type writes the bytes the
 //! route has always carried; `tests/protocol.rs` pins every one.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 
@@ -55,8 +57,18 @@ pub const VERSION: u32 = 6;
 /// reads none, so it changes no protocol version.
 pub const DEADLINE_HEADER: &str = "X-Ctx-Deadline-Ms";
 
+/// How long a client waits for one answer: what it names in [`DEADLINE_HEADER`]. A server holds
+/// a command whose request names no deadline to this much from its arrival: a client older than
+/// the header waited this long too, and gave up then.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// What a server answers, with `504`, a request whose deadline passed before it started it.
 pub const DEADLINE_PASSED: &str = "deadline passed before the server started this request";
+
+/// What a server answers, with `504`, a command it stopped part-way because its deadline passed
+/// while it ran.
+pub const DEADLINE_PASSED_RUNNING: &str =
+    "deadline passed while the server ran this request, so it stopped it";
 
 /// The header that carries the protocol version, in a request the client's and in an answer
 /// the server's. A request without it is from a client of protocol 0.

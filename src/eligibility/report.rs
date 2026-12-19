@@ -11,17 +11,44 @@ use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::{AuthorKind, Decision, Eligibility, Reason, Verdict};
+use crate::config::DataDir;
 use crate::context::Context;
 use crate::delta;
 use crate::exclude::Exclusion;
 use crate::output::printable;
 use crate::record::Record;
 use crate::windows::{self, Window, WindowId};
+
+/// What a report reads of a tree: the rule and the read-time exclusion its `ctx.toml`
+/// configures, and the data directory whose windows it judges. No record of the tree is among
+/// them, so a server takes them while it holds the tree and reads the windows, which can take
+/// minutes, with the tree given back.
+pub struct Inputs {
+    eligibility: Eligibility,
+    exclusion: Exclusion,
+    data: DataDir,
+}
+
+impl Inputs {
+    /// What a report reads of `context`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the rule's configuration is refused or the data directory cannot
+    /// be resolved.
+    pub fn of(context: &Context) -> Result<Self> {
+        Ok(Self {
+            eligibility: Eligibility::configured(&context.config)?,
+            exclusion: Exclusion::configured(&context.config)?,
+            data: DataDir::new(context.data()?.root().to_path_buf()),
+        })
+    }
+}
 
 /// The windows from one id through another, both included; neither id need name a window.
 #[derive(Debug)]
@@ -32,13 +59,13 @@ pub struct Range {
 }
 
 impl Range {
-    /// The completed windows in the range, oldest first.
+    /// The completed windows of `data` in the range, oldest first.
     ///
     /// # Errors
     ///
-    /// Returns an error when the data directory or its windows cannot be read.
-    pub fn windows(&self, context: &Context) -> Result<Vec<Window>> {
-        Ok(windows::after(&context.data()?.windows(), None)?
+    /// Returns an error when the windows cannot be read.
+    pub fn windows(&self, data: &DataDir) -> Result<Vec<Window>> {
+        Ok(windows::after(&data.windows(), None)?
             .into_iter()
             .filter(|window| {
                 window.id >= self.from
@@ -162,19 +189,29 @@ pub fn rows(
         .collect())
 }
 
-/// The report `selection` asks for, under the tree's own rule.
+/// The report `selection` asks for, from what it reads of a tree.
+///
+/// Before each window of a range it asks `gave_up` whether its caller has stopped waiting, and
+/// stops if so: a range can cover every window of a share, which takes minutes to read.
 ///
 /// # Errors
 ///
-/// Returns an error when the rule's configuration is refused, a named window does not exist,
-/// or a selected window cannot be read.
-pub fn report(context: &Context, selection: &Selection) -> Result<Report> {
-    let eligibility = Eligibility::configured(&context.config)?;
-    let exclusion = Exclusion::configured(&context.config)?;
-    let judged = |window: &Window| rows(window, &eligibility, &exclusion, &window_records(window)?);
+/// Returns an error when a named window does not exist, a selected window cannot be read, or
+/// `gave_up` says the caller stopped waiting.
+pub fn report(
+    inputs: &Inputs,
+    selection: &Selection,
+    gave_up: &dyn Fn() -> bool,
+) -> Result<Report> {
+    let Inputs {
+        eligibility,
+        exclusion,
+        data,
+    } = inputs;
+    let judged = |window: &Window| rows(window, eligibility, exclusion, &window_records(window)?);
     let windows = match selection {
         Selection::Window { id, only } => {
-            let window = Window::open(windows::resolve_arg(id, &context.data()?.windows())?)?;
+            let window = Window::open(windows::resolve_arg(id, &data.windows())?)?;
             let rows = judged(&window)?;
             let mut counted = counts(&window, &rows);
             counted.messages = Some(
@@ -185,9 +222,14 @@ pub fn report(context: &Context, selection: &Selection) -> Result<Report> {
             vec![counted]
         }
         Selection::Range(range) => range
-            .windows(context)?
+            .windows(data)?
             .iter()
-            .map(|window| Ok(counts(window, &judged(window)?)))
+            .map(|window| {
+                if gave_up() {
+                    bail!("the caller stopped waiting for this report");
+                }
+                Ok(counts(window, &judged(window)?))
+            })
             .collect::<Result<_>>()?,
     };
     Ok(Report { windows })

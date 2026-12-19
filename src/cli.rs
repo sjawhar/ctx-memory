@@ -766,6 +766,14 @@ impl Command {
             .or_else(|| record.as_deref().map(Scope::Record))
             .or_else(|| tracked.as_deref().map(Scope::Tracked))
     }
+
+    /// Whether this command reads no record of the tree, only the settings and the data
+    /// directory [`eligible::Inputs`] takes of it, so a server runs it with its tree given back
+    /// ([`run_eligible_from`]).
+    #[must_use]
+    pub const fn reads_no_record(&self) -> bool {
+        matches!(self, Self::Eligible(EligibleArgs { check: false, .. }))
+    }
 }
 
 /// Where one command runs when a server is configured.
@@ -1645,33 +1653,16 @@ fn run_context(
 /// `ctx eligible`: what the eligibility rule keeps and drops in one window or a range of them,
 /// or with `--check`, C1's report on them.
 fn run_eligible(run: &mut Run<'_, '_>, arguments: &EligibleArgs) -> Result<Outcome> {
-    let range = arguments
-        .from
-        .as_deref()
-        .map(|from| -> Result<Range> {
-            Ok(Range {
-                from: WindowId::parse(from)?,
-                until: arguments
-                    .until
-                    .as_deref()
-                    .map(WindowId::parse)
-                    .transpose()?,
-            })
-        })
-        .transpose()?;
+    let range = eligible_range(arguments)?;
     if !arguments.check {
-        let selection = match (&arguments.window, range) {
-            (Some(id), _) => Selection::Window {
-                id: id.clone(),
-                only: arguments.only,
-            },
-            (None, Some(range)) => Selection::Range(range),
-            // clap requires --window unless --from is given.
-            (None, None) => return Err(anyhow!("ctx eligible needs --window or --from")),
-        };
-        let report = eligible::report(run.context, &selection)?;
-        run.emit("eligible", &report, eligible::print)?;
-        return Ok(Outcome::Pass);
+        return report_eligible(
+            arguments,
+            range,
+            eligible::Inputs::of(run.context),
+            &|| false,
+            run.json,
+            run.sink,
+        );
     }
     // clap requires --from with --check.
     let range = range.context("ctx eligible --check needs --from")?;
@@ -1702,6 +1693,76 @@ fn run_eligible(run: &mut Run<'_, '_>, arguments: &EligibleArgs) -> Result<Outco
     } else {
         Outcome::StructuralDefects
     })
+}
+
+/// `ctx eligible` without `--check`, from what it reads of a tree, `inputs`: how the server runs
+/// it once it has given its tree back ([`eligible::Inputs`]). Before each window of a range it
+/// asks `gave_up` whether its caller stopped waiting, and stops if so.
+///
+/// # Errors
+///
+/// Returns an error when `cli` is not `ctx eligible` without `--check`, when `inputs` is an
+/// error, or when the report fails.
+pub fn run_eligible_from(
+    cli: &Cli,
+    inputs: Result<eligible::Inputs>,
+    gave_up: &dyn Fn() -> bool,
+    sink: &mut Sink<'_>,
+) -> Result<Outcome> {
+    let Command::Eligible(arguments @ EligibleArgs { check: false, .. }) = &cli.command else {
+        return Err(anyhow!(
+            "only ctx eligible without --check runs from what it reads of a tree"
+        ));
+    };
+    report_eligible(
+        arguments,
+        eligible_range(arguments)?,
+        inputs,
+        gave_up,
+        cli.json,
+        sink,
+    )
+}
+
+/// The windows `--from` and `--until` name, when `--from` is given.
+fn eligible_range(arguments: &EligibleArgs) -> Result<Option<Range>> {
+    arguments
+        .from
+        .as_deref()
+        .map(|from| -> Result<Range> {
+            Ok(Range {
+                from: WindowId::parse(from)?,
+                until: arguments
+                    .until
+                    .as_deref()
+                    .map(WindowId::parse)
+                    .transpose()?,
+            })
+        })
+        .transpose()
+}
+
+/// Prints the report of the window or the range `arguments` select, from `inputs`.
+fn report_eligible(
+    arguments: &EligibleArgs,
+    range: Option<Range>,
+    inputs: Result<eligible::Inputs>,
+    gave_up: &dyn Fn() -> bool,
+    json: bool,
+    sink: &mut Sink<'_>,
+) -> Result<Outcome> {
+    let selection = match (&arguments.window, range) {
+        (Some(id), _) => Selection::Window {
+            id: id.clone(),
+            only: arguments.only,
+        },
+        (None, Some(range)) => Selection::Range(range),
+        // clap requires --window unless --from is given.
+        (None, None) => return Err(anyhow!("ctx eligible needs --window or --from")),
+    };
+    let report = eligible::report(&inputs?, &selection, gave_up)?;
+    output::emit(sink, json, "eligible", &report, eligible::print)?;
+    Ok(Outcome::Pass)
 }
 
 fn run_pending(run: &mut Run<'_, '_>, limit: Option<usize>, threads: bool) -> Result<Outcome> {
