@@ -16,6 +16,7 @@ mod fixtures;
 mod group_cleanup;
 mod guard;
 mod lease_and_shutdown;
+mod ledger;
 mod logging;
 mod orphans;
 mod remote_failure;

@@ -62,6 +62,15 @@ pub struct NotesTime {
     pub at: Option<DateTime<Utc>>,
 }
 
+/// What a meeting assistant's notes title says: the event's title and the zone as written, and
+/// when the meeting was.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotesTitle<'a> {
+    pub event: &'a str,
+    pub zone: &'a str,
+    pub time: NotesTime,
+}
+
 /// When `title`, a meeting assistant's notes title, says the meeting was; `None` when it is no
 /// notes title or its day and time are no date and time.
 ///
@@ -69,6 +78,16 @@ pub struct NotesTime {
 ///
 /// Returns an error when the pattern does not build.
 pub fn notes_time(title: &str) -> Result<Option<NotesTime>> {
+    Ok(notes_title(title)?.map(|notes| notes.time))
+}
+
+/// What `title`, a meeting assistant's notes title, says, read once for every reader; `None`
+/// when it is no notes title or its day and time are no date and time.
+///
+/// # Errors
+///
+/// Returns an error when the pattern does not build.
+pub fn notes_title(title: &str) -> Result<Option<NotesTitle<'_>>> {
     let pattern = NOTES_TITLE
         .as_ref()
         .map_err(|error| anyhow!("the notes title pattern: {error}"))?;
@@ -84,9 +103,13 @@ pub fn notes_time(title: &str) -> Result<Option<NotesTime>> {
     };
     let at = zone_minutes(part("zone"))
         .map(|minutes| local.and_utc() - chrono::TimeDelta::minutes(i64::from(minutes)));
-    Ok(Some(NotesTime {
-        day: local.date(),
-        at,
+    Ok(Some(NotesTitle {
+        event: part("event"),
+        zone: part("zone"),
+        time: NotesTime {
+            day: local.date(),
+            at,
+        },
     }))
 }
 
@@ -260,6 +283,18 @@ pub fn event_end(event: &Record) -> DateTime<Utc> {
         .unwrap_or(event.ts)
 }
 
+/// How far from a Calendar event's start notes or a transcript may be and still be that
+/// meeting's.
+pub const MEETING_SLACK: chrono::TimeDelta = chrono::TimeDelta::minutes(60);
+
+/// Whether a meeting's notes or transcript made at `at` were made at the event that `begins` and
+/// `ends`: within its span, or within [`MEETING_SLACK`] of its start. The one test `ctx settle`
+/// and the thread ingest both apply.
+#[must_use]
+pub fn at_event(begins: DateTime<Utc>, ends: DateTime<Utc>, at: DateTime<Utc>) -> bool {
+    (begins <= at && at <= ends) || (begins - at).abs() <= MEETING_SLACK
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many times this thread built a [`Citing`] index, which reads every record of the tree,
@@ -267,10 +302,13 @@ thread_local! {
     pub(crate) static CITING_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Which records cite which threads, in both directions.
+/// Which records cite which threads, in both directions, with the pointers each record cites
+/// and the thread key of each.
 pub struct Citing {
     records: BTreeMap<String, BTreeSet<String>>,
     keys: BTreeMap<String, BTreeSet<String>>,
+    pointers: BTreeMap<String, BTreeSet<String>>,
+    key_of: BTreeMap<String, String>,
 }
 
 impl Citing {
@@ -285,10 +323,20 @@ impl Citing {
         let mut citing = Self {
             records: BTreeMap::new(),
             keys: BTreeMap::new(),
+            pointers: BTreeMap::new(),
+            key_of: BTreeMap::new(),
         };
         for document in &tree.docs {
             let path = document.rel.to_string_lossy().into_owned();
-            for key in cited_keys(document, schemes, store)? {
+            let pointers = cited_pointers(&document.raw, schemes);
+            for pointer in &pointers {
+                let key = if let Some(key) = citing.key_of.get(pointer) {
+                    key.clone()
+                } else {
+                    let key = key_in_configured(store, schemes, pointer)?;
+                    citing.key_of.insert(pointer.clone(), key.clone());
+                    key
+                };
                 citing
                     .records
                     .entry(key.clone())
@@ -296,6 +344,7 @@ impl Citing {
                     .insert(path.clone());
                 citing.keys.entry(path.clone()).or_default().insert(key);
             }
+            citing.pointers.insert(path, pointers);
         }
         Ok(citing)
     }
@@ -317,6 +366,21 @@ impl Citing {
             .flatten()
             .map(String::as_str)
     }
+
+    /// The pointers the record at `path` cites.
+    pub fn pointers_of<'a>(&'a self, path: &str) -> impl Iterator<Item = &'a str> + 'a {
+        self.pointers
+            .get(path)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    }
+
+    /// The thread key of a pointer some record cites, or `None` for one no record cites.
+    #[must_use]
+    pub fn key_of(&self, pointer: &str) -> Option<&str> {
+        self.key_of.get(pointer).map(String::as_str)
+    }
 }
 
 /// The thread keys of the messages `document` cites, as the citation index finds them.
@@ -325,7 +389,7 @@ impl Citing {
 ///
 /// Returns an error when the store cannot read a cited pointer.
 pub fn cited_keys(document: &Doc, schemes: &Schemes, store: &Store) -> Result<BTreeSet<String>> {
-    cited_pointers(document, schemes)
+    cited_pointers(&document.raw, schemes)
         .into_iter()
         .map(|pointer| key_in_configured(store, schemes, &pointer))
         .collect()
@@ -353,7 +417,7 @@ fn stored(
     let mut dropped = 0;
     let mut streams = BTreeSet::new();
     let mut titled = Vec::new();
-    for (source, record) in store.thread_records_sourced(key)? {
+    for crate::store::Stored { source, record, .. } in store.thread_stored(key)? {
         if !eligibility.admits(&record) {
             dropped += 1;
             continue;
@@ -712,5 +776,27 @@ mod tests {
             key("matrix:!r:example.org/$b", Some("matrix:!r:example.org/$a")),
             "matrix:!r:example.org/$a"
         );
+    }
+
+    /// A time is at an event inside its span however late, and otherwise only within
+    /// `MEETING_SLACK` of its start, before it or after a short event's end. `ctx settle` and
+    /// join 3 both apply this test, and neither's suite holds a time that only the span takes.
+    /// Control: a predicate that dropped the span passes their suites and fails here.
+    #[test]
+    fn a_time_is_at_an_event_inside_its_span_or_within_the_slack_of_its_start() -> anyhow::Result<()>
+    {
+        let at = |text: &str| -> anyhow::Result<DateTime<chrono::Utc>> {
+            Ok(DateTime::parse_from_rfc3339(text)?.to_utc())
+        };
+        let (begins, ends) = (at("2026-10-30T17:00:00Z")?, at("2026-10-30T19:00:00Z")?);
+        for (time, expected) in [
+            ("2026-10-30T18:30:00Z", true),
+            ("2026-10-30T16:00:00Z", true),
+            ("2026-10-30T15:59:00Z", false),
+            ("2026-10-30T19:30:00Z", false),
+        ] {
+            assert_eq!(super::at_event(begins, ends, at(time)?), expected, "{time}");
+        }
+        Ok(())
     }
 }

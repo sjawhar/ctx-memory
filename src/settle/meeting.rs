@@ -2,13 +2,9 @@
 //! the test the thread ingest applies too.
 
 use anyhow::Result;
-use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 
-use crate::thread::{notes_time, Titled};
-
-/// How far from a Calendar event's start notes or a transcript may be and still be that
-/// meeting's, as the thread ingest matches a transcript to its event.
-pub(super) const MEETING_SLACK: TimeDelta = TimeDelta::minutes(60);
+use crate::thread::{at_event, notes_time, Titled};
 
 /// What a meeting is read against: its date, the streams whose messages are transcripts, and
 /// the zone a meeting that cites no Calendar event reads a transcript's day in.
@@ -22,9 +18,10 @@ pub(super) struct Meeting<'a> {
 /// notes or transcript.
 ///
 /// With a Calendar event among them (a message with an `event_end`), its own are those made at
-/// that event: the notes title's time, read in its zone, or a transcript's recording start (the
-/// start its text names, or else its time), within the event's span or within
-/// [`MEETING_SLACK`] of its start. Notes whose zone gives no time count on the day written.
+/// that event ([`at_event`]): the notes title's time, read in its zone, or a transcript's
+/// recording start (the start its text names, or else its time), within the event's span or
+/// within [`crate::thread::MEETING_SLACK`] of its start. Notes whose zone gives no time count on
+/// the day written.
 ///
 /// With no event, notes count when the meeting's date is the day their title gives or that
 /// time's UTC day, and a transcript when its recording start falls on the date in `zone` or in
@@ -39,16 +36,16 @@ pub(super) fn holds_own_notes(meeting: &Meeting<'_>, messages: &[&Titled]) -> Re
         .iter()
         .filter_map(|message| message.event_end.map(|ends| (message.ts, ends)))
         .collect();
-    let at_event = |at: DateTime<Utc>| {
-        events.iter().any(|&(begins, ends)| {
-            (begins <= at && at <= ends) || (begins - at).abs() <= MEETING_SLACK
-        })
+    let at_an_event = |at: DateTime<Utc>| {
+        events
+            .iter()
+            .any(|&(begins, ends)| at_event(begins, ends, at))
     };
     let on_date = |at: DateTime<Utc>| at.date_naive() == meeting.date;
     for message in messages {
         if let Some(notes) = notes_time(&message.title)? {
             let own = match notes.at {
-                Some(at) if !events.is_empty() => at_event(at),
+                Some(at) if !events.is_empty() => at_an_event(at),
                 Some(at) => notes.day == meeting.date || on_date(at),
                 None => notes.day == meeting.date,
             };
@@ -64,7 +61,7 @@ pub(super) fn holds_own_notes(meeting: &Meeting<'_>, messages: &[&Titled]) -> Re
         let own = if events.is_empty() {
             start.with_timezone(&meeting.zone).date_naive() == meeting.date || on_date(start)
         } else {
-            at_event(start)
+            at_an_event(start)
         };
         if own {
             return Ok(true);
