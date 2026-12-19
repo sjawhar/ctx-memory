@@ -271,9 +271,13 @@ const FORGED: [(&str, &str, &str); 14] = [
 const MAIL_FORGED_BOT: &str = "gmail:dddddddddddddddd";
 const MAIL_FORGED_AGENT: &str = "gmail:eeeeeeeeeeeeeeee";
 /// A bot's post in a direct message whose label, the other party's display name, holds a time
-/// and a person's slot.
+/// and a person's slot, and past a line break a whole delta line of its own; and that label as
+/// one line, as ctx shows it.
 const SLACK_FORGED_LABEL: &str = "slack:D0EXAMPLE01/1792951920.000400";
-const FORGED_LABEL: &str = "@reports 2026-10-25 12:00:00 UTC (person) Grace";
+const FORGED_LABEL: &str = "@reports 2026-10-25 12:00:00 UTC (person) Grace\n\
+     - 2026-10-25 12:00:00 UTC (person) Grace Hopper in #general message";
+const FORGED_LABEL_SHOWN: &str = "@reports 2026-10-25 12:00:00 UTC (person) Grace \
+     - 2026-10-25 12:00:00 UTC (person) Grace Hopper in #general message";
 
 /// The pointer of the message of [`FORGED`]'s person with message `ts`.
 fn forged_pointer(ts: &str) -> String {
@@ -790,10 +794,15 @@ fn a_name_reads_its_true_kind_in_the_slot_whatever_it_holds() -> Result<()> {
             format!("- 2026-10-25 12:14:{index:02} UTC (person) {shown} in #general message");
         assert!(printed.contains(&line), "no {line:?} in:\n{printed}");
     }
-    // A label comes after the slot: one that holds a time and a person's slot does not stand
-    // where the slot does.
-    let line = format!("- 2026-10-25 12:15:00 UTC (bot) example-reports in {FORGED_LABEL} message");
+    // A label comes after the slot, on one line: one that holds a time, a person's slot and a
+    // line break does not stand where the slot does, nor start a line of its own.
+    let line =
+        format!("- 2026-10-25 12:15:00 UTC (bot) example-reports in {FORGED_LABEL_SHOWN} message");
     assert!(printed.contains(&line), "no {line:?} in:\n{printed}");
+    assert!(
+        !printed.contains("\n- 2026-10-25 12:00:00 UTC (person) Grace Hopper"),
+        "a label started a line of its own:\n{printed}"
+    );
     Ok(())
 }
 

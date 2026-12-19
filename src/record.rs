@@ -72,22 +72,27 @@ pub fn render(record: &Record, author_kind: AuthorKind) -> String {
 
 /// Who wrote a message, as every author line ctx writes for the ingest shows it: the kind in a
 /// slot, `(person)`, `(agent)`, `(bot)` or `(unknown)`, then the author the source gave, or
-/// `unknown`. The slot comes first, so whatever the name holds cannot stand where it does, and
-/// the name is shown on one line, each control character (a line break among them) and each
-/// line or paragraph separator a space, so it cannot start a line, and reach a slot, of its own.
+/// `unknown`, on one line ([`one_line`]). The slot comes first, so whatever the name holds cannot
+/// stand where it does, nor start a line, and reach a slot, of its own.
 pub struct Byline<'a>(pub AuthorKind, pub Option<&'a str>);
 
 impl std::fmt::Display for Byline<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let author = self.1.unwrap_or("unknown");
-        let breaks = |character: char| {
-            character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
-        };
-        let author: Cow<'_, str> = if author.contains(breaks) {
-            Cow::Owned(author.replace(breaks, " "))
-        } else {
-            Cow::Borrowed(author)
-        };
+        let author = one_line(self.1.unwrap_or("unknown"));
         write!(formatter, "({}) {author}", self.0.name())
+    }
+}
+
+/// `text` a source gave, a name or a label, on one line: each control character (a line break
+/// among them) and each line or paragraph separator a space, so it cannot start a line of its
+/// own on an author line, where a slot would stand.
+#[must_use]
+pub fn one_line(text: &str) -> Cow<'_, str> {
+    let breaks =
+        |character: char| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}');
+    if text.contains(breaks) {
+        Cow::Owned(text.replace(breaks, " "))
+    } else {
+        Cow::Borrowed(text)
     }
 }

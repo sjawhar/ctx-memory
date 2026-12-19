@@ -19,7 +19,7 @@ use crate::exclude::Exclusion;
 use crate::index;
 use crate::output;
 use crate::pointer::Schemes;
-use crate::record::{Byline, Record};
+use crate::record::{one_line, Byline, Record};
 use crate::schema::{OPEN_KINDS, OPEN_STATES};
 use crate::source::slack::Mentions;
 use crate::source::{self, MAX_POINTER_BYTES};
@@ -1267,10 +1267,11 @@ fn render_messages(lines: &mut Vec<String>, messages: &[NewMessage]) {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let label = message.label.as_deref().unwrap_or("unlabeled");
+        let label = one_line(message.label.as_deref().unwrap_or("unlabeled"));
         let byline = Byline(message.author_kind, message.author.as_deref());
-        // The slot comes first on the line, before the label: a label can be a party's own name,
-        // a Slack direct message's or a Matrix room's, which could hold a time and a slot.
+        // The slot comes first on the line, before the label, and the label is on one line: a
+        // label can be a party's own name, a Slack direct message's or a Matrix room's, which
+        // could hold a time, a slot or a line break.
         lines.push(format!(
             "- {} {byline} in {label} {kind} → {targets}",
             message.ts
