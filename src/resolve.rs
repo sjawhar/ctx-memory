@@ -39,6 +39,11 @@ pub struct Resolved {
     /// The older messages of the thread `--newest` leaves out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub omitted_messages: Option<NonZeroUsize>,
+    /// The stored messages of the thread the eligibility rule drops, when it keeps none of them.
+    /// Such a thread is answered from the store when its source cannot resolve live (GitHub's,
+    /// Drive's and Calendar's); any other source is asked live first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dropped_messages: Option<NonZeroUsize>,
     #[serde(skip)]
     pub source_error: bool,
     #[serde(skip)]
@@ -132,6 +137,7 @@ pub fn resolve(context: &Context, pointers: &[String], reach: Reach) -> Result<V
                     records: resolved.records,
                     error: source_error.or_else(|| missing.then(|| "not found".to_owned())),
                     omitted_messages: resolved.omitted_messages,
+                    dropped_messages: resolved.dropped_messages,
                     source_error: source_failed,
                     missing,
                 })
@@ -145,6 +151,7 @@ pub fn resolve(context: &Context, pointers: &[String], reach: Reach) -> Result<V
                 source_error: false,
                 missing: false,
                 omitted_messages: None,
+                dropped_messages: None,
             }),
         })
         .collect()
@@ -309,6 +316,11 @@ pub fn print_resolved(results: &[Resolved], out: &mut dyn Write) -> std::io::Res
             writeln!(out, "  error: {}", printable(error))?;
         } else if let Some(text) = result.text.as_deref() {
             writeln!(out, "{}", printable(text))?;
+        } else if let Some(dropped) = result.dropped_messages {
+            writeln!(
+                out,
+                "  (stored messages of this thread: {dropped}, all of which the eligibility rule drops)"
+            )?;
         } else {
             writeln!(out, "  not found")?;
         }

@@ -101,13 +101,14 @@ impl QuoteSource {
         pointer: Pointer,
         start: usize,
     ) -> Result<Self> {
-        let (records, _) = local_records(
+        let records = local_records(
             store,
             schemes,
             &Eligibility::off(),
             &pointer,
             Reach::Replies,
-        )?;
+        )?
+        .records;
         let slack = mentions.is_slack_scheme(&pointer.scheme);
         let mut seen = BTreeSet::new();
         let mut each = Vec::with_capacity(records.len());

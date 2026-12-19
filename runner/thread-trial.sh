@@ -397,12 +397,11 @@ if [ -n "$c3" ]; then
             # Judged by what it prints: a resolve that asked a source live and failed exits 1
             # with the same JSON.
             resolved="$(ctx resolve --json --thread "$key")" || :
-            # No message, with every pointer the record cites read above: the share holds the
-            # thread, and the rule keeps none of it. Resolve asks the source live only then, so a
-            # source's error there says nothing of the share: GitHub's source resolves nothing
-            # live ("source does not support Resolve"), so a commit's thread answers with that.
+            # No message and a count of the messages the rule drops (`dropped_messages`), with
+            # every pointer the record cites read above: the share holds the thread, and the rule
+            # keeps none of it.
             if [ -n "$pointers_read" ] &&
-                printf '%s' "$resolved" | jq -e '.data.results|type=="array" and length>0 and all(.[];.pointer!=null and .records==[])' >/dev/null 2>&1; then
+                printf '%s' "$resolved" | jq -e '.data.results|type=="array" and length>0 and all(.[];.pointer!=null and .records==[] and .error==null and (.dropped_messages//0)>0)' >/dev/null 2>&1; then
                 printf 'thread-trial: control thread %s of %s has no eligible messages\n' "$key" "$record"
                 continue
             fi

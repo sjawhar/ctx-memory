@@ -22,6 +22,7 @@ pub(super) struct ResolvedText {
     pub(super) verbatim: bool,
     pub(super) source_error: Option<String>,
     pub(super) omitted_messages: Option<NonZeroUsize>,
+    pub(super) dropped_messages: Option<NonZeroUsize>,
 }
 
 /// What every lookup reads: the run's context, the local store, the configured schemes, and
@@ -106,6 +107,12 @@ fn is_builtin_source(source: &SourceConfig) -> bool {
     )
 }
 
+/// Whether `source` may answer a pointer live. The built-in GitHub, Drive and Calendar sources
+/// only fetch: their hello declares no resolve, so asking one of them live can only fail.
+fn resolves_live(source: &SourceConfig) -> bool {
+    !matches!(source.kind.as_str(), "github" | "drive" | "calendar")
+}
+
 fn source_for_scheme<'a>(context: &'a Context, scheme: &str) -> Result<Option<&'a SourceConfig>> {
     for source in &context.config.sources {
         if source::scheme(source)? == scheme {
@@ -152,6 +159,7 @@ pub(super) fn resolve_with_live(
         text,
         records,
         omitted_messages,
+        dropped_messages,
     } = resolve_local(store, schemes, mentions, eligibility, pointer, reach, mode)?;
     let live = mode.live();
     let needs_verbatim = mode.needs_verbatim();
@@ -174,13 +182,21 @@ pub(super) fn resolve_with_live(
         && text.is_some()
         && source.is_some_and(|source| !is_builtin_source(source))
         && source_verbatim.is_none();
-    if (text.is_some() && !needs_verbatim_hello && !force_live) || !live {
+    // A thread the store holds, whose messages the rule drops all, is answered from the store
+    // when its source cannot resolve live: asking GitHub's, Drive's or Calendar's would report a
+    // source failure for a thread the store holds. A source that resolves live, such as Gmail's,
+    // is still asked, since it may hold messages of the thread the store does not hold yet.
+    if (text.is_some() && !needs_verbatim_hello && !force_live)
+        || !live
+        || (dropped_messages.is_some() && !source.is_some_and(resolves_live))
+    {
         return Ok(ResolvedText {
             text,
             records,
             verbatim: source_verbatim.unwrap_or(default_verbatim),
             source_error: None,
             omitted_messages,
+            dropped_messages,
         });
     }
     let Some(source) = source else {
@@ -190,6 +206,7 @@ pub(super) fn resolve_with_live(
             verbatim: default_verbatim,
             source_error: None,
             omitted_messages: None,
+            dropped_messages: None,
         });
     };
     let outcome = resolve_from_source(context, source, &pointer.scheme, pointer, schemes)?;
@@ -200,6 +217,7 @@ pub(super) fn resolve_with_live(
             verbatim: source_verbatim.unwrap_or(default_verbatim),
             source_error: Some(format!("source {} resolve failed: {error}", source.id)),
             omitted_messages: None,
+            dropped_messages: None,
         });
     }
     let verbatim = outcome.verbatim.unwrap_or(default_verbatim);
@@ -210,6 +228,7 @@ pub(super) fn resolve_with_live(
         text,
         records,
         omitted_messages,
+        dropped_messages,
     } = resolve_local(store, schemes, mentions, eligibility, pointer, reach, mode)?;
     Ok(ResolvedText {
         text,
@@ -217,6 +236,7 @@ pub(super) fn resolve_with_live(
         verbatim,
         source_error: None,
         omitted_messages,
+        dropped_messages,
     })
 }
 
@@ -251,6 +271,7 @@ struct Local {
     text: Option<String>,
     records: Vec<ResolvedRecord>,
     omitted_messages: Option<NonZeroUsize>,
+    dropped_messages: Option<NonZeroUsize>,
 }
 
 /// The text `ctx resolve` prints for `pointer`, or its thread: each stored record as a reader
@@ -264,12 +285,17 @@ fn resolve_local(
     reach: Reach,
     mode: ResolutionMode,
 ) -> Result<Local> {
-    let (mut records, omitted) = local_records(store, schemes, eligibility, pointer, reach)?;
+    let LocalRecords {
+        mut records,
+        omitted,
+        dropped,
+    } = local_records(store, schemes, eligibility, pointer, reach)?;
     if records.is_empty() {
         return Ok(Local {
             text: None,
             records: Vec::new(),
             omitted_messages: omitted,
+            dropped_messages: dropped,
         });
     }
     for record in &mut records {
@@ -291,32 +317,52 @@ fn resolve_local(
         text,
         records,
         omitted_messages: omitted,
+        dropped_messages: dropped,
     })
 }
 
+/// What the store holds of a pointer as far as a [`Reach`] reads.
+pub(super) struct LocalRecords {
+    pub(super) records: Vec<crate::record::Record>,
+    /// The older messages of a thread `--newest` leaves out.
+    pub(super) omitted: Option<NonZeroUsize>,
+    /// The stored messages of a thread the eligibility rule drops, when it keeps none of them.
+    pub(super) dropped: Option<NonZeroUsize>,
+}
+
+/// The stored records `reach` reads of `pointer`. Only a thread read ([`Reach::Thread`]) is
+/// judged by the eligibility rule.
 pub(super) fn local_records(
     store: &Store,
     schemes: &Schemes,
     eligibility: &Eligibility,
     pointer: &Pointer,
     reach: Reach,
-) -> Result<(Vec<crate::record::Record>, Option<NonZeroUsize>)> {
+) -> Result<LocalRecords> {
     if let Reach::Thread { newest } = reach {
         let key = crate::thread::key_in_configured(store, schemes, &pointer.to_string())?;
         let mut records = store.thread_records(&key)?;
+        let stored = records.len();
         records.retain(|record| eligibility.admits(record));
+        let dropped = NonZeroUsize::new(stored).filter(|_| records.is_empty());
         let omitted =
             newest.and_then(|limit| NonZeroUsize::new(records.len().saturating_sub(limit.get())));
         if let Some(omitted) = omitted {
             records.drain(..omitted.get());
         }
-        return Ok((records, omitted));
+        return Ok(LocalRecords {
+            records,
+            omitted,
+            dropped,
+        });
     }
     let is_gmail_thread = pointer.scheme == "gmail" && pointer.locator.starts_with("thread/");
     if matches!(reach, Reach::One) && !is_gmail_thread {
-        return store
-            .get(pointer)
-            .map(|record| (record.into_iter().collect(), None));
+        return store.get(pointer).map(|record| LocalRecords {
+            records: record.into_iter().collect(),
+            omitted: None,
+            dropped: None,
+        });
     }
     let mut records = store.thread(pointer)?;
     let pointer_text = pointer.to_string();
@@ -331,5 +377,9 @@ pub(super) fn local_records(
         })?;
         records = store.thread(&thread_pointer)?;
     }
-    Ok((records, None))
+    Ok(LocalRecords {
+        records,
+        omitted: None,
+        dropped: None,
+    })
 }
