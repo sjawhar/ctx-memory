@@ -240,13 +240,9 @@ fn stamp_agrees(tree: &Context, change: &Change) -> Result<(), ApplyError> {
     let Some(stamped) = change.stamp() else {
         return Ok(());
     };
-    let covers = super::stamp::Covers::Window(stamped.covered_through.clone());
-    match super::stamp::covered(tree, &stamped.stamp, covers) {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(
-            super::stamp::Contradicted::Stale(why) | super::stamp::Contradicted::Caller(why),
-        )) => Err(ApplyError::Caller(anyhow!(why))),
-        Ok(Err(super::stamp::Contradicted::Unheld(why))) => Err(ApplyError::Unheld(anyhow!(why))),
+    match super::stamp::agrees(tree, &stamped.stamp.key, &stamped.covered_through) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(why)) => Err(ApplyError::Caller(anyhow!(why))),
         Err(error) => Err(ApplyError::Server(error)),
     }
 }

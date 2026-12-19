@@ -89,20 +89,83 @@ fn fetch_at(tree: &Path, end: &str, version: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("fetch printed no window: {value}"))
 }
 
-/// The thread version the server computes for `key`: what its `thread --unit` answers.
-fn server_version(server: &Server, key: &str) -> Result<String> {
-    let reply = server.post_as(
-        "ada@example.com",
-        "/v1/command",
-        &json!({ "argv": ["--json", "thread", "--unit", key] }),
-    )?;
+/// The field `name` of the unit the server's `thread --unit <key>` answers, with `flags` after
+/// the key.
+fn unit_field(server: &Server, key: &str, flags: &[&str], name: &str) -> Result<Value> {
+    let mut argv = vec!["--json", "thread", "--unit", key];
+    argv.extend_from_slice(flags);
+    let reply = server.post_as("ada@example.com", "/v1/command", &json!({ "argv": argv }))?;
     let printed: Value = serde_json::from_str(reply.text("stdout")?)
         .with_context(|| format!("thread --unit printed no JSON: {}", reply.body))?;
     printed
-        .pointer("/data/thread_version")
-        .and_then(Value::as_str)
+        .pointer(&format!("/data/{name}"))
+        .cloned()
+        .ok_or_else(|| anyhow!("no {name}: {printed}"))
+}
+
+/// The thread version the server computes for `key`: what its `thread --unit` answers.
+fn server_version(server: &Server, key: &str) -> Result<String> {
+    unit_field(server, key, &[], "thread_version")?
+        .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| anyhow!("no thread_version: {printed}"))
+        .ok_or_else(|| anyhow!("the thread version is no string"))
+}
+
+/// A replay of a thread with no ledger entry covers the thread's own window, not the marker,
+/// even when the marker is past every message of the thread: with the thread's only message in
+/// the first window and the marker on the second, the unit covers the first, and an `unchanged`
+/// stamp and a `written` stamp with one put at that window are both answered 200. Control: a
+/// unit that floors at the marker covers the second window, and both stamps are refused as
+/// covering messages that do not exist.
+#[test]
+fn a_replay_with_no_entry_covers_its_own_window_not_the_marker() -> Result<()> {
+    let tree = fixture_clone("ledger-replay-floor")?;
+    let first = fetch_at(&tree, "2026-01-01T00:00:00Z", "v1")?;
+    let second = fetch_at(&tree, "2026-01-02T00:00:00Z", "v1")?;
+    assert_ne!(first, second);
+    let data = tree
+        .parent()
+        .context("a fixture tree has a parent")?
+        .join("data");
+    std::fs::write(
+        data.join("marker.json"),
+        json!({
+            "version": 1, "window": second, "advanced_at": "2026-01-02T00:00:00Z", "by": "test"
+        })
+        .to_string(),
+    )?;
+    let server = Server::start(&tree, &[])?;
+    let covered = unit_field(&server, THREAD, &["--replay"], "covered_through")?;
+    let window = covered.as_str().unwrap_or_default().to_owned();
+    let unchanged = server.post_as(
+        "ada@example.com",
+        CHANGE,
+        &json!({
+            "deletes": [], "puts": [], "session": "extract-8",
+            "thread": stamp("unchanged", Some(&window), None),
+        }),
+    )?;
+    let written = server.post_as(
+        "ada@example.com",
+        CHANGE,
+        &json!({
+            "deletes": [],
+            "puts": [{"path": "decisions/a.md", "content": good_record(), "expect_sha256": "absent"}],
+            "session": "extract-8",
+            "thread": stamp("written", Some(&window), None),
+        }),
+    )?;
+    let after = entry(&tree, THREAD)?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(covered, json!(first), "the replay covered {covered}");
+    assert_eq!(unchanged.status, 200, "{}", unchanged.body);
+    assert_eq!(written.status, 200, "{}", written.body);
+    assert_eq!(
+        after.and_then(|entry| entry.get("covered_through").cloned()),
+        Some(json!(first))
+    );
+    Ok(())
 }
 
 /// A stamped change that commits writes its thread's entry once the commit is published: the

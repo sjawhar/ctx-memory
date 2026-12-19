@@ -1,6 +1,5 @@
 //! A change's thread stamp: what makes one an entry the server can write, what the store must
-//! hold for one with no puts, the entry it writes, and the trailers it puts on the commit
-//! ([`crate::ledger`]).
+//! hold for it, the entry it writes, and the trailers it puts on the commit ([`crate::ledger`]).
 
 use anyhow::Result;
 use chrono::Utc;
@@ -10,6 +9,7 @@ use crate::ledger::{self, Entry, Outcome, ENTRY_VERSION};
 use crate::protocol::{Committed, Finding, ThreadStamp};
 use crate::redact::credentials_in;
 use crate::store::Store;
+use crate::unit::Held;
 use crate::windows::WindowId;
 
 /// What a stamp with no puts covers: the window it names, or, for a release, the newest window
@@ -19,7 +19,8 @@ pub(super) enum Covers {
     Newest,
 }
 
-/// A `written` stamp on a change that puts or deletes, with the window it covers.
+/// A `written` stamp on a change that puts or deletes, with the window it covers. The window is
+/// taken out of the stamp, so only this holds it.
 pub(super) struct Stamped {
     pub(super) stamp: ThreadStamp,
     pub(super) covered_through: String,
@@ -59,7 +60,7 @@ fn fields(stamp: &ThreadStamp) -> [(&'static str, Option<&str>); 5] {
 /// is none. A `written` stamp names at least one record and the others none; a `filtered` or
 /// `released` one says why and the others do not; and every outcome but `released` names the
 /// window it covered, which a release leaves to the server.
-pub(super) fn checked(stamp: ThreadStamp, files: usize) -> Result<Checked, String> {
+pub(super) fn checked(mut stamp: ThreadStamp, files: usize) -> Result<Checked, String> {
     let outcome = stamp.outcome.name();
     for (field, value) in fields(&stamp) {
         let Some(value) = value else {
@@ -100,7 +101,8 @@ pub(super) fn checked(stamp: ThreadStamp, files: usize) -> Result<Checked, Strin
         }
         _ => {}
     }
-    match (stamp.outcome, stamp.covered_through.clone()) {
+    // The window moves out of the stamp into what covers it, so one value holds it.
+    match (stamp.outcome, stamp.covered_through.take()) {
         (Outcome::Released, Some(_)) => Err(
             "a released stamp names no covered_through: a release covers the newest window of \
              the thread's stored messages, which the server reads"
@@ -129,60 +131,71 @@ fn no_window(error: &anyhow::Error) -> String {
     format!("the thread stamp's covered_through is no window id: {error:#}")
 }
 
-/// The window a stamp covers, once the store agrees with it: its thread holds a stored message;
-/// a window it names is no later than the thread's newest stored window; and a release names
-/// the thread version the server computes, and covers that newest window.
+/// The thread `key` as the store holds it, or why a stamp naming it names nothing: the store
+/// holds no message of it.
+fn held_thread(context: &Context, key: &str) -> Result<std::result::Result<Held, String>> {
+    let store = Store::load(context.data()?, context.state()?)?;
+    Ok(crate::unit::held(&store, key)?.ok_or_else(|| {
+        format!("the store holds no message of thread {key}, so its stamp names no thread")
+    }))
+}
+
+/// Whether the store agrees that a stamp of the thread `key` covers `window`: the thread holds a
+/// stored message, and `window` is no later than its newest stored window. The refusal says
+/// why, and is always the caller's mistake.
 ///
 /// # Errors
 ///
 /// Returns an error when the store cannot be read.
-pub(super) fn covered(
+pub(super) fn agrees(
+    context: &Context,
+    key: &str,
+    window: &str,
+) -> Result<std::result::Result<(), String>> {
+    let held = match held_thread(context, key)? {
+        Ok(held) => held,
+        Err(why) => return Ok(Err(why)),
+    };
+    let newest = held.newest_window();
+    if newest.is_none_or(|newest| window > newest) {
+        return Ok(Err(format!(
+            "the thread stamp covers {window}, after the newest window of thread {key}'s stored \
+             messages ({}), so it covers messages that do not exist",
+            newest.unwrap_or("none")
+        )));
+    }
+    Ok(Ok(()))
+}
+
+/// The window a release of `stamp` covers, the newest of its thread's stored messages, once the
+/// store agrees with it: the thread holds a message in a window, and the stamp names the thread
+/// version the server computes. It refuses only as the caller's mistake or as stale.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read or the eligibility rule cannot be built.
+fn released(
     context: &Context,
     stamp: &ThreadStamp,
-    covers: Covers,
 ) -> Result<std::result::Result<String, Contradicted>> {
-    let store = Store::load(context.data()?, context.state()?)?;
-    let Some(stored) = crate::unit::held(context, &store, &stamp.key)? else {
-        return Ok(Err(Contradicted::Caller(format!(
-            "the store holds no message of thread {}, so its stamp names no thread",
-            stamp.key
-        ))));
+    let held = match held_thread(context, &stamp.key)? {
+        Ok(held) => held,
+        Err(why) => return Ok(Err(Contradicted::Caller(why))),
     };
-    Ok(match covers {
-        Covers::Newest => {
-            if stamp.version == stored.version {
-                stored.newest_window.ok_or_else(|| {
-                    Contradicted::Caller(format!(
-                        "the store holds no message of thread {} in a window, so there is \
-                         nothing to release",
-                        stamp.key
-                    ))
-                })
-            } else {
-                Err(Contradicted::Stale(format!(
-                    "thread {} changed since its version {} was read: the server's version is \
-                     {}; read the thread again before releasing it",
-                    stamp.key, stamp.version, stored.version
-                )))
-            }
-        }
-        Covers::Window(window) => {
-            if stored
-                .newest_window
-                .as_deref()
-                .is_none_or(|newest| window.as_str() > newest)
-            {
-                Err(Contradicted::Caller(format!(
-                    "the thread stamp covers {window}, after the newest window of thread {}'s \
-                     stored messages ({}), so it covers messages that do not exist",
-                    stamp.key,
-                    stored.newest_window.as_deref().unwrap_or("none")
-                )))
-            } else {
-                Ok(window)
-            }
-        }
-    })
+    let version = held.version(context)?;
+    if stamp.version != version {
+        return Ok(Err(Contradicted::Stale(format!(
+            "thread {} changed since its version {} was read: the server's version is {version}; \
+             read the thread again before releasing it",
+            stamp.key, stamp.version
+        ))));
+    }
+    Ok(held.newest_window().map(str::to_owned).ok_or_else(|| {
+        Contradicted::Caller(format!(
+            "the store holds no message of thread {} in a window, so there is nothing to release",
+            stamp.key
+        ))
+    }))
 }
 
 /// One finding for each kind of credential the stamp carries: it goes into the commit's
@@ -240,8 +253,9 @@ fn entry(
 }
 
 /// The entry a stamped change with no puts writes, written once the store agrees with it
-/// ([`covered`]). The write lease is checked once more, after the store read, which can take a
-/// while, and before the entry is written; the caller checked it before this call.
+/// ([`agrees`], [`released`]). The write lease is checked once more, after the store read,
+/// which can take a while, and before the entry is written; the caller checked it before this
+/// call.
 ///
 /// # Errors
 ///
@@ -253,7 +267,13 @@ pub(super) fn write_outcome(
     by: &str,
     hold: impl Fn() -> Result<()>,
 ) -> Result<std::result::Result<Entry, Contradicted>> {
-    let covered_through = match covered(context, &stamp, covers)? {
+    let agreed = match covers {
+        Covers::Window(window) => agrees(context, &stamp.key, &window)?
+            .map(|()| window)
+            .map_err(Contradicted::Caller),
+        Covers::Newest => released(context, &stamp)?,
+    };
+    let covered_through = match agreed {
         Ok(window) => window,
         Err(contradicted) => return Ok(Err(contradicted)),
     };

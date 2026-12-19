@@ -14,6 +14,9 @@ use sha2::Digest as _;
 #[path = "thread_unit/joins.rs"]
 mod joins;
 
+#[path = "thread_unit/cap.rs"]
+mod cap;
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// One source of each built-in kind the joins read, and a GitHub person with an agent login
@@ -158,13 +161,18 @@ impl Fixture {
 
     /// Writes the thread ledger's entry for `key` as the server writes it.
     fn ledger(&self, key: &str, covered_through: &str) -> Result<()> {
+        self.ledger_of_version(key, covered_through, 1)
+    }
+
+    /// Writes the thread ledger's entry for `key` with the entry shape `version`.
+    fn ledger_of_version(&self, key: &str, covered_through: &str, version: u32) -> Result<()> {
         let dir = self.data().join("threads").join("ledger");
         fs::create_dir_all(&dir)?;
         let name = format!("{:x}.json", sha2::Sha256::digest(key.as_bytes()));
         fs::write(
             dir.join(name),
             json!({
-                "version": 1, "thread_key": key, "thread_version": "v",
+                "version": version, "thread_key": key, "thread_version": "v",
                 "extractor_version": "x", "covered_through": covered_through,
                 "outcome": "unchanged", "commit": null, "reason": null, "by": "test",
                 "at": "2026-12-01T00:00:00Z"
@@ -385,138 +393,6 @@ fn long_thread(f: &Fixture) -> Result<Vec<String>> {
     Ok(replies)
 }
 
-/// A production unit over its cap keeps the first message, the newest, every new message, every
-/// message a record cites and the newest others, and counts what it leaves out. With no ledger
-/// entry the messages after the marker are the new ones. Control: a unit that dropped the new
-/// reply, which is not the newest, fails.
-#[test]
-fn a_production_unit_over_its_cap_keeps_first_new_cited_and_newest() -> Result<()> {
-    let f = Fixture::new()?;
-    let replies = long_thread(&f)?;
-    f.marker("20261102T100000Z-0000")?;
-    let (unit, _) = f.unit(ROOT, &["--max-tokens", "9500"])?;
-    let reply = |n: usize| replies.get(n - 1).cloned().context("reply");
-    assert_eq!(
-        pointers(&unit)?,
-        vec![ROOT.to_owned(), reply(2)?, reply(3)?, reply(7)?],
-        "{unit}"
-    );
-    assert_eq!(unit.get("omitted"), Some(&json!(4)), "{unit}");
-    assert_eq!(
-        unit.get("omitted_from"),
-        Some(&json!("2026-11-01T11:00:00Z"))
-    );
-    assert_eq!(unit.get("omitted_to"), Some(&json!("2026-11-01T16:00:00Z")));
-    let new: Vec<bool> = array(&unit, "messages")?
-        .iter()
-        .map(|message| message.get("new") == Some(&json!(true)))
-        .collect();
-    assert_eq!(new, vec![false, false, true, false], "{unit}");
-    assert_eq!(
-        unit.get("covered_through"),
-        Some(&json!("20261103T100000Z-0000"))
-    );
-    Ok(())
-}
-
-/// A thread whose every message arrived in one window is trimmed like any other: a backfill
-/// delivers a whole thread at once, and a replay of it must still fit the cap. Control: a cap
-/// that kept every message of the thread's newest window keeps all eight and goes over.
-#[test]
-fn a_replay_of_a_one_window_thread_trims_it() -> Result<()> {
-    let f = Fixture::new()?;
-    one_window_thread(&f)?;
-    f.marker("20261102T100000Z-0000")?;
-    let (unit, _) = f.unit(ROOT, &["--replay", "--max-tokens", "9500"])?;
-    assert!(
-        unit.get("omitted")
-            .and_then(Value::as_u64)
-            .is_some_and(|omitted| omitted > 0),
-        "{unit}"
-    );
-    // The cap bounds everything but the last message it takes, which it adds whole.
-    let largest = array(&unit, "messages")?
-        .iter()
-        .map(|message| {
-            serde_json::to_vec(message)
-                .map(|json| json.len())
-                .unwrap_or_default()
-        })
-        .max()
-        .unwrap_or_default();
-    let tokens = (serde_json::to_vec(&unit)?.len() * 10).div_ceil(23);
-    assert!(
-        tokens <= 9_500 + (largest * 10).div_ceil(23),
-        "{tokens} estimated tokens"
-    );
-    Ok(())
-}
-
-/// A capped unit never covers less than the thread's ledger entry already did: what an earlier
-/// extraction read stays read. With the entry at the 3rd, a large reply of the 4th trimmed and
-/// a reply of the 5th kept, the unit covers through the 3rd.
-#[test]
-fn a_capped_unit_covers_no_less_than_its_ledger_entry() -> Result<()> {
-    let f = Fixture::new()?;
-    long_thread(&f)?;
-    let large = "slack:C0EXAMPLE01/1793000120.000100";
-    let small = "slack:C0EXAMPLE01/1793000121.000100";
-    let reply = |pointer: &str, at: &str, text: &str| {
-        (
-            "slack",
-            with(
-                message(pointer, "C0EXAMPLE01", at, "bo", text),
-                &json!({ "thread": ROOT }),
-            ),
-        )
-    };
-    f.window(
-        "20261104T100000Z-0000",
-        &[reply(large, "2026-11-01T20:00:00Z", &"word ".repeat(3700))],
-    )?;
-    f.window(
-        "20261105T100000Z-0000",
-        &[reply(small, "2026-11-01T21:00:00Z", "The last word.")],
-    )?;
-    f.ledger(ROOT, "20261103T100000Z-0000")?;
-    let (unit, _) = f.unit(ROOT, &["--replay", "--max-tokens", "9500"])?;
-    let kept = pointers(&unit)?;
-    assert!(!kept.contains(&large.to_owned()), "{unit}");
-    assert!(kept.contains(&small.to_owned()), "{unit}");
-    assert_eq!(
-        unit.get("covered_through"),
-        Some(&json!("20261103T100000Z-0000")),
-        "{unit}"
-    );
-    Ok(())
-}
-
-/// A root and seven replies of about 2,000 estimated tokens each, all delivered in one window,
-/// as a backfill or a mail thread fetched at once arrives.
-fn one_window_thread(f: &Fixture) -> Result<()> {
-    let body = "word ".repeat(920);
-    let mut stored = vec![(
-        "slack",
-        message(ROOT, "C0EXAMPLE01", "2026-11-01T09:00:00Z", "ana", &body),
-    )];
-    for n in 1..=7 {
-        stored.push((
-            "slack",
-            with(
-                message(
-                    &format!("slack:C0EXAMPLE01/17930001{n:02}.000100"),
-                    "C0EXAMPLE01",
-                    &format!("2026-11-01T1{n}:00:00Z"),
-                    "bo",
-                    &body,
-                ),
-                &json!({ "thread": ROOT }),
-            ),
-        ));
-    }
-    f.window("20261102T100000Z-0000", &stored)
-}
-
 /// A thread's ledger entry, not the marker, says which messages are new: those in windows after
 /// its `covered_through`. With neither, every message is new.
 #[test]
@@ -544,70 +420,19 @@ fn the_ledger_entry_says_which_messages_are_new() -> Result<()> {
     Ok(())
 }
 
-/// In a named replay every message is new, and the cap still trims the oldest messages no
-/// record cites. The unit covers its newest kept window, which is the ledger boundary here.
-/// Control: a replay unit over its cap that trims nothing fails.
+/// A reader refuses a ledger entry of another shape version than the one it knows, rather than
+/// read its fields as if they meant what version 1's do: `thread --unit` of a thread whose entry
+/// is version 2 fails and says why. Control: a reader that accepts version 2 answers the unit.
 #[test]
-fn a_replay_unit_counts_every_message_new_and_still_trims_the_oldest() -> Result<()> {
+fn a_reader_refuses_a_ledger_entry_of_another_version() -> Result<()> {
     let f = Fixture::new()?;
-    let replies = long_thread(&f)?;
-    f.marker("20261103T100000Z-0000")?;
-    let (unit, _) = f.unit(ROOT, &["--replay", "--max-tokens", "9500"])?;
-    let reply = |n: usize| replies.get(n - 1).cloned().context("reply");
-    assert_eq!(
-        pointers(&unit)?,
-        vec![ROOT.to_owned(), reply(2)?, reply(6)?, reply(7)?],
-        "{unit}"
-    );
-    assert_eq!(unit.get("omitted"), Some(&json!(4)), "{unit}");
-    assert!(array(&unit, "messages")?
-        .iter()
-        .all(|message| message.get("new") == Some(&json!(true))));
-    assert_eq!(unit.get("replay"), Some(&json!(true)));
-    assert_eq!(
-        unit.get("covered_through"),
-        Some(&json!("20261103T100000Z-0000")),
-        "{unit}"
-    );
-    Ok(())
-}
-
-/// A replay that trims a message newer than the thread's ledger entry does not cover that
-/// message's window: with the entry at the 2nd, the edited reply of the 3rd left out and a new
-/// reply of the 4th kept, the unit covers through the 2nd only.
-#[test]
-fn a_replay_unit_covers_no_window_whose_new_message_it_trimmed() -> Result<()> {
-    let f = Fixture::new()?;
-    let replies = long_thread(&f)?;
-    let eighth = "slack:C0EXAMPLE01/1793000108.000100";
-    f.window(
-        "20261104T100000Z-0000",
-        &[(
-            "slack",
-            with(
-                message(
-                    eighth,
-                    "C0EXAMPLE01",
-                    "2026-11-01T18:00:00Z",
-                    "bo",
-                    &"word ".repeat(920),
-                ),
-                &json!({ "thread": ROOT }),
-            ),
-        )],
-    )?;
-    f.ledger(ROOT, "20261102T100000Z-0000")?;
-    let (unit, _) = f.unit(ROOT, &["--replay", "--max-tokens", "9500"])?;
-    let reply = |n: usize| replies.get(n - 1).cloned().context("reply");
-    assert_eq!(
-        pointers(&unit)?,
-        vec![ROOT.to_owned(), reply(2)?, reply(7)?, eighth.to_owned()],
-        "{unit}"
-    );
-    assert_eq!(
-        unit.get("covered_through"),
-        Some(&json!("20261102T100000Z-0000")),
-        "{unit}"
+    long_thread(&f)?;
+    f.ledger_of_version(ROOT, "20261102T100000Z-0000", 2)?;
+    let output = f.ctx(&["thread", "--unit", ROOT])?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("unsupported ledger entry version 2"),
+        "{output:?}"
     );
     Ok(())
 }
@@ -1043,34 +868,5 @@ fn a_thread_the_store_does_not_hold_is_refused() -> Result<()> {
         String::from_utf8_lossy(&output.stdout).contains("holds no message of thread"),
         "{output:?}"
     );
-    Ok(())
-}
-
-/// The context source's answer for the thread is part of the unit and counts inside its cap: a
-/// long answer leaves old uncited messages out, so the whole unit stays under `--max-tokens`.
-/// Control: a unit that counted the context outside the cap would keep every message and go
-/// over it.
-#[test]
-fn a_long_context_answer_counts_inside_the_cap() -> Result<()> {
-    let f = Fixture::new()?;
-    long_thread(&f)?;
-    f.marker("20261103T100000Z-0000")?;
-    f.context_source(100)?;
-    let (unit, _) = f.unit(ROOT, &["--max-tokens", "31000"])?;
-    assert!(
-        unit.pointer("/context/items")
-            .and_then(Value::as_array)
-            .is_some_and(|items| items.len() > 20),
-        "{unit}"
-    );
-    assert_eq!(unit.get("context_withheld"), Some(&json!(false)));
-    assert!(
-        unit.get("omitted")
-            .and_then(Value::as_u64)
-            .is_some_and(|omitted| omitted > 0),
-        "{unit}"
-    );
-    let tokens = (serde_json::to_vec(&unit)?.len() * 10).div_ceil(23);
-    assert!(tokens <= 31_000, "{tokens} estimated tokens");
     Ok(())
 }

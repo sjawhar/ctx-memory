@@ -100,19 +100,15 @@ impl ContextAccess {
     pub fn take(&mut self) -> Self {
         std::mem::replace(self, Self::Withheld)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::ContextAccess;
-
-    /// The first take gives what the caller was granted, and every later one withholds.
-    #[test]
-    fn a_taken_context_access_leaves_withheld_behind() {
-        let mut access = ContextAccess::Read;
-        assert!(matches!(access.take(), ContextAccess::Read));
-        assert!(matches!(access.take(), ContextAccess::Withheld));
-        assert!(matches!(access, ContextAccess::Withheld));
+    /// The context source's answer for the thread `input` names, as this access allows, and
+    /// whether it was withheld.
+    fn answer(self, context: &Context, input: &str) -> Result<(Option<WindowContext>, bool)> {
+        Ok(match self {
+            Self::Read => (read_context(context, input)?, false),
+            Self::Given(answer) => (answer, false),
+            Self::Withheld => (None, true),
+        })
     }
 }
 
@@ -271,38 +267,52 @@ pub struct Series {
     pub unit: Option<String>,
 }
 
-/// What the store holds of one thread, as a stamp with no puts is checked against it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What the store holds of one thread, as a stamp is checked against it.
+#[derive(Debug)]
 pub struct Held {
-    /// The thread's version, as its unit names it.
-    pub version: String,
-    /// The newest window of its stored messages, `None` when no window delivered one.
-    pub newest_window: Option<String>,
+    stored: Vec<Stored>,
+}
+
+impl Held {
+    /// The newest window of the thread's stored messages, `None` when no window delivered one.
+    #[must_use]
+    pub fn newest_window(&self) -> Option<&str> {
+        newest_window(&self.stored)
+    }
+
+    /// The thread's version, as its unit names it. It hashes every eligible message, so it is
+    /// read only where it is compared: a release.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tree's eligibility rule cannot be built.
+    pub fn version(&self, context: &Context) -> Result<String> {
+        let eligibility = Eligibility::configured(&context.config)?;
+        let eligible: Vec<&Stored> = self
+            .stored
+            .iter()
+            .filter(|stored| eligibility.admits(&stored.record))
+            .collect();
+        Ok(thread_version(&eligible))
+    }
 }
 
 /// What the store holds of the thread `key`, or `None` when it holds no message of it.
 ///
 /// # Errors
 ///
-/// Returns an error when the store cannot be read or the tree's eligibility rule cannot be
-/// built.
-pub fn held(context: &Context, store: &Store, key: &str) -> Result<Option<Held>> {
+/// Returns an error when the store cannot be read.
+pub fn held(store: &Store, key: &str) -> Result<Option<Held>> {
     let stored = store.thread_stored(key)?;
-    if stored.is_empty() {
-        return Ok(None);
-    }
-    let eligibility = Eligibility::configured(&context.config)?;
-    let eligible: Vec<&Stored> = stored
+    Ok((!stored.is_empty()).then_some(Held { stored }))
+}
+
+/// The newest window of `stored`, `None` when no window delivered any of them.
+fn newest_window(stored: &[Stored]) -> Option<&str> {
+    stored
         .iter()
-        .filter(|stored| eligibility.admits(&stored.record))
-        .collect();
-    Ok(Some(Held {
-        version: thread_version(&eligible),
-        newest_window: stored
-            .iter()
-            .filter_map(|stored| stored.window.clone())
-            .max(),
-    }))
+        .filter_map(|stored| stored.window.as_deref())
+        .max()
 }
 
 /// What a unit is built from, read once.
@@ -397,9 +407,10 @@ pub fn build(
         .collect();
     let entry = ledger::read(data, &key)?;
     let (_, marker) = crate::marker::held(data)?;
-    let boundary = entry
-        .as_ref()
-        .map(|entry| entry.covered_through.clone())
+    // New is after the entry, or with none the marker; only the entry floors what is covered.
+    let floor = entry.as_ref().map(|entry| entry.covered_through.clone());
+    let boundary = floor
+        .clone()
         .or_else(|| marker.map(|window| window.as_str().to_owned()));
     let is_new = |stored: &Stored| {
         options.replay
@@ -408,11 +419,7 @@ pub fn build(
                 .as_deref()
                 .is_some_and(|window| after(window, boundary.as_deref()))
     };
-    let (context_answer, context_withheld) = match access {
-        ContextAccess::Read => (read_context(context, input)?, false),
-        ContextAccess::Given(answer) => (answer, false),
-        ContextAccess::Withheld => (None, true),
-    };
+    let (context_answer, context_withheld) = access.answer(context, input)?;
 
     let citing_paths: Vec<&str> = citing.records(&key).collect();
     let (records, cited_here) = citing_records(&sources, &key, &citing_paths)?;
@@ -479,7 +486,11 @@ pub fn build(
         zone_misses: joined.zone_misses,
         ledger: entry,
     };
-    fit(unit, messages, options, boundary.as_deref())
+    let bounds = Bounds {
+        floor: floor.as_deref(),
+        newest_stored: newest_window(&stored),
+    };
+    fit(unit, messages, options, bounds)
 }
 
 /// Whether `window` is after `boundary`: every window is after none.
@@ -525,13 +536,22 @@ fn citing_records(
 /// window it covers.
 const WINDOW_ROOM: usize = 32;
 
-/// `unit` with the `messages` its cap keeps, what it left out counted, and the window it covers,
-/// `boundary` the window after which a message is new by the ledger entry or the marker.
+/// What bounds the window a unit covers: the thread's own ledger entry's `covered_through`,
+/// below which it never falls, and the newest window of the thread's stored messages, past
+/// which it never goes.
+#[derive(Clone, Copy)]
+struct Bounds<'a> {
+    floor: Option<&'a str>,
+    newest_stored: Option<&'a str>,
+}
+
+/// `unit` with the `messages` its cap keeps, what it left out counted, and the window it covers
+/// within `bounds`.
 fn fit(
     mut unit: Unit,
     messages: Vec<Message>,
     options: Options,
-    boundary: Option<&str>,
+    bounds: Bounds<'_>,
 ) -> Result<Unit> {
     // The fields set after the cut are counted at their widest, and the commas between the
     // messages beside them, so what the cap bounds stays under it.
@@ -552,25 +572,43 @@ fn fit(
     unit.omitted = omitted.len();
     unit.omitted_from = omitted.iter().map(|message| message.ts).min();
     unit.omitted_to = omitted.iter().map(|message| message.ts).max();
-    // A message left out that is new by the ledger was seen by no one, so the unit covers no
-    // window from its on; only a replay leaves such a message out. It never covers less than the
-    // ledger entry already did, which no reading of this unit can take back.
+    unit.covered_through = covered_through(&unit.messages, &omitted, bounds).map(str::to_owned);
+    Ok(unit)
+}
+
+/// The window a unit that `kept` some messages and left out the `omitted` ones covers.
+///
+/// A new message left out was seen by no one, so the unit covers only the windows before the
+/// earliest window of one: the newest it kept there. The first message is always kept; when it
+/// is in that window or a later one, which is when the two share it, no kept window is earlier,
+/// and the unit covers that window itself, so it is never `null` when it keeps a message. Only a
+/// replay leaves a new message out. The result is then raised to the thread's own ledger entry,
+/// which no reading of this unit can take back, and lowered to the thread's newest stored
+/// window, past which the server refuses a stamp.
+fn covered_through<'a>(
+    kept: &'a [Message],
+    omitted: &'a [Message],
+    bounds: Bounds<'a>,
+) -> Option<&'a str> {
     let first_unseen = omitted
         .iter()
+        .filter(|message| message.new)
         .filter_map(|message| message.window.as_deref())
-        .filter(|window| after(window, boundary))
         .min();
-    let kept_windows = unit
-        .messages
-        .iter()
-        .filter_map(|message| message.window.as_deref());
-    unit.covered_through = match first_unseen {
+    let kept_windows = kept.iter().filter_map(|message| message.window.as_deref());
+    let reach = match first_unseen {
         None => kept_windows.max(),
-        Some(unseen) => kept_windows.filter(|window| *window < unseen).max(),
-    }
-    .max(boundary)
-    .map(str::to_owned);
-    Ok(unit)
+        Some(unseen) => kept_windows
+            .filter(|window| *window < unseen)
+            .max()
+            .or(Some(unseen)),
+    };
+    reach
+        .max(bounds.floor)
+        .map(|window| match bounds.newest_stored {
+            Some(newest) if window > newest => newest,
+            _ => window,
+        })
 }
 
 /// Which messages the unit keeps under its cap, `fixed` the estimated tokens of everything but
@@ -928,4 +966,18 @@ pub fn print(unit: &Unit, out: &mut dyn Write) -> std::io::Result<()> {
         writeln!(out, "  candidate {}", printable(&candidate.record.path))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContextAccess;
+
+    /// The first take gives what the caller was granted, and every later one withholds.
+    #[test]
+    fn a_taken_context_access_leaves_withheld_behind() {
+        let mut access = ContextAccess::Read;
+        assert!(matches!(access.take(), ContextAccess::Read));
+        assert!(matches!(access.take(), ContextAccess::Withheld));
+        assert!(matches!(access, ContextAccess::Withheld));
+    }
 }
