@@ -319,6 +319,111 @@ pub fn config_json(spec: &SourceConfig) -> Result<serde_json::Value> {
         .with_context(|| format!("serializing source {} configuration", spec.id))
 }
 
+/// Why a Matrix source's streams cannot be rewound ([`check_rewind_stream`]).
+const MATRIX_REWIND_REFUSED: &str = "a Matrix room's timeline order and its message dates disagree when a bridge delivers messages late, so a rewind could not promise to lose nothing, and Matrix rooms are not rewound";
+
+/// Checks that `stream` is a stream a source of `spec`'s kind can have and whose cursor a bare
+/// RFC 3339 time can name, so that `[[ingest.rewind]]` may hand it one ([`crate::rewind`]): a
+/// Drive, Gmail or Calendar stream as [`TokenCursor::Time`] or, with the token it keeps,
+/// [`SliceCursor`], a GitHub stream with the head it keeps, and a Slack channel and the Drive
+/// Meet folder as [`window_start`] reads every cursor. This checks the stream's shape alone:
+/// whether the source's configuration reads it is [`check_rewind_stream_read`]'s, which the
+/// fetch asks, so an edit that takes a stream out of a source never stops the tree from loading.
+///
+/// # Errors
+///
+/// Returns an error when `stream` is not the shape of a stream of its kind; when the source is a
+/// Matrix source, whose rooms are not rewound ([`MATRIX_REWIND_REFUSED`]); or when the source
+/// is external: its cursors are its own, which `ctx` cannot read.
+pub fn check_rewind_stream(spec: &SourceConfig, stream: &str) -> Result<()> {
+    match spec.kind.as_str() {
+        "drive" => drive::check_rewind_stream(stream),
+        "gmail" => gmail::check_rewind_stream(stream),
+        "calendar" => calendar::check_rewind_stream(stream),
+        "slack" => slack::check_rewind_stream(&config_json(spec)?, stream),
+        "github" => github::check_rewind_stream(stream),
+        "matrix" => bail!("source {} is a Matrix source: {MATRIX_REWIND_REFUSED}", spec.id),
+        kind => bail!(
+            "source {} is of kind {kind}, an external source whose cursors are its own and which ctx cannot read, so none of its streams can be rewound",
+            spec.id
+        ),
+    }
+}
+
+/// Checks that the configured source `spec` reads `stream`, where its configuration names the
+/// streams it reads: a Drive source's changes feed, Meet folder and shared drives, and a
+/// Calendar source's calendars. A source that finds its streams as it fetches passes. A Matrix
+/// source is refused here too, as loading the tree refuses it, so a fetch never rewinds one.
+///
+/// # Errors
+///
+/// Returns an error, saying which streams it reads, when the configuration does not read it,
+/// and the reason a Matrix source is not rewound.
+pub fn check_rewind_stream_read(spec: &SourceConfig, stream: &str) -> Result<()> {
+    match spec.kind.as_str() {
+        "drive" => drive::check_rewind_stream_read(&config_json(spec)?, stream),
+        "calendar" => calendar::check_rewind_stream_read(&config_json(spec)?, stream),
+        "matrix" => bail!(
+            "source {} is a Matrix source: {MATRIX_REWIND_REFUSED}",
+            spec.id
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// The cursor a rewind ([`crate::rewind`]) hands a stream of a source of `kind`, whose stored
+/// cursor is `stored`, so it reads from `from`.
+///
+/// A Drive, Gmail or Calendar stream keeps the token its stored cursor carries, written as a
+/// [`SliceCursor`] that reaches `from` and began at `from`, or at the start of the catch-up the
+/// stream was in when that is earlier. The source lists by time from `from` under that token and
+/// follows it once its listing reaches the window end, so what changed since the last fetch that
+/// no listing by time names — a file shared with an old modified time, mail imported with an old
+/// date, an event moved out of the span — is read too; a token that expires lists again from
+/// where the slices began. A GitHub stream keeps the head it held and compares from it once its
+/// history since `from` is read ([`github::rewind_cursor`]). Any other stream — a Slack channel
+/// or the Drive Meet folder, whose cursor is a time — and one whose cursor carries no token, is
+/// handed the bare time.
+#[must_use]
+pub fn rewind_cursor(kind: &str, stored: Option<&str>, from: DateTime<Utc>) -> String {
+    if kind == "github" {
+        return github::rewind_cursor(stored, from);
+    }
+    let kept = stored.filter(|_| matches!(kind, "drive" | "gmail" | "calendar"));
+    let Some(token) = kept.and_then(cursor_token) else {
+        return from.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+    };
+    let began = kept
+        .and_then(SliceCursor::parse)
+        .and_then(|slice| slice.began)
+        .map_or(from, |began| began.min(from));
+    slice_cursor(Some(began), from, token)
+}
+
+/// The token a stored cursor carries, when it carries one.
+fn cursor_token(cursor: &str) -> Option<&str> {
+    if let Some(slice) = SliceCursor::parse(cursor) {
+        return Some(slice.token);
+    }
+    match TokenCursor::parse(cursor) {
+        TokenCursor::Token { token, .. } => Some(token),
+        TokenCursor::Time(_) => None,
+    }
+}
+
+/// The time a stored cursor says its stream is read through, when it names one: where a sliced
+/// listing's slices reach, a bare time, or the time beside a token.
+#[must_use]
+pub fn cursor_time(cursor: &str) -> Option<DateTime<Utc>> {
+    if let Some(slice) = SliceCursor::parse(cursor) {
+        return Some(slice.through);
+    }
+    match TokenCursor::parse(cursor) {
+        TokenCursor::Time(time) => Some(time),
+        TokenCursor::Token { stored_through, .. } => stored_through,
+    }
+}
+
 /// The value of the environment variable `name`, or `None` when it is not set.
 ///
 /// # Errors

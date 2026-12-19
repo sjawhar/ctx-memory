@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result};
+use chrono::{Duration, SecondsFormat};
 use ctx_memory::source::StreamStatus;
 use serde_json::json;
 
@@ -107,6 +108,52 @@ fn a_homeserver_without_timestamp_to_event_is_read_back_from_the_end() -> Result
     assert_eq!(
         cursors(&messages).get(FAMILY),
         Some(&cursor_at(&newest, -60)?)
+    );
+    Ok(())
+}
+
+/// A room read from a time on a homeserver without `/timestamp_to_event` pages back from the
+/// room's end at most `BACKWARD_PAGES` pages. A room busier than that
+/// since the time leaves events unread, and the warning names the span they lie in, from the
+/// time to the oldest event the pages reached.
+#[test]
+fn a_read_back_that_stops_short_names_the_span_it_left_unread() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let server = homeserver()?;
+    server.without_timestamp_to_event()?;
+    for index in 0..2050_i64 {
+        server.text(
+            FAMILY,
+            ALICE,
+            ms(-600)? + index * 1000,
+            &format!("Message {index}"),
+        )?;
+    }
+    let dir = scratch("read-back-span")?;
+    let time = at(WINDOW_END)? - Duration::minutes(700);
+    let start = BTreeMap::from([(
+        FAMILY.to_owned(),
+        time.to_rfc3339_opts(SecondsFormat::Secs, true),
+    )]);
+
+    let messages = Fetch::new(&server, &dir)
+        .with("sync", json!("off"))
+        .cursors(&start)
+        .run()?;
+    remove(&dir)?;
+
+    let warned = warnings(&messages);
+    assert!(
+        warned.iter().any(|warning| warning
+            .contains("pages back from where this room's read starts reach only to")
+            && warning.contains(&format!(
+                "the events dated from {}",
+                time.format("%Y-%m-%dT%H:%M:%S")
+            ))
+            && warning.contains("are not read")),
+        "{warned:?}"
     );
     Ok(())
 }

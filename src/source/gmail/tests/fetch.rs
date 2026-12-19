@@ -684,6 +684,45 @@ fn an_expired_history_id_mid_catch_up_lists_again_from_the_start_and_loses_no_ma
     Ok(())
 }
 
+/// A rewind ([`crate::rewind`]) of a mailbox in the middle of a catch-up keeps the catch-up's
+/// start when its `from` is later, so a kept history ID that Gmail no longer holds lists again
+/// from that start and loses nothing the catch-up had not reached. The warning says the ID was
+/// read before the listing or before the rewind, not when the rewound listing began.
+#[test]
+fn a_rewound_mailbox_whose_kept_history_expired_lists_again_from_the_earlier_start() -> Result<()> {
+    let from = DateTime::parse_from_rfc3339("2026-10-10T00:00:00Z")?.with_timezone(&Utc);
+    let cursor = crate::source::rewind_cursor(
+        "gmail",
+        Some("2026-10-05T18:00:00Z/2026-10-12T18:00:00Z#4242"),
+        from,
+    );
+    assert_eq!(cursor, "2026-10-05T18:00:00Z/2026-10-10T00:00:00Z#4242");
+    let api = FakeGmailApi {
+        expired: BTreeSet::from(["4242".to_owned()]),
+        latest_history_id: "4400".to_owned(),
+        ..FakeGmailApi::default()
+    };
+    let mut request = fetch_request(Some(&cursor))?;
+    request.window_end = DateTime::parse_from_rfc3339("2026-10-25T19:00:00Z")?.with_timezone(&Utc);
+    request.backfill_hours = 20 * 24;
+    let messages = run_fetch(&api, &request)?;
+    assert_eq!(
+        stream_end(&messages),
+        Some((
+            StreamStatus::Ok,
+            Some("2026-10-05T18:00:00Z/2026-10-12T18:00:00Z#4400".to_owned())
+        ))
+    );
+    assert!(
+        warnings(&messages).iter().any(|warning| warning.contains(
+            "Gmail history 4242, read before this listing began at 2026-10-05T18:00:00Z or before the rewind that started it, is no longer available"
+        )),
+        "{:?}",
+        warnings(&messages)
+    );
+    Ok(())
+}
+
 #[test]
 fn gmail_walks_a_long_history_a_bounded_number_of_messages_at_a_time() -> Result<()> {
     let count = MAX_HISTORY_MESSAGES + 1;

@@ -154,6 +154,24 @@ fn parse_config(value: &Value) -> Result<SlackConfig> {
     Ok(config)
 }
 
+/// Checks that `stream` is a Slack conversation id a source with this configuration can read
+/// (`is_conversation_id` in `fetch.rs`): which conversations it reads it learns as it fetches.
+/// Each channel's cursor is an RFC 3339 time, which it reads from (`read_stream`).
+pub(super) fn check_rewind_stream(config: &Value, stream: &str) -> Result<()> {
+    let config = parse_config(config)?;
+    if fetch::is_conversation_id(stream, config.direct_messages) {
+        return Ok(());
+    }
+    let kinds = if config.direct_messages {
+        "C, G or D"
+    } else {
+        "C or G, or D with direct_messages = true"
+    };
+    bail!(
+        "{stream} is not a Slack conversation id this source reads: {kinds}, then at least eight capital letters and digits"
+    )
+}
+
 /// Whether a Slack source's settings read direct and group direct messages, parsed as a fetch
 /// parses them, so `ctx slack login` asks for the direct-message scopes exactly when the fetch
 /// would read with them.

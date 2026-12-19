@@ -161,17 +161,49 @@ fn parse_config(value: &Value) -> Result<DriveConfig> {
         bail!("Drive source max_export_bytes must be greater than zero");
     }
     for drive in &config.shared_drives {
-        let well_formed = !drive.is_empty()
-            && drive
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
-        if !well_formed {
+        if !is_drive_id(drive) {
             bail!(
                 "Drive source shared_drives holds {drive:?}, which is not a shared drive's id: an id is letters, digits, underscores and dashes, such as 0AExampleSharedDrive"
             );
         }
     }
     Ok(config)
+}
+
+/// Whether `drive` has the shape of a shared drive's id: letters, digits, underscores and dashes.
+fn is_drive_id(drive: &str) -> bool {
+    !drive.is_empty()
+        && drive
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+/// Checks that `stream` is a Drive stream: the changes feed, the Meet folder or a shared drive.
+/// Each reads a bare RFC 3339 time as its cursor, and the changes feed and each shared drive a
+/// sliced cursor that carries a token (`collect_changes` in `fetch.rs`); the Meet folder reads
+/// its time.
+pub(super) fn check_rewind_stream(stream: &str) -> Result<()> {
+    let well_formed = stream == fetch::STREAM_CHANGES
+        || stream == fetch::STREAM_MEET
+        || stream
+            .strip_prefix("shared-drive:")
+            .is_some_and(is_drive_id);
+    if well_formed {
+        return Ok(());
+    }
+    bail!("a drive source's streams are drive, meet and shared-drive:<id>, not {stream}")
+}
+
+/// Checks that a Drive source with this configuration reads `stream`.
+pub(super) fn check_rewind_stream_read(config: &Value, stream: &str) -> Result<()> {
+    let streams = fetch::fetch_streams(&parse_config(config)?);
+    if streams.iter().any(|read| read == stream) {
+        return Ok(());
+    }
+    bail!(
+        "a drive source with this configuration reads the streams {}, not {stream}",
+        streams.join(", ")
+    )
 }
 
 #[cfg(test)]

@@ -51,6 +51,7 @@ use super::{
 use activity::{unchanged_repositories, Asked};
 pub(crate) use collect::RunLimit;
 use collect::{collect_repo, held_after_limit, Collected, Governor, Hold, Reader, Stop};
+pub(crate) use cursor_state::rewind_cursor;
 use cursor_state::{Position, State};
 pub use events::{Event, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
 use facts::{follow_items, Facts, FactsBudget, FactsRun, Followed};
@@ -272,6 +273,27 @@ fn parse_config(value: &Value) -> Result<GithubConfig> {
         });
     }
     serde_json::from_value(value.clone()).context("parsing GitHub source configuration")
+}
+
+/// Checks that `stream` has the shape of a repository's stream, `github:<owner>/<name>`
+/// ([`records::stream_id`]). Which repositories the source reads it learns as it fetches. A
+/// rewind hands each stream a cursor whose issues feed resumes at the rewind's time and that
+/// keeps the head the stream held, so its commits are read since that time and then compared
+/// from that head ([`rewind_cursor`]).
+pub(super) fn check_rewind_stream(stream: &str) -> Result<()> {
+    let repository = stream
+        .strip_prefix("github:")
+        .and_then(|repository| repository.split_once('/'));
+    let well_formed = repository.is_some_and(|(owner, name)| {
+        !owner.is_empty()
+            && !name.is_empty()
+            && !name.contains('/')
+            && !stream.contains(char::is_whitespace)
+    });
+    if well_formed {
+        return Ok(());
+    }
+    bail!("a github source's streams are github:<owner>/<name>, not {stream}")
 }
 
 /// The installations to read: the configuration's list, or the environment's.
@@ -698,6 +720,7 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
         stored: request.window_end,
         head,
         reading: None,
+        rewound: false,
     }
     .cursor();
     let followed = facts.map_or_else(Followed::default, |facts| {

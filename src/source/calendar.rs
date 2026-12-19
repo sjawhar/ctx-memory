@@ -33,8 +33,8 @@ use crate::record::Record;
 
 use super::content_net::{self, ContentNet, Hit, NetLists};
 use super::{
-    token_cursor, window_start, FetchRequest, Message, Op, Request, ResolveRequest, Source,
-    TokenCursor, Warning, PROTOCOL_VERSION,
+    token_cursor, window_start, FetchRequest, Message, Op, Request, ResolveRequest, SliceCursor,
+    Source, TokenCursor, Warning, PROTOCOL_VERSION,
 };
 
 /// The operations this source's hello declares, for a fetch and a resolve alike: it fetches,
@@ -153,6 +153,30 @@ fn parse_config(value: &Value) -> Result<CalendarConfig> {
         }
     }
     Ok(config)
+}
+
+/// Checks that `stream` has the shape of a calendar id. A calendar's cursor reads a bare RFC 3339
+/// time as the time to list from (`collect_calendar`, `TokenCursor::Time`), and a rewind's
+/// sliced cursor as the time to list from with the sync token to follow afterwards
+/// (`collect_rewound`). A fetch from a cursor the last one did not propose keeps every event its
+/// list holds (`CalendarList::stored_as_of`).
+pub(super) fn check_rewind_stream(stream: &str) -> Result<()> {
+    if !stream.is_empty() && !stream.contains(char::is_whitespace) {
+        return Ok(());
+    }
+    bail!("{stream:?} is not a calendar id: one has no spaces, such as primary")
+}
+
+/// Checks that a Calendar source with this configuration reads the calendar `stream`.
+pub(super) fn check_rewind_stream_read(config: &Value, stream: &str) -> Result<()> {
+    let config = parse_config(config)?;
+    if config.calendars.iter().any(|calendar| calendar == stream) {
+        return Ok(());
+    }
+    bail!(
+        "a calendar source with this configuration reads the calendars {}, not {stream}",
+        config.calendars.join(", ")
+    )
 }
 
 /// Every event one listing returned, and the token that follows it.
@@ -479,11 +503,11 @@ fn collect_calendar<C: CalendarApi + ?Sized>(
     held: Option<&Recorded>,
     net: &ContentNet,
 ) -> Result<Collected> {
-    let cursor = request
-        .cursors
-        .get(calendar)
-        .map(String::as_str)
-        .map(TokenCursor::parse);
+    let raw = request.cursors.get(calendar).map(String::as_str);
+    if let Some(rewound) = raw.and_then(SliceCursor::parse) {
+        return collect_rewound(request, calendar, api, held, net, rewound);
+    }
+    let cursor = raw.map(TokenCursor::parse);
     let backfill = window_start(None, request.window_end, request.backfill_hours)?;
     // The cursor keeps its time to the second, and the next fetch's horizon listing starts at
     // that time plus the horizon. Reckoning this horizon to the second as well keeps an event that
@@ -496,7 +520,13 @@ fn collect_calendar<C: CalendarApi + ?Sized>(
     // A cursor's time lies past the horizon only in a fetch given a much older window end. Such
     // a listing starts at the horizon, since Google refuses one whose start is not before its end.
     let list_from = |start: DateTime<Utc>| {
-        list_by_time(api, calendar, start.min(horizon), horizon + LISTING_MARGIN)
+        list_by_time(
+            api,
+            calendar,
+            start.min(horizon),
+            horizon + LISTING_MARGIN,
+            false,
+        )
     };
     let mut collected = Collected {
         recorded: held.cloned().unwrap_or_default(),
@@ -515,7 +545,7 @@ fn collect_calendar<C: CalendarApi + ?Sized>(
         // backfill window would step over every event older than it and still write a token.
         let Some(stored_through) = stored_through else {
             bail!(
-                "Calendar {calendar} refused its sync token, and the cursor names no time through which its events are stored; set the cursor to the RFC 3339 time to list from"
+                "Calendar {calendar} refused its sync token, and the cursor names no time through which its events are stored; give it a time to list from with an [[ingest.rewind]] entry in ctx.toml, no later than the end of the window that set its cursor (ctx cursor show)"
             );
         };
         collected.warnings.push(format!(
@@ -536,6 +566,7 @@ fn collect_calendar<C: CalendarApi + ?Sized>(
                 calendar,
                 reached - LISTING_MARGIN,
                 horizon + LISTING_MARGIN,
+                false,
             )?;
             horizon_listing = Some((reached..horizon, listing));
         }
@@ -583,6 +614,61 @@ fn collect_calendar<C: CalendarApi + ?Sized>(
     }
     if let Some((kept, listing)) = &horizon_listing {
         collect_horizon_listing(&mut collected, net, &page.items, kept, listing, &record)?;
+    }
+    Ok(collected)
+}
+
+/// Reads one calendar a rewind handed a sliced cursor ([`crate::rewind`]): the time to list from
+/// and the sync token its stored cursor carried. The listing by time names deleted events too, so
+/// an event the source's list holds that was cancelled in the span is recorded as cancelled, at
+/// the start the list keeps; one it does not hold is left out, as a sync listing leaves it. The
+/// run names the kept token, not the listing's own, so the next run asks Google for every change
+/// since the last fetch before the rewind, which a listing by time does not name: an event moved
+/// out of the span, or cancelled outside it. A token Google no longer holds by then lists again
+/// from this window's end, as any refused token does.
+fn collect_rewound<C: CalendarApi + ?Sized>(
+    request: &FetchRequest,
+    calendar: &str,
+    api: &C,
+    held: Option<&Recorded>,
+    net: &ContentNet,
+    rewound: SliceCursor<'_>,
+) -> Result<Collected> {
+    let horizon = request.window_end.trunc_subsecs(0) + HORIZON;
+    let page = list_by_time(
+        api,
+        calendar,
+        rewound.through.min(horizon),
+        horizon + LISTING_MARGIN,
+        true,
+    )?;
+    let mut collected = Collected {
+        recorded: held.cloned().unwrap_or_default(),
+        cursor: token_cursor(rewound.token, request.window_end),
+        ..Collected::default()
+    };
+    for event in &page.items {
+        let record = |start: DateTime<Utc>| {
+            record_from_event(
+                event,
+                start,
+                calendar,
+                &request.source.scheme,
+                request.window_end,
+            )
+        };
+        if is_cancelled(event) {
+            if let Some(stored) = event_id(event).and_then(|id| collected.recorded.get(id).copied())
+            {
+                let mut cancelled = record(stored)?;
+                CANCELLED.clone_into(&mut cancelled.text);
+                collected.keep(net, cancelled, event, stored);
+            }
+            continue;
+        }
+        if let Some(start) = recorded_start(event, &(..horizon))? {
+            collected.keep(net, record(start)?, event, start);
+        }
     }
     Ok(collected)
 }
@@ -710,7 +796,8 @@ fn event_id(event: &Value) -> Option<&str> {
 }
 
 /// Lists every event that ends after `after` and starts before `before`, as Google bounds
-/// `timeMin` and `timeMax`, with each recurring series expanded into its instances.
+/// `timeMin` and `timeMax`, with each recurring series expanded into its instances, and with
+/// `deleted` the cancelled ones too (`showDeleted`, which Google leaves off).
 ///
 /// 410 Gone names a sync token Google no longer holds. A listing by time sends none, so a 410
 /// here stops the stream: read as an empty listing, it would move the cursor over events the run
@@ -720,15 +807,17 @@ fn list_by_time<C: CalendarApi + ?Sized>(
     calendar: &str,
     after: DateTime<Utc>,
     before: DateTime<Utc>,
+    deleted: bool,
 ) -> Result<EventPage> {
-    let page = api.events(
-        calendar,
-        &[
-            ("timeMin", after.to_rfc3339_opts(SecondsFormat::Secs, true)),
-            ("timeMax", before.to_rfc3339_opts(SecondsFormat::Secs, true)),
-            ("singleEvents", "true".to_owned()),
-        ],
-    )?;
+    let mut query = vec![
+        ("timeMin", after.to_rfc3339_opts(SecondsFormat::Secs, true)),
+        ("timeMax", before.to_rfc3339_opts(SecondsFormat::Secs, true)),
+        ("singleEvents", "true".to_owned()),
+    ];
+    if deleted {
+        query.push(("showDeleted", "true".to_owned()));
+    }
+    let page = api.events(calendar, &query)?;
     if page.expired {
         bail!("Calendar {calendar} answered 410 Gone to a listing by time");
     }
@@ -2251,6 +2340,60 @@ mod tests {
             cursor(&messages),
             Some("sync-3@2026-10-25T18:00:00Z".to_owned())
         );
+        Ok(())
+    }
+
+    /// A rewind ([`crate::rewind`]) hands the calendar a cursor that keeps its stored sync token
+    /// beside the time to list from. The run lists by time from there, deleted events included,
+    /// so a stored event cancelled in the span is recorded as cancelled and one never stored is
+    /// left out; and it names the kept token, not the listing's new one, so the next run asks
+    /// Google for the changes since that token: what a listing by time cannot see, such as an
+    /// event that moved out of the span. Control: the next run's call carries that token.
+    #[test]
+    fn a_rewound_calendar_lists_with_deleted_events_and_keeps_its_sync_token() -> Result<()> {
+        let (state_dir, first_cursor, _) = first_fetch(vec![meeting()])?;
+        assert_eq!(first_cursor, "sync-2@2026-10-25T18:00:00Z");
+        let rewound = "2026-10-20T00:00:00Z/2026-10-20T00:00:00Z#sync-2";
+
+        let cancelled = event(
+            "EVENT-EXAMPLE",
+            "2026-10-25T09:00:00Z",
+            "2026-10-25T10:00:00Z",
+            Some("cancelled"),
+        );
+        let never_stored = event(
+            "EVENT-NEVER-STORED",
+            "2026-10-22T09:00:00Z",
+            "2026-10-22T10:00:00Z",
+            Some("cancelled"),
+        );
+        let rewound_api = api(vec![listing("sync-3", vec![cancelled, never_stored])]);
+        let messages = run_fetch(&rewound_api, &request_after(rewound, &state_dir)?)?;
+
+        let calls = rewound_api.calls.borrow();
+        let call = calls.first().context("the rewound run listed nothing")?;
+        assert_eq!(
+            query_value(call, "timeMin"),
+            Some("2026-10-20T00:00:00Z".to_owned())
+        );
+        assert_eq!(query_value(call, "showDeleted"), Some("true".to_owned()));
+        assert_eq!(query_value(call, "syncToken"), None);
+        let records = records(&messages);
+        assert_eq!(pointers(&records), ["gcal:team@example.com/EVENT-EXAMPLE"]);
+        assert!(
+            records
+                .iter()
+                .all(|record| record.text == "[event cancelled]"),
+            "{records:?}"
+        );
+        let next = cursor(&messages).context("the rewound run moved on")?;
+        assert_eq!(next, "sync-2@2026-10-25T18:00:00Z");
+
+        let after = api(vec![listing("sync-4", Vec::new())]);
+        run_fetch(&after, &request_after(&next, &state_dir)?)?;
+        let calls = after.calls.borrow();
+        let call = calls.first().context("the next run asked nothing")?;
+        assert_eq!(query_value(call, "syncToken"), Some("sync-2".to_owned()));
         Ok(())
     }
 
