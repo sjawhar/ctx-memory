@@ -553,9 +553,9 @@ fn attempt(
         let guard = |tree: &mut Context| stale_upstream(repo, tree, root, before, &upstream, edits);
         if let Err(error) = repo.pull_rebase(&author) {
             if !repo.rebase_in_progress() {
-                // No rebase started: the pull never reached the remote, or failed before it
-                // replayed anything. That is the server's trouble, not a race the caller lost,
-                // and `apply` puts the clone back.
+                // No rebase started: the fetch never reached the remote, or the rebase failed
+                // before it replayed anything. That is the server's trouble, not a race the
+                // caller lost, and `apply` puts the clone back.
                 return Err(ApplyError::Server(
                     error.context("rebasing the write onto the newer main"),
                 ));
@@ -569,6 +569,8 @@ fn attempt(
             // stopped part-way through the rebase and is waiting for a person, which no
             // caller of this server can be: the clone goes back to where this write found
             // it, and the caller is told it lost the race rather than that the server broke.
+            // No time limit stops a rebase part-way (`Repo::pull_rebase`), so a rebase left in
+            // progress is git's own stop, never a slow disk's.
             let why = format!(
                 "the write was rebased onto a newer main and conflicted ({why}): {error:#}"
             );

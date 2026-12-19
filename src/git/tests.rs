@@ -408,3 +408,103 @@ fn an_upstream_git_cannot_resolve_is_not_read_as_none() -> Result<()> {
     );
     Ok(())
 }
+
+/// A clone whose own commit `record.md` the remote lacks, while someone else's commit
+/// `other.md` has landed on the remote's `main`: the state a write is in when its push was
+/// refused because `main` moved on.
+fn behind_a_newer_main(label: &str) -> Result<(PathBuf, PathBuf)> {
+    let (root, tree) = published(label)?;
+    let remote = root.join("remote.git");
+    let remote = remote.to_str().context("remote path is not UTF-8")?;
+    git(&root, &["clone", "--quiet", remote, "other"])?;
+    let other = root.join("other");
+    commit_one(&other, "other.md")?;
+    git(&other, &["push", "--quiet", "origin", "main"])?;
+    commit_one(&tree, "record.md")?;
+    Ok((root, tree))
+}
+
+fn rebaser() -> Author {
+    Author {
+        name: "Ada".to_owned(),
+        email: "ada@example.com".to_owned(),
+    }
+}
+
+/// A rebase is local work, and a time limit that stopped it part way would leave a rebase in
+/// progress, which the server reads as a conflict although no change met another. So the
+/// network bound does not stop it: a rebase slower than the bound — under a loaded disk, here a
+/// hook that waits for twice the bound in the first transaction that moves `HEAD` or a branch,
+/// which the fetch never does and the rebase always does — completes, with no rebase left in
+/// progress.
+#[test]
+fn a_rebase_slower_than_the_network_bound_completes() -> Result<()> {
+    let (root, tree) = behind_a_newer_main("rebase-slow")?;
+    let timeout = Duration::from_secs(2);
+    let slowed = root.join("slowed");
+    let calls = root.join("calls.log");
+    executable(
+        &tree.join(".git/hooks/reference-transaction"),
+        &format!(
+            "#!/bin/sh\nrefs=$(cat)\necho \"$1: $refs\" >> '{calls}'\n[ \"$1\" = prepared ] || exit 0\ncase \"$refs\" in\n  *' HEAD'*|*' refs/heads/'*) ;;\n  *) exit 0 ;;\nesac\n[ -e '{marker}' ] && exit 0\n: > '{marker}'\nsleep {seconds}\n",
+            calls = calls.display(),
+            marker = slowed.display(),
+            seconds = timeout.as_secs() * 2,
+        ),
+    )?;
+    let mut repo = Repo::open(&tree)?;
+    repo.network_timeout = Some(timeout);
+    let rebased = repo.pull_rebase(&rebaser());
+    let in_progress = repo.rebase_in_progress();
+    let waited = slowed.exists();
+    let called = std::fs::read_to_string(&calls).unwrap_or_default();
+    let files = output(&tree, &["ls-files"])?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert!(rebased.is_ok(), "{rebased:?}");
+    assert!(
+        waited,
+        "the hook never waited in the rebase, so this test checks nothing: {called}"
+    );
+    assert!(!in_progress, "a rebase was left in progress");
+    for name in ["other.md", "record.md"] {
+        assert!(files.lines().any(|file| file == name), "{name}: {files}");
+    }
+    Ok(())
+}
+
+/// The fetch a rebase starts with talks to the remote, and stays bounded: a remote that stops
+/// answering it ends the call at the bound, before any rebase starts.
+#[test]
+fn a_rebase_whose_fetch_stops_answering_is_stopped_at_the_bound() -> Result<()> {
+    let (root, tree) = behind_a_newer_main("rebase-fetch-held")?;
+    let held = Duration::from_secs(300);
+    stand_in(
+        &root,
+        &tree,
+        "remote.origin.uploadpack",
+        &format!("#!/bin/sh\nsleep {}\n", held.as_secs()),
+    )?;
+    let timeout = Duration::from_secs(2);
+    let mut repo = Repo::open(&tree)?;
+    repo.network_timeout = Some(timeout);
+    let started = Instant::now();
+    let rebased = repo.pull_rebase(&rebaser());
+    let elapsed = started.elapsed();
+    let in_progress = repo.rebase_in_progress();
+    std::fs::remove_dir_all(&root)?;
+
+    let error = rebased
+        .err()
+        .context("a rebase whose fetch the remote held open succeeded")?;
+    assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+    assert!(
+        !in_progress,
+        "a rebase started though its fetch was stopped"
+    );
+    assert!(
+        elapsed < timeout + held / 5,
+        "the remote held the fetch open past its {timeout:?} bound, to {elapsed:?}"
+    );
+    Ok(())
+}
