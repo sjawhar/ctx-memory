@@ -30,6 +30,7 @@ fn sources() -> Result<Vec<SourceConfig>> {
         "id = \"calendar\"\nkind = \"calendar\"\ncalendars = [\"primary\"]",
         "id = \"slack\"\nkind = \"slack\"\nworkspace = \"example\"",
         "id = \"matrix\"\nkind = \"matrix\"\nhomeserver = \"https://matrix.example.org\"",
+        "id = \"github\"\nkind = \"github\"",
     ]
     .iter()
     .map(|text| Ok(toml::from_str(text)?))
@@ -153,11 +154,11 @@ fn the_first_window_at_or_after_at_reads_the_stream_from_its_time() -> Result<()
     Ok(())
 }
 
-/// A Drive, Gmail or Calendar stream keeps the token its cursor carries, and a Matrix room the
-/// event its cursor names, so what changed since the last fetch that no listing by time names is
-/// still read. A stream rewound in the middle of a catch-up keeps that catch-up's start when it
-/// is earlier than `from`, for a token that expires to list again from. Control: a Slack
-/// channel, whose cursor is a time, is handed the bare time.
+/// A Drive, Gmail or Calendar stream keeps the token its cursor carries, a Matrix room the event
+/// its cursor names, and a GitHub stream the head it held, so what changed since the last fetch
+/// that no listing by time names is still read. A stream rewound in the middle of a catch-up
+/// keeps that catch-up's start when it is earlier than `from`, for a token that expires to list
+/// again from. Control: a Slack channel, whose cursor is a time, is handed the bare time.
 #[test]
 fn a_rewind_keeps_the_token_of_a_stream_whose_cursor_carries_one() -> Result<()> {
     let cases = [
@@ -190,6 +191,12 @@ fn a_rewind_keeps_the_token_of_a_stream_whose_cursor_carries_one() -> Result<()>
             "!family:example.org",
             "$ev0001@2026-11-30T23:45:00Z",
             "2026-11-01T00:00:00Z/2026-11-01T00:00:00Z#$ev0001",
+        ),
+        (
+            "github",
+            "github:example-org/example",
+            "feed=2026-11-30T23:45:00Z,head=abc1234@2026-11-30T23:45:00Z",
+            "feed=2026-11-01T00:00:00Z,head=abc1234,rewound@2026-11-01T00:00:00Z",
         ),
         (
             "slack",

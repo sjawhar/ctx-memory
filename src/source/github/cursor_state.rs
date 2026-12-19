@@ -201,6 +201,10 @@ pub(super) struct Position {
     pub(super) head: Option<String>,
     /// A commit listing an earlier run stopped part way through.
     pub(super) reading: Option<Reading>,
+    /// A stream a rewind handed this position ([`rewind_cursor`]): its commits are read as the
+    /// branch head's history since `stored`, and once that listing ends, as the comparison of
+    /// `head`, the head the stream held, with that branch head.
+    pub(super) rewound: bool,
 }
 
 /// A commit listing that a run stopped in, of which pages 1 to `pages` are read: the history of
@@ -248,6 +252,7 @@ impl Position {
                 stored: start,
                 head: None,
                 reading: None,
+                rewound: false,
             });
         };
         match TokenCursor::parse(cursor) {
@@ -258,6 +263,7 @@ impl Position {
                 stored: time,
                 head: None,
                 reading: None,
+                rewound: false,
             }),
             TokenCursor::Token {
                 token,
@@ -273,6 +279,7 @@ impl Position {
                     stored,
                     head: None,
                     reading: None,
+                    rewound: false,
                 }),
             },
             TokenCursor::Token {
@@ -286,7 +293,7 @@ impl Position {
         }
     }
 
-    /// Reads `<time>[,issue=<number>][,past=<count>][,head=<sha>][,reading=<sha>:<pages>|,comparing=<sha>:<pages>]`.
+    /// Reads `<time>[,issue=<number>][,past=<count>][,head=<sha>][,rewound][,reading=<sha>:<pages>|,comparing=<sha>:<pages>]`.
     fn fields(fields: &str, stored: DateTime<Utc>) -> Result<Self> {
         let mut parts = fields.split(',');
         let resume = parse_time(parts.next().unwrap_or_default())?;
@@ -297,8 +304,13 @@ impl Position {
             stored,
             head: None,
             reading: None,
+            rewound: false,
         };
         for part in parts {
+            if part == "rewound" {
+                position.rewound = true;
+                continue;
+            }
             match part.split_once('=') {
                 Some(("issue", number)) => {
                     position.after =
@@ -322,7 +334,12 @@ impl Position {
 
     /// The cursor that names this position.
     pub(super) fn cursor(&self) -> String {
-        if self.after.is_none() && self.past == 0 && self.head.is_none() && self.reading.is_none() {
+        if self.after.is_none()
+            && self.past == 0
+            && self.head.is_none()
+            && self.reading.is_none()
+            && !self.rewound
+        {
             return if self.resume == self.stored {
                 rfc3339(self.stored)
             } else {
@@ -338,6 +355,9 @@ impl Position {
         }
         if let Some(head) = &self.head {
             fields.push(format!("head={head}"));
+        }
+        if self.rewound {
+            fields.push("rewound".to_owned());
         }
         if let Some(reading) = &self.reading {
             let field = if reading.comparison {
@@ -362,7 +382,7 @@ impl Position {
             || format!("the issues changed since {time}"),
             |number| format!("the issues after #{number}, changed {time}"),
         );
-        match &self.reading {
+        let described = match &self.reading {
             Some(reading) if reading.comparison => format!(
                 "{feed}, and the comparison with {} from page {}",
                 reading.target,
@@ -374,8 +394,34 @@ impl Position {
                 reading.pages + 1
             ),
             None => feed,
+        };
+        match self.head.as_deref().filter(|_| self.rewound) {
+            Some(head) => format!("{described}, then the comparison from {head}"),
+            None => described,
         }
     }
+}
+
+/// The cursor a rewind ([`crate::rewind`]) hands a stream whose cursor is `stored`, so it reads
+/// from `from`: the issues feed and every follow-up since `from`, the branch head's commits
+/// since `from`, and then the commits that head has which the head the stream held lacks
+/// ([`Position::rewound`]), so a commit of a branch merged since the last fetch and dated before
+/// `from` is read too. A stream that held no head, or whose cursor this build cannot read, is
+/// handed the bare time.
+pub(crate) fn rewind_cursor(stored: Option<&str>, from: DateTime<Utc>) -> String {
+    let head = stored
+        .and_then(|cursor| Position::read(Some(cursor), from, 0).ok())
+        .and_then(|position| position.head);
+    Position {
+        resume: from,
+        after: None,
+        past: 0,
+        stored: from,
+        rewound: head.is_some(),
+        head,
+        reading: None,
+    }
+    .cursor()
 }
 
 fn parse_time(raw: &str) -> Result<DateTime<Utc>> {

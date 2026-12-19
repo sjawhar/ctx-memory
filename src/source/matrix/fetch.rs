@@ -309,7 +309,6 @@ impl Pass<'_, '_> {
             position: Position::Cursor(cursor.map(str::to_owned)),
             met: BTreeSet::new(),
             halt: None,
-            kept: None,
             reached_end: false,
             believable: latest_believable(self.window.end),
         };
@@ -637,9 +636,6 @@ struct Walk<'w, 'c> {
     met: BTreeSet<String>,
     /// Why the read ended before the room's end, when it did.
     halt: Option<Halt>,
-    /// The event a rewound cursor keeps ([`crate::rewind`]): every event placed after it in the
-    /// timeline is read, whatever its date.
-    kept: Option<String>,
     reached_end: bool,
     /// The latest time an event the last page held can carry and still have been sent, taken
     /// just after that page was read: an event dated later is taken for a wrong clock and
@@ -656,12 +652,12 @@ fn is_message_type(event: &Value) -> bool {
 
 impl Walk<'_, '_> {
     /// Reads on from the cursor: after its event, from its time, or from the backfill start. A
-    /// rewound cursor, a sliced one, reads from its time and keeps the event it names.
+    /// rewound cursor, a sliced one, reads from its time and on past the event it keeps
+    /// ([`Self::read_rewound`]).
     fn start(&mut self, cursor: Option<&str>) -> Result<()> {
         let room = self.room.id;
         if let Some(rewound) = cursor.and_then(SliceCursor::parse) {
-            self.kept = Some(rewound.token.to_owned());
-            return self.read_from_time(rewound.through);
+            return self.read_rewound(rewound.token, rewound.through);
         }
         match cursor.map(TokenCursor::parse) {
             Some(TokenCursor::Token {
@@ -736,6 +732,47 @@ impl Walk<'_, '_> {
                             self.forward(end)?;
                         }
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a room a rewind handed `kept`, the event its stored cursor named, and `time`
+    /// ([`crate::rewind`]). Back from `kept`, it reads each event placed before it and dated at
+    /// or after `time`, as far back as [`Self::back`] pages; then `kept` itself, and on from it
+    /// to the end of the timeline exactly as a cursor that names it reads, so an event placed
+    /// after it is read whatever its date, such as a batch a bridge delivered late. A homeserver
+    /// that no longer serves `kept` is read from `time`.
+    fn read_rewound(&mut self, kept: &str, time: DateTime<Utc>) -> Result<()> {
+        let room = self.room.id;
+        match self.reader.context(room, kept)? {
+            Err(_) => self.halt = Some(Halt::Stopped),
+            Ok(None) => {
+                self.warnings.push(Warning::about(
+                    pointer(self.room.scheme, room, kept),
+                    format!(
+                        "the homeserver no longer serves {kept}, the event this room's cursor names; reading from {}",
+                        rfc3339(time)
+                    ),
+                ));
+                self.read_from_time(time)?;
+            }
+            Ok(Some(context)) => {
+                self.learn(&context.state);
+                let mut earlier = match context.start {
+                    Some(start) => match self.back(Some(start), time)? {
+                        Some(events) => events,
+                        None => return Ok(()),
+                    },
+                    None => Vec::new(),
+                };
+                earlier.push(context.event);
+                if self.replay(&earlier, time)? {
+                    let end = context.end.ok_or_else(|| {
+                        anyhow!("the homeserver's context of {kept} in {room} has no end token")
+                    })?;
+                    self.forward(end)?;
                 }
             }
         }
@@ -828,15 +865,12 @@ impl Walk<'_, '_> {
     }
 
     /// Reads `events`, oldest first, leaving out those dated before `time`, which are older
-    /// than where the read starts though a bridge delivered them after it, unless they are placed
-    /// after the event a rewound cursor keeps, which the stream had not read past. `false` when
-    /// the read must stop.
+    /// than where the read starts though a bridge delivered them after it. `false` when the
+    /// read must stop.
     fn replay(&mut self, events: &[Value], time: DateTime<Utc>) -> Result<bool> {
-        let mut after_kept = false;
         for event in events {
-            let id = event_id(event);
-            match (id, sent_at(event)) {
-                (Some(id), Some(sent)) if sent < time && is_event_id(id) && !after_kept => {
+            match (event_id(event), sent_at(event)) {
+                (Some(id), Some(sent)) if sent < time && is_event_id(id) => {
                     self.position = Position::Event {
                         id: id.to_owned(),
                         ts: time,
@@ -848,7 +882,6 @@ impl Walk<'_, '_> {
                     }
                 }
             }
-            after_kept |= id.is_some() && id == self.kept.as_deref();
         }
         Ok(true)
     }

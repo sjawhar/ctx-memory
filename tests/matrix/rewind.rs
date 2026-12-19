@@ -608,6 +608,51 @@ fn a_rewound_room_keeps_every_event_placed_after_its_cursors_event() -> Result<(
     Ok(())
 }
 
+/// A bridge batch longer than a page: after the stored event, a bridge delivers 150 events
+/// dated before `from`, then one dated after it, which is the room's earliest event dated at or
+/// after `from`. The rewound room reads on past the event its cursor kept, as a cursor naming it
+/// does, so all 151 are stored.
+#[test]
+fn a_rewound_room_keeps_a_bridge_batch_longer_than_a_page() -> Result<()> {
+    let now = Utc::now().trunc_subsecs(0);
+    let (first_end, second_end) = (now - Duration::minutes(20), now - Duration::minutes(10));
+    let server = two_rooms(first_end)?;
+    let root = scratch("cli-rewind-bridge-batch")?;
+    let tree = tree_with(&root, &server, "")?;
+    let data = root.join("data");
+
+    let first = fetch(&root, &tree, first_end)?;
+    let old = (first_end - Duration::minutes(180)).timestamp_millis();
+    for index in 0..150_i64 {
+        server.text(FAMILY, BOB, old + index * 1000, &format!("Bridged {index}"))?;
+    }
+    server.text(
+        FAMILY,
+        BOB,
+        (first_end - Duration::minutes(75)).timestamp_millis(),
+        "Bridged after the rewind's time",
+    )?;
+    let from = first_end - Duration::minutes(90);
+    tree_with(&root, &server, &entry(FAMILY, from, second_end))?;
+    let second = fetch(&root, &tree, second_end)?;
+    let windows = manifests(&data);
+    remove(&root)?;
+
+    assert_ok(&first);
+    assert_ok(&second);
+    assert_rewound(&rewind_lines(&second), FAMILY, from)?;
+    let windows = windows?;
+    let [_, second_window] = windows.as_slice() else {
+        bail!("{} windows were published, not two", windows.len());
+    };
+    assert_eq!(
+        room(second_window, FAMILY)?.records,
+        151,
+        "the bridge batch was not stored whole"
+    );
+    Ok(())
+}
+
 /// An entry that reaches the fetch job after its `at` — a held change merged late, after
 /// fetches moved the room's cursor past `at` — still applies, once.
 #[test]

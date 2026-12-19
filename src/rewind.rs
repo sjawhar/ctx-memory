@@ -5,9 +5,10 @@
 //! stream of one source, the time to read it from (`from`), and the time it takes effect (`at`).
 //! The first fetch whose window ends at or after `at` hands the source a cursor that reads the
 //! stream from `from` in place of its stored one ([`crate::source::rewind_cursor`]): the bare
-//! time, or, for a Drive, Gmail or Calendar stream whose cursor carries a token and a Matrix room
-//! whose cursor names an event, a sliced cursor that keeps that token or event, so what changed
-//! since the last fetch that no listing by time names is still read.
+//! time, or a cursor that keeps what the stored one names that a listing by time cannot stand
+//! in for — the token of a Drive, Gmail or Calendar stream, the event of a Matrix room, the head
+//! of a GitHub stream — so what changed since the last fetch that no listing by time names is
+//! still read.
 //!
 //! A fetch leaves an entry alone, saying why, when applying it would lose messages: its window
 //! is older than the one that set the stream's cursor (the cursor move would be refused, and the

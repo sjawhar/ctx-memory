@@ -822,6 +822,7 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
             stored: at(CURSOR)?,
             head: None,
             reading: None,
+            rewound: false,
         }
     );
     // `<resume>@<stored>`, which a stopped stream wrote: the feed resumes at that time, a
@@ -835,6 +836,7 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
             stored: at(CURSOR)?,
             head: None,
             reading: None,
+            rewound: false,
         }
     );
     let stopped = "feed=2026-10-25T10:00:00Z,issue=7,head=abc1234@2026-10-01T00:00:00Z";
@@ -848,6 +850,7 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
             stored: at(CURSOR)?,
             head: Some("abc1234".to_owned()),
             reading: None,
+            rewound: false,
         }
     );
     assert_eq!(position.cursor(), stopped);
@@ -884,6 +887,16 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
         })
     );
     assert_eq!(position.cursor(), comparing);
+    // A rewound stream names the head it held, which it compares from once its history since
+    // the stored time is read.
+    let rewound = "feed=2026-10-24T00:00:00Z,head=abc1234,rewound@2026-10-24T00:00:00Z";
+    let position = read(rewound)?;
+    assert!(position.rewound);
+    assert_eq!(position.head.as_deref(), Some("abc1234"));
+    assert_eq!(position.cursor(), rewound);
+    let still_reading =
+        "feed=2026-10-27T00:00:00Z,head=abc1234,rewound,reading=def5678:2@2026-10-24T00:00:00Z";
+    assert_eq!(read(still_reading)?.cursor(), still_reading);
     for bad in [
         "feed=2026-10-25T10:00:00Z,colour=blue@2026-10-01T00:00:00Z",
         "feed=2026-10-25T10:00:00Z,head=../../x@2026-10-01T00:00:00Z",

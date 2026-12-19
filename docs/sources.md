@@ -52,7 +52,7 @@ Cursors live in `<data_dir>/cursors.json`. Read them with:
 ctx cursor show
 ```
 
-To read a stream again from an earlier time, name it in an `[[ingest.rewind]]` entry ([deployment.md](deployment.md#reading-a-stream-again-from-an-earlier-time)): the first fetch whose window ends at or after the entry's `at` reads the stream from that time in place of its cursor, once, keeping the token a Drive, Gmail or Calendar cursor carries.
+To read a stream again from an earlier time, name it in an `[[ingest.rewind]]` entry ([deployment.md](deployment.md#reading-a-stream-again-from-an-earlier-time)): the first fetch whose window ends at or after the entry's `at` reads the stream from that time in place of its cursor, once, keeping the token a Drive, Gmail or Calendar cursor carries, the event a Matrix cursor names and the head a GitHub cursor holds.
 
 What the agent has turned into records is a separate position, the marker in `<data_dir>/marker.json`: `ctx pending` lists the completed windows after it, and `ctx marker advance <window>` moves it after the commit that handled the window. A window larger than one page is worked a page at a time, and `<data_dir>/marker-page.json` keeps how far: `ctx marker page <window> <ends_at>` records each page after the commit that handled it, and the marker passes the window once its last page is handled (see "Pages" below).
 

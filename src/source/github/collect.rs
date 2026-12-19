@@ -296,6 +296,7 @@ fn after_commits(
         stored: window_end,
         head,
         reading: None,
+        rewound: false,
     }
     .cursor();
     collected
@@ -544,6 +545,9 @@ fn stopped(
     stream: &str,
 ) -> Collected {
     let position = &given.position;
+    // A rewound stream stays rewound until its history listing ends: once a run is in the
+    // comparison, that listing is over.
+    let rewound = position.rewound && reading.as_ref().is_none_or(|reading| !reading.comparison);
     let next = resume
         .map(|resume| {
             let next = Position {
@@ -553,6 +557,7 @@ fn stopped(
                 stored: position.stored,
                 head: position.head.clone(),
                 reading,
+                rewound,
             };
             (resume, next)
         })
@@ -633,6 +638,11 @@ struct Commits {
 /// head's history since the stored time (`read_history`). A comparison whose diff GitHub cannot
 /// generate (`422`) is read the same way, with a warning (see `read_without_comparison`).
 ///
+/// A rewound stream ([`Position::rewound`]) lists the head's history since the stored time, the
+/// rewind's, whatever head it holds, and then the comparison from the head it held
+/// (`and_compare`), so neither the gap the rewind reads again nor a merged branch's older
+/// commits is left out.
+///
 /// A listing longer than the run's budget goes on in the next run. The cursor names the
 /// listing and how many pages of it the run read (`reading`), and the next run reads the same
 /// listing over the same commits from the page after, rather than the new head's from its top:
@@ -653,6 +663,9 @@ fn read_commits<C: GithubApi + ?Sized>(
             read_history(base, repo, position, reading, window_end, reader)?
         };
         if let Some(commits) = resumed {
+            if position.rewound && !reading.comparison {
+                return and_compare(base, repo, position, commits, window_end, reader);
+            }
             return Ok(commits);
         }
     }
@@ -678,20 +691,23 @@ fn read_commits<C: GithubApi + ?Sized>(
     if !is_sha(&head) {
         bail!("GitHub named {head} as the head of {}", repo.default_branch);
     }
-    if position.head.as_deref() == Some(head.as_str()) {
-        return Ok(Commits {
-            head: Some(head),
-            ..Commits::default()
-        });
-    }
-    if position.head.is_some() {
-        let from = Reading {
-            target: head.clone(),
-            pages: 0,
-            comparison: true,
-        };
-        if let Some(commits) = read_comparison(base, repo, position, &from, window_end, reader)? {
-            return Ok(commits);
+    if !position.rewound {
+        if position.head.as_deref() == Some(head.as_str()) {
+            return Ok(Commits {
+                head: Some(head),
+                ..Commits::default()
+            });
+        }
+        if position.head.is_some() {
+            let from = Reading {
+                target: head.clone(),
+                pages: 0,
+                comparison: true,
+            };
+            if let Some(commits) = read_comparison(base, repo, position, &from, window_end, reader)?
+            {
+                return Ok(commits);
+            }
         }
     }
     let from = Reading {
@@ -699,11 +715,64 @@ fn read_commits<C: GithubApi + ?Sized>(
         pages: 0,
         comparison: false,
     };
-    read_history(base, repo, position, &from, window_end, reader)?.with_context(|| {
-        format!(
-            "GitHub has no history for {}, which it just named as the head of {}",
-            from.target, repo.default_branch
-        )
+    let history =
+        read_history(base, repo, position, &from, window_end, reader)?.with_context(|| {
+            format!(
+                "GitHub has no history for {}, which it just named as the head of {}",
+                from.target, repo.default_branch
+            )
+        })?;
+    if position.rewound {
+        return and_compare(base, repo, position, history, window_end, reader);
+    }
+    Ok(history)
+}
+
+/// Ends a rewound stream's history listing ([`Position::rewound`]): once it has read to its end,
+/// with the comparison of the head the stream held with the listing's target, so a commit the
+/// target has that the held head lacks is read whatever its date, such as one of a branch merged
+/// since the last fetch and dated before the rewind's time. A commit both listings name is read
+/// once. A comparison GitHub cannot make (`404`) leaves the history alone, as it does a stream
+/// that was not rewound; one the budget stops goes on in the next run from the page `reading`
+/// names, comparing from the held head.
+fn and_compare<C: GithubApi + ?Sized>(
+    base: &str,
+    repo: &Repo,
+    position: &Position,
+    history: Commits,
+    window_end: DateTime<Utc>,
+    reader: &mut Reader<'_, C>,
+) -> Result<Commits> {
+    if history.stop.is_some() {
+        return Ok(history);
+    }
+    let Some(target) = history.head.clone() else {
+        return Ok(history);
+    };
+    if position.head.as_deref().is_none_or(|held| held == target) {
+        return Ok(history);
+    }
+    let from = Reading {
+        target,
+        pages: 0,
+        comparison: true,
+    };
+    let Some(compared) = read_comparison(base, repo, position, &from, window_end, reader)? else {
+        return Ok(history);
+    };
+    let sha = |item: &Value| item.get("sha").and_then(Value::as_str).map(str::to_owned);
+    let mut seen: BTreeSet<String> = history.items.iter().filter_map(sha).collect();
+    let mut items = history.items;
+    items.extend(
+        compared
+            .items
+            .into_iter()
+            .filter(|item| sha(item).is_none_or(|sha| seen.insert(sha))),
+    );
+    Ok(Commits {
+        items,
+        warning: compared.warning.or(history.warning),
+        ..compared
     })
 }
 

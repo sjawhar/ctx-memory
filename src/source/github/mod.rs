@@ -51,6 +51,7 @@ use super::{
 use activity::{unchanged_repositories, Asked};
 pub(crate) use collect::RunLimit;
 use collect::{collect_repo, held_after_limit, Collected, Governor, Hold, Reader, Stop};
+pub(crate) use cursor_state::rewind_cursor;
 use cursor_state::{Position, State};
 pub use events::{Event, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
 use facts::{follow_items, Facts, FactsBudget, FactsRun, Followed};
@@ -275,9 +276,10 @@ fn parse_config(value: &Value) -> Result<GithubConfig> {
 }
 
 /// Checks that `stream` has the shape of a repository's stream, `github:<owner>/<name>`
-/// ([`records::stream_id`]). Which repositories the source reads it learns as it fetches. Each
-/// stream's cursor reads a bare RFC 3339 time as where its issues feed resumes and the time it
-/// is stored through (`Position::read` in `cursor_state.rs`).
+/// ([`records::stream_id`]). Which repositories the source reads it learns as it fetches. A
+/// rewind hands each stream a cursor whose issues feed resumes at the rewind's time and that
+/// keeps the head the stream held, so its commits are read since that time and then compared
+/// from that head ([`rewind_cursor`]).
 pub(super) fn check_rewind_stream(stream: &str) -> Result<()> {
     let repository = stream
         .strip_prefix("github:")
@@ -718,6 +720,7 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
         stored: request.window_end,
         head,
         reading: None,
+        rewound: false,
     }
     .cursor();
     let followed = facts.map_or_else(Followed::default, |facts| {

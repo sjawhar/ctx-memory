@@ -370,12 +370,17 @@ pub fn check_rewind_stream_read(spec: &SourceConfig, stream: &str) -> Result<()>
 /// `from`, or at the start of the catch-up the stream was in when that is earlier. The source
 /// lists by time from `from` under that token and follows it once its listing reaches the window
 /// end, so what changed since the last fetch that no listing by time names — a file shared with
-/// an old modified time, mail imported with an old date, an event moved out of the span, a
-/// message a bridge delivered late with an old date — is read too; a token that expires lists
-/// again from where the slices began. Any other stream, and one whose cursor carries no token, is
-/// handed the bare time.
+/// an old modified time, mail imported with an old date, an event moved out of the span — is
+/// read too; a token that expires lists again from where the slices began. A Matrix room reads
+/// back from the kept event to `from` and on from it as a cursor naming it reads, so a batch a
+/// bridge delivered late with old dates is read too. A GitHub stream keeps the head it held and
+/// compares from it once its history since `from` is read ([`github::rewind_cursor`]). Any other
+/// stream, and one whose cursor carries no token, is handed the bare time.
 #[must_use]
 pub fn rewind_cursor(kind: &str, stored: Option<&str>, from: DateTime<Utc>) -> String {
+    if kind == "github" {
+        return github::rewind_cursor(stored, from);
+    }
     let kept = stored.filter(|_| matches!(kind, "drive" | "gmail" | "calendar" | "matrix"));
     let Some(token) = kept.and_then(cursor_token) else {
         return from.to_rfc3339_opts(SecondsFormat::AutoSi, true);
