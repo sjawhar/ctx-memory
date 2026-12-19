@@ -6,8 +6,9 @@ use std::io::Write;
 use std::sync::LazyLock;
 
 use anyhow::{anyhow, bail, Result};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::context::Context;
 use crate::delta::{cited_pointers, NewMessage};
@@ -29,16 +30,42 @@ pub static NOTES_TITLE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(||
     )
 });
 
-/// Whether `title` is a meeting assistant's notes title ([`NOTES_TITLE`]).
+/// The audio file a transcript was made from, named for its recording's UTC start.
+static AUDIO_NAME: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"audio-([0-9]{14})\.mp3"));
+
+/// The day a meeting assistant's notes title gives ([`NOTES_TITLE`]), as written, in the notes'
+/// own zone; `None` when `title` is no notes title or its day is no date.
 ///
 /// # Errors
 ///
 /// Returns an error when the pattern does not build.
-pub fn is_notes_title(title: &str) -> Result<bool> {
-    NOTES_TITLE
+pub fn notes_day(title: &str) -> Result<Option<NaiveDate>> {
+    let pattern = NOTES_TITLE
         .as_ref()
-        .map(|pattern| pattern.is_match(title))
-        .map_err(|error| anyhow!("the notes title pattern: {error}"))
+        .map_err(|error| anyhow!("the notes title pattern: {error}"))?;
+    Ok(pattern
+        .captures(title)
+        .and_then(|captures| captures.name("day"))
+        .and_then(|day| NaiveDate::parse_from_str(day.as_str(), "%Y/%m/%d").ok()))
+}
+
+/// The recording start a transcript's text names: the UTC time of the first
+/// `audio-<yyyymmddHHMMSS>.mp3` it holds, or `None` when it names none or the first name is no
+/// valid time.
+///
+/// # Errors
+///
+/// Returns an error when the pattern does not build.
+pub fn recording_start(text: &str) -> Result<Option<DateTime<Utc>>> {
+    let pattern = AUDIO_NAME
+        .as_ref()
+        .map_err(|error| anyhow!("the audio name pattern: {error}"))?;
+    Ok(pattern
+        .captures(text)
+        .and_then(|captures| captures.get(1))
+        .and_then(|stamp| NaiveDateTime::parse_from_str(stamp.as_str(), "%Y%m%d%H%M%S").ok())
+        .map(|start| start.and_utc()))
 }
 
 /// The source's explicit thread, a GitHub item, or the message itself.
@@ -132,9 +159,44 @@ pub struct ThreadInfo {
     pub dropped_messages: usize,
     pub records: Vec<String>,
     pub streams: Vec<String>,
-    /// The titles of the thread's stored messages the eligibility rule keeps, each once and sorted:
-    /// a document's name, an email's subject, a meeting assistant's notes title.
-    pub titles: Vec<String>,
+    /// The thread's stored messages the eligibility rule keeps that have a title, oldest first.
+    pub titled: Vec<Titled>,
+}
+
+/// A stored message the eligibility rule keeps that has a title, as `ctx thread` names it.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Titled {
+    pub pointer: String,
+    pub ts: DateTime<Utc>,
+    pub stream: String,
+    /// A document's name, an email's subject, a meeting assistant's notes title.
+    pub title: String,
+    /// The recording start its text names ([`recording_start`]), when it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_start: Option<DateTime<Utc>>,
+    /// For a message of a Calendar source, an event whose start is `ts`: when it ends
+    /// ([`event_end`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_end: Option<DateTime<Utc>>,
+}
+
+/// When a stored Calendar event ends, as its raw data says: its end time, or midnight UTC of its
+/// end date for an all-day event, or its start when it gives neither.
+#[must_use]
+pub fn event_end(event: &Record) -> DateTime<Utc> {
+    let end = event.raw.get("end");
+    end.and_then(|end| end.get("dateTime"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+        .map(|time| time.with_timezone(&Utc))
+        .or_else(|| {
+            end.and_then(|end| end.get("date"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|text| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok())
+                .and_then(|day| day.and_hms_opt(0, 0, 0))
+                .map(|time| time.and_utc())
+        })
+        .unwrap_or(event.ts)
 }
 
 #[cfg(test)]
@@ -209,33 +271,53 @@ pub fn cited_keys(document: &Doc, schemes: &Schemes, store: &Store) -> Result<BT
 }
 
 /// The thread's stored messages: how many the eligibility rule keeps, how many it drops, and the
-/// streams and titles of the ones it keeps.
+/// streams of the ones it keeps and those of them that have a title.
 struct Stored {
     kept: usize,
     dropped: usize,
     streams: Vec<String>,
-    titles: Vec<String>,
+    titled: Vec<Titled>,
 }
 
-fn stored(store: &Store, key: &str, eligibility: &Eligibility) -> Result<Stored> {
+/// The thread `key`'s stored messages, judged by `eligibility`. Its kept messages that have a
+/// title are collected only when `calendars` is given, naming the sources whose messages are
+/// Calendar events; a caller that throws them away gives none.
+fn stored(
+    store: &Store,
+    key: &str,
+    eligibility: &Eligibility,
+    calendars: Option<&BTreeSet<&str>>,
+) -> Result<Stored> {
     let mut kept = 0;
     let mut dropped = 0;
     let mut streams = BTreeSet::new();
-    let mut titles = BTreeSet::new();
-    for record in store.thread_records(key)? {
-        if eligibility.admits(&record) {
-            kept += 1;
-            streams.insert(record.stream);
-            titles.extend(record.title);
-        } else {
+    let mut titled = Vec::new();
+    for (source, record) in store.thread_records_sourced(key)? {
+        if !eligibility.admits(&record) {
             dropped += 1;
+            continue;
         }
+        kept += 1;
+        if let (Some(calendars), Some(title)) = (calendars, &record.title) {
+            titled.push(Titled {
+                pointer: record.pointer.clone(),
+                ts: record.ts,
+                stream: record.stream.clone(),
+                title: title.clone(),
+                recording_start: recording_start(&record.text)?,
+                event_end: calendars
+                    .contains(source.as_str())
+                    .then(|| event_end(&record)),
+            });
+        }
+        streams.insert(record.stream);
     }
+    titled.sort_by(|left, right| (left.ts, &left.pointer).cmp(&(right.ts, &right.pointer)));
     Ok(Stored {
         kept,
         dropped,
         streams: streams.into_iter().collect(),
-        titles: titles.into_iter().collect(),
+        titled,
     })
 }
 
@@ -258,7 +340,7 @@ pub fn view<'a>(
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let key = entry.key();
-                let Stored { kept, streams, .. } = stored(store, key, eligibility)?;
+                let Stored { kept, streams, .. } = stored(store, key, eligibility, None)?;
                 let thread = ThreadView {
                     thread_key: key.clone(),
                     new_pointers: Vec::new(),
@@ -303,6 +385,13 @@ pub fn inspect(
     let schemes = crate::source::configured_schemes(&context.config.sources)?;
     let citing = Citing::build(&context.tree, &schemes, &store)?;
     let eligibility = Eligibility::configured(&context.config)?;
+    let calendars: BTreeSet<&str> = context
+        .config
+        .sources
+        .iter()
+        .filter(|source| source.kind == "calendar")
+        .map(|source| source.id.as_str())
+        .collect();
     let mut inputs = Vec::new();
     for input in pointers {
         let Some(pointer) = schemes.parse(input) else {
@@ -328,8 +417,8 @@ pub fn inspect(
                 kept,
                 dropped,
                 streams,
-                titles,
-            } = stored(&store, &thread_key, &eligibility)?;
+                titled,
+            } = stored(&store, &thread_key, &eligibility, Some(&calendars))?;
             Ok(ThreadInfo {
                 input,
                 records: citing.records(&thread_key).map(str::to_owned).collect(),
@@ -337,7 +426,7 @@ pub fn inspect(
                 stored_messages: kept,
                 dropped_messages: dropped,
                 streams,
-                titles,
+                titled,
             })
         })
         .collect()

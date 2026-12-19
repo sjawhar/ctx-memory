@@ -8,9 +8,9 @@ use anyhow::{anyhow, Context as _, Result};
 use serde_json::{json, Value};
 
 use super::{
-    another_writer, argv_of, asks, commitment, fixture, meeting, meeting_fixture, meeting_store,
-    ran, settle_with_meetings, today, Before, Extras, Proxy, ALL, EXTRACT, NOTES_TITLE,
-    UNCONFIRMED_LINE,
+    another_writer, argv_of, asks, calendar_event, commitment, fixture, meeting, meeting_fixture,
+    meeting_store, ran, settle_with_meetings, today, Before, Extras, Proxy, ALL, EXTRACT,
+    EXTRACT_PACIFIC, NOTES_TITLE, UNCONFIRMED_LINE,
 };
 
 /// The daily pass reads the meetings through `ctx open --kind meeting --threads` and the clock
@@ -101,29 +101,264 @@ fn a_past_meeting_citing_stored_notes_stays_and_counts_as_left() -> Result<()> {
     Ok(())
 }
 
-/// `ctx thread --record` names the title of each stored message of each thread the record cites,
-/// which the meeting rule reads its notes by.
+/// `ctx thread --record` names each stored message with a title of each thread the record
+/// cites, with its pointer, time, stream and title, and the recording start its text names as
+/// `audio-<yyyymmddHHMMSS>.mp3`, which the meeting rule reads a meeting's own notes and
+/// transcripts by.
 #[test]
-fn the_thread_answer_names_each_stored_title() -> Result<()> {
+fn the_thread_answer_names_each_titled_message() -> Result<()> {
     let path = "meetings/with-notes.md";
     let fixture = meeting_fixture(
-        "settle-thread-titles",
-        &[(path, meeting("open", Some("2026-11-18"), "echo:NOTES/1"))],
+        "settle-thread-titled",
+        &[(
+            path,
+            meeting(
+                "open",
+                Some("2026-11-18"),
+                "echo:NOTES/1 and echo:TRANSCRIPT/2",
+            ),
+        )],
         Some(EXTRACT),
     )?;
     let answer = fixture.client(&fixture.origin, &["--json", "thread", "--record", path])?;
 
     assert_eq!(answer.exit_code, 0, "{}", ran(&answer));
     let threads: Value = serde_json::from_str(&answer.stdout)?;
-    let thread = threads
-        .pointer("/data/threads/0")
-        .context("the answer names no thread")?;
-    assert_eq!(thread.get("thread_key"), Some(&json!("echo:NOTES/1")));
+    let titled = |key: &str| {
+        threads
+            .pointer("/data/threads")
+            .and_then(Value::as_array)
+            .and_then(|threads| {
+                threads
+                    .iter()
+                    .find(|thread| thread.get("thread_key") == Some(&json!(key)))
+            })
+            .and_then(|thread| thread.get("titled"))
+            .cloned()
+    };
     assert_eq!(
-        thread.get("titles"),
-        Some(&json!([NOTES_TITLE])),
-        "{thread}"
+        titled("echo:NOTES/1"),
+        Some(
+            json!([{"pointer": "echo:NOTES/1", "ts": "2026-11-18T18:30:00Z",
+                     "stream": "C0EXAMPLE01", "title": NOTES_TITLE}])
+        ),
+        "{threads}"
     );
+    assert_eq!(
+        titled("echo:TRANSCRIPT/2"),
+        Some(
+            json!([{"pointer": "echo:TRANSCRIPT/2", "ts": "2026-11-18T18:30:00Z",
+                     "stream": "transcripts-example", "title": "Planning call transcript",
+                     "recording_start": "2026-11-17T17:00:00Z"}])
+        ),
+        "{threads}"
+    );
+    Ok(())
+}
+
+/// Notes are a meeting's own only on the day their title gives: an earlier meeting citing a later
+/// meeting's notes, as when that meeting's row outcomes are written onto it, becomes
+/// `unconfirmed`. Control: the meeting on the notes' day is left.
+#[test]
+fn a_past_meeting_citing_a_later_meetings_notes_becomes_unconfirmed() -> Result<()> {
+    let fixture = meeting_fixture(
+        "settle-meeting-later-notes",
+        &[
+            (
+                "meetings/earlier.md",
+                meeting("open", Some("2026-11-11"), "echo:NOTES/1"),
+            ),
+            (
+                "meetings/on-the-day.md",
+                meeting("open", Some("2026-11-18"), "echo:NOTES/1"),
+            ),
+        ],
+        Some(EXTRACT),
+    )?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert_eq!(
+        fixture.status("meetings/earlier.md")?,
+        "unconfirmed",
+        "{}",
+        ran(&run)
+    );
+    assert_eq!(fixture.status("meetings/on-the-day.md")?, "open");
+    assert!(
+        run.stdout
+            .ends_with("settle: 0 closed, 1 unconfirmed, 1 left, 0 unreadable\n"),
+        "{}",
+        ran(&run)
+    );
+    Ok(())
+}
+
+/// With no Calendar event among its cited threads, a meeting's own transcript is one recorded on
+/// its date in the tree's zone, UTC when `extract.toml` sets none: the day of the time its text
+/// names as `audio-<yyyymmddHHMMSS>.mp3`, or else of the message's time. A transcript stored on
+/// 2026-11-18 whose text names a recording of 2026-11-17 is the 2026-11-17 meeting's, and not the
+/// 2026-11-18 meeting's; control: one that names no recording is not the 2026-11-17 meeting's.
+#[test]
+fn a_transcript_is_a_meetings_own_on_the_day_of_its_recording() -> Result<()> {
+    let fixture = meeting_fixture(
+        "settle-meeting-recording-day",
+        &[
+            (
+                "meetings/recorded.md",
+                meeting("open", Some("2026-11-17"), "echo:TRANSCRIPT/2"),
+            ),
+            (
+                "meetings/day-stored.md",
+                meeting("open", Some("2026-11-18"), "echo:TRANSCRIPT/2"),
+            ),
+            (
+                "meetings/no-recording-named.md",
+                meeting("open", Some("2026-11-17"), "echo:TRANSCRIPT/1"),
+            ),
+        ],
+        Some(EXTRACT),
+    )?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert_eq!(
+        fixture.status("meetings/recorded.md")?,
+        "open",
+        "{}",
+        ran(&run)
+    );
+    for path in ["meetings/day-stored.md", "meetings/no-recording-named.md"] {
+        assert_eq!(
+            fixture.status(path)?,
+            "unconfirmed",
+            "{path}: {}",
+            ran(&run)
+        );
+    }
+    assert!(
+        run.stdout
+            .ends_with("settle: 0 closed, 2 unconfirmed, 1 left, 0 unreadable\n"),
+        "{}",
+        ran(&run)
+    );
+    Ok(())
+}
+
+/// A transcript is the own of a meeting whose cited Calendar event it was recorded at: its
+/// recording start within the event's span, or within an hour of its start. The evening call of
+/// 2026-11-17 in the Pacific zone, an event from 00:30 to 01:30 UTC on 2026-11-18, counts the
+/// transcript recorded at 00:32 UTC, though the UTC day is not the meeting's date and the tree
+/// sets no zone. Control: a transcript recorded on the meeting's UTC date but hours before its
+/// event is not its own.
+#[test]
+fn a_transcript_recorded_at_the_meetings_event_is_its_own() -> Result<()> {
+    let event = "gcal:primary/EVENT-EVENING";
+    let fixture = fixture(
+        "settle-meeting-event",
+        Some(&settle_with_meetings()),
+        &[
+            (
+                "meetings/evening.md",
+                meeting(
+                    "open",
+                    Some("2026-11-17"),
+                    &format!("{event} and echo:TRANSCRIPT/3"),
+                ),
+            ),
+            (
+                "meetings/evening-other-recording.md",
+                meeting(
+                    "open",
+                    Some("2026-11-17"),
+                    &format!("{event} and echo:TRANSCRIPT/2"),
+                ),
+            ),
+        ],
+        &[],
+        &Extras {
+            extract: Some(EXTRACT),
+            stored: meeting_store(),
+            calendar: vec![calendar_event(
+                "EVENT-EVENING",
+                "Evening review",
+                "2026-11-18T00:30:00Z",
+                "2026-11-18T01:30:00Z",
+            )],
+            marker: true,
+            ..Extras::default()
+        },
+    )?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert_eq!(
+        fixture.status("meetings/evening.md")?,
+        "open",
+        "{}",
+        ran(&run)
+    );
+    assert_eq!(
+        fixture.status("meetings/evening-other-recording.md")?,
+        "unconfirmed",
+        "{}",
+        ran(&run)
+    );
+    assert!(
+        run.stdout
+            .ends_with("settle: 0 closed, 1 unconfirmed, 1 left, 0 unreadable\n"),
+        "{}",
+        ran(&run)
+    );
+    let answer = fixture.client(
+        &fixture.origin,
+        &["--json", "thread", "--record", "meetings/evening.md"],
+    )?;
+    let threads: Value = serde_json::from_str(&answer.stdout).with_context(|| ran(&answer))?;
+    let titled = threads
+        .pointer("/data/threads")
+        .and_then(Value::as_array)
+        .and_then(|threads| {
+            threads
+                .iter()
+                .find(|thread| thread.get("thread_key") == Some(&json!(event)))
+        })
+        .and_then(|thread| thread.get("titled"))
+        .cloned();
+    assert_eq!(
+        titled,
+        Some(
+            json!([{"pointer": event, "ts": "2026-11-18T00:30:00Z", "stream": "primary",
+                     "title": "Evening review", "event_end": "2026-11-18T01:30:00Z"}])
+        ),
+        "{threads}"
+    );
+    Ok(())
+}
+
+/// With no Calendar event, a transcript's day is read in the zone `[meetings] zone` names: the
+/// evening call of 2026-11-17, recorded at 00:32 UTC on 2026-11-18, is the 2026-11-17 meeting's
+/// in `America/Los_Angeles`. Control: with the zone unset, UTC, it is not.
+#[test]
+fn with_no_event_a_transcripts_day_is_read_in_the_trees_zone() -> Result<()> {
+    let path = "meetings/evening.md";
+    for (label, extract, status) in [
+        ("settle-meeting-pacific", EXTRACT_PACIFIC, "open"),
+        ("settle-meeting-utc", EXTRACT, "unconfirmed"),
+    ] {
+        let fixture = meeting_fixture(
+            label,
+            &[(
+                path,
+                meeting("open", Some("2026-11-17"), "echo:TRANSCRIPT/3"),
+            )],
+            Some(extract),
+        )?;
+        let run = fixture.settle(&ALL)?;
+
+        assert_eq!(run.exit_code, 0, "{label}: {}", ran(&run));
+        assert_eq!(fixture.status(path)?, status, "{label}: {}", ran(&run));
+    }
     Ok(())
 }
 

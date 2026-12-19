@@ -76,3 +76,28 @@ pub fn transcript_streams(tree_root: &Path) -> Result<Vec<String>> {
         .map(|stream| stream.as_str().map(str::to_owned).ok_or_else(wrong))
         .collect()
 }
+
+/// `[meetings] zone`: the IANA time zone a meeting that cites no Calendar event reads a
+/// transcript's day in, or `None` when the file sets none, which is UTC.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read, or the setting is not a string naming an IANA
+/// time zone.
+pub fn meetings_zone(tree_root: &Path) -> Result<Option<chrono_tz::Tz>> {
+    let Some(table) = load(tree_root)? else {
+        return Ok(None);
+    };
+    let Some(zone) = table
+        .get("meetings")
+        .and_then(|meetings| meetings.get("zone"))
+    else {
+        return Ok(None);
+    };
+    let name = zone
+        .as_str()
+        .ok_or_else(|| anyhow!("{EXTRACT_FILE}: meetings.zone is not a string"))?;
+    name.parse::<chrono_tz::Tz>()
+        .map(Some)
+        .map_err(|_| anyhow!("{EXTRACT_FILE}: meetings.zone {name:?} is no IANA time zone name"))
+}

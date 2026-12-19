@@ -84,7 +84,7 @@ pub(super) fn decide(
     }
     let mut items: Vec<&Item> = Vec::new();
     for subject in subjects {
-        let Some(item) = answering(&context.items, subject) else {
+        let Some(item) = answering(&context.items, subject).map_err(unreadable)? else {
             return Err(unreadable(format!("{subject} came back with no item")));
         };
         if !items.iter().any(|known| known.reference == item.reference) {
@@ -130,30 +130,62 @@ pub(super) fn decide(
     Ok((status, items.into_iter().cloned().collect()))
 }
 
+/// The pages under an item's own address that are that item, being pages with no state of their
+/// own: a comment, an artifact or a message on an issue, a pull request's files, commits or
+/// checks. Any other page under it, such as an ask's (`asks/<id>`), may be an item of its own.
+const ITEM_PAGES: [&str; 6] = [
+    "comments",
+    "artifacts",
+    "messages",
+    "files",
+    "commits",
+    "checks",
+];
+
 /// The item of `items` the context source answered for `subject`: the one whose reference it is,
-/// or else the one with the longest web address it starts with, followed by nothing, a fragment, a
-/// query or a page under it, as the context source reads an address with a path after the item's.
-/// The longest address wins, so an ask's page is the ask's and not its issue's.
-pub(super) fn answering<'a>(items: &'a [Item], subject: &str) -> Option<&'a Item> {
+/// or else the one whose own address, its first link, the subject is, alone, with a fragment or a
+/// query, or with one of [`ITEM_PAGES`] under it. Only the own address counts, since an item also
+/// lists links it does not own, such as an ask its issue's page or an issue a pull request's.
+/// `None` when no item answers it.
+///
+/// # Errors
+///
+/// Returns why, naming both, when two items answer it.
+pub(super) fn answering<'a>(
+    items: &'a [Item],
+    subject: &str,
+) -> std::result::Result<Option<&'a Item>, String> {
     if let Some(item) = items.iter().find(|item| item.reference == subject) {
-        return Some(item);
+        return Ok(Some(item));
     }
-    items
-        .iter()
-        .filter_map(|item| {
-            item.links
-                .iter()
-                .filter(|link| {
-                    subject
-                        .strip_prefix(link.as_str())
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['#', '?', '/']))
-                })
-                .map(String::len)
-                .max()
-                .map(|length| (length, item))
-        })
-        .max_by_key(|(length, _)| *length)
-        .map(|(_, item)| item)
+    let mut answer = items.iter().filter(|item| {
+        item.links
+            .first()
+            .is_some_and(|own| is_the_items(own, subject))
+    });
+    match (answer.next(), answer.next()) {
+        (Some(one), Some(other)) => Err(format!(
+            "{subject} is answered by both {} and {}",
+            one.reference, other.reference
+        )),
+        (one, _) => Ok(one),
+    }
+}
+
+/// Whether `subject` is the item whose own address is `own`: the address alone, with a fragment
+/// or a query, or with one of [`ITEM_PAGES`] under it.
+fn is_the_items(own: &str, subject: &str) -> bool {
+    let Some(rest) = subject.strip_prefix(own) else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with(['#', '?']) {
+        return true;
+    }
+    rest.strip_prefix('/').is_some_and(|page| {
+        page.split(['/', '#', '?'])
+            .next()
+            .is_some_and(|segment| ITEM_PAGES.contains(&segment))
+    })
 }
 
 /// Leaves `document` open, with the reason, when it says more than its items do, which is what
@@ -220,31 +252,61 @@ mod tests {
         }
     }
 
-    /// An item answers a subject that is its reference or one of its web addresses, alone or with
-    /// a fragment, a query or a page under it after it, as the context source reads an address:
-    /// another number is another item.
+    /// The reference an item answers `subject` with, `None` for none.
+    fn answer(items: &[Item], subject: &str) -> Result<Option<String>, String> {
+        answering(items, subject).map(|item| item.map(|item| item.reference.clone()))
+    }
+
+    /// An item answers a subject that is its reference or its own address, alone, with a
+    /// fragment or a query, or with a page under it that has no state of its own: another number
+    /// is another item, and an ask's page under an issue is no page of the issue's.
     #[test]
-    fn an_item_answers_its_reference_its_addresses_and_the_pages_under_them() {
-        let items = [item("o/r#5", &["https://code.example/o/r/pull/5"])];
-        for subject in [
-            "o/r#5",
-            "https://code.example/o/r/pull/5",
-            "https://code.example/o/r/pull/5#discussion_r1",
-            "https://code.example/o/r/pull/5?tab=files",
-            "https://code.example/o/r/pull/5/files",
+    fn an_item_answers_its_reference_its_address_and_its_stateless_pages() {
+        let items = [
+            item("o/r#5", &["https://code.example/o/r/pull/5"]),
+            item("OPS-4", &["https://tracker.example/OPS-4"]),
+        ];
+        for (subject, reference) in [
+            ("o/r#5", "o/r#5"),
+            ("https://code.example/o/r/pull/5", "o/r#5"),
+            ("https://code.example/o/r/pull/5#discussion_r1", "o/r#5"),
+            ("https://code.example/o/r/pull/5?tab=files", "o/r#5"),
+            ("https://code.example/o/r/pull/5/files", "o/r#5"),
+            ("https://code.example/o/r/pull/5/commits/0123abc", "o/r#5"),
+            ("https://code.example/o/r/pull/5/checks", "o/r#5"),
+            ("https://tracker.example/OPS-4/comments/1", "OPS-4"),
+            ("https://tracker.example/OPS-4/artifacts/plan", "OPS-4"),
+            ("https://tracker.example/OPS-4/messages/2#reply", "OPS-4"),
         ] {
-            assert!(answering(&items, subject).is_some(), "{subject}");
+            assert_eq!(
+                answer(&items, subject),
+                Ok(Some(reference.to_owned())),
+                "{subject}"
+            );
         }
-        for subject in ["o/r#50", "https://code.example/o/r/pull/50"] {
-            assert!(answering(&items, subject).is_none(), "{subject}");
+        for subject in [
+            "o/r#50",
+            "https://code.example/o/r/pull/50",
+            "https://code.example/o/r/pull/5files",
+            "https://tracker.example/OPS-4/asks/1",
+            "https://tracker.example/OPS-4/asks/1/comments/2",
+        ] {
+            assert_eq!(answer(&items, subject), Ok(None), "{subject}");
         }
     }
 
-    /// Of the items whose address a subject starts with, the one with the longest address answers
-    /// it, so an ask's page is the ask's whatever the order the issue and the ask came in.
+    /// Only an item's own address, its first link, answers for it: an ask lists its issue's page
+    /// and an issue the pull requests that deliver it, and neither answers for those, whatever
+    /// the order of the items. An ask's page is the ask's.
     #[test]
-    fn the_item_with_the_longest_address_answers_a_subject() {
-        let issue = item("OPS-4", &["https://tracker.example/OPS-4"]);
+    fn only_an_items_own_address_answers_for_it() {
+        let issue = item(
+            "OPS-4",
+            &[
+                "https://tracker.example/OPS-4",
+                "https://code.example/o/r/pull/5",
+            ],
+        );
         let ask = item(
             "tracker://OPS-4/ask/1",
             &[
@@ -252,12 +314,54 @@ mod tests {
                 "https://tracker.example/OPS-4",
             ],
         );
-        let page = "https://tracker.example/OPS-4/asks/1";
-        for items in [[issue.clone(), ask.clone()], [ask, issue]] {
-            assert_eq!(
-                answering(&items, page).map(|item| item.reference.as_str()),
-                Some("tracker://OPS-4/ask/1")
-            );
+        let pull = item("o/r#5", &["https://code.example/o/r/pull/5"]);
+        for items in [
+            [issue.clone(), ask.clone(), pull.clone()],
+            [pull.clone(), ask.clone(), issue.clone()],
+        ] {
+            for (subject, reference) in [
+                ("https://tracker.example/OPS-4/comments/1", "OPS-4"),
+                ("https://code.example/o/r/pull/5", "o/r#5"),
+                ("https://code.example/o/r/pull/5/files", "o/r#5"),
+                (
+                    "https://tracker.example/OPS-4/asks/1",
+                    "tracker://OPS-4/ask/1",
+                ),
+            ] {
+                assert_eq!(
+                    answer(&items, subject),
+                    Ok(Some(reference.to_owned())),
+                    "{subject}"
+                );
+            }
         }
+        let sibling = "https://tracker.example/OPS-4/asks/2";
+        assert_eq!(answer(std::slice::from_ref(&ask), sibling), Ok(None));
+        assert_eq!(
+            answer(&[ask], "https://tracker.example/OPS-4/comments/1"),
+            Ok(None)
+        );
+        assert_eq!(
+            answer(&[issue], "https://code.example/o/r/pull/5"),
+            Ok(None)
+        );
+    }
+
+    /// Two items that both answer a subject leave no answer to pick: the subject is unreadable,
+    /// naming both.
+    #[test]
+    fn two_items_answering_one_subject_are_refused() {
+        let items = [
+            item("OPS-4", &["https://tracker.example/OPS-4"]),
+            item("OPS-4-copy", &["https://tracker.example/OPS-4"]),
+        ];
+        assert_eq!(
+            answer(&items, "https://tracker.example/OPS-4/comments/1"),
+            Err(
+                "https://tracker.example/OPS-4/comments/1 is answered by both OPS-4 and \
+                 OPS-4-copy"
+                    .to_owned()
+            )
+        );
     }
 }

@@ -116,8 +116,9 @@ pub struct Findings {
     pub rules_wrong_type: bool,
     pub rules_oversize: Option<usize>,
     pub ingest_notes_invalid: Option<String>,
-    /// Why the tree's `extract.toml` cannot be read: it is not TOML, or its
-    /// `[meetings] transcript_streams` is not a list of strings.
+    /// Why the tree's `extract.toml` cannot be read: it is not TOML, its
+    /// `[meetings] transcript_streams` is not a list of strings, or its `[meetings] zone` is no
+    /// IANA time zone name.
     pub extract_invalid: Option<String>,
     pub schema_violations: Vec<SchemaViolation>,
     pub frontmatter_invalid: Vec<InvalidFront>,
@@ -677,6 +678,7 @@ pub fn run(tree: &Tree) -> Result<Findings> {
             .and_then(Result::err)
             .map(|error| format!("{error:#}")),
         extract_invalid: crate::extract_toml::transcript_streams(&tree.root)
+            .and_then(|_| crate::extract_toml::meetings_zone(&tree.root))
             .err()
             .map(|error| format!("{error:#}")),
         schema_violations,

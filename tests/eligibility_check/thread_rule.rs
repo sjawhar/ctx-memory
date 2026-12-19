@@ -312,12 +312,12 @@ fn ctx_thread_counts_the_stored_messages_the_rule_drops() -> Result<()> {
         shown.get("threads"),
         Some(&json!([
             {"input": BOT_CLOSING, "thread_key": BOT_THREAD, "stored_messages": 0,
-                "dropped_messages": 2, "records": [], "streams": [], "titles": []},
+                "dropped_messages": 2, "records": [], "streams": [], "titled": []},
             {"input": PERSON_COMMENT, "thread_key": "github:example-org/tasks#7",
                 "stored_messages": 2, "dropped_messages": 1, "records": [],
-                "streams": ["github:example-org/tasks"], "titles": []},
+                "streams": ["github:example-org/tasks"], "titled": []},
             {"input": UNSTORED, "thread_key": UNSTORED, "stored_messages": 0,
-                "dropped_messages": 0, "records": [], "streams": [], "titles": []},
+                "dropped_messages": 0, "records": [], "streams": [], "titled": []},
         ]))
     );
     let printed = fixture.ctx(&["thread", BOT_THREAD])?;
@@ -448,7 +448,7 @@ fn a_mail_thread_the_rule_drops_all_is_asked_of_gmail_and_answered_from_the_stor
         Some(
             &json!({"input": BOT_ON_A_MENTION, "thread_key": MAIL_THREAD,
             "stored_messages": 0, "dropped_messages": 2, "records": [], "streams": [],
-            "titles": []})
+            "titled": []})
         )
     );
     assert!(!asked_mail.exists(), "ctx thread asked the Gmail source");

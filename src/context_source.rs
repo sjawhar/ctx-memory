@@ -142,7 +142,9 @@ pub struct Item {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
-    /// The item's links, each a whole `https://` address or one pointer of a configured source.
+    /// The item's links, each a whole `https://` address or one pointer of a configured source:
+    /// the first is the item's own address, and any after it are links it carries, such as an
+    /// ask's issue page.
     #[serde(default)]
     pub links: Vec<String>,
 }

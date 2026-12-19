@@ -57,6 +57,10 @@ fn settle_with_meetings() -> String {
 /// The tree's transcript list: the one stream whose every message is a meeting transcript.
 const EXTRACT: &str = "[meetings]\ntranscript_streams = [\"transcripts-example\"]\n";
 
+/// [`EXTRACT`] with the zone a meeting with no event reads a transcript's day in.
+const EXTRACT_PACIFIC: &str =
+    "[meetings]\ntranscript_streams = [\"transcripts-example\"]\nzone = \"America/Los_Angeles\"\n";
+
 /// The window the fixture's marker names: its window ended on 2026-11-20 at 08:00 UTC.
 const MARKER_WINDOW: &str = "20261120T080000Z-0000";
 
@@ -109,13 +113,15 @@ fn meeting(status: &str, date: Option<&str>, cites: &str) -> String {
 
 /// The stand-in context source's program, for jq: it answers each subject it is sent that
 /// `$states` knows, by the item's `ref`, with that item, and nothing for any other subject, as the
-/// production program answers no item for a target it cannot find. A key, or the key's page under
-/// [`TRACKER`] with or without a fragment, is the key's own item, whose one link is that page; so
-/// is a page under it, such as a comment, as the production program reads an address with a path
-/// after the item's. An ask, as the pointer `tracker://<key>/ask/<id>` or as its page
-/// `<TRACKER><key>/asks/<id>`, is the ask's item, `ref` the pointer, whose links are its page and
-/// its key's page, as the production program gives an ask. Each item's `updated_at` is
-/// `$updated`'s for its `ref`, or the moment the program runs.
+/// production program answers no item for a target it cannot find, and in the order of the
+/// subjects, as the production program does. A key, or the key's page under [`TRACKER`] with or
+/// without a fragment, is the key's own item, whose own link is that page; so is a page under it,
+/// such as a comment, as the production program reads an address with a path after the item's.
+/// An ask, as the pointer `tracker://<key>/ask/<id>` or as its page `<TRACKER><key>/asks/<id>`,
+/// is the ask's item, `ref` the pointer, whose links are its page and its key's page, as the
+/// production program gives an ask. `$carries` adds links after an item's own, by its `ref`, as an
+/// issue lists the pull requests that deliver it. Each item's `updated_at` is `$updated`'s for its
+/// `ref`, or the moment the program runs.
 const STUB_PROGRAM: &str = r##"
 def ref_of:
   sub("#.*$"; "")
@@ -129,14 +135,21 @@ def links_of:
   if startswith("tracker://") then
     (capture("^tracker://(?<key>[^/]+)/ask/(?<id>.+)$") | [$tracker + .key + "/asks/" + .id, $tracker + .key])
   else [$tracker + .] end;
-{items: ([.subjects[] | ref_of | select($states[.] != null)
+{items: (reduce ([.subjects[] | ref_of | select($states[.] != null)
   | {ref: ., title: ("The work " + . + " tracks"), status: $states[.],
-     updated_at: ($updated[.] // (now | todate)), links: links_of}] | unique_by(.ref))}
+     updated_at: ($updated[.] // (now | todate)), links: (links_of + ($carries[.] // []))}][]) as $item
+  ([]; if any(.[]; .ref == $item.ref) then . else . + [$item] end))}
 "##;
 
 /// The stand-in context source's script: [`STUB_PROGRAM`] in `program`, run with each item's
-/// status by `ref` in `states` and its `updated_at`, where `updated` gives one.
-fn stub(program: &Path, states: &[(&str, &str)], updated: &[(&str, &str)]) -> String {
+/// status by `ref` in `states`, its `updated_at` where `updated` gives one, and the links
+/// `carries` adds after an item's own, by its `ref`.
+fn stub(
+    program: &Path,
+    states: &[(&str, &str)],
+    updated: &[(&str, &str)],
+    carries: &[(&str, &str)],
+) -> String {
     let map = |pairs: &[(&str, &str)]| {
         Value::Object(
             pairs
@@ -145,10 +158,20 @@ fn stub(program: &Path, states: &[(&str, &str)], updated: &[(&str, &str)]) -> St
                 .collect(),
         )
     };
+    let mut extra_links = serde_json::Map::new();
+    for (reference, link) in carries {
+        if let Value::Array(links) = extra_links
+            .entry((*reference).to_owned())
+            .or_insert_with(|| json!([]))
+        {
+            links.push(json!(link));
+        }
+    }
     format!(
-        "#!/bin/sh\nexec jq -c --arg tracker '{TRACKER}' --argjson states '{}' --argjson updated '{}' -f '{}'\n",
+        "#!/bin/sh\nexec jq -c --arg tracker '{TRACKER}' --argjson states '{}' --argjson updated '{}' --argjson carries '{}' -f '{}'\n",
         map(states),
         map(updated),
+        Value::Object(extra_links),
         program.display()
     )
 }
@@ -165,6 +188,10 @@ struct Extras<'a> {
     /// The `updated_at` the context source gives an item, by its `ref`; the moment it runs for
     /// any other.
     updated: &'a [(&'a str, &'a str)],
+    /// The links the context source gives an item after its own, by its `ref`.
+    carries: &'a [(&'a str, &'a str)],
+    /// Calendar events the store holds beside `stored`, of a calendar source the tree gains.
+    calendar: Vec<Value>,
 }
 
 /// A served fixture tree. The server is dropped before the tree is removed.
@@ -252,7 +279,10 @@ fn fixture(
     let program = root.join("context-stub");
     let jq_program = root.join("context-stub.jq");
     std::fs::write(&jq_program, STUB_PROGRAM)?;
-    write_executable(&program, &stub(&jq_program, states, extras.updated))?;
+    write_executable(
+        &program,
+        &stub(&jq_program, states, extras.updated, extras.carries),
+    )?;
     let mut config = std::fs::read_to_string(tree.join("ctx.toml"))?;
     // The key pattern takes an ask's pointer whole before a bare key, as a tree whose tracker
     // names asks by `<scheme>://<key>/ask/<id>` sets it, since a link prefix is a web address.
@@ -266,6 +296,11 @@ fn fixture(
         config.push('\n');
         config.push_str(settle);
     }
+    if !extras.calendar.is_empty() {
+        config.push_str(
+            "\n[[sources]]\nid = \"calendar\"\nkind = \"calendar\"\ncalendars = [\"primary\"]\n",
+        );
+    }
     std::fs::write(tree.join("ctx.toml"), config)?;
     let mut page = "---\ntype: index\n---\n# The records the pass reads\n\n".to_owned();
     for (path, text) in records {
@@ -278,7 +313,7 @@ fn fixture(
     if let Some(extract) = extras.extract {
         std::fs::write(tree.join("extract.toml"), extract)?;
     }
-    if !extras.stored.is_empty() {
+    if !extras.stored.is_empty() || !extras.calendar.is_empty() {
         let dir = root.join("data/windows").join(MARKER_WINDOW);
         std::fs::create_dir_all(&dir)?;
         let at = "2026-11-20T08:00:00Z";
@@ -289,8 +324,14 @@ fn fixture(
             .to_string(),
         )?;
         let mut lines = String::new();
-        for record in &extras.stored {
-            let _ = writeln!(lines, "{}", json!({"source": "echo", "record": record}));
+        let sourced = |source: &'static str| move |record: &Value| json!({"source": source, "record": record});
+        for line in extras
+            .stored
+            .iter()
+            .map(sourced("echo"))
+            .chain(extras.calendar.iter().map(sourced("calendar")))
+        {
+            let _ = writeln!(lines, "{line}");
         }
         std::fs::write(dir.join("records.jsonl"), lines)?;
         std::fs::write(dir.join("rendered.md"), "# window\n")?;
@@ -307,7 +348,7 @@ fn fixture(
     git(&tree, &["add", "."])?;
     commit(&tree, "the records the pass reads")?;
     git(&tree, &["push", "--quiet", "origin", "main"])?;
-    if !extras.stored.is_empty() {
+    if !extras.stored.is_empty() || !extras.calendar.is_empty() {
         let data = ctx_memory::config::DataDir::new(root.join("data"));
         let state = ctx_memory::config::StateDir::new(root.join("state/server-write"));
         // Loading the store reads every window of the share into it.
@@ -347,7 +388,8 @@ fn stored(pointer: &str, stream: &str, title: &str) -> Value {
 }
 
 /// The messages the meeting fixtures' store holds: an invitation, the notes a meeting assistant
-/// wrote, a transcript on the transcript stream, and another document.
+/// wrote, three transcripts on the transcript stream, two of them naming the audio file they were
+/// made from, one of those of an evening call in the Pacific zone, and another document.
 fn meeting_store() -> Vec<Value> {
     vec![
         stored("echo:INVITE/1", "C0EXAMPLE01", "Weekly sync"),
@@ -357,8 +399,36 @@ fn meeting_store() -> Vec<Value> {
             "transcripts-example",
             "Weekly sync transcript",
         ),
+        stored_saying(
+            "echo:TRANSCRIPT/2",
+            "transcripts-example",
+            "Planning call transcript",
+            "Transcribed from audio-20261117170000.mp3 after the call.",
+        ),
+        // 2026-11-17 at 16:32 in the Pacific zone, written two hours later.
+        stored_at(
+            "echo:TRANSCRIPT/3",
+            "transcripts-example",
+            "Evening review transcript",
+            "Transcribed from audio-20261118003200.mp3 after the call.",
+            "2026-11-18T02:10:00Z",
+        ),
         stored("echo:DOC/1", "C0EXAMPLE01", "Quarterly plan"),
     ]
+}
+
+/// A Calendar event the store holds, as the calendar source stores it: on calendar `primary`,
+/// its record's time its start, and its raw data Google's, with its end.
+fn calendar_event(id: &str, title: &str, start: &str, end: &str) -> Value {
+    json!({
+        "pointer": format!("gcal:primary/{id}"),
+        "stream": "primary",
+        "ts": start,
+        "author": "Ada Lovelace",
+        "title": title,
+        "text": format!("When: {start} to {end}"),
+        "raw": {"id": id, "summary": title, "start": {"dateTime": start}, "end": {"dateTime": end}},
+    })
 }
 
 /// A fixture of `meetings` with the meeting rule, the meeting store, the marker and `extract`.
