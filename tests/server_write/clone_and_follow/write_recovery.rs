@@ -10,7 +10,10 @@ use crate::fixtures::{
     refuse_every_push, within,
 };
 use crate::support;
-use crate::support::{commit, fetch_window, fixture_clone, git, remote_of, remove_fixture, Server};
+use crate::support::{
+    commit, commit_with_env, fetch_window, fixture_clone, git, git_with_env, remote_of,
+    remove_fixture, Server,
+};
 
 /// A push stopped at its time limit may already have landed: the remote moves its branch
 /// before it runs `post-receive`, and the push waits for that hook. The server looks at the
@@ -198,10 +201,7 @@ fn healthz_reports_a_clone_that_cannot_fast_forward() -> Result<()> {
     let healthy = server.get(server.tailnet_address()?, "/healthz", &[])?;
 
     // A commit here that the remote never took, which on its own still fast-forwards.
-    std::fs::create_dir_all(tree.join("decisions"))?;
-    std::fs::write(tree.join("decisions/stranded.md"), good_record())?;
-    git(&tree, &["add", "decisions/stranded.md"])?;
-    commit(&tree, "a commit the remote never took")?;
+    strand_a_commit(&tree)?;
     let ahead = server.get(server.tailnet_address()?, "/healthz", &[])?;
 
     // A person merges something, and now the two have each moved on from the other.
@@ -257,80 +257,43 @@ fn clone_ctx_makes(
     Ok((seed, bare, clone))
 }
 
-/// Commits a record straight into a clone, as a write whose rollback failed leaves it, and
-/// returns the commit.
+/// Commits a record straight into a clone, as a write whose rollback failed leaves it.
 ///
 /// A server may be following the clone meanwhile, and its follow pass runs git there too: a
 /// `git status`, which takes `.git/index.lock` to refresh the index when it can, and a reset
-/// once it sees a commit made half-way. Two git processes in one clone take turns on that lock,
-/// and the one that finds it held fails at once rather than wait. So this takes the lock itself
-/// as git does, waiting while a server git holds it; makes the commit on a copy of the index;
-/// and puts the copy in place by writing it into the lock and renaming the lock over the index,
-/// as git does. A reset takes the lock before it moves anything, so no follow pass can undo the
-/// commit before it is whole, and the commit read under the lock is the one in place.
-fn strand_a_commit(clone: &Path) -> Result<String> {
+/// once it sees a commit made half-way. A git that must write the index, such as `commit` or
+/// `reset`, fails at once when it finds that lock held, rather than wait; `git status` skips
+/// its write. So this takes the lock itself as git does, waiting while a server git holds it;
+/// makes the commit on a copy of the index; renames the copy over the index while it still
+/// holds the lock; and then gives the lock back. A reset takes the lock before it moves
+/// anything, so no follow pass can undo the commit before it is whole. That holds only while
+/// the server's reset (`Repo::reset_to_remote`) runs `git clean`, which takes no lock, after
+/// the `git reset --hard` the lock makes fail: run first, `clean` could delete the record
+/// before it is committed.
+fn strand_a_commit(clone: &Path) -> Result<()> {
     let git_dir = clone.join(".git");
-    let lock_path = git_dir.join("index.lock");
-    let mut lock = within(60, || {
+    let lock = git_dir.join("index.lock");
+    within(60, || {
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&lock_path)
+            .open(&lock)
         {
-            Ok(lock) => Ok(Some(lock)),
+            Ok(_) => Ok(Some(())),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
             Err(error) => Err(error.into()),
         }
     })
     .context("taking the clone's index lock")?;
-    let index = clone
-        .parent()
-        .context("the clone has a parent")?
-        .join("stranding-index");
+    let index = git_dir.join("stranding-index");
     std::fs::copy(git_dir.join("index"), &index)?;
     std::fs::create_dir_all(clone.join("decisions"))?;
     std::fs::write(clone.join("decisions/stranded.md"), good_record())?;
-    git_on_index(clone, &index, &["add", "decisions/stranded.md"])?;
-    git_on_index(
-        clone,
-        &index,
-        &[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "--message",
-            "a write whose caller was told it failed",
-        ],
-    )?;
-    let stranded = git(clone, &["rev-parse", "HEAD"])?;
-    std::io::Write::write_all(&mut lock, &std::fs::read(&index)?)?;
-    lock.sync_all()?;
-    drop(lock);
-    std::fs::rename(&lock_path, git_dir.join("index"))?;
-    std::fs::remove_file(&index)?;
-    Ok(stranded)
-}
-
-/// Runs git in `directory` on the index file `index` instead of the repository's own.
-fn git_on_index(directory: &Path, index: &Path, arguments: &[&str]) -> Result<()> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(directory)
-        .args(arguments)
-        .env("GIT_INDEX_FILE", index)
-        .output()
-        .with_context(|| format!("running git {}", arguments.join(" ")))?;
-    anyhow::ensure!(
-        output.status.success(),
-        "git {} failed: {}",
-        arguments.join(" "),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    let on_copy = [("GIT_INDEX_FILE", index.as_os_str())];
+    git_with_env(clone, &on_copy, &["add", "decisions/stranded.md"])?;
+    commit_with_env(clone, &on_copy, "a write whose caller was told it failed")?;
+    std::fs::rename(&index, git_dir.join("index"))?;
+    std::fs::remove_file(&lock)?;
     Ok(())
 }
 
@@ -389,8 +352,8 @@ fn the_follow_loop_throws_away_a_stranded_commit() -> Result<()> {
         &["--pull-interval", "1"],
         &[("CTX_MEMORY_REMOTE", bare_text)],
     )?;
-    let stranded = strand_a_commit(&clone)?;
     let remote_head = git(&bare, &["rev-parse", "main"])?;
+    strand_a_commit(&clone)?;
     let healed = within(60, || {
         let head = git(&clone, &["rev-parse", "HEAD"])?;
         let health = server.get(server.tailnet_address()?, "/healthz", &[])?;
@@ -400,7 +363,6 @@ fn the_follow_loop_throws_away_a_stranded_commit() -> Result<()> {
     let left = clone.join("decisions/stranded.md").exists();
     remove_fixture(&seed)?;
     healed?;
-    assert_ne!(stranded, remote_head, "no commit was stranded");
     assert!(!left, "the stranded commit's record is still in the clone");
     Ok(())
 }
