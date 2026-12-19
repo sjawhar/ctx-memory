@@ -162,18 +162,6 @@ pub struct SettleConfig {
     pub meeting: Option<MeetingSettle>,
 }
 
-impl Default for SettleConfig {
-    fn default() -> Self {
-        Self {
-            people: Vec::new(),
-            open: default_open(),
-            commitment: std::collections::BTreeMap::new(),
-            question: std::collections::BTreeMap::new(),
-            meeting: None,
-        }
-    }
-}
-
 fn default_open() -> Vec<String> {
     vec!["open".to_owned()]
 }

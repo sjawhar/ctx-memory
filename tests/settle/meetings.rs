@@ -304,6 +304,7 @@ fn a_malformed_extract_toml_stops_the_pass_naming_the_file() -> Result<()> {
             extract: Some("[meetings\ntranscript_streams = [\"transcripts-example\"]\n"),
             stored: meeting_store(),
             marker: true,
+            ..Extras::default()
         },
     )?;
     let main_before = fixture.main()?;
@@ -490,6 +491,7 @@ fn with_no_marker_the_meeting_rule_reads_no_meeting() -> Result<()> {
             extract: Some(EXTRACT),
             stored: meeting_store(),
             marker: false,
+            ..Extras::default()
         },
     )?;
     let before = fixture.text(path)?;

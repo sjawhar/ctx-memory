@@ -1,0 +1,114 @@
+# shellcheck shell=sh disable=SC2154
+# The ingest runner's settle pass, which run-cycle.sh sources from the directory lib beside it
+# after its checks: `run-cycle.sh settle` runs `ctx settle` (src/settle.rs), which closes the open
+# records whose items are settled and marks the meetings whose date passed with no notes, by the
+# tree's [settle] table, with no model call and no session. It runs alone, never inside a cycle,
+# so the minutes it takes come out of no session's, and it needs none of the model settings a
+# session does. The settings it reads beyond its own (CTX_DATA_DIR, CTX_JOB_TIMEOUT_SECONDS,
+# job_started_at, JOB_RESERVE_SECONDS) are the entrypoint's, set before it calls these
+# functions, which a check of this file alone cannot see; so it leaves SC2154 out.
+#
+# It runs the hourly pass once each UTC hour, and, while settle/daily-enabled exists on the share,
+# the daily pass over the slice of each UTC hour since the last slice that ran, oldest first and at
+# most a day of them: a run that crosses into the next hour runs that hour's slice too, so a day of
+# runs reads every open record once. The stamps settle/hourly and settle/daily name the UTC hour
+# (YYYY-MM-DDTHH) of the last hourly pass and the last daily slice that exited 0, written only
+# then, so the next run tries a failed one again. Each `ctx settle` runs under timeout(1) with what
+# is left of SETTLE_SECONDS since the pass started, and of the job's timeout less
+# JOB_RESERVE_SECONDS: a pass the budget stops keeps every record it already wrote, since each
+# write lands on its own. A pass that fails or runs out of time says why on a `run-cycle: settle
+# failed:` line, the run starts no later slice, and settle_records answers 1.
+
+# The seconds one run of the settle pass takes at most.
+SETTLE_SECONDS=1800
+
+# Runs `ctx settle` with the arguments given, within what is left of the settle budget (above), and
+# prints what it printed. Answers 0 when it passed; otherwise prints that on standard error with a
+# `run-cycle: settle failed:` line and answers 1.
+run_settle() {
+	settle_left=$((settle_started_at + SETTLE_SECONDS - $(date -u +%s)))
+	if [ -n "${CTX_JOB_TIMEOUT_SECONDS-}" ]; then
+		settle_job_left=$((job_started_at + CTX_JOB_TIMEOUT_SECONDS - JOB_RESERVE_SECONDS - $(date -u +%s)))
+		[ "$settle_left" -le "$settle_job_left" ] || settle_left="$settle_job_left"
+	fi
+	if [ "$settle_left" -le 0 ]; then
+		echo "run-cycle: settle failed: no time is left of the settle budget to start ctx settle $*" >&2
+		return 1
+	fi
+	if settled="$(timeout --foreground "$settle_left" ctx settle "$@" 2>&1)"; then
+		printf '%s\n' "$settled"
+		return 0
+	else
+		settle_status=$?
+	fi
+	printf '%s\n' "$settled" >&2
+	if [ "$settle_status" -eq 124 ]; then
+		echo "run-cycle: settle failed: ctx settle $* ran past the $settle_left s left of the settle budget and was stopped; the records it wrote stay written" >&2
+	else
+		settle_reason="$(printf '%s\n' "$settled" | sed -n '$p')"
+		echo "run-cycle: settle failed: ctx settle $* exited $settle_status${settle_reason:+: $settle_reason}" >&2
+	fi
+	return 1
+}
+
+# The UTC hour, as a stamp names it (YYYY-MM-DDTHH), of the second $1 since the epoch.
+settle_hour() {
+	date -u -d "@$1" +%Y-%m-%dT%H
+}
+
+# The second since the epoch at which the hour the stamp file $1 names starts; nothing when the
+# file is missing or names no hour.
+settle_stamped() {
+	stamped="$(cat "$1" 2>/dev/null)" || return 0
+	case "$stamped" in
+	[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9])
+		date -u -d "${stamped%T*} ${stamped#*T}:00:00" +%s
+		;;
+	esac
+}
+
+# Runs each settle pass that is due (above). Answers 0 when every pass it ran passed, and 1 when one
+# failed or ran out of time.
+settle_records() {
+	settle_started_at=$(date -u +%s)
+	settle_dir="$CTX_DATA_DIR/settle"
+	if [ ! -d "$settle_dir" ] && ! mkdir -m 0700 "$settle_dir"; then
+		echo "run-cycle: settle failed: could not make $settle_dir" >&2
+		return 1
+	fi
+	settle_failed=false
+	settle_now=$(($(date -u +%s) / 3600 * 3600))
+	if [ "$(settle_stamped "$settle_dir/hourly")" != "$settle_now" ]; then
+		if ! run_settle --hourly; then
+			settle_failed=true
+		elif ! settle_hour "$settle_now" >"$settle_dir/hourly"; then
+			echo "run-cycle: settle failed: could not write $settle_dir/hourly" >&2
+			settle_failed=true
+		fi
+	fi
+	if [ -e "$settle_dir/daily-enabled" ]; then
+		settle_last="$(settle_stamped "$settle_dir/daily")"
+		while :; do
+			settle_now=$(($(date -u +%s) / 3600 * 3600))
+			if [ -n "$settle_last" ]; then
+				settle_next=$((settle_last + 3600))
+			else
+				settle_next="$settle_now"
+			fi
+			[ "$settle_next" -ge $((settle_now - 82800)) ] || settle_next=$((settle_now - 82800))
+			[ "$settle_next" -le "$settle_now" ] || break
+			settle_slice="$(settle_hour "$settle_next")"
+			if ! run_settle --daily --slice "${settle_slice##*T}"; then
+				settle_failed=true
+				break
+			fi
+			if ! printf '%s\n' "$settle_slice" >"$settle_dir/daily"; then
+				echo "run-cycle: settle failed: could not write $settle_dir/daily" >&2
+				settle_failed=true
+				break
+			fi
+			settle_last="$settle_next"
+		done
+	fi
+	[ "$settle_failed" = false ]
+}

@@ -155,6 +155,14 @@ pub struct WindowContext {
     /// Items left out because they were malformed, too large, or past the answer's size.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped: usize,
+    /// Subjects a thread, record or tracked read left out, past the cap of subjects or of bytes:
+    /// an item the scope names may be among them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub subjects_dropped: usize,
+    /// For a tracked record: when the commit that last changed it was made, as git gives it
+    /// (`%cI`). `None` for any other scope, or when the tree's history cannot say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<String>,
     /// Why there is no context: the program failed, or said it could not answer. No change
     /// may rest on context while this is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,6 +183,8 @@ impl WindowContext {
             subjects: Vec::new(),
             items: Vec::new(),
             dropped: 0,
+            subjects_dropped: 0,
+            changed_at: None,
             unavailable: None,
         }
     }
@@ -265,13 +275,34 @@ impl Limits {
 }
 
 /// What one window's context needs, read from the tree by [`scope::prepare`]: the program, the
-/// subjects, the pointer schemes the tree's sources own and the time the call may take.
+/// subjects and how many were left out, the pointer schemes the tree's sources own, the time the
+/// call may take, and, for a tracked record, where to read when it last changed.
 pub struct Prepared {
     pub window: String,
     pub config: ContextSourceConfig,
     pub subjects: Vec<String>,
+    pub subjects_dropped: usize,
     pub schemes: Schemes,
     pub seconds: u64,
+    pub history: Option<History>,
+}
+
+/// A record whose last change a tracked read reports: the repository it is in, read after the
+/// tree is let go, and its path there.
+pub struct History {
+    pub root: std::path::PathBuf,
+    pub path: String,
+}
+
+impl History {
+    /// When the commit that last changed the record was made; `None` when the tree's history
+    /// cannot say.
+    fn changed_at(&self) -> Option<String> {
+        crate::git::Repo::open(&self.root)
+            .and_then(|repo| repo.changed_at(&self.path))
+            .ok()
+            .flatten()
+    }
 }
 
 /// Runs the context source for one window and answers with what it said, cleaned, or with
@@ -284,8 +315,10 @@ pub fn read(prepared: Prepared) -> WindowContext {
         window,
         config,
         subjects,
+        subjects_dropped,
         schemes,
         seconds,
+        history,
     } = prepared;
     // What the items may take: the answer's cap less everything else it holds, with room for
     // the largest `dropped` count and `unavailable` reason it can carry.
@@ -294,6 +327,8 @@ pub fn read(prepared: Prepared) -> WindowContext {
         subjects: subjects.clone(),
         items: Vec::new(),
         dropped: usize::MAX,
+        subjects_dropped: usize::MAX,
+        changed_at: Some("x".repeat(64)),
         unavailable: Some("x".repeat(REASON_CHARS)),
     })
     .map_or(ANSWER_BYTES, |json| json.len());
@@ -319,6 +354,8 @@ pub fn read(prepared: Prepared) -> WindowContext {
         subjects,
         items,
         dropped,
+        subjects_dropped,
+        changed_at: history.as_ref().and_then(History::changed_at),
         unavailable,
     };
     eprintln!(

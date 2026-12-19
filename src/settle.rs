@@ -44,7 +44,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use chrono::{NaiveDate, Timelike as _, Utc};
+use chrono::{DateTime, NaiveDate, Timelike as _, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -180,9 +180,12 @@ pub struct Report {
     pub dry_run: bool,
     pub closed: Vec<Closed>,
     pub unconfirmed: Vec<Unconfirmed>,
-    /// The records and meetings the pass read and left as they were.
+    /// The records and meetings the pass read and left as they were, those in `kept` among them.
     pub left: usize,
-    pub unreadable: Vec<Unreadable>,
+    /// The records the pass left open although their items are settled, and why: a pass closed
+    /// it before and it was reopened, or it changed after its item did.
+    pub kept: Vec<Noted>,
+    pub unreadable: Vec<Noted>,
     /// Why the meeting rule read no meeting of the slice, when it read none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meetings_unread: Option<String>,
@@ -212,9 +215,9 @@ pub struct Unconfirmed {
     pub date: NaiveDate,
 }
 
-/// A record or meeting the pass could not judge, and why.
+/// A record or meeting the pass left or could not judge, and why.
 #[derive(Debug, Serialize)]
-pub struct Unreadable {
+pub struct Noted {
     pub path: String,
     pub why: String,
 }
@@ -224,6 +227,8 @@ enum Verdict {
     Closed(Closed),
     Unconfirmed(Unconfirmed),
     Left,
+    /// Left open, for the reason given, though its items are settled.
+    Kept(String),
     Unreadable(String),
 }
 
@@ -296,14 +301,19 @@ pub fn run(
 }
 
 fn tally(report: &mut Report, path: &str, verdict: Verdict) {
+    let noted = |why| Noted {
+        path: path.to_owned(),
+        why,
+    };
     match verdict {
         Verdict::Closed(closed) => report.closed.push(closed),
         Verdict::Unconfirmed(marked) => report.unconfirmed.push(marked),
         Verdict::Left => report.left += 1,
-        Verdict::Unreadable(why) => report.unreadable.push(Unreadable {
-            path: path.to_owned(),
-            why,
-        }),
+        Verdict::Kept(why) => {
+            report.left += 1;
+            report.kept.push(noted(why));
+        }
+        Verdict::Unreadable(why) => report.unreadable.push(noted(why)),
     }
 }
 
@@ -331,6 +341,14 @@ pub fn print(report: &Report, out: &mut dyn Write) -> std::io::Result<()> {
             "settle: closed {}: {}",
             printable(&closed.path),
             printable(&items.join(", "))
+        )?;
+    }
+    for kept in &report.kept {
+        writeln!(
+            out,
+            "settle: left {}: {}",
+            printable(&kept.path),
+            printable(&kept.why)
         )?;
     }
     for marked in &report.unconfirmed {
@@ -586,7 +604,7 @@ impl Pass<'_> {
             if !(is_listed(document, None) && document.front.kind.as_deref() == Some(kind)) {
                 return Err(Verdict::Left);
             }
-            let (status, items) = self.judge(rule, kind, path)?;
+            let (status, items) = self.judge(rule, kind, document)?;
             let mut lines = Vec::with_capacity(items.len());
             let mut sources = Vec::with_capacity(items.len());
             for item in &items {
@@ -612,7 +630,7 @@ impl Pass<'_> {
                 .zip(&sources)
                 .map(|(line, source)| Quote { line, source })
                 .collect();
-            let text = edited(&document.raw, &status, &quotes, &lines)
+            let text = edited(document, &status, &quotes, &lines)
                 .ok_or_else(|| unreadable("its frontmatter cannot be changed in place"))?;
             let closed = Closed {
                 path: path.to_owned(),
@@ -629,18 +647,19 @@ impl Pass<'_> {
         })
     }
 
-    /// The status the record at `path`, a `kind`, takes by `rule`, its type's rule, and the items
-    /// that settle it, as the context of what it tracks answers them; or what the pass decides
-    /// when it does not close.
+    /// The status `document`, a `kind`, takes by `rule`, its type's rule, and the items that
+    /// settle it, as the context of what it tracks answers them; or what the pass decides when
+    /// it does not close.
     fn judge(
         &self,
         rule: &BTreeMap<String, String>,
         kind: &str,
-        path: &str,
+        document: &Doc,
     ) -> std::result::Result<(String, Vec<Item>), Verdict> {
+        let path = document.rel.to_string_lossy();
         let context = self
             .client
-            .context(Scope::Tracked(path), Limits::default())
+            .context(Scope::Tracked(path.as_ref()), Limits::default())
             .map_err(|error| unreadable(format!("{error:#}")))?;
         if let Some(why) = context.unavailable {
             return Err(unreadable(format!(
@@ -651,6 +670,13 @@ impl Pass<'_> {
             return Err(unreadable(format!(
                 "the context source left out {} item(s)",
                 context.dropped
+            )));
+        }
+        if context.subjects_dropped > 0 {
+            return Err(unreadable(format!(
+                "the server left out {} subject(s) past one read's limits, so an item of the \
+                 record's may be among them",
+                context.subjects_dropped
             )));
         }
         if context.subjects.is_empty() {
@@ -711,6 +737,7 @@ impl Pass<'_> {
                 )));
             }
         };
+        newer_than_its_items(document, &items, context.changed_at.as_deref())?;
         Ok((status, items.into_iter().cloned().collect()))
     }
 
@@ -741,7 +768,7 @@ impl Pass<'_> {
                 return Err(Verdict::Left);
             }
             let text = edited(
-                &document.raw,
+                document,
                 &rule.date_passed,
                 &[],
                 std::slice::from_ref(&line),
@@ -804,6 +831,52 @@ fn names(item: &Item, subject: &str) -> bool {
                 .strip_prefix(link.as_str())
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with(['#', '?']))
         })
+}
+
+/// Leaves `document` open, with the reason, when it was changed since its items last were, which
+/// is what the ingest skill's rule says of a newer source: whoever wrote it saw them and kept it
+/// open. A record whose text already holds a `Closed by state:` line for one of `items` was
+/// closed by a pass and reopened since; one that changed after an item's `updated_at`, as
+/// `changed_at` gives its last commit, was written after that item's state. Unreadable when
+/// either time is missing or is no RFC 3339 time.
+fn newer_than_its_items(
+    document: &Doc,
+    items: &[&Item],
+    changed_at: Option<&str>,
+) -> std::result::Result<(), Verdict> {
+    if let Some(item) = items.iter().find(|item| {
+        document
+            .raw
+            .contains(&format!("Closed by state: {} is ", item.reference))
+    }) {
+        return Err(Verdict::Kept(format!(
+            "it already holds a `Closed by state:` line for {}, so it was reopened after a pass \
+             closed it",
+            item.reference
+        )));
+    }
+    let time = |text: &str, what: &str| {
+        DateTime::parse_from_rfc3339(text)
+            .map_err(|_| unreadable(format!("{what} is {text}, which is no RFC 3339 time")))
+    };
+    let changed_at =
+        changed_at.ok_or_else(|| unreadable("the server gives no time the record last changed"))?;
+    let changed = time(changed_at, "the record's last change")?;
+    for item in items {
+        let updated_at = item.updated_at.as_deref().ok_or_else(|| {
+            unreadable(format!(
+                "{} gives no updated_at to compare the record's last change with",
+                item.reference
+            ))
+        })?;
+        if changed > time(updated_at, &format!("{}'s updated_at", item.reference))? {
+            return Err(Verdict::Kept(format!(
+                "it changed at {changed_at}, after {} last changed at {updated_at}",
+                item.reference
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Why the server refused a write, in one line.

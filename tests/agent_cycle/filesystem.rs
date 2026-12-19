@@ -5048,3 +5048,53 @@ jq -nc --arg text "$text" '{type:"message_end",message:{role:"assistant",stopRea
     );
     rig.remove()
 }
+
+/// `run-cycle.sh settle` starts no session and calls no model, so it runs with none of the model
+/// settings and settles; a cycle with none of them still refuses to start, naming the first.
+#[test]
+fn the_settle_pass_needs_no_model_settings() -> Result<()> {
+    let rig = CycleRig::new("settle-no-model")?;
+    rig.pretend_root()?;
+    let calls = rig.root.join("settle-ctx-calls");
+    let ctx = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$*" in
+  *'marker show'*) printf '%s\n' '{{"data":{{"marker":null}}}}' ;;
+  settle*) echo 'settle: 0 closed, 0 unconfirmed, 0 left, 0 unreadable' ;;
+esac
+"#,
+        calls.display()
+    );
+    let omp = "#!/bin/sh\nexit 1\n";
+    let model_settings = [
+        "CTX_MODEL_BASE_URL",
+        "CTX_MODELS_FILE",
+        "CTX_MODEL",
+        "ANTHROPIC_API_KEY",
+    ];
+    let mut settle = rig.session_command(&ctx, omp, &[])?;
+    let mut cycle = rig.session_command(&ctx, omp, &[])?;
+    for name in model_settings {
+        settle.env_remove(name);
+        cycle.env_remove(name);
+    }
+    let settled = settle.arg("settle").output()?;
+    let refused = cycle.output()?;
+    let result = (|| -> Result<()> {
+        ensure!(
+            settled.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&settled.stdout),
+            String::from_utf8_lossy(&settled.stderr)
+        );
+        let calls = std::fs::read_to_string(&calls)?;
+        ensure!(
+            calls.lines().any(|line| line == "settle --hourly"),
+            "{calls}"
+        );
+        assert_refused(&rig, &refused, "CTX_MODEL_BASE_URL must")
+    })();
+    rig.remove()?;
+    result
+}

@@ -2,8 +2,6 @@
 //! at the end of its body, and, for a closed record, each line as a claim in its `quotes`, with
 //! every other line as it was.
 
-use std::path::PathBuf;
-
 use serde_json::Value;
 
 use crate::tree::{front_and_body, Doc};
@@ -15,18 +13,19 @@ pub(super) struct Quote<'a> {
     pub(super) source: &'a str,
 }
 
-/// `text` with its frontmatter's `status` set to `status`, each of `quotes` added to the end of
-/// its `quotes` list, and each of `lines` added to the end of its body as a paragraph of its own,
-/// with every other line as it was. `None` when its frontmatter cannot be changed so in place: it
-/// has no frontmatter, a byte-order mark or a carriage return, no one `status` line or `quotes`
-/// block list in the form this writes, or the changed frontmatter does not read as the old one
-/// but for those changes.
+/// `document`'s text with its frontmatter's `status` set to `status`, each of `quotes` added to
+/// the end of its `quotes` list, and each of `lines` added to the end of its body as a paragraph
+/// of its own, with every other line as it was. `None` when its frontmatter cannot be changed so
+/// in place: it has no frontmatter or one that does not parse, a byte-order mark or a carriage
+/// return, no one `status` line or `quotes` block list in the form this writes, or the changed
+/// frontmatter does not read as the old one but for those changes.
 pub(super) fn edited(
-    text: &str,
+    document: &Doc,
     status: &str,
     quotes: &[Quote<'_>],
     lines: &[String],
 ) -> Option<String> {
+    let text = document.raw.as_str();
     if text.starts_with('\u{feff}') || text.contains('\r') {
         return None;
     }
@@ -94,7 +93,7 @@ pub(super) fn edited(
     changed.push('\n');
 
     // The changed frontmatter must read as the old one with only these changes.
-    let mut expected = frontmatter(text)?;
+    let mut expected = frontmatter(document)?;
     let fields = expected.as_object_mut()?;
     fields.insert("status".to_owned(), Value::String(status.to_owned()));
     if !quotes.is_empty() {
@@ -106,7 +105,8 @@ pub(super) fn edited(
             list.push(serde_json::json!({"quote": quote.line, "source": quote.source, "tier": 3}));
         }
     }
-    (frontmatter(&changed)? == expected).then_some(changed)
+    let changed_document = Doc::from_text(document.rel.clone(), changed);
+    (frontmatter(&changed_document)? == expected).then_some(changed_document.raw)
 }
 
 /// `text` as a YAML double-quoted scalar: JSON's string form, which YAML reads the same.
@@ -114,9 +114,8 @@ fn yaml_string(text: &str) -> Option<String> {
     serde_json::to_string(text).ok()
 }
 
-/// A record's frontmatter as JSON, as the tree reads it.
-fn frontmatter(text: &str) -> Option<Value> {
-    let document = Doc::from_text(PathBuf::from("record.md"), text.to_owned());
+/// A record's frontmatter as JSON, as the tree reads it; `None` when it does not parse.
+fn frontmatter(document: &Doc) -> Option<Value> {
     if document.front_error.is_some() {
         return None;
     }
@@ -125,7 +124,9 @@ fn frontmatter(text: &str) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{edited, Quote};
+    use std::path::PathBuf;
+
+    use super::{Doc, Quote};
 
     const LINE: &str = "Closed by state: ACME-1 is merged (read 2026-12-19)";
     const SOURCE: &str = "https://tracker.example/ACME-1";
@@ -139,6 +140,12 @@ mod tests {
 
     fn line() -> [String; 1] {
         [LINE.to_owned()]
+    }
+
+    /// [`super::edited`] of the record whose text is `text`.
+    fn edited(text: &str, status: &str, quotes: &[Quote<'_>], lines: &[String]) -> Option<String> {
+        let document = Doc::from_text(PathBuf::from("commitments/a.md"), text.to_owned());
+        super::edited(&document, status, quotes, lines)
     }
 
     /// A record with no `quotes` gains a list holding the new claim, after every other field.

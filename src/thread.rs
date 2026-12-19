@@ -16,7 +16,7 @@ use crate::output::printable;
 use crate::pointer::{github_item_in_stream, Schemes};
 use crate::record::Record;
 use crate::store::Store;
-use crate::tree::Tree;
+use crate::tree::{Doc, Tree};
 
 /// The title a meeting assistant gives the notes it writes: `<event title> - <YYYY/MM/DD HH:MM
 /// TZ> - Notes by Gemini`, where the zone is a name such as `PST` or a GMT offset such as
@@ -165,8 +165,7 @@ impl Citing {
         };
         for document in &tree.docs {
             let path = document.rel.to_string_lossy().into_owned();
-            for pointer in cited_pointers(document, schemes) {
-                let key = key_in_configured(store, schemes, &pointer)?;
+            for key in cited_keys(document, schemes, store)? {
                 citing
                     .records
                     .entry(key.clone())
@@ -197,25 +196,42 @@ impl Citing {
     }
 }
 
-/// The thread's stored messages: how many the eligibility rule keeps, how many it drops, and the
-/// streams and titles of the ones it keeps.
+/// The thread keys of the messages `document` cites, as the citation index finds them.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot read a cited pointer.
+pub fn cited_keys(document: &Doc, schemes: &Schemes, store: &Store) -> Result<BTreeSet<String>> {
+    cited_pointers(document, schemes)
+        .into_iter()
+        .map(|pointer| key_in_configured(store, schemes, &pointer))
+        .collect()
+}
+
+/// The thread's stored messages: how many the eligibility rule keeps, how many it drops, the
+/// streams of the ones it keeps, and their titles when the caller asks for them.
 struct Stored {
     kept: usize,
     dropped: usize,
     streams: Vec<String>,
+    /// The messages' titles, when the caller asked for them.
     titles: Vec<String>,
 }
 
-fn stored(store: &Store, key: &str, eligibility: &Eligibility) -> Result<Stored> {
+/// What the store holds of the thread `key`, as `eligibility` judges it, with the kept messages'
+/// titles when `titles` asks for them.
+fn stored(store: &Store, key: &str, eligibility: &Eligibility, titles: bool) -> Result<Stored> {
     let mut kept = 0;
     let mut dropped = 0;
     let mut streams = BTreeSet::new();
-    let mut titles = BTreeSet::new();
+    let mut named = BTreeSet::new();
     for record in store.thread_records(key)? {
         if eligibility.admits(&record) {
             kept += 1;
             streams.insert(record.stream);
-            titles.extend(record.title);
+            if titles {
+                named.extend(record.title);
+            }
         } else {
             dropped += 1;
         }
@@ -224,7 +240,7 @@ fn stored(store: &Store, key: &str, eligibility: &Eligibility) -> Result<Stored>
         kept,
         dropped,
         streams: streams.into_iter().collect(),
-        titles: titles.into_iter().collect(),
+        titles: named.into_iter().collect(),
     })
 }
 
@@ -247,7 +263,7 @@ pub fn view<'a>(
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let key = entry.key();
-                let Stored { kept, streams, .. } = stored(store, key, eligibility)?;
+                let Stored { kept, streams, .. } = stored(store, key, eligibility, false)?;
                 let thread = ThreadView {
                     thread_key: key.clone(),
                     new_pointers: Vec::new(),
@@ -318,7 +334,7 @@ pub fn inspect(
                 dropped,
                 streams,
                 titles,
-            } = stored(&store, &thread_key, &eligibility)?;
+            } = stored(&store, &thread_key, &eligibility, true)?;
             Ok(ThreadInfo {
                 input,
                 records: citing.records(&thread_key).map(str::to_owned).collect(),

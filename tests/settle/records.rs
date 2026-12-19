@@ -71,40 +71,232 @@ fn a_commitment_whose_item_merged_becomes_completed_with_its_line() -> Result<()
     Ok(())
 }
 
-/// A question whose ask was answered becomes `answered`.
+/// An ask is judged by its own state, never by its issue's, in both the forms a record names it:
+/// its page, inside which the issue's key is no subject of its own, and its pointer. An answered
+/// ask under an issue still in progress closes its question `answered`, with the ask's page as
+/// the source; an open ask under an issue that is done keeps its question open, with no line.
 #[test]
-fn a_question_whose_ask_was_answered_becomes_answered() -> Result<()> {
+fn a_question_is_judged_by_its_asks_state_not_its_issues() -> Result<()> {
+    let answered_ask = "11111111-2222-3333-4444-555555555555";
+    let open_ask = "66666666-7777-8888-9999-000000000000";
     let fixture = fixture(
-        "settle-answered",
+        "settle-asks",
         Some(SETTLE),
-        &[(
-            "questions/answered.md",
-            question("Grace Hopper", "Ada Lovelace", "ACME-2"),
-        )],
-        &[("ACME-2", "answered")],
+        &[
+            (
+                "questions/asked-by-page.md",
+                question(
+                    "Grace Hopper",
+                    "Ada Lovelace",
+                    &format!("{TRACKER}ACME-4/asks/{answered_ask}"),
+                ),
+            ),
+            (
+                "questions/asked-by-pointer.md",
+                question(
+                    "Grace Hopper",
+                    "Ada Lovelace",
+                    &format!("tracker://ACME-3/ask/{open_ask}"),
+                ),
+            ),
+        ],
+        &[
+            ("ACME-4", "in_progress"),
+            (&format!("tracker://ACME-4/ask/{answered_ask}"), "answered"),
+            ("ACME-3", "done"),
+            (&format!("tracker://ACME-3/ask/{open_ask}"), "open"),
+        ],
         &Extras::default(),
     )?;
+    let pointer_before = fixture.text("questions/asked-by-pointer.md")?;
     let run = fixture.settle(&ALL)?;
-    let (text, frontmatter) = fixture.show("questions/answered.md")?;
-    let line = format!("Closed by state: ACME-2 is answered (read {})", today());
+    let (text, frontmatter) = fixture.show("questions/asked-by-page.md")?;
+    let line = format!(
+        "Closed by state: tracker://ACME-4/ask/{answered_ask} is answered (read {})",
+        today()
+    );
 
     assert_eq!(run.exit_code, 0, "{}", ran(&run));
-    assert!(
-        run.stdout
-            .contains("settle: closed questions/answered.md: ACME-2 answered\n"),
+    assert_eq!(
+        frontmatter.get("status"),
+        Some(&json!("answered")),
         "{}",
         ran(&run)
     );
-    assert_eq!(frontmatter.get("status"), Some(&json!("answered")));
     assert!(text.trim_end().ends_with(&line), "{text}");
     let quotes = frontmatter
         .get("quotes")
         .and_then(Value::as_array)
         .context("the question has no quotes")?;
-    assert_eq!(quotes.len(), 2, "{frontmatter}");
     assert_eq!(
         quotes.last(),
-        Some(&json!({"quote": line, "source": format!("{TRACKER}ACME-2"), "tier": 3}))
+        Some(&json!({
+            "quote": line,
+            "source": format!("{TRACKER}ACME-4/asks/{answered_ask}"),
+            "tier": 3,
+        }))
+    );
+    assert_eq!(
+        fixture.text("questions/asked-by-pointer.md")?,
+        pointer_before
+    );
+    assert!(
+        run.stdout
+            .ends_with("settle: 1 closed, 0 unconfirmed, 1 left, 0 unreadable\n"),
+        "{}",
+        ran(&run)
+    );
+    Ok(())
+}
+
+/// A record whose body already holds a `Closed by state:` line for its item was closed by a pass
+/// and reopened since, by a person or the ingest: it stays open, with a line that says so, though
+/// its item is still settled. Control: a record never closed closes.
+#[test]
+fn a_record_reopened_after_a_pass_closed_it_stays_open() -> Result<()> {
+    let reopened = commitment("Ada Lovelace", "ACME-1")
+        + "\nClosed by state: ACME-1 is merged (read 2026-12-18)\n\nReopened: the fix it merged \
+           is incomplete, and Ada still owes the rest.\n";
+    let fixture = fixture(
+        "settle-reopened",
+        Some(SETTLE),
+        &[
+            ("commitments/reopened.md", reopened),
+            (
+                "commitments/never-closed.md",
+                commitment("Ada Lovelace", "ACME-2"),
+            ),
+        ],
+        &[("ACME-1", "merged"), ("ACME-2", "merged")],
+        &Extras::default(),
+    )?;
+    let before = fixture.text("commitments/reopened.md")?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert_eq!(fixture.text("commitments/reopened.md")?, before);
+    assert!(
+        run.stdout.contains(
+            "settle: left commitments/reopened.md: it already holds a `Closed by state:` line \
+             for ACME-1, so it was reopened after a pass closed it\n"
+        ),
+        "{}",
+        ran(&run)
+    );
+    assert_eq!(
+        fixture.status("commitments/never-closed.md")?,
+        "completed",
+        "{}",
+        ran(&run)
+    );
+    assert!(
+        run.stdout
+            .ends_with("settle: 1 closed, 0 unconfirmed, 1 left, 0 unreadable\n"),
+        "{}",
+        ran(&run)
+    );
+    Ok(())
+}
+
+/// A record that changed after its item last did stays open, with a line that says when each
+/// changed: whoever changed it saw the item's state and kept it open, as the ingest keeps a record
+/// whose cited source is newer than its context. Control: a record last changed before its item
+/// closes.
+#[test]
+fn a_record_that_changed_after_its_item_stays_open() -> Result<()> {
+    let fixture = fixture(
+        "settle-changed-after",
+        Some(SETTLE),
+        &[
+            (
+                "commitments/changed.md",
+                commitment("Ada Lovelace", "ACME-3"),
+            ),
+            (
+                "commitments/unchanged.md",
+                commitment("Ada Lovelace", "ACME-4"),
+            ),
+        ],
+        &[("ACME-3", "merged"), ("ACME-4", "merged")],
+        &Extras {
+            updated: &[("ACME-3", "2026-01-01T00:00:00Z")],
+            ..Extras::default()
+        },
+    )?;
+    let before = fixture.text("commitments/changed.md")?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert_eq!(fixture.text("commitments/changed.md")?, before);
+    assert!(
+        run.stdout
+            .contains("settle: left commitments/changed.md: it changed at "),
+        "{}",
+        ran(&run)
+    );
+    assert!(
+        run.stdout
+            .contains(", after ACME-3 last changed at 2026-01-01T00:00:00Z\n"),
+        "{}",
+        ran(&run)
+    );
+    assert_eq!(
+        fixture.status("commitments/unchanged.md")?,
+        "completed",
+        "{}",
+        ran(&run)
+    );
+    Ok(())
+}
+
+/// Subjects past one read's byte budget are left out by the server, which says how many, and a
+/// record that lost any is unreadable: an item it names may be among them. Here 20 long addresses
+/// pass the budget. Control: 18 of them fit, and the record closes.
+#[test]
+fn a_record_whose_subjects_pass_the_byte_budget_is_unreadable() -> Result<()> {
+    let addresses = |count: usize| {
+        (1..=count)
+            .map(|n| format!("{TRACKER}ACME-{n}#{}", "x".repeat(400)))
+            .collect::<Vec<_>>()
+            .join(" and ")
+    };
+    let states: Vec<(String, &str)> = (1..=20).map(|n| (format!("ACME-{n}"), "merged")).collect();
+    let states: Vec<(&str, &str)> = states
+        .iter()
+        .map(|(key, status)| (key.as_str(), *status))
+        .collect();
+    let fixture = fixture(
+        "settle-byte-budget",
+        Some(SETTLE),
+        &[
+            (
+                "commitments/twenty.md",
+                commitment("Ada Lovelace", &addresses(20)),
+            ),
+            (
+                "commitments/eighteen.md",
+                commitment("Ada Lovelace", &addresses(18)),
+            ),
+        ],
+        &states,
+        &Extras::default(),
+    )?;
+    let before = fixture.text("commitments/twenty.md")?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert_eq!(fixture.text("commitments/twenty.md")?, before);
+    assert!(
+        run.stdout
+            .contains("settle: unreadable commitments/twenty.md: the server left out "),
+        "{}",
+        ran(&run)
+    );
+    assert_eq!(
+        fixture.status("commitments/eighteen.md")?,
+        "completed",
+        "{}",
+        ran(&run)
     );
     Ok(())
 }

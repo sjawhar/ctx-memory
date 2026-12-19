@@ -715,7 +715,8 @@ impl LinkIndex {
 }
 
 /// A file's frontmatter as written, between its `---` lines, and its body after them; `None`
-/// when it opens on no frontmatter or never closes it.
+/// when it opens on no frontmatter or never closes it. A byte-order mark before the opening line
+/// is not part of either, and a closing line may end in `\r\n`.
 pub(crate) fn front_and_body(text: &str) -> Option<(&str, &str)> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let front = text
@@ -723,8 +724,9 @@ pub(crate) fn front_and_body(text: &str) -> Option<(&str, &str)> {
         .or_else(|| text.strip_prefix("---\r\n"))?;
     let mut offset = 0;
     for line in front.split_inclusive('\n') {
-        if line.trim_end_matches(['\r', '\n']) == "---" {
-            return Some((&front[..offset], &front[offset + line.len()..]));
+        let bare = line.strip_suffix('\n').unwrap_or(line);
+        if bare.strip_suffix('\r').unwrap_or(bare) == "---" {
+            return Some((front.get(..offset)?, front.get(offset + line.len()..)?));
         }
         offset += line.len();
     }
@@ -733,37 +735,15 @@ pub(crate) fn front_and_body(text: &str) -> Option<(&str, &str)> {
 
 /// Split a file into normalized YAML frontmatter and the byte offset of its Markdown body.
 fn split_front(text: &str) -> (Option<Cow<'_, str>>, usize) {
-    let without_bom = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let bom_len = text.len().saturating_sub(without_bom.len());
-    let (frontmatter, opening_len) = if let Some(rest) = without_bom.strip_prefix("---\r\n") {
-        (rest, "---\r\n".len())
-    } else if let Some(rest) = without_bom.strip_prefix("---\n") {
-        (rest, "---\n".len())
-    } else {
+    let Some((front, body)) = front_and_body(text) else {
         return (None, 0);
     };
-
-    let mut frontmatter_len = 0;
-    for line in frontmatter.split_inclusive('\n') {
-        let line_without_newline = line.strip_suffix('\n').unwrap_or(line);
-        let closing_candidate = line_without_newline
-            .strip_suffix('\r')
-            .unwrap_or(line_without_newline);
-        if closing_candidate == "---" {
-            let (front, _) = frontmatter.split_at(frontmatter_len);
-            let front = if front.contains("\r\n") {
-                Cow::Owned(front.replace("\r\n", "\n"))
-            } else {
-                Cow::Borrowed(front)
-            };
-            return (
-                Some(front),
-                bom_len + opening_len + frontmatter_len + line.len(),
-            );
-        }
-        frontmatter_len += line.len();
-    }
-    (None, 0)
+    let front = if front.contains("\r\n") {
+        Cow::Owned(front.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(front)
+    };
+    (Some(front), text.len() - body.len())
 }
 
 pub(crate) fn yaml_options() -> Options {
@@ -1019,7 +999,7 @@ mod tests {
         std::fs::remove_dir_all(root).with_context(|| format!("removing {}", root.display()))
     }
 
-    fn front_and_body(text: &str) -> (Option<String>, &str) {
+    fn split_text(text: &str) -> (Option<String>, &str) {
         let (front, body_start) = split_front(text);
         (
             front.map(std::borrow::Cow::into_owned),
@@ -1178,20 +1158,19 @@ mod tests {
 
     #[test]
     fn crlf_frontmatter_is_parsed() {
-        let (front, body) =
-            front_and_body("---\r\ntype: decision\r\nstatus: open\r\n---\r\nbody\r\n");
+        let (front, body) = split_text("---\r\ntype: decision\r\nstatus: open\r\n---\r\nbody\r\n");
         assert_eq!(front, Some("type: decision\nstatus: open\n".to_owned()));
         assert_eq!(body.trim(), "body");
     }
 
     #[test]
     fn four_dashes_do_not_close_frontmatter() {
-        assert_eq!(front_and_body("---\ntype: decision\n----\nbody\n").0, None);
+        assert_eq!(split_text("---\ntype: decision\n----\nbody\n").0, None);
     }
 
     #[test]
     fn bom_does_not_hide_frontmatter() {
-        assert!(front_and_body("\u{feff}---\ntype: decision\n---\nx\n")
+        assert!(split_text("\u{feff}---\ntype: decision\n---\nx\n")
             .0
             .is_some());
     }

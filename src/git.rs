@@ -371,6 +371,18 @@ impl Repo {
         self.run(&["rev-parse", "HEAD"])
     }
 
+    /// When the commit that last changed `path` was made, as git gives it (`%cI`); `None` when
+    /// no commit has.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when git cannot read the history.
+    pub fn changed_at(&self, path: &str) -> Result<Option<String>> {
+        let answer = self.run(&["log", "-1", "--format=%cI", "--", path])?;
+        let answer = answer.trim();
+        Ok((!answer.is_empty()).then(|| answer.to_owned()))
+    }
+
     /// Every uncommitted change, as `git status --porcelain` names it, each file git does not
     /// track included. Empty when the working tree and index match `HEAD`.
     ///

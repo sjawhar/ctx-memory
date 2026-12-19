@@ -105,20 +105,47 @@ fn meeting(status: &str, date: Option<&str>, cites: &str) -> String {
     )
 }
 
-/// The stand-in context source. It answers each subject it is sent that `states` knows, a key or
-/// the key's page under [`TRACKER`], with that key's item, `ref` the key, its status, and its page
-/// as its one link, and nothing for any other subject, as the production program answers no item
-/// for a key it cannot find.
-fn stub(states: &[(&str, &str)]) -> String {
-    let states: serde_json::Map<String, Value> = states
-        .iter()
-        .map(|(key, status)| ((*key).to_owned(), json!(status)))
-        .collect();
+/// The stand-in context source's program, for jq: it answers each subject it is sent that
+/// `$states` knows, by the item's `ref`, with that item, and nothing for any other subject, as the
+/// production program answers no item for a target it cannot find. A key, or the key's page under
+/// [`TRACKER`] with or without a fragment, is the key's own item, whose one link is that page. An
+/// ask, as the pointer `tracker://<key>/ask/<id>` or as its page `<TRACKER><key>/asks/<id>`, is
+/// the ask's item, `ref` the pointer, whose links are its page and its key's page, as the
+/// production program gives an ask. Each item's `updated_at` is `$updated`'s for its `ref`, or
+/// the moment the program runs.
+const STUB_PROGRAM: &str = r##"
+def ref_of:
+  sub("#.*$"; "")
+  | if startswith($tracker) then .[($tracker | length):]
+      | if test("^[A-Z]+-[0-9]+/asks/") then
+          (capture("^(?<key>[A-Z]+-[0-9]+)/asks/(?<id>.+)$") | "tracker://\(.key)/ask/\(.id)")
+        else . end
+    else . end;
+def links_of:
+  if startswith("tracker://") then
+    (capture("^tracker://(?<key>[^/]+)/ask/(?<id>.+)$") | [$tracker + .key + "/asks/" + .id, $tracker + .key])
+  else [$tracker + .] end;
+{items: ([.subjects[] | ref_of | select($states[.] != null)
+  | {ref: ., title: ("The work " + . + " tracks"), status: $states[.],
+     updated_at: ($updated[.] // (now | todate)), links: links_of}] | unique_by(.ref))}
+"##;
+
+/// The stand-in context source's script: [`STUB_PROGRAM`] in `program`, run with each item's
+/// status by `ref` in `states` and its `updated_at`, where `updated` gives one.
+fn stub(program: &Path, states: &[(&str, &str)], updated: &[(&str, &str)]) -> String {
+    let map = |pairs: &[(&str, &str)]| {
+        Value::Object(
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), json!(value)))
+                .collect(),
+        )
+    };
     format!(
-        "#!/bin/sh\nexec jq -c --argjson states '{}' '{{items: ([.subjects[] | sub(\"^{TRACKER}\"; \"\") \
-         | select($states[.] != null) | {{ref: ., title: (\"The work \" + . + \" tracks\"), \
-         status: $states[.], links: [\"{TRACKER}\" + .]}}] | unique_by(.ref))}}'\n",
-        Value::Object(states)
+        "#!/bin/sh\nexec jq -c --arg tracker '{TRACKER}' --argjson states '{}' --argjson updated '{}' -f '{}'\n",
+        map(states),
+        map(updated),
+        program.display()
     )
 }
 
@@ -131,6 +158,9 @@ struct Extras<'a> {
     stored: Vec<Value>,
     /// Whether the ingest marker names [`MARKER_WINDOW`].
     marker: bool,
+    /// The `updated_at` the context source gives an item, by its `ref`; the moment it runs for
+    /// any other.
+    updated: &'a [(&'a str, &'a str)],
 }
 
 /// A served fixture tree. The server is dropped before the tree is removed.
@@ -216,12 +246,16 @@ fn fixture(
         .context("the fixture has a root")?
         .to_path_buf();
     let program = root.join("context-stub");
-    write_executable(&program, &stub(states))?;
+    let jq_program = root.join("context-stub.jq");
+    std::fs::write(&jq_program, STUB_PROGRAM)?;
+    write_executable(&program, &stub(&jq_program, states, extras.updated))?;
     let mut config = std::fs::read_to_string(tree.join("ctx.toml"))?;
+    // The key pattern takes an ask's pointer whole before a bare key, as a tree whose tracker
+    // names asks by `<scheme>://<key>/ask/<id>` sets it, since a link prefix is a web address.
     write!(
         config,
         "\n[context_source]\ncommand = ['{}']\ncallers = ['ada@example.org']\n\
-         key_pattern = '\\bACME-[0-9]+\\b'\nlink_prefixes = ['{TRACKER}']\n",
+         key_pattern = 'tracker://ACME-[0-9]+/ask/[0-9a-f-]+|\\bACME-[0-9]+\\b'\nlink_prefixes = ['{TRACKER}']\n",
         program.display()
     )?;
     if let Some(settle) = settle {
@@ -331,6 +365,7 @@ fn meeting_fixture(
             extract,
             stored: meeting_store(),
             marker: true,
+            ..Extras::default()
         },
     )
 }

@@ -72,7 +72,9 @@ fn prepare_window(
         seconds: seconds(&config, limits),
         config,
         subjects,
+        subjects_dropped: 0,
         schemes,
+        history: None,
     }))
 }
 
@@ -123,16 +125,8 @@ fn prepare_record(
     cited.document(&mut found, document);
     // The threads this record cites, from its own citations alone, as the citation index finds
     // them: no other record is read.
-    let mut keys = std::collections::BTreeSet::new();
-    for pointer in cited_pointers(document, &cited.schemes) {
-        keys.insert(thread::key_in_configured(
-            &cited.store,
-            &cited.schemes,
-            &pointer,
-        )?);
-    }
-    for key in &keys {
-        cited.thread(&mut found, key)?;
+    for key in thread::cited_keys(document, &cited.schemes, &cited.store)? {
+        cited.thread(&mut found, &key)?;
     }
     Ok(Some(cited.prepared(Scope::Record(path), found, limits)))
 }
@@ -149,15 +143,9 @@ fn prepare_tracked(
     path: &str,
     limits: Limits,
 ) -> Result<Option<Prepared>> {
-    let Some(config) = context.config.context_source.clone() else {
+    let Some((config, pattern)) = source(context)? else {
         return Ok(None);
     };
-    let pattern = config
-        .key_pattern
-        .as_deref()
-        .map(Regex::new)
-        .transpose()
-        .context("key_pattern")?;
     let document = context
         .tree
         .record(path)
@@ -177,14 +165,40 @@ fn prepare_tracked(
     for text in texts {
         found.scan(text, pattern.as_ref(), &config.link_prefixes);
     }
-    found.subjects.truncate(limits.max_subjects);
+    let (subjects, subjects_dropped) = found.kept(limits.max_subjects);
     Ok(Some(Prepared {
         window: Scope::Tracked(path).label(),
         seconds: seconds(&config, limits),
-        subjects: found.subjects,
+        subjects,
+        subjects_dropped,
         schemes: crate::source::configured_schemes(&context.config.sources)?,
         config,
+        history: Some(super::History {
+            root: context.tree.root.clone(),
+            path: document.rel.to_string_lossy().into_owned(),
+        }),
     }))
+}
+
+/// The tree's context source and its compiled key pattern; `None` when it names none.
+fn source(
+    context: &crate::context::Context,
+) -> Result<Option<(ContextSourceConfig, Option<Regex>)>> {
+    let Some(config) = context.config.context_source.clone() else {
+        return Ok(None);
+    };
+    let pattern = compiled(&config)?;
+    Ok(Some((config, pattern)))
+}
+
+/// The source's key pattern, compiled.
+fn compiled(config: &ContextSourceConfig) -> Result<Option<Regex>> {
+    config
+        .key_pattern
+        .as_deref()
+        .map(Regex::new)
+        .transpose()
+        .context("key_pattern")
 }
 
 /// Every string in `value`, in order.
@@ -215,15 +229,9 @@ struct Cited {
 
 impl Cited {
     fn load(context: &crate::context::Context) -> Result<Option<Self>> {
-        let Some(config) = context.config.context_source.clone() else {
+        let Some((config, pattern)) = source(context)? else {
             return Ok(None);
         };
-        let pattern = config
-            .key_pattern
-            .as_deref()
-            .map(Regex::new)
-            .transpose()
-            .context("key_pattern")?;
         let schemes = crate::source::configured_schemes(&context.config.sources)?;
         let store = Store::load(context.data()?, context.state()?)?;
         let eligibility = Eligibility::configured(&context.config)?;
@@ -266,14 +274,16 @@ impl Cited {
         }
     }
 
-    fn prepared(self, scope: Scope<&str>, mut found: Found, limits: Limits) -> Prepared {
-        found.subjects.truncate(limits.max_subjects);
+    fn prepared(self, scope: Scope<&str>, found: Found, limits: Limits) -> Prepared {
+        let (subjects, subjects_dropped) = found.kept(limits.max_subjects);
         Prepared {
             window: scope.label(),
             seconds: seconds(&self.config, limits),
             config: self.config,
-            subjects: found.subjects,
+            subjects,
+            subjects_dropped,
             schemes: self.schemes,
+            history: None,
         }
     }
 }
@@ -324,12 +334,7 @@ pub fn subjects(
     tree: &Tree,
     listed: &[String],
 ) -> Result<Vec<String>> {
-    let pattern = config
-        .key_pattern
-        .as_deref()
-        .map(Regex::new)
-        .transpose()
-        .context("key_pattern")?;
+    let pattern = compiled(config)?;
     let records = window.records()?;
     let standing = windows::standing(&records);
     let mut found = Found::default();
@@ -363,44 +368,80 @@ struct Found {
     subjects: Vec<String>,
     seen: HashSet<String>,
     bytes: usize,
+    /// Subjects left out past the cap of subjects or of bytes, each counted once.
+    dropped: usize,
 }
 
 impl Found {
+    /// Takes the subjects of `text`: each word under a link prefix, then each match of the key
+    /// pattern that does not sit inside such a word, since the word names its item, as an ask's
+    /// page names the ask and not its issue.
     fn scan(&mut self, text: &str, pattern: Option<&Regex>, prefixes: &[String]) {
+        let mut links: Vec<std::ops::Range<usize>> = Vec::new();
         if !prefixes.is_empty() {
-            for word in text.split(|c: char| {
+            let is_break = |c: char| {
                 c.is_whitespace()
                     || matches!(c, '<' | '>' | '|' | '(' | ')' | '[' | ']' | '"' | '\'')
-            }) {
-                let word = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            };
+            let mut start = 0;
+            for (index, c) in text
+                .char_indices()
+                .chain(std::iter::once((text.len(), ' ')))
+            {
+                if !is_break(c) {
+                    continue;
+                }
+                let word = text
+                    .get(start..index)
+                    .unwrap_or_default()
+                    .trim_end_matches(['.', ',', ';', ':', '!', '?']);
                 if prefixes
                     .iter()
                     .any(|prefix| word.starts_with(prefix.as_str()))
                 {
+                    links.push(start..start + word.len());
                     self.add(word);
                 }
+                start = index + c.len_utf8();
             }
         }
         if let Some(pattern) = pattern {
             for found in pattern.find_iter(text) {
-                self.add(found.as_str());
+                if !links
+                    .iter()
+                    .any(|link| link.start <= found.start() && found.end() <= link.end)
+                {
+                    self.add(found.as_str());
+                }
             }
         }
     }
 
+    /// Keeps `subject` when it is new and within the limits; a new subject past them is counted
+    /// in `dropped`, once.
     fn add(&mut self, subject: &str) {
+        if subject.is_empty() || self.seen.contains(subject) {
+            return;
+        }
+        self.seen.insert(subject.to_owned());
         if self.subjects.len() >= MAX_SUBJECTS
-            || subject.is_empty()
             || subject.chars().count() > FIELD_CHARS.max(LINK_CHARS)
             || subject.chars().any(char::is_control)
             || self.bytes.saturating_add(subject.len()) > SUBJECT_BYTES
         {
+            self.dropped += 1;
             return;
         }
-        if self.seen.insert(subject.to_owned()) {
-            self.bytes += subject.len();
-            self.subjects.push(subject.to_owned());
-        }
+        self.bytes += subject.len();
+        self.subjects.push(subject.to_owned());
+    }
+
+    /// The subjects kept, at most `limit` of them, and how many were left out, those past the
+    /// limit among them.
+    fn kept(mut self, limit: usize) -> (Vec<String>, usize) {
+        let past = self.subjects.len().saturating_sub(limit);
+        self.subjects.truncate(limit);
+        (self.subjects, self.dropped + past)
     }
 }
 
@@ -462,6 +503,45 @@ mod tests {
         let bytes: usize = subjects.iter().map(String::len).sum();
         assert!(bytes <= SUBJECT_BYTES, "{bytes} bytes");
         assert!(subjects.len() < MAX_SUBJECTS);
+        Ok(())
+    }
+
+    /// A key inside an address taken as a subject is no subject of its own: the address names the
+    /// item, such as an ask on an issue, which the bare key would name in its place. A key inside
+    /// an address under no prefix, and a key on its own, still are.
+    #[test]
+    fn a_key_inside_a_link_subject_is_no_subject_of_its_own() -> Result<()> {
+        let config = config(
+            Some(r"\b[A-Z][A-Z0-9]+-[0-9]+\b"),
+            &["https://tracker.example/"],
+        );
+        let subjects = scanned(
+            &config,
+            &["Asked at https://tracker.example/issues/OPS-4/asks/1, \
+               https://elsewhere.example/OPS-77 and OPS-5."],
+        )?;
+        assert_eq!(
+            subjects,
+            [
+                "https://tracker.example/issues/OPS-4/asks/1",
+                "OPS-77",
+                "OPS-5"
+            ]
+        );
+        Ok(())
+    }
+
+    /// Each subject left out, past the cap of subjects or of bytes, is counted, so a reader that
+    /// must see every subject knows when it did not; a subject seen twice is not.
+    #[test]
+    fn subjects_left_out_are_counted() -> Result<()> {
+        let config = config(Some(r"K-[0-9]+"), &[]);
+        let pattern = config.key_pattern.as_deref().map(Regex::new).transpose()?;
+        let mut found = Found::default();
+        let text: Vec<String> = (0..100).map(|n| format!("K-{n}")).collect();
+        found.scan(&text.join(" K-0 "), pattern.as_ref(), &config.link_prefixes);
+        assert_eq!(found.subjects.len(), MAX_SUBJECTS);
+        assert_eq!(found.dropped, 100 - MAX_SUBJECTS);
         Ok(())
     }
 
