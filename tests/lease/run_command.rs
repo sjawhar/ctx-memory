@@ -172,6 +172,55 @@ fn kill_group(pid: &str) {
         .status();
 }
 
+/// Makes this process the reaper of every process orphaned below it, so a descendant whose parent
+/// has gone becomes this process's child, and its wait status says how it ended.
+fn reap_orphans() -> Result<()> {
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("making the test process a subreaper");
+    }
+    Ok(())
+}
+
+/// How this process's child `pid` ended, reaping it: `signal N`, `exit N`, `running`, or
+/// `reaped elsewhere` when it is not, or is no longer, this process's to reap.
+fn reap(pid: &str) -> Result<String> {
+    let pid: libc::pid_t = pid
+        .parse()
+        .with_context(|| format!("reading pid {pid:?}"))?;
+    let mut status = 0;
+    let reaped = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
+    if reaped < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ECHILD) {
+            return Ok("reaped elsewhere".to_owned());
+        }
+        return Err(error).with_context(|| format!("reaping {pid}"));
+    }
+    Ok(match reaped {
+        0 => "running".to_owned(),
+        _ if libc::WIFSIGNALED(status) => format!("signal {}", libc::WTERMSIG(status)),
+        _ => format!("exit {}", libc::WEXITSTATUS(status)),
+    })
+}
+
+/// The program [`lease_loss_force_kills_a_term_ignoring_program_and_its_descendant`] runs in
+/// `dir`. It writes `term` on SIGTERM and runs on, and starts a descendant in its process group
+/// that ignores SIGTERM and appends to `activity` 20 times a second. It then ignores every other
+/// signal that ends a process by default, so only SIGKILL can end it. The descendant starts from
+/// a subshell that exits at once, so the process `test`, which reaps orphans, is its parent and
+/// the only one that can read its wait status: a shell that waited for it could reap it first.
+/// Both loops end once `test` is gone, so a test that fails early leaves nothing running.
+fn force_kill_program(dir: &Path, test: u32) -> Vec<std::ffi::OsString> {
+    let descendant = format!(
+        "trap \"\" TERM; echo $$ > descendant; while kill -0 {test} 2>/dev/null; do echo alive >> activity; sleep 0.05; done"
+    );
+    let script = format!(
+        "cd '{}' && trap 'echo term > term' TERM; (sh -c '{descendant}' &); trap '' 1 2 3 4 5 6 7 8 10 11 12 13 14 16 24 25 26 27 29 30 31; echo $$ > pid; while kill -0 {test} 2>/dev/null; do sleep 0.1; done",
+        dir.display()
+    );
+    ["sh", "-c", script.as_str()].map(Into::into).to_vec()
+}
+
 /// Waits for `child` to exit, for at most `seconds`. One that does not is killed, with the
 /// program whose pid it wrote to `dir/pid` and that program's process group, since the program
 /// holds the streams `child` was started with open.
@@ -712,10 +761,11 @@ fn slow_ownership_reads_do_not_postpone_the_local_stop_deadline() -> Result<()> 
 /// ([`a_taken_over_lease_kills_the_program_before_its_term_trap_writes`]). Whether the run killed
 /// both processes is read from the kernel the moment it returns: each must be gone, a zombie, or
 /// have SIGKILL pending. The test then waits for both to exit, since a loaded machine can be slow
-/// to run a killed process, and checks that the descendant's work has stopped.
+/// to run a killed process, and checks that the descendant's work has stopped. The program ignores
+/// every signal but SIGKILL that would end it, so the run ends only if SIGKILL reached it; this
+/// process reaps the descendant, whose wait status must name SIGKILL.
 #[test]
 fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result<()> {
-    use std::ffi::OsString;
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::{mpsc, Arc};
 
@@ -731,19 +781,8 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
     let skewed = Arc::clone(&skew);
     let clock =
         Clock::from_fn(move || Utc::now() + Duration::seconds(skewed.load(Ordering::SeqCst)));
-    // Both loops end once this test's process is gone, so a test that fails early leaves nothing
-    // running.
-    let test_process = std::process::id();
-    let program: Vec<OsString> = [
-        "sh".to_owned(),
-        "-c".to_owned(),
-        format!(
-            "cd '{}' && trap 'echo term > term' TERM; sh -c 'trap \"\" TERM; echo $$ > descendant; while kill -0 {test_process} 2>/dev/null; do echo alive >> activity; sleep 0.05; done' & echo $$ > pid; while kill -0 {test_process} 2>/dev/null; do wait; sleep 0.1; done",
-            dir.display()
-        ),
-    ]
-    .map(OsString::from)
-    .to_vec();
+    reap_orphans()?;
+    let program = force_kill_program(&dir, std::process::id());
     let (send, receive) = mpsc::channel();
     let supervisor = std::thread::spawn(move || {
         let ended = run_with(Some(BUCKET), "ingest", 3, &program, &clock);
@@ -776,7 +815,7 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
     let started = Instant::now();
     skew.store(117, Ordering::SeqCst);
     let ended = receive.recv_timeout(if terminated.is_ok() {
-        Wait::from_secs(32)
+        Wait::from_secs(60)
     } else {
         Wait::ZERO
     });
@@ -801,6 +840,7 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
     let written = file_size(&activity)?;
     std::thread::sleep(Wait::from_millis(200));
     let written_later = file_size(&activity)?;
+    let descendant_end = reap(&descendant)?;
     if exited.is_err() {
         kill_group(&pid);
     }
@@ -808,14 +848,19 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
     remove(&dir)?;
     assert_eq!(ended, Ok(Ok(1)), "the run did not end as a lost lease");
     assert!(
-        elapsed < Wait::from_secs(32),
-        "the program outlived its shutdown grace: {elapsed:?}"
+        elapsed < Wait::from_secs(15),
+        "the program had the whole shutdown grace instead of being killed before takeover: {elapsed:?}"
     );
     assert!(
         parent_killed && descendant_killed,
         "the run returned before it killed the program and its descendant: parent {parent_killed}, descendant {descendant_killed}"
     );
     assert!(!parent_running && !descendant_running, "forced shutdown left processes running: parent {parent_running}, descendant {descendant_running}");
+    assert_eq!(
+        descendant_end,
+        format!("signal {}", libc::SIGKILL),
+        "the descendant was not ended by SIGKILL"
+    );
     assert_eq!(
         written, written_later,
         "the descendant kept working after forced shutdown"
