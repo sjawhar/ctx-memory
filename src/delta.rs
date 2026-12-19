@@ -893,7 +893,7 @@ fn open_flags(
 }
 
 fn cited(document: &Doc, schemes: &Schemes) -> Cited {
-    let pointers = cited_pointers(document, schemes);
+    let pointers = cited_pointers(&document.raw, schemes);
     Cited {
         rel: document.rel.to_string_lossy().into_owned(),
         pointers,
@@ -902,9 +902,10 @@ fn cited(document: &Doc, schemes: &Schemes) -> Cited {
     }
 }
 
-pub(crate) fn cited_pointers(document: &Doc, schemes: &Schemes) -> BTreeSet<String> {
+/// Every pointer `text` names, by a scheme of `schemes`, with the thread of each that names one.
+pub(crate) fn cited_pointers(text: &str, schemes: &Schemes) -> BTreeSet<String> {
     schemes
-        .find_all(&document.raw)
+        .find_all(text)
         .into_iter()
         .flat_map(|found| {
             let mut pointers = vec![found.pointer.to_string()];

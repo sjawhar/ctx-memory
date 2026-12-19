@@ -223,7 +223,7 @@ fn a_session_the_header_cannot_carry_is_not_sent_and_the_caller_is_told() -> Res
 
 /// The protocol version this release's client speaks, pinned as the wire carries it, so a
 /// release that changes it changes these tests too.
-const PROTOCOL: &str = "5";
+const PROTOCOL: &str = "6";
 
 /// Every request names the protocol version the client speaks in `X-Ctx-Protocol`, so a server
 /// can refuse a route whose meaning changed since that version rather than misread it: a read, a
@@ -322,7 +322,7 @@ fn ctx_protocol_reports_the_client_s_and_the_server_s_versions() -> Result<()> {
             .with_context(|| format!("{what}: decoding {}", client.stdout))?;
         assert_eq!(
             envelope.get("data"),
-            Some(&json!({ "client": 5, "server": server })),
+            Some(&json!({ "client": 6, "server": server })),
             "{what}: {}",
             client.stdout
         );
@@ -404,7 +404,7 @@ fn ctx_protocol_asks_the_protocol_route_first_and_healthz_only_after_a_bare_404(
             .with_context(|| format!("{what}: decoding {}", client.stdout))?;
         assert_eq!(
             envelope.get("data"),
-            Some(&json!({ "client": 5, "server": server })),
+            Some(&json!({ "client": 6, "server": server })),
             "{what}: {}",
             client.stdout
         );
@@ -2447,6 +2447,68 @@ fn a_protocol_3_server_is_sent_no_open_kind() -> Result<()> {
     assert_eq!(plain.exit_code, 0, "{}{}", plain.stdout, plain.stderr);
     assert_eq!(plain.stdout, "answered\n");
     assert_eq!(plain_hits, (1, 1));
+    Ok(())
+}
+
+/// `ctx thread --unit` is protocol 6's: the client asks the server's protocol first and sends
+/// nothing to a server of protocol 5, such as a v0.4.23 server, which would refuse `--unit` as an
+/// argument it does not know; it exits 1 and says the server is too old for `thread --unit`. A
+/// plain `ctx thread` still goes to that server, and asks no protocol first.
+#[test]
+fn a_protocol_5_server_is_sent_no_thread_unit() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "5")], "{}")?;
+    server.json("/v1/command", 200, &answered())?;
+    let origin = server.url("");
+    let unit = run_client(
+        &["thread", "--unit", "slack:C1/1.2"],
+        None,
+        &[("CTX_SERVER", &origin)],
+    )?;
+    let unit_hits = (server.hits("/v1/protocol")?, server.hits("/v1/command")?);
+    let plain = run_client(
+        &["thread", "slack:C1/1.2"],
+        None,
+        &[("CTX_SERVER", &origin)],
+    )?;
+    let plain_hits = (server.hits("/v1/protocol")?, server.hits("/v1/command")?);
+
+    assert_eq!(unit.exit_code, 1, "{}{}", unit.stdout, unit.stderr);
+    assert!(
+        format!("{}{}", unit.stdout, unit.stderr).contains("server too old for thread --unit"),
+        "{}{}",
+        unit.stdout,
+        unit.stderr
+    );
+    assert_eq!(unit_hits, (1, 0));
+    assert_eq!(plain.exit_code, 0, "{}{}", plain.stdout, plain.stderr);
+    assert_eq!(plain.stdout, "answered\n");
+    assert_eq!(plain_hits, (1, 1));
+    Ok(())
+}
+
+/// A remote `thread --unit` prints both join 3 lines the server's run printed, on standard
+/// error, as they came: the zone the table does not hold and the table zone that matched no
+/// event. Control: a client that drops the server's standard error fails, which the test that a
+/// server's output loses its control characters does not catch, since an empty error has none.
+#[test]
+fn a_remote_thread_unit_passes_on_its_join_three_lines() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "6")], "{}")?;
+    let lines = "ctx thread: drive:1a join 3: zone IST not in NOTES_ZONES\nctx thread: drive:1b join 3: no event for zone CST\n";
+    server.json(
+        "/v1/command",
+        200,
+        &json!({ "stdout": "{}\n", "stderr": lines, "exit_code": 0 }).to_string(),
+    )?;
+    let origin = server.url("");
+    let run = run_client(
+        &["thread", "--unit", "drive:1a"],
+        None,
+        &[("CTX_SERVER", &origin)],
+    )?;
+    assert_eq!(run.exit_code, 0, "{}{}", run.stdout, run.stderr);
+    assert!(run.stderr.contains(lines), "{}", run.stderr);
     Ok(())
 }
 
