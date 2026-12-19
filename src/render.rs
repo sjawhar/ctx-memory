@@ -61,8 +61,8 @@ mod tests {
         }
     }
 
-    /// A window's `rendered.md` names each agent's and bot's message with its author's kind,
-    /// and a person's as it always has.
+    /// A window's `rendered.md` writes each author's kind in the slot after the time, a
+    /// person's `(person)` too.
     #[test]
     fn a_window_names_each_bot_and_agent_author_with_its_kind() -> Result<()> {
         let config: TreeConfig = toml::from_str(concat!(
@@ -108,10 +108,10 @@ mod tests {
         assert_eq!(
             authors,
             [
-                "[1970-01-01T00:00:00+00:00] example-reports (bot) [top-level]",
-                "[1970-01-01T00:00:00+00:00] Grace Hopper [top-level]",
-                "[1970-01-01T00:00:00+00:00] example-implementer[bot] (bot) [top-level]",
-                "[1970-01-01T00:00:00+00:00] ci-agent (agent) [top-level]",
+                "[1970-01-01T00:00:00+00:00] (bot) example-reports [top-level]",
+                "[1970-01-01T00:00:00+00:00] (person) Grace Hopper [top-level]",
+                "[1970-01-01T00:00:00+00:00] (bot) example-implementer[bot] [top-level]",
+                "[1970-01-01T00:00:00+00:00] (agent) ci-agent [top-level]",
             ],
             "{rendered}"
         );

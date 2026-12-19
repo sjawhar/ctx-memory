@@ -19,7 +19,7 @@ use crate::exclude::Exclusion;
 use crate::index;
 use crate::output;
 use crate::pointer::Schemes;
-use crate::record::Record;
+use crate::record::{Byline, Record};
 use crate::schema::{OPEN_KINDS, OPEN_STATES};
 use crate::source::slack::Mentions;
 use crate::source::{self, MAX_POINTER_BYTES};
@@ -69,6 +69,13 @@ pub struct Match {
     pub how: String,
 }
 
+/// Whether JSON leaves `author_kind` out: for anyone but an agent or a bot, so an entry without
+/// it is neither.
+#[allow(clippy::ref_option, clippy::trivially_copy_pass_by_ref)] // serde passes a reference.
+const fn unnamed(author_kind: &Option<AuthorKind>) -> bool {
+    !matches!(author_kind, Some(AuthorKind::Agent | AuthorKind::Bot))
+}
+
 /// A new non-context source record and its tree matches.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -77,11 +84,10 @@ pub struct NewMessage {
     pub label: Option<String>,
     pub ts: DateTime<Utc>,
     pub author: Option<String>,
-    /// The kind ctx marks after the author ([`AuthorKind::marked`]): always an agent's or a
-    /// bot's, and a person's or an unknown author's only when the author text ends in a sign.
-    /// An answer names it ([`Delta::serve`]), and so does a window's `delta.md`; its
-    /// `delta.json` never holds it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Who wrote it, once an answer has served it ([`Delta::serve`]): the kind the text writes
+    /// in its [`Byline`]. JSON names it only for an agent or a bot, and a window's `delta.json`
+    /// never holds it.
+    #[serde(default, skip_serializing_if = "unnamed")]
     pub author_kind: Option<AuthorKind>,
     pub is_reply: bool,
     pub thread: Option<String>,
@@ -97,7 +103,7 @@ pub struct ReplyRef {
     pub ts: DateTime<Utc>,
     pub author: Option<String>,
     /// As [`NewMessage::author_kind`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "unnamed")]
     pub author_kind: Option<AuthorKind>,
     pub how: String,
     pub excerpt: String,
@@ -441,10 +447,10 @@ impl Delta {
     /// message's mentions read with the names the store holds, even in a window fetched before
     /// mentions were named. The excerpt is cut from the stored version the window's delta was
     /// written from; a message the store holds in no such version keeps the excerpt the delta
-    /// wrote. Each of the `oldest` first new messages is marked with its author's kind as
+    /// wrote. Each of the `oldest` first new messages is given its author's kind as
     /// `eligibility` tells it from the message the store holds, read once for each; with no
     /// store, which only a tree whose sources tell no author loads none of, every author is
-    /// unknown, as the store would say, so a mark never hangs on whether the store was loaded.
+    /// unknown, as the store would say, so a kind never hangs on whether the store was loaded.
     ///
     /// # Errors
     ///
@@ -471,25 +477,20 @@ impl Delta {
         })
     }
 
-    /// Marks each of the `oldest` first new messages with the kind ctx marks after its author
-    /// ([`AuthorKind::marked`]); a reply of an open item takes the mark of the new message it is.
     fn mark_authors(
         &mut self,
         oldest: usize,
         mut kind_of: impl FnMut(&str) -> Result<AuthorKind>,
     ) -> Result<()> {
+        let mut kinds = BTreeMap::new();
         for message in self.new_messages.iter_mut().take(oldest) {
-            message.author_kind = kind_of(&message.pointer)?.marked(message.author.as_deref());
+            let kind = kind_of(&message.pointer)?;
+            message.author_kind = Some(kind);
+            kinds.insert(message.pointer.as_str(), kind);
         }
-        let marked: BTreeMap<&str, AuthorKind> = self
-            .new_messages
-            .iter()
-            .take(oldest)
-            .filter_map(|message| Some((message.pointer.as_str(), message.author_kind?)))
-            .collect();
         for flag in &mut self.unreviewed {
             for reply in &mut flag.replies {
-                reply.author_kind = marked.get(reply.pointer.as_str()).copied();
+                reply.author_kind = kinds.get(reply.pointer.as_str()).copied();
             }
         }
         Ok(())
@@ -532,8 +533,9 @@ fn stored_author(store: &Store, eligibility: &Eligibility, pointer: &str) -> Res
 }
 
 /// The store an answer that hands stored messages to an agent reads, loaded only where it is
-/// needed: where a source can tell who wrote a message, whose kind and Slack mentions it serves
-/// ([`Delta::serve`]), and where the answer shows threads. A tree that needs it for neither
+/// needed: where the answer gives the authors it lists their kinds by `marks`, the rule, and a
+/// source can tell who wrote a message, whose kind and Slack mentions it serves
+/// ([`Delta::serve`]); and where the answer shows threads. An answer that needs it for neither
 /// builds no store.
 ///
 /// # Errors
@@ -542,10 +544,10 @@ fn stored_author(store: &Store, eligibility: &Eligibility, pointer: &str) -> Res
 /// loaded.
 pub fn answer_store(
     context: &Context,
-    eligibility: &Eligibility,
+    marks: Option<&Eligibility>,
     threads: bool,
 ) -> Result<Option<Store>> {
-    if eligibility.tells_authors() || threads {
+    if marks.is_some_and(Eligibility::tells_authors) || threads {
         Store::load(context.data()?, context.state()?).map(Some)
     } else {
         Ok(None)
@@ -618,7 +620,7 @@ pub struct Staleness {
     pub ts: DateTime<Utc>,
     pub author: Option<String>,
     /// As [`NewMessage::author_kind`] ([`mark_stale`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "unnamed")]
     pub author_kind: Option<AuthorKind>,
     pub how: String,
     pub same_day: bool,
@@ -1086,8 +1088,8 @@ fn state_changes(
 }
 
 /// Writes a snapshot and delta artifacts atomically into `window`: `delta.json` as `delta`
-/// holds it, and `delta.md` with each new message marked with its author's kind as
-/// `eligibility` tells it from `records`, the window's own records, as an answer marks it.
+/// holds it, and `delta.md` with each author's kind in its slot as `eligibility` tells it from
+/// `records`, the window's own records, as an answer gives it.
 ///
 /// # Errors
 ///
@@ -1187,10 +1189,12 @@ fn render_unreviewed(lines: &mut Vec<String>, flags: &[OpenFlag]) {
             } else {
                 ""
             };
-            let author = reply.author.as_deref().unwrap_or("unknown");
-            let sign = reply.author_kind.map_or("", AuthorKind::sign);
+            let byline = Byline(
+                reply.author_kind.unwrap_or(AuthorKind::Unknown),
+                reply.author.as_deref(),
+            );
             lines.push(format!(
-                "  - {} {author}{sign} ({}) `{}`{marker}: {}",
+                "  - {} {byline} ({}) `{}`{marker}: {}",
                 reply.ts, reply.how, reply.pointer, reply.excerpt
             ));
         }
@@ -1264,10 +1268,12 @@ fn render_messages(lines: &mut Vec<String>, messages: &[NewMessage]) {
                 .join(", ")
         };
         let label = message.label.as_deref().unwrap_or("unlabeled");
-        let author = message.author.as_deref().unwrap_or("unknown");
-        let sign = message.author_kind.map_or("", AuthorKind::sign);
+        let byline = Byline(
+            message.author_kind.unwrap_or(AuthorKind::Unknown),
+            message.author.as_deref(),
+        );
         lines.push(format!(
-            "- {label} {} {author}{sign} {kind} → {targets}",
+            "- {label} {} {byline} {kind} → {targets}",
             message.ts
         ));
         lines.push(format!("  `{}` {}", message.pointer, message.excerpt));
@@ -1728,30 +1734,27 @@ pub fn staleness(
     Ok(stale)
 }
 
-/// Marks each of `stale`'s replies with the kind ctx marks after its author
-/// ([`AuthorKind::marked`]), as `eligibility` tells it from the message `store` holds, read once
-/// for each pointer; with no store every author is unknown, as in [`Delta::serve`].
+/// Gives each of `stale`'s replies its author's kind, as `eligibility` tells it from the message
+/// `store` holds, read once for each pointer.
 ///
 /// # Errors
 ///
 /// Returns an error when the store cannot be read.
 pub fn mark_stale(
     stale: &mut BTreeMap<String, Vec<Staleness>>,
-    store: Option<&Store>,
+    store: &Store,
     eligibility: &Eligibility,
 ) -> Result<()> {
     let mut kinds: BTreeMap<String, AuthorKind> = BTreeMap::new();
     for reply in stale.values_mut().flatten() {
-        let kind = match (kinds.get(&reply.pointer), store) {
-            (Some(kind), _) => *kind,
-            (None, None) => AuthorKind::Unknown,
-            (None, Some(store)) => {
-                let kind = stored_author(store, eligibility, &reply.pointer)?;
-                kinds.insert(reply.pointer.clone(), kind);
-                kind
-            }
+        let kind = if let Some(kind) = kinds.get(&reply.pointer) {
+            *kind
+        } else {
+            let kind = stored_author(store, eligibility, &reply.pointer)?;
+            kinds.insert(reply.pointer.clone(), kind);
+            kind
         };
-        reply.author_kind = kind.marked(reply.author.as_deref());
+        reply.author_kind = Some(kind);
     }
     Ok(())
 }

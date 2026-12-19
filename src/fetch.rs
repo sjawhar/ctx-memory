@@ -133,13 +133,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
         owners: delta::Owners::discover(&context.tree, &context.config.sources),
     };
 
-    let Collected {
-        records,
-        sources,
-        warnings,
-        errored,
-    } = collected;
-    let exit_status = if errored.is_empty() {
+    let exit_status = if collected.errored.is_empty() {
         Status::Ok
     } else {
         Status::Error
@@ -149,14 +143,14 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
         window: staged.id.to_string(),
         generated_at,
         window_end: options.window_end,
-        sources,
-        warnings,
+        sources: collected.sources,
+        warnings: collected.warnings,
         exit_status,
         replay_of: None,
         replay_cohort: None,
     };
     let publishing = Instant::now();
-    let (published, mut parts) = writer.publish(staged, &records, manifest)?;
+    let (published, mut parts) = writer.publish(staged, &collected.records, manifest)?;
     let cursors_started = Instant::now();
     // The streams that stored their messages move their own cursors; a failed stream holds only
     // its own, so the next fetch re-reads only what this one did not store.
@@ -176,7 +170,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     parts.report(indexed, sourced, published_in, started);
     Ok(FetchOutcome {
         published,
-        errored,
+        errored: collected.errored,
         cursors,
     })
 }

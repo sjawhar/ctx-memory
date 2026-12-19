@@ -250,7 +250,7 @@ fn serving<T>(
     let data = context.data()?;
     let exclusion = Exclusion::configured(&context.config)?;
     let eligibility = Eligibility::configured(&context.config)?;
-    let store = delta::answer_store(context, &eligibility, threads)?;
+    let store = delta::answer_store(context, Some(&eligibility), threads)?;
     let served = store
         .as_ref()
         .map(|store| Served::new(store, &context.config.sources))
@@ -492,8 +492,8 @@ fn page_in(
 /// ([`page`]) are left out.
 ///
 /// Each message's excerpt is cut from the text ctx serves for it now, so a Slack message reads
-/// with the people it mentions named by the names the store holds, and each message whose line
-/// ctx marks names its author's kind ([`Delta::serve`]).
+/// with the people it mentions named by the names the store holds, and each message an agent
+/// or a bot wrote names its author's kind ([`Delta::serve`]).
 ///
 /// # Errors
 ///

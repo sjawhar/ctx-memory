@@ -1,6 +1,6 @@
 //! Command-line parsing and dispatch for tree commands.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -1362,14 +1362,14 @@ fn run_delta(
         give_back(lease, run.sink.err);
     }
     let mut shown = delta::read_required(&window, &exclusion, &eligibility)?;
-    let store = delta::answer_store(context, &eligibility, threads)?;
+    let store = delta::answer_store(context, Some(&eligibility), threads)?;
     let served = store
         .as_ref()
         .map(|store| Served::new(store, &context.config.sources))
         .transpose()?;
     // A delta quotes each new message, which a Slack message serves with the people it
-    // mentions named by the names the store holds, whatever the window's file says, and marks
-    // each author ctx marks.
+    // mentions named by the names the store holds, whatever the window's file says, and gives
+    // each its author's kind.
     shown.serve(served.as_ref(), &eligibility, usize::MAX)?;
     // What is printed is also what a server answers with, so it is cut to one answer's size;
     // `omitted_messages` counts what the window's own delta.json lists beyond it.
@@ -1814,6 +1814,7 @@ fn print_replay(payload: &ReplayPayload<'_>, out: &mut dyn Write) -> std::io::Re
 
 fn run_open(run: &mut Run<'_, '_>, filter: &OpenFilter<'_>, threads: bool) -> Result<Outcome> {
     let context = run.context;
+    let mut items = open_items_with_filters(&context.tree, filter, today_utc())?;
     let mut stale = if context.config.sources.is_empty() {
         BTreeMap::new()
     } else {
@@ -1823,15 +1824,16 @@ fn run_open(run: &mut Run<'_, '_>, filter: &OpenFilter<'_>, threads: bool) -> Re
             &Exclusion::configured(&context.config)?,
         )?
     };
-    let eligibility = if stale.is_empty() {
-        Eligibility::off()
-    } else {
-        Eligibility::configured(&context.config)?
-    };
-    let store = delta::answer_store(context, &eligibility, threads)?;
-    delta::mark_stale(&mut stale, store.as_ref(), &eligibility)?;
-    let mut items = open_items_with_filters(&context.tree, filter, today_utc())?;
-    apply_staleness(&mut items, &stale);
+    let shown: BTreeSet<&str> = items.iter().map(|item| item.path.as_str()).collect();
+    stale.retain(|path, _| shown.contains(path.as_str()));
+    let marks = (!stale.is_empty())
+        .then(|| Eligibility::configured(&context.config))
+        .transpose()?;
+    let store = delta::answer_store(context, marks.as_ref(), threads)?;
+    if let (Some(marks), Some(store)) = (&marks, &store) {
+        delta::mark_stale(&mut stale, store, marks)?;
+    }
+    apply_staleness(&mut items, stale);
     if let Some(store) = store.as_ref().filter(|_| threads) {
         let schemes = source::configured_schemes(&context.config.sources)?;
         let citing = Citing::build(&context.tree, &schemes, store)?;

@@ -13,8 +13,8 @@
 //!
 //! Without a `person_login` the rule is off and every message is kept.
 //!
-//! Each verdict also says who wrote the message ([`AuthorKind`]), and readers mark an agent's
-//! or a bot's message by it (`record::render`). Every Slack, GitHub and Gmail scheme tells its
+//! Each verdict also says who wrote the message ([`AuthorKind`]), and readers write it in the
+//! slot before each author (`record::render`). Every Slack, GitHub and Gmail scheme tells its
 //! author one way, whether the rule judges it or not: a Slack message by what Slack says of its
 //! sender, and a GitHub record or GitHub's notification mail by one test of the account.
 
@@ -90,13 +90,18 @@ struct MailRule {
     team_request: Regex,
 }
 
-/// What the rule reads of one record before it judges it: who wrote it, and, where a rule
-/// judges its scheme, that rule with what it reads (GitHub's `raw`, or the mail's
-/// `X-GitHub-Reason`).
-enum Read<'s, 'r> {
-    NotRuled(AuthorKind),
-    Github(&'s People, GithubRaw, AuthorKind),
-    Mail(&'s MailRule, &'r str, AuthorKind),
+/// What the rule reads of one record before it judges it: who wrote it, and the rule that
+/// judges its scheme, if one does.
+struct Read<'s, 'r> {
+    author_kind: AuthorKind,
+    rule: Option<Ruled<'s, 'r>>,
+}
+
+/// The rule that judges a record, with what it reads: GitHub's `raw`, or the mail's
+/// `X-GitHub-Reason`.
+enum Ruled<'s, 'r> {
+    Github(&'s People, GithubRaw),
+    Mail(&'s MailRule, &'r str),
 }
 
 /// A GitHub source's eligibility settings: `person_login`, the person whose work the rule
@@ -282,41 +287,6 @@ impl AuthorKind {
             Self::Unknown => "unknown",
         }
     }
-
-    /// The sign a reader writes after an author's name for this kind.
-    #[must_use]
-    pub const fn sign(self) -> &'static str {
-        match self {
-            Self::Person => " (person)",
-            Self::Agent => " (agent)",
-            Self::Bot => " (bot)",
-            Self::Unknown => " (unknown)",
-        }
-    }
-
-    /// The kind a reader marks after `author`, the author text the source gave: an agent's or
-    /// a bot's always, and a person's or an unknown author's only when `author` itself ends in
-    /// a sign a reader writes (in any case, before any trailing space). A name cannot end a line
-    /// with a sign of its own choosing: the last sign on the line is always the reader's, and a
-    /// person's line without one reads as before.
-    #[must_use]
-    pub fn marked(self, author: Option<&str>) -> Option<Self> {
-        if matches!(self, Self::Agent | Self::Bot) {
-            return Some(self);
-        }
-        let author = author?.trim_end().as_bytes();
-        [Self::Person, Self::Agent, Self::Bot, Self::Unknown]
-            .iter()
-            .any(|kind| {
-                let sign = kind.sign().as_bytes();
-                author
-                    .len()
-                    .checked_sub(sign.len())
-                    .and_then(|start| author.get(start..))
-                    .is_some_and(|tail| tail.eq_ignore_ascii_case(sign))
-            })
-            .then_some(self)
-    }
 }
 
 impl Verdict {
@@ -378,12 +348,8 @@ impl Eligibility {
         let lent = person.map_or(&[][..], |named| named.rule.agent_logins.as_slice());
         let mut schemes = BTreeMap::new();
         for source in &config.sources {
-            let kind = source.kind.as_str();
-            if !matches!(kind, "slack" | "github" | "gmail") {
-                continue;
-            }
             let name = crate::source::scheme(source)?;
-            let scheme = match kind {
+            let scheme = match source.kind.as_str() {
                 "slack" => Scheme::Slack,
                 "github" => {
                     let rule = people.get(&name).cloned();
@@ -395,10 +361,11 @@ impl Eligibility {
                         rule,
                     }
                 }
-                _ => Scheme::Mail {
+                "gmail" => Scheme::Mail {
                     agents: lent.to_vec(),
                     rule: mail_rule(source, person)?,
                 },
+                _ => continue,
             };
             schemes.insert(name, scheme);
         }
@@ -478,55 +445,50 @@ impl Eligibility {
     /// where a rule judges the scheme, that rule's decision. A message no rule judges is kept.
     #[must_use]
     pub fn verdict(&self, record: &Record) -> Verdict {
-        match self.read(record) {
-            Read::NotRuled(author_kind) => Verdict::new(Reason::NotRuled, author_kind),
-            Read::Github(people, raw, author_kind) => {
-                github_verdict(people, record, &raw, author_kind)
-            }
-            Read::Mail(rule, reasons, author_kind) => {
+        let Read { author_kind, rule } = self.read(record);
+        match rule {
+            None => Verdict::new(Reason::NotRuled, author_kind),
+            Some(Ruled::Github(people, raw)) => github_verdict(people, record, &raw, author_kind),
+            Some(Ruled::Mail(rule, reasons)) => {
                 notification_verdict(rule, record, reasons, author_kind)
             }
         }
     }
 
-    /// Who wrote `record`, as its verdict says, without the rule's decision: what a reader marks
-    /// beside its author.
+    /// Who wrote `record`, as its verdict says, without the rule's decision: what a reader writes
+    /// in the slot before its author.
     #[must_use]
     pub fn author_kind(&self, record: &Record) -> AuthorKind {
-        match self.read(record) {
-            Read::NotRuled(author_kind)
-            | Read::Github(_, _, author_kind)
-            | Read::Mail(_, _, author_kind) => author_kind,
-        }
+        self.read(record).author_kind
     }
 
     /// Who wrote `record`, by its pointer's scheme, with the rule that judges it and what that
     /// rule reads. Mail that is not GitHub's notification mail names no author.
     fn read<'s, 'r>(&'s self, record: &'r Record) -> Read<'s, 'r> {
-        match self.schemes.get(scheme_of(&record.pointer)) {
-            None => Read::NotRuled(AuthorKind::Unknown),
-            Some(Scheme::Slack) => Read::NotRuled(slack_author(&record.raw)),
+        let (author_kind, rule) = match self.schemes.get(scheme_of(&record.pointer)) {
+            None => (AuthorKind::Unknown, None),
+            Some(Scheme::Slack) => (slack_author(&record.raw), None),
             Some(Scheme::Github { agents, rule }) => {
                 let raw = GithubRaw::read(record.label.as_deref(), &record.raw);
                 let author_kind =
                     account_kind(agents, record.author.as_deref(), raw.account_kind());
-                match rule {
-                    Some(people) => Read::Github(people, raw, author_kind),
-                    None => Read::NotRuled(author_kind),
-                }
+                (
+                    author_kind,
+                    rule.as_ref().map(|people| Ruled::Github(people, raw)),
+                )
             }
-            Some(Scheme::Mail { agents, rule }) => {
-                let Some(reasons) = header(&record.raw, "X-GitHub-Reason") else {
-                    return Read::NotRuled(AuthorKind::Unknown);
-                };
-                let sender = header(&record.raw, "X-GitHub-Sender").map(str::trim);
-                let author_kind = account_kind(agents, sender, None);
-                match rule {
-                    Some(rule) => Read::Mail(rule, reasons, author_kind),
-                    None => Read::NotRuled(author_kind),
+            Some(Scheme::Mail { agents, rule }) => match header(&record.raw, "X-GitHub-Reason") {
+                None => (AuthorKind::Unknown, None),
+                Some(reasons) => {
+                    let sender = header(&record.raw, "X-GitHub-Sender").map(str::trim);
+                    (
+                        account_kind(agents, sender, None),
+                        rule.as_ref().map(|rule| Ruled::Mail(rule, reasons)),
+                    )
                 }
-            }
-        }
+            },
+        };
+        Read { author_kind, rule }
     }
 
     /// Whether the rule judges `record` as GitHub's notification mail: its pointer's scheme is

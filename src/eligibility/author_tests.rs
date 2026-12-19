@@ -171,43 +171,31 @@ fn unruled_mail_reads_the_one_person_s_agent_patterns() -> Result<()> {
     Ok(())
 }
 
-/// ctx marks an agent's and a bot's author always, and a person's or an unknown author's only
-/// where the author text itself ends in a sign ctx writes, in any case and before any trailing
-/// space, so the last sign on a line is always ctx's.
+/// A GitHub source the rule does not judge, in a tree whose one other GitHub source names a
+/// person, tells an agent's comment by that source's agent patterns.
 #[test]
-fn a_name_that_ends_in_a_sign_is_marked_with_its_true_kind() {
-    for (kind, author, marked) in [
-        (AuthorKind::Person, Some("Ada"), None),
-        (
-            AuthorKind::Person,
-            Some("Ada (bot)"),
-            Some(AuthorKind::Person),
-        ),
-        (
-            AuthorKind::Person,
-            Some("Ada (BOT) "),
-            Some(AuthorKind::Person),
-        ),
-        (
-            AuthorKind::Person,
-            Some("Grace (agent)"),
-            Some(AuthorKind::Person),
-        ),
-        (AuthorKind::Person, Some("Ada (botanist)"), None),
-        (
-            AuthorKind::Unknown,
-            Some("ada@example.org (person)"),
-            Some(AuthorKind::Unknown),
-        ),
-        (
-            AuthorKind::Unknown,
-            Some("x (unknown)"),
-            Some(AuthorKind::Unknown),
-        ),
-        (AuthorKind::Unknown, None, None),
-        (AuthorKind::Bot, Some("X (person)"), Some(AuthorKind::Bot)),
-        (AuthorKind::Agent, Some("ci-agent"), Some(AuthorKind::Agent)),
+fn an_unjudged_github_source_reads_the_one_person_s_agent_patterns() -> Result<()> {
+    let lending = format!(
+        "{RULED}\n[[sources]]\nid = \"github-other\"\nkind = \"github\"\nscheme = \"gh-other\"\n"
+    );
+    let rule = Eligibility::configured(&tree_config(&lending)?)?;
+    for (login, account, kind) in [
+        ("ci-agent", Some("User"), AuthorKind::Agent),
+        ("example-implementer[bot]", Some("Bot"), AuthorKind::Bot),
+        ("ada", Some("User"), AuthorKind::Person),
     ] {
-        assert_eq!(kind.marked(author), marked, "{kind:?} {author:?}");
+        let comment = record(
+            "gh-other:example-org/tasks#7/comment/11",
+            "comment",
+            login,
+            "looks fine",
+            json!({"author_type": account}),
+        );
+        assert_eq!(
+            rule.verdict(&comment),
+            verdict(true, Reason::NotRuled, kind),
+            "{login}"
+        );
     }
+    Ok(())
 }

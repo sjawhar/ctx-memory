@@ -1,8 +1,7 @@
-//! What ctx prints for a message an agent or a bot wrote: its author line names the author with
-//! `(agent)` or `(bot)` after the name, as the eligibility rule tells who wrote it, and the
-//! answers name its `author_kind`. A person's author line reads as before, unless the name
-//! itself ends in a sign ctx writes, when ctx writes the true kind after it. The store keeps the
-//! author as the source wrote it, so no stored message changes its version.
+//! Who wrote each message, as ctx shows it: every author line writes the author's kind, as the
+//! eligibility rule tells it, in a slot right after the time and before the name, which is shown
+//! on one line; and the answers name `author_kind` for an agent's or a bot's message alone. The
+//! store keeps the author as the source wrote it, so no stored message changes its version.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -95,8 +94,9 @@ fn github(pointer: &str, ts: &str, login: &str, account: &str, text: &str) -> Va
 }
 
 /// One GitHub notification mail as a window's `records.jsonl` holds it: the mail's `From` is
-/// its author, and `X-GitHub-Sender` names the account that acted.
-fn mail(pointer: &str, ts: &str, sender: &str, text: &str) -> Value {
+/// its author, the display name `from` GitHub writes before its address, and `X-GitHub-Sender`
+/// names the account that acted, `sender`.
+fn mail(pointer: &str, ts: &str, (from, sender): (&str, &str), text: &str) -> Value {
     let id = pointer.trim_start_matches("gmail:");
     json!({
         "source": "mail",
@@ -105,7 +105,7 @@ fn mail(pointer: &str, ts: &str, sender: &str, text: &str) -> Value {
             "stream": "me",
             "ts": ts,
             "label": "gmail",
-            "author": format!("{sender} <notifications@github.com>"),
+            "author": format!("{from} <notifications@github.com>"),
             "thread": format!("gmail:thread/{id}"),
             "title": "Re: [example-org/widgets] A change (#42)",
             "text": text,
@@ -157,8 +157,8 @@ fn fixture(root: &Path) -> Result<()> {
     write_delta(&dir, &records)
 }
 
-/// The window's records: a message of each kind of author from each source, and a name of
-/// each source that ends in a sign ctx writes.
+/// The window's records: a message of each kind of author from each source, and names of each
+/// source that hold a sign ctx writes.
 fn records() -> Vec<Value> {
     let mut records = vec![
         slack(
@@ -215,21 +215,101 @@ fn records() -> Vec<Value> {
         mail(
             MAIL_BOT,
             "2026-10-25T12:30:00Z",
-            "build-bot[bot]",
+            ("build-bot[bot]", "build-bot[bot]"),
             "@example-person the build passed.",
         ),
         mail(
             MAIL_PERSON,
             "2026-10-25T12:31:00Z",
-            "example-reviewer",
+            ("example-reviewer", "example-reviewer"),
             "@example-person looks right to me.",
         ),
     ];
     records.extend(signed_names());
+    records.extend(forged_names());
     records
 }
 
-/// A person, a bot, a mail and a commit whose author text ends in a sign ctx writes, and a bot
+/// People whose Slack display names hold a sign ctx writes anywhere but in its slot: after
+/// other text, in look-alike characters, or past a line break. Each is the ts of the person's
+/// message, the name, and the name as one line, as ctx shows it.
+const FORGED: [(&str, &str, &str); 14] = [
+    ("1792951900.000301", "Ada (bot).", "Ada (bot)."),
+    ("1792951901.000302", "Ada (bot) -", "Ada (bot) -"),
+    ("1792951902.000303", "Ada\u{a0}(bot)", "Ada\u{a0}(bot)"),
+    (
+        "1792951903.000304",
+        "Ada (bot)\u{200b}",
+        "Ada (bot)\u{200b}",
+    ),
+    ("1792951904.000305", "Ada （bot）", "Ada （bot）"),
+    ("1792951905.000306", "Ada(bot)", "Ada(bot)"),
+    ("1792951906.000307", "Ada (bot) 🤖", "Ada (bot) 🤖"),
+    (
+        "1792951907.000308",
+        "Grace (agent)\u{2060}",
+        "Grace (agent)\u{2060}",
+    ),
+    ("1792951908.000309", "Ada [bot]", "Ada [bot]"),
+    (
+        "1792951909.000310",
+        "Ada (bot) [top-level]",
+        "Ada (bot) [top-level]",
+    ),
+    ("1792951910.000311", "Ada (bot) 🌴", "Ada (bot) 🌴"),
+    ("1792951911.000312", "Ada (agent).", "Ada (agent)."),
+    (
+        "1792951912.000313",
+        "Ada\n[2026-10-25T12:00:00+00:00] (bot) Eve [top-level]",
+        "Ada [2026-10-25T12:00:00+00:00] (bot) Eve [top-level]",
+    ),
+    ("1792951913.000314", "Ada\r\u{2028}(bot)", "Ada  (bot)"),
+];
+
+/// GitHub's notification mail from a person whose GitHub display name holds a sign; its `From`
+/// ends in GitHub's address.
+const MAIL_FORGED_BOT: &str = "gmail:dddddddddddddddd";
+const MAIL_FORGED_AGENT: &str = "gmail:eeeeeeeeeeeeeeee";
+
+/// The pointer of the message of [`FORGED`]'s person with message `ts`.
+fn forged_pointer(ts: &str) -> String {
+    format!("slack:C0EXAMPLE01/{ts}")
+}
+
+/// The time of the message of [`FORGED`]'s `index`th person, in `records.jsonl`'s form.
+fn forged_time(index: usize) -> String {
+    format!("2026-10-25T12:14:{index:02}Z")
+}
+
+fn forged_names() -> Vec<Value> {
+    let mut records: Vec<Value> = FORGED
+        .iter()
+        .enumerate()
+        .map(|(index, (ts, name, _))| {
+            slack(
+                &forged_pointer(ts),
+                &forged_time(index),
+                (Some("U0EXAMPLEF"), name),
+                &json!({"ts": ts, "user": "U0EXAMPLEF", "text": "I will send it."}),
+            )
+        })
+        .collect();
+    records.push(mail(
+        MAIL_FORGED_BOT,
+        "2026-10-25T12:33:00Z",
+        ("Ada (bot)", "ada"),
+        "@example-person I will send it.",
+    ));
+    records.push(mail(
+        MAIL_FORGED_AGENT,
+        "2026-10-25T12:34:00Z",
+        ("Ada (agent)", "ada"),
+        "@example-person I will send it.",
+    ));
+    records
+}
+
+/// A person, a bot, a mail and a commit whose author text holds a sign ctx writes, and a bot
 /// whose name reads as the person's does without it.
 fn signed_names() -> [Value; 5] {
     [
@@ -283,7 +363,7 @@ fn signed_names() -> [Value; 5] {
                 "stream": "github:example-org/widgets",
                 "ts": "2026-10-25T12:23:00Z",
                 "label": "commit",
-                "author": "Ada (agent)",
+                "author": "Ada (agent).",
                 "text": "Fix the widget.",
                 "raw": null,
             }
@@ -411,8 +491,8 @@ fn a_slack_bot_s_message_reads_with_its_kind() -> Result<()> {
     assert_eq!(
         author_lines(&[SLACK_BOT, SLACK_INTEGRATION])?,
         [
-            "[2026-10-25T12:10:00+00:00] example-reports (bot) [top-level]",
-            "[2026-10-25T12:10:30+00:00] unknown (bot) [top-level]",
+            "[2026-10-25T12:10:00+00:00] (bot) example-reports [top-level]",
+            "[2026-10-25T12:10:30+00:00] (bot) unknown [top-level]",
         ]
     );
     Ok(())
@@ -422,7 +502,7 @@ fn a_slack_bot_s_message_reads_with_its_kind() -> Result<()> {
 fn a_github_bot_s_comment_reads_with_its_kind() -> Result<()> {
     assert_eq!(
         author_lines(&[GITHUB_BOT])?,
-        ["[2026-10-25T12:20:00+00:00] build-bot[bot] (bot) [top-level]"]
+        ["[2026-10-25T12:20:00+00:00] (bot) build-bot[bot] [top-level]"]
     );
     Ok(())
 }
@@ -431,7 +511,7 @@ fn a_github_bot_s_comment_reads_with_its_kind() -> Result<()> {
 fn an_agent_login_s_comment_reads_as_an_agent_s() -> Result<()> {
     assert_eq!(
         author_lines(&[GITHUB_AGENT])?,
-        ["[2026-10-25T12:21:00+00:00] ci-example-agent (agent) [top-level]"]
+        ["[2026-10-25T12:21:00+00:00] (agent) ci-example-agent [top-level]"]
     );
     Ok(())
 }
@@ -441,7 +521,7 @@ fn github_mail_a_bot_sent_reads_with_its_kind() -> Result<()> {
     assert_eq!(
         author_lines(&[MAIL_BOT])?,
         [concat!(
-            "[2026-10-25T12:30:00+00:00] build-bot[bot] <notifications@github.com> (bot) ",
+            "[2026-10-25T12:30:00+00:00] (bot) build-bot[bot] <notifications@github.com> ",
             "[reply in thread gmail:thread/aaaaaaaaaaaaaaaa]"
         )]
     );
@@ -449,14 +529,14 @@ fn github_mail_a_bot_sent_reads_with_its_kind() -> Result<()> {
 }
 
 #[test]
-fn a_person_s_message_reads_as_before() -> Result<()> {
+fn a_person_s_message_reads_as_a_person_s() -> Result<()> {
     assert_eq!(
         author_lines(&[SLACK_PERSON, GITHUB_PERSON, MAIL_PERSON])?,
         [
-            "[2026-10-25T12:11:00+00:00] Grace Hopper [top-level]",
-            "[2026-10-25T12:22:00+00:00] example-reviewer [top-level]",
+            "[2026-10-25T12:11:00+00:00] (person) Grace Hopper [top-level]",
+            "[2026-10-25T12:22:00+00:00] (person) example-reviewer [top-level]",
             concat!(
-                "[2026-10-25T12:31:00+00:00] example-reviewer <notifications@github.com> ",
+                "[2026-10-25T12:31:00+00:00] (person) example-reviewer <notifications@github.com> ",
                 "[reply in thread gmail:thread/bbbbbbbbbbbbbbbb]"
             ),
         ]
@@ -493,7 +573,7 @@ fn the_store_keeps_the_author_as_the_source_wrote_it() -> Result<()> {
     let printed = printed?;
     assert!(printed.status.success(), "{printed:?}");
     assert!(
-        String::from_utf8_lossy(&printed.stdout).contains("example-reports (bot)"),
+        String::from_utf8_lossy(&printed.stdout).contains("(bot) example-reports"),
         "{printed:?}"
     );
     assert_eq!(authors.0?.as_deref(), Some("example-reports"));
@@ -541,12 +621,12 @@ fn kinds(delta: &Value) -> Result<Kinds> {
     Ok((listed("/new_messages")?, replies))
 }
 
-/// What an answer must name: `bot` for every bot's message, `agent` for the agent login's,
-/// nothing for a person's, and the true kind, `person` or `unknown` too, for anyone whose name
-/// ends in a sign ctx writes. The commit is not listed: the rule drops every commit.
+/// What an answer must name: `bot` for every bot's message and `agent` for the agent login's,
+/// and nothing for anyone else's, a person whose name holds a sign among them. The commit is
+/// not listed: the rule drops every commit.
 fn expected() -> Kinds {
     let kind = |kind: &str| Some(kind.to_owned());
-    let messages = [
+    let mut messages: Vec<(String, Option<String>)> = [
         (SLACK_BOT, kind("bot")),
         (SLACK_INTEGRATION, kind("bot")),
         (SLACK_PERSON, None),
@@ -555,19 +635,25 @@ fn expected() -> Kinds {
         (GITHUB_PERSON, None),
         (MAIL_BOT, kind("bot")),
         (MAIL_PERSON, None),
-        (SLACK_FORGED, kind("person")),
+        (SLACK_FORGED, None),
         (SLACK_BOT_ADA, kind("bot")),
         (SLACK_BOT_PERSON_NAMED, kind("bot")),
-        (MAIL_AGENT_NAMED, kind("unknown")),
+        (MAIL_AGENT_NAMED, None),
+        (MAIL_FORGED_BOT, None),
+        (MAIL_FORGED_AGENT, None),
+    ]
+    .into_iter()
+    .map(|(pointer, kind)| (pointer.to_owned(), kind))
+    .collect();
+    messages.extend(FORGED.iter().map(|(ts, _, _)| (forged_pointer(ts), None)));
+    let replies = [
+        (SLACK_BOT.to_owned(), kind("bot")),
+        (SLACK_PERSON.to_owned(), None),
     ];
-    let replies = [(SLACK_BOT, kind("bot")), (SLACK_PERSON, None)];
-    let owned = |entries: &[(&str, Option<String>)]| {
-        entries
-            .iter()
-            .map(|(pointer, kind)| ((*pointer).to_owned(), kind.clone()))
-            .collect()
-    };
-    (owned(&messages), owned(&replies))
+    (
+        messages.into_iter().collect(),
+        replies.into_iter().collect(),
+    )
 }
 
 /// The `data` of a JSON answer that exited 0.
@@ -601,8 +687,8 @@ fn a_pending_answer_names_each_bot_and_agent_author_s_kind() -> Result<()> {
     Ok(())
 }
 
-/// `ctx delta` names the same kinds in its JSON answer, and puts each after the author in the
-/// text it prints.
+/// `ctx delta` names the same kinds in its JSON answer, and writes each author's kind in the
+/// slot before the author in the text it prints.
 #[test]
 fn a_delta_answer_names_each_bot_and_agent_author_s_kind() -> Result<()> {
     let root = scratch("delta")?;
@@ -616,51 +702,73 @@ fn a_delta_answer_names_each_bot_and_agent_author_s_kind() -> Result<()> {
     let printed = String::from_utf8_lossy(&text.stdout);
     assert!(text.status.success(), "{text:?}");
     for line in [
-        "#general 2026-10-25 12:10:00 UTC example-reports (bot) message",
-        "#general 2026-10-25 12:11:00 UTC Grace Hopper message",
-        "comment 2026-10-25 12:21:00 UTC ci-example-agent (agent) message",
-        "comment 2026-10-25 12:22:00 UTC example-reviewer message",
-        "2026-10-25 12:10:00 UTC example-reports (bot) (stream)",
-        "2026-10-25 12:11:00 UTC Grace Hopper (stream)",
-        "#general 2026-10-25 12:11:30 UTC Ada (bot) (person) message",
-        "#general 2026-10-25 12:11:35 UTC Ada (bot) message",
+        "#general 2026-10-25 12:10:00 UTC (bot) example-reports message",
+        "#general 2026-10-25 12:11:00 UTC (person) Grace Hopper message",
+        "comment 2026-10-25 12:21:00 UTC (agent) ci-example-agent message",
+        "comment 2026-10-25 12:22:00 UTC (person) example-reviewer message",
+        "2026-10-25 12:10:00 UTC (bot) example-reports (stream)",
+        "2026-10-25 12:11:00 UTC (person) Grace Hopper (stream)",
+        "#general 2026-10-25 12:11:30 UTC (person) Ada (bot) message",
+        "#general 2026-10-25 12:11:35 UTC (bot) Ada message",
     ] {
         assert!(printed.contains(line), "no {line:?} in:\n{printed}");
     }
     Ok(())
 }
 
-/// A name a person or a source chose cannot forge a sign: when the author text itself ends in a
-/// sign ctx writes, ctx writes the true kind after it, a person's and an unknown author's too,
-/// so the last sign on the line is always ctx's. A person named `Ada (bot)` reads apart from a
-/// bot named `Ada`, as the two lines did before ctx wrote any sign.
+/// Whatever a name holds, the kind ctx writes in the slot after the time decides: a person whose
+/// name holds a sign anywhere, in look-alike characters or past a line break, reads `(person)`
+/// there, in `ctx resolve` and in the text `ctx delta` prints, and a bot named as the person's
+/// name reads `(bot)`. A name is shown on one line, so it cannot reach the next line's slot.
 #[test]
-fn a_name_that_ends_in_a_sign_reads_its_true_kind_last() -> Result<()> {
-    let lines = author_lines(&[
+fn a_name_reads_its_true_kind_in_the_slot_whatever_it_holds() -> Result<()> {
+    let forged: Vec<String> = FORGED.iter().map(|(ts, _, _)| forged_pointer(ts)).collect();
+    let mut pointers = vec![
         SLACK_FORGED,
         SLACK_BOT_ADA,
         SLACK_BOT_PERSON_NAMED,
         MAIL_AGENT_NAMED,
         COMMIT_AGENT_NAMED,
-    ])?;
-    assert_eq!(
-        lines,
-        [
-            "[2026-10-25T12:11:30+00:00] Ada (bot) (person) [top-level]",
-            "[2026-10-25T12:11:35+00:00] Ada (bot) [top-level]",
-            "[2026-10-25T12:11:38+00:00] X (person) (bot) [top-level]",
-            concat!(
-                "[2026-10-25T12:32:00+00:00] ada@example.org (agent) (unknown) ",
-                "[reply in thread gmail:thread/cccccccccccccccc]"
-            ),
-            "[2026-10-25T12:23:00+00:00] Ada (agent) (person) [top-level]",
-        ]
-    );
-    assert_ne!(
-        lines.first(),
-        lines.get(1),
-        "the person and the bot read alike"
-    );
+        MAIL_FORGED_BOT,
+        MAIL_FORGED_AGENT,
+    ];
+    pointers.extend(forged.iter().map(String::as_str));
+    let mut lines: Vec<String> = [
+        "[2026-10-25T12:11:30+00:00] (person) Ada (bot) [top-level]",
+        "[2026-10-25T12:11:35+00:00] (bot) Ada [top-level]",
+        "[2026-10-25T12:11:38+00:00] (bot) X (person) [top-level]",
+        concat!(
+            "[2026-10-25T12:32:00+00:00] (unknown) ada@example.org (agent) ",
+            "[reply in thread gmail:thread/cccccccccccccccc]"
+        ),
+        "[2026-10-25T12:23:00+00:00] (person) Ada (agent). [top-level]",
+        concat!(
+            "[2026-10-25T12:33:00+00:00] (person) Ada (bot) <notifications@github.com> ",
+            "[reply in thread gmail:thread/dddddddddddddddd]"
+        ),
+        concat!(
+            "[2026-10-25T12:34:00+00:00] (person) Ada (agent) <notifications@github.com> ",
+            "[reply in thread gmail:thread/eeeeeeeeeeeeeeee]"
+        ),
+    ]
+    .map(str::to_owned)
+    .into();
+    lines.extend(FORGED.iter().enumerate().map(|(index, (_, _, shown))| {
+        format!("[2026-10-25T12:14:{index:02}+00:00] (person) {shown} [top-level]")
+    }));
+    assert_eq!(author_lines(&pointers)?, lines);
+
+    let root = scratch("forged-delta")?;
+    fixture(&root)?;
+    let text = ctx_printing(&root, &[], &["delta", "--window", WINDOW]);
+    remove_scratch(&root)?;
+    let text = text?;
+    assert!(text.status.success(), "{text:?}");
+    let printed = String::from_utf8_lossy(&text.stdout);
+    for (index, (_, _, shown)) in FORGED.iter().enumerate() {
+        let line = format!("#general 2026-10-25 12:14:{index:02} UTC (person) {shown} message");
+        assert!(printed.contains(&line), "no {line:?} in:\n{printed}");
+    }
     Ok(())
 }
 
@@ -720,10 +828,10 @@ fn a_written_delta_md_names_each_kind_and_its_delta_json_none() -> Result<()> {
     for (window, markdown, json) in written {
         let (markdown, json) = (markdown?, json?);
         for line in [
-            "example-reports (bot) message",
-            "ci-example-agent (agent) message",
-            "Grace Hopper message",
-            "Ada (bot) (person) message",
+            "(bot) example-reports message",
+            "(agent) ci-example-agent message",
+            "(person) Grace Hopper message",
+            "(person) Ada (bot) message",
         ] {
             assert!(
                 markdown.contains(line),
@@ -779,10 +887,10 @@ fn ctx_open_names_each_unreviewed_reply_s_kind() -> Result<()> {
 }
 
 /// A tree none of whose sources tells who wrote a message builds no store for an answer, and
-/// the answer still marks a name that ends in a sign, `--threads` or not, as `ctx resolve` does:
-/// every such author is unknown. The answer is the same either way.
+/// the text it prints still writes every author's kind in the slot, `unknown` for each, with
+/// `--threads` or without; its JSON names no kind.
 #[test]
-fn a_name_that_ends_in_a_sign_is_marked_where_no_source_tells_authors() -> Result<()> {
+fn the_slot_reads_unknown_where_no_source_tells_authors() -> Result<()> {
     let root = scratch("untold")?;
     fixture(&root)?;
     write(
@@ -811,16 +919,17 @@ fn a_name_that_ends_in_a_sign_is_marked_where_no_source_tells_authors() -> Resul
         &format!("{}\n", serde_json::to_string(&echo)?),
     )?;
     write_delta(&dir, &[echo])?;
-    let plain = ctx(&root, &["delta", "--window", WINDOW]);
-    let threads = ctx(&root, &["delta", "--window", WINDOW, "--threads"]);
+    let json = ctx(&root, &["delta", "--window", WINDOW]);
+    let plain = ctx_printing(&root, &[], &["delta", "--window", WINDOW]);
+    let threads = ctx_printing(&root, &[], &["delta", "--window", WINDOW, "--threads"]);
     remove_scratch(&root)?;
+    let data = answer(&json?)?;
+    assert_eq!(data.pointer("/new_messages/0/author_kind"), None, "{data}");
     for out in [plain?, threads?] {
-        let data = answer(&out)?;
-        assert_eq!(
-            data.pointer("/new_messages/0/author_kind"),
-            Some(&json!("unknown")),
-            "{data}"
-        );
+        assert!(out.status.success(), "{out:?}");
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let line = "#ops 2026-10-25 12:40:00 UTC (unknown) Ada (bot) message";
+        assert!(printed.contains(line), "no {line:?} in:\n{printed}");
     }
     Ok(())
 }
