@@ -969,8 +969,9 @@ fn follow(shared: Arc<Shared>, interval: u64) -> tokio::task::JoinHandle<()> {
 /// none. A search index that failed to build is built by the first search, as before.
 ///
 /// The copy's handover, `handover` long, starts as the build ends, before any request waiting
-/// for the build goes on: that is when a startup probe on `/v1/ready` passes and a rollout
-/// moves its traffic here ([`Shared::open_handover`]).
+/// for the build goes on: no write reaches the tree sooner, whether a startup probe on
+/// `/v1/ready` held traffic until now or a request waited out the rest of the build
+/// ([`Shared::open_handover`]).
 ///
 /// Which directories it reads is taken under the tree lock, as a follow pass takes them, and
 /// the lock is given back before the record index's build.

@@ -93,6 +93,7 @@ const FUNCTIONS: &[&str] = &[
     "refuse",
     "judge_session",
     "error_class_def",
+    "job_ctx",
     "read_marker_before",
     "check_session_marker",
     "move_marker",

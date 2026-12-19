@@ -78,10 +78,22 @@ pub struct Client {
     retry: Retry,
 }
 
-/// How long a client waits for one answer before it gives up: 120 s, or in a debug build
-/// `CTX_TEST_REQUEST_TIMEOUT_MS` ([`test_setting`]).
+/// How long a client waits for one answer before it gives up, in a release build.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long, from when a client is built, it goes on sending again a request that is safe to
+/// send again, in a release build. A server copy that starts answers no request until its record
+/// index is built, which took 7 to 13 minutes in production, and a restart leaves no other copy to
+/// answer meanwhile.
+const RETRY_BUDGET: Duration = Duration::from_mins(15);
+
+/// The pause before a request is first sent again after no answer or a gateway's, in a release
+/// build. It doubles at each send, to at most [`LONGEST_PAUSE`] times itself.
+const FIRST_PAUSE: Duration = Duration::from_secs(5);
+
+/// [`REQUEST_TIMEOUT`], or in a debug build `CTX_TEST_REQUEST_TIMEOUT_MS` ([`test_setting`]).
 fn request_timeout() -> Duration {
-    test_setting("CTX_TEST_REQUEST_TIMEOUT_MS", Duration::from_secs(120))
+    test_setting("CTX_TEST_REQUEST_TIMEOUT_MS", REQUEST_TIMEOUT)
 }
 
 /// `standard`, or in a debug build, which only the tests run, the milliseconds `variable`
@@ -97,19 +109,14 @@ fn test_setting(variable: &str, standard: Duration) -> Duration {
         .map_or(standard, Duration::from_millis)
 }
 
-/// How long, from when a client is built, it goes on sending again a request that is safe to
-/// send again: 15 minutes, or in a debug build `CTX_TEST_RETRY_BUDGET_MS` ([`test_setting`]).
-/// A server copy that starts answers no request until its record index is built, which took 7
-/// to 13 minutes in production, and a restart leaves no other copy to answer meanwhile.
+/// [`RETRY_BUDGET`], or in a debug build `CTX_TEST_RETRY_BUDGET_MS` ([`test_setting`]).
 fn retry_budget() -> Duration {
-    test_setting("CTX_TEST_RETRY_BUDGET_MS", Duration::from_mins(15))
+    test_setting("CTX_TEST_RETRY_BUDGET_MS", RETRY_BUDGET)
 }
 
-/// The pause before a request is first sent again after no answer or a gateway's: 5 s, or in a
-/// debug build `CTX_TEST_RETRY_PAUSE_MS` ([`test_setting`]). It doubles at each send, to at most
-/// [`LONGEST_PAUSE`] times itself.
+/// [`FIRST_PAUSE`], or in a debug build `CTX_TEST_RETRY_PAUSE_MS` ([`test_setting`]).
 fn first_pause() -> Duration {
-    test_setting("CTX_TEST_RETRY_PAUSE_MS", Duration::from_secs(5))
+    test_setting("CTX_TEST_RETRY_PAUSE_MS", FIRST_PAUSE)
 }
 
 /// How many times the first pause the longest pause is: 60 s after a first pause of 5 s.
@@ -153,12 +160,19 @@ impl Pauses {
     }
 }
 
-/// Whether `status` is what a gateway in front of the server, such as Cloud Run's front end,
-/// answers in its place while no server copy answers: `502`, `503` or `504`. The server answers
-/// `503` and `504` too, for a request it did nothing with or one whose outcome it cannot tell,
-/// after which a request safe to send again may be sent again as well.
-fn gateway(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 502..=504)
+/// Whether an answer, its `status` and its body `text`, is one a gateway in front of the server
+/// gives in its place while no server copy answers: a `502`, `503` or `504`, which Cloud Run's
+/// front end answers while no copy is up, and a `429` or a `500` whose body is not JSON, which it
+/// answers when it has no instance free to take the request. The server answers `503` and `504`
+/// too, for a request it did nothing with or one whose outcome it cannot tell, after which a
+/// request safe to send again may be sent again as well; it answers every `500` of its own in
+/// JSON, for a request it could not carry out, and that one ends the request.
+fn gateway(status: reqwest::StatusCode, text: &str) -> bool {
+    match status.as_u16() {
+        429 | 502..=504 => true,
+        500 => serde_json::from_str::<Value>(text).is_err(),
+        _ => false,
+    }
 }
 
 /// What the client does when a request gets no answer, or a gateway's ([`gateway`]).
@@ -339,8 +353,14 @@ impl Client {
                                 })
                         })
                         .transpose()?;
-                    if named.is_some() || !gateway(status) || ask == Ask::Once {
+                    if named.is_some() || ask == Ask::Once {
                         return Ok((status, named));
+                    }
+                    // The body tells Cloud Run's `500` from the server's own; one that cannot be
+                    // read is not JSON either.
+                    let text = response.text().unwrap_or_default();
+                    if !gateway(status, &text) {
+                        return Ok((status, None));
                     }
                     format!("the server answered {status}, naming no protocol version")
                 }
@@ -564,7 +584,8 @@ impl Client {
             let (status, _, value) = self.answer_once(MARKER_ROUTE, &request, "ctx marker show")?;
             (status, value)
         } else {
-            self.answer_again(MARKER_ROUTE, &request)?
+            let (status, value, _) = self.answer_again(MARKER_ROUTE, &request)?;
+            (status, value)
         };
         if !status.is_success() {
             bail!("{}", error_text(status, &value));
@@ -641,8 +662,10 @@ impl Client {
             .text()
             .with_context(|| format!("reading the answer to {path} ({status})"))?;
         let Ok(value) = serde_json::from_str::<Value>(&text) else {
-            let start: String = text.trim().chars().take(200).collect();
-            bail!("the server answered {status} to {path}, not in JSON: {start}");
+            bail!(
+                "the server answered {status} to {path}, not in JSON: {}",
+                body_start(&text)
+            );
         };
         if !status.is_success() {
             bail!("{}", error_text(status, &value));
@@ -652,11 +675,15 @@ impl Client {
 
     /// Sends one write and reads its answer as a write's: a commit, a refusal, or a stale record.
     /// One safe to send again is sent again after no answer, a gateway's answer or a deferral
-    /// ([`Client::answer_again`]); any other only after a deferral ([`Client::answer_write`]).
+    /// ([`Client::answer_again`]); any other only after a deferral ([`Client::answer_write`]). A
+    /// stale record after such a write was sent again adds [`EARLIER_SEND`] to its reason.
     fn write(&self, path: &str, body: &impl Serialize, resend: Resend<'_>) -> Result<Written> {
-        let (status, value) = match resend {
+        let (status, value, sent_again) = match resend {
             Resend::Again => self.answer_again(path, body)?,
-            Resend::Never { read_with } => self.answer_write(path, body, read_with)?,
+            Resend::Never { read_with } => {
+                let (status, value) = self.answer_write(path, body, read_with)?;
+                (status, value, false)
+            }
         };
         if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
             // A refusal carries the findings that refused the write. Without them the caller
@@ -671,9 +698,12 @@ impl Client {
         if status == reqwest::StatusCode::CONFLICT
             && value.get("code").and_then(Value::as_str) == Some(STALE_RECORD)
         {
-            let stale = Stale::deserialize(&value).with_context(|| {
+            let mut stale = Stale::deserialize(&value).with_context(|| {
                 format!("the server answered {status} {STALE_RECORD} to {path} without its paths: {value}")
             })?;
+            if sent_again {
+                stale.error.push_str(EARLIER_SEND);
+            }
             return Ok(Written::Stale(stale));
         }
         if !status.is_success() {
@@ -686,7 +716,7 @@ impl Client {
 
     fn post(&self, path: &str, body: &impl Serialize) -> Result<Value> {
         // `/v1/command` carries reads only, so one sent twice changes nothing.
-        let (status, value) = self.answer_again(path, body)?;
+        let (status, value, _) = self.answer_again(path, body)?;
         if !status.is_success() {
             bail!("{}", error_text(status, &value));
         }
@@ -745,14 +775,17 @@ impl Client {
     /// after the pause the server asks for. Every pause counts against the client's budget
     /// ([`Client::pause_before_resend`]). Each line it writes names reqwest's whole cause chain,
     /// `operation timed out` included, which the job log reads, and so does the error once the
-    /// budget is spent.
+    /// budget is spent. Answers the status, the body as JSON, and whether the request was sent
+    /// again after no answer or a gateway's answer, after which an earlier send may have been
+    /// carried out; a deferral says it was not, so it does not count.
     fn answer_again(
         &self,
         path: &str,
         body: &impl Serialize,
-    ) -> Result<(reqwest::StatusCode, Value)> {
+    ) -> Result<(reqwest::StatusCode, Value, bool)> {
         let url = format!("{}{path}", self.base);
         let mut pauses = self.retry.pauses();
+        let mut resent = false;
         loop {
             let (why, pause, deferred) = match self.send(&url, body) {
                 Sent::Answer {
@@ -760,11 +793,11 @@ impl Client {
                     pause: Some(pause),
                     text,
                 } => (answer_text(status, &text), pause, true),
-                Sent::Answer { status, text, .. } if gateway(status) => {
+                Sent::Answer { status, text, .. } if gateway(status, &text) => {
                     (answer_text(status, &text), pauses.next(), false)
                 }
                 Sent::Answer { status, text, .. } => {
-                    return Ok((status, answer_body(path, status, &text)?));
+                    return Ok((status, answer_body(path, status, &text)?, resent));
                 }
                 // reqwest's own `Display` names only the request; its cause, such as `operation
                 // timed out`, is in the chain.
@@ -778,6 +811,7 @@ impl Client {
                 }
             };
             self.pause_before_resend(&url, path, &why, pause, deferred)?;
+            resent |= !deferred;
         }
     }
 
@@ -823,7 +857,7 @@ impl Client {
     /// Sends a request that is not safe to send again ([`Resend::Never`]) once, and reads its
     /// answer: its status, the pause a deferral asks for ([`deferral_pause`]) and its body as
     /// JSON. One that gets no answer, other than a connection that failed before it was sent, or
-    /// a `502`, `503` or `504` that is no deferral ([`gateway`]), which does not say whether the
+    /// a gateway's answer that is no deferral ([`gateway`]), neither of which says whether the
     /// server ran it, fails with an error that says the write may still be applied and to read
     /// with `read_with` before sending it again. After no answer the error names reqwest's whole
     /// cause chain, `operation timed out` included, which the job log reads.
@@ -834,38 +868,41 @@ impl Client {
         read_with: &str,
     ) -> Result<(reqwest::StatusCode, Option<Duration>, Value)> {
         let url = format!("{}{path}", self.base);
-        let failure = match self.send(&url, body) {
+        let (what, cause) = match self.send(&url, body) {
             Sent::Answer {
                 status,
                 pause: None,
                 text,
-            } if gateway(status) => bail!(
-                "asking {url}: {}; that answer does not say whether the write landed, so this \
-                 write may still be applied: read with `{read_with}` before sending it again",
-                answer_text(status, &text)
+            } if gateway(status, &text) => (
+                format!(
+                    "{}; that answer does not say whether the write landed",
+                    answer_text(status, &text)
+                ),
+                String::new(),
             ),
             Sent::Answer {
                 status,
                 pause,
                 text,
             } => return Ok((status, pause, answer_body(path, status, &text)?)),
-            Sent::Lost(failure) if !failure.is_connect() => failure,
+            Sent::Lost(failure) if !failure.is_connect() => {
+                let what = if failure.is_timeout() {
+                    format!(
+                        "the server did not answer within {} s",
+                        self.timeout.as_secs()
+                    )
+                } else {
+                    "the connection ended before the server's answer was read".to_owned()
+                };
+                (what, format!(" ({:#})", anyhow::Error::new(failure)))
+            }
             Sent::Lost(failure) | Sent::Failed(failure) => {
                 return Err(failure).with_context(|| format!("asking {url}"));
             }
         };
-        let what = if failure.is_timeout() {
-            format!(
-                "the server did not answer within {} s",
-                self.timeout.as_secs()
-            )
-        } else {
-            "the connection ended before the server's answer was read".to_owned()
-        };
-        let failure = anyhow::Error::new(failure);
         bail!(
             "asking {url}: {what}, so this write may still be applied: read with `{read_with}` \
-             before sending it again ({failure:#})"
+             before sending it again{cause}"
         );
     }
 
@@ -949,6 +986,13 @@ fn reads_of<'a>(paths: impl Iterator<Item = &'a str>) -> String {
 /// takeover can take, with room for the old copy to stop. A write safe to send again waits
 /// within its budget instead ([`Retry`]).
 const DEFERRAL_BOUND: Duration = Duration::from_secs(180);
+
+/// What a stale-record refusal adds to its reason when its write was sent again after no answer
+/// or a gateway's answer: an earlier send may have been carried out, and be the change the
+/// refusal names. It goes after the server's reason, so the reason still starts `stale_record: `,
+/// which a session's record tool reads.
+const EARLIER_SEND: &str = "; an earlier send of this write got no answer or a gateway's answer \
+                            and may be the write that changed it: read it before writing again";
 
 /// The pause a server asks for when it defers a write: `503` with `Retry-After` in whole
 /// seconds, at least 1 so the client never sends again at once. Any other answer is not a
@@ -1750,42 +1794,49 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        answer_text, error_text, first_pause, forwarded_order, gateway, origin, retry_budget,
-        seconds, server_url, Retry,
+        answer_text, error_text, forwarded_order, gateway, origin, seconds, server_url, Retry,
+        FIRST_PAUSE, REQUEST_TIMEOUT, RETRY_BUDGET,
     };
     use crate::config::UserConfig;
 
-    /// A release build sends a request again first after 5 s, doubles the pause to at most 60 s,
-    /// and stops once a send would start 15 minutes after the first request. The tests that run
-    /// the client shorten the pause and the budget, so only this one reads the release values.
+    /// A release build waits 120 s for each answer, sends a request again first after 5 s,
+    /// doubles the pause to at most 60 s, and stops once a send would start 15 minutes after the
+    /// first request.
     #[test]
     fn pauses_double_from_5_s_to_60_s_within_a_15_minute_budget() {
-        if std::env::var_os("CTX_TEST_RETRY_PAUSE_MS").is_none() {
-            assert_eq!(first_pause(), Duration::from_secs(5));
-        }
-        if std::env::var_os("CTX_TEST_RETRY_BUDGET_MS").is_none() {
-            assert_eq!(retry_budget(), Duration::from_mins(15));
-        }
+        assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(FIRST_PAUSE, Duration::from_secs(5));
+        assert_eq!(RETRY_BUDGET, Duration::from_mins(15));
         let retry = Retry {
             since: Instant::now(),
-            budget: Duration::from_mins(15),
-            first: Duration::from_secs(5),
+            budget: RETRY_BUDGET,
+            first: FIRST_PAUSE,
         };
         let mut pauses = retry.pauses();
         let taken: Vec<u64> = (0..7).map(|_| pauses.next().as_secs()).collect();
         assert_eq!(taken, [5, 10, 20, 40, 60, 60, 60]);
     }
 
-    /// Only `502`, `503` and `504` are a gateway's answer, which a request safe to send again is
-    /// sent again after; a `500` or a `501` is the server's own and ends the request.
+    /// A gateway's answer, after which a request safe to send again is sent again, is a `502`,
+    /// `503` or `504`, a `429`, or a `500` whose body is not JSON. Any other answer is the
+    /// server's own and ends the request, a `500` in JSON among them.
     #[test]
-    fn a_gateway_answers_502_503_or_504() {
-        let statuses: Vec<u16> = (400..=599_u16)
-            .filter_map(|status| reqwest::StatusCode::from_u16(status).ok())
-            .filter(|status| gateway(*status))
-            .map(|status| status.as_u16())
-            .collect();
-        assert_eq!(statuses, [502, 503, 504]);
+    fn a_gateway_answers_429_502_503_504_or_a_500_not_in_json() {
+        let statuses = |text: &str| -> Vec<u16> {
+            (400..=599_u16)
+                .filter_map(|status| reqwest::StatusCode::from_u16(status).ok())
+                .filter(|status| gateway(*status, text))
+                .map(|status| status.as_u16())
+                .collect()
+        };
+        assert_eq!(
+            statuses("<html><body>no instance was available</body></html>"),
+            [429, 500, 502, 503, 504]
+        );
+        assert_eq!(
+            statuses(r#"{"error": "the write could not be committed"}"#),
+            [429, 502, 503, 504]
+        );
     }
 
     /// A line names a pause in whole seconds, and a shortened one in tenths; an answer that is

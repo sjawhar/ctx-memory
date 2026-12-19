@@ -18,6 +18,7 @@ use crate::policy::pass_complete_line;
 /// The runner's functions a pass runs, from `run-cycle.sh` and its library.
 const FUNCTIONS: &[&str] = &[
     "refuse",
+    "job_ctx",
     "read_marker_before",
     "check_pass_marker",
     "judge_session",

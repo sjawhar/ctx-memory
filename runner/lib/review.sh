@@ -201,7 +201,7 @@ review_items() {
 	report_unbalanced_wrappers "$1"
 	review_threads="$(jq -c '[.threads[].thread_key]' "$review_assignment")" || return 1
 	printf '%s' "$review_candidates" | jq -r '.[]' | while IFS= read -r review_record; do
-		if review_shown="$(ctx --json record show "$review_record" 2>/dev/null)"; then
+		if review_shown="$(job_ctx --json record show "$review_record" 2>/dev/null)"; then
 			if printf '%s' "$review_shown" | jq -e -L "$runner_lib" '
 				include "contract";
 				closed_status(.data.frontmatter.type; .data.frontmatter.status)' >/dev/null; then continue; fi
@@ -235,7 +235,7 @@ review_inputs() {
 	while IFS= read -r input_record; do
 		[ -n "$input_record" ] || continue
 		input_file="records/$record_number.json"
-		if ! ctx --json record show "$input_record" >"$input_dir/$input_file"; then
+		if ! job_ctx --json record show "$input_record" >"$input_dir/$input_file"; then
 			echo "run-cycle: round $round: could not read $input_record for review" >&2
 		fi
 		input_index="$(printf '%s' "$input_index" | jq -c --arg key "$input_record" --arg value "$input_file" '.records[$key]=$value')" || return 1
@@ -250,7 +250,7 @@ EOF
 			[ -n "$input_pointer" ] || continue
 			if printf '%s' "$input_index" | jq -e --arg p "$input_pointer" '.cited|has($p)' >/dev/null; then continue; fi
 			cited_file="cited/$cited_number.json"
-			if ! ctx --json resolve "$input_pointer" >"$input_dir/$cited_file"; then
+			if ! job_ctx --json resolve "$input_pointer" >"$input_dir/$cited_file"; then
 				echo "run-cycle: round $round: could not read $input_pointer for review" >&2
 				if ! jq -e . "$input_dir/$cited_file" >/dev/null 2>&1; then
 					rm -f "$input_dir/$cited_file"
@@ -474,7 +474,7 @@ EOF
 				[ -n "$review_verdict" ] || continue
 				review_path="$(printf '%s' "$review_verdict" | jq -r '.record')"
 				if ! printf '%s' "$review_changes" | jq -e --arg p "$review_path" 'any(.[]; .path==$p and .changed)' >/dev/null ||
-					! review_shown="$(ctx --json record show "$review_path" 2>/dev/null)"; then
+					! review_shown="$(job_ctx --json record show "$review_path" 2>/dev/null)"; then
 					review_bad_pointer="$(printf '%s' "$review_verdict" | jq -r '.evidence[0]')"
 				else
 					review_bad_pointer="$(printf '%s\n' "$review_verdict" "$review_shown" | jq -rs '.[1].data.cites as $cites | [.[0].evidence[] | select(. as $p | ($cites // [] | index($p)) == null)] | first // empty')"

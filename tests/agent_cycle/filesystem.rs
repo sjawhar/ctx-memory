@@ -1370,19 +1370,19 @@ fn the_maintenance_pass_fails_if_it_moved_the_marker() -> Result<()> {
     let count = |needle: &str| code.iter().filter(|line| line.contains(needle)).count();
 
     ensure!(
-        count("=\"$(ctx marker show --json)\"") == 4,
+        count("=\"$(job_ctx marker show --json)\"") == 4,
         "run-cycle.sh must read the marker into a variable before a session, after a cycle's \
          session, after a pass's round and in read_marker_window, and nowhere else"
     );
     ensure!(
         script_function("read_marker_before")?
-            .contains("marker_before=\"$(ctx marker show --json)\"")
+            .contains("marker_before=\"$(job_ctx marker show --json)\"")
             && script_function("check_session_marker")?
-                .contains("marker_after=\"$(ctx marker show --json)\"")
+                .contains("marker_after=\"$(job_ctx marker show --json)\"")
             && script_function("check_pass_marker")?
-                .contains("marker_after=\"$(ctx marker show --json)\"")
+                .contains("marker_after=\"$(job_ctx marker show --json)\"")
             && script_function("read_marker_window")?
-                .contains("marker_read=\"$(ctx marker show --json)\""),
+                .contains("marker_read=\"$(job_ctx marker show --json)\""),
         "run-cycle.sh does not capture the marker on each side of a session or round and in \
          read_marker_window"
     );

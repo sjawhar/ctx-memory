@@ -158,7 +158,7 @@ pass_marker_moved=
 check_pass_marker() {
 	pass_marker_moved=
 	marker_status=0
-	marker_after="$(ctx marker show --json)" || marker_status=$?
+	marker_after="$(job_ctx marker show --json)" || marker_status=$?
 	if [ "$marker_status" -ne 0 ]; then
 		printf '%s\n' "$marker_after" >&2
 		echo "run-cycle: ctx marker show failed $1 of the $pass pass (exit $marker_status)" >&2
