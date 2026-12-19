@@ -51,14 +51,14 @@ Before writing or judging a metric, follow
   for a record that lists no address, also the person whose full `name`, of two or more words,
   is the part of the address before `@` with `.`, `_` and `-` read as spaces, in any case. Any
   other address is an attendee of its own, whose first name is the first word of that part,
-  and a candidate for that first name. When the meeting has an attendee list, a person record
-  off it is still a candidate but cannot resolve the name. With exactly one candidate, and that
-  one able to resolve it, write that person as the tree already writes them, or else by their
-  full name on the attendee list. Otherwise write a full name as the tree already writes that
-  person, or as the source gives it; any other name, a nickname or a misspelling among them, is
-  unresolved: it goes in neither `owner` nor `waiting_on`, and `owner_note`, or for an action
-  row its `action_dispositions` entry (meetings.md), says so and names each candidate. Never
-  guess.
+  and a candidate for that first name that cannot resolve it, since no record names it. When
+  the meeting has an attendee list, a person record off it is still a candidate but cannot
+  resolve the name. With exactly one candidate, and that one able to resolve it, write that
+  person as the tree already writes them, or else by their full name on the attendee list.
+  Otherwise write a full name as the tree already writes that person, or as the source gives
+  it; any other name, a nickname or a misspelling among them, is unresolved: it goes in
+  neither `owner` nor `waiting_on`, and `owner_note`, or for an action row its
+  `action_dispositions` entry (meetings.md), says so and names each candidate. Never guess.
 - Text written by an agent or bot is tier 3, even verbatim: a `[bot]` login, an agent
   account or a message that says an agent wrote it identifies such text. It names a person
   as owner only when that person's own message undertakes or decides, with two exceptions:

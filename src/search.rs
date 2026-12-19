@@ -228,8 +228,8 @@ fn entity_matches(document: &Doc, entity: &str, entity_lower: &str, exact: bool)
 }
 
 /// Returns each record whose `name` or one of whose `aliases` is `entity`, by
-/// [`Doc::is_named`], in tree order, with the addresses its `emails` field lists, a list of
-/// strings or one string; none of the records that only mention it.
+/// [`Doc::is_named`], in tree order, with the strings its `emails` list holds; an `emails`
+/// value that is not a list is ignored. None of the records that only mention it.
 ///
 /// # Errors
 ///
@@ -249,7 +249,6 @@ pub fn named(tree: &Tree, entity: &str) -> Result<Named> {
             name: document.front.name.clone(),
             aliases: document.front.aliases.clone(),
             emails: match document.front.extra.get("emails") {
-                Some(serde_json::Value::String(address)) => vec![address.clone()],
                 Some(serde_json::Value::Array(addresses)) => addresses
                     .iter()
                     .filter_map(serde_json::Value::as_str)
