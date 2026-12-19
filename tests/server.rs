@@ -3103,7 +3103,9 @@ fn a_client_too_old_for_paging_gets_409_and_keeps_its_unchanged_routes() -> Resu
 
 /// Cloud Run, a load balancer or a proxy can answer in place of the server, in text or HTML.
 /// The client read the body as JSON before it looked at the status, so the caller learned only
-/// that the body did not decode, and never that the answer was a 503.
+/// that the body did not decode, and never that the answer was a 503. A read answered `503` is
+/// sent again until its budget is spent, which this run shortens to 2 s, and the error it then
+/// fails with names the last answer.
 #[test]
 fn the_client_reports_the_status_of_an_answer_that_is_not_json() -> Result<()> {
     let front = support::fake_http::FakeHttp::start()?;
@@ -3111,7 +3113,11 @@ fn the_client_reports_the_status_of_an_answer_that_is_not_json() -> Result<()> {
     let elsewhere = support::scratch("remote-not-json-cwd")?;
     let remote = support::ctx_remote(
         &elsewhere,
-        &[("CTX_SERVER", &front.url(""))],
+        &[
+            ("CTX_SERVER", &front.url("")),
+            ("CTX_TEST_RETRY_PAUSE_MS", "100"),
+            ("CTX_TEST_RETRY_BUDGET_MS", "2000"),
+        ],
         &["search", "renewal"],
         None,
     )?;

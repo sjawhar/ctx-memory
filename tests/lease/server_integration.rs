@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context as _, Result};
+use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use chrono::{Duration, Utc};
 use ctx_memory::lease::Lease;
 use serde_json::{json, Value};
@@ -504,6 +504,31 @@ impl Logged {
         })
     }
 
+    /// The status `/v1/ready` answers now.
+    fn ready(&self) -> Result<u16> {
+        let response = self
+            .client
+            .get(format!("http://{}/v1/ready", self.tailnet))
+            .send()?;
+        Ok(response.status().as_u16())
+    }
+
+    /// Waits until `/v1/ready` answers `200`: the index build this copy started is over.
+    fn wait_until_ready(&self) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            let status = self.ready()?;
+            if status == 200 {
+                return Ok(());
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "/v1/ready still answered {status} after 120 s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
     /// Stops the server and returns what it wrote on standard error.
     fn stop_and_read_log(mut self) -> Result<String> {
         self.child
@@ -628,6 +653,119 @@ fn a_copy_past_its_handover_fails_a_write_another_copy_holds_the_lease_for() -> 
             .lines()
             .any(|line| line.starts_with("write deferred: ")),
         "a fault was logged as a handover: {logged}"
+    );
+    Ok(())
+}
+
+/// Empties the state directory of `tree`'s server, as a container starts with one empty, so the
+/// server rebuilds its record index from the share, and returns the path of that index's store.
+fn empty_state(tree: &Path) -> Result<PathBuf> {
+    let paths = support::ctx_local(tree, &["--json", "state", "path"])?;
+    ensure!(
+        paths.exit_code == 0,
+        "ctx state path failed: {}",
+        paths.stderr
+    );
+    let paths: Value = serde_json::from_str(&paths.stdout)?;
+    let state = paths
+        .pointer("/data/state_dir")
+        .and_then(Value::as_str)
+        .context("ctx state path named no state_dir")?;
+    let store = paths
+        .pointer("/data/store")
+        .and_then(Value::as_str)
+        .context("ctx state path named no store")?;
+    std::fs::remove_dir_all(state)?;
+    std::fs::create_dir_all(state)?;
+    Ok(PathBuf::from(store))
+}
+
+/// The `--handover` of [`a_copy_whose_build_outlasts_its_handover_still_defers_a_write`].
+const SHORT_HANDOVER: &str = "5";
+
+/// How long that test holds its copy's index build: longer than [`SHORT_HANDOVER`], so a
+/// handover counted from when the listeners open is over before the build ends.
+const BUILD_HELD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A copy's handover starts when its record index build ends, not when its listeners open. A
+/// startup probe on `/v1/ready` holds a rollout's traffic until the build is over, so that is
+/// when a copy meets its first write: in production the build ended 7 to 13 minutes after the
+/// start, and on one start a handover counted from the bind was over before the build ended.
+/// Here the copy binds at once (`--index-wait 0`) and its build is held past its `--handover`:
+/// the build's last step, its copy into the store, waits for the store's write lock rather than
+/// fail. A write sent once `/v1/ready` answers `200` still finds the old copy's lease and is
+/// deferred: `503` with `Retry-After`, and a `write deferred:` line.
+#[test]
+fn a_copy_whose_build_outlasts_its_handover_still_defers_a_write() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let cloud = Cloud::start()?;
+    let tree = fixture_clone("lease-handover-after-build")?;
+    fetch_window(&tree)?;
+    let store = empty_state(&tree)?;
+    let holder = Lease::acquire(BUCKET, "server", "server@old-copy")?;
+    let outcome = (|| -> Result<(u16, Answer, String)> {
+        let build = rusqlite::Connection::open(&store)?;
+        build.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;")?;
+        let server = Logged::start(
+            &tree,
+            &[
+                "--pull-interval",
+                "3600",
+                "--index-wait",
+                "0",
+                "--handover",
+                SHORT_HANDOVER,
+            ],
+            &cloud,
+        )?;
+        std::thread::sleep(BUILD_HELD);
+        let held = server.ready()?;
+        build.execute_batch("ROLLBACK")?;
+        drop(build);
+        server.wait_until_ready()?;
+        let put = server.post(
+            "/v1/records/put",
+            &json!({ "path": "decisions/cadence.md", "content": cited_record(), "session": "s" }),
+        )?;
+        Ok((held, put, server.stop_and_read_log()?))
+    })();
+    let lease = holder.check();
+    remove_fixture(&tree)?;
+
+    let (held, put, logged) = outcome?;
+    lease?;
+    assert_eq!(
+        held, 503,
+        "the build was over before the handover counted from the bind: {logged}"
+    );
+    assert_eq!(put.status, 503, "{}", put.body);
+    let pause: u64 = put
+        .retry_after
+        .as_deref()
+        .with_context(|| {
+            format!(
+                "the write was answered with no Retry-After: {}\n{logged}",
+                put.body
+            )
+        })?
+        .parse()?;
+    assert!(
+        (1..=120).contains(&pause),
+        "Retry-After is not the seconds until a takeover: {pause}"
+    );
+    assert!(
+        logged
+            .lines()
+            .any(|line| line.starts_with("write deferred: /v1/records/put 503 ")),
+        "no write deferred: line: {logged}"
+    );
+    assert!(
+        !logged
+            .lines()
+            .any(|line| line.starts_with("write failed: ")),
+        "a handover was logged as a failed write: {logged}"
     );
     Ok(())
 }
