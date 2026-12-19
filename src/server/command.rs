@@ -11,16 +11,19 @@ use axum::{Extension, Json};
 use clap::CommandFactory as _;
 use serde_json::json;
 
+use super::identity::Allowed;
 use super::request_log::Note;
 use super::{dropped, window_count, Deadline, Following, Listener, Shared};
 use crate::cli::{self, Remote};
 use crate::context::Context;
+use crate::context_source::{self, Scope, WindowContext};
 use crate::git::Repo;
 use crate::output::Sink;
 use crate::protocol::{self, Captured, CommandRequest, Draft};
 use crate::redact::one_line;
 use crate::remote::{flags_of, global_flag, Global};
 use crate::tree::Doc;
+use crate::unit::ContextAccess;
 
 /// The first words of the commands a remote caller may run.
 ///
@@ -33,12 +36,18 @@ const ALLOWED: &[&str] = &[
     "record", "eligible", "thread",
 ];
 
-/// Runs one command against a loaded tree and captures what it would have printed.
+/// Runs one command against a loaded tree and captures what it would have printed. A
+/// `thread --unit` says of the context source what `unit_context` allows.
 ///
 /// It reports through [`cli::run_reported`], the policy the binary itself uses, so a remote
 /// caller sees the same text, on the same stream, with the same exit code as a local run.
 #[must_use]
-pub fn run_captured(argv: &[String], drafts: Vec<Draft>, context: &Context) -> Captured {
+pub fn run_captured(
+    argv: &[String],
+    drafts: Vec<Draft>,
+    context: &Context,
+    unit_context: ContextAccess,
+) -> Captured {
     let drafts: Vec<Doc> = drafts
         .into_iter()
         .map(|draft| Doc::from_text(PathBuf::from(draft.path), draft.content))
@@ -48,13 +57,60 @@ pub fn run_captured(argv: &[String], drafts: Vec<Draft>, context: &Context) -> C
     let exit_code = cli::run_reported(
         std::iter::once("ctx").chain(argv.iter().map(String::as_str)),
         &mut Sink::new(&mut stdout, &mut stderr),
-        |parsed, sink| cli::run_loaded_with(parsed, context, &drafts, sink),
+        move |parsed, sink| cli::run_loaded_with(parsed, context, &drafts, unit_context, sink),
     );
     Captured {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
         exit_code,
     }
+}
+
+/// What a `thread --unit` of `key` may say of the context source, for the caller `email`, read
+/// before the command takes the tree for its unit: the program runs without the tree, as
+/// `/v1/context` runs it, so a slow context source holds up no other request. A caller
+/// `context_source.callers` does not name gets no answer. `None` when the request's deadline
+/// passed while it waited for the tree.
+///
+/// # Errors
+///
+/// Returns an error when the tree cannot be taken or `context_source.callers` cannot be read.
+fn unit_context(
+    shared: &Shared,
+    key: &str,
+    email: &str,
+    deadline: Option<Deadline>,
+) -> anyhow::Result<Option<ContextAccess>> {
+    let prepared = {
+        let context = shared.tree()?;
+        if deadline.is_some_and(Deadline::passed) {
+            return Ok(None);
+        }
+        let Some(source) = &context.config.context_source else {
+            return Ok(Some(ContextAccess::Given(None)));
+        };
+        if !Allowed::callers(&source.callers)?.admits(email) {
+            return Ok(Some(ContextAccess::Withheld));
+        }
+        context_source::scope::prepare(
+            &context,
+            Scope::Thread(key),
+            context_source::Limits::default(),
+        )
+    };
+    let label = Scope::Thread(key).label();
+    let answer = match prepared {
+        Ok(Some(prepared)) => context_source::read(prepared),
+        Ok(None) => WindowContext::empty(&label),
+        // The unit itself says what is wrong with a thread it cannot read; the context of one
+        // is only unavailable.
+        Err(error) => {
+            let mut answer = WindowContext::empty(&label);
+            answer.unavailable = Some(one_line(&format!("{error:#}")));
+            answer
+        }
+    };
+    Ok(Some(ContextAccess::Given(Some(answer))))
 }
 
 /// Answers `POST /v1/command`. What the request log says of it goes in `note`.
@@ -65,12 +121,15 @@ pub async fn command(
     body: Bytes,
 ) -> Response {
     let shared = &listener.shared;
-    match listener.caller(&headers).await {
-        Ok(caller) => note.caller(&caller),
+    let caller = match listener.caller(&headers).await {
+        Ok(caller) => {
+            note.caller(&caller);
+            caller
+        }
         Err(error) => {
             return error_response(shared, StatusCode::UNAUTHORIZED, &format!("{error:#}"))
         }
-    }
+    };
     let arrived = note.arrived().unwrap_or_else(std::time::Instant::now);
     let deadline = match Deadline::of(&headers, arrived) {
         Ok(deadline) => deadline,
@@ -92,6 +151,12 @@ pub async fn command(
         return error_response(shared, StatusCode::BAD_REQUEST, &message);
     }
     let record_text = parsed.as_ref().is_some_and(shows_a_record);
+    let unit = parsed.as_ref().and_then(|parsed| match &parsed.command {
+        cli::Command::Thread {
+            unit: Some(key), ..
+        } => Some(key.clone()),
+        _ => None,
+    });
     // The index this copy builds as it comes up is read by `resolve`, `cite verify` and the
     // mentions an answer carries, and a command that took the tree and then waited for that
     // build would hold it, so every later command waited too. The wait is here instead,
@@ -103,11 +168,23 @@ pub async fn command(
     }
     let running = Arc::clone(shared);
     let captured = tokio::task::spawn_blocking(move || {
+        let access = match unit {
+            Some(key) => match unit_context(&running, &key, &caller.email, deadline)? {
+                Some(access) => access,
+                None => return anyhow::Ok(None),
+            },
+            None => ContextAccess::Withheld,
+        };
         let context = running.tree()?;
         if deadline.is_some_and(Deadline::passed) {
             return anyhow::Ok(None);
         }
-        anyhow::Ok(Some(run_captured(&request.argv, request.drafts, &context)))
+        anyhow::Ok(Some(run_captured(
+            &request.argv,
+            request.drafts,
+            &context,
+            access,
+        )))
     })
     .await;
     match captured {

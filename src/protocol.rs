@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 
-use crate::marker;
+use crate::{ledger, marker};
 
 /// The version of the protocol below: these routes, their bodies and answers, and what each
 /// means. The server names it on every answer and the client on every request, both in
@@ -40,7 +40,13 @@ use crate::marker;
 ///   their text and `ctx resolve` print writes the author's kind in a slot before the name; the
 ///   ingest runner, whose `ctx` speaks the protocol of its own release, starts no session
 ///   against a server of another protocol, an older one among them.
-pub const VERSION: u32 = 5;
+/// - 6: the thread ledger. A change may carry the stamp of the thread whose extraction made it
+///   ([`ThreadStamp`]), and the server writes that thread's ledger entry ([`crate::ledger`]),
+///   puts its `Ctx-Thread` and `Ctx-Extractor` trailers on the commit, and answers with the
+///   entry ([`StampedChange`]); a stamped change may have no puts. `thread --unit` reads one
+///   thread's unit ([`crate::unit`]). Both are additions: what a client of protocol 5 sends means
+///   what it meant.
+pub const VERSION: u32 = 6;
 
 /// The header in which a request names its deadline: the milliseconds its client will still
 /// wait for the answer, its request timeout, which the server counts from when the request
@@ -79,6 +85,12 @@ pub const NAMED_SINCE: u32 = 4;
 /// an argument it does not know, as it refuses `--named`, so a client sends `open --kind` only to
 /// a server of this protocol or later.
 pub const OPEN_KIND_SINCE: u32 = 4;
+
+/// The oldest server protocol that takes a [`ThreadStamp`] on [`CHANGE_ROUTE`] and answers
+/// `thread --unit`. An older server reads the stamp as a field it does not know and writes the
+/// change with no ledger entry, and refuses `--unit` as an argument it does not know, so a
+/// client sends either only to a server of this protocol or later.
+pub const LEDGER_SINCE: u32 = 6;
 
 /// The `expect_sha256` of a writer that found no record at the path: the put creates it, and is
 /// stale if a record is there.
@@ -228,6 +240,39 @@ pub struct ChangeRequest {
     pub puts: Vec<RecordFile>,
     #[serde(default)]
     pub session: Option<String>,
+    /// The thread whose extraction made the change, whose ledger entry the server writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadStamp>,
+}
+
+/// The stamp of the thread whose extraction made a change ([`ChangeRequest::thread`]): what the
+/// server writes as the thread's ledger entry. A change stamped `written` puts or deletes at
+/// least one record; one stamped `unchanged`, `filtered` or `released` names none. `reason` says
+/// why a thread was `filtered` or `released`, and only those carry one. `covered_through` is the
+/// newest window the thread's unit held, which every outcome but `released` names: a release's
+/// is the newest window of the thread's stored messages, which the server reads.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadStamp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_through: Option<String>,
+    pub extractor: String,
+    pub key: String,
+    pub outcome: ledger::Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub version: String,
+}
+
+/// The answer to a stamped change: the entry the server wrote, and the commit and its record
+/// changes when the change committed. A change with no puts commits nothing and names neither.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct StampedChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<RecordChange>,
+    pub ledger: ledger::Entry,
 }
 
 /// One record a change deletes: its tree path and the [`sha256_hex`] of the record its writer

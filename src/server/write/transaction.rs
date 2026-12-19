@@ -101,6 +101,7 @@ impl From<anyhow::Error> for ApplyError {
 pub(super) fn apply(
     shared: &Shared,
     caller: &Caller,
+    by: &str,
     change: &Change,
     session: &str,
     started: Instant,
@@ -122,6 +123,7 @@ pub(super) fn apply(
         return Ok(Applied::Expired);
     }
     protect_ingest_notes(&tree, &edits)?;
+    stamp_agrees(&tree, change)?;
     // The lease is checked once the tree is this write's, and before the clone is touched: a
     // check made before the wait for the tree could be stale by the time the write starts, and
     // a copy that may not write leaves the tree and the remote exactly as it found them.
@@ -203,7 +205,48 @@ pub(super) fn apply(
             }
         }
     }
-    outcome
+    // A stamped change's thread entry is written once its commit is published, still under the
+    // tree, and once this copy has checked again that it holds the lease. If the entry cannot be
+    // written, the commit stands: the caller is told, and the same change sent again finds its
+    // records written and writes the entry then.
+    match (outcome, change.stamp()) {
+        (Ok(Applied::Committed(committed)), Some(stamped)) => {
+            let unwritten = |why: &str| {
+                format!(
+                    "the change was committed as {}, but its thread's ledger entry was not \
+                     written: {why}",
+                    committed.commit
+                )
+            };
+            if let Err(error) = shared.hold_lease() {
+                return Err(ApplyError::Unheld(anyhow!(unwritten(&format!(
+                    "{error:#}"
+                )))));
+            }
+            match super::stamp::write_committed(&tree, stamped, &committed, by) {
+                Ok(entry) => Ok(Applied::Stamped(committed, entry)),
+                Err(error) => Err(ApplyError::Server(anyhow!(unwritten(&format!(
+                    "{error:#}"
+                ))))),
+            }
+        }
+        (outcome, _) => outcome,
+    }
+}
+
+/// Checks a stamped change's thread against the store before anything is committed, as a stamp
+/// with no puts is checked: a thread the store holds no message of, or a window after its
+/// newest stored one, is the caller's mistake, and an entry of it would tell the marker that
+/// messages nobody read are covered.
+fn stamp_agrees(tree: &Context, change: &Change) -> Result<(), ApplyError> {
+    let Some(stamped) = change.stamp() else {
+        return Ok(());
+    };
+    match super::stamp::agrees(tree, &stamped.stamp.key, &stamped.covered_through) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(why)) => Err(ApplyError::Caller(anyhow!(why))),
+        Err(error) => Err(ApplyError::Server(error)),
+    }
 }
 
 fn protect_ingest_notes(context: &Context, edits: &[Edit<'_>]) -> Result<(), ApplyError> {
@@ -779,12 +822,16 @@ const SENT_AGAIN: &str = "sent-again";
 
 /// The message of the commit that publishes a write. Its subject names the one record it
 /// changes, or how many records a batch puts, which the body lists; the session is the last
-/// paragraph, a trailer.
+/// paragraph, a trailer, and a stamped change's thread and extractor are trailers after it.
 fn commit_message(change: &Change, paths: &[String], session: &str) -> String {
+    let trailers = change
+        .stamp()
+        .map(|stamped| super::stamp::trailers(&stamped.stamp))
+        .unwrap_or_default();
     match paths {
-        [path] => format!("{} {path}\n\nSession: {session}", change.verb()),
+        [path] => format!("{} {path}\n\nSession: {session}{trailers}", change.verb()),
         _ => format!(
-            "{} {} records\n\n{}\n\nSession: {session}",
+            "{} {} records\n\n{}\n\nSession: {session}{trailers}",
             change.verb(),
             paths.len(),
             paths.join("\n")

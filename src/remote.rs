@@ -560,6 +560,7 @@ impl Client {
                 deletes,
                 puts,
                 session: Some(session.to_owned()),
+                thread: None,
             },
             resend,
         )
@@ -1231,13 +1232,14 @@ fn later_flag(command: &Command) -> Option<(&'static str, &'static str, u32)> {
     match command {
         Command::Dossier { named: true, .. } => Some(("dossier", "--named", protocol::NAMED_SINCE)),
         Command::Open { kind: Some(_), .. } => Some(("open", "--kind", protocol::OPEN_KIND_SINCE)),
+        Command::Thread { unit: Some(_), .. } => Some(("thread", "--unit", protocol::LEDGER_SINCE)),
         _ => None,
     }
 }
 
 /// Runs a read command on the server and prints its answer. A command whose flag only a later
-/// protocol takes ([`later_flag`]: `dossier --named`, `open --kind`) goes only to a server of
-/// that protocol or later, and an older one is asked nothing.
+/// protocol takes ([`later_flag`]: `dossier --named`, `open --kind`, `thread --unit`) goes only
+/// to a server of that protocol or later, and an older one is asked nothing.
 fn forward(cli: &Cli, client: &Client, sink: &mut Sink<'_>) -> Result<Outcome> {
     if let Some((command, flag, since)) = later_flag(&cli.command) {
         if let Some(server) = client.too_old_for(since)? {

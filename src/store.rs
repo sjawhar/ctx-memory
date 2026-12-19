@@ -25,7 +25,22 @@ use crate::windows::{self, Window, WindowId};
 /// Schema 6 is schema 5 with each record's thread key (`thread_key` and its index).
 /// Schema 7 keeps schema 6's tables and recomputes every thread key, so a configured GitHub
 /// scheme's records group under their item.
-const SCHEMA_VERSION: u32 = 7;
+/// Schema 8 is schema 7 with the window that last delivered each version as a new message
+/// (`window`), which a thread's unit and its ledger entry name ([`crate::unit`],
+/// [`crate::ledger`]), and an index by source and time for the Calendar events join 3 reads.
+const SCHEMA_VERSION: u32 = 8;
+
+/// The condition that keeps, of each pointer, only the newest version a fetch saw: a query
+/// names its table `newest`.
+macro_rules! newest_version {
+    () => {
+        "rowid = (
+             SELECT rowid FROM record
+             WHERE pointer = newest.pointer
+             ORDER BY last_seen DESC, rowid DESC
+             LIMIT 1)"
+    };
+}
 
 /// Numbers the staging files of rebuilds that run at the same time in one process.
 static NEXT_REBUILD: AtomicUsize = AtomicUsize::new(0);
@@ -182,11 +197,13 @@ impl Store {
                 ts TEXT NOT NULL,
                 fetched_at TEXT NOT NULL,
                 last_seen TEXT NOT NULL,
+                window TEXT,
                 json TEXT NOT NULL,
                 PRIMARY KEY (pointer, version)
             );
             CREATE INDEX IF NOT EXISTS record_thread ON record(thread);
             CREATE INDEX IF NOT EXISTS record_thread_key ON record(thread_key, ts);
+            CREATE INDEX IF NOT EXISTS record_source_ts ON record(source, ts);
             CREATE INDEX IF NOT EXISTS record_author
                 ON record(json_extract(json, '$.author_id'), ts);
             CREATE TABLE IF NOT EXISTS source_metadata (
@@ -286,7 +303,7 @@ impl Store {
                 }
                 let (_, by_source) = window.records_by_source()?;
                 for (source, records) in by_source {
-                    store.put_all(&source, &records, fetched_at)?;
+                    store.put_delivered(&source, &records, fetched_at, Some(&window.id))?;
                 }
                 store.mark_indexed(&window.id)?;
             }
@@ -331,6 +348,23 @@ impl Store {
         records: &[Record],
         fetched_at: DateTime<Utc>,
     ) -> Result<usize> {
+        self.put_delivered(source, records, fetched_at, None)
+    }
+
+    /// [`Store::put_all`] for the records of a window: each version notes `window` as the window
+    /// that last delivered it as a new message, as long as no later fetch has seen it. A window
+    /// that carries a version again only as context for a new message (`context`, such as a
+    /// thread's parent beside a new reply) delivers nothing new of it, so the version keeps the
+    /// window it had; a version seen for the first time takes this window either way. A version
+    /// only a live resolution stored, `window` `None`, keeps the window it had.
+    fn put_delivered(
+        &self,
+        source: &str,
+        records: &[Record],
+        fetched_at: DateTime<Utc>,
+        window: Option<&WindowId>,
+    ) -> Result<usize> {
+        let window = window.map(WindowId::as_str);
         let transaction = self
             .conn
             .unchecked_transaction()
@@ -340,13 +374,13 @@ impl Store {
                 .prepare(
                     "INSERT OR IGNORE INTO record(
                          pointer, version, scheme, source, stream, thread, thread_key, ts,
-                         fetched_at, last_seen, json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
+                         fetched_at, last_seen, window, json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11)",
                 )
                 .context("preparing record insertion")?;
             let mut touch = transaction
                 .prepare(
-                    "UPDATE record SET last_seen = ?3
+                    "UPDATE record SET last_seen = ?3, window = COALESCE(?4, window)
                      WHERE pointer = ?1 AND version = ?2 AND last_seen < ?3",
                 )
                 .context("preparing record refresh")?;
@@ -372,12 +406,18 @@ impl Store {
                         record.thread_key(),
                         record.ts.to_rfc3339(),
                         fetched_at.to_rfc3339(),
+                        window,
                         json,
                     ])
                     .with_context(|| format!("storing record {}", record.pointer))?;
                 if added == 0 {
                     touch
-                        .execute(params![record.pointer, version, fetched_at.to_rfc3339()])
+                        .execute(params![
+                            record.pointer,
+                            version,
+                            fetched_at.to_rfc3339(),
+                            (!record.context).then_some(window).flatten()
+                        ])
                         .with_context(|| {
                             format!("recording this fetch of record {}", record.pointer)
                         })?;
@@ -401,7 +441,7 @@ impl Store {
         for window in self.unread(data)? {
             let (fetched_at, by_source) = window.records_by_source()?;
             for (source, records) in &by_source {
-                self.put_all(source, records, fetched_at)?;
+                self.put_delivered(source, records, fetched_at, Some(&window.id))?;
             }
             self.mark_indexed(&window.id)?;
         }
@@ -597,20 +637,9 @@ impl Store {
     ///
     /// Returns an error when SQLite cannot read the record or its stored JSON is invalid.
     pub fn get_sourced(&self, pointer: &str) -> Result<Option<(String, Record)>> {
-        let found = self
-            .conn
-            .query_row(
-                "SELECT source, json FROM record WHERE pointer = ?1
-                 ORDER BY last_seen DESC, rowid DESC
-                 LIMIT 1",
-                [pointer],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()
-            .context("reading record from store")?;
-        found
-            .map(|(source, json)| Ok((source, decode_record(&json)?)))
-            .transpose()
+        Ok(self
+            .stored(pointer)?
+            .map(|stored| (stored.source, stored.record)))
     }
 
     /// Returns every stored version of one pointer with the fetch time that first saw it,
@@ -651,16 +680,12 @@ impl Store {
         let thread = thread.to_string();
         let mut statement = self
             .conn
-            .prepare(
+            .prepare(concat!(
                 "SELECT json FROM record AS newest
-                 WHERE (pointer = ?1 OR thread = ?1)
-                   AND rowid = (
-                       SELECT rowid FROM record
-                       WHERE pointer = newest.pointer
-                       ORDER BY last_seen DESC, rowid DESC
-                       LIMIT 1)
-                 ORDER BY ts ASC, pointer ASC",
-            )
+                 WHERE (pointer = ?1 OR thread = ?1) AND ",
+                newest_version!(),
+                " ORDER BY ts ASC, pointer ASC"
+            ))
             .context("preparing thread lookup")?;
         let rows = statement
             .query_map([thread], |row| row.get::<_, String>(0))
@@ -680,39 +705,139 @@ impl Store {
     /// Returns an error when SQLite cannot read or a stored record cannot be decoded.
     pub fn thread_records(&self, key: &str) -> Result<Vec<Record>> {
         Ok(self
-            .thread_records_sourced(key)?
+            .thread_stored(key)?
             .into_iter()
-            .map(|(_, record)| record)
+            .map(|stored| stored.record)
             .collect())
     }
 
-    /// [`Self::thread_records`], each with the id of the source that stored it.
+    /// The newest version of each message in a thread, in source-time order, with the source
+    /// that delivered it and the window that last delivered it as a new message.
     ///
     /// # Errors
     ///
     /// Returns an error when SQLite cannot read or a stored record cannot be decoded.
-    pub fn thread_records_sourced(&self, key: &str) -> Result<Vec<(String, Record)>> {
+    pub fn thread_stored(&self, key: &str) -> Result<Vec<Stored>> {
         let mut statement = self
             .conn
+            .prepare_cached(concat!(
+                "SELECT source, window, json FROM record AS newest WHERE thread_key = ?1 AND ",
+                newest_version!(),
+                " ORDER BY ts ASC, pointer ASC"
+            ))
+            .context("preparing the stored thread lookup")?;
+        let rows = statement.query_map([key], stored_row)?;
+        rows.map(|row| decode_stored(row?)).collect()
+    }
+
+    /// The newest version of one message, with its source and the window that last delivered
+    /// it as a new message, or `None` when the store holds none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when SQLite cannot read or the stored record cannot be decoded.
+    pub fn stored(&self, pointer: &str) -> Result<Option<Stored>> {
+        self.conn
             .prepare_cached(
-                "SELECT source, json FROM record AS newest
-             WHERE thread_key = ?1
-               AND rowid = (
-                   SELECT rowid FROM record
-                   WHERE pointer = newest.pointer
-                   ORDER BY last_seen DESC, rowid DESC
-                   LIMIT 1)
-             ORDER BY ts ASC, pointer ASC",
+                "SELECT source, window, json FROM record WHERE pointer = ?1
+                 ORDER BY last_seen DESC, rowid DESC LIMIT 1",
             )
-            .context("preparing thread-key lookup")?;
-        let rows = statement.query_map([key], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        rows.map(|row| {
-            let (source, json) = row?;
-            Ok((source, decode_record(&json)?))
-        })
-        .collect()
+            .context("preparing the stored message lookup")?
+            .query_row([pointer], stored_row)
+            .optional()
+            .context("reading a stored message")?
+            .map(decode_stored)
+            .transpose()
+    }
+
+    /// Who wrote the newest version of one message, where, and when, read from the store's
+    /// columns and two JSON fields rather than the whole record, or `None` when the store holds
+    /// none. The joins ask this of every pointer a candidate record cites.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when SQLite cannot read.
+    pub fn authorship(&self, pointer: &str) -> Result<Option<Authorship>> {
+        let found = self
+            .conn
+            .prepare_cached(
+                "SELECT source, stream, thread_key, ts, json_extract(json, '$.author'),
+                        json_extract(json, '$.author_id')
+                 FROM record WHERE pointer = ?1
+                 ORDER BY last_seen DESC, rowid DESC LIMIT 1",
+            )
+            .context("preparing the authorship lookup")?
+            .query_row([pointer], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .optional()
+            .context("reading a message's authorship")?;
+        found
+            .map(|(source, stream, thread_key, ts, author, author_id)| {
+                Ok(Authorship {
+                    source,
+                    stream,
+                    thread_key,
+                    ts: decode_time(&ts)?,
+                    author,
+                    author_id,
+                })
+            })
+            .transpose()
+    }
+
+    /// The newest version of each message `sources` delivered whose time is within `from` and
+    /// `to`, inclusive, oldest first: the Calendar events a meeting's notes may belong to.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when SQLite cannot read or a stored record cannot be decoded.
+    pub fn delivered_between(
+        &self,
+        sources: &[String],
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<Stored>> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        let in_sources = (0..sources.len())
+            .map(|index| format!("?{}", index + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut statement = self
+            .conn
+            .prepare(&format!(
+                "SELECT source, window, json FROM record AS newest
+                 WHERE source IN ({in_sources}) AND ts >= ?1 AND ts <= ?2 AND {}
+                 ORDER BY ts ASC, pointer ASC",
+                newest_version!()
+            ))
+            .context("preparing the lookup by time")?;
+        // The stored times are RFC 3339 text, which sorts as time only when it is written
+        // alike: a minute either side takes in what a fraction of a second writes after the
+        // seconds, and the decoded times are compared here.
+        let wide_from = (from - chrono::Duration::minutes(1)).to_rfc3339();
+        let wide_to = (to + chrono::Duration::minutes(1)).to_rfc3339();
+        let parameters = [wide_from.as_str(), wide_to.as_str()]
+            .into_iter()
+            .chain(sources.iter().map(String::as_str));
+        let rows = statement.query_map(rusqlite::params_from_iter(parameters), stored_row)?;
+        let mut found = Vec::new();
+        for row in rows {
+            let stored = decode_stored(row?)?;
+            if stored.record.ts >= from && stored.record.ts <= to {
+                found.push(stored);
+            }
+        }
+        Ok(found)
     }
 
     /// The thread key of the newest stored version of a message.
@@ -1099,6 +1224,38 @@ fn decode_time(value: &str) -> Result<DateTime<Utc>> {
 
 fn decode_record(json: &str) -> Result<Record> {
     serde_json::from_str(json).context("decoding record stored in SQLite")
+}
+
+/// One stored message: its newest version, the source that delivered it, and the window that
+/// last delivered that version as a new message, `None` for one only a live resolution stored.
+#[derive(Clone, Debug)]
+pub struct Stored {
+    pub source: String,
+    pub window: Option<String>,
+    pub record: Record,
+}
+
+/// Who wrote one stored message, where, and when ([`Store::authorship`]).
+#[derive(Clone, Debug)]
+pub struct Authorship {
+    pub source: String,
+    pub stream: String,
+    pub thread_key: String,
+    pub ts: DateTime<Utc>,
+    pub author: Option<String>,
+    pub author_id: Option<String>,
+}
+
+fn stored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Option<String>, String)> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+fn decode_stored((source, window, json): (String, Option<String>, String)) -> Result<Stored> {
+    Ok(Stored {
+        source,
+        window,
+        record: decode_record(&json)?,
+    })
 }
 
 #[cfg(test)]

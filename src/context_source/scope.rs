@@ -193,7 +193,7 @@ fn newest_cited(
 ) -> Result<Option<super::CitedMessage>> {
     let store = Store::load(context.data()?, context.state()?)?;
     let mut newest: Option<super::CitedMessage> = None;
-    for pointer in crate::delta::cited_pointers(document, schemes) {
+    for pointer in crate::delta::cited_pointers(&document.raw, schemes) {
         let Some((_, record)) = store.get_sourced(&pointer)? else {
             continue;
         };
@@ -292,7 +292,7 @@ impl Cited {
     fn document(&self, found: &mut Found, document: &Doc) {
         let prefixes = &self.config.link_prefixes;
         found.scan(&document.raw, self.pattern.as_ref(), prefixes);
-        for pointer in cited_pointers(document, &self.schemes) {
+        for pointer in cited_pointers(&document.raw, &self.schemes) {
             if let Some(link) = github_link_configured(&pointer, &self.schemes) {
                 if prefixes.iter().any(|prefix| link.starts_with(prefix)) {
                     found.add(&link);

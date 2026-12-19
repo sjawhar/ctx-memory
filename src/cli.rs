@@ -175,11 +175,28 @@ pub enum Command {
         #[arg(long)]
         threads: bool,
     },
-    /// Describe the threads named by source pointers or record paths.
+    /// Describe the threads named by source pointers or record paths, or with --unit build one
+    /// thread's unit: its eligible messages, the records that cite it, the records of other
+    /// threads the joins find, and its ledger entry.
     Thread {
+        #[arg(conflicts_with = "unit")]
         pointers: Vec<String>,
-        #[arg(long = "record", value_name = "PATH")]
+        #[arg(long = "record", value_name = "PATH", conflicts_with = "unit")]
         records: Vec<String>,
+        /// Build the unit of the thread with this key.
+        #[arg(long, value_name = "KEY")]
+        unit: Option<String>,
+        /// With --unit: a named replay, in which every message of the thread is new.
+        #[arg(long, requires = "unit", conflicts_with_all = ["pointers", "records"])]
+        replay: bool,
+        /// With --unit: the unit's cap, in estimated tokens (150000 when omitted).
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "unit",
+            conflicts_with_all = ["pointers", "records"]
+        )]
+        max_tokens: Option<usize>,
     },
     /// List or count what the eligibility rule keeps and drops in stored windows.
     Eligible(EligibleArgs),
@@ -757,6 +774,13 @@ struct RulesPayload<'a> {
     /// fails on it; the rules answer stands for every other reader.
     #[serde(skip_serializing_if = "Option::is_none")]
     settle_error: Option<String>,
+    /// The tree's `extract.toml`, parsed: the settings only the thread ingest reads. `null`
+    /// when the tree has none or it cannot be read.
+    extract: serde_json::Value,
+    /// Why `extract.toml` could not be read, when it could not. Only `thread --unit`, which the
+    /// thread ingest reads, fails on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extract_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1007,11 +1031,12 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
 ///
 /// Returns an error when the command fails.
 pub fn run_loaded(cli: &Cli, context: &Context, sink: &mut Sink<'_>) -> Result<Outcome> {
-    run_loaded_with(cli, context, &[], sink)
+    run_loaded_with(cli, context, &[], crate::unit::ContextAccess::Read, sink)
 }
 
 /// Runs one parsed command against an already loaded tree, with drafts a remote caller sent
-/// for `cite verify` to check as text: each stands for the file the caller named by its path.
+/// for `cite verify` to check as text: each stands for the file the caller named by its path,
+/// and with what a `thread --unit` may say of the context source ([`crate::unit::ContextAccess`]).
 ///
 /// # Errors
 ///
@@ -1020,6 +1045,7 @@ pub fn run_loaded_with(
     cli: &Cli,
     context: &Context,
     drafts: &[Doc],
+    unit_context: crate::unit::ContextAccess,
     sink: &mut Sink<'_>,
 ) -> Result<Outcome> {
     dispatch(
@@ -1028,17 +1054,21 @@ pub fn run_loaded_with(
             context,
             drafts,
             json: cli.json,
+            unit_context,
             sink,
         },
     )
 }
 
-/// One command's execution environment: the loaded tree, the drafts a remote caller sent, the
-/// output format, and where the output goes.
+/// One command's execution environment: the loaded tree, the drafts a remote caller sent, what a
+/// thread's unit may say of the context source, the output format, and where the output goes.
 pub struct Run<'ctx, 'sink> {
     context: &'ctx Context,
     drafts: &'ctx [Doc],
     json: bool,
+    /// What the one `thread --unit` of this run may say of the context source; taken once, and
+    /// [`crate::unit::ContextAccess::Withheld`] after that, so no second read says more.
+    unit_context: crate::unit::ContextAccess,
     sink: &'ctx mut Sink<'sink>,
 }
 
@@ -1058,6 +1088,10 @@ impl Run<'_, '_> {
 /// # Errors
 ///
 /// Returns an error when the command fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per command, each a call or a few lines"
+)]
 fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
     match command {
         Command::Rules => run_rules(run),
@@ -1112,7 +1146,15 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         } => run_delta(run, window.as_deref(), *write, *threads),
         Command::Cursor { command } => run_cursor(run, command),
         Command::Pending { limit, threads } => run_pending(run, *limit, *threads),
-        Command::Thread { pointers, records } => run_thread(run, pointers, records),
+        Command::Thread {
+            unit: Some(key),
+            replay,
+            max_tokens,
+            ..
+        } => run_unit(run, key, *replay, *max_tokens),
+        Command::Thread {
+            pointers, records, ..
+        } => run_thread(run, pointers, records),
         Command::Eligible(arguments) => run_eligible(run, arguments),
         Command::Context {
             max_subjects,
@@ -1657,6 +1699,7 @@ fn run_rules(run: &mut Run<'_, '_>) -> Result<Outcome> {
         .rules()
         .ok_or_else(|| anyhow!("rules.md is missing from the tree root"))?;
     let (settle, settle_error) = crate::settle::rules(&run.context.config, &run.context.tree.root);
+    let (extract, extract_error) = crate::extract_toml::for_rules(&run.context.tree.root);
     let payload = RulesPayload {
         path: document.rel.to_string_lossy().into_owned(),
         bytes: document.raw.len(),
@@ -1673,6 +1716,8 @@ fn run_rules(run: &mut Run<'_, '_>) -> Result<Outcome> {
         schemas: records_schema::files(&run.context.tree)?,
         settle,
         settle_error,
+        extract,
+        extract_error,
     };
     // The rules page and each schema are the tree's own text, printed without the control
     // characters that would drive a terminal.
@@ -1699,7 +1744,7 @@ fn run_record_show(run: &mut Run<'_, '_>, path: &str) -> Result<Outcome> {
             .json
             .then(|| -> Result<Vec<String>> {
                 let schemes = crate::source::configured_schemes(&run.context.config.sources)?;
-                Ok(crate::delta::cited_pointers(document, &schemes)
+                Ok(crate::delta::cited_pointers(&document.raw, &schemes)
                     .into_iter()
                     .collect())
             })
@@ -1936,5 +1981,37 @@ fn run_thread(run: &mut Run<'_, '_>, pointers: &[String], records: &[String]) ->
     run.emit("thread", &payload, |payload, out| {
         thread::print(&payload.threads, out)
     })?;
+    Ok(Outcome::Pass)
+}
+
+fn run_unit(
+    run: &mut Run<'_, '_>,
+    key: &str,
+    replay: bool,
+    max_tokens: Option<usize>,
+) -> Result<Outcome> {
+    let options = crate::unit::Options {
+        replay,
+        max_tokens: max_tokens.unwrap_or(crate::unit::MAX_TOKENS),
+    };
+    let unit = crate::unit::build(run.context, key, options, run.unit_context.take())?;
+    // Each join 3 miss is a line of its own on standard error, which a log counts by zone:
+    // notes in a zone the table does not hold, and notes in a zone it holds that matched no
+    // event.
+    for miss in &unit.zone_misses {
+        let message = output::printable(&miss.message);
+        let zone = output::printable(&miss.zone);
+        match miss.miss {
+            crate::unit::joins::Miss::NotInTable => writeln!(
+                run.sink.err,
+                "ctx thread: {message} join 3: zone {zone} not in NOTES_ZONES"
+            )?,
+            crate::unit::joins::Miss::NoEvent => writeln!(
+                run.sink.err,
+                "ctx thread: {message} join 3: no event for zone {zone}"
+            )?,
+        }
+    }
+    run.emit("thread", &unit, crate::unit::print)?;
     Ok(Outcome::Pass)
 }
