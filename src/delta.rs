@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_replace;
 use crate::config::SourceConfig;
-use crate::eligibility::Eligibility;
+use crate::eligibility::{AuthorKind, Eligibility};
 use crate::embed::{cosine, Embed, MEANING_THRESHOLD};
 use crate::exclude::Exclusion;
 use crate::index;
@@ -22,6 +22,7 @@ use crate::record::Record;
 use crate::schema::{OPEN_KINDS, OPEN_STATES};
 use crate::source::slack::Mentions;
 use crate::source::{self, MAX_POINTER_BYTES};
+use crate::store::Store;
 use crate::tree::{Doc, Tree};
 use crate::windows::{self, SourcedRecord, Window, WindowId};
 
@@ -75,6 +76,10 @@ pub struct NewMessage {
     pub label: Option<String>,
     pub ts: DateTime<Utc>,
     pub author: Option<String>,
+    /// Who wrote it, when an agent or a bot did ([`Delta::name_authors`]): an answer names it,
+    /// and a window's `delta.json` never holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_kind: Option<AuthorKind>,
     pub is_reply: bool,
     pub thread: Option<String>,
     pub excerpt: String,
@@ -88,6 +93,9 @@ pub struct ReplyRef {
     pub pointer: String,
     pub ts: DateTime<Utc>,
     pub author: Option<String>,
+    /// As [`NewMessage::author_kind`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_kind: Option<AuthorKind>,
     pub how: String,
     pub excerpt: String,
 }
@@ -443,6 +451,41 @@ impl Delta {
         }
         Ok(())
     }
+
+    /// Names the kind of the author of each of the `oldest` first new messages when an agent or
+    /// a bot wrote it, as `eligibility` tells it from the message `store` holds now
+    /// ([`Eligibility::author_kind`]): what `ctx resolve` marks beside the author. A reply of an
+    /// open item takes the kind of the new message it is. A person's message, one past `oldest`,
+    /// and one the store does not hold names none. The store is read once for each message named.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be read.
+    pub fn name_authors(
+        &mut self,
+        store: &Store,
+        eligibility: &Eligibility,
+        oldest: usize,
+    ) -> Result<()> {
+        for message in self.new_messages.iter_mut().take(oldest) {
+            message.author_kind = store
+                .get_sourced(&message.pointer)?
+                .map(|(_, record)| eligibility.author_kind(&record))
+                .filter(|kind| matches!(kind, AuthorKind::Agent | AuthorKind::Bot));
+        }
+        let named: BTreeMap<&str, AuthorKind> = self
+            .new_messages
+            .iter()
+            .take(oldest)
+            .filter_map(|message| Some((message.pointer.as_str(), message.author_kind?)))
+            .collect();
+        for flag in &mut self.unreviewed {
+            for reply in &mut flag.replies {
+                reply.author_kind = named.get(reply.pointer.as_str()).copied();
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Counts the bytes written to it, and how many of them are `"` or `\`, and keeps none.
@@ -666,6 +709,7 @@ fn match_arrivals(
             label: arrival.record.label.clone(),
             ts: arrival.record.ts,
             author: arrival.record.author.clone(),
+            author_kind: None,
             is_reply: arrival.record.thread.is_some(),
             thread: arrival.record.thread.clone(),
             excerpt: excerpt(&arrival.record.text),
@@ -747,6 +791,7 @@ fn flag_matches(
                     pointer: arrival.record.pointer.clone(),
                     ts: arrival.record.ts,
                     author: arrival.record.author.clone(),
+                    author_kind: None,
                     how: matched.how.clone(),
                     excerpt: excerpt(&arrival.record.text),
                 });
@@ -1059,8 +1104,9 @@ fn render_unreviewed(lines: &mut Vec<String>, flags: &[OpenFlag]) {
                 ""
             };
             let author = reply.author.as_deref().unwrap_or("unknown");
+            let author_kind = reply.author_kind.map_or("", AuthorKind::marker);
             lines.push(format!(
-                "  - {} {author} ({}) `{}`{marker}: {}",
+                "  - {} {author}{author_kind} ({}) `{}`{marker}: {}",
                 reply.ts, reply.how, reply.pointer, reply.excerpt
             ));
         }
@@ -1135,8 +1181,9 @@ fn render_messages(lines: &mut Vec<String>, messages: &[NewMessage]) {
         };
         let label = message.label.as_deref().unwrap_or("unlabeled");
         let author = message.author.as_deref().unwrap_or("unknown");
+        let author_kind = message.author_kind.map_or("", AuthorKind::marker);
         lines.push(format!(
-            "- {label} {} {author} {kind} → {targets}",
+            "- {label} {} {author}{author_kind} {kind} → {targets}",
             message.ts
         ));
         lines.push(format!("  `{}` {}", message.pointer, message.excerpt));

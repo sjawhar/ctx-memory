@@ -59,9 +59,12 @@ Before writing or judging a metric, follow
   it; any other name, a nickname or a misspelling among them, is unresolved: it goes in
   neither `owner` nor `waiting_on`, and `owner_note`, or for an action row its
   `action_dispositions` entry (meetings.md), says so and names each candidate. Never guess.
-- Text written by an agent or bot is tier 3, even verbatim: a `[bot]` login, an agent
-  account or a message that says an agent wrote it identifies such text. It names a person
-  as owner only when that person's own message undertakes or decides, with two exceptions:
+- Text written by an agent or bot is tier 3, even verbatim. Any one of these identifies it:
+  an author ctx marks `(bot)` or `(agent)`, or whose `author_kind` is `bot` or `agent`; in
+  `records.jsonl`, a `raw` with a Slack `bot_id` or the `subtype` `bot_message`, or GitHub's
+  `author_type` `Bot`; a `[bot]` login; an agent account; or a message that says an agent
+  wrote it. It names a person as owner only when that person's own message undertakes or
+  decides, with two exceptions:
   a meeting action row that names a person, and a formal GitHub review request or assignment
   naming the person asked. Agent-authored text stays tier 3 in both exceptions. A bot's
   "we'll link it when it merges" is not a person's commitment. It needs an open item only

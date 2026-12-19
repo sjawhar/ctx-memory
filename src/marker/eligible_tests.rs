@@ -49,6 +49,7 @@ fn serving<'a>(
         eligibility,
         budget: usize::MAX,
         page_messages,
+        store: None,
         mentions: None,
     }
 }
@@ -128,6 +129,7 @@ fn window(data: &DataDir, messages: &[Message]) -> Result<Vec<u8>> {
             label: Some(label.to_owned()),
             ts: time(minute)?,
             author: Some(listed.author.to_owned()),
+            author_kind: None,
             is_reply: false,
             thread: None,
             excerpt: "a message".to_owned(),

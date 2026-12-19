@@ -479,6 +479,7 @@ fn staleness_tracks_current_last_reviewed_date() -> Result<()> {
                 pointer: "echo:C0EXAMPLE01/reply".to_owned(),
                 ts: timestamp("2026-10-25T10:00:00Z")?,
                 author: Some("Bob".to_owned()),
+                author_kind: None,
                 how: "pointer".to_owned(),
                 excerpt: "A review reply.".to_owned(),
             }],
@@ -535,6 +536,7 @@ fn flagged_window(windows: &Path, name: &str, replies: &[(&str, &str)]) -> Resul
                 pointer: (*pointer).to_owned(),
                 ts: timestamp(sent)?,
                 author: Some("Bob".to_owned()),
+                author_kind: None,
                 how: "pointer".to_owned(),
                 excerpt: "A review reply.".to_owned(),
             })
@@ -754,6 +756,7 @@ fn ctx_open_shows_unreviewed_replies_for_configured_sources() -> Result<()> {
                     pointer: "echo:C0EXAMPLE01/reply".to_owned(),
                     ts: timestamp("2026-10-25T10:00:00Z")?,
                     author: Some("Bob".to_owned()),
+                    author_kind: None,
                     how: "pointer".to_owned(),
                     excerpt: "A matching reply.".to_owned(),
                 }],

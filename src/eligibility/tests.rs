@@ -81,6 +81,38 @@ scheme = "workmail"
 github_notification_rule = "eligible-only"
 "#;
 
+const RULED_WITH_SLACK: &str = r#"
+version = 1
+id = "example"
+
+[[sources]]
+id = "github"
+kind = "github"
+person_login = "example-person"
+agent_logins = ["*-agent"]
+
+[[sources]]
+id = "slack"
+kind = "slack"
+"#;
+
+const UNRULED: &str = r#"
+version = 1
+id = "example"
+
+[[sources]]
+id = "slack"
+kind = "slack"
+
+[[sources]]
+id = "github"
+kind = "github"
+
+[[sources]]
+id = "mail"
+kind = "gmail"
+"#;
+
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
 fn tree_config(text: &str) -> Result<TreeConfig> {
@@ -133,6 +165,24 @@ fn notification(id: &str, headers: &[(&str, &str)], text: &str) -> Record {
         aliases: Vec::new(),
         context: false,
         raw: json!({"id": id, "threadId": id, "payload": {"headers": headers}}),
+    }
+}
+
+fn slack(raw: Value) -> Record {
+    Record {
+        pointer: "slack:C0EXAMPLE01/1792951800.000100".to_owned(),
+        stream: "C0EXAMPLE01".to_owned(),
+        ts: at("2026-10-25T12:00:00Z"),
+        label: Some("#general".to_owned()),
+        author: Some("example-reports".to_owned()),
+        author_id: raw.get("user").and_then(Value::as_str).map(str::to_owned),
+        thread: None,
+        title: None,
+        url: None,
+        text: "Runner minutes yesterday: 1,200.".to_owned(),
+        aliases: Vec::new(),
+        context: false,
+        raw,
     }
 }
 
@@ -961,6 +1011,96 @@ fn review_request_mail_keeps_a_text_mention_even_when_an_agent_sent_it() -> Resu
             "{sender}"
         );
         assert!(rule.admits(&record), "{sender}");
+    }
+    Ok(())
+}
+
+/// The rule judges no Slack message, and still tells who wrote one from what Slack says of it:
+/// a bot when an app posted it (`bot_id`) or an integration did (`bot_message`), a person when
+/// it names only a user, and unknown when it names neither.
+#[test]
+fn a_slack_message_is_a_bot_s_when_slack_says_an_app_sent_it() -> Result<()> {
+    let cases = [
+        (
+            json!({"user": "U0EXAMPLEB", "bot_id": "B0EXAMPLE1", "app_id": "A0EXAMPLE1"}),
+            AuthorKind::Bot,
+        ),
+        (
+            json!({"subtype": "bot_message", "username": "example-deploys"}),
+            AuthorKind::Bot,
+        ),
+        (json!({"user": "U0EXAMPLEA"}), AuthorKind::Person),
+        (json!({"subtype": "channel_join"}), AuthorKind::Unknown),
+    ];
+    for config in [RULED_WITH_SLACK, UNRULED] {
+        let rule = Eligibility::configured(&tree_config(config)?)?;
+        for (raw, kind) in &cases {
+            let message = slack(raw.clone());
+            assert_eq!(
+                rule.verdict(&message),
+                verdict(true, Reason::NotRuled, *kind),
+                "{raw}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A GitHub source that names no person is not ruled, and still tells a bot from a person as
+/// the rule does; with no agent pattern, no login is an agent's.
+#[test]
+fn an_unruled_github_source_tells_bots_from_people() -> Result<()> {
+    let rule = Eligibility::configured(&tree_config(UNRULED)?)?;
+    assert!(rule.is_off());
+    let cases = [
+        ("example-implementer[bot]", Some("Bot"), AuthorKind::Bot),
+        ("Copilot", Some("Bot"), AuthorKind::Bot),
+        ("build-bot[bot]", None, AuthorKind::Bot),
+        ("ada", Some("User"), AuthorKind::Person),
+        ("ada-agent", Some("User"), AuthorKind::Person),
+    ];
+    for (login, account, kind) in cases {
+        let comment = record(
+            "github:example-org/tasks#7/comment/11",
+            "comment",
+            login,
+            "looks fine",
+            json!({"author_type": account}),
+        );
+        assert_eq!(
+            rule.verdict(&comment),
+            verdict(true, Reason::NotRuled, kind),
+            "{login}"
+        );
+    }
+    Ok(())
+}
+
+/// Mail the rule does not judge still names who sent GitHub's notification mail, by its
+/// `X-GitHub-Sender`; other mail names no kind.
+#[test]
+fn unruled_github_mail_names_its_sender_s_kind() -> Result<()> {
+    let rule = Eligibility::configured(&tree_config(UNRULED)?)?;
+    let from = |sender: &str| {
+        notification(
+            "aaaaaaaaaaaaaaaa",
+            &[("X-GitHub-Reason", "comment"), ("X-GitHub-Sender", sender)],
+            "Closed as completed.",
+        )
+    };
+    for (mail, kind) in [
+        (from("example-implementer[bot]"), AuthorKind::Bot),
+        (from("ada"), AuthorKind::Person),
+        (
+            notification("bbbbbbbbbbbbbbbb", &[], "A letter."),
+            AuthorKind::Unknown,
+        ),
+    ] {
+        assert_eq!(
+            rule.verdict(&mail),
+            verdict(true, Reason::NotRuled, kind),
+            "{mail:?}"
+        );
     }
     Ok(())
 }

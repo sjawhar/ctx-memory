@@ -43,7 +43,7 @@ use crate::search;
 use crate::server;
 use crate::session_id;
 use crate::slack_login;
-use crate::source::slack::{slack_schemes, Mentions};
+use crate::source::slack::Mentions;
 use crate::source::{
     self, FetchRequest, Request as SourceRequest, ResolveRequest, Session, SourceRef,
 };
@@ -1358,27 +1358,33 @@ fn run_delta(
     }
     let eligibility = Eligibility::configured(&context.config)?;
     let mut shown = delta::read_required(&window, &exclusion, &eligibility)?;
-    // A delta quotes each new message, which a Slack message serves with the people it
-    // mentions named by the names the store holds, whatever the window's file says.
-    let slack = slack_schemes(&context.config.sources)?;
-    if !slack.is_empty() {
-        let store = Store::load(data, context.state()?)?;
-        shown.serve(&Mentions::new(&store, &context.config.sources)?)?;
+    // The store names each message's author kind and a Slack message's mentions, and a thread
+    // view reads it; a tree none of whose sources tells who wrote a message builds none for the
+    // delta alone.
+    let store = if eligibility.tells_authors() || threads {
+        Some(Store::load(data, context.state()?)?)
+    } else {
+        None
+    };
+    if let Some(store) = store.as_ref().filter(|_| eligibility.tells_authors()) {
+        // A delta quotes each new message, which a Slack message serves with the people it
+        // mentions named by the names the store holds, whatever the window's file says.
+        shown.serve(&Mentions::new(store, &context.config.sources)?)?;
+        shown.name_authors(store, &eligibility, usize::MAX)?;
     }
     // What is printed is also what a server answers with, so it is cut to one answer's size;
     // `omitted_messages` counts what the window's own delta.json lists beyond it.
     shown.fit(delta::ANSWER_DELTA_BYTES);
-    if threads {
-        let store = Store::load(data, context.state()?)?;
+    if let Some(store) = store.as_ref().filter(|_| threads) {
         let schemes = source::configured_schemes(&context.config.sources)?;
-        let citing = Citing::build(&context.tree, &schemes, &store)?;
+        let citing = Citing::build(&context.tree, &schemes, store)?;
         let threads = thread::view(
             shown
                 .new_messages
                 .iter()
                 .map(|message| (window.id.as_str(), message)),
             &citing,
-            &store,
+            store,
             &eligibility,
         )?;
         let payload = DeltaThreadPayload {

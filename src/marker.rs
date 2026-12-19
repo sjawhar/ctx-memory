@@ -27,7 +27,7 @@ use crate::delta::{self, Delta, NewMessage};
 use crate::eligibility::Eligibility;
 use crate::exclude::Exclusion;
 use crate::output::printable;
-use crate::source::slack::{slack_schemes, Mentions};
+use crate::source::slack::Mentions;
 use crate::store::Store;
 use crate::thread::{self, Citing, ThreadView};
 use crate::windows::{self, Status, Window, WindowId};
@@ -230,7 +230,7 @@ fn refused(why: String) -> anyhow::Error {
 /// they agree on where a page ends.
 pub const PENDING_ANSWER_BYTES: usize = 240 * 1024;
 
-/// What one answer is held to, and the names it serves Slack mentions with.
+/// What one answer is held to, and the store it names authors' kinds and Slack mentions from.
 struct Serving<'a> {
     exclusion: &'a Exclusion,
     /// The eligibility rule, which leaves out what it refuses in windows already fetched.
@@ -239,6 +239,7 @@ struct Serving<'a> {
     budget: usize,
     /// The most new messages it lists: the tree's `[ingest] page_messages`.
     page_messages: usize,
+    store: Option<&'a Store>,
     mentions: Option<&'a Mentions<'a>>,
 }
 
@@ -251,21 +252,17 @@ fn serving<T>(
     let exclusion = Exclusion::configured(&context.config)?;
     let eligibility = Eligibility::configured(&context.config)?;
     let page_messages = context.config.ingest.page_messages;
-    let schemes = slack_schemes(&context.config.sources)?;
-    if schemes.is_empty() {
-        return work(
-            data,
-            &Serving {
-                exclusion: &exclusion,
-                eligibility: &eligibility,
-                budget: PENDING_ANSWER_BYTES,
-                page_messages,
-                mentions: None,
-            },
-        );
-    }
-    let store = Store::load(data, context.state()?)?;
-    let mentions = Mentions::new(&store, &context.config.sources)?;
+    // The store names each listed message's author kind and a Slack message's mentions; a tree
+    // none of whose sources tells who wrote a message needs neither, and builds no store.
+    let store = if eligibility.tells_authors() {
+        Some(Store::load(data, context.state()?)?)
+    } else {
+        None
+    };
+    let mentions = store
+        .as_ref()
+        .map(|store| Mentions::new(store, &context.config.sources))
+        .transpose()?;
     work(
         data,
         &Serving {
@@ -273,7 +270,8 @@ fn serving<T>(
             eligibility: &eligibility,
             budget: PENDING_ANSWER_BYTES,
             page_messages,
-            mentions: Some(&mentions),
+            store: store.as_ref(),
+            mentions: mentions.as_ref(),
         },
     )
 }
@@ -503,7 +501,8 @@ fn page_in(
 /// ([`page`]) are left out.
 ///
 /// Each message's excerpt is cut from the text ctx serves for it now ([`Delta::serve`]), so a
-/// Slack message reads with the people it mentions named by the names the store holds.
+/// Slack message reads with the people it mentions named by the names the store holds, and an
+/// agent's or a bot's message names its author's kind ([`Delta::name_authors`]).
 ///
 /// # Errors
 ///
@@ -513,9 +512,17 @@ pub fn pending(context: &Context, limit: Option<usize>, threads: bool) -> Result
     serving(context, |data, serving| {
         let mut pending = pending_in(data, limit, serving)?;
         if threads {
-            let store = Store::load(data, context.state()?)?;
+            // A tree none of whose sources tells who wrote a message built no store to serve
+            // with, and the thread view still reads one.
+            let loaded;
+            let store = if let Some(store) = serving.store {
+                store
+            } else {
+                loaded = Store::load(data, context.state()?)?;
+                &loaded
+            };
             let schemes = crate::source::configured_schemes(&context.config.sources)?;
-            let citing = Citing::build(&context.tree, &schemes, &store)?;
+            let citing = Citing::build(&context.tree, &schemes, store)?;
             let messages = pending.delta.as_ref().map_or_default(|delta| {
                 delta
                     .new_messages
@@ -530,7 +537,7 @@ pub fn pending(context: &Context, limit: Option<usize>, threads: bool) -> Result
                         .map(|message| (window.window.as_str(), *message))
                 })
             });
-            let threads = thread::view(listed, &citing, &store, serving.eligibility)?;
+            let threads = thread::view(listed, &citing, store, serving.eligibility)?;
             pending.threads = Some(threads);
         }
         Ok(pending)
@@ -615,6 +622,13 @@ fn unworked(
     }
     if let Some(mentions) = serving.mentions {
         delta.serve(mentions)?;
+    }
+    // Named before the answer is sized, so the bytes the kinds take count against its budget and
+    // every reader of a page agrees where it ends. An answer lists at most one page of a window,
+    // its oldest messages, so only those are read: naming the rest of a large window on every
+    // page would read it again and again.
+    if let Some(store) = serving.store {
+        delta.name_authors(store, serving.eligibility, serving.page_messages)?;
     }
     let dir = window.dir.strip_prefix(data.root()).with_context(|| {
         format!(
@@ -1027,6 +1041,7 @@ mod tests {
                     label: None,
                     ts: end,
                     author: None,
+                    author_kind: None,
                     is_reply: false,
                     thread: None,
                     excerpt: String::new(),
@@ -1067,6 +1082,7 @@ mod tests {
             eligibility: &OFF,
             budget: usize::MAX,
             page_messages,
+            store: None,
             mentions: None,
         }
     }

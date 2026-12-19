@@ -12,6 +12,11 @@
 //! other mail is not ruled.
 //!
 //! Without a `person_login` the rule is off and every message is kept.
+//!
+//! Each verdict also says who wrote the message ([`AuthorKind`]), and readers name an agent's or
+//! a bot's message by it (`record::render`). A message the rule does not judge is still told
+//! by what its source keeps: a Slack message by what Slack says of its sender, and a GitHub
+//! record or GitHub's notification mail by the same test of the account as the rule's.
 
 pub mod check;
 pub mod raw;
@@ -59,6 +64,7 @@ static DROPPED: Mutex<DroppedCache> = Mutex::new(BTreeMap::new());
 /// The rule each pointer scheme is judged by.
 pub struct Eligibility {
     rules: BTreeMap<String, Rule>,
+    unruled: BTreeMap<String, Unruled>,
     fingerprint: u64,
 }
 
@@ -69,6 +75,14 @@ enum Rule {
         /// [`TEAM_REQUEST_SHAPE`].
         team_request: Regex,
     },
+}
+
+/// A configured source the rule does not judge, by what tells who wrote its messages.
+#[derive(Clone, Copy)]
+enum Unruled {
+    Slack,
+    Github,
+    Gmail,
 }
 
 /// A GitHub source's eligibility settings: `person_login`, the person whose work the rule
@@ -160,7 +174,7 @@ pub enum Decision {
 }
 
 /// Who wrote a message, as the rule tells.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AuthorKind {
     Person,
@@ -254,10 +268,22 @@ impl AuthorKind {
             Self::Unknown => "unknown",
         }
     }
+
+    /// What a reader prints after the author's name: ` (agent)` or ` (bot)` for an agent's or
+    /// a bot's message, and nothing for anyone else's.
+    #[must_use]
+    pub const fn marker(self) -> &'static str {
+        match self {
+            Self::Agent => " (agent)",
+            Self::Bot => " (bot)",
+            Self::Person | Self::Unknown => "",
+        }
+    }
 }
 
 impl Verdict {
-    /// The verdict on a message the rule does not judge: kept, its author unknown.
+    /// The verdict on a message the rule does not judge and whose author nothing tells: kept,
+    /// its author unknown.
     pub const NOT_RULED: Self = Self::new(Reason::NotRuled, AuthorKind::Unknown);
 
     #[must_use]
@@ -284,7 +310,9 @@ impl Verdict {
 impl Eligibility {
     /// The rule the tree's sources configure: a GitHub source with `person_login` rules its
     /// scheme, and a Gmail source with `github_notification_rule = "eligible-only"` rules its
-    /// scheme with the person of the one GitHub source that names one.
+    /// scheme with the person of the one GitHub source that names one. Every other Slack,
+    /// GitHub and Gmail source's scheme is unruled, and its verdicts still say who wrote each
+    /// message.
     ///
     /// # Errors
     ///
@@ -346,7 +374,24 @@ impl Eligibility {
             named.rule.hash(&mut hasher);
         }
         let fingerprint = if rules.is_empty() { 0 } else { hasher.finish() };
-        Ok(Self { rules, fingerprint })
+        let mut unruled = BTreeMap::new();
+        for source in &config.sources {
+            let kind = match source.kind.as_str() {
+                "slack" => Unruled::Slack,
+                "github" => Unruled::Github,
+                "gmail" => Unruled::Gmail,
+                _ => continue,
+            };
+            let scheme = crate::source::scheme(source)?;
+            if !rules.contains_key(&scheme) {
+                unruled.insert(scheme, kind);
+            }
+        }
+        Ok(Self {
+            rules,
+            unruled,
+            fingerprint,
+        })
     }
 
     /// The rule that keeps every message.
@@ -354,6 +399,7 @@ impl Eligibility {
     pub const fn off() -> Self {
         Self {
             rules: BTreeMap::new(),
+            unruled: BTreeMap::new(),
             fingerprint: 0,
         }
     }
@@ -362,6 +408,13 @@ impl Eligibility {
     #[must_use]
     pub fn is_off(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    /// Whether any configured source's messages can tell who wrote them, so that an author kind
+    /// can be other than unknown: a Slack, GitHub or Gmail source.
+    #[must_use]
+    pub fn tells_authors(&self) -> bool {
+        !self.rules.is_empty() || !self.unruled.is_empty()
     }
 
     /// The person of the one GitHub source that names a `person_login`, when exactly one does.
@@ -383,7 +436,8 @@ impl Eligibility {
         self.verdict(record).kept()
     }
 
-    /// The rule's answer for `record`, by the rule of its pointer's scheme.
+    /// The rule's answer for `record`, by the rule of its pointer's scheme. A message no rule
+    /// judges is kept, and its author is told by what its source keeps.
     #[must_use]
     pub fn verdict(&self, record: &Record) -> Verdict {
         match self.rule_of(record) {
@@ -392,8 +446,15 @@ impl Eligibility {
                 people,
                 team_request,
             }) => notification_verdict(people, team_request, record),
-            None => Verdict::NOT_RULED,
+            None => Verdict::new(Reason::NotRuled, self.unruled_author(record)),
         }
+    }
+
+    /// Who wrote `record`, as its verdict says: what a reader names an agent's or a bot's
+    /// message by.
+    #[must_use]
+    pub fn author_kind(&self, record: &Record) -> AuthorKind {
+        self.verdict(record).author_kind
     }
 
     /// Whether the rule judges `record` as GitHub's notification mail: its pointer's scheme is
@@ -407,11 +468,35 @@ impl Eligibility {
 
     /// The rule of `record`'s pointer's scheme.
     fn rule_of(&self, record: &Record) -> Option<&Rule> {
-        let scheme = record
-            .pointer
-            .split_once(':')
-            .map_or(record.pointer.as_str(), |(scheme, _)| scheme);
-        self.rules.get(scheme)
+        self.rules.get(scheme_of(&record.pointer))
+    }
+
+    /// Who wrote `record`, a message no rule judges, by what its source keeps: a Slack message
+    /// by what Slack says of its sender ([`slack_author`]); a GitHub record by its login and
+    /// the account kind `raw` keeps, and GitHub's notification mail by its `X-GitHub-Sender`,
+    /// each tested as the rule tests an account, with the agent patterns of the tree's one
+    /// person when it names exactly one and none otherwise. Other mail, and a record of any
+    /// other source, is unknown.
+    fn unruled_author(&self, record: &Record) -> AuthorKind {
+        let agents = self
+            .person()
+            .map_or(&[][..], |people| people.rule.agent_logins.as_slice());
+        match self.unruled.get(scheme_of(&record.pointer)) {
+            Some(Unruled::Slack) => slack_author(&record.raw),
+            Some(Unruled::Github) => account_kind(
+                agents,
+                record.author.as_deref(),
+                GithubRaw::read(record.label.as_deref(), &record.raw).account_kind(),
+            ),
+            Some(Unruled::Gmail) if header(&record.raw, "X-GitHub-Reason").is_some() => {
+                account_kind(
+                    agents,
+                    header(&record.raw, "X-GitHub-Sender").map(str::trim),
+                    None,
+                )
+            }
+            Some(Unruled::Gmail) | None => AuthorKind::Unknown,
+        }
     }
 
     /// The pointers of `window`'s messages the rule drops, each judged by the record that stands
@@ -528,22 +613,7 @@ impl People {
     /// an agent pattern matches the whole login, a person otherwise, and unknown without one.
     #[must_use]
     pub fn kind(&self, login: Option<&str>, user_type: Option<&str>) -> AuthorKind {
-        let Some(login) = login else {
-            return AuthorKind::Unknown;
-        };
-        let login = login.to_lowercase();
-        if user_type == Some("Bot") || login.ends_with("[bot]") {
-            AuthorKind::Bot
-        } else if self
-            .rule
-            .agent_logins
-            .iter()
-            .any(|pattern| glob(pattern.as_bytes(), login.as_bytes()))
-        {
-            AuthorKind::Agent
-        } else {
-            AuthorKind::Person
-        }
+        account_kind(&self.rule.agent_logins, login, user_type)
     }
 
     /// Whether `login` is a person's.
@@ -563,6 +633,51 @@ impl People {
     fn is(&self, login: &str) -> bool {
         login.trim().eq_ignore_ascii_case(&self.rule.person_login)
     }
+}
+
+/// Who `login` is: a bot when GitHub says so (`user_type` `Bot`) or the login ends in `[bot]`,
+/// an agent when one of `agents`, lowercased patterns, matches the whole login, a person
+/// otherwise, and unknown without one.
+fn account_kind(agents: &[String], login: Option<&str>, user_type: Option<&str>) -> AuthorKind {
+    let Some(login) = login else {
+        return AuthorKind::Unknown;
+    };
+    let login = login.to_lowercase();
+    if user_type == Some("Bot") || login.ends_with("[bot]") {
+        AuthorKind::Bot
+    } else if agents
+        .iter()
+        .any(|pattern| glob(pattern.as_bytes(), login.as_bytes()))
+    {
+        AuthorKind::Agent
+    } else {
+        AuthorKind::Person
+    }
+}
+
+/// Who sent a Slack message, by what Slack says in it (`raw`): a bot when an app sent it, which
+/// Slack marks with a `bot_id`, or an integration did, the `bot_message` subtype; a person when
+/// it names only a `user`; unknown when it names neither.
+fn slack_author(raw: &Value) -> AuthorKind {
+    let names = |key: &str| {
+        raw.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+    };
+    if names("bot_id") || raw.get("subtype").and_then(Value::as_str) == Some("bot_message") {
+        AuthorKind::Bot
+    } else if names("user") {
+        AuthorKind::Person
+    } else {
+        AuthorKind::Unknown
+    }
+}
+
+/// The scheme of `pointer`: what comes before its first `:`, or the whole pointer.
+fn scheme_of(pointer: &str) -> &str {
+    pointer
+        .split_once(':')
+        .map_or(pointer, |(scheme, _)| scheme)
 }
 
 /// The verdict on a GitHub record; the first rule that matches decides.

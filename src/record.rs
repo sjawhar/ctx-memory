@@ -3,6 +3,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::eligibility::AuthorKind;
+
 /// One source item stored locally for resolution, verification, and delta computation.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -38,18 +40,23 @@ impl Record {
     }
 }
 
-/// Renders one record for `ctx resolve` output.
+/// Renders one record for `ctx resolve` output and a window's `rendered.md`. `author_kind` is
+/// who wrote it, as the eligibility rule tells
+/// ([`crate::eligibility::Eligibility::author_kind`]): an agent's or a bot's name is followed by
+/// `(agent)` or `(bot)`, and any other author line reads as the source wrote it. The record
+/// itself is not changed, so its version is not.
 #[must_use]
-pub fn render(record: &Record) -> String {
+pub fn render(record: &Record, author_kind: AuthorKind) -> String {
     let author = record.author.as_deref().unwrap_or("unknown");
+    let marker = author_kind.marker();
     let mut rendered = match record.thread.as_deref() {
         Some(thread) => format!(
-            "[{}] {author} [reply in thread {thread}]\n{}",
+            "[{}] {author}{marker} [reply in thread {thread}]\n{}",
             record.ts.to_rfc3339(),
             record.pointer
         ),
         None => format!(
-            "[{}] {author} [top-level]\n{}",
+            "[{}] {author}{marker} [top-level]\n{}",
             record.ts.to_rfc3339(),
             record.pointer
         ),

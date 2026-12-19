@@ -25,6 +25,7 @@ fn serving(exclusion: &Exclusion, budget: usize) -> Serving<'_> {
         eligibility: &OFF,
         budget,
         page_messages: usize::MAX,
+        store: None,
         mentions: None,
     }
 }
@@ -79,6 +80,7 @@ fn message(pointer: &str, minute: u32) -> Result<NewMessage> {
         label: None,
         ts: time(minute)?,
         author: None,
+        author_kind: None,
         is_reply: false,
         thread: None,
         excerpt: "an excerpt as long as a real one, which a delta cuts at 160 characters"
@@ -400,6 +402,7 @@ fn flagged_messages_page_through_and_every_page_moves_on() -> Result<()> {
                 pointer: message.pointer.clone(),
                 ts: message.ts,
                 author: None,
+                author_kind: None,
                 how: "pointer".to_owned(),
                 excerpt: message.excerpt.clone(),
             }],
@@ -499,6 +502,7 @@ fn one_message_with_more_flags_than_an_answer_holds_stays_within_it() -> Result<
                 pointer: only.pointer.clone(),
                 ts: only.ts,
                 author: None,
+                author_kind: None,
                 how: "pointer".to_owned(),
                 excerpt: only.excerpt.clone(),
             }],
