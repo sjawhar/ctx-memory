@@ -45,6 +45,10 @@ pub enum Scope<S = String> {
     Thread(S),
     /// A record's path in the tree.
     Record(S),
+    /// A record's path in the tree, read for what the record itself tracks: only the subjects
+    /// its own text names, its provenance fields (`source`, `sources`, `quote`, `quotes`) left
+    /// out and no thread it cites read. `ctx settle` judges a record on these.
+    Tracked(S),
 }
 
 impl<S: AsRef<str>> Scope<S> {
@@ -55,17 +59,19 @@ impl<S: AsRef<str>> Scope<S> {
             Self::Window(window) => Scope::Window(window.as_ref()),
             Self::Thread(pointer) => Scope::Thread(pointer.as_ref()),
             Self::Record(path) => Scope::Record(path.as_ref()),
+            Self::Tracked(path) => Scope::Tracked(path.as_ref()),
         }
     }
 
     /// How the request to the program and the answer name the scope: a window by its id, a
-    /// thread or a record by its name after `thread:` or `record:`.
+    /// thread or a record by its name after `thread:` or `record:`. A record read for what it
+    /// tracks is named as the record is: the program answers by subjects alone.
     #[must_use]
     pub fn label(&self) -> String {
         match self.as_deref() {
             Scope::Window(window) => window.to_owned(),
             Scope::Thread(pointer) => format!("thread:{pointer}"),
-            Scope::Record(path) => format!("record:{path}"),
+            Scope::Record(path) | Scope::Tracked(path) => format!("record:{path}"),
         }
     }
 }

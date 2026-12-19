@@ -3,9 +3,7 @@
 # One ingest cycle: the command of a scheduled container job, such as a Cloud Run job that Cloud
 # Scheduler starts once an hour, in an image that installs this runner (docs/deployment.md).
 #
-# The job runs on every schedule and exits when no completed window waits after the marker. Before
-# it reads the pending windows, a cycle runs the settle pass when its stamps say it is due
-# (settle_records), which closes records by the state of the items they name, with no model call.
+# The job runs on every schedule and exits when no completed window waits after the marker.
 # Windows mode starts one session over the pending page; thread mode assigns threads to parallel
 # workers and runs a cross-thread settlement step before the runner advances the marker.
 # Sessions read and write the graph through the ctx server at CTX_SERVER.
@@ -46,16 +44,24 @@
 # or not a window is pending. Only a pass MAINTENANCE_PASSES names runs, so no argument can name a
 # file.
 #
+# `run-cycle.sh settle` runs the settle pass instead of a cycle: `ctx settle`, which closes the
+# open records whose items are settled and marks the meetings whose date passed with no notes, by
+# the tree's [settle] table, with no model call and no session. It handles no window and moves no
+# marker, so it runs whether or not a window is pending, under a lease of its own, and is meant to
+# start every few minutes: its stamps on the share say which of its hourly and daily passes are due
+# (settle_records).
+#
 # The exit status says whether the work finished (docs/deployment.md, "What the exit status
 # means"). 0 is a start that found its role's lease held by another run, which it names on a
-# `lease:` line, a cycle with no pending window, or a session that omp reports as a success,
-# that ended on its model's final answer and left the marker where it was; a cycle's must also
-# have given every message of each window it was handed a disposition, so the runner passed them
-# all, and a maintenance pass's every chunk must also end with the pass's completion line.
-# Anything else is non-zero, with a `run-cycle:` line that says why, a session its time limit
-# stopped among them, which the pinned omp itself can report as a success (judge_session), and a
-# cycle that left a window waiting, which it names (waiting_windows). 75 is a cycle or a pass
-# that started no session because the server and this runner's ctx speak different protocol
+# `lease:` line, a cycle with no pending window, a settle pass whose every `ctx settle` passed, or
+# a session that omp reports as a success, that ended on its model's final answer and left the
+# marker where it was; a cycle's must also have given every message of each window it was handed
+# a disposition, so the runner passed them all, and a maintenance pass's every chunk must also end
+# with the pass's completion line. Anything else is non-zero, with a `run-cycle:` line that says
+# why, a session its time limit stopped among them, which the pinned omp itself can report as a
+# success (judge_session), a settle pass that failed or ran out of time, and a cycle that left a
+# window waiting, which it names (waiting_windows). 75 is a cycle or a pass that started no session
+# because the server and this runner's ctx speak different protocol
 # versions, as between the server's roll and the runner's; nothing else this script decides
 # exits with it.
 #
@@ -251,6 +257,7 @@ release_key=
 release_reason=
 replay_mode=false
 review_only=false
+settle_only=false
 case "$#:${1:-}" in
 0:) ;;
 2:maintain)
@@ -259,22 +266,25 @@ case "$#:${1:-}" in
 	*) refuse "there is no maintenance pass named '$2'; the passes are: $MAINTENANCE_PASSES" ;;
 	esac
 	;;
+1:settle) settle_only=true ;;
 2:replay) replay_file="$2"; CTX_INGEST_MODE=threads; replay_mode=true ;;
 1:review) review_only=true; CTX_INGEST_MODE=threads ;;
 3:release) release_key="$2"; release_reason="$3"; CTX_INGEST_MODE=threads ;;
-*) refuse "usage: run-cycle.sh [maintain <pass> | replay <absolute pointers file> | review | release <thread key> <reason>]" ;;
+*) refuse "usage: run-cycle.sh [maintain <pass> | settle | replay <absolute pointers file> | review | release <thread key> <reason>]" ;;
 esac
 
 # One run of each role at a time. Cloud Scheduler starts the job on its schedule whether or not
 # the last execution has ended, and two cycles at once would each hand the same windows to a
 # session. So the script runs itself again under `ctx lease run`, which holds the role's lease in
-# CTX_LEASE_BUCKET while it runs: a cycle's role is `ingest`, a pass's `maintain-<pass>`, so a
-# pass never waits on a cycle. A start that finds its role held starts nothing and exits 0, with
-# one `lease:` line naming the holder. CTX_RUN_CYCLE_LEASED tells the copy it starts that the
-# lease is taken. A machine with no lease bucket runs one copy unleased, as `ctx lease run` does;
-# a Cloud Run job has none only by mistake, and does not start.
+# CTX_LEASE_BUCKET while it runs: a cycle's role is `ingest`, a pass's `maintain-<pass>`, the
+# settle pass's `settle`, so neither pass waits on a cycle. A start that finds its role held starts
+# nothing and exits 0, with one `lease:` line naming the holder. CTX_RUN_CYCLE_LEASED tells the
+# copy it starts that the lease is taken. A machine with no lease bucket runs one copy unleased, as
+# `ctx lease run` does; a Cloud Run job has none only by mistake, and does not start.
 if [ -n "$pass" ]; then
 	lease_role="maintain-$pass"
+elif [ "$settle_only" = true ]; then
+	lease_role=settle
 else
 	lease_role=ingest
 fi
@@ -536,52 +546,116 @@ check_protocol() {
 
 check_protocol
 
-# The settle pass (`ctx settle`, src/settle.rs) closes the open records whose items are settled, by
-# the tree's [settle] table, with no model call. A cycle runs it before it reads the pending
-# windows, so it runs whether or not a window waits: the hourly pass once its stamp on the share,
-# settle/hourly, is more than an hour old, and, while settle/daily-enabled exists there, the daily
-# pass once each UTC hour, over that hour's slice, which settle/daily names once it has run. Each
-# stamp is written only after its run exits 0, so the next cycle tries a failed run again. A settle
-# that fails says why on a `run-cycle: settle failed:` line and the cycle goes on: no window waits
-# on a record being closed.
+# The settle pass (`run-cycle.sh settle`; `ctx settle`, src/settle.rs) closes the open records whose
+# items are settled, by the tree's [settle] table, with no model call. It runs alone, never inside
+# a cycle, so the minutes it takes come out of no session's. It runs the hourly pass once each UTC
+# hour, and, while settle/daily-enabled exists on the share, the daily pass over the slice of each
+# UTC hour since the last slice that ran, oldest first and at most a day of them: a run that
+# crosses into the next hour runs that hour's slice too, so a day of runs reads every open record
+# once. The stamps settle/hourly and settle/daily name the UTC hour (YYYY-MM-DDTHH) of the last
+# hourly pass and the last daily slice that exited 0, written only then, so the next run tries a
+# failed one again. Each `ctx settle` runs under timeout(1) with what is left of SETTLE_SECONDS
+# since the pass started, and of the job's timeout less JOB_RESERVE_SECONDS: a pass the budget
+# stops keeps every record it already wrote, since each write lands on its own. A pass that fails
+# or runs out of time says why on a `run-cycle: settle failed:` line, the run starts no later
+# slice, and it exits 1.
+SETTLE_SECONDS=1800
 
-# Runs `ctx settle` with the arguments given and prints what it printed. Answers 0 when it passed,
-# and otherwise prints it on standard error with a `run-cycle: settle failed:` line and answers 1.
+# Runs `ctx settle` with the arguments given, within what is left of the settle budget (above), and
+# prints what it printed. Answers 0 when it passed; otherwise prints that on standard error with a
+# `run-cycle: settle failed:` line and answers 1.
 run_settle() {
-	if settled="$(ctx settle "$@" 2>&1)"; then
+	settle_left=$((settle_started_at + SETTLE_SECONDS - $(date -u +%s)))
+	if [ -n "${CTX_JOB_TIMEOUT_SECONDS-}" ]; then
+		settle_job_left=$((job_started_at + CTX_JOB_TIMEOUT_SECONDS - JOB_RESERVE_SECONDS - $(date -u +%s)))
+		[ "$settle_left" -le "$settle_job_left" ] || settle_left="$settle_job_left"
+	fi
+	if [ "$settle_left" -le 0 ]; then
+		echo "run-cycle: settle failed: no time is left of the settle budget to start ctx settle $*" >&2
+		return 1
+	fi
+	if settled="$(timeout --foreground "$settle_left" ctx settle "$@" 2>&1)"; then
 		printf '%s\n' "$settled"
 		return 0
 	else
 		settle_status=$?
 	fi
 	printf '%s\n' "$settled" >&2
-	settle_reason="$(printf '%s\n' "$settled" | sed -n '$p')"
-	echo "run-cycle: settle failed: ctx settle $* exited $settle_status${settle_reason:+: $settle_reason}" >&2
+	if [ "$settle_status" -eq 124 ]; then
+		echo "run-cycle: settle failed: ctx settle $* ran past the $settle_left s left of the settle budget and was stopped; the records it wrote stay written" >&2
+	else
+		settle_reason="$(printf '%s\n' "$settled" | sed -n '$p')"
+		echo "run-cycle: settle failed: ctx settle $* exited $settle_status${settle_reason:+: $settle_reason}" >&2
+	fi
 	return 1
 }
 
-# Runs each settle pass whose stamp says it is due (above), and always answers 0.
+# The UTC hour, as a stamp names it (YYYY-MM-DDTHH), of the second $1 since the epoch.
+settle_hour() {
+	date -u -d "@$1" +%Y-%m-%dT%H
+}
+
+# The second since the epoch at which the hour the stamp file $1 names starts; nothing when the
+# file is missing or names no hour.
+settle_stamped() {
+	stamped="$(cat "$1" 2>/dev/null)" || return 0
+	case "$stamped" in
+	[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9])
+		date -u -d "${stamped%T*} ${stamped#*T}:00:00" +%s
+		;;
+	esac
+}
+
+# Runs each settle pass that is due (above). Answers 0 when every pass it ran passed, and 1 when one
+# failed or ran out of time.
 settle_records() {
+	settle_started_at=$(date -u +%s)
 	settle_dir="$CTX_DATA_DIR/settle"
 	if [ ! -d "$settle_dir" ] && ! mkdir -m 0700 "$settle_dir"; then
 		echo "run-cycle: settle failed: could not make $settle_dir" >&2
-		return 0
+		return 1
 	fi
-	hourly_stamp="$settle_dir/hourly"
-	hourly_at="$(stat -c %Y "$hourly_stamp" 2>/dev/null)" || hourly_at=0
-	if [ "$(($(date +%s) - hourly_at))" -gt 3600 ] && run_settle --hourly; then
-		touch "$hourly_stamp" || echo "run-cycle: settle failed: could not write $hourly_stamp" >&2
+	settle_failed=false
+	settle_now=$(($(date -u +%s) / 3600 * 3600))
+	if [ "$(settle_stamped "$settle_dir/hourly")" != "$settle_now" ]; then
+		if ! run_settle --hourly; then
+			settle_failed=true
+		elif ! settle_hour "$settle_now" >"$settle_dir/hourly"; then
+			echo "run-cycle: settle failed: could not write $settle_dir/hourly" >&2
+			settle_failed=true
+		fi
 	fi
-	[ -e "$settle_dir/daily-enabled" ] || return 0
-	settle_hour="$(date -u +%Y-%m-%dT%H)"
-	daily_stamp="$settle_dir/daily"
-	daily_last="$(cat "$daily_stamp" 2>/dev/null)" || daily_last=
-	if [ "$daily_last" != "$settle_hour" ] && run_settle --daily --slice "${settle_hour##*T}"; then
-		printf '%s\n' "$settle_hour" >"$daily_stamp" ||
-			echo "run-cycle: settle failed: could not write $daily_stamp" >&2
+	if [ -e "$settle_dir/daily-enabled" ]; then
+		settle_last="$(settle_stamped "$settle_dir/daily")"
+		while :; do
+			settle_now=$(($(date -u +%s) / 3600 * 3600))
+			if [ -n "$settle_last" ]; then
+				settle_next=$((settle_last + 3600))
+			else
+				settle_next="$settle_now"
+			fi
+			[ "$settle_next" -ge $((settle_now - 82800)) ] || settle_next=$((settle_now - 82800))
+			[ "$settle_next" -le "$settle_now" ] || break
+			settle_slice="$(settle_hour "$settle_next")"
+			if ! run_settle --daily --slice "${settle_slice##*T}"; then
+				settle_failed=true
+				break
+			fi
+			if ! printf '%s\n' "$settle_slice" >"$settle_dir/daily"; then
+				echo "run-cycle: settle failed: could not write $settle_dir/daily" >&2
+				settle_failed=true
+				break
+			fi
+			settle_last="$settle_next"
+		done
 	fi
-	return 0
+	[ "$settle_failed" = false ]
 }
+
+if [ "$settle_only" = true ]; then
+	settle_records || exit 1
+	exit 0
+fi
 
 validate_pending() {
 	if ! invalid_windows="$(printf '%s' "$1" | jq -r '.data.windows[]
@@ -605,7 +679,6 @@ EOF
 pending=
 windows=0
 if [ -z "$pass" ] && [ -z "$replay_file" ] && [ "$review_only" != true ]; then
-	settle_records
 	if [ -n "${CTX_CYCLE_MAX_WINDOWS-}" ]; then
 		set -- --limit "$CTX_CYCLE_MAX_WINDOWS"
 	else

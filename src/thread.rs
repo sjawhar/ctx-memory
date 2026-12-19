@@ -3,8 +3,10 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::sync::LazyLock;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
+use regex::Regex;
 use serde::Serialize;
 
 use crate::context::Context;
@@ -15,6 +17,29 @@ use crate::pointer::{github_item_in_stream, Schemes};
 use crate::record::Record;
 use crate::store::Store;
 use crate::tree::Tree;
+
+/// The title a meeting assistant gives the notes it writes: `<event title> - <YYYY/MM/DD HH:MM
+/// TZ> - Notes by Gemini`, where the zone is a name such as `PST` or a GMT offset such as
+/// `GMT+01:00`, the dashes may stand between more than one space, and the title may end in
+/// spaces. Its parts are named `event`, `day`, `time` and `zone`. The one pattern every reader of
+/// notes titles uses.
+pub static NOTES_TITLE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?P<event>.+?)\s+-\s+(?P<day>\d{4}/\d{2}/\d{2}) (?P<time>\d{2}:\d{2}) (?P<zone>[A-Za-z]+(?:[+-]\d{1,2}(?::\d{2})?)?)\s+-\s+Notes by Gemini\s*$",
+    )
+});
+
+/// Whether `title` is a meeting assistant's notes title ([`NOTES_TITLE`]).
+///
+/// # Errors
+///
+/// Returns an error when the pattern does not build.
+pub fn is_notes_title(title: &str) -> Result<bool> {
+    NOTES_TITLE
+        .as_ref()
+        .map(|pattern| pattern.is_match(title))
+        .map_err(|error| anyhow!("the notes title pattern: {error}"))
+}
 
 /// The source's explicit thread, a GitHub item, or the message itself.
 #[must_use]
@@ -107,6 +132,16 @@ pub struct ThreadInfo {
     pub dropped_messages: usize,
     pub records: Vec<String>,
     pub streams: Vec<String>,
+    /// The titles of the thread's stored messages the eligibility rule keeps, each once and sorted:
+    /// a document's name, an email's subject, a meeting assistant's notes title.
+    pub titles: Vec<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread built a [`Citing`] index, which reads every record of the tree,
+    /// so a test can count what a read costs; each test runs on a thread of its own.
+    pub(crate) static CITING_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Which records cite which threads, in both directions.
@@ -122,6 +157,8 @@ impl Citing {
     ///
     /// Returns an error when the store cannot read a cited pointer.
     pub fn build(tree: &Tree, schemes: &Schemes, store: &Store) -> Result<Self> {
+        #[cfg(test)]
+        CITING_BUILDS.with(|count| count.set(count.get() + 1));
         let mut citing = Self {
             records: BTreeMap::new(),
             keys: BTreeMap::new(),
@@ -161,21 +198,24 @@ impl Citing {
 }
 
 /// The thread's stored messages: how many the eligibility rule keeps, how many it drops, and the
-/// streams of the ones it keeps.
+/// streams and titles of the ones it keeps.
 struct Stored {
     kept: usize,
     dropped: usize,
     streams: Vec<String>,
+    titles: Vec<String>,
 }
 
 fn stored(store: &Store, key: &str, eligibility: &Eligibility) -> Result<Stored> {
     let mut kept = 0;
     let mut dropped = 0;
     let mut streams = BTreeSet::new();
+    let mut titles = BTreeSet::new();
     for record in store.thread_records(key)? {
         if eligibility.admits(&record) {
             kept += 1;
             streams.insert(record.stream);
+            titles.extend(record.title);
         } else {
             dropped += 1;
         }
@@ -184,6 +224,7 @@ fn stored(store: &Store, key: &str, eligibility: &Eligibility) -> Result<Stored>
         kept,
         dropped,
         streams: streams.into_iter().collect(),
+        titles: titles.into_iter().collect(),
     })
 }
 
@@ -276,6 +317,7 @@ pub fn inspect(
                 kept,
                 dropped,
                 streams,
+                titles,
             } = stored(&store, &thread_key, &eligibility)?;
             Ok(ThreadInfo {
                 input,
@@ -284,6 +326,7 @@ pub fn inspect(
                 stored_messages: kept,
                 dropped_messages: dropped,
                 streams,
+                titles,
             })
         })
         .collect()

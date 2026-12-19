@@ -1,0 +1,551 @@
+//! `ctx settle`: closes an open commitment or question once every item it names is settled, and
+//! marks a meeting whose date passed with no stored notes, by the tree's `[settle]` table, through
+//! the server's routes and with no model call.
+//!
+//! Each test serves a cloned fixture tree with `ctx serve` and runs `ctx settle` as a remote
+//! client. The tree's context source is a stand-in that answers by subject, as the production
+//! program does: an item for each subject it knows and nothing for one it does not. A proxy in
+//! front of the server records what the pass asks for, and stands in for an older server or for
+//! another writer where a test needs one.
+
+#[path = "../support/mod.rs"]
+mod support;
+
+mod extract;
+mod meetings;
+mod records;
+
+use std::fmt::Write as _;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{anyhow, ensure, Context as _, Result};
+use serde_json::{json, Value};
+
+use support::fake_http::{self, Recorded, Response};
+use support::{commit, git, write_executable, FixtureTree, Local, Server};
+
+/// The caller the server's local door names, whom the fixture's `[context_source]` lets read a
+/// record's context.
+const CALLER: &str = "Ada Lovelace <ada@example.org>";
+
+/// The local door of a server on one machine, which the client reaches with no identity.
+const LOCAL_DOOR: [&str; 6] = [
+    "--local-listen",
+    "127.0.0.1:0",
+    "--local-caller",
+    CALLER,
+    "--pull-interval",
+    "3600",
+];
+
+/// The `[settle]` table of a tree that settles commitments and questions, as the plan gives it.
+const SETTLE: &str = "[settle]\n\
+    people = [\"Ada Lovelace\"]\n\
+    commitment = { merged = \"completed\", done = \"completed\", closed = \"closed\", answered = \"completed\", resolved = \"closed\" }\n\
+    question = { answered = \"answered\", done = \"answered\", merged = \"answered\", closed = \"closed\", resolved = \"closed\" }\n";
+
+/// [`SETTLE`] with the meeting rule.
+fn settle_with_meetings() -> String {
+    format!("{SETTLE}meeting = {{ date_passed = \"unconfirmed\" }}\n")
+}
+
+/// The tree's transcript list: the one stream whose every message is a meeting transcript.
+const EXTRACT: &str = "[meetings]\ntranscript_streams = [\"transcripts-example\"]\n";
+
+/// The window the fixture's marker names: its window ended on 2026-11-20 at 08:00 UTC.
+const MARKER_WINDOW: &str = "20261120T080000Z-0000";
+
+/// The title the notes a meeting assistant writes carry.
+const NOTES_TITLE: &str = "Weekly sync - 2026/11/18 10:00 PST - Notes by Gemini";
+
+/// The sentence a meeting the pass marks gains, before its read date.
+const UNCONFIRMED_LINE: &str = "Date passed; no source read shows it was held or cancelled.";
+
+/// The address under which the stand-in context source gives each item's page.
+const TRACKER: &str = "https://tracker.example/";
+
+/// An open commitment that names `keys` in its body.
+fn commitment(owner: &str, keys: &str) -> String {
+    format!(
+        "---\ntype: commitment\nstatus: open\nowner: {owner}\nwhat: Ship the widget.\ndue: 2026-12-01\n\
+         quote: \"I will ship the widget.\"\nsource: \"the planning call, 2026-11-02\"\ntier: 3\n---\n\
+         Tracked by {keys}.\n"
+    )
+}
+
+/// An open question that waits on `waiting_on` and names `keys` in its body.
+fn question(owner: &str, waiting_on: &str, keys: &str) -> String {
+    format!(
+        "---\ntype: question\nstatus: open\nowner: {owner}\nwaiting_on:\n  - {waiting_on}\n\
+         question: Which widget ships first?\nquotes:\n  - quote: \"Which widget ships first?\"\n    \
+         source: \"the planning call, 2026-11-02\"\n    tier: 3\n---\nAsked in {keys}.\n"
+    )
+}
+
+/// An open decision that names `keys` in its body.
+fn decision(keys: &str) -> String {
+    format!(
+        "---\ntype: decision\nstatus: open\ntitle: Ship the widget first\nquote: \"Ship the widget first.\"\n\
+         source: \"the planning call, 2026-11-02\"\ntier: 3\n---\nDecided in {keys}.\n"
+    )
+}
+
+/// A meeting of `status`, dated `date` when one is given, whose body cites `cites`. Its quote's
+/// source is a person's account, which no write check reads, so the pointer is a citation of the
+/// body alone, as `ctx open --threads` reads one.
+fn meeting(status: &str, date: Option<&str>, cites: &str) -> String {
+    let date = date.map_or_else(String::new, |date| format!("date: {date}\n"));
+    format!(
+        "---\ntype: meeting\nstatus: {status}\ntitle: Weekly sync\n{date}attendees:\n  - Ada Lovelace\n\
+         quotes:\n  - quote: \"The weekly sync is on Wednesday.\"\n    source: \"Ada Lovelace's account\"\n    tier: 4\n---\n\
+         The weekly sync, as {cites} records it.\n"
+    )
+}
+
+/// The stand-in context source. It answers each subject it is sent that `states` knows, a key or
+/// the key's page under [`TRACKER`], with that key's item, `ref` the key, its status, and its page
+/// as its one link, and nothing for any other subject, as the production program answers no item
+/// for a key it cannot find.
+fn stub(states: &[(&str, &str)]) -> String {
+    let states: serde_json::Map<String, Value> = states
+        .iter()
+        .map(|(key, status)| ((*key).to_owned(), json!(status)))
+        .collect();
+    format!(
+        "#!/bin/sh\nexec jq -c --argjson states '{}' '{{items: ([.subjects[] | sub(\"^{TRACKER}\"; \"\") \
+         | select($states[.] != null) | {{ref: ., title: (\"The work \" + . + \" tracks\"), \
+         status: $states[.], links: [\"{TRACKER}\" + .]}}] | unique_by(.ref))}}'\n",
+        Value::Object(states)
+    )
+}
+
+/// What a fixture holds beside its records and its context source.
+#[derive(Default)]
+struct Extras<'a> {
+    /// The tree's `extract.toml`.
+    extract: Option<&'a str>,
+    /// Records the store holds, in one window, each a stored record's JSON.
+    stored: Vec<Value>,
+    /// Whether the ingest marker names [`MARKER_WINDOW`].
+    marker: bool,
+}
+
+/// A served fixture tree. The server is dropped before the tree is removed.
+struct Fixture {
+    server: Server,
+    tree: FixtureTree,
+    origin: String,
+}
+
+impl Fixture {
+    fn root(&self) -> Result<&Path> {
+        self.tree.parent().context("the fixture has a root")
+    }
+
+    /// `ctx settle <arguments>` as a remote client of the server.
+    fn settle(&self, arguments: &[&str]) -> Result<Local> {
+        self.settle_through(&self.origin, arguments)
+    }
+
+    /// `ctx settle <arguments>` as a remote client of `origin`.
+    fn settle_through(&self, origin: &str, arguments: &[&str]) -> Result<Local> {
+        let mut argv = vec!["settle"];
+        argv.extend_from_slice(arguments);
+        self.client(origin, &argv)
+    }
+
+    /// `ctx <argv>` as a remote client of `origin`.
+    fn client(&self, origin: &str, argv: &[&str]) -> Result<Local> {
+        support::ctx_remote(self.root()?, &[("CTX_SERVER", origin)], argv, None)
+    }
+
+    /// A record's text and frontmatter, as the server shows them.
+    fn show(&self, path: &str) -> Result<(String, Value)> {
+        let shown = self.client(&self.origin, &["--json", "record", "show", path])?;
+        ensure!(shown.exit_code == 0, "record show {path}: {}", shown.stdout);
+        let answer: Value = serde_json::from_str(&shown.stdout)?;
+        let text = answer
+            .pointer("/data/text")
+            .and_then(Value::as_str)
+            .context("record show gave no text")?
+            .to_owned();
+        let frontmatter = answer
+            .pointer("/data/frontmatter")
+            .cloned()
+            .context("record show gave no frontmatter")?;
+        Ok((text, frontmatter))
+    }
+
+    /// A record's text, as the server shows it.
+    fn text(&self, path: &str) -> Result<String> {
+        Ok(self.show(path)?.0)
+    }
+
+    /// A record's status, as the server shows it.
+    fn status(&self, path: &str) -> Result<String> {
+        let (_, frontmatter) = self.show(path)?;
+        frontmatter
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .with_context(|| format!("{path} has no status: {frontmatter}"))
+    }
+
+    /// The commit the bare remote's `main` names.
+    fn main(&self) -> Result<String> {
+        git(&support::remote_of(&self.tree)?, &["rev-parse", "main"])
+    }
+}
+
+/// A cloned fixture tree served with its local door: its records, each linked from one page;
+/// a context source that answers `states` by subject ([`stub`]); `settle`, when given, as its
+/// `[settle]` table; and `extras`.
+fn fixture(
+    label: &str,
+    settle: Option<&str>,
+    records: &[(&str, String)],
+    states: &[(&str, &str)],
+    extras: &Extras<'_>,
+) -> Result<Fixture> {
+    let tree = support::fixture_clone(label)?;
+    let root = tree
+        .parent()
+        .context("the fixture has a root")?
+        .to_path_buf();
+    let program = root.join("context-stub");
+    write_executable(&program, &stub(states))?;
+    let mut config = std::fs::read_to_string(tree.join("ctx.toml"))?;
+    write!(
+        config,
+        "\n[context_source]\ncommand = ['{}']\ncallers = ['ada@example.org']\n\
+         key_pattern = '\\bACME-[0-9]+\\b'\nlink_prefixes = ['{TRACKER}']\n",
+        program.display()
+    )?;
+    if let Some(settle) = settle {
+        config.push('\n');
+        config.push_str(settle);
+    }
+    std::fs::write(tree.join("ctx.toml"), config)?;
+    let mut page = "---\ntype: index\n---\n# The records the pass reads\n\n".to_owned();
+    for (path, text) in records {
+        let file = tree.join(path);
+        std::fs::create_dir_all(file.parent().context("a record has a folder")?)?;
+        std::fs::write(&file, text)?;
+        let _ = writeln!(page, "- [[{}]]", path.trim_end_matches(".md"));
+    }
+    std::fs::write(tree.join("settled.md"), page)?;
+    if let Some(extract) = extras.extract {
+        std::fs::write(tree.join("extract.toml"), extract)?;
+    }
+    if !extras.stored.is_empty() {
+        let dir = root.join("data/windows").join(MARKER_WINDOW);
+        std::fs::create_dir_all(&dir)?;
+        let at = "2026-11-20T08:00:00Z";
+        std::fs::write(
+            dir.join("manifest.json"),
+            json!({"version": 1, "window": MARKER_WINDOW, "generated_at": at, "window_end": at,
+                   "sources": {}, "warnings": [], "exit_status": "ok"})
+            .to_string(),
+        )?;
+        let mut lines = String::new();
+        for record in &extras.stored {
+            let _ = writeln!(lines, "{}", json!({"source": "echo", "record": record}));
+        }
+        std::fs::write(dir.join("records.jsonl"), lines)?;
+        std::fs::write(dir.join("rendered.md"), "# window\n")?;
+    }
+    if extras.marker {
+        std::fs::create_dir_all(root.join("data"))?;
+        std::fs::write(
+            root.join("data/marker.json"),
+            json!({"version": 1, "window": MARKER_WINDOW, "advanced_at": "2026-11-20T08:05:00Z",
+                   "by": "fixture"})
+            .to_string(),
+        )?;
+    }
+    git(&tree, &["add", "."])?;
+    commit(&tree, "the records the pass reads")?;
+    git(&tree, &["push", "--quiet", "origin", "main"])?;
+    if !extras.stored.is_empty() {
+        let data = ctx_memory::config::DataDir::new(root.join("data"));
+        let state = ctx_memory::config::StateDir::new(root.join("state/server-write"));
+        // Loading the store reads every window of the share into it.
+        ctx_memory::store::Store::load(&data, &state)?;
+    }
+    let server = Server::start(&tree, &LOCAL_DOOR)?;
+    let origin = format!("http://{}", server.local_address()?);
+    Ok(Fixture {
+        server,
+        tree,
+        origin,
+    })
+}
+
+/// A record the store holds: one message of `stream` titled `title`, saying `text`.
+fn stored_saying(pointer: &str, stream: &str, title: &str, text: &str) -> Value {
+    json!({
+        "pointer": pointer,
+        "stream": stream,
+        "ts": "2026-11-18T18:30:00Z",
+        "author": "Meeting assistant",
+        "title": title,
+        "text": text,
+    })
+}
+
+/// A record the store holds: one message of `stream` titled `title`.
+fn stored(pointer: &str, stream: &str, title: &str) -> Value {
+    stored_saying(pointer, stream, title, "What the weekly sync covered.")
+}
+
+/// The messages the meeting fixtures' store holds: an invitation, the notes a meeting assistant
+/// wrote, a transcript on the transcript stream, and another document.
+fn meeting_store() -> Vec<Value> {
+    vec![
+        stored("echo:INVITE/1", "C0EXAMPLE01", "Weekly sync"),
+        stored("echo:NOTES/1", "C0EXAMPLE01", NOTES_TITLE),
+        stored(
+            "echo:TRANSCRIPT/1",
+            "transcripts-example",
+            "Weekly sync transcript",
+        ),
+        stored("echo:DOC/1", "C0EXAMPLE01", "Quarterly plan"),
+    ]
+}
+
+/// A fixture of `meetings` with the meeting rule, the meeting store, the marker and `extract`.
+fn meeting_fixture(
+    label: &str,
+    meetings: &[(&str, String)],
+    extract: Option<&str>,
+) -> Result<Fixture> {
+    fixture(
+        label,
+        Some(&settle_with_meetings()),
+        meetings,
+        &[],
+        &Extras {
+            extract,
+            stored: meeting_store(),
+            marker: true,
+        },
+    )
+}
+
+/// Today's UTC date, as the pass writes its read date.
+fn today() -> String {
+    chrono::Utc::now()
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// The one daily pass over every open record that most tests run.
+const ALL: [&str; 3] = ["--daily", "--slice", "all"];
+
+fn ran(run: &Local) -> String {
+    format!(
+        "exit {}\nstdout:\n{}\nstderr:\n{}",
+        run.exit_code, run.stdout, run.stderr
+    )
+}
+
+/// A proxy in front of a server's local door. It hands each request on and its answer back,
+/// and records the argv of each `/v1/command` and the path of each record put. `before` runs
+/// before a request goes on, and `after` may change its answer.
+struct Proxy {
+    origin: String,
+    commands: Arc<Mutex<Vec<Vec<String>>>>,
+    puts: Arc<Mutex<Vec<String>>>,
+}
+
+type Before = Box<dyn Fn(&Recorded) -> Result<()> + Send + Sync>;
+type After = Box<dyn Fn(&Recorded, Response) -> Result<Response> + Send + Sync>;
+
+impl Proxy {
+    fn start(target: SocketAddr, before: Before, after: After) -> Result<Self> {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let puts = Arc::new(Mutex::new(Vec::new()));
+        let (seen_commands, seen_puts) = (Arc::clone(&commands), Arc::clone(&puts));
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .no_proxy()
+            .build()?;
+        let address = fake_http::serve("settle proxy", move |request, body| {
+            if request.path == "/v1/command" {
+                seen_commands
+                    .lock()
+                    .map_err(|_| anyhow!("the command log is poisoned"))?
+                    .push(argv_of(request)?);
+            }
+            if request.path == "/v1/records/put" {
+                let path = serde_json::from_slice::<Value>(body)?
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .context("a put names no path")?
+                    .to_owned();
+                seen_puts
+                    .lock()
+                    .map_err(|_| anyhow!("the put log is poisoned"))?
+                    .push(path);
+            }
+            before(request)?;
+            let answer = forward(&http, target, request, body)?;
+            after(request, answer)
+        })?;
+        Ok(Self {
+            origin: format!("http://{address}"),
+            commands,
+            puts,
+        })
+    }
+
+    /// A proxy that changes nothing.
+    fn plain(target: SocketAddr) -> Result<Self> {
+        Self::start(
+            target,
+            Box::new(|_| Ok(())),
+            Box::new(|_, answer| Ok(answer)),
+        )
+    }
+
+    fn commands(&self) -> Result<Vec<Vec<String>>> {
+        Ok(self
+            .commands
+            .lock()
+            .map_err(|_| anyhow!("the command log is poisoned"))?
+            .clone())
+    }
+
+    fn puts_of(&self, path: &str) -> Result<usize> {
+        Ok(self
+            .puts
+            .lock()
+            .map_err(|_| anyhow!("the put log is poisoned"))?
+            .iter()
+            .filter(|put| *put == path)
+            .count())
+    }
+}
+
+/// The argv of a `/v1/command` request.
+fn argv_of(request: &Recorded) -> Result<Vec<String>> {
+    serde_json::from_str::<Value>(&request.body)?
+        .get("argv")
+        .and_then(|argv| serde_json::from_value(argv.clone()).ok())
+        .context("a command request names no argv")
+}
+
+/// Hands `request` on to `target` and answers what it answered.
+fn forward(
+    http: &reqwest::blocking::Client,
+    target: SocketAddr,
+    request: &Recorded,
+    body: &[u8],
+) -> Result<Response> {
+    let method = reqwest::Method::from_bytes(request.method.as_bytes())?;
+    let mut builder = http.request(method, format!("http://{target}{}", request.target));
+    for (name, value) in &request.headers {
+        if !matches!(
+            name.as_str(),
+            "host" | "content-length" | "connection" | "transfer-encoding"
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    let answer = builder.body(body.to_vec()).send()?;
+    let status = answer.status().as_u16();
+    let headers = answer
+        .headers()
+        .iter()
+        .filter(|(name, _)| {
+            !matches!(
+                name.as_str(),
+                "content-length" | "connection" | "transfer-encoding"
+            )
+        })
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    Ok(Response {
+        status,
+        headers,
+        body: answer.bytes()?.to_vec(),
+    })
+}
+
+/// Whether `argv` is the read `words`, whatever global flags come first.
+fn asks(argv: &[String], words: &[&str]) -> bool {
+    let start = argv
+        .iter()
+        .position(|word| !word.starts_with("--"))
+        .unwrap_or(argv.len());
+    argv.get(start..).is_some_and(|rest| {
+        rest.len() >= words.len() && rest.iter().zip(words).all(|(a, b)| a == b)
+    })
+}
+
+/// Another writer's change to `path` on the server at `target`: `line` added to its body,
+/// through the server's own write route, guarded by the hash it read.
+fn another_writer(
+    http: &reqwest::blocking::Client,
+    target: SocketAddr,
+    path: &str,
+    line: &str,
+) -> Result<()> {
+    let version = ctx_memory::protocol::VERSION.to_string();
+    let shown: Value = http
+        .post(format!("http://{target}/v1/command"))
+        .header("X-Ctx-Protocol", &version)
+        .json(&json!({"argv": ["--json", "record", "show", path]}))
+        .send()?
+        .json()?;
+    let answer: Value = serde_json::from_str(
+        shown
+            .get("stdout")
+            .and_then(Value::as_str)
+            .context("record show printed nothing")?,
+    )?;
+    let text = answer
+        .pointer("/data/text")
+        .and_then(Value::as_str)
+        .context("record show gave no text")?;
+    let sha = answer
+        .pointer("/data/sha256")
+        .and_then(Value::as_str)
+        .context("record show gave no sha256")?;
+    let written = http
+        .post(format!("http://{target}/v1/records/put"))
+        .header("X-Ctx-Protocol", &version)
+        .json(&json!({
+            "path": path,
+            "content": format!("{text}\n{line}\n"),
+            "expect_sha256": sha,
+            "session": "another-writer",
+        }))
+        .send()?;
+    ensure!(
+        written.status().is_success(),
+        "the other writer's put failed: {}",
+        written.text()?
+    );
+    Ok(())
+}
+
+/// `ctx settle` reads and writes through a server: with none configured it says so and writes
+/// nothing.
+#[test]
+fn settle_needs_a_server() -> Result<()> {
+    let tree = support::fixture_tree("settle-no-server")?;
+    let run = support::ctx_local(&tree, &["settle", "--hourly"])?;
+    assert_ne!(run.exit_code, 0, "{}", ran(&run));
+    assert!(run.stderr.contains("CTX_SERVER"), "{}", ran(&run));
+    Ok(())
+}

@@ -43,11 +43,13 @@ impl Asked {
     }
 }
 
-/// What `GET /v1/context` is about: exactly one of a thread and a record.
+/// What `GET /v1/context` is about: exactly one of a thread, a record, and a record read for
+/// what it tracks.
 #[derive(serde::Deserialize)]
 pub struct AskedScope {
     thread: Option<String>,
     record: Option<String>,
+    tracked: Option<String>,
 }
 
 /// Answers `GET /v1/windows/{id}/context`.
@@ -69,7 +71,8 @@ pub async fn window_context(
     .await
 }
 
-/// Answers `GET /v1/context?thread=<pointer>` and `GET /v1/context?record=<path>`.
+/// Answers `GET /v1/context?thread=<pointer>`, `GET /v1/context?record=<path>` and `GET
+/// /v1/context?tracked=<path>`.
 pub async fn scoped_context(
     State(listener): State<Listener>,
     Extension(note): Extension<Note>,
@@ -77,14 +80,15 @@ pub async fn scoped_context(
     Query(named): Query<AskedScope>,
     headers: HeaderMap,
 ) -> Response {
-    let scope = match (named.thread, named.record) {
-        (Some(thread), None) if !thread.is_empty() => Scope::Thread(thread),
-        (None, Some(record)) if !record.is_empty() => Scope::Record(record),
+    let scope = match (named.thread, named.record, named.tracked) {
+        (Some(thread), None, None) if !thread.is_empty() => Scope::Thread(thread),
+        (None, Some(record), None) if !record.is_empty() => Scope::Record(record),
+        (None, None, Some(record)) if !record.is_empty() => Scope::Tracked(record),
         _ => {
             return error_response(
                 &listener.shared,
                 StatusCode::BAD_REQUEST,
-                "context needs exactly one nonempty thread or record",
+                "context needs exactly one nonempty thread, record or tracked record",
             )
         }
     };

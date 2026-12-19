@@ -34,7 +34,7 @@ pub struct TreeConfig {
     /// Where a credential comes from on a machine without Secret Manager.
     #[serde(default)]
     pub credentials: crate::credentials::Config,
-    /// How `ctx settle` closes an open record by the state of the items it names, and marks a
+    /// How `ctx settle` closes an open record by the state of the items it tracks, and marks a
     /// meeting whose date passed ([`crate::settle`]); with none, it changes nothing.
     #[serde(default)]
     pub settle: Option<SettleConfig>,
@@ -134,24 +134,48 @@ pub struct ContextSourceConfig {
 
 /// `[settle]` in `ctx.toml`: the rules by which `ctx settle` changes a record's status, with no
 /// model call ([`crate::settle`]). A type it names no rule for is never changed.
-#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettleConfig {
     /// The people whose records the hourly pass reads: the open records each owns or waits on,
     /// matched as `ctx open --owner` and `--waiting-on` match a name.
     #[serde(default)]
     pub people: Vec<String>,
+    /// The item statuses, as the context source answers them, that mean an item is still open:
+    /// a record with such an item stays open and is counted left, with no line. A status neither
+    /// listed here nor mapped for the record's type is unreadable. `["open"]` when unset; a
+    /// status listed here keeps the record open even when a map names it.
+    #[serde(default = "default_open")]
+    pub open: Vec<String>,
     /// An item status, as the context source answers it, to the status an open commitment
-    /// takes once every item it names has a status this maps.
+    /// takes once every item it tracks has a status this maps; when its items map to more than
+    /// one status, one other than `closed` wins over `closed`.
     #[serde(default)]
     pub commitment: std::collections::BTreeMap<String, String>,
     /// The same for an open question.
     #[serde(default)]
     pub question: std::collections::BTreeMap<String, String>,
     /// The status a meeting still `open` or `scheduled` takes once its date has passed with no
-    /// notes or transcript stored for it.
+    /// notes or transcript stored for it. It needs `[meetings] transcript_streams` of the tree's
+    /// `extract.toml`.
     #[serde(default)]
     pub meeting: Option<MeetingSettle>,
+}
+
+impl Default for SettleConfig {
+    fn default() -> Self {
+        Self {
+            people: Vec::new(),
+            open: default_open(),
+            commitment: std::collections::BTreeMap::new(),
+            question: std::collections::BTreeMap::new(),
+            meeting: None,
+        }
+    }
+}
+
+fn default_open() -> Vec<String> {
+    vec!["open".to_owned()]
 }
 
 /// `meeting` in `[settle]`.
@@ -696,6 +720,30 @@ mod tests {
             .err()
             .context("an unknown key of the meeting rule loaded")?;
         assert!(format!("{error:#}").contains("held"), "{error:#}");
+        Ok(())
+    }
+
+    /// `open` in `[settle]` lists the item statuses that mean an item is still open; a table that
+    /// sets none counts only `open` as open.
+    #[test]
+    fn settle_lists_the_open_statuses_and_defaults_to_open() -> Result<()> {
+        let root = scratch()?;
+        std::fs::write(
+            root.join("ctx.toml"),
+            "version = 1\n\n[settle]\nopen = [\"open\", \"draft\", \"todo\", \"in_progress\"]\n",
+        )?;
+        let listed = TreeConfig::load(&root);
+        std::fs::write(
+            root.join("ctx.toml"),
+            "version = 1\n\n[settle]\npeople = [\"Ada Lovelace\"]\n",
+        )?;
+        let unlisted = TreeConfig::load(&root);
+        remove_scratch(&root)?;
+
+        let listed = listed?.settle.context("no [settle] table")?;
+        assert_eq!(listed.open, ["open", "draft", "todo", "in_progress"]);
+        let unlisted = unlisted?.settle.context("no [settle] table")?;
+        assert_eq!(unlisted.open, ["open"]);
         Ok(())
     }
 

@@ -714,6 +714,23 @@ impl LinkIndex {
     }
 }
 
+/// A file's frontmatter as written, between its `---` lines, and its body after them; `None`
+/// when it opens on no frontmatter or never closes it.
+pub(crate) fn front_and_body(text: &str) -> Option<(&str, &str)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let front = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))?;
+    let mut offset = 0;
+    for line in front.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            return Some((&front[..offset], &front[offset + line.len()..]));
+        }
+        offset += line.len();
+    }
+    None
+}
+
 /// Split a file into normalized YAML frontmatter and the byte offset of its Markdown body.
 fn split_front(text: &str) -> (Option<Cow<'_, str>>, usize) {
     let without_bom = text.strip_prefix('\u{feff}').unwrap_or(text);

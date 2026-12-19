@@ -1,28 +1,43 @@
 //! `ctx settle`: closes an open record by rule, with no model call.
 //!
-//! The tree's `[settle]` table ([`crate::config::SettleConfig`]) maps a record type and the
-//! status of an item it names, as the context source answers it, to the record's new status. A
-//! commitment or a question closes once every item it names has a status its type maps, all to
-//! one new status; it gains that status, one body line for each item, `Closed by state: <ref> is
-//! <status> (read <UTC date>)`, and the item's web address as a tier 3 source of that line. An
-//! item the source answers `unknown` settles nothing, and a record that names no item is not
-//! touched. With the table's `meeting` rule, the daily pass also marks a meeting still `open` or
+//! The tree's `[settle]` table ([`SettleConfig`]) maps a record type and the status of an item it
+//! tracks, as the context source answers it, to the record's new status. A record tracks the
+//! items its own text names: the subjects its body and its frontmatter name, its provenance
+//! (`source`, `sources`, `quote`, `quotes`) left out and no thread it cites read
+//! ([`Scope::Tracked`]). A commitment or a question closes only when every subject it names came
+//! back as an item with a status its type maps. It gains that status, one body line for each item,
+//! `Closed by state: <ref> is <status> (read <UTC date>)`, and the item's web address as a tier 3
+//! source of that line. When its items map to more than one status, a status other than `closed`
+//! wins over `closed` (a merged pull request and the issue it closed make a commitment
+//! `completed`); any other mix closes nothing.
+//!
+//! A record is left as it is, and counted left with no line, when it names no item, an item whose
+//! status the table's `open` list names (an item still open: `open` alone when the list is
+//! unset), or the table names no rule for its type. It is left and counted unreadable, with why,
+//! when a subject came back with no item, an item is `unknown` or has a status the table neither
+//! maps nor lists as open, its items map to two statuses other than `closed`, or it names as many
+//! subjects as one context read sends.
+//!
+//! With the table's `meeting` rule, the daily pass also marks a meeting still `open` or
 //! `scheduled` that is dated before the day of the ingest marker's window end and none of whose
 //! cited threads holds stored notes or a transcript: a stored message whose title is a meeting
-//! assistant's notes title ([`is_notes_title`]), or one of a stream the tree's `extract.toml`
-//! lists as transcripts ([`crate::extract_toml::transcript_streams`]). Its date passing is no
-//! evidence of what happened, so the rule sets the status it names, `unconfirmed`, never `held`
-//! or `closed`.
+//! assistant's notes title ([`crate::thread::is_notes_title`]), or one of a stream the tree's
+//! `extract.toml` lists as transcripts ([`crate::extract_toml::transcript_streams`]), which the
+//! rule needs. Its date passing is no evidence of what happened, so the rule sets the status it
+//! names, `unconfirmed`, never `held` or `closed`.
 //!
 //! The pass runs on the client and reaches the server only through routes it already has: the
-//! reads `rules`, `open`, `record show`, `thread`, `resolve` and `marker show`, the scoped context
-//! read, and the guarded record put. It reads every list it works from before it writes, and a
-//! read it cannot make, a malformed `extract.toml` among them, stops it with nothing written. A
-//! record another writer changed since the pass read it is read again once.
+//! reads `rules`, `open`, `record show`, `thread` and `marker show`, the scoped context read, and
+//! the guarded record put. It reads every list it works from before it writes, and a read it
+//! cannot make, an unreadable `extract.toml` among them, stops it with nothing written. A record
+//! another writer changed since the pass read it is read again once; a meeting changed since the
+//! pass listed it is left for the next pass.
 //!
 //! `--hourly` reads the open records each person the table names owns or waits on; `--daily`
 //! one of 24 slices of every open record and meeting, by the first byte of each path's SHA-256
 //! modulo 24, so a day of slices covers each once.
+
+mod edit;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -34,14 +49,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::config::{MeetingSettle, TreeConfig};
-use crate::context_source::{Item, Limits, Scope};
+use crate::config::{MeetingSettle, SettleConfig, TreeConfig};
+use crate::context_source::{Item, Limits, Scope, MAX_SUBJECTS};
+use crate::extract_toml::EXTRACT_FILE;
+use crate::open::{is_listed, OpenKind};
 use crate::output::{self, printable, Outcome, Sink};
 use crate::protocol::{self, Refused};
 use crate::remote::{Client, Written};
-use crate::schema::{OPEN_MEETING_STATES, OPEN_STATES};
 use crate::tree::Doc;
 use crate::windows::WindowId;
+use edit::{edited, Quote};
 
 /// The sentence a meeting the rule marks gains, before its read date: the ingest skill's own for
 /// that status, so both writers mark a meeting with one text.
@@ -49,6 +66,9 @@ pub const DATE_PASSED: &str = "Date passed; no source read shows it was held or 
 
 /// The slices of the daily pass: one for each hour of a UTC day.
 pub const SLICES: u8 = 24;
+
+/// The record status that gives way to any other a record's items map to.
+const CLOSED: &str = "closed";
 
 /// Arguments of `ctx settle`.
 #[derive(clap::Args, Debug, PartialEq, Eq)]
@@ -97,44 +117,59 @@ pub fn slice_of(path: &str) -> u8 {
         .map_or(0, |byte| byte % SLICES)
 }
 
+fn in_slice(slice: Slice, path: &str) -> bool {
+    match slice {
+        Slice::All => true,
+        Slice::Hour(hour) => slice_of(path) == hour,
+    }
+}
+
 /// What the server's rules answer carries as `settle` (`ctx --json rules`): the tree's
-/// `[settle]` table, and the transcript list of its `extract.toml`, which the meeting rule reads.
+/// `[settle]` table, and, when it has a meeting rule, the transcript list of its `extract.toml`.
 /// The answer is `null` for a tree with no table, and a server older than the pass names none.
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rules {
-    #[serde(default)]
-    pub people: Vec<String>,
-    #[serde(default)]
-    pub commitment: BTreeMap<String, String>,
-    #[serde(default)]
-    pub question: BTreeMap<String, String>,
-    #[serde(default)]
-    pub meeting: Option<MeetingSettle>,
-    /// `[meetings] transcript_streams` of the tree's `extract.toml`: every stored message of one
-    /// of these streams is a meeting transcript.
-    #[serde(default)]
+    pub table: SettleConfig,
+    /// `[meetings] transcript_streams` of the tree's `extract.toml`, read only for a meeting
+    /// rule: every stored message of one of these streams is a meeting's own record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transcript_streams: Vec<String>,
 }
 
-/// The rules answer's `settle` for the tree at `tree_root` whose configuration is `config`:
-/// `None` when it sets no `[settle]` table.
-///
-/// # Errors
-///
-/// Returns an error, naming the file, when the tree has a `[settle]` table and its
-/// `extract.toml` cannot be read, is not TOML, or holds a transcript list that is not a list of
-/// strings: the rules read fails, and the pass stops on it with nothing written.
-pub fn rules(config: &TreeConfig, tree_root: &Path) -> Result<Option<Rules>> {
+/// The rules answer's `settle` and `settle_error` for the tree at `tree_root` whose
+/// configuration is `config`: no table when it sets none, and, when its meeting rule cannot read
+/// the transcript list of its `extract.toml`, no table and why, naming the file. The rules answer
+/// stands either way: only `ctx settle` fails on the error.
+#[must_use]
+pub fn rules(config: &TreeConfig, tree_root: &Path) -> (Option<Rules>, Option<String>) {
     let Some(table) = &config.settle else {
-        return Ok(None);
+        return (None, None);
     };
-    Ok(Some(Rules {
-        people: table.people.clone(),
-        commitment: table.commitment.clone(),
-        question: table.question.clone(),
-        meeting: table.meeting.clone(),
-        transcript_streams: crate::extract_toml::transcript_streams(tree_root)?,
-    }))
+    let transcript_streams = if table.meeting.is_some() {
+        match crate::extract_toml::transcript_streams(tree_root) {
+            Ok(streams) if !streams.is_empty() => streams,
+            Ok(_) => {
+                return (
+                    None,
+                    Some(format!(
+                        "{EXTRACT_FILE}: the [settle] meeting rule needs [meetings] \
+                         transcript_streams, and the tree's file names no stream there"
+                    )),
+                )
+            }
+            Err(error) => return (None, Some(format!("{error:#}"))),
+        }
+    } else {
+        Vec::new()
+    };
+    (
+        Some(Rules {
+            table: table.clone(),
+            transcript_streams,
+        }),
+        None,
+    )
 }
 
 /// What one pass did, as `ctx settle` prints it.
@@ -148,6 +183,9 @@ pub struct Report {
     /// The records and meetings the pass read and left as they were.
     pub left: usize,
     pub unreadable: Vec<Unreadable>,
+    /// Why the meeting rule read no meeting of the slice, when it read none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meetings_unread: Option<String>,
 }
 
 /// A record the pass closed: its new status and each item that settled it.
@@ -189,14 +227,18 @@ enum Verdict {
     Unreadable(String),
 }
 
+fn unreadable(why: impl Into<String>) -> Verdict {
+    Verdict::Unreadable(why.into())
+}
+
 /// Runs one pass through `client`, writing as `session`, and prints what it did.
 ///
 /// # Errors
 ///
 /// Returns an error, with nothing written, when a list the pass works from cannot be read: the
-/// rules, an open list, the marker, or the meetings, which need a server of
-/// [`protocol::OPEN_KIND_SINCE`] or later. A record the pass cannot judge or write is no error:
-/// the report counts it unreadable, with why.
+/// rules, an `extract.toml` the meeting rule needs, an open list, the marker, or the meetings,
+/// which need a server of [`protocol::OPEN_KIND_SINCE`] or later. A record the pass cannot judge
+/// or write is no error: the report counts it unreadable, with why.
 pub fn run(
     client: &Client,
     session: &str,
@@ -217,25 +259,35 @@ pub fn run(
             read_date: Utc::now().date_naive(),
             dry_run: arguments.dry_run,
         };
-        let slice = if arguments.daily {
-            Some(arguments.slice.unwrap_or_else(|| {
-                Slice::Hour(u8::try_from(Utc::now().hour()).unwrap_or_default())
-            }))
-        } else {
-            None
-        };
+        let slice = arguments.daily.then(|| {
+            arguments
+                .slice
+                .unwrap_or_else(|| Slice::Hour(u8::try_from(Utc::now().hour()).unwrap_or_default()))
+        });
         let records = pass.records(slice)?;
-        let meetings = match (slice, &rules.meeting) {
+        let meetings = match (slice, &rules.table.meeting) {
             (Some(slice), Some(rule)) => Some((rule, pass.meetings(slice)?)),
             _ => None,
         };
         for listed in records.values() {
             tally(&mut report, &listed.path, pass.settle_record(listed));
         }
-        if let Some((rule, (marker_day, meetings))) = meetings {
-            for listed in &meetings {
-                let verdict = pass.settle_meeting(rule, marker_day, listed);
-                tally(&mut report, &listed.path, verdict);
+        if let Some((rule, meetings)) = meetings {
+            match meetings.marker_day {
+                Some(marker_day) => {
+                    for listed in &meetings.listed {
+                        let verdict = pass.settle_meeting(rule, marker_day, listed);
+                        tally(&mut report, &listed.path, verdict);
+                    }
+                }
+                None if !meetings.listed.is_empty() => {
+                    report.meetings_unread = Some(
+                        "the meeting rule read no meeting: there is no ingest marker to read \
+                         their dates against"
+                            .to_owned(),
+                    );
+                }
+                None => {}
             }
         }
     }
@@ -298,6 +350,9 @@ pub fn print(report: &Report, out: &mut dyn Write) -> std::io::Result<()> {
             printable(&unreadable.why)
         )?;
     }
+    if let Some(why) = &report.meetings_unread {
+        writeln!(out, "settle: {}", printable(why))?;
+    }
     if report.dry_run {
         writeln!(out, "settle: dry run; nothing was written")?;
     }
@@ -311,28 +366,28 @@ pub fn print(report: &Report, out: &mut dyn Write) -> std::io::Result<()> {
     )
 }
 
-/// One record or meeting as `ctx open` lists it.
+/// One record as `ctx open` lists it.
 #[derive(Debug, Deserialize)]
-struct Listed {
+struct ListedRecord {
     path: String,
     kind: String,
+}
+
+/// One meeting as `ctx open --kind meeting --threads` lists it.
+#[derive(Debug, Deserialize)]
+struct ListedMeeting {
+    path: String,
+    sha256: String,
     #[serde(default)]
     date: Option<NaiveDate>,
-    #[serde(default)]
-    threads: Option<Vec<String>>,
+    threads: Vec<String>,
 }
 
-/// A record as `ctx record show` gives it.
-struct Shown {
-    text: String,
-    sha256: String,
-    frontmatter: Value,
-}
-
-impl Shown {
-    fn field(&self, name: &str) -> Option<&str> {
-        self.frontmatter.get(name).and_then(Value::as_str)
-    }
+/// The meetings of a slice, and the day of the ingest marker's window end they are read
+/// against, `None` with no marker.
+struct Meetings {
+    marker_day: Option<NaiveDate>,
+    listed: Vec<ListedMeeting>,
 }
 
 /// A thread a meeting cites, as `ctx thread --record` describes it.
@@ -340,25 +395,8 @@ impl Shown {
 struct CitedThread {
     thread_key: String,
     stored_messages: usize,
-    #[serde(default)]
     streams: Vec<String>,
-}
-
-/// One answer of `ctx resolve --thread`: the thread's stored messages, rendered.
-#[derive(Debug, Deserialize)]
-struct ResolvedThread {
-    input: String,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    records: Vec<ResolvedPointer>,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ResolvedPointer {
-    pointer: String,
+    titles: Vec<String>,
 }
 
 /// The data of the JSON answer `client` gives the read `argv`, or why the read failed.
@@ -390,12 +428,23 @@ fn read(client: &Client, argv: &[&str]) -> Result<Value> {
 /// The server's `[settle]` table, or `None` when its rules answer names none.
 fn read_rules(client: &Client) -> Result<Option<Rules>> {
     let data = read(client, &["rules"])?;
+    if let Some(error) = data.get("settle_error").and_then(Value::as_str) {
+        bail!("the tree's [settle] table cannot be read: {error}; nothing was written");
+    }
     match data.get("settle") {
         None | Some(Value::Null) => Ok(None),
         Some(settle) => serde_json::from_value(settle.clone())
             .map(Some)
             .context("decoding the rules answer's settle table"),
     }
+}
+
+/// What guards the write of a rewrite: the hash the record shows when the rewrite reads it, which
+/// a record that another writer changed after it is read again once; or the hash the listing gave,
+/// which a meeting must still show.
+enum Guard<'a> {
+    Shown,
+    Listed(&'a str),
 }
 
 /// One pass's reads and writes.
@@ -410,16 +459,16 @@ struct Pass<'a> {
 impl Pass<'_> {
     /// The open records the pass reads, by path: with no slice, those each person the table
     /// names owns or waits on; with one, the slice of every open record.
-    fn records(&self, slice: Option<Slice>) -> Result<BTreeMap<String, Listed>> {
+    fn records(&self, slice: Option<Slice>) -> Result<BTreeMap<String, ListedRecord>> {
         let mut records = BTreeMap::new();
-        let mut add = |listed: Vec<Listed>| {
+        let mut add = |listed: Vec<ListedRecord>| {
             for item in listed {
                 records.entry(item.path.clone()).or_insert(item);
             }
         };
         match slice {
             None => {
-                for person in &self.rules.people {
+                for person in &self.rules.table.people {
                     for flag in ["--owner", "--waiting-on"] {
                         add(self.listed(&["open", &format!("{flag}={person}")])?);
                     }
@@ -428,15 +477,15 @@ impl Pass<'_> {
             Some(slice) => add(self
                 .listed(&["open"])?
                 .into_iter()
-                .filter(|item| in_slice(slice, &item.path))
+                .filter(|item: &ListedRecord| in_slice(slice, &item.path))
                 .collect()),
         }
         Ok(records)
     }
 
-    /// The day of the ingest marker's window end, `None` with no marker, and the meetings of
-    /// `slice` still `open` or `scheduled`, each with the threads it cites.
-    fn meetings(&self, slice: Slice) -> Result<(Option<NaiveDate>, Vec<Listed>)> {
+    /// The meetings of `slice` still `open` or `scheduled`, each with the threads it cites, and
+    /// the day of the ingest marker's window end.
+    fn meetings(&self, slice: Slice) -> Result<Meetings> {
         let server = self.client.protocol()?;
         if server < protocol::OPEN_KIND_SINCE {
             bail!(
@@ -450,21 +499,67 @@ impl Pass<'_> {
             Some(window) => Some(WindowId::parse(window)?.time()?.date_naive()),
             None => None,
         };
-        let meetings = self
+        let listed = self
             .listed(&["open", "--kind", "meeting", "--threads"])?
             .into_iter()
-            .filter(|item| in_slice(slice, &item.path))
+            .filter(|item: &ListedMeeting| in_slice(slice, &item.path))
             .collect();
-        Ok((marker_day, meetings))
+        Ok(Meetings { marker_day, listed })
     }
 
-    fn listed(&self, argv: &[&str]) -> Result<Vec<Listed>> {
+    fn listed<T: serde::de::DeserializeOwned>(&self, argv: &[&str]) -> Result<Vec<T>> {
         let data = read(self.client, argv)?;
         serde_json::from_value(data.get("items").cloned().unwrap_or(Value::Null))
             .with_context(|| format!("decoding the items of ctx {}", argv.join(" ")))
     }
 
-    fn show(&self, path: &str) -> Result<Shown> {
+    /// Rewrites the record at `path` as `plan` says once it reads it, guarded by `guard`: `plan`
+    /// gives the new text and the verdict it stands for, or the verdict when the record is not
+    /// to be written. A dry run writes nothing. A record another writer changed after the read is
+    /// read again once.
+    fn rewrite(
+        &self,
+        path: &str,
+        guard: &Guard<'_>,
+        plan: impl Fn(&Doc) -> std::result::Result<(String, Verdict), Verdict>,
+    ) -> Verdict {
+        for _ in 0..2 {
+            let (text, sha256) = match self.show(path) {
+                Ok(shown) => shown,
+                Err(error) => return unreadable(format!("{error:#}")),
+            };
+            if let Guard::Listed(listed) = guard {
+                if sha256 != *listed {
+                    return unreadable(
+                        "it changed after the pass listed it; the next pass reads it again",
+                    );
+                }
+            }
+            let document = Doc::from_text(PathBuf::from(path), text);
+            let (changed, verdict) = match plan(&document) {
+                Ok(planned) => planned,
+                Err(verdict) => return verdict,
+            };
+            if self.dry_run {
+                return verdict;
+            }
+            match self.client.put(path, &changed, Some(&sha256), self.session) {
+                Ok(Written::Committed(_)) => return verdict,
+                Ok(Written::Stale(_)) => {}
+                Ok(Written::Refused(refused)) => return unreadable(refusal(&refused)),
+                Ok(Written::ServerTooOld(server) | Written::TooOldForChange(server)) => {
+                    return unreadable(format!(
+                        "the server speaks protocol {server}, too old for a guarded write"
+                    ))
+                }
+                Err(error) => return unreadable(format!("{error:#}")),
+            }
+        }
+        unreadable("another writer changed it again after the pass read it")
+    }
+
+    /// A record's text and hash, as `ctx record show` gives them.
+    fn show(&self, path: &str) -> Result<(String, String)> {
         let data = read(self.client, &["record", "show", path])?;
         let text = |name: &str| {
             data.get(name)
@@ -472,66 +567,39 @@ impl Pass<'_> {
                 .map(str::to_owned)
                 .with_context(|| format!("ctx record show {path} gave no {name}"))
         };
-        Ok(Shown {
-            text: text("text")?,
-            sha256: text("sha256")?,
-            frontmatter: data.get("frontmatter").cloned().unwrap_or(Value::Null),
-        })
-    }
-
-    /// Writes `text` over the record at `path`, which read as `sha256`: `Ok(true)` once it is
-    /// written, `Ok(false)` when another writer changed it since, and why when the server
-    /// refused it or could not be asked.
-    fn write(&self, path: &str, text: &str, sha256: &str) -> std::result::Result<bool, String> {
-        match self.client.put(path, text, Some(sha256), self.session) {
-            Ok(Written::Committed(_)) => Ok(true),
-            Ok(Written::Stale(_)) => Ok(false),
-            Ok(Written::Refused(refused)) => Err(refusal(&refused)),
-            Ok(Written::ServerTooOld(server) | Written::TooOldForChange(server)) => Err(format!(
-                "the server speaks protocol {server}, too old for a guarded write"
-            )),
-            Err(error) => Err(format!("{error:#}")),
-        }
+        Ok((text("text")?, text("sha256")?))
     }
 
     /// Settles one open commitment or question, as the table's rule for its type says.
-    fn settle_record(&self, listed: &Listed) -> Verdict {
-        let rule = match listed.kind.as_str() {
-            "commitment" => &self.rules.commitment,
-            "question" => &self.rules.question,
+    fn settle_record(&self, listed: &ListedRecord) -> Verdict {
+        let kind = listed.kind.as_str();
+        let rule = match kind {
+            "commitment" => &self.rules.table.commitment,
+            "question" => &self.rules.table.question,
             _ => return Verdict::Left,
         };
         if rule.is_empty() {
             return Verdict::Left;
         }
         let path = listed.path.as_str();
-        // A record another writer changed after this read is read again once.
-        for _ in 0..2 {
-            let shown = match self.show(path) {
-                Ok(shown) => shown,
-                Err(error) => return Verdict::Unreadable(format!("{error:#}")),
-            };
-            if shown.field("type") != Some(listed.kind.as_str())
-                || !shown
-                    .field("status")
-                    .is_some_and(|status| OPEN_STATES.contains(&status))
-            {
-                return Verdict::Left;
+        self.rewrite(path, &Guard::Shown, |document| {
+            if !(is_listed(document, None) && document.front.kind.as_deref() == Some(kind)) {
+                return Err(Verdict::Left);
             }
-            let (status, settled) = match self.judge(rule, path) {
-                Ok(judged) => judged,
-                Err(verdict) => return verdict,
-            };
-            let mut lines = Vec::with_capacity(settled.len());
-            let mut sources = Vec::with_capacity(settled.len());
-            for item in &settled {
+            let (status, items) = self.judge(rule, kind, path)?;
+            let mut lines = Vec::with_capacity(items.len());
+            let mut sources = Vec::with_capacity(items.len());
+            for item in &items {
                 let Some(source) = item
                     .links
                     .iter()
                     .find(|link| link.starts_with("https://"))
                     .or_else(|| item.links.first())
                 else {
-                    return Verdict::Unreadable(format!("{} names no web address", item.reference));
+                    return Err(unreadable(format!(
+                        "{} names no web address",
+                        item.reference
+                    )));
                 };
                 lines.push(format!(
                     "Closed by state: {} is {} (read {})",
@@ -544,15 +612,12 @@ impl Pass<'_> {
                 .zip(&sources)
                 .map(|(line, source)| Quote { line, source })
                 .collect();
-            let Some(text) = edited(&shown.text, &status, &quotes, &lines) else {
-                return Verdict::Unreadable(
-                    "its frontmatter cannot be changed in place".to_owned(),
-                );
-            };
+            let text = edited(&document.raw, &status, &quotes, &lines)
+                .ok_or_else(|| unreadable("its frontmatter cannot be changed in place"))?;
             let closed = Closed {
                 path: path.to_owned(),
                 status,
-                items: settled
+                items: items
                     .iter()
                     .map(|item| SettledItem {
                         reference: item.reference.clone(),
@@ -560,66 +625,93 @@ impl Pass<'_> {
                     })
                     .collect(),
             };
-            if self.dry_run {
-                return Verdict::Closed(closed);
-            }
-            match self.write(path, &text, &shown.sha256) {
-                Ok(true) => return Verdict::Closed(closed),
-                Ok(false) => {}
-                Err(why) => return Verdict::Unreadable(why),
-            }
-        }
-        Verdict::Unreadable("another writer changed it again after the pass read it".to_owned())
+            Ok((text, Verdict::Closed(closed)))
+        })
     }
 
-    /// The status the record at `path` takes by `rule`, its type's rule, and the items that
-    /// settle it, as its context answers them; or what the pass decides when it does not close.
+    /// The status the record at `path`, a `kind`, takes by `rule`, its type's rule, and the items
+    /// that settle it, as the context of what it tracks answers them; or what the pass decides
+    /// when it does not close.
     fn judge(
         &self,
         rule: &BTreeMap<String, String>,
+        kind: &str,
         path: &str,
     ) -> std::result::Result<(String, Vec<Item>), Verdict> {
         let context = self
             .client
-            .context(Scope::Record(path), Limits::default())
-            .map_err(|error| Verdict::Unreadable(format!("{error:#}")))?;
+            .context(Scope::Tracked(path), Limits::default())
+            .map_err(|error| unreadable(format!("{error:#}")))?;
         if let Some(why) = context.unavailable {
-            return Err(Verdict::Unreadable(format!(
+            return Err(unreadable(format!(
                 "the context source is unavailable: {why}"
             )));
         }
         if context.dropped > 0 {
-            return Err(Verdict::Unreadable(format!(
+            return Err(unreadable(format!(
                 "the context source left out {} item(s)",
                 context.dropped
             )));
         }
-        if context.items.is_empty() {
+        if context.subjects.is_empty() {
             return Err(Verdict::Left);
         }
-        let mut statuses = BTreeSet::new();
-        let mut unknown = None;
-        for item in &context.items {
-            match rule.get(&item.status) {
-                Some(status) => {
-                    statuses.insert(status.clone());
-                }
-                None if item.status == "unknown" => unknown = unknown.or(Some(item)),
-                None => return Err(Verdict::Left),
-            }
-        }
-        if let Some(item) = unknown {
-            return Err(Verdict::Unreadable(format!(
-                "{} is unknown",
-                item.reference
+        if context.subjects.len() >= MAX_SUBJECTS {
+            return Err(unreadable(format!(
+                "its context names {} subjects, as many as one read sends, so an item of the \
+                 record's may be left out",
+                context.subjects.len()
             )));
         }
-        let mut statuses = statuses.into_iter();
-        match (statuses.next(), statuses.next()) {
-            (Some(status), None) => Ok((status, context.items)),
-            // Items whose states map to different statuses settle no one of them.
-            _ => Err(Verdict::Left),
+        let mut items: Vec<&Item> = Vec::new();
+        for subject in &context.subjects {
+            let Some(item) = context.items.iter().find(|item| names(item, subject)) else {
+                return Err(unreadable(format!("{subject} came back with no item")));
+            };
+            if !items.iter().any(|known| known.reference == item.reference) {
+                items.push(item);
+            }
         }
+        if items
+            .iter()
+            .any(|item| self.rules.table.open.contains(&item.status))
+        {
+            return Err(Verdict::Left);
+        }
+        if let Some(item) = items.iter().find(|item| item.status == "unknown") {
+            return Err(unreadable(format!("{} is unknown", item.reference)));
+        }
+        let mut mapped = Vec::with_capacity(items.len());
+        for item in &items {
+            let Some(status) = rule.get(&item.status) else {
+                return Err(unreadable(format!(
+                    "{} is {}, which [settle] maps to no status for a {kind} and does not list \
+                     as open",
+                    item.reference, item.status
+                )));
+            };
+            mapped.push((*item, status));
+        }
+        let statuses: BTreeSet<&String> = mapped
+            .iter()
+            .map(|(_, status)| *status)
+            .filter(|status| status.as_str() != CLOSED)
+            .collect();
+        let status = match statuses.into_iter().collect::<Vec<_>>()[..] {
+            [] => CLOSED.to_owned(),
+            [status] => status.clone(),
+            _ => {
+                let each: Vec<String> = mapped
+                    .iter()
+                    .map(|(item, status)| format!("{} {} ({status})", item.reference, item.status))
+                    .collect();
+                return Err(unreadable(format!(
+                    "its items settle to more than one status: {}",
+                    each.join(", ")
+                )));
+            }
+        };
+        Ok((status, items.into_iter().cloned().collect()))
     }
 
     /// Marks a meeting dated before `marker_day` that no stored notes or transcript shows was
@@ -627,65 +719,41 @@ impl Pass<'_> {
     fn settle_meeting(
         &self,
         rule: &MeetingSettle,
-        marker_day: Option<NaiveDate>,
-        listed: &Listed,
+        marker_day: NaiveDate,
+        listed: &ListedMeeting,
     ) -> Verdict {
         let path = listed.path.as_str();
         let Some(date) = listed.date else {
-            return Verdict::Unreadable("it names no date".to_owned());
-        };
-        let Some(marker_day) = marker_day else {
-            return Verdict::Unreadable(
-                "there is no ingest marker to read its date against".to_owned(),
-            );
+            return unreadable("it names no date");
         };
         if date >= marker_day {
             return Verdict::Left;
         }
-        match self.has_notes(path, listed.threads.as_deref().unwrap_or_default()) {
+        match self.has_notes(path, &listed.threads) {
             Ok(true) => return Verdict::Left,
             Ok(false) => {}
-            Err(error) => return Verdict::Unreadable(format!("{error:#}")),
+            Err(error) => return unreadable(format!("{error:#}")),
         }
         let line = format!("{DATE_PASSED} (read {})", self.read_date);
-        for _ in 0..2 {
-            let shown = match self.show(path) {
-                Ok(shown) => shown,
-                Err(error) => return Verdict::Unreadable(format!("{error:#}")),
-            };
-            if shown.field("type") != Some("meeting")
-                || !shown
-                    .field("status")
-                    .is_some_and(|status| OPEN_MEETING_STATES.contains(&status))
-                || shown.field("date") != Some(date.to_string().as_str())
+        self.rewrite(path, &Guard::Listed(&listed.sha256), |document| {
+            if !(is_listed(document, Some(OpenKind::Meeting)) && document.front.date == Some(date))
             {
-                return Verdict::Left;
+                return Err(Verdict::Left);
             }
-            let Some(text) = edited(
-                &shown.text,
+            let text = edited(
+                &document.raw,
                 &rule.date_passed,
                 &[],
                 std::slice::from_ref(&line),
-            ) else {
-                return Verdict::Unreadable(
-                    "its frontmatter cannot be changed in place".to_owned(),
-                );
-            };
+            )
+            .ok_or_else(|| unreadable("its frontmatter cannot be changed in place"))?;
             let marked = Unconfirmed {
                 path: path.to_owned(),
                 status: rule.date_passed.clone(),
                 date,
             };
-            if self.dry_run {
-                return Verdict::Unconfirmed(marked);
-            }
-            match self.write(path, &text, &shown.sha256) {
-                Ok(true) => return Verdict::Unconfirmed(marked),
-                Ok(false) => {}
-                Err(why) => return Verdict::Unreadable(why),
-            }
-        }
-        Verdict::Unreadable("another writer changed it again after the pass read it".to_owned())
+            Ok((text, Verdict::Unconfirmed(marked)))
+        })
     }
 
     /// Whether one of `threads`, the threads the meeting at `path` cites, holds its stored notes
@@ -702,7 +770,6 @@ impl Pass<'_> {
                 .unwrap_or(Value::Null),
         )
         .with_context(|| format!("decoding the threads {path} cites"))?;
-        let mut titled = Vec::new();
         for key in threads {
             let thread = described
                 .iter()
@@ -718,38 +785,8 @@ impl Pass<'_> {
             {
                 return Ok(true);
             }
-            titled.push(key.as_str());
-        }
-        if titled.is_empty() {
-            return Ok(false);
-        }
-        let mut argv = vec!["resolve", "--thread"];
-        argv.extend(titled);
-        let resolved: Vec<ResolvedThread> = serde_json::from_value(
-            read(self.client, &argv)?
-                .get("results")
-                .cloned()
-                .unwrap_or(Value::Null),
-        )
-        .with_context(|| format!("decoding the titles of the threads {path} cites"))?;
-        for thread in &resolved {
-            let Some(text) = &thread.text else {
-                bail!(
-                    "could not read the titles of {}: {}",
-                    thread.input,
-                    thread.error.as_deref().unwrap_or("nothing resolved")
-                );
-            };
-            let pointers: BTreeSet<&str> = thread
-                .records
-                .iter()
-                .map(|record| record.pointer.as_str())
-                .collect();
-            let mut lines = text.lines();
-            while let Some(line) = lines.next() {
-                // A rendered message names its pointer on a line of its own, and its title, when
-                // it has one, on the next.
-                if pointers.contains(line) && lines.next().is_some_and(is_notes_title) {
+            for title in &thread.titles {
+                if crate::thread::is_notes_title(title)? {
                     return Ok(true);
                 }
             }
@@ -758,38 +795,15 @@ impl Pass<'_> {
     }
 }
 
-fn in_slice(slice: Slice, path: &str) -> bool {
-    match slice {
-        Slice::All => true,
-        Slice::Hour(hour) => slice_of(path) == hour,
-    }
-}
-
-/// Whether `title` is the title a meeting assistant gives the notes it writes:
-/// `<event title> - <YYYY/MM/DD HH:MM TZ> - Notes by Gemini`.
-#[must_use]
-pub fn is_notes_title(title: &str) -> bool {
-    let Some(rest) = title.strip_suffix(" - Notes by Gemini") else {
-        return false;
-    };
-    let Some((event, when)) = rest.rsplit_once(" - ") else {
-        return false;
-    };
-    let mut parts = when.split(' ');
-    let (Some(day), Some(time), Some(zone), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    let digits = |text: &str, count: usize| {
-        text.len() == count && text.bytes().all(|byte| byte.is_ascii_digit())
-    };
-    let day: Vec<&str> = day.split('/').collect();
-    let time: Vec<&str> = time.split(':').collect();
-    !event.trim().is_empty()
-        && matches!(day[..], [year, month, date] if digits(year, 4) && digits(month, 2) && digits(date, 2))
-        && matches!(time[..], [hour, minute] if digits(hour, 2) && digits(minute, 2))
-        && !zone.is_empty()
+/// Whether the context source answered `item` for `subject`: its reference is the subject, or
+/// one of its web addresses is, alone or with a fragment or query after it.
+fn names(item: &Item, subject: &str) -> bool {
+    item.reference == subject
+        || item.links.iter().any(|link| {
+            subject
+                .strip_prefix(link.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['#', '?']))
+        })
 }
 
 /// Why the server refused a write, in one line.
@@ -802,211 +816,25 @@ fn refusal(refused: &Refused) -> String {
     format!("the server refused the write: {}", findings.join("; "))
 }
 
-/// A claim a closed record gains in its `quotes`: its closing line, from the item's web address,
-/// at tier 3.
-struct Quote<'a> {
-    line: &'a str,
-    source: &'a str,
-}
-
-/// `text` with its frontmatter's `status` set to `status`, each of `quotes` added to the end of
-/// its `quotes` list, and each of `lines` added to the end of its body as a paragraph of its own,
-/// with every other line as it was. `None` when its frontmatter cannot be changed so in place: it
-/// has no frontmatter, one `status` line or `quotes` block list in the form this writes, or the
-/// changed frontmatter does not read as the old one but for those changes.
-fn edited(text: &str, status: &str, quotes: &[Quote<'_>], lines: &[String]) -> Option<String> {
-    let rest = text.strip_prefix("---\n")?;
-    let mut front: Vec<String> = Vec::new();
-    let mut body = None;
-    let mut offset = 0;
-    for line in rest.split_inclusive('\n') {
-        let bare = line.strip_suffix('\n').unwrap_or(line);
-        if bare.contains('\r') {
-            return None;
-        }
-        offset += line.len();
-        if bare == "---" {
-            body = Some(rest.get(offset..)?);
-            break;
-        }
-        front.push(bare.to_owned());
-    }
-    let body = body?;
-
-    let status_lines: Vec<usize> = front
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.starts_with("status:"))
-        .map(|(index, _)| index)
-        .collect();
-    let [status_line] = status_lines[..] else {
-        return None;
-    };
-    *front.get_mut(status_line)? = format!("status: {status}");
-
-    if !quotes.is_empty() {
-        let mut entries = Vec::new();
-        let opening = front.iter().position(|line| line.starts_with("quotes:"));
-        let (at, indent) = if let Some(opening) = opening {
-            if front.get(opening)?.trim_end() != "quotes:" {
-                return None;
-            }
-            let block = front
-                .iter()
-                .skip(opening + 1)
-                .take_while(|line| line.starts_with(' ') || line.starts_with('-'))
-                .count();
-            let first = front.get(opening + 1..=opening + block)?.first()?;
-            let indent = first.len() - first.trim_start().len();
-            if !first.trim_start().starts_with("- ") {
-                return None;
-            }
-            (opening + 1 + block, " ".repeat(indent))
-        } else {
-            front.push("quotes:".to_owned());
-            (front.len(), "  ".to_owned())
-        };
-        for quote in quotes {
-            entries.push(format!("{indent}- quote: {}", yaml_string(quote.line)?));
-            entries.push(format!("{indent}  source: {}", yaml_string(quote.source)?));
-            entries.push(format!("{indent}  tier: 3"));
-        }
-        let after = front.split_off(at);
-        front.extend(entries);
-        front.extend(after);
-    }
-
-    let mut changed = String::with_capacity(text.len() + 256);
-    changed.push_str("---\n");
-    for line in &front {
-        changed.push_str(line);
-        changed.push('\n');
-    }
-    changed.push_str("---\n");
-    let body = body.trim_end_matches('\n');
-    changed.push_str(body);
-    for (index, line) in lines.iter().enumerate() {
-        if index > 0 || !body.trim().is_empty() {
-            changed.push_str("\n\n");
-        }
-        changed.push_str(line);
-    }
-    changed.push('\n');
-
-    // The changed frontmatter must read as the old one with only these changes.
-    let mut expected = frontmatter(text)?;
-    let fields = expected.as_object_mut()?;
-    fields.insert("status".to_owned(), Value::String(status.to_owned()));
-    if !quotes.is_empty() {
-        let list = fields
-            .entry("quotes")
-            .or_insert_with(|| Value::Array(Vec::new()))
-            .as_array_mut()?;
-        for quote in quotes {
-            list.push(serde_json::json!({"quote": quote.line, "source": quote.source, "tier": 3}));
-        }
-    }
-    (frontmatter(&changed)? == expected).then_some(changed)
-}
-
-/// `text` as a YAML double-quoted scalar: JSON's string form, which YAML reads the same.
-fn yaml_string(text: &str) -> Option<String> {
-    serde_json::to_string(text).ok()
-}
-
-/// A record's frontmatter as JSON, as the tree reads it.
-fn frontmatter(text: &str) -> Option<Value> {
-    let document = Doc::from_text(PathBuf::from("record.md"), text.to_owned());
-    if document.front_error.is_some() {
-        return None;
-    }
-    document.frontmatter_json().ok()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{edited, is_notes_title, parse_slice, slice_of, Quote, Slice};
+    use super::{names, parse_slice, slice_of, Slice};
+    use crate::context_source::Item;
+    use crate::thread::is_notes_title;
 
-    const LINE: &str = "Closed by state: ACME-1 is merged (read 2026-12-19)";
-    const SOURCE: &str = "https://tracker.example/ACME-1";
-
-    fn quote() -> [Quote<'static>; 1] {
-        [Quote {
-            line: LINE,
-            source: SOURCE,
-        }]
-    }
-
-    fn line() -> [String; 1] {
-        [LINE.to_owned()]
-    }
-
-    /// A record with no `quotes` gains a list holding the new claim, after every other field.
+    /// One matcher for a meeting assistant's notes title, as the thread ingest's matches it, which
+    /// also takes a zone written as a GMT offset: spaces around the dashes may be doubled, and a
+    /// title may end in spaces.
     #[test]
-    fn a_record_with_a_single_quote_gains_a_quotes_list() {
-        let text = "---\ntype: commitment\nstatus: open\nquote: \"I will.\"\nsource: a call\ntier: 3\n---\nTracked by ACME-1.\n";
-        assert_eq!(
-            edited(text, "completed", &quote(), &line()).as_deref(),
-            Some(
-                "---\ntype: commitment\nstatus: completed\nquote: \"I will.\"\nsource: a call\ntier: 3\n\
-                 quotes:\n  - quote: \"Closed by state: ACME-1 is merged (read 2026-12-19)\"\n    \
-                 source: \"https://tracker.example/ACME-1\"\n    tier: 3\n---\nTracked by ACME-1.\n\n\
-                 Closed by state: ACME-1 is merged (read 2026-12-19)\n"
-            )
-        );
-    }
-
-    /// The claim joins a `quotes` list at the end, in the list's own indentation, whether its
-    /// entries are indented under the key or start at the margin, and fields after it stay.
-    #[test]
-    fn the_claim_joins_a_quotes_list_in_its_own_indentation() {
-        for indent in ["", "  "] {
-            let text = format!(
-                "---\ntype: question\nstatus: open\nquotes:\n{indent}- quote: \"Which first?\"\n{indent}  source: a call\n{indent}  tier: 3\nowner: Ada\n---\nAsked.\n"
-            );
-            let changed = edited(&text, "answered", &quote(), &line());
-            assert_eq!(
-                changed,
-                Some(format!(
-                    "---\ntype: question\nstatus: answered\nquotes:\n{indent}- quote: \"Which first?\"\n{indent}  source: a call\n{indent}  tier: 3\n\
-                     {indent}- quote: \"{LINE}\"\n{indent}  source: \"{SOURCE}\"\n{indent}  tier: 3\nowner: Ada\n---\nAsked.\n\n{LINE}\n"
-                ))
-            );
-        }
-    }
-
-    /// A frontmatter this cannot change in place is left: no `status` line, two of them, a
-    /// `quotes` written as a flow list, or none at all.
-    #[test]
-    fn a_frontmatter_it_cannot_change_in_place_is_left() {
-        for text in [
-            "---\ntype: commitment\n---\nNo status.\n",
-            "---\ntype: commitment\nstatus: open\nstatus: open\n---\nTwo.\n",
-            "---\ntype: commitment\nstatus: open\nquotes: [{quote: a, source: b, tier: 3}]\n---\nFlow.\n",
-            "No frontmatter at all.\n",
-            "---\r\ntype: commitment\r\nstatus: open\r\n---\r\nCarriage returns.\r\n",
-        ] {
-            assert_eq!(edited(text, "completed", &quote(), &line()), None, "{text}");
-        }
-    }
-
-    /// A meeting changes its status and gains its line, and nothing else.
-    #[test]
-    fn a_meeting_changes_only_its_status_and_gains_its_line() {
-        let text = "---\ntype: meeting\nstatus: scheduled\ndate: 2026-11-18\n---\n";
-        assert_eq!(
-            edited(text, "unconfirmed", &[], &["Date passed.".to_owned()]).as_deref(),
-            Some("---\ntype: meeting\nstatus: unconfirmed\ndate: 2026-11-18\n---\nDate passed.\n")
-        );
-    }
-
-    #[test]
-    fn notes_titles_are_a_meeting_assistants() {
+    fn notes_titles_are_a_meeting_assistants() -> anyhow::Result<()> {
         for title in [
             "Weekly sync - 2026/11/18 10:00 PST - Notes by Gemini",
             "Plan - review - 2026/01/02 09:30 GMT+01:00 - Notes by Gemini",
+            "Weekly sync  -  2026/11/18 10:00 PST  -  Notes by Gemini",
+            "Weekly sync - 2026/11/18 10:00 PST - Notes by Gemini  ",
+            "Weekly sync - 2026/11/18 10:00 GMT-8 - Notes by Gemini",
         ] {
-            assert!(is_notes_title(title), "{title}");
+            assert!(is_notes_title(title)?, "{title}");
         }
         for title in [
             "Weekly sync",
@@ -1016,8 +844,9 @@ mod tests {
             "Weekly sync - 2026-11-18 10:00 PST - Notes by Gemini",
             "Weekly sync - 2026/11/18 10:00 PST - Notes by Gemini (copy)",
         ] {
-            assert!(!is_notes_title(title), "{title}");
+            assert!(!is_notes_title(title)?, "{title}");
         }
+        Ok(())
     }
 
     #[test]
@@ -1027,6 +856,35 @@ mod tests {
         assert_eq!(parse_slice("23"), Ok(Slice::Hour(23)));
         assert!(parse_slice("24").is_err());
         assert!(parse_slice("-1").is_err());
-        assert!(slice_of("commitments/widget.md") < 24);
+        // The SHA-256 of `commitments/widget.md` starts with 0x31, 49, which is 1 modulo 24.
+        assert_eq!(slice_of("commitments/widget.md"), 1);
+    }
+
+    /// An item answers a subject that is its reference or one of its web addresses, with a
+    /// fragment or query after it at most: another page under the address is another subject.
+    #[test]
+    fn an_item_answers_its_reference_and_its_addresses() {
+        let item = Item {
+            reference: "o/r#5".to_owned(),
+            title: "A fix".to_owned(),
+            status: "merged".to_owned(),
+            updated_at: None,
+            links: vec!["https://code.example/o/r/pull/5".to_owned()],
+        };
+        for subject in [
+            "o/r#5",
+            "https://code.example/o/r/pull/5",
+            "https://code.example/o/r/pull/5#discussion_r1",
+            "https://code.example/o/r/pull/5?tab=files",
+        ] {
+            assert!(names(&item, subject), "{subject}");
+        }
+        for subject in [
+            "o/r#50",
+            "https://code.example/o/r/pull/50",
+            "https://code.example/o/r/pull/5/files",
+        ] {
+            assert!(!names(&item, subject), "{subject}");
+        }
     }
 }

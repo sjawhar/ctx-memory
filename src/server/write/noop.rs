@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::tree::{parse_front, yaml_options, Front, QuoteEntry};
+use crate::tree::{front_and_body, parse_front, yaml_options, Front, QuoteEntry};
 
 const MAX_LINE_SWAP_ATTEMPTS: usize = 32;
 
@@ -88,7 +88,7 @@ pub(super) fn settle<'a>(stored: &str, sent: &'a str) -> Settled<'a> {
         return unchanged();
     }
     let (Some((stored_front, stored_body)), Some((sent_front, sent_body))) =
-        (parts(stored), parts(sent))
+        (front_and_body(stored), front_and_body(sent))
     else {
         return unchanged();
     };
@@ -182,7 +182,7 @@ fn safe_frontmatter(candidate: &str, sent: &str, sent_json: &str) -> (String, bo
 }
 
 fn same_frontmatter(candidate: &str, sent_json: &str) -> bool {
-    let Some((front, _)) = parts(candidate) else {
+    let Some((front, _)) = front_and_body(candidate) else {
         return false;
     };
     let Some(candidate) = parse_value(front) else {
@@ -192,21 +192,6 @@ fn same_frontmatter(candidate: &str, sent_json: &str) -> bool {
         return false;
     };
     candidate.nfc().eq(sent_json.nfc())
-}
-
-fn parts(text: &str) -> Option<(&str, &str)> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let front = text
-        .strip_prefix("---\n")
-        .or_else(|| text.strip_prefix("---\r\n"))?;
-    let mut offset = 0;
-    for line in front.split_inclusive('\n') {
-        if line.trim_end_matches(['\r', '\n']) == "---" {
-            return Some((&front[..offset], &front[offset + line.len()..]));
-        }
-        offset += line.len();
-    }
-    None
 }
 
 fn has_float(value: &Value) -> bool {
