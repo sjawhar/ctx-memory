@@ -673,11 +673,12 @@ fn a_meeting_whose_own_notes_are_stored_but_not_excerpted_is_held() -> Result<()
     Ok(())
 }
 
-/// A held meeting whose own notes are stored keeps `held`: a verified quote that gives another
-/// state does not demote it. One without stored notes got `held` from a quote, so a newer
-/// verified quote changes it like any record, here to `scheduled` when the meeting was moved.
-/// Controls: a build that lets any quoted state win demotes the first; one that keeps every
-/// `held` meeting `held` leaves the second.
+/// A held meeting whose own notes are stored keeps `held`: no verified quote that gives another
+/// state, `cancelled` among them, demotes it. One without stored notes got `held` from a quote,
+/// so a newer verified quote changes it like any record, here to `scheduled` when the meeting
+/// was moved. Controls: a build that lets any quoted state win demotes the first; one that
+/// takes a quoted `cancelled` before the notes cancels it; one that keeps every `held` meeting
+/// `held` leaves the second.
 #[test]
 fn a_held_meeting_keeps_held_with_its_notes_stored_and_changes_by_a_quote_without() -> Result<()> {
     let quoted = |state: &str| {
@@ -690,6 +691,8 @@ fn a_held_meeting_keeps_held_with_its_notes_stored_and_changes_by_a_quote_withou
     };
     for (date, stored, state, status) in [
         ("2026-10-30", true, "unconfirmed", "held"),
+        ("2026-10-30", true, "cancelled", "held"),
+        ("2026-10-30", true, "scheduled", "held"),
         ("2027-01-15", false, "scheduled", "scheduled"),
     ] {
         let thread = unit(&json!({

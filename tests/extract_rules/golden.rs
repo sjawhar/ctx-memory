@@ -1,7 +1,6 @@
 //! The guard on `render::RENDERER_VERSION`, the hand-kept version of what the extractor does
-//! with an answer: what the renderer writes, what the checks refuse and the tier each quote
-//! takes. The fixture records that version beside what all three give a fixed unit; a change to
-//! any of them with no bump fails here and names the version to bump.
+//! with an answer. The fixture records it beside selected renderer, check and tier outputs; a
+//! change to those outputs with no bump fails here. Other paths still need review.
 
 use std::path::{Path, PathBuf};
 
@@ -14,7 +13,7 @@ use ctx_memory::extract::tier::{tier, Facts};
 use ctx_memory::extract::{check, verdict};
 use ctx_memory::extract_toml::Config;
 
-use super::{answered, question_unit, ANSWER, REPLY, ROOT};
+use super::{answered, message, question_unit, record, unit, ANSWER, REPLY, ROOT};
 
 /// The setting that writes the fixture again, after a bump.
 const WRITE: &str = "CTX_WRITE_GOLDEN";
@@ -26,8 +25,123 @@ fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/extract-golden.json")
 }
 
+/// A passed meeting with no notes stored takes its row outcomes and becomes `unconfirmed`.
+/// A held meeting with stored notes stays held against a quoted cancellation.
+fn meeting_rows(config: &Config) -> Result<Vec<(String, String)>> {
+    let notes = "drive:1notes000000000000000000000";
+    let raw = "---\ntype: meeting\ntitle: Weekly sync 2026-10-30\ndate: 2026-10-30\nattendees:\n  - kim@example.com\nstatus: scheduled\n---\n# Weekly sync\n\n## Decisions\n\n1. Ship the beta on Monday\n\n## Actions\n\n| Owner | Action |\n| --- | --- |\n| Kim | Draft the plan |\n";
+    let mut view = record(
+        "meetings/2026-10-30-weekly-sync.md",
+        "meeting",
+        "scheduled",
+        (notes, "The beta ships on Monday."),
+    );
+    if let Some(object) = view.as_object_mut() {
+        object.insert("date".to_owned(), json!("2026-10-30"));
+        object.insert("notes_stored".to_owned(), json!(false));
+        object.insert(
+            "rows".to_owned(),
+            json!([
+                {"id": "d1", "text": "Ship the beta on Monday", "open": true},
+                {"id": "a1", "text": "Kim | Draft the plan", "open": true}
+            ]),
+        );
+    }
+    let mut meeting = unit(&json!({
+        "thread_key": notes,
+        "messages": [{
+            "pointer": notes, "window": "20261030T120000Z-0000", "ts": "2026-10-30T18:40:00Z",
+            "stream": "drive", "kind": "drive", "author": "Kim Lee", "author_kind": "person",
+            "title": "Planning notes",
+            "text": "Kim drafted the plan.\nThe beta ships on Monday.", "new": true,
+            "cited": false
+        }],
+        "records": [view]
+    }))?;
+    let answer = json!({
+        "records": [{"id": "r1", "evidence": [], "rows": [
+            {"row": "a1", "outcome": "Plan drafted", "pointer": notes, "quote": "Kim drafted the plan."},
+            {"row": "d1", "outcome": "The beta ships on Monday", "pointer": notes, "quote": "The beta ships on Monday."}
+        ]}],
+        "new_records": [],
+        "dispositions": []
+    });
+    let verdict = verdict::parse(&answer).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+    let plan = render::plan(&meeting, &verdict, config, "2026-12-19".parse()?)?;
+    let mut written: Vec<(String, String)> = plan
+        .edits
+        .iter()
+        .map(|edit| Ok((edit.path.clone(), render::apply(raw, edit)?)))
+        .collect::<Result<_>>()?;
+    let held = meeting
+        .records
+        .first_mut()
+        .context("golden meeting record")?;
+    "meetings/2026-10-30-held-sync.md".clone_into(&mut held.path);
+    held.status = Some("held".to_owned());
+    held.notes_stored = Some(true);
+    let held_raw = raw.replace("status: scheduled", "status: held");
+    let cancellation = json!({
+        "records": [{"id": "r1", "evidence": [], "state": "cancelled",
+                     "state_pointer": notes, "state_quote": "The beta ships on Monday."}],
+        "new_records": [],
+        "dispositions": []
+    });
+    let verdict =
+        verdict::parse(&cancellation).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+    let held_plan = render::plan(&meeting, &verdict, config, "2026-12-19".parse()?)?;
+    let held_text = match held_plan.edits.as_slice() {
+        [] => held_raw,
+        [edit] => render::apply(&held_raw, edit)?,
+        edits => bail!("expected at most one meeting edit, got {}", edits.len()),
+    };
+    written.push(("meetings/2026-10-30-held-sync.md".to_owned(), held_text));
+    Ok(written)
+}
+
+/// A daily spend that supersedes the older current values of its series, and a new decision
+/// that names who decided.
+fn series_and_decision(config: &Config) -> Result<Vec<(String, String)>> {
+    let spend = "slack:C0EXAMPLE06/1794600000.000100";
+    let text = "Daily spend: 120 USD for November 13. Kim Lee decided to cap it at 150 USD.";
+    let thread = unit(&json!({
+        "thread_key": spend,
+        "messages": [message(spend, "2026-11-13T09:00:00Z", "Bo Berg", "U0BO", text)],
+        "series": [{"name": "daily spend", "as_of": "2026-11-12", "value": 115, "unit": "USD",
+            "current": [{"path": "metrics/daily-spend-2026-11-12.md", "sha256": "2".repeat(64), "as_of": "2026-11-12"}]}]
+    }))?;
+    let answer = json!({
+        "records": [],
+        "new_records": [
+            {"key": "daily-spend-2026-11-13", "type": "metric", "title": "Daily spend 2026-11-13",
+             "item": "Daily spend: 120 USD.", "owner": null, "owner_note": null, "date": null,
+             "waiting_on": [], "state": "current", "name": "daily spend", "value": 120,
+             "unit": "USD", "as_of": "2026-11-13",
+             "quotes": [{"pointer": spend, "quote": "Daily spend: 120 USD for November 13."}]},
+            {"key": "cap-daily-spend", "type": "decision", "title": "Daily spend is capped",
+             "item": "Cap the daily spend at 150 USD.", "owner": null, "owner_note": null,
+             "date": null, "waiting_on": [], "decided_by": "Kim Lee", "state": "decided",
+             "quotes": [{"pointer": spend, "quote": "Kim Lee decided to cap it at 150 USD."}]}
+        ],
+        "dispositions": []
+    });
+    let verdict = verdict::parse(&answer).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+    let plan = render::plan(&thread, &verdict, config, "2026-12-19".parse()?)?;
+    let older = "---\ntype: metric\nstatus: current\ntitle: Daily spend 2026-11-12\nname: daily spend\nvalue: 115\nunit: USD\nas_of: 2026-11-12\n---\nDaily spend: 115 USD.\n";
+    let mut written = Vec::new();
+    for edit in &plan.edits {
+        written.push((edit.path.clone(), render::apply(older, edit)?));
+    }
+    for file in &plan.new {
+        written.push((file.path.clone(), file.content.clone()));
+    }
+    Ok(written)
+}
+
 /// What the renderer, the checks and the tiers give the golden unit: the question settled with
-/// a new commitment minted, an answer the checks refuse, and the tier of one quote of each kind.
+/// a new commitment minted, a passed meeting's row outcomes, a metric series superseded and a
+/// decision that names who decided, an answer the checks refuse, and the tier of one quote of
+/// each kind.
 fn now() -> Result<Value> {
     let question = question_unit()?;
     let config = Config::from_json(&json!({
@@ -51,6 +165,12 @@ fn now() -> Result<Value> {
     }
     for file in &plan.new {
         rendered.insert(file.path.clone(), json!(file.content));
+    }
+    for (path, text) in meeting_rows(&config)?
+        .into_iter()
+        .chain(series_and_decision(&config)?)
+    {
+        rendered.insert(path, json!(text));
     }
     let refused = json!({
         "records": [{"id": "r1", "evidence": [{"pointer": REPLY, "quote": "not in the reply", "bears": "settles"}], "state": "answered"}],
@@ -114,10 +234,10 @@ fn now() -> Result<Value> {
     }))
 }
 
-/// What the renderer, the checks and the tiers give the golden unit is what the fixture records
-/// beside `RENDERER_VERSION`. A change to any of them fails here, naming the version to bump;
-/// with the bump, `CTX_WRITE_GOLDEN=1` writes the fixture again, and refuses to without one.
-/// Control: a renderer that writes one byte more, with no bump, fails.
+/// Selected renderer, check and tier outputs match the fixture's `RENDERER_VERSION`. A change
+/// to those outputs fails here, naming the version to bump; with the bump, `CTX_WRITE_GOLDEN=1`
+/// writes the fixture again, and refuses to without one. Control: a renderer that writes one
+/// byte more, with no bump, fails.
 #[test]
 fn the_golden_unit_changes_only_with_the_renderer_version() -> Result<()> {
     let now = now()?;

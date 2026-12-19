@@ -30,9 +30,9 @@ use crate::unit::Unit;
 
 /// The version of what the extractor does with an answer, kept by hand: what the renderer
 /// writes, what the checks refuse and the tier each quote takes. It is part of the extractor
-/// version. `tests/extract_rules/golden.rs` records it beside what all three give a fixed unit,
-/// and fails when that output changes with no bump.
-pub const RENDERER_VERSION: u32 = 1;
+/// version. `tests/extract_rules/golden.rs` records it beside selected render, check and tier
+/// outputs and catches changes to those outputs without a bump; other paths still need review.
+pub const RENDERER_VERSION: u32 = 2;
 
 /// The `owner_note` of a new record that names no owner, when the model gives none.
 pub const NO_OWNER: &str = "No source names a person who must act";
@@ -360,6 +360,11 @@ fn meeting_status<'v>(
         .as_deref()
         .and_then(|day| day.parse::<NaiveDate>().ok())
         .is_some_and(|day| day < reading.today);
+    // A held meeting whose own notes are stored keeps `held`: no state the model gives, however
+    // well quoted, demotes it.
+    if own_notes && present == Some("held") {
+        return;
+    }
     let (status, line, passed_line): (&str, Option<StatusChange<'v>>, bool) =
         match verdict.state.as_deref() {
             Some("cancelled") if pointed.is_some() => ("cancelled", said("cancelled"), false),
