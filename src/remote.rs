@@ -144,6 +144,8 @@ struct Pauses {
 }
 
 impl Pauses {
+    /// The pause before the next send again: the one this call returns, doubled for the call
+    /// after it, to at most the longest.
     fn next(&mut self) -> Duration {
         let pause = self.next;
         self.next = self.next.saturating_mul(2).min(self.longest);
@@ -198,8 +200,8 @@ enum Sent {
         pause: Option<Duration>,
         text: String,
     },
-    /// No answer arrived: the request timed out, its connection failed, or the connection ended
-    /// before the answer was read, a body cut off after its status included ([`unanswered`]).
+    /// No answer arrived: the request timed out, its connection failed ([`unanswered`]), or the
+    /// connection ended before the answer was read, a body cut off after its status included.
     Lost(reqwest::Error),
     /// The request failed in some other way: a redirect the client refused, or a request it
     /// could not build.
@@ -317,7 +319,7 @@ impl Client {
         let url = format!("{}{path}", self.base);
         let mut pauses = self.retry.pauses();
         loop {
-            let why = match self.get(path).send() {
+            let why = match self.carrying(self.http.get(url.as_str())).send() {
                 Ok(response) => {
                     let status = response.status();
                     let named = response
@@ -345,9 +347,7 @@ impl Client {
                 Err(failure) if unanswered(&failure) && ask == Ask::WithinBudget => {
                     format!("{:#}", anyhow::Error::new(failure))
                 }
-                Err(failure) => {
-                    return Err(anyhow::Error::new(failure).context(format!("asking {url}")));
-                }
+                Err(failure) => return Err(failure).with_context(|| format!("asking {url}")),
             };
             self.pause_before_resend(&url, path, &why, pauses.next(), false)?;
         }
@@ -503,8 +503,9 @@ impl Client {
     /// Removes records and writes records through the server in one commit, or none of it,
     /// checked as one change: a record a page links goes together with the page's put that takes
     /// the link out. Each delete names the hash of the record its writer read. The change is
-    /// sent again after a timeout only when each put names its expected hash too
-    /// ([`Resend::Again`]); it is sent only to a server that takes it ([`protocol::CHANGED_SINCE`]).
+    /// sent again after no answer or a gateway's answer only when each put names its expected
+    /// hash too ([`Resend::Again`]); it is sent only to a server that takes it
+    /// ([`protocol::CHANGED_SINCE`]).
     ///
     /// # Errors
     ///
@@ -560,15 +561,10 @@ impl Client {
             session: Some(session.to_owned()),
         };
         let (status, value) = if window == "newest" {
-            self.answer(
-                MARKER_ROUTE,
-                &request,
-                Resend::Never {
-                    read_with: "ctx marker show",
-                },
-            )?
+            let (status, _, value) = self.answer_once(MARKER_ROUTE, &request, "ctx marker show")?;
+            (status, value)
         } else {
-            self.answer_write(MARKER_ROUTE, &request, Resend::Again)?
+            self.answer_again(MARKER_ROUTE, &request)?
         };
         if !status.is_success() {
             bail!("{}", error_text(status, &value));
@@ -593,13 +589,7 @@ impl Client {
             session: Some(session.to_owned()),
             window: window.to_owned(),
         };
-        let (status, value) = self.answer_write(
-            PAGE_ROUTE,
-            &request,
-            Resend::Never {
-                read_with: "ctx marker show",
-            },
-        )?;
+        let (status, value) = self.answer_write(PAGE_ROUTE, &request, "ctx marker show")?;
         if !status.is_success() {
             bail!("{}", error_text(status, &value));
         }
@@ -660,8 +650,14 @@ impl Client {
         serde_json::from_value(value).context("decoding the context the server answered with")
     }
 
+    /// Sends one write and reads its answer as a write's: a commit, a refusal, or a stale record.
+    /// One safe to send again is sent again after no answer, a gateway's answer or a deferral
+    /// ([`Client::answer_again`]); any other only after a deferral ([`Client::answer_write`]).
     fn write(&self, path: &str, body: &impl Serialize, resend: Resend<'_>) -> Result<Written> {
-        let (status, value) = self.answer_write(path, body, resend)?;
+        let (status, value) = match resend {
+            Resend::Again => self.answer_again(path, body)?,
+            Resend::Never { read_with } => self.answer_write(path, body, read_with)?,
+        };
         if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
             // A refusal carries the findings that refused the write. Without them the caller
             // has nothing to act on, and the answer is not a refusal this client knows.
@@ -690,57 +686,31 @@ impl Client {
 
     fn post(&self, path: &str, body: &impl Serialize) -> Result<Value> {
         // `/v1/command` carries reads only, so one sent twice changes nothing.
-        let (status, value) = self.answer(path, body, Resend::Again)?;
+        let (status, value) = self.answer_again(path, body)?;
         if !status.is_success() {
             bail!("{}", error_text(status, &value));
         }
         Ok(value)
     }
 
-    /// Sends one request and reads the answer: its status, and its body as JSON. A request safe
-    /// to send again is sent again after no answer, a gateway's answer or a deferral
-    /// ([`Client::answer_again`]); any other is sent once ([`Client::answer_once`]).
-    ///
-    /// The status is read first. Cloud Run, a load balancer or a proxy can answer in place of
-    /// the server, in text or HTML, and the status is the part of such an answer a caller can
-    /// act on: it is reported with the start of the body.
-    fn answer(
-        &self,
-        path: &str,
-        body: &impl Serialize,
-        resend: Resend<'_>,
-    ) -> Result<(reqwest::StatusCode, Value)> {
-        match resend {
-            Resend::Again => self.answer_again(path, body),
-            Resend::Never { read_with } => {
-                let (status, _, value) = self.answer_once(path, body, read_with)?;
-                Ok((status, value))
-            }
-        }
-    }
-
-    /// Sends one write and reads the answer, sending it again while the server defers it.
+    /// Sends a write that is not safe to send again ([`Resend::Never`]) and reads the answer,
+    /// sending it again only while the server defers it.
     ///
     /// A server copy that a rollout just started answers a write `503` with `Retry-After` until
     /// it takes the write lease over from the copy it replaces, and any copy answers so when the
     /// remote kept failing the write's push on its own side. It sends that header only for a
     /// write that published nothing: from the lease check it makes before the write has changed
     /// anything, or once it has put its clone back and seen that the remote does not hold the
-    /// commit. So the write is sent again after that pause and is applied once at most. A write
-    /// safe to send again waits its pauses within its budget, as it does after no answer
-    /// ([`Client::answer_again`]). Any other write's pauses add up to at most
-    /// [`DEFERRAL_BOUND`]: a pause that would take it past that is not waited, and the write
-    /// fails, saying why. Each try still has the client's own request timeout.
+    /// commit. So the write is sent again after that pause and is applied once at most. The
+    /// pauses add up to at most [`DEFERRAL_BOUND`]: a pause that would take it past that is not
+    /// waited, and the write fails, saying why. Each try still has the client's own request
+    /// timeout.
     fn answer_write(
         &self,
         path: &str,
         body: &impl Serialize,
-        resend: Resend<'_>,
+        read_with: &str,
     ) -> Result<(reqwest::StatusCode, Value)> {
-        let read_with = match resend {
-            Resend::Again => return self.answer_again(path, body),
-            Resend::Never { read_with } => read_with,
-        };
         let started = Instant::now();
         loop {
             let (status, pause, value) = self.answer_once(path, body, read_with)?;
@@ -804,7 +774,7 @@ impl Client {
                     false,
                 ),
                 Sent::Failed(failure) => {
-                    return Err(anyhow::Error::new(failure).context(format!("asking {url}")));
+                    return Err(failure).with_context(|| format!("asking {url}"))
                 }
             };
             self.pause_before_resend(&url, path, &why, pause, deferred)?;
@@ -871,7 +841,7 @@ impl Client {
             } => return Ok((status, pause, answer_body(path, status, &text)?)),
             Sent::Lost(failure) if !failure.is_connect() => failure,
             Sent::Lost(failure) | Sent::Failed(failure) => {
-                return Err(anyhow::Error::new(failure).context(format!("asking {url}")));
+                return Err(failure).with_context(|| format!("asking {url}"));
             }
         };
         let what = if failure.is_timeout() {
@@ -935,7 +905,7 @@ fn answer_text(status: reqwest::StatusCode, text: &str) -> String {
     if let Ok(value) = serde_json::from_str::<Value>(text) {
         return error_text(status, &value);
     }
-    let start: String = text.trim().chars().take(200).collect();
+    let start = body_start(text);
     if start.is_empty() {
         format!("the server answered {status}")
     } else {
@@ -989,13 +959,24 @@ fn deferral_pause(response: &reqwest::blocking::Response) -> Option<Duration> {
     Some(Duration::from_secs(seconds.max(1)))
 }
 
-/// The body of an answer as JSON, or why it is not JSON.
+/// The body of an answer as JSON, or why it is not JSON. The status is read first: Cloud Run, a
+/// load balancer or a proxy can answer in place of the server, in text or HTML, and the status
+/// is the part of such an answer a caller can act on, so it is reported with the start of the
+/// body.
 fn answer_body(path: &str, status: reqwest::StatusCode, text: &str) -> Result<Value> {
     if let Ok(value) = serde_json::from_str(text) {
         return Ok(value);
     }
-    let start: String = text.trim().chars().take(200).collect();
-    bail!("the server answered {status} to {path}, not in JSON: {start}")
+    bail!(
+        "the server answered {status} to {path}, not in JSON: {}",
+        body_start(text)
+    )
+}
+
+/// The start of an answer's body as an error or a line quotes it: its first 200 characters,
+/// trimmed.
+fn body_start(text: &str) -> String {
+    text.trim().chars().take(200).collect()
 }
 
 /// What a write did, as the client reports it.

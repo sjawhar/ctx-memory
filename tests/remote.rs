@@ -589,8 +589,8 @@ fn plain_http_to_a_host_off_this_machine_is_refused() -> Result<()> {
 /// keeps the record and the token from being read on the way. A proxy named by `HTTP_PROXY`
 /// or `ALL_PROXY` would carry both outside that, unencrypted, so plain HTTP goes to the server
 /// direct (round-4 review of d5655fc, N4-6). The tailnet name here resolves nowhere, so that
-/// request gets no answer and is sent again until a shortened budget is spent; what matters is
-/// that the proxy never saw any send of it.
+/// request gets no answer, and with no budget to send it again it fails; what matters is that
+/// the proxy never saw it. A send again would go through the same client, which takes no proxy.
 #[test]
 fn plain_http_never_goes_through_a_proxy() -> Result<()> {
     let proxy = FakeHttp::start()?;
@@ -613,8 +613,7 @@ fn plain_http_never_goes_through_a_proxy() -> Result<()> {
         &[
             &[
                 ("CTX_SERVER", "http://ctx-memory.example.ts.net"),
-                QUICK_PAUSE,
-                SHORT_BUDGET,
+                NO_BUDGET,
             ][..],
             &proxied[..],
         ]
@@ -1210,10 +1209,10 @@ fn a_guarded_put_to_a_protocol_1_server_is_refused_before_it_is_sent() -> Result
 
 /// Runs one guarded put and one guarded batch against `fake`, each naming `expect` for
 /// `decisions/g.md`: the single put with `--json`, the batch as text. A protocol ask answered
-/// `503` naming no version is asked again until the budget is spent, which these runs shorten.
+/// `503` naming no version fails at once: these runs leave no budget to ask again.
 fn guarded_puts(fake: &FakeHttp, expect: &str) -> Result<[(&'static str, Local); 2]> {
     let server = fake.url("");
-    let environment = [("CTX_SERVER", server.as_str()), SHORT_BUDGET, QUICK_PAUSE];
+    let environment = [("CTX_SERVER", server.as_str()), NO_BUDGET];
     let batch =
         json!([{ "path": "decisions/g.md", "content": "a record", "expect_sha256": expect }])
             .to_string();
@@ -1630,8 +1629,20 @@ const QUICK_PAUSE: (&str, &str) = ("CTX_TEST_RETRY_PAUSE_MS", "100");
 const SHORT_BUDGET: (&str, &str) = ("CTX_TEST_RETRY_BUDGET_MS", "3000");
 
 /// What a client's error says when it stops sending a request again because the next send
-/// would pass [`SHORT_BUDGET`].
-const PAST_THE_BUDGET: &str = "the 3 s budget";
+/// would pass [`SHORT_BUDGET`]. A line that says a request is sent again names the budget too
+/// (`of the 3 s budget spent`), so this is only in the error.
+const PAST_THE_BUDGET: &str = "past the 3 s budget";
+
+/// The error a client failed with: the last line it wrote on standard error, after every line
+/// that said a request was sent again.
+fn final_error(stderr: &str) -> &str {
+    stderr.lines().next_back().unwrap_or_default()
+}
+
+/// The test-only setting that leaves the client no time to send a request again, for a test
+/// whose checks hold on the first answer: a request that would be sent again fails at once, as
+/// it does once a longer budget is spent.
+const NO_BUDGET: (&str, &str) = ("CTX_TEST_RETRY_BUDGET_MS", "0");
 
 /// What Cloud Run's front end answers, in text, to a request that outlived its timeout there.
 const GATEWAY_TIMEOUT: &str = "upstream request timeout";
@@ -1912,7 +1923,7 @@ fn a_guarded_put_whose_server_stays_unavailable_fails_once_its_budget_is_spent()
     );
     for words in [PAST_THE_BUDGET, "503", "no copy is ready"] {
         assert!(
-            client.stderr.contains(words),
+            final_error(&client.stderr).contains(words),
             "the error does not say {words:?}: {}",
             client.stderr
         );
@@ -2155,7 +2166,7 @@ fn a_read_that_never_gets_an_answer_is_given_up_once_its_budget_is_spent() -> Re
     );
     for words in [PAST_THE_BUDGET, "operation timed out"] {
         assert!(
-            client.stderr.contains(words),
+            final_error(&client.stderr).contains(words),
             "the error does not say {words:?}: {}",
             client.stderr
         );
@@ -2304,12 +2315,7 @@ fn a_guarded_change_that_times_out_is_sent_again() -> Result<()> {
         client.stdout,
         "c0ffee decisions/gone.md\nc0ffee projects/p.md\n"
     );
-    let bodies: Vec<String> = server
-        .requests()?
-        .into_iter()
-        .filter(|request| request.path == route)
-        .map(|request| request.body)
-        .collect();
+    let bodies = bodies_at(&server, route)?;
     assert_eq!(
         bodies.first(),
         bodies.get(1),
@@ -2402,7 +2408,7 @@ fn a_guarded_write_counts_timeouts_and_deferrals_against_one_budget() -> Result<
     }
     for words in [PAST_THE_BUDGET, "handing its write lease over"] {
         assert!(
-            client.stderr.contains(words),
+            final_error(&client.stderr).contains(words),
             "the error does not say {words:?}: {}",
             client.stderr
         );
@@ -2441,12 +2447,7 @@ fn a_fully_guarded_batch_that_times_out_is_sent_again() -> Result<()> {
         "{}",
         client.stderr
     );
-    let bodies: Vec<String> = server
-        .requests()?
-        .into_iter()
-        .filter(|request| request.path == route)
-        .map(|request| request.body)
-        .collect();
+    let bodies = bodies_at(&server, route)?;
     assert_eq!(bodies.first(), bodies.get(1));
     Ok(())
 }

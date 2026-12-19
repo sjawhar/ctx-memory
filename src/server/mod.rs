@@ -697,10 +697,6 @@ async fn run(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Re
     // which took the first caller after a restart 12.8 s while the next took 29 ms. Those
     // deltas are read here too, beside the index build and under the same bound, so the
     // first caller finds them read ([`warm_open`]).
-    // A rollout moves traffic to this copy only once its startup probe on `/v1/ready` passes,
-    // which is when the index build is over, and before it stops the copy this one replaces,
-    // which holds the write lease until it stops. So this copy's handover starts as that build
-    // ends ([`warm_index`]), not as its listeners bind: the build can run for minutes after.
     warm_index(Arc::clone(&shared), Duration::from_secs(arguments.handover));
     let open = warm_open(Arc::clone(&shared));
     wait_for_warm_up(&shared, open, arguments.index_wait).await;
