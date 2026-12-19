@@ -626,7 +626,12 @@ fn clean_after_taint(shared: &Shared, repo: Option<&Repo>) -> Result<bool> {
 /// # Errors
 ///
 /// Returns an error when a listener cannot be bound or an HTTP server stops with one.
-pub fn serve(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Result<Outcome> {
+pub fn serve(
+    context: Context,
+    arguments: &ServeArgs,
+    sink: &mut Sink<'_>,
+    held: Option<std::fs::File>,
+) -> Result<Outcome> {
     std::panic::set_hook(Box::new(|info| {
         let location = info.location().map(ToString::to_string);
         eprintln!("{}", panic_line(info.payload_as_str(), location.as_deref()));
@@ -635,7 +640,7 @@ pub fn serve(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Re
         .enable_all()
         .build()
         .context("starting the server runtime")?;
-    runtime.block_on(run(context, arguments, sink))?;
+    runtime.block_on(run(context, arguments, sink, held))?;
     Ok(Outcome::Pass)
 }
 
@@ -650,7 +655,12 @@ fn panic_line(payload: Option<&str>, location: Option<&str>) -> String {
     one_line(&line)
 }
 
-async fn run(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Result<()> {
+async fn run(
+    context: Context,
+    arguments: &ServeArgs,
+    sink: &mut Sink<'_>,
+    held: Option<std::fs::File>,
+) -> Result<()> {
     if arguments.listen.is_none()
         && arguments.tailnet_listen.is_none()
         && arguments.local_listen.is_none()
@@ -676,12 +686,21 @@ async fn run(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Re
              and the write lease is what keeps one of them the only writer"
         );
     }
-    // Two copies on one clone would reset it under each other's writes, so this copy takes the
-    // clone for itself first and holds it while it runs. On Cloud Run each copy has a
+    // Two copies on one clone would reset it under each other's writes, so `ctx` took the
+    // clone for this copy before it touched anything (`git::hold_clone`). Holding the file
+    // open here holds that lock for as long as this copy runs. On Cloud Run each copy has a
     // filesystem of its own, so this is for a clone that persists.
-    let _serving = match Repo::open_optional(&context.tree.root)? {
-        Some(repo) => Some(repo.hold_as_the_server()?),
-        None => None,
+    //
+    // A copy that found its tree through the working directory or the user configuration,
+    // rather than `--memory`, reaches here with none: nothing had a root to take then. It
+    // takes the clone now, before the reset below. Taking it a second time in this process
+    // would refuse this very copy, so it is taken only when none was passed in.
+    let _serving = match held {
+        Some(held) => Some(held),
+        None => match Repo::open_optional(&context.tree.root)? {
+            Some(repo) => Some(repo.hold_as_the_owner("serve")?),
+            None => None,
+        },
     };
     // A copy that stopped mid-write leaves files behind; the remote is the record.
     let credentials = context.config.credentials.clone();
