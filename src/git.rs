@@ -632,7 +632,15 @@ impl Repo {
         Ok(())
     }
 
-    /// Replays local commits on top of the remote branch, as `committer`.
+    /// Replays local commits on top of the remote branch, as `committer`: fetches it, then
+    /// rebases onto it as `git pull --rebase` does, from the fork point the remote-tracking
+    /// branch's reflog gives.
+    ///
+    /// Only the fetch talks to the remote, so only the fetch is bounded ([`NETWORK_TIMEOUT`]).
+    /// The rebase is local work, as a commit is: a time limit that stopped it part way would
+    /// leave a rebase in progress, which a write reads as a conflict although no change met
+    /// another, and would buy nothing, since no remote can hold it open. A loaded disk that slows
+    /// it holds the tree lock longer, as it does a slow commit.
     ///
     /// A rebase writes a new commit for every one it replays, and each one needs a committer.
     /// The caller of the write is that committer, as they are of the commit itself
@@ -642,10 +650,21 @@ impl Repo {
     ///
     /// # Errors
     ///
-    /// Returns an error when the rebase fails, leaving the repository as git left it.
+    /// Returns an error when the fetch fails, starting no rebase, or when the rebase fails,
+    /// leaving the repository as git left it.
     pub fn pull_rebase(&self, committer: &Author) -> Result<()> {
-        self.run_bounded(
-            &["-c", "commit.gpgsign=false", "pull", "--rebase", "--quiet"],
+        self.fetch()?;
+        let upstream = self.remote_branch()?;
+        self.run_with_env(
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "rebase",
+                "--quiet",
+                "--no-autostash",
+                "--fork-point",
+                &upstream,
+            ],
             &[
                 ("GIT_COMMITTER_NAME", committer.name.as_str()),
                 ("GIT_COMMITTER_EMAIL", committer.email.as_str()),
