@@ -221,6 +221,66 @@ fn force_kill_program(dir: &Path, test: u32) -> Vec<std::ffi::OsString> {
     ["sh", "-c", script.as_str()].map(Into::into).to_vec()
 }
 
+/// The failure for the program of
+/// [`lease_loss_force_kills_a_term_ignoring_program_and_its_descendant`] when it never saw SIGTERM.
+/// The supervisor renews its lease 30 s after it takes it, and sends SIGTERM at its first check,
+/// once a second, after the test moves the clock (`moved`). A test that stalls so that the renewal
+/// arrives after its takeover and before that SIGTERM has the takeover refuse the renewal; the
+/// supervisor then kills the program at once with no SIGTERM, as it must once another copy holds
+/// the lease. That case is named, with what the supervisor did; any other keeps `error`.
+fn no_sigterm(
+    error: anyhow::Error,
+    cloud: &Cloud,
+    moved: Instant,
+    ended: &dyn std::fmt::Debug,
+) -> anyhow::Error {
+    let holder = |body: &str| {
+        serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|written| {
+                written
+                    .get("holder")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+    };
+    let (Ok(writes), Ok(Some((current, _)))) =
+        (cloud.storage.writes(), cloud.storage.object("ingest"))
+    else {
+        return error;
+    };
+    let Some((takeover, taken)) = writes
+        .iter()
+        .enumerate()
+        .find(|(_, write)| holder(&write.body).as_deref() == Some("ingest@takeover"))
+    else {
+        return error;
+    };
+    // The supervisor's write after the takeover, naming a generation older than the lease's, so
+    // its precondition refused it, and early enough to come before the SIGTERM: 5 s after the
+    // clock move leaves a loaded machine four seconds past the supervisor's check.
+    let Some(refused) = writes.iter().skip(takeover + 1).find(|write| {
+        holder(&write.body).as_deref() != Some("ingest@takeover")
+            && write.at <= moved + Wait::from_secs(5)
+            && write
+                .parameter("ifGenerationMatch")
+                .and_then(|named| named.parse::<i64>().ok())
+                .is_some_and(|named| named < current)
+    }) else {
+        return error;
+    };
+    let around_move = if refused.at <= moved {
+        format!("{:?} before", moved.duration_since(refused.at))
+    } else {
+        format!("{:?} after", refused.at.duration_since(moved))
+    };
+    anyhow::anyhow!(
+        "this test stalled between its takeover and the program's SIGTERM: the supervisor's renewal, due 30 s after it took the lease, arrived {:?} after the takeover and {around_move} the clock move, naming generation {} while the lease was at {current}. Storage refused it, so the supervisor killed the program at once with no SIGTERM, as it must once another copy holds the lease (the run ended {ended:?}). The shutdown grace this test checks was never reached: {error:#}",
+        refused.at.saturating_duration_since(taken.at),
+        refused.parameter("ifGenerationMatch").unwrap_or_default()
+    )
+}
+
 /// Waits for `child` to exit, for at most `seconds`. One that does not is killed, with the
 /// program whose pid it wrote to `dir/pid` and that program's process group, since the program
 /// holds the streams `child` was started with open.
@@ -757,13 +817,15 @@ fn slow_ownership_reads_do_not_postpone_the_local_stop_deadline() -> Result<()> 
 /// supervisor runs in this process with a clock the test moves: 88 seconds on, so the lease is
 /// lost by age, and once the program has seen SIGTERM, to 3 seconds before takeover, so the grace
 /// ends within a second instead of 30. Renewals come every 30 seconds, after this test is over,
-/// so another copy's takeover meanwhile never refuses one. A refused write gets no grace at all
-/// ([`a_taken_over_lease_kills_the_program_before_its_term_trap_writes`]). Whether the run killed
-/// both processes is read from the kernel the moment it returns: each must be gone, a zombie, or
-/// have SIGKILL pending. The test then waits for both to exit, since a loaded machine can be slow
-/// to run a killed process, and checks that the descendant's work has stopped. The program ignores
-/// every signal but SIGKILL that would end it, so the run ends only if SIGKILL reached it; this
-/// process reaps the descendant, whose wait status must name SIGKILL.
+/// so another copy's takeover meanwhile never refuses one, unless the test stalls past the first:
+/// then the program gets no grace at all, as a refused write must
+/// ([`a_taken_over_lease_kills_the_program_before_its_term_trap_writes`]), and the test fails
+/// naming the stall ([`no_sigterm`]). Whether the run killed both processes is read from the
+/// kernel the moment it returns: each must be gone, a zombie, or have SIGKILL pending. The test
+/// then waits for both to exit, since a loaded machine can be slow to run a killed process, and
+/// checks that the descendant's work has stopped. The program ignores every signal but SIGKILL
+/// that would end it, so the run ends only if SIGKILL reached it; this process reaps the
+/// descendant, whose wait status must name SIGKILL.
 #[test]
 fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result<()> {
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -775,7 +837,7 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
         return Ok(());
     }
 
-    let _cloud = Cloud::start()?;
+    let cloud = Cloud::start()?;
     let dir = scratch("lease-run-force-kill")?;
     let skew = Arc::new(AtomicI64::new(0));
     let skewed = Arc::clone(&skew);
@@ -811,6 +873,7 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
         frozen(Utc::now() + Duration::seconds(121)),
     )?;
     skew.store(88, Ordering::SeqCst);
+    let moved = Instant::now();
     let terminated = wait_for(&dir.join("term"), 30);
     let started = Instant::now();
     skew.store(117, Ordering::SeqCst);
@@ -828,7 +891,7 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
     supervisor
         .join()
         .map_err(|_| anyhow::anyhow!("the supervisor panicked"))?;
-    terminated?;
+    terminated.map_err(|error| no_sigterm(error, &cloud, moved, &ended))?;
     let elapsed = started.elapsed();
     let (parent_killed, descendant_killed) = killed_on_return?;
     // A killed process exits once the kernel next runs it, however long a loaded machine takes.

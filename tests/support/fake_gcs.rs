@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{anyhow, Context as _, Result};
 use serde_json::{json, Value};
@@ -28,6 +29,8 @@ pub struct Recorded {
     pub query: HashMap<String, String>,
     pub authorization: Option<String>,
     pub body: String,
+    /// When the request arrived.
+    pub at: Instant,
 }
 
 impl Recorded {
@@ -44,6 +47,7 @@ impl Recorded {
             query: query(&request.target),
             authorization: request.headers.get("authorization").cloned(),
             body: request.body.clone(),
+            at: Instant::now(),
         }
     }
 }
