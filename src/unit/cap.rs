@@ -68,10 +68,11 @@ pub(super) fn fit(
 /// model saw. The result is then raised to the thread's own entry and lowered to the thread's
 /// newest stored window.
 ///
-/// With no entry, no marker and a message left out there is no boundary, and the unit covers no
-/// window: `None`. Outside a replay no message after the boundary is left out, since every new
-/// message is kept, so only a replay on a store with no marker gets there; production always has
-/// a marker.
+/// With no entry and no marker there is no boundary. The unit still covers the newest window it
+/// kept before the first message it left out, and is `None` only when it kept no earlier window,
+/// as when every message is in one window. Outside a replay no message after the boundary is
+/// left out, since every new message is kept, so only a replay on a store with no marker gets
+/// there; production always has a marker.
 fn covered_through<'a>(
     kept: &'a [Message],
     omitted: &'a [Message],

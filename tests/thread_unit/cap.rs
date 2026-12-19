@@ -299,6 +299,32 @@ fn a_trimmed_replay_with_no_entry_and_no_marker_covers_nothing() -> Result<()> {
     Ok(())
 }
 
+/// With no entry and no marker there is no boundary, but a unit that kept a window earlier than
+/// the first message it left out still covers it: the root in the 1st and seven replies in the
+/// 2nd, a cap of 9,500 keeps the root and replies 5 to 7, leaves out replies 1 to 4, and covers
+/// the 1st, the root's window, which holds none of them. `null` is only for a unit that kept no
+/// earlier window. Control: a unit that falls back to the missing boundary whenever it leaves a
+/// message out answers `null`.
+#[test]
+fn a_trimmed_replay_with_no_boundary_covers_its_earlier_kept_window() -> Result<()> {
+    let f = Fixture::new()?;
+    let root = "20261101T100000Z-0000";
+    let mut records = one_window_records();
+    let replies = records.split_off(1);
+    f.window(root, &records)?;
+    f.window(FIRST, &replies)?;
+    let (unit, _) = f.unit(ROOT, &["--replay", "--max-tokens", "9500"])?;
+    let reply = |n: usize| format!("slack:C0EXAMPLE01/17930001{n:02}.000100");
+    assert_eq!(
+        pointers(&unit)?,
+        vec![ROOT.to_owned(), reply(5), reply(6), reply(7)],
+        "{unit}"
+    );
+    assert_eq!(unit.get("omitted"), Some(&json!(4)), "{unit}");
+    assert_eq!(unit.get("covered_through"), Some(&json!(root)), "{unit}");
+    Ok(())
+}
+
 /// Old messages the cap trims at or before the boundary hold no coverage back: with the old
 /// messages in the 2nd, the marker on the 2nd, one new reply in the 3rd and no entry, a
 /// production read omits old messages and covers the 3rd, and so does a replay, whose trimmed
