@@ -778,10 +778,10 @@ mod tests {
         );
     }
 
-    /// A time is at an event inside its span however late, and before its start only within
-    /// `MEETING_SLACK`; after its end it is at no event. `ctx settle` and join 3 both apply this
-    /// test, and neither's suite holds a time that only the span takes. Control: a predicate
-    /// that dropped the span passes their suites and fails here.
+    /// A time is at an event inside its span however late, and otherwise only within
+    /// `MEETING_SLACK` of its start, before it or after a short event's end. `ctx settle` and
+    /// join 3 both apply this test, and neither's suite holds a time that only the span takes.
+    /// Control: a predicate that dropped the span passes their suites and fails here.
     #[test]
     fn a_time_is_at_an_event_inside_its_span_or_within_the_slack_of_its_start() -> anyhow::Result<()>
     {
