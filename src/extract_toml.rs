@@ -3,8 +3,9 @@
 //! key it does not know in `ctx.toml`.
 //!
 //! The server hands the whole file, parsed, to the thread ingest in its rules answer (`ctx
-//! rules`, as `extract`), and its thread units read `[meetings] transcript_streams`: the streams
-//! whose messages are meeting transcripts, which join a meeting's records by their time.
+//! rules`, as `extract`), and its thread units read `[meetings]`: the streams whose messages are
+//! meeting transcripts, which join a meeting's records by their time, and the zone a meeting
+//! with no event time reads their days in.
 
 use std::io::ErrorKind;
 use std::path::Path;

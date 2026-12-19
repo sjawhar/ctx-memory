@@ -1,20 +1,29 @@
 //! What code checks in an answer before anything is written, each case with the answer that
 //! passes beside it.
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
-use ctx_memory::extract::{check, verdict};
+use ctx_memory::extract::config::Config;
+use ctx_memory::extract::{check, render, verdict};
 use ctx_memory::unit::Unit;
 
 use super::{
     answered, message, question_unit, record, unit, ANSWER, REPLY, REPLY_TEXT, ROOT, ROOT_TEXT, W1,
 };
 
+/// The words of each reason code gives for refusing `answer` on `unit`, given `disposed`.
+fn refused_with(unit: &Unit, answer: &Value, disposed: &[String]) -> Result<Vec<String>> {
+    let verdict = verdict::parse(answer).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+    Ok(check::check(unit, &verdict, disposed, &Config::default())
+        .into_iter()
+        .map(|reason| reason.detail)
+        .collect())
+}
+
 /// The reasons code gives for refusing `answer` on `unit`; empty when it passes.
 fn refusals(unit: &Unit, answer: &Value) -> Result<Vec<String>> {
-    let verdict = verdict::parse(answer).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
-    Ok(check::check(unit, &verdict, &[]))
+    refused_with(unit, answer, &[])
 }
 
 fn mentions(reasons: &[String], word: &str) -> bool {
@@ -264,6 +273,122 @@ fn a_candidate_s_change_by_an_unrelated_author_is_refused() -> Result<()> {
     Ok(())
 }
 
+/// The candidate of [`a_candidate_s_change_by_an_unrelated_author_is_refused`], found by join 1
+/// through Kim's reply, owned by Ana; and the thread with Bo's message beside theirs.
+fn kim_found(bo: &str, bo_text: &str) -> Result<Unit> {
+    let mut candidate = record(
+        "questions/launch-plan.md",
+        "question",
+        "open",
+        ("slack:C0EXAMPLE01/1792000000.000100", "When is the launch?"),
+    );
+    if let Some(object) = candidate.as_object_mut() {
+        object.insert(
+            "found_by".to_owned(),
+            json!([{"join": "author", "message": REPLY}]),
+        );
+        object.insert("owner".to_owned(), json!("Ana Ortiz"));
+    }
+    unit(&json!({
+        "messages": [
+            message(ROOT, "2026-10-30T10:00:00Z", "Ana Ortiz", "U0ANA", ROOT_TEXT),
+            message(REPLY, "2026-10-30T11:00:00Z", "Kim Lee", "U0KIM", REPLY_TEXT),
+            message(bo, "2026-10-30T12:00:00Z", "Bo Berg", "U0BO", bo_text)
+        ],
+        "candidates": [candidate]
+    }))
+}
+
+/// An evidence quote the answer would add to a candidate is a write to it, so it comes only from
+/// a message check 5 lets change it: Bo's, an unrelated author's, is refused. Controls: the same
+/// evidence from Kim's reply, which found the candidate, passes, and so does Bo's message marked
+/// `none`, which adds no quote. A build that checks only a candidate's state, fields and rows
+/// takes Bo's quote.
+#[test]
+fn a_candidate_s_evidence_by_an_unrelated_author_is_refused() -> Result<()> {
+    let bo = "slack:C0EXAMPLE01/1793007200.000100";
+    let thread = kim_found(
+        bo,
+        "The widget release launches on November 12 is what I heard too.",
+    )?;
+    let with_evidence = |pointer: &str, quote: &str, bears: &str| {
+        json!({
+            "records": [{"id": "r1", "evidence": [{"pointer": pointer, "quote": quote, "bears": bears}]}],
+            "new_records": [],
+            "dispositions": [
+                {"pointer": ROOT, "reason": "nothing-new"},
+                {"pointer": REPLY, "reason": "nothing-new"},
+                {"pointer": bo, "reason": "nothing-new"}
+            ]
+        })
+    };
+    let refused = refusals(
+        &thread,
+        &with_evidence(bo, "is what I heard too", "progress"),
+    )?;
+    assert!(
+        mentions(&refused, "r1") && mentions(&refused, bo),
+        "{refused:?}"
+    );
+    assert_eq!(
+        refusals(&thread, &with_evidence(REPLY, ANSWER, "progress"))?,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        refusals(&thread, &with_evidence(bo, "is what I heard too", "none"))?,
+        Vec::<String>::new()
+    );
+    // Never rendered: past the check too, the renderer writes no quote of Bo's into it.
+    let render = |answer: &Value| -> Result<usize> {
+        let verdict = verdict::parse(answer).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+        Ok(
+            render::plan(&thread, &verdict, &Config::default(), "2026-12-19".parse()?)?
+                .edits
+                .len(),
+        )
+    };
+    assert_eq!(
+        render(&with_evidence(bo, "is what I heard too", "progress"))?,
+        0
+    );
+    assert_eq!(render(&with_evidence(REPLY, ANSWER, "progress"))?, 1);
+    Ok(())
+}
+
+/// A later message by the author whose post fired join 1 may change the candidate's state, as
+/// the unit records every firing message
+/// (`thread_unit::joins::every_message_that_fires_join_one_or_two_is_recorded`).
+#[test]
+fn a_later_message_of_the_author_who_found_a_candidate_may_change_its_state() -> Result<()> {
+    let later = "slack:C0EXAMPLE01/1793010800.000100";
+    let later_text = "Update: the widget release launches on November 12 for sure.";
+    let mut thread = kim_found(later, later_text)?;
+    let both = json!([
+        {"join": "author", "message": REPLY},
+        {"join": "author", "message": later}
+    ]);
+    thread
+        .candidates
+        .first_mut()
+        .context("the unit has its candidate")?
+        .found_by = serde_json::from_value(both)?;
+    let answer = json!({
+        "records": [{
+            "id": "r1",
+            "evidence": [{"pointer": later, "quote": "the widget release launches on November 12", "bears": "settles"}],
+            "state": "answered", "state_pointer": later,
+            "state_quote": "the widget release launches on November 12"
+        }],
+        "new_records": [],
+        "dispositions": [
+            {"pointer": ROOT, "reason": "nothing-new"},
+            {"pointer": REPLY, "reason": "nothing-new"}
+        ]
+    });
+    assert_eq!(refusals(&thread, &answer)?, Vec::<String>::new());
+    Ok(())
+}
+
 /// Join 3: the notes of a meeting's own event may change its record's status, `date`,
 /// `attendees` and rows; the notes of a later meeting of its series may set an earlier record's
 /// row outcome, but not its status. Control: the status change on the earlier record is refused.
@@ -342,11 +467,10 @@ fn a_new_message_with_no_citation_or_disposition_is_refused() -> Result<()> {
     if let Some(object) = answer.as_object_mut() {
         object.insert("dispositions".to_owned(), json!([]));
     }
-    let verdict = verdict::parse(&answer).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
-    let uncited = check::check(&question, &verdict, &[]);
+    let uncited = refusals(&question, &answer)?;
     assert!(mentions(&uncited, ROOT), "{uncited:?}");
     assert_eq!(
-        check::check(&question, &verdict, &[ROOT.to_owned()]),
+        refused_with(&question, &answer, &[ROOT.to_owned()])?,
         Vec::<String>::new()
     );
     Ok(())
@@ -382,6 +506,241 @@ fn a_duplicate_new_record_is_refused() -> Result<()> {
     );
     assert_eq!(
         refusals(&question, &minted(REPLY, ANSWER))?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+/// A new question of the question thread with the key `key`, quoting the reply's `quote`.
+fn new_question(key: &str, quote: &str) -> Value {
+    json!({
+        "key": key, "type": "question", "title": "Confirm the launch",
+        "item": "Confirm the launch?", "owner": null, "owner_note": null, "date": null,
+        "waiting_on": [], "state": "open", "quotes": [{"pointer": REPLY, "quote": quote}]
+    })
+}
+
+/// `answer` with `new` added to its new records.
+fn with_new(mut answer: Value, new: Value) -> Value {
+    if let Some(minted) = answer.get_mut("new_records").and_then(Value::as_array_mut) {
+        minted.push(new);
+    }
+    answer
+}
+
+/// `superseded_by` comes only with the state `replaced`, and names a given record, a current
+/// value of one of the unit's series, or a new record of this answer by its key. Control: the
+/// key of a new record passes. A build that takes any value with a `/` takes
+/// `../../../etc/passwd`.
+#[test]
+fn superseded_by_comes_only_with_replaced_and_names_a_record_the_answer_can_name() -> Result<()> {
+    let question = question_unit()?;
+    let minted = |answer: Value| with_new(answer, new_question("confirm-the-launch", ANSWER));
+    let replaced = |by: &str| {
+        minted(with_verdict(
+            with_verdict(answered(), "state", &json!("replaced")),
+            "superseded_by",
+            &json!(by),
+        ))
+    };
+    assert_eq!(
+        refusals(&question, &replaced("confirm-the-launch"))?,
+        Vec::<String>::new()
+    );
+    for by in ["../../../etc/passwd", "anything/at-all"] {
+        let refused = refusals(&question, &replaced(by))?;
+        assert!(mentions(&refused, by), "{by}: {refused:?}");
+    }
+    let answered_and_replaced = minted(with_verdict(
+        answered(),
+        "superseded_by",
+        &json!("confirm-the-launch"),
+    ));
+    let refused = refusals(&question, &answered_and_replaced)?;
+    assert!(mentions(&refused, "replaced"), "{refused:?}");
+    Ok(())
+}
+
+/// A `from_row` link onto a candidate meeting's action row is a write to that meeting, so check
+/// 5 governs it: a commitment minted from Bo's message, which may not change the meeting, is
+/// refused. Control: the same commitment quoting the meeting's own notes passes. A build that
+/// checks `from_row` only against given meetings takes Bo's.
+#[test]
+fn a_from_row_onto_a_candidate_meeting_s_row_passes_check_five() -> Result<()> {
+    let notes = "drive:1notes000000000000000000000";
+    let event = "gcal:primary/weeklysync0000_20261030T173000Z";
+    let bo = "slack:C0EXAMPLE01/1793007200.000100";
+    let mut meeting = record(
+        "meetings/2026-10-30-weekly-sync.md",
+        "meeting",
+        "held",
+        (event, "Weekly sync"),
+    );
+    if let Some(object) = meeting.as_object_mut() {
+        object.insert("date".to_owned(), json!("2026-10-30"));
+        object.insert(
+            "rows".to_owned(),
+            json!([{"id": "a1", "text": "Bo | Book the room", "open": true}]),
+        );
+        object.insert(
+            "found_by".to_owned(),
+            json!([{"join": "series", "message": notes, "event": event, "meeting": "own"}]),
+        );
+    }
+    let thread = unit(&json!({
+        "thread_key": notes,
+        "messages": [
+            {
+                "pointer": notes, "window": W1, "ts": "2026-10-30T18:40:00Z", "stream": "drive",
+                "kind": "drive", "author": "Kim Lee", "author_kind": "person",
+                "title": "Weekly sync - 2026/10/30 10:28 PDT - Notes by Gemini",
+                "text": "\u{feff}Please rate these notes\nActions\nBo books the room for Monday.",
+                "new": true, "cited": false
+            },
+            message(bo, "2026-10-30T19:00:00Z", "Bo Berg", "U0BO", "I will book the room for the Monday review.")
+        ],
+        "candidates": [meeting]
+    }))?;
+    let minted = |pointer: &str, quote: &str, disposed: &str| {
+        json!({
+            "records": [{"id": "r1", "evidence": []}],
+            "new_records": [{
+                "key": "book-the-room", "type": "commitment", "title": "Bo books the room",
+                "item": "Book the room.", "owner": "Bo Berg", "owner_note": null, "date": null,
+                "waiting_on": [], "state": "open", "quotes": [{"pointer": pointer, "quote": quote}],
+                "from_row": {"id": "r1", "row": "a1"}
+            }],
+            "dispositions": [{"pointer": disposed, "reason": "nothing-new"}]
+        })
+    };
+    let refused = refusals(&thread, &minted(bo, "I will book the room", notes))?;
+    assert!(mentions(&refused, "row a1"), "{refused:?}");
+    assert_eq!(
+        refusals(&thread, &minted(notes, "Bo books the room for Monday.", bo))?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+/// A new record's key may not name an instruction file (`agents`, `claude`, `gemini`, `skill`),
+/// which the server refuses with a `400`, nor take a given record's path, which one change would
+/// then name twice. Each is refused back to the model with its reason. Control: another key
+/// passes.
+#[test]
+fn a_new_key_naming_an_instruction_file_or_a_given_record_s_path_is_refused() -> Result<()> {
+    let question = question_unit()?;
+    for key in ["agents", "claude", "gemini", "skill", "launch-date"] {
+        let refused = refusals(&question, &with_new(answered(), new_question(key, ANSWER)))?;
+        assert!(
+            mentions(&refused, &format!("new record {key}:")),
+            "{key}: {refused:?}"
+        );
+    }
+    assert_eq!(
+        refusals(
+            &question,
+            &with_new(answered(), new_question("confirm-the-launch", ANSWER))
+        )?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+/// A new metric's `as_of` is no later than the day after its newest quoted message, since the
+/// series rule supersedes by it: a far-future day is refused. Controls: the message's day, and
+/// the day after, which a source may state, pass.
+#[test]
+fn a_new_metric_as_of_after_its_source_is_refused() -> Result<()> {
+    let spend = "slack:C0EXAMPLE06/1794600000.000100";
+    let text = "Daily spend: 120 USD for November 13.";
+    let thread = unit(&json!({
+        "thread_key": spend,
+        "messages": [message(spend, "2026-11-13T09:00:00Z", "Bo Berg", "U0BO", text)]
+    }))?;
+    let minted = |as_of: &str| {
+        json!({
+            "records": [],
+            "new_records": [{
+                "key": "daily-spend-2026-11-13", "type": "metric", "title": "Daily spend",
+                "item": "Daily spend: 120 USD.", "owner": null, "owner_note": null,
+                "date": null, "waiting_on": [], "state": "current", "name": "daily spend",
+                "value": 120, "unit": "USD", "as_of": as_of,
+                "quotes": [{"pointer": spend, "quote": text}]
+            }],
+            "dispositions": []
+        })
+    };
+    let refused = refusals(&thread, &minted("2099-01-01"))?;
+    assert!(mentions(&refused, "2099-01-01"), "{refused:?}");
+    for as_of in ["2026-11-13", "2026-11-14"] {
+        assert_eq!(
+            refusals(&thread, &minted(as_of))?,
+            Vec::<String>::new(),
+            "{as_of}"
+        );
+    }
+    Ok(())
+}
+
+/// A `tracked_by` item is the reference of an item the unit's context answer gives, whole: a
+/// fragment such as `https:` is refused, and so is any item while the answer is marked
+/// unavailable. Control: the item's reference passes. A build that reads `tracked_by` as a
+/// substring of the context takes `https:`.
+#[test]
+fn tracked_by_names_only_an_item_of_an_available_context_answer() -> Result<()> {
+    let thread = |unavailable: Option<&str>| {
+        unit(&json!({
+            "messages": [
+                message(ROOT, "2026-10-30T10:00:00Z", "Ana Ortiz", "U0ANA", ROOT_TEXT),
+                message(REPLY, "2026-10-30T11:00:00Z", "Kim Lee", "U0KIM", REPLY_TEXT)
+            ],
+            "records": [record("questions/launch-date.md", "question", "open", (ROOT, ROOT_TEXT))],
+            "context": {
+                "window": W1, "subjects": [], "unavailable": unavailable,
+                "items": [{
+                    "ref": "EXAMPLE-42", "title": "Launch the widget", "status": "open",
+                    "links": ["https://tracker.example.com/EXAMPLE-42"]
+                }]
+            }
+        }))
+    };
+    let tracked = |item: &str| {
+        with_verdict(
+            answered(),
+            "changes",
+            &json!([{"field": "tracked_by", "value": [item], "pointer": REPLY, "quote": ANSWER}]),
+        )
+    };
+    assert_eq!(
+        refusals(&thread(None)?, &tracked("EXAMPLE-42"))?,
+        Vec::<String>::new()
+    );
+    let fragment = refusals(&thread(None)?, &tracked("https:"))?;
+    assert!(mentions(&fragment, "https:"), "{fragment:?}");
+    let unavailable = refusals(&thread(Some("the program failed"))?, &tracked("EXAMPLE-42"))?;
+    assert!(mentions(&unavailable, "EXAMPLE-42"), "{unavailable:?}");
+    Ok(())
+}
+
+/// A new record whose only quote of a person's words is one word is refused before the write,
+/// as the server's write check would refuse it, so the model can quote more instead of the
+/// thread being held. Control: three words pass.
+#[test]
+fn a_new_record_whose_only_quote_of_a_person_is_too_short_is_refused() -> Result<()> {
+    let question = question_unit()?;
+    let refused = refusals(
+        &question,
+        &with_new(answered(), new_question("confirm-the-launch", "launches")),
+    )?;
+    assert!(mentions(&refused, "confirm-the-launch"), "{refused:?}");
+    assert_eq!(
+        refusals(
+            &question,
+            &with_new(
+                answered(),
+                new_question("confirm-the-launch", "launches on November")
+            )
+        )?,
         Vec::<String>::new()
     );
     Ok(())

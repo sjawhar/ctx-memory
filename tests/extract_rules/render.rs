@@ -6,10 +6,25 @@ use chrono::NaiveDate;
 use serde_json::{json, Value};
 
 use ctx_memory::extract::config::Config;
-use ctx_memory::extract::{render, verdict};
+use ctx_memory::extract::{inventory, render, verdict};
+use ctx_memory::records_schema::{SchemaFile, Validators};
+use ctx_memory::tree::parse_yaml;
 use ctx_memory::unit::Unit;
 
 use super::{answered, fixture_schemas, message, question_unit, record, unit, ANSWER, REPLY, ROOT};
+
+/// What the fixture tree's schema for its type finds wrong with the record `content`.
+fn findings(content: &str) -> Result<Vec<String>> {
+    let files: Vec<SchemaFile> = fixture_schemas()?
+        .into_iter()
+        .map(|(kind, text)| SchemaFile {
+            path: format!("schemas/{kind}.yaml"),
+            kind,
+            text,
+        })
+        .collect();
+    Validators::build(&files)?.findings(content)
+}
 
 const TODAY: &str = "2026-12-19";
 const QUESTION_RAW: &str = "---\ntype: question\nstatus: open\ntitle: 'When does the widget release launch?'\nquestion: >-\n  When does the widget\n  release launch?\nrevisit_by: 2026-11-13\nowner: Kim Lee\nquotes:\n  - quote: \"Could someone confirm the launch date for the widget release?\"\n    source: \"slack:C0EXAMPLE01/1793000000.000100\"\n    tier: 1\n---\nAsked in the release channel.\n";
@@ -274,7 +289,6 @@ fn a_new_record_of_each_mintable_type_renders_its_review_date_and_passes_its_sch
         "dispositions": [{"pointer": ROOT, "reason": "already-recorded"}]
     });
     let plan = render::plan(&question, &parsed(&answer)?, &Config::default(), today()?)?;
-    let schemas = fixture_schemas()?;
     let file = |path: &str| -> Result<String> {
         plan.new
             .iter()
@@ -301,19 +315,11 @@ fn a_new_record_of_each_mintable_type_renders_its_review_date_and_passes_its_sch
             content.contains("\nNo date stated; review by 2026-11-13\n"),
             "{content}"
         );
-        assert_eq!(
-            render::schema_findings(&content, &schemas)?,
-            Vec::<String>::new(),
-            "{content}"
-        );
+        assert_eq!(findings(&content)?, Vec::<String>::new(), "{content}");
     }
     for path in ["meetings/launch-review.md", "metrics/launch-count.md"] {
         let content = file(path)?;
-        assert_eq!(
-            render::schema_findings(&content, &schemas)?,
-            Vec::<String>::new(),
-            "{content}"
-        );
+        assert_eq!(findings(&content)?, Vec::<String>::new(), "{content}");
     }
     let meeting = file("meetings/launch-review.md")?;
     for field in [
@@ -332,10 +338,7 @@ fn a_new_record_of_each_mintable_type_renders_its_review_date_and_passes_its_sch
         .filter(|line| !line.starts_with("due:"))
         .collect::<Vec<_>>()
         .join("\n");
-    assert_ne!(
-        render::schema_findings(&without_due, &schemas)?,
-        Vec::<String>::new()
-    );
+    assert_ne!(findings(&without_due)?, Vec::<String>::new());
     Ok(())
 }
 
@@ -432,19 +435,20 @@ fn a_current_metric_supersedes_only_older_values_of_its_name() -> Result<()> {
 /// Every status of the table is in its type's schema enum, decision `deferred` among them.
 #[test]
 fn every_status_of_the_table_is_in_its_schema_s_enum() -> Result<()> {
-    assert!(render::STATUS_TABLE
-        .iter()
-        .any(|(kind, state, status)| (*kind, *state, *status)
-            == ("decision", "deferred", "deferred")));
+    assert!(
+        inventory::status_table()
+            .any(|(kind, state, status)| (kind, state, status)
+                == ("decision", "deferred", "deferred"))
+    );
     for (kind, text) in fixture_schemas()? {
-        let schema = render::yaml_value(&text)?;
+        let schema: Value = parse_yaml(&text)?;
         let Some(allowed) = schema
             .pointer("/properties/status/enum")
             .and_then(Value::as_array)
         else {
             continue;
         };
-        for (_, _, status) in render::STATUS_TABLE.iter().filter(|(of, _, _)| *of == kind) {
+        for (_, _, status) in inventory::status_table().filter(|(of, _, _)| *of == kind) {
             assert!(
                 allowed.contains(&json!(status)),
                 "{kind} {status} is not in {allowed:?}"
@@ -455,7 +459,8 @@ fn every_status_of_the_table_is_in_its_schema_s_enum() -> Result<()> {
 }
 
 /// A meeting whose date has passed with no notes, transcript or cancellation of its own becomes
-/// `unconfirmed`, with its body line, even when the answer says it was held; no path makes it
+/// `unconfirmed`, with its body line, when the answer gives no state or `scheduled`; a `held` the
+/// answer backs with a verified quote is a source read, and makes it `held`. No path makes it
 /// `closed`.
 #[test]
 fn a_passed_meeting_with_no_notes_becomes_unconfirmed() -> Result<()> {
@@ -481,21 +486,30 @@ fn a_passed_meeting_with_no_notes_becomes_unconfirmed() -> Result<()> {
         "records": [view]
     }))?;
     let raw = "---\ntype: meeting\ntitle: Weekly sync 2026-10-30\ndate: 2026-10-30\nattendees:\n  - kim@example.com\nstatus: scheduled\nquote: Weekly sync\nsource: gcal:primary/weeklysync0000_20261030T173000Z\ntier: 3\n---\n# Weekly sync\n";
-    for state in ["scheduled", "held"] {
+    for (state, status) in [
+        (None, "unconfirmed"),
+        (Some("scheduled"), "unconfirmed"),
+        (Some("held"), "held"),
+    ] {
+        let verdict = match state {
+            None => json!({"id": "r1", "evidence": []}),
+            Some(state) => json!({"id": "r1", "evidence": [], "state": state,
+                                  "state_pointer": event, "state_quote": "Weekly sync"}),
+        };
         let answer = json!({
-            "records": [{"id": "r1", "evidence": [], "state": state,
-                         "state_pointer": event, "state_quote": "Weekly sync"}],
+            "records": [verdict],
             "new_records": [],
             "dispositions": [{"pointer": event, "reason": "already-recorded"}]
         });
         let written = edited(&meeting, &answer, raw)?;
         assert!(
-            written.contains("\nstatus: unconfirmed\n"),
-            "{state}: {written}"
+            written.contains(&format!("\nstatus: {status}\n")),
+            "{state:?}: {written}"
         );
         assert!(!written.contains("closed"), "{written}");
-        assert!(
+        assert_eq!(
             written.ends_with("\nDate passed; no source read shows it was held or cancelled.\n"),
+            status == "unconfirmed",
             "{written}"
         );
     }
@@ -541,5 +555,139 @@ fn a_passed_held_meeting_stays_held() -> Result<()> {
         let plan = render::plan(&meeting, &parsed(&answer)?, &Config::default(), today()?)?;
         assert_eq!(plan.edits, Vec::new(), "{answer}");
     }
+    Ok(())
+}
+
+/// A new decision carries `decided_by` when the answer gives it, and passes its schema.
+#[test]
+fn a_new_decision_carries_decided_by() -> Result<()> {
+    let question = question_unit()?;
+    let answer = json!({
+        "records": [{"id": "r1", "evidence": []}],
+        "new_records": [{
+            "key": "launch-decision", "type": "decision", "title": "The launch is November 12",
+            "item": "The widget release launches on November 12.", "owner": null,
+            "owner_note": null, "date": null, "waiting_on": [], "decided_by": "Kim Lee",
+            "state": "decided", "quotes": [{"pointer": REPLY, "quote": ANSWER}]
+        }],
+        "dispositions": [{"pointer": ROOT, "reason": "already-recorded"}]
+    });
+    let plan = render::plan(&question, &parsed(&answer)?, &Config::default(), today()?)?;
+    let content = plan
+        .new
+        .iter()
+        .find(|file| file.path == "decisions/launch-decision.md")
+        .map(|file| file.content.clone())
+        .context("no new decision")?;
+    assert!(content.contains("\ndecided_by: \"Kim Lee\"\n"), "{content}");
+    assert_eq!(findings(&content)?, Vec::<String>::new(), "{content}");
+    Ok(())
+}
+
+/// The notes of the 30th's meeting, a Gemini file.
+const NOTES: &str = "drive:1notes000000000000000000000";
+
+/// A meeting record view dated `date` with `status`, citing its event and `cited`, and the
+/// server's `notes_stored` for it.
+fn meeting_view(date: &str, status: &str, cited: &str, stored: bool) -> Value {
+    let event = format!(
+        "gcal:primary/weeklysync0000_{}T173000Z",
+        date.replace('-', "")
+    );
+    let mut view = record(
+        &format!("meetings/{date}-weekly-sync.md"),
+        "meeting",
+        status,
+        (&event, "Weekly sync"),
+    );
+    if let Some(object) = view.as_object_mut() {
+        object.insert("date".to_owned(), json!(date));
+        object.insert("other_quotes".to_owned(), json!([cited]));
+        object.insert("notes_stored".to_owned(), json!(stored));
+    }
+    view
+}
+
+/// The 30th's notes as a message of the unit, not new.
+fn notes_message() -> Value {
+    json!({
+        "pointer": NOTES, "window": super::W1, "ts": "2026-10-30T18:40:00Z", "stream": "drive",
+        "kind": "drive", "author": "Kim Lee", "author_kind": "person",
+        "title": "Weekly sync - 2026/10/30 10:28 PDT - Notes by Gemini",
+        "text": "\u{feff}Please rate these notes\nShip the beta on Monday.", "new": false,
+        "cited": true
+    })
+}
+
+/// A meeting record's text, dated `date`, with `status`.
+fn meeting_raw(date: &str, status: &str) -> String {
+    format!("---\ntype: meeting\ntitle: Weekly sync {date}\ndate: {date}\nattendees:\n  - kim@example.com\nstatus: {status}\n---\n# Weekly sync\n")
+}
+
+/// An earlier meeting onto which the 30th's notes wrote a row outcome cites those notes, but
+/// they are not its own: their date is not its date, so the server gives `notes_stored: false`
+/// and the meeting does not become `held` on the notes thread's next run; with its date passed
+/// and status `open`, it is `unconfirmed`. Control: a build that counts any cited generated
+/// pointer as the meeting's own notes makes it `held`.
+#[test]
+fn an_earlier_meeting_is_not_held_by_a_later_meeting_s_notes() -> Result<()> {
+    let mut earlier = meeting_view("2026-10-23", "open", NOTES, false);
+    if let Some(quotes) = earlier.get_mut("quotes").and_then(Value::as_array_mut) {
+        quotes.push(json!({"pointer": NOTES, "quote": "Ship the beta on Monday."}));
+    }
+    let thread = unit(&json!({
+        "thread_key": NOTES,
+        "messages": [notes_message()],
+        "records": [earlier]
+    }))?;
+    let answer =
+        json!({"records": [{"id": "r1", "evidence": []}], "new_records": [], "dispositions": []});
+    let written = edited(&thread, &answer, &meeting_raw("2026-10-23", "open"))?;
+    assert!(written.contains("\nstatus: unconfirmed\n"), "{written}");
+    assert!(!written.contains("\nstatus: held\n"), "{written}");
+    Ok(())
+}
+
+/// An `open` meeting whose own notes the store holds is `held`, though the cited budget left
+/// their excerpt out of the unit: the server reads `notes_stored` from the store. Control: a
+/// build that reads notes from the excerpts finds none and makes it `unconfirmed`.
+#[test]
+fn a_meeting_whose_own_notes_are_stored_but_not_excerpted_is_held() -> Result<()> {
+    let event = "gcal:primary/weeklysync0000_20261030T173000Z";
+    let thread = unit(&json!({
+        "thread_key": event,
+        "messages": [{
+            "pointer": event, "window": super::W1, "ts": "2026-10-28T09:00:00Z",
+            "stream": "primary", "kind": "calendar", "author": "kim@example.com",
+            "author_kind": "person", "title": "Weekly sync",
+            "text": "Weekly sync\nWhen: 2026-10-30 17:30 to 18:00 UTC", "new": false, "cited": true
+        }],
+        "records": [meeting_view("2026-10-30", "open", NOTES, true)],
+        "cited_omitted": 1
+    }))?;
+    let answer =
+        json!({"records": [{"id": "r1", "evidence": []}], "new_records": [], "dispositions": []});
+    let written = edited(&thread, &answer, &meeting_raw("2026-10-30", "open"))?;
+    assert!(written.contains("\nstatus: held\n"), "{written}");
+    assert!(!written.contains("Date passed"), "{written}");
+    Ok(())
+}
+
+/// A record written with a byte-order mark and CRLF line ends, which the tree reads, is edited
+/// as one written without them: the edit lands, the mark and the line ends are kept, and the
+/// same verdict again changes nothing. A build whose frontmatter split handles neither refuses
+/// the record, and the thread is then held.
+#[test]
+fn a_record_with_a_byte_order_mark_and_crlf_line_ends_is_edited() -> Result<()> {
+    let question = question_unit()?;
+    let raw = format!("\u{feff}{}", QUESTION_RAW.replace('\n', "\r\n"));
+    let once = edited(&question, &answered(), &raw)?;
+    assert!(once.starts_with("\u{feff}---\r\n"), "{once:?}");
+    assert!(once.contains("\r\nstatus: answered\r\n"), "{once:?}");
+    assert!(
+        !once.replace("\r\n", "").contains('\n'),
+        "a bare LF: {once:?}"
+    );
+    assert_eq!(edited(&question, &answered(), &once)?, once);
     Ok(())
 }

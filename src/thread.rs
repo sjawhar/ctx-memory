@@ -446,6 +446,22 @@ fn stored(
     })
 }
 
+/// The thread `key`'s stored messages the eligibility rule keeps that have a title, oldest
+/// first, as `ctx thread` names them (`titled`); `calendars` names the sources whose messages
+/// are Calendar events.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read or the audio name pattern does not build.
+pub(crate) fn titled(
+    store: &Store,
+    key: &str,
+    eligibility: &Eligibility,
+    calendars: &BTreeSet<&str>,
+) -> Result<Vec<Titled>> {
+    Ok(stored(store, key, eligibility, Some(calendars))?.titled)
+}
+
 /// Groups exactly the messages an answer lists, each with the window it is in, preserving
 /// their pointer and window order within each thread.
 ///

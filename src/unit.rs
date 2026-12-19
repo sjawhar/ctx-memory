@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::Context;
 use crate::context_source::{self, Scope, WindowContext};
-use crate::eligibility::Eligibility;
+use crate::eligibility::{AuthorKind, Eligibility};
 use crate::ledger;
 use crate::output::printable;
 use crate::pointer::Schemes;
@@ -172,8 +172,8 @@ pub struct Message {
     pub author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_id: Option<String>,
-    /// `person`, `agent`, `bot` or `unknown`, as the eligibility rule tells.
-    pub author_kind: String,
+    /// Who wrote it, as the eligibility rule tells.
+    pub author_kind: AuthorKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub text: String,
@@ -239,6 +239,11 @@ pub struct RecordView {
     /// A meeting record's decision and action rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<meeting::Row>>,
+    /// For a meeting record: whether the store holds its own notes or transcript, a message it
+    /// cites whose Gemini title's date, or whose time for a transcript, is the meeting's date.
+    /// The store decides, never which excerpts the unit's budget kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_stored: Option<bool>,
 }
 
 /// A record of another thread a join found, and how.
@@ -263,8 +268,8 @@ pub struct Cited {
     pub author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_id: Option<String>,
-    /// `person`, `agent`, `bot` or `unknown`, as the eligibility rule tells.
-    pub author_kind: String,
+    /// Who wrote it, as the eligibility rule tells.
+    pub author_kind: AuthorKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// At most [`CITED_EXCERPT_TOKENS`] of its text, around the quote that cites it.
@@ -349,11 +354,15 @@ pub(crate) struct Sources<'a> {
     pub(crate) store: &'a Store,
     pub(crate) schemes: &'a Schemes,
     pub(crate) citing: &'a Citing,
+    /// The eligibility rule, which the own-notes test reads cited threads' messages by.
+    pub(crate) eligibility: &'a Eligibility,
     /// Each configured source's kind, by its id.
     pub(crate) kinds: BTreeMap<String, String>,
     /// Each configured source's pointer scheme, by its kind.
     pub(crate) schemes_of: BTreeMap<String, Vec<String>>,
-    pub(crate) transcript_streams: Vec<String>,
+    /// `extract.toml`'s `[meetings]`: the transcript streams, and the zone a meeting with no
+    /// event time reads their days in.
+    pub(crate) meetings: crate::extract::config::Meetings,
     pub(crate) docs: BTreeMap<String, &'a Doc>,
 }
 
@@ -363,6 +372,7 @@ impl<'a> Sources<'a> {
         store: &'a Store,
         schemes: &'a Schemes,
         citing: &'a Citing,
+        eligibility: &'a Eligibility,
     ) -> Result<Self> {
         let mut kinds = BTreeMap::new();
         let mut schemes_of = BTreeMap::<String, Vec<String>>::new();
@@ -378,9 +388,10 @@ impl<'a> Sources<'a> {
             store,
             schemes,
             citing,
+            eligibility,
             kinds,
             schemes_of,
-            transcript_streams: crate::extract_toml::transcript_streams(&context.tree.root)?,
+            meetings: crate::extract_toml::config(&context.tree.root)?.meetings,
             docs: context
                 .tree
                 .docs
@@ -428,7 +439,7 @@ pub fn build(
         bail!("the store holds no message of thread {key}");
     }
     let citing = Citing::build(&context.tree, &schemes, &store)?;
-    let sources = Sources::of(context, &store, &schemes, &citing)?;
+    let sources = Sources::of(context, &store, &schemes, &citing, &eligibility)?;
     let eligible: Vec<&Stored> = stored
         .iter()
         .filter(|stored| eligibility.admits(&stored.record))
@@ -530,7 +541,7 @@ fn message(
         kind: sources.kind(&stored.source).map(str::to_owned),
         author: record.author.clone(),
         author_id: record.author_id.clone(),
-        author_kind: eligibility.verdict(record).author_kind.name().to_owned(),
+        author_kind: eligibility.author_kind(record),
         title: record.title.clone(),
         text: record.text.clone(),
         new,
@@ -679,7 +690,44 @@ pub(crate) fn view(sources: &Sources<'_>, doc: &Doc, key: &str) -> Result<Record
             .is_meeting()
             .then(|| meeting::rows(doc, sources.tree))
             .transpose()?,
+        notes_stored: front
+            .is_meeting()
+            .then(|| notes_stored(sources, doc))
+            .transpose()?,
     })
+}
+
+/// Whether the store holds the meeting record `doc`'s own notes or transcript, by the test
+/// `ctx settle` applies ([`crate::settle::meeting::holds_own_notes`], design 2.9), over the
+/// titled messages the eligibility rule keeps of every thread the record cites: with a Calendar
+/// event among them, notes or a transcript made at that event, within its span or an hour of its
+/// start; with none, notes whose title's day or UTC day is the meeting's date, and a transcript
+/// whose start's day in `[meetings] zone`, or in UTC, is.
+pub(crate) fn notes_stored(sources: &Sources<'_>, doc: &Doc) -> Result<bool> {
+    let Some(date) = doc.front.date else {
+        return Ok(false);
+    };
+    let calendars: BTreeSet<&str> = sources
+        .kinds
+        .iter()
+        .filter(|(_, kind)| kind.as_str() == "calendar")
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let mut titled = Vec::new();
+    for key in crate::thread::cited_keys(doc, sources.schemes, sources.store)? {
+        titled.extend(crate::thread::titled(
+            sources.store,
+            &key,
+            sources.eligibility,
+            &calendars,
+        )?);
+    }
+    let meeting = crate::settle::meeting::Meeting {
+        date,
+        transcript_streams: &sources.meetings.transcript_streams,
+        zone: sources.meetings.zone,
+    };
+    crate::settle::meeting::holds_own_notes(&meeting, &titled.iter().collect::<Vec<_>>())
 }
 
 /// The excerpts of what the records at `paths` cite outside the thread `key`: every message
@@ -741,7 +789,7 @@ fn cited_excerpts<'p>(
             Cited {
                 excerpt: excerpt(&record.text, quote.as_deref()),
                 eligible: verdict.kept(),
-                author_kind: verdict.author_kind.name().to_owned(),
+                author_kind: verdict.author_kind,
                 kind: sources.kind(&stored.source).map(str::to_owned),
                 pointer,
                 cited_by,

@@ -7,6 +7,8 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::inventory;
+
 /// The tool the model must call, whose input is the answer.
 pub const TOOL: &str = "submit_verdicts";
 
@@ -21,21 +23,7 @@ pub const BEARS: &[&str] = &[
     "none",
 ];
 
-/// The fields a verdict may change, each with its pointer and quote.
-pub const FIELDS: &[&str] = &[
-    "owner",
-    "waiting_on",
-    "due",
-    "revisit_by",
-    "tracked_by",
-    "date",
-    "attendees",
-];
-
 pub const REASONS: &[&str] = &["nothing-new", "not-a-record", "already-recorded"];
-
-/// The record types the model may mint.
-pub const MINTABLE: &[&str] = &["question", "commitment", "decision", "meeting", "metric"];
 
 /// The most characters a new record's title holds.
 pub const TITLE_CHARS: usize = 120;
@@ -72,7 +60,6 @@ pub struct RecordVerdict {
 }
 
 impl RecordVerdict {
-    /// Whether the verdict holds evidence and nothing else.
     /// The state's message and its quote, when the verdict names both.
     #[must_use]
     pub fn pointed(&self) -> Option<(&str, &str)> {
@@ -81,6 +68,7 @@ impl RecordVerdict {
             .zip(self.state_quote.as_deref())
     }
 
+    /// Whether the verdict holds evidence and nothing else.
     #[must_use]
     pub fn evidence_only(&self) -> bool {
         self.state.is_none()
@@ -141,6 +129,9 @@ pub struct NewRecord {
     pub date: Option<String>,
     #[serde(default)]
     pub waiting_on: Vec<String>,
+    /// Who decided, for a new decision.
+    #[serde(default)]
+    pub decided_by: Option<String>,
     pub quotes: Vec<NewQuote>,
     pub state: String,
     #[serde(default)]
@@ -192,17 +183,56 @@ pub fn schema() -> &'static Value {
 }
 
 static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
-    let mut states: Vec<&str> = super::render::STATUS_TABLE
-        .iter()
-        .map(|(_, state, _)| *state)
+    let mut states: Vec<&str> = inventory::status_table()
+        .map(|(_, state, _)| state)
         .collect();
-    states.push("current");
     states.sort_unstable();
     states.dedup();
+    let mut fields: Vec<&str> = Vec::new();
+    for field in inventory::TYPES.iter().flat_map(|kind| kind.changeable) {
+        if !fields.contains(field) {
+            fields.push(field);
+        }
+    }
+    let mintable: Vec<&str> = inventory::mintable().collect();
     let text = json!({"type": "string", "minLength": 1});
     let pointer = json!({"type": "string", "minLength": 1, "description": "A pointer the unit gives: a message of the thread or a cited excerpt."});
     let quote = json!({"type": "string", "minLength": 1, "description": "Words copied verbatim from the pointer's text, at most 30."});
     let nullable = json!({"type": ["string", "null"]});
+    let day = json!({"type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"});
+    let new_record = json!({
+        "type": "object", "additionalProperties": false,
+        "required": ["key", "type", "title", "item", "quotes", "state"],
+        "properties": {
+            "key": {"type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 80},
+            "type": {"enum": mintable},
+            "title": {"type": "string", "minLength": 1, "maxLength": TITLE_CHARS},
+            "item": text,
+            "owner": nullable,
+            "owner_note": nullable,
+            "date": day,
+            "waiting_on": {"type": "array", "items": text},
+            "decided_by": nullable,
+            "quotes": {"type": "array", "minItems": 1, "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["pointer", "quote"],
+                "properties": {"pointer": pointer, "quote": quote}
+            }},
+            "state": {"enum": states},
+            "name": nullable,
+            "value": {"type": ["number", "string", "null"]},
+            "unit": nullable,
+            "as_of": day,
+            "attendees": {"type": "array", "items": text},
+            "event": nullable,
+            "from_row": {
+                "type": ["object", "null"], "additionalProperties": false,
+                "required": ["id", "row"],
+                "properties": {"id": {"type": "string", "pattern": "^r[0-9]+$"},
+                               "row": {"type": "string", "pattern": "^a[0-9]+$"}}
+            }
+        }
+    });
     json!({
         "type": "object",
         "additionalProperties": false,
@@ -237,7 +267,7 @@ static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                 "type": "object", "additionalProperties": false,
                 "required": ["field", "value", "pointer", "quote"],
                 "properties": {
-                    "field": {"enum": FIELDS},
+                    "field": {"enum": fields},
                     "value": {"type": ["string", "array"], "items": text},
                     "pointer": pointer, "quote": quote
                 }
@@ -251,38 +281,7 @@ static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                     "pointer": pointer, "quote": quote
                 }
             },
-            "new_record": {
-                "type": "object", "additionalProperties": false,
-                "required": ["key", "type", "title", "item", "quotes", "state"],
-                "properties": {
-                    "key": {"type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 80},
-                    "type": {"enum": MINTABLE},
-                    "title": {"type": "string", "minLength": 1, "maxLength": TITLE_CHARS},
-                    "item": text,
-                    "owner": nullable,
-                    "owner_note": nullable,
-                    "date": {"type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
-                    "waiting_on": {"type": "array", "items": text},
-                    "quotes": {"type": "array", "minItems": 1, "items": {
-                        "type": "object", "additionalProperties": false,
-                        "required": ["pointer", "quote"],
-                        "properties": {"pointer": pointer, "quote": quote}
-                    }},
-                    "state": {"enum": states},
-                    "name": nullable,
-                    "value": {"type": ["number", "string", "null"]},
-                    "unit": nullable,
-                    "as_of": {"type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
-                    "attendees": {"type": "array", "items": text},
-                    "event": nullable,
-                    "from_row": {
-                        "type": ["object", "null"], "additionalProperties": false,
-                        "required": ["id", "row"],
-                        "properties": {"id": {"type": "string", "pattern": "^r[0-9]+$"},
-                                       "row": {"type": "string", "pattern": "^a[0-9]+$"}}
-                    }
-                }
-            },
+            "new_record": new_record,
             "disposition": {
                 "type": "object", "additionalProperties": false,
                 "required": ["pointer", "reason"],
@@ -299,24 +298,60 @@ static VALIDATOR: LazyLock<Result<jsonschema::Validator, String>> = LazyLock::ne
         .map_err(|error| format!("the verdict schema does not build: {error}"))
 });
 
+/// Why code refuses an answer: what it is about (a given id, a new record's key, a pointer, a
+/// path or a place in the answer), a short name for the rule it breaks, and the full words the
+/// model is sent back. A log line names only the rule and what it is about, since the words
+/// may quote source text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reason {
+    pub about: String,
+    pub kind: &'static str,
+    pub detail: String,
+}
+
+impl Reason {
+    #[must_use]
+    pub fn new(kind: &'static str, about: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            about: about.into(),
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    /// The rule and what it is about, as a log line names them.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!("{} {}", self.kind, self.about)
+    }
+}
+
 /// The answer in a tool's input, checked against [`schema`] first: the reasons it does not
 /// match, one per error, when it does not.
 ///
 /// # Errors
 ///
 /// Returns the schema's errors, or why the input does not read as an answer.
-pub fn parse(input: &Value) -> Result<Verdict, Vec<String>> {
-    let validator = VALIDATOR.as_ref().map_err(|why| vec![why.clone()])?;
-    let errors: Vec<String> = validator
+pub fn parse(input: &Value) -> Result<Verdict, Vec<Reason>> {
+    let validator = VALIDATOR
+        .as_ref()
+        .map_err(|why| vec![Reason::new("schema", "/", why.clone())])?;
+    let errors: Vec<Reason> = validator
         .iter_errors(input)
         .map(|error| {
             let at = error.instance_path().to_string();
             let at = if at.is_empty() { "/".to_owned() } else { at };
-            format!("{at}: {error}")
+            Reason::new("schema", at.clone(), format!("{at}: {error}"))
         })
         .collect();
     if !errors.is_empty() {
         return Err(errors);
     }
-    Verdict::deserialize(input).map_err(|error| vec![format!("the answer does not read: {error}")])
+    Verdict::deserialize(input).map_err(|error| {
+        vec![Reason::new(
+            "schema",
+            "/",
+            format!("the answer does not read: {error}"),
+        )]
+    })
 }

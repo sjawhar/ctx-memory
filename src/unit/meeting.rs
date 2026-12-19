@@ -30,6 +30,20 @@ static ROW_OUTCOME: LazyLock<Result<Regex, regex::Error>> =
 static CELL_OUTCOME: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(r";\s*outcome [0-9]{4}-[0-9]{2}-[0-9]{2}:"));
 
+/// The line the thread ingest writes under a numbered row for its outcome, which
+/// [`ROW_OUTCOME`] reads back: `text` is `<date>: <outcome> (<pointer>)`.
+#[must_use]
+pub fn numbered_outcome(text: &str) -> String {
+    format!("   Outcome {text}")
+}
+
+/// What the thread ingest appends to a table row's last cell for its outcome, which
+/// [`CELL_OUTCOME`] reads back: `text` is `<date>: <outcome> (<pointer>)`.
+#[must_use]
+pub fn cell_outcome(text: &str) -> String {
+    format!("; outcome {text}")
+}
+
 static SEPARATOR: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$"));
 

@@ -138,7 +138,8 @@ pub struct Turn<'a> {
     pub cost: f64,
     pub usage: Usage,
     pub stop_reason: &'a str,
-    /// The API's `stop_details`, of a refusal: its `type`, `category` and `explanation` go on.
+    /// The API's `stop_details`, of a refusal: only its `type` and `category` go on, each
+    /// `(withheld)` unless it is name-shaped, as the runner's session summary keeps them.
     pub stop_details: Option<&'a Value>,
     /// The HTTP status of a call that failed.
     pub error_status: Option<u16>,
@@ -156,13 +157,15 @@ pub fn message_end(turn: &Turn<'_>) -> String {
         message.insert("errorStatus".to_owned(), json!(status));
     }
     if let Some(details) = turn.stop_details.and_then(Value::as_object) {
-        let kept: Map<String, Value> = ["type", "category", "explanation"]
+        let kept: Map<String, Value> = ["type", "category"]
             .iter()
             .filter_map(|name| {
-                details
-                    .get(*name)
-                    .filter(|value| value.is_string())
-                    .map(|value| ((*name).to_owned(), value.clone()))
+                let value = details.get(*name).filter(|value| !value.is_null())?;
+                let shown = value
+                    .as_str()
+                    .filter(|text| name_shaped(text))
+                    .unwrap_or("(withheld)");
+                Some(((*name).to_owned(), json!(shown)))
             })
             .collect();
         message.insert("stopDetails".to_owned(), Value::Object(kept));
@@ -188,4 +191,18 @@ pub fn message_end(turn: &Turn<'_>) -> String {
         "duration_ms": turn.duration_ms
     })
     .to_string()
+}
+
+/// Whether `text` is shaped as a name, as `runner/lib/sessions.sh` tests one: a letter, then at
+/// most 63 letters, digits, `_` or `-`. Only a name-shaped value goes on a log line; prose,
+/// which may quote source text, never does.
+#[must_use]
+pub fn name_shaped(text: &str) -> bool {
+    let mut characters = text.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && text.len() <= 64
+        && characters
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
 }

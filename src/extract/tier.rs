@@ -22,8 +22,8 @@ pub struct Facts<'a> {
     pub stream: &'a str,
     pub author: Option<&'a str>,
     pub author_id: Option<&'a str>,
-    /// `person`, `agent`, `bot` or `unknown`, as the eligibility rule tells.
-    pub author_kind: &'a str,
+    /// Who wrote it, as the eligibility rule tells.
+    pub author_kind: AuthorKind,
     pub title: Option<&'a str>,
 }
 
@@ -36,7 +36,7 @@ impl<'a> Facts<'a> {
             stream: &message.stream,
             author: message.author.as_deref(),
             author_id: message.author_id.as_deref(),
-            author_kind: &message.author_kind,
+            author_kind: message.author_kind,
             title: message.title.as_deref(),
         }
     }
@@ -49,7 +49,7 @@ impl<'a> Facts<'a> {
             stream: &cited.stream,
             author: cited.author.as_deref(),
             author_id: cited.author_id.as_deref(),
-            author_kind: &cited.author_kind,
+            author_kind: cited.author_kind,
             title: cited.title.as_deref(),
         }
     }
@@ -67,15 +67,13 @@ pub fn generated(facts: &Facts<'_>, config: &Config) -> bool {
         || (facts.kind == Some("drive")
             && facts
                 .title
-                .is_some_and(|title| matches!(joins::gemini_notes(title), Ok(Some(_)))))
+                .is_some_and(|title| matches!(crate::thread::notes_title(title), Ok(Some(_)))))
 }
 
 /// The tier of a quote of the message `facts` describes.
 #[must_use]
 pub fn tier(facts: &Facts<'_>, config: &Config) -> u8 {
-    if [AuthorKind::Agent, AuthorKind::Bot]
-        .iter()
-        .any(|kind| kind.name() == facts.author_kind)
+    if matches!(facts.author_kind, AuthorKind::Agent | AuthorKind::Bot)
         || facts.kind == Some("calendar")
         || generated(facts, config)
     {

@@ -1,14 +1,17 @@
 //! Validation of typed record frontmatter against tree-owned JSON Schemas.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{read_dir, read_to_string};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use anyhow::{bail, Context as _, Result};
-use serde::Serialize;
+use anyhow::{anyhow, bail, Context as _, Result};
+use jsonschema::Validator;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::tree::{yaml_options, Tree};
+use crate::tree::{parse_yaml, Doc, Tree};
 
 /// A JSON Schema validation error for one record frontmatter field.
 #[derive(Debug, Serialize)]
@@ -19,7 +22,7 @@ pub struct SchemaViolation {
 }
 
 /// One schema the tree owns: the record `type` it governs, its path in the tree, and its text.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct SchemaFile {
     pub kind: String,
     pub path: String,
@@ -93,6 +96,72 @@ fn read_schemas(tree: &Tree) -> Result<Vec<(String, PathBuf, String)>> {
     Ok(schemas)
 }
 
+/// The validator of a record schema's YAML text, as both the server's write check and the
+/// thread ingest's check build it.
+///
+/// # Errors
+///
+/// Returns an error when the text is not YAML, or not a schema that compiles.
+pub fn validator(text: &str) -> Result<Validator> {
+    let schema: Value = parse_yaml(text).context("parsing the record schema")?;
+    jsonschema::draft202012::options()
+        .should_validate_formats(true)
+        .build(&schema)
+        .map_err(|error| anyhow!("compiling the record schema: {error}"))
+}
+
+/// What `validator` finds wrong with `doc`'s frontmatter: each error's JSON pointer and words.
+///
+/// # Errors
+///
+/// Returns an error when the frontmatter cannot be read as JSON.
+pub fn violations(validator: &Validator, doc: &Doc) -> Result<Vec<(String, String)>> {
+    let instance = doc.frontmatter_json()?;
+    Ok(validator
+        .iter_errors(&instance)
+        .map(|error| (error.instance_path().to_string(), error.to_string()))
+        .collect())
+}
+
+/// A tree's schemas, each compiled once, by the record type it governs.
+pub struct Validators(BTreeMap<String, Validator>);
+
+impl Validators {
+    /// The validators of `files`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the schema that does not parse or compile.
+    pub fn build(files: &[SchemaFile]) -> Result<Self> {
+        let mut validators = BTreeMap::new();
+        for file in files {
+            let built = validator(&file.text).with_context(|| file.path.clone())?;
+            validators.insert(file.kind.clone(), built);
+        }
+        Ok(Self(validators))
+    }
+
+    /// What the schema of its type finds wrong with the record `content`, each as
+    /// `<pointer> <words>`; nothing for a type with no schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the frontmatter cannot be read as JSON.
+    pub fn findings(&self, content: &str) -> Result<Vec<String>> {
+        let doc = Doc::from_text("record.md".into(), content.to_owned());
+        if doc.front_error.is_some() {
+            return Ok(vec!["the frontmatter does not parse".to_owned()]);
+        }
+        let Some(validator) = doc.front.kind.as_deref().and_then(|kind| self.0.get(kind)) else {
+            return Ok(Vec::new());
+        };
+        Ok(violations(validator, &doc)?
+            .into_iter()
+            .map(|(at, words)| format!("{} {words}", if at.is_empty() { "/" } else { &at }))
+            .collect())
+    }
+}
+
 /// Validates each record against a YAML-authored JSON Schema for its record type.
 ///
 /// Schema files are direct children of `schemas/` at the tree root. Their file stem selects
@@ -103,29 +172,23 @@ fn read_schemas(tree: &Tree) -> Result<Vec<(String, PathBuf, String)>> {
 /// Returns an error when a schema directory cannot be read, a schema cannot be parsed or
 /// compiled.
 pub fn validate(tree: &Tree) -> Result<Vec<SchemaViolation>> {
-    let mut violations = Vec::new();
+    let mut violations_found = Vec::new();
     for (kind, schema_path, raw) in read_schemas(tree)? {
-        let schema: serde_json::Value =
-            serde_saphyr::from_str_with_options(&raw, yaml_options())
-                .with_context(|| format!("parsing record schema {}", schema_path.display()))?;
-        let validator = jsonschema::draft202012::options()
-            .should_validate_formats(true)
-            .build(&schema)
-            .with_context(|| format!("compiling record schema {}", schema_path.display()))?;
+        let validator =
+            validator(&raw).with_context(|| format!("record schema {}", schema_path.display()))?;
         for doc in tree
             .docs
             .iter()
             .filter(|doc| doc.front.kind.as_deref() == Some(kind.as_str()))
         {
-            let instance = doc.frontmatter_json()?;
-            for error in validator.iter_errors(&instance) {
-                violations.push(SchemaViolation {
+            for (pointer, message) in violations(&validator, doc)? {
+                violations_found.push(SchemaViolation {
                     path: doc.rel.to_string_lossy().into_owned(),
-                    pointer: error.instance_path().to_string(),
-                    message: error.to_string(),
+                    pointer,
+                    message,
                 });
             }
         }
     }
-    Ok(violations)
+    Ok(violations_found)
 }

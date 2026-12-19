@@ -1,13 +1,15 @@
 //! What `ctx extract` writes: a new record linked from its container's index page, which a
 //! first record creates and links from `index.md`; a `409` on linking pages alone applied again
-//! with no new call; a `409` on a record that builds the unit again; and a verdict applied twice
-//! that writes nothing the second time.
+//! with no new call; a record changed since the unit was read, which builds the unit again; a
+//! new path another thread took, refused back to the model; a server error on the send, which
+//! holds that thread only; and a verdict applied twice that writes nothing the second time.
 
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
 use super::{
-    answered, outcome, question_thread, slack, summary_field, World, QUESTION, ROOT_Q, W1,
+    answered, extract_lines, outcome, question_thread, slack, summary_field, World, QUESTION,
+    ROOT_Q, W1,
 };
 
 /// A colleague's promise, in a channel no index page links yet.
@@ -223,11 +225,18 @@ fn colliding_world(label: &str) -> Result<World> {
     Ok(world)
 }
 
-/// A `409` on a record, here the path a new record takes, which another thread created after
-/// the unit was read, builds the unit again and calls once more; the second answer lands.
+/// A new record's path that another thread creates while the model answers is read with
+/// `record show` before the change is sent, and the answer is refused back to the model with
+/// the reason, so it chooses another key; the second answer lands. The taken path is never
+/// sent, so the server answers no `409`. Control: a build that sends the path gets a `409`,
+/// builds the unit again, and its second request carries no reason.
+///
+/// A `409` on a record can still come when the path is created after that `record show` and
+/// before the send; the fake model's hook runs while the model answers, before the `record
+/// show`, so no test here reaches that window.
 #[test]
-fn a_409_on_a_record_builds_the_unit_again_and_calls_once_more() -> Result<()> {
-    let world = colliding_world("extract-409-record")?;
+fn a_new_path_another_thread_takes_during_the_call_is_refused_back_to_the_model() -> Result<()> {
+    let mut world = colliding_world("extract-path-taken")?;
     world.model.answer(&minted())?;
     let mut renamed = minted();
     if let Some(new) = renamed
@@ -240,17 +249,37 @@ fn a_409_on_a_record_builds_the_unit_again_and_calls_once_more() -> Result<()> {
     let output = world.extract(&["--session", "test-run", PROMISE])?;
     assert_eq!(output.exit_code, 0, "{output:?}");
     assert_eq!(world.model.calls()?, 2, "{output:?}");
+    let requests = world.model.requests()?;
+    let reason = requests
+        .get(1)
+        .and_then(|(_, body)| body.pointer("/messages/2/content/0"))
+        .context("the second request sends the refusal back")?;
+    assert_eq!(reason.get("is_error"), Some(&json!(true)), "{reason}");
+    assert!(
+        reason.to_string().contains(COMMITMENT) && reason.to_string().contains("already holds"),
+        "{reason}"
+    );
     assert_eq!(outcome(&output, PROMISE)?, "written");
     assert_eq!(world.read(COMMITMENT)?, older_commitment());
     let record = world.read("commitments/publish-the-release-notes.md")?;
     assert!(record.contains(PROMISE_QUOTE), "{record}");
+    let log = world
+        .server
+        .as_mut()
+        .context("the server is running")?
+        .stop_and_read_stdout()?;
+    assert!(
+        !log.iter().any(|line| line.contains("\"status\":409")),
+        "{log:?}"
+    );
     Ok(())
 }
 
-/// A second `409` on a record holds the thread with no write and no entry.
+/// A second answer that takes the same path is refused again, which holds the thread with no
+/// write and no entry.
 #[test]
-fn a_second_409_on_a_record_holds_the_thread() -> Result<()> {
-    let world = colliding_world("extract-409-twice")?;
+fn a_new_path_still_taken_on_the_second_answer_holds_the_thread() -> Result<()> {
+    let world = colliding_world("extract-path-taken-twice")?;
     world.model.answer(&minted())?;
     let output = world.extract(&["--session", "test-run", PROMISE])?;
     assert_eq!(output.exit_code, 1, "{output:?}");
@@ -259,6 +288,66 @@ fn a_second_409_on_a_record_holds_the_thread() -> Result<()> {
     assert_eq!(world.entry(PROMISE)?, None);
     assert_eq!(world.read(COMMITMENT)?, older_commitment());
     assert!(!world.tree().join(PAGE).exists());
+    Ok(())
+}
+
+/// The most bytes `ctx serve` reads of a request's body: it sets no limit of its own, so the
+/// change route's `Bytes` body takes axum's default (`DEFAULT_LIMIT` in axum-core 0.5.6).
+const BODY_LIMIT: usize = 2_097_152;
+
+/// A server error on the change's send holds that thread with its held line, and the run goes
+/// on to its next key, which is written. Here the promise's commitment renders a change over
+/// the server's body limit, so the server takes none of it. The hold is asserted, not a status:
+/// the server may answer `413` or close the connection while the body is still being sent,
+/// which the client sends again and then gives up on. Control: a build that ends the run on the
+/// error prints no held line and never writes the next key.
+#[test]
+fn a_server_error_on_the_send_holds_that_thread_and_the_run_goes_on() -> Result<()> {
+    let mut world = World::new("extract-send-error")?;
+    question_thread(&world)?;
+    world.window(
+        "20261030T130000Z-0000",
+        &[(
+            "slack",
+            slack(
+                PROMISE,
+                "2026-10-30T09:00:00Z",
+                "Kim Lee",
+                "U0KIM",
+                "I will publish the release notes by November 6, once the build is green.",
+            ),
+        )],
+    )?;
+    world.start()?;
+    let sentence = "Publish the release notes. ";
+    let mut oversized = minted();
+    if let Some(new) = oversized
+        .pointer_mut("/new_records/0")
+        .and_then(Value::as_object_mut)
+    {
+        new.insert(
+            "item".to_owned(),
+            json!(sentence.repeat(BODY_LIMIT / sentence.len() + 1)),
+        );
+    }
+    world.model.answer(&oversized)?;
+    world.model.answer(&answered())?;
+    let output = world.extract(&["--session", "test-run", PROMISE, ROOT_Q])?;
+    assert_eq!(output.exit_code, 1, "{output:?}");
+    assert_eq!(outcome(&output, PROMISE)?, "held");
+    assert!(
+        extract_lines(&output, PROMISE)
+            .iter()
+            .any(|line| line.starts_with(&format!("ctx extract: {PROMISE} held: "))),
+        "{output:?}"
+    );
+    assert_eq!(world.entry(PROMISE)?, None);
+    assert!(!world.tree().join(COMMITMENT).exists());
+    assert_eq!(outcome(&output, ROOT_Q)?, "written");
+    assert!(
+        world.read(QUESTION)?.contains("\nstatus: answered\n"),
+        "{output:?}"
+    );
     Ok(())
 }
 

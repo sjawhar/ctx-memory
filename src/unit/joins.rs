@@ -182,7 +182,8 @@ fn identity(author: Option<&str>, author_id: Option<&str>) -> Option<String> {
         .or_else(|| author.map(|name| format!("name:{}", name.trim().to_lowercase())))
 }
 
-/// Join 1.
+/// Join 1: an open item whose cited source's author wrote a new message in the same container,
+/// on or after the item's first date. Every such message is recorded, since each may change it.
 fn same_author(
     sources: &Sources<'_>,
     new: &[&Stored],
@@ -222,7 +223,7 @@ fn same_author(
         else {
             continue;
         };
-        let mut fired: Option<(NaiveDate, &str)> = None;
+        let mut fired: Vec<(NaiveDate, &str)> = Vec::new();
         for pointer in sources.citing.pointers_of(&path) {
             let Some(cited) = sources.store.authorship(pointer)? else {
                 continue;
@@ -238,14 +239,15 @@ fn same_author(
                 continue;
             };
             for (day, message) in written.get(&(place, who)).into_iter().flatten() {
-                if *day >= first_day && fired.is_none_or(|(known, _)| *day < known) {
-                    fired = Some((*day, message));
+                if *day >= first_day && !fired.iter().any(|(_, known)| known == message) {
+                    fired.push((*day, message));
                 }
             }
         }
-        if let Some((_, message)) = fired {
+        fired.sort_unstable();
+        for (_, message) in fired {
             found.push((
-                path.into_owned(),
+                path.to_string(),
                 FoundBy::Author {
                     message: message.to_owned(),
                 },
@@ -296,7 +298,8 @@ fn named_items(sources: &Sources<'_>, text: &str) -> Result<BTreeSet<String>> {
         .collect()
 }
 
-/// Join 2.
+/// Join 2: an open item or meeting whose cited item a new message names, or whose tracker key
+/// it names. Every such message is recorded, since each may change it.
 fn references(
     sources: &Sources<'_>,
     key: &str,
@@ -304,22 +307,25 @@ fn references(
     citing: &BTreeSet<&str>,
 ) -> Result<Vec<(String, FoundBy)>> {
     let tracker_key = pattern(&KEY, "the tracker key pattern")?;
-    let mut items = BTreeMap::<String, &str>::new();
-    let mut keys = BTreeMap::<String, &str>::new();
+    let mut items = BTreeMap::<String, Vec<&str>>::new();
+    let mut keys = BTreeMap::<String, Vec<&str>>::new();
     for message in new {
         let record = &message.record;
+        let pointer = record.pointer.as_str();
         let text = match &record.title {
             Some(title) => format!("{title}\n{}", record.text),
             None => record.text.clone(),
         };
         for item in named_items(sources, &text)? {
             if item != key {
-                items.entry(item).or_insert(record.pointer.as_str());
+                items.entry(item).or_default().push(pointer);
             }
         }
         for found in tracker_key.find_iter(&text) {
-            keys.entry(found.as_str().to_owned())
-                .or_insert(record.pointer.as_str());
+            let named = keys.entry(found.as_str().to_owned()).or_default();
+            if !named.contains(&pointer) {
+                named.push(pointer);
+            }
         }
     }
     let mut found = Vec::new();
@@ -331,22 +337,28 @@ fn references(
         if citing.contains(path.as_ref()) || !(is_listed(doc, None) || doc.front.is_meeting()) {
             continue;
         }
+        let mut messages: Vec<&str> = Vec::new();
         let by_item = sources
             .citing
             .keys_of(&path)
-            .find_map(|cited| items.get(cited).copied());
-        let by_key = || {
-            keys.iter().find_map(|(tracker_key, message)| {
-                doc.front
-                    .tracked_by
-                    .iter()
-                    .any(|address| names_id(address, tracker_key, |next| !next.is_ascii_digit()))
-                    .then_some(*message)
-            })
-        };
-        if let Some(message) = by_item.or_else(by_key) {
+            .filter_map(|cited| items.get(cited))
+            .flatten();
+        let by_key =
+            keys.iter()
+                .filter(|(tracker_key, _)| {
+                    doc.front.tracked_by.iter().any(|address| {
+                        names_id(address, tracker_key, |next| !next.is_ascii_digit())
+                    })
+                })
+                .flat_map(|(_, named)| named);
+        for message in by_item.chain(by_key) {
+            if !messages.contains(message) {
+                messages.push(message);
+            }
+        }
+        for message in messages {
             found.push((
-                path.into_owned(),
+                path.to_string(),
                 FoundBy::Reference {
                     message: message.to_owned(),
                 },
@@ -481,7 +493,7 @@ fn event_of(
                 }
                 return Ok(matched);
             }
-            if sources.transcript_streams.contains(&record.stream) {
+            if sources.meetings.transcript_streams.contains(&record.stream) {
                 // The recording's start, which a transcript's text names when it names its
                 // audio, is the time to match.
                 let at = recording_start(&record.text)?.unwrap_or(record.ts);

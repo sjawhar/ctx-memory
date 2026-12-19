@@ -1,13 +1,19 @@
 //! The settings `extract.toml` holds, as the thread ingest reads them: who counts as a colleague
-//! for a quote's tier, which streams are meeting transcripts, and the filter rules that drop a
-//! build farm's requests and other automated traffic before the model sees it.
+//! for a quote's tier, which streams are meeting transcripts and the zone a meeting with no
+//! event time reads their days in, and the filter rules that drop a build farm's requests and
+//! other automated traffic before the model sees it.
 
 use std::fmt;
+use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
+use chrono_tz::Tz;
 use regex::Regex;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::Deserialize;
+use serde_json::Value;
+
+use crate::output::{Outcome, Sink};
 
 /// The whole file. A key it does not know is refused, so a misspelt list is an error rather
 /// than a list that silently holds nobody.
@@ -42,12 +48,36 @@ pub struct Tiers {
 }
 
 /// `[meetings]`.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Meetings {
     /// The streams whose every message is a meeting transcript.
     #[serde(default)]
     pub transcript_streams: Vec<String>,
+    /// The IANA zone a meeting record with no event time reads its transcripts' days in; `UTC`
+    /// when the file names none. A name that is no IANA zone is refused, as an unknown key is.
+    #[serde(default = "utc", deserialize_with = "iana_zone")]
+    pub zone: Tz,
+}
+
+impl Default for Meetings {
+    fn default() -> Self {
+        Self {
+            transcript_streams: Vec::new(),
+            zone: utc(),
+        }
+    }
+}
+
+fn utc() -> Tz {
+    Tz::UTC
+}
+
+/// An IANA zone name, such as `America/Los_Angeles`.
+fn iana_zone<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Tz, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    name.parse::<Tz>()
+        .map_err(|_| de::Error::custom(format!("{name} is no IANA time zone name")))
 }
 
 /// One `[[filter]]` rule: messages of one GitHub repository or one Slack channel whose text
@@ -94,7 +124,7 @@ impl Config {
             let stream = match (&rule.repository, &rule.channel) {
                 (Some(repository), None) => format!("github:{repository}"),
                 (None, Some(channel)) => channel.clone(),
-                _ => anyhow::bail!(
+                _ => bail!(
                     "extract.toml: filter rule {} names one repository or one channel",
                     rule.name
                 ),
@@ -139,6 +169,102 @@ impl<'c> Filter<'c> {
                 .collect(),
         }
     }
+}
+
+/// `ctx extract filter --check`: every must-drop sample is dropped, every must-keep one kept,
+/// and every rule drops a must-drop sample no other rule drops, so removing any rule fails the
+/// check.
+///
+/// # Errors
+///
+/// Returns an error when the file or the samples cannot be read, or are not their shape.
+pub fn filter_check(check: &Path, samples: &Path, sink: &mut Sink<'_>) -> Result<Outcome> {
+    let text =
+        std::fs::read_to_string(check).with_context(|| format!("reading {}", check.display()))?;
+    let table: toml::Table =
+        toml::from_str(&text).with_context(|| format!("parsing {}", check.display()))?;
+    let config = Config::from_json(&serde_json::to_value(table)?)?;
+    let filter = config.filter()?;
+    let lines = std::fs::read_to_string(samples)
+        .with_context(|| format!("reading {}", samples.display()))?;
+    let mut must_drop = Vec::new();
+    let mut must_keep = Vec::new();
+    for (number, line) in lines
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+    {
+        let sample: Value = serde_json::from_str(line)
+            .with_context(|| format!("{} line {} is not JSON", samples.display(), number + 1))?;
+        let field = |name: &str| {
+            sample
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow!("{} line {} has no {name}", samples.display(), number + 1))
+        };
+        let label = sample.get("pointer").and_then(Value::as_str).map_or_else(
+            || format!("line {}", number + 1),
+            |pointer| format!("line {} ({pointer})", number + 1),
+        );
+        let entry = (label, field("stream")?, field("text")?);
+        match field("expect")?.as_str() {
+            "drop" => must_drop.push(entry),
+            "keep" => must_keep.push(entry),
+            other => bail!(
+                "{} line {}: expect is {other}, not drop or keep",
+                samples.display(),
+                number + 1
+            ),
+        }
+    }
+    let mut wrong = 0;
+    let mut dropped = Vec::with_capacity(must_drop.len());
+    for (label, stream, text) in &must_drop {
+        let drops = filter.drops(stream, text).is_some();
+        if !drops {
+            writeln!(
+                sink.out,
+                "ctx extract filter: must-drop sample {label} is kept"
+            )?;
+            wrong += 1;
+        }
+        dropped.push(drops);
+    }
+    for (label, stream, text) in &must_keep {
+        if let Some(rule) = filter.drops(stream, text) {
+            writeln!(
+                sink.out,
+                "ctx extract filter: must-keep sample {label} is dropped by {rule}"
+            )?;
+            wrong += 1;
+        }
+    }
+    for name in filter.names() {
+        let without = filter.without(name);
+        let needed = must_drop
+            .iter()
+            .zip(&dropped)
+            .any(|((_, stream, text), drops)| *drops && without.drops(stream, text).is_none());
+        if !needed {
+            writeln!(
+                sink.out,
+                "ctx extract filter: rule {name} drops no must-drop sample that no other rule drops; removing it would fail nothing"
+            )?;
+            wrong += 1;
+        }
+    }
+    writeln!(
+        sink.out,
+        "ctx extract filter: {} must-drop, {} must-keep, {wrong} wrong",
+        must_drop.len(),
+        must_keep.len()
+    )?;
+    Ok(if wrong == 0 {
+        Outcome::Pass
+    } else {
+        Outcome::Code(1)
+    })
 }
 
 /// A list of strings, each of which may be written as a number: a GitHub user id is a number,

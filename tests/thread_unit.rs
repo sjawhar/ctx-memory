@@ -17,6 +17,9 @@ mod joins;
 #[path = "thread_unit/cap.rs"]
 mod cap;
 
+#[path = "thread_unit/notes.rs"]
+mod notes;
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// One source of each built-in kind the joins read, and a GitHub person with an agent login

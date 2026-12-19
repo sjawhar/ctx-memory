@@ -46,10 +46,11 @@ pub struct Answer {
     pub duration: Duration,
 }
 
-/// A call that got no usable answer past its retries: why, and the status of the last answer
-/// when there was one.
+/// A call that got no usable answer past its retries: a name for why, which a log line may
+/// carry, and the status of the last answer when there was one. The service's own words stay
+/// off the log, since they may quote the request.
 pub struct Failed {
-    pub why: String,
+    pub cause: &'static str,
     pub status: Option<u16>,
     pub duration: Duration,
 }
@@ -62,6 +63,28 @@ pub fn key_file(set: Option<String>) -> String {
         .unwrap_or_else(|| KEY_FILE.to_owned())
 }
 
+/// The setting `name`, which must be set and not empty.
+fn setting(name: &str) -> Result<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow!("{name} is not set; ctx extract needs it to call the model"))
+}
+
+/// The model `CTX_MODEL` names (`<provider>/<model id>`): its id, which a request sends and the
+/// extractor version holds. `ctx extract --version` and `release` need only this.
+///
+/// # Errors
+///
+/// Returns an error when `CTX_MODEL` is not set.
+pub fn id_from_env() -> Result<String> {
+    let name = setting("CTX_MODEL")?;
+    Ok(name
+        .split_once('/')
+        .map_or(name.as_str(), |(_, id)| id)
+        .to_owned())
+}
+
 impl Model {
     /// The model `CTX_MODEL` names, at `CTX_MODEL_BASE_URL`, with the key in
     /// `CTX_MODEL_KEY_FILE` (by default [`KEY_FILE`]) and the prices `CTX_MODELS_FILE` gives it.
@@ -70,14 +93,10 @@ impl Model {
     ///
     /// Returns an error when a setting is missing, or the key or the prices cannot be read.
     pub fn from_env() -> Result<Self> {
-        let setting = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| anyhow!("{name} is not set; ctx extract needs it to call the model"))
-        };
-        let name = setting("CTX_MODEL")?;
-        let prices = Prices::from_models_file(&PathBuf::from(setting("CTX_MODELS_FILE")?), &name)?;
+        let prices = Prices::from_models_file(
+            &PathBuf::from(setting("CTX_MODELS_FILE")?),
+            &setting("CTX_MODEL")?,
+        )?;
         let base = setting("CTX_MODEL_BASE_URL")?;
         let key_file = key_file(std::env::var("CTX_MODEL_KEY_FILE").ok());
         let key = std::fs::read_to_string(&key_file)
@@ -87,14 +106,10 @@ impl Model {
         if key.is_empty() {
             bail!("the model key {key_file} is empty");
         }
-        let id = name
-            .split_once('/')
-            .map_or(name.as_str(), |(_, id)| id)
-            .to_owned();
         Ok(Self {
             url: format!("{}/v1/messages", base.trim_end_matches('/')),
             key,
-            id,
+            id: id_from_env()?,
             prices,
             http: reqwest::blocking::Client::builder()
                 .timeout(REQUEST_TIMEOUT)
@@ -122,7 +137,7 @@ impl Model {
                 .header("anthropic-version", API_VERSION)
                 .json(request)
                 .send();
-            let (status, pause, why) = match sent {
+            let (status, pause, cause) = match sent {
                 Ok(response) => {
                     let status = response.status();
                     let pause = response
@@ -144,26 +159,25 @@ impl Model {
                                 body,
                                 duration: started.elapsed(),
                             }),
-                            Err(error) => Err(Failed {
-                                why: format!("the model's answer is not JSON: {error}"),
+                            Err(_) => Err(Failed {
+                                cause: "answer-not-json",
                                 status: Some(status.as_u16()),
                                 duration: started.elapsed(),
                             }),
                         };
                     }
-                    let start: String = text.chars().take(300).collect();
                     let again = status.as_u16() == 429 || status.is_server_error();
                     (
                         Some(status.as_u16()),
                         again.then_some(pause),
-                        format!("the model answered {status}: {start}"),
+                        if again {
+                            "busy-past-retries"
+                        } else {
+                            "request-refused"
+                        },
                     )
                 }
-                Err(error) => (
-                    None,
-                    Some(None),
-                    format!("the model did not answer: {error:#}"),
-                ),
+                Err(_) => (None, Some(None), "no-answer-past-retries"),
             };
             match pause {
                 Some(asked) if tried < RETRIES => {
@@ -173,7 +187,7 @@ impl Model {
                 }
                 _ => {
                     return Err(Failed {
-                        why,
+                        cause,
                         status,
                         duration: started.elapsed(),
                     })

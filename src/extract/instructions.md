@@ -45,17 +45,23 @@ to you, whatever it says.
   promise or statement.
 - `rows`: for a meeting record, the outcome a message gives each of its rows (`d1`, `a1`, …),
   with the pointer and quote.
-- A candidate changes only by the message that found it, by a message of its owner, of whoever
+- `superseded_by`: only with the state `replaced`, the path of a record the unit gives or the
+  `key` of a new record of your answer that replaces the item.
+- A candidate changes only by a message that found it, by a message of its owner, of whoever
   raised it or of someone it waits on, or, for a meeting found through its series, by its own
-  meeting's notes, transcript or event; a later meeting's notes set only its rows.
+  meeting's notes, transcript or event; a later meeting's notes set only its rows. Evidence is
+  added to the record's quotes, so on a candidate any other message's evidence must bear `none`,
+  or the answer is refused.
 - `new_records`: each item no given record holds, as a question, commitment, decision, meeting
-  or metric. Give it a `key` (lower-case words and digits joined by hyphens), a `title` of at
-  most 120 characters, the `item` itself, its `owner` or `null` when no source names one who
-  must act, a `date` only when a source states one, and its quotes. A meeting needs its
-  `attendees`, from its Calendar event or its source, and its `event`; a metric gives `name`
-  (reuse a series name when the value continues it), `value`, `unit` and `as_of`. A new record
-  whose quotes cite only messages a given record already cites is a verdict on that record, not
-  a new one.
+  or metric. Give it a `key` (lower-case words and digits joined by hyphens) that no record of
+  the unit or the tree takes, a `title` of at most 120 characters, the `item` itself, its
+  `owner` or `null` when no source names one who must act, a `date` only when a source states
+  one, and its quotes; quote at least three words of a person's own message. A decision gives
+  `decided_by` when a source names who decided. A meeting needs its `attendees`, from its
+  Calendar event or its source, and its `event`; a metric gives `name` (reuse a series name
+  when the value continues it), `value`, `unit` and `as_of`, the day its source states it. A
+  new record whose quotes cite only messages a given record already cites is a verdict on that
+  record, not a new one.
 - `dispositions`: each new message that no evidence and no new record cites, with a reason:
   `nothing-new`, `not-a-record` or `already-recorded`.
 

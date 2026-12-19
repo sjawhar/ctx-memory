@@ -5,6 +5,7 @@
 use anyhow::Result;
 use serde_json::json;
 
+use ctx_memory::eligibility::AuthorKind;
 use ctx_memory::extract::config::Config;
 use ctx_memory::extract::tier::{tier, Facts};
 use ctx_memory::unit::Cited;
@@ -33,7 +34,7 @@ fn facts<'a>(
         stream,
         author,
         author_id,
-        author_kind: "person",
+        author_kind: AuthorKind::Person,
         title: None,
     }
 }
@@ -42,7 +43,7 @@ fn facts<'a>(
 fn a_quote_s_tier_comes_from_its_message() -> Result<()> {
     let config = settings(&colleagues())?;
     let agent = Facts {
-        author_kind: "agent",
+        author_kind: AuthorKind::Agent,
         ..facts(
             "github",
             "github:example-org/widgets",

@@ -320,13 +320,17 @@ fn a_call_that_fails_past_its_retries_prints_an_error_line_and_holds_the_thread(
     Ok(())
 }
 
-/// A quote the client's check takes but the server's write check refuses holds the thread with
-/// the server's findings: here a new commitment whose only quote is two short words, which
-/// appear in the reply but which `cite verify` counts as too few to bear out the colleague's
-/// tier. Nothing is written and no entry is made. Control: the same commitment quoting the
-/// whole sentence writes.
+/// A quote the client's checks take but the server's write check refuses holds the thread with
+/// the server's findings, named by kind and path: here a new commitment quoting a reply that
+/// holds a token-shaped credential, which the server keeps out of every record. Nothing is
+/// written, no entry is made, and the held line names the finding's kind and path and nothing
+/// else: no word of the quote and none of the finding's detail. Controls: the same commitment
+/// quoting the reply's other sentence writes, and a build that puts the detail on the held line
+/// fails.
 #[test]
 fn a_quote_the_server_refuses_at_write_holds_the_thread_with_its_findings() -> Result<()> {
+    let token = format!("ghs_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    let leaked = format!("Use the build token {token} for the farm");
     let minted = |quote: &str| {
         json!({
             "records": [{"id": "r1", "evidence": []}],
@@ -340,11 +344,41 @@ fn a_quote_the_server_refuses_at_write_holds_the_thread_with_its_findings() -> R
         })
     };
     for (label, quote, held) in [
-        ("extract-server-refuses", "as planned", true),
+        ("extract-server-refuses", leaked.as_str(), true),
         ("extract-server-takes", ANSWER_QUOTE, false),
     ] {
         let mut world = World::new(label)?;
-        question_thread(&world)?;
+        world.window(
+            W1,
+            &[
+                (
+                    "slack",
+                    slack(
+                        ROOT_Q,
+                        "2026-10-30T10:00:00Z",
+                        "Ana Ortiz",
+                        "U0ANA",
+                        "Could someone confirm the launch date for the widget release?",
+                    ),
+                ),
+                (
+                    "slack",
+                    with(
+                        slack(
+                            REPLY_Q,
+                            "2026-10-30T11:00:00Z",
+                            "Kim Lee",
+                            "U0KIM",
+                            &format!(
+                                "The widget release launches on November 12, as planned. {leaked}."
+                            ),
+                        ),
+                        &json!({ "thread": ROOT_Q }),
+                    ),
+                ),
+            ],
+        )?;
+        world.record(QUESTION, QUESTION_TEXT)?;
         world.start()?;
         world.model.answer(&minted(quote))?;
         let output = world.extract(&["--session", "test-run", ROOT_Q])?;
@@ -362,11 +396,15 @@ fn a_quote_the_server_refuses_at_write_holds_the_thread_with_its_findings() -> R
             .into_iter()
             .find(|line| line.starts_with(&format!("ctx extract: {ROOT_Q} held: ")))
             .context("a held line")?;
-        assert!(
-            line.contains("the server refused the change: ")
-                && line.contains("commitments/confirm-the-launch-plan.md"),
-            "{line}"
+        assert_eq!(
+            line,
+            format!(
+                "ctx extract: {ROOT_Q} held: the server refused the change: credential \
+                 commitments/confirm-the-launch-plan.md"
+            ),
+            "{output:?}"
         );
+        assert!(!output.stdout.contains(&token), "{output:?}");
         assert_eq!(world.entry(ROOT_Q)?, None);
         assert!(!commitment.exists(), "{output:?}");
     }
@@ -781,6 +819,114 @@ fn a_release_passes_a_held_thread_with_a_released_entry() -> Result<()> {
         "{entry}"
     );
     assert_eq!(entry.get("covered_through"), Some(&json!(W1)), "{entry}");
+    Ok(())
+}
+
+/// `ctx extract --version` and `ctx extract release` call no model, so neither needs the model
+/// key: with the key file gone, both answer. A build that reads the key before every command
+/// fails both.
+#[test]
+fn version_and_release_need_no_model_key() -> Result<()> {
+    let mut world = World::new("extract-no-key")?;
+    question_thread(&world)?;
+    world.start()?;
+    std::fs::remove_file(world.root.join("model-key"))?;
+    let version = world.extract(&["--version"])?;
+    assert_eq!(version.exit_code, 0, "{version:?}");
+    assert_eq!(version.stdout.trim().len(), 64, "{version:?}");
+    let released = world.extract(&["release", ROOT_Q, "--reason", "passed by hand"])?;
+    assert_eq!(released.exit_code, 0, "{released:?}");
+    let entry = world.entry(ROOT_Q)?.context("the thread has an entry")?;
+    assert_eq!(entry.get("outcome"), Some(&json!("released")), "{entry}");
+    Ok(())
+}
+
+/// A refusal's `stop_details` reach the log as `runner/lib/sessions.sh` keeps them: its `type`,
+/// and its `category` when that is a name, else `(withheld)`; never its explanation, which may
+/// quote the request. Control: a build that copies the explanation, or any category, puts its
+/// words on the line.
+#[test]
+fn a_refusal_puts_no_explanation_and_no_category_prose_on_any_log_line() -> Result<()> {
+    let explanation = "I will not repeat the launch plan for the widget";
+    for (label, category, logged) in [
+        ("extract-refusal-name", "cyber", "cyber"),
+        (
+            "extract-refusal-prose",
+            "the launch plan request",
+            "(withheld)",
+        ),
+    ] {
+        let mut world = World::new(label)?;
+        question_thread(&world)?;
+        world.start()?;
+        world.model.raw(
+            200,
+            json!({
+                "id": "msg_refused", "type": "message", "role": "assistant",
+                "model": "example-model", "content": [], "stop_reason": "refusal",
+                "stop_sequence": null,
+                "stop_details": {"type": "refusal", "category": category, "explanation": explanation},
+                "usage": {"input_tokens": 1000, "output_tokens": 5}
+            }),
+        )?;
+        let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+        assert_eq!(output.exit_code, 1, "{label}: {output:?}");
+        let lines = message_ends(&output);
+        let [line] = lines.as_slice() else {
+            anyhow::bail!("{label}: one message_end line, not {lines:?}");
+        };
+        assert_eq!(
+            line.pointer("/message/stopDetails/type"),
+            Some(&json!("refusal")),
+            "{label}: {line}"
+        );
+        assert_eq!(
+            line.pointer("/message/stopDetails/category"),
+            Some(&json!(logged)),
+            "{label}: {line}"
+        );
+        for text in [output.stdout.as_str(), output.stderr.as_str()] {
+            assert!(!text.contains(explanation), "{label}: {output:?}");
+            assert!(
+                category == logged || !text.contains(category),
+                "{label}: {output:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A thread held after its answer is refused twice names on its held line why, by each reason's
+/// kind and id, and never the answer's quotes, which are source text the job log keeps out.
+/// Control: a build that writes the reasons whole puts the misquote on the line.
+#[test]
+fn a_held_line_names_reason_kinds_and_ids_but_no_quote() -> Result<()> {
+    let mut world = World::new("extract-held-line")?;
+    question_thread(&world)?;
+    world.start()?;
+    let misquote = "The widget launches on the secret date";
+    let mut answer = answered();
+    if let Some(verdict) = answer
+        .pointer_mut("/records/0")
+        .and_then(Value::as_object_mut)
+    {
+        verdict.insert(
+            "evidence".to_owned(),
+            json!([{"pointer": REPLY_Q, "quote": misquote, "bears": "settles"}]),
+        );
+        verdict.insert("state_quote".to_owned(), json!(misquote));
+    }
+    world.model.answer(&answer)?;
+    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(output.exit_code, 1, "{output:?}");
+    assert_eq!(world.model.calls()?, 2, "{output:?}");
+    let held = extract_lines(&output, ROOT_Q)
+        .into_iter()
+        .find(|line| line.starts_with(&format!("ctx extract: {ROOT_Q} held: ")))
+        .context("a held line")?;
+    assert!(held.contains("quote") && held.contains(REPLY_Q), "{held}");
+    assert!(!output.stdout.contains(misquote), "{output:?}");
+    assert!(!output.stderr.contains(misquote), "{output:?}");
     Ok(())
 }
 

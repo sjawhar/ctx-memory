@@ -8,10 +8,10 @@ use crate::thread::{at_event, notes_time, Titled};
 
 /// What a meeting is read against: its date, the streams whose messages are transcripts, and
 /// the zone a meeting that cites no Calendar event reads a transcript's day in.
-pub(super) struct Meeting<'a> {
-    pub(super) date: NaiveDate,
-    pub(super) transcript_streams: &'a [String],
-    pub(super) zone: chrono_tz::Tz,
+pub(crate) struct Meeting<'a> {
+    pub(crate) date: NaiveDate,
+    pub(crate) transcript_streams: &'a [String],
+    pub(crate) zone: chrono_tz::Tz,
 }
 
 /// Whether `messages`, the titled stored messages of the threads a meeting cites, hold its own
@@ -31,7 +31,7 @@ pub(super) struct Meeting<'a> {
 /// # Errors
 ///
 /// Returns an error when the notes title pattern does not build.
-pub(super) fn holds_own_notes(meeting: &Meeting<'_>, messages: &[&Titled]) -> Result<bool> {
+pub(crate) fn holds_own_notes(meeting: &Meeting<'_>, messages: &[&Titled]) -> Result<bool> {
     let events: Vec<(DateTime<Utc>, DateTime<Utc>)> = messages
         .iter()
         .filter_map(|message| message.event_end.map(|ends| (message.ts, ends)))

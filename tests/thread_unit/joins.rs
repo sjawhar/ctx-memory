@@ -220,11 +220,107 @@ fn join_two_finds_the_records_of_the_items_a_new_message_names() -> Result<()> {
     Ok(())
 }
 
-const EVENT_28: &str = "gcal:primary/stand0series_20261028T173000Z";
-const EVENT_30: &str = "gcal:primary/stand0series_20261030T173000Z";
-const TRANSCRIPTS: &str = "shared-drive:0AEXAMPLETRANSCRIPTS";
+/// Every message that fires join 1 or join 2 is recorded, not only the first: Ana's post and
+/// her later reply in its thread both fire join 1 for the record of her earlier post in the
+/// channel, and both name the issue, so both fire join 2 for the issue's record. Check 5 lets
+/// each message that found a candidate change it, so a build that records only the first
+/// firing message refuses a state change from the later one.
+#[test]
+fn every_message_that_fires_join_one_or_two_is_recorded() -> Result<()> {
+    let f = Fixture::new()?;
+    f.window(
+        "20261021T100000Z-0000",
+        &[(
+            "slack",
+            slack_post(
+                "C0EXAMPLE02",
+                "1793000200.000100",
+                "2026-10-20T10:00:00Z",
+                "Ana",
+                "U0ANA",
+                "An update.",
+            ),
+        )],
+    )?;
+    f.marker("20261021T100000Z-0000")?;
+    f.record(
+        "commitments/due-today.md",
+        &commitment("open", "2026-10-30", "slack:C0EXAMPLE02/1793000200.000100"),
+    )?;
+    f.record(
+        "questions/widgets.md",
+        &format!("---\ntype: question\nstatus: open\nquestion: Is it done?\nsource: {ISSUE}\n---\nAsked.\n"),
+    )?;
+    let first = "slack:C0EXAMPLE02/1793372400.000100";
+    let later = "slack:C0EXAMPLE02/1793376000.000100";
+    f.window(
+        "20261030T170000Z-0000",
+        &[
+            (
+                "slack",
+                slack_post(
+                    "C0EXAMPLE02",
+                    "1793372400.000100",
+                    "2026-10-30T15:00:00Z",
+                    "Ana",
+                    "U0ANA",
+                    "Today: example-org/widgets#7 is next.",
+                ),
+            ),
+            (
+                "slack",
+                with(
+                    slack_post(
+                        "C0EXAMPLE02",
+                        "1793376000.000100",
+                        "2026-10-30T16:00:00Z",
+                        "Ana",
+                        "U0ANA",
+                        "Done: example-org/widgets#7 is fixed.",
+                    ),
+                    &json!({ "thread": first }),
+                ),
+            ),
+        ],
+    )?;
+    let (unit, _) = f.unit(first, &[])?;
+    let found = |path: &str| -> Result<Vec<Value>> {
+        let candidate = array(&unit, "candidates")?
+            .iter()
+            .find(|candidate| candidate.get("path") == Some(&json!(path)))
+            .with_context(|| format!("{path} is no candidate: {unit}"))?;
+        let mut found = candidate
+            .get("found_by")
+            .and_then(Value::as_array)
+            .context("found_by")?
+            .clone();
+        found.sort_by_key(ToString::to_string);
+        Ok(found)
+    };
+    assert_eq!(
+        found("commitments/due-today.md")?,
+        vec![
+            json!({"join": "author", "message": first}),
+            json!({"join": "author", "message": later})
+        ],
+        "{unit}"
+    );
+    assert_eq!(
+        found("questions/widgets.md")?,
+        vec![
+            json!({"join": "reference", "message": first}),
+            json!({"join": "reference", "message": later})
+        ],
+        "{unit}"
+    );
+    Ok(())
+}
 
-fn event(pointer: &str, start: &str, end: &str, title: &str) -> Value {
+pub(super) const EVENT_28: &str = "gcal:primary/stand0series_20261028T173000Z";
+pub(super) const EVENT_30: &str = "gcal:primary/stand0series_20261030T173000Z";
+pub(super) const TRANSCRIPTS: &str = "shared-drive:0AEXAMPLETRANSCRIPTS";
+
+pub(super) fn event(pointer: &str, start: &str, end: &str, title: &str) -> Value {
     with(
         message(
             pointer,
@@ -241,7 +337,7 @@ fn event(pointer: &str, start: &str, end: &str, title: &str) -> Value {
     )
 }
 
-fn notes(id: &str, stream: &str, at: &str, title: &str, text: &str) -> Value {
+pub(super) fn notes(id: &str, stream: &str, at: &str, title: &str, text: &str) -> Value {
     with(
         message(&format!("drive:{id}"), stream, at, "Ada", text),
         &json!({ "label": "drive", "title": title }),
@@ -255,7 +351,7 @@ const NOTES_TEXT: &str =
 /// A recurring standup: the 28th's record holds three decisions with no outcome, the 27th's
 /// rows all carry outcomes, the 25 September record is past 30 days, and the 30th has its own
 /// record, which names its event. Its events are stored, the 30th's after the marker.
-fn standup(f: &Fixture) -> Result<()> {
+pub(super) fn standup(f: &Fixture) -> Result<()> {
     f.window(
         "20261028T180000Z-0000",
         &[

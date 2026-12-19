@@ -842,7 +842,7 @@ fn fragments(normalised: &str) -> impl Iterator<Item = &str> {
 /// Whether every fragment of `quote` is long enough that its match is evidence: at least
 /// [`FRAGMENT_WORDS`] words, or [`FRAGMENT_CHARACTERS`] letters and digits. A word is a run
 /// between spaces that holds a letter or a digit.
-pub(super) fn long_enough(quote: &str) -> bool {
+pub(crate) fn long_enough(quote: &str) -> bool {
     let quote = normalise_quote_text(quote);
     let long = fragments(&quote).all(|fragment| {
         let words = fragment

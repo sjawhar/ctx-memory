@@ -42,7 +42,7 @@
 
 mod edit;
 mod judge;
-mod meeting;
+pub(crate) mod meeting;
 
 use std::collections::BTreeMap;
 use std::io::Write;
