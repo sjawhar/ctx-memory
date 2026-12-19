@@ -75,53 +75,52 @@ pub(super) fn holds_own_notes(meeting: &Meeting<'_>, messages: &[&Titled]) -> Re
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Result;
     use chrono::{DateTime, NaiveDate, Utc};
 
     use super::{holds_own_notes, Meeting};
     use crate::thread::Titled;
 
-    fn at(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text)
-            .map(|time| time.to_utc())
-            .unwrap_or_default()
+    fn at(text: &str) -> Result<DateTime<Utc>> {
+        Ok(DateTime::parse_from_rfc3339(text)?.to_utc())
     }
 
-    fn message(title: &str, stream: &str, ts: &str, start: Option<&str>) -> Titled {
-        Titled {
+    fn message(title: &str, stream: &str, ts: &str, start: Option<&str>) -> Result<Titled> {
+        Ok(Titled {
             pointer: format!("echo:{title}"),
-            ts: at(ts),
+            ts: at(ts)?,
             stream: stream.to_owned(),
             title: title.to_owned(),
-            recording_start: start.map(at),
+            recording_start: start.map(at).transpose()?,
             event_end: None,
-        }
+        })
     }
 
     /// The evening call of 2026-11-17 in the Pacific zone, 00:30 to 01:30 UTC on 2026-11-18.
-    fn event() -> Titled {
-        Titled {
-            event_end: Some(at("2026-11-18T01:30:00Z")),
-            ..message("Evening review", "primary", "2026-11-18T00:30:00Z", None)
-        }
+    fn event() -> Result<Titled> {
+        Ok(Titled {
+            event_end: Some(at("2026-11-18T01:30:00Z")?),
+            ..message("Evening review", "primary", "2026-11-18T00:30:00Z", None)?
+        })
     }
 
-    fn meeting<'a>(date: &str, streams: &'a [String], zone: chrono_tz::Tz) -> Meeting<'a> {
-        Meeting {
-            date: NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap_or_default(),
+    fn meeting<'a>(date: &str, streams: &'a [String], zone: chrono_tz::Tz) -> Result<Meeting<'a>> {
+        Ok(Meeting {
+            date: NaiveDate::parse_from_str(date, "%Y-%m-%d")?,
             transcript_streams: streams,
             zone,
-        }
+        })
     }
 
     /// With an event, a transcript is the meeting's own when recorded inside the event or within
     /// an hour of its start, and notes when their title's time is: 30 minutes before counts, 90
-    /// does not, and notes on the meeting's own date but hours before the event do not.
+    /// does not, and notes on the meeting's own date but hours before the event do not. Notes
+    /// whose zone gives no time count on the day written.
     #[test]
-    fn with_an_event_its_own_are_those_at_it() -> anyhow::Result<()> {
+    fn with_an_event_its_own_are_those_at_it() -> Result<()> {
         let streams = ["transcripts".to_owned()];
-        let meeting = meeting("2026-11-17", &streams, chrono_tz::Tz::UTC);
-        let event = event();
-        let transcript = |start: &str| message("A transcript", "transcripts", start, Some(start));
+        let meeting = meeting("2026-11-17", &streams, chrono_tz::Tz::UTC)?;
+        let event = event()?;
         for (start, own) in [
             ("2026-11-18T00:32:00Z", true),
             ("2026-11-18T00:00:00Z", true),
@@ -129,13 +128,13 @@ mod tests {
             ("2026-11-17T23:00:00Z", false),
             ("2026-11-18T02:31:00Z", false),
         ] {
+            let transcript = message("A transcript", "transcripts", start, Some(start))?;
             assert_eq!(
-                holds_own_notes(&meeting, &[&event, &transcript(start)])?,
+                holds_own_notes(&meeting, &[&event, &transcript])?,
                 own,
                 "{start}"
             );
         }
-        let notes = |title: &str| message(title, "docs", "2026-11-18T03:00:00Z", None);
         for (title, own) in [
             (
                 "Evening review - 2026/11/17 16:40 PST - Notes by Gemini",
@@ -150,8 +149,9 @@ mod tests {
                 true,
             ),
         ] {
+            let notes = message(title, "docs", "2026-11-18T03:00:00Z", None)?;
             assert_eq!(
-                holds_own_notes(&meeting, &[&event, &notes(title)])?,
+                holds_own_notes(&meeting, &[&event, &notes])?,
                 own,
                 "{title}"
             );
@@ -163,20 +163,20 @@ mod tests {
     /// transcript on its start's day in the tree's zone or in UTC; a zone that gives no time
     /// keeps the written day only.
     #[test]
-    fn with_no_event_either_day_counts() -> anyhow::Result<()> {
+    fn with_no_event_either_day_counts() -> Result<()> {
         let streams = ["transcripts".to_owned()];
         let notes = message(
             "Weekly sync - 2026/11/18 17:55 PST - Notes by Gemini",
             "docs",
             "2026-11-19T02:30:00Z",
             None,
-        );
+        )?;
         for (date, own) in [
             ("2026-11-18", true),
             ("2026-11-19", true),
             ("2026-11-20", false),
         ] {
-            let meeting = meeting(date, &streams, chrono_tz::Tz::UTC);
+            let meeting = meeting(date, &streams, chrono_tz::Tz::UTC)?;
             assert_eq!(holds_own_notes(&meeting, &[&notes])?, own, "{date}");
         }
         let unknown_zone = message(
@@ -184,9 +184,9 @@ mod tests {
             "docs",
             "2026-11-19T02:30:00Z",
             None,
-        );
+        )?;
         for (date, own) in [("2026-11-18", true), ("2026-11-19", false)] {
-            let meeting = meeting(date, &streams, chrono_tz::Tz::UTC);
+            let meeting = meeting(date, &streams, chrono_tz::Tz::UTC)?;
             assert_eq!(holds_own_notes(&meeting, &[&unknown_zone])?, own, "{date}");
         }
         let transcript = message(
@@ -194,14 +194,14 @@ mod tests {
             "transcripts",
             "2026-11-18T02:10:00Z",
             Some("2026-11-18T00:32:00Z"),
-        );
+        )?;
         for (date, zone, own) in [
             ("2026-11-17", chrono_tz::America::Los_Angeles, true),
             ("2026-11-18", chrono_tz::America::Los_Angeles, true),
             ("2026-11-17", chrono_tz::Tz::UTC, false),
             ("2026-11-16", chrono_tz::America::Los_Angeles, false),
         ] {
-            let meeting = meeting(date, &streams, zone);
+            let meeting = meeting(date, &streams, zone)?;
             assert_eq!(
                 holds_own_notes(&meeting, &[&transcript])?,
                 own,
@@ -213,8 +213,8 @@ mod tests {
             "docs",
             "2026-11-17T18:00:00Z",
             Some("2026-11-17T18:00:00Z"),
-        );
-        let meeting = meeting("2026-11-17", &streams, chrono_tz::Tz::UTC);
+        )?;
+        let meeting = meeting("2026-11-17", &streams, chrono_tz::Tz::UTC)?;
         assert!(!holds_own_notes(&meeting, &[&elsewhere])?);
         Ok(())
     }
