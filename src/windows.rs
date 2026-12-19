@@ -3,7 +3,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead as _, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 
@@ -17,11 +17,101 @@ static NEXT_WINDOW_SUFFIX: AtomicU16 = AtomicU16::new(0);
 
 #[cfg(test)]
 thread_local! {
-    /// How many times this thread read a window's records, so a test can count the reads of
-    /// what it calls; each test runs on a thread of its own.
-    pub(crate) static RECORDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many required-file checks a listing made on this thread.
     pub(crate) static COMPLETION_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What tests read of every read of a window's records or manifest, on any thread: how many
+/// reads of each file began in a share and in each window, and the most that were under way
+/// at one time. A test can also make the reads of one window slow, as a read over a network
+/// file system is. Each share is a directory of its own test, so tests that run at the same
+/// time do not see each other's reads.
+#[cfg(test)]
+pub(crate) mod read_probe {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::time::Duration;
+
+    /// The file of a window that [`records`](super::Window::records) reads.
+    pub(crate) const RECORDS: &str = "records.jsonl";
+    /// The file of a window that [`manifest`](super::Window::manifest) reads.
+    pub(crate) const MANIFEST: &str = "manifest.json";
+
+    /// The reads of one file of the windows in one windows directory.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct Reads {
+        /// Reads that began.
+        pub(crate) begun: usize,
+        /// Reads under way now.
+        under_way: usize,
+        /// The most reads that were under way at one time.
+        pub(crate) most_at_once: usize,
+    }
+
+    /// By windows directory and file.
+    static SHARES: Mutex<BTreeMap<(PathBuf, &str), Reads>> = Mutex::new(BTreeMap::new());
+    /// Reads begun, by window directory and file.
+    static WINDOWS: Mutex<BTreeMap<(PathBuf, &str), usize>> = Mutex::new(BTreeMap::new());
+    static DELAYS: Mutex<BTreeMap<PathBuf, Duration>> = Mutex::new(BTreeMap::new());
+
+    fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes each read of the records or the manifest of the window at `dir` take `delay`
+    /// longer.
+    pub(crate) fn slow_down(dir: &Path, delay: Duration) {
+        locked(&DELAYS).insert(dir.to_path_buf(), delay);
+    }
+
+    /// The reads of `file` made so far in the windows directory `windows`.
+    pub(crate) fn reads(windows: &Path, file: &'static str) -> Reads {
+        locked(&SHARES)
+            .get(&(windows.to_path_buf(), file))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// How many reads of `file` of the window at `dir` began so far.
+    pub(crate) fn reads_of(dir: &Path, file: &'static str) -> usize {
+        locked(&WINDOWS)
+            .get(&(dir.to_path_buf(), file))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// One read of a window's file, under way until it is dropped.
+    pub(crate) struct Reading(PathBuf, &'static str);
+
+    impl Reading {
+        pub(crate) fn begin(dir: &Path, file: &'static str) -> Self {
+            let windows = dir.parent().map(Path::to_path_buf).unwrap_or_default();
+            {
+                let mut shares = locked(&SHARES);
+                let share = shares.entry((windows.clone(), file)).or_default();
+                share.begun += 1;
+                share.under_way += 1;
+                share.most_at_once = share.most_at_once.max(share.under_way);
+            }
+            *locked(&WINDOWS)
+                .entry((dir.to_path_buf(), file))
+                .or_default() += 1;
+            let delay = locked(&DELAYS).get(dir).copied();
+            if let Some(delay) = delay {
+                std::thread::sleep(delay);
+            }
+            Self(windows, file)
+        }
+    }
+
+    impl Drop for Reading {
+        fn drop(&mut self) {
+            if let Some(share) = locked(&SHARES).get_mut(&(self.0.clone(), self.1)) {
+                share.under_way = share.under_way.saturating_sub(1);
+            }
+        }
+    }
 }
 
 /// A collision-resistant identifier for one bounded fetch window.
@@ -104,6 +194,8 @@ impl Window {
     ///
     /// Returns an error when the manifest cannot be read, decoded, or uses another format version.
     pub fn manifest(&self) -> Result<Manifest> {
+        #[cfg(test)]
+        let _reading = read_probe::Reading::begin(&self.dir, read_probe::MANIFEST);
         let path = self.dir.join("manifest.json");
         let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
         let manifest: Manifest = serde_json::from_slice(&bytes)
@@ -125,18 +217,24 @@ impl Window {
     /// Returns an error when the JSONL file cannot be read or one line is invalid.
     pub fn records(&self) -> Result<Vec<SourcedRecord>> {
         #[cfg(test)]
-        RECORDS_READ.with(|read| read.set(read.get() + 1));
+        let _reading = read_probe::Reading::begin(&self.dir, read_probe::RECORDS);
         let path = self.dir.join("records.jsonl");
         let file = fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-        let mut records = Vec::new();
-        for (number, line) in BufReader::new(file).lines().enumerate() {
-            let line =
-                line.with_context(|| format!("reading {} line {}", path.display(), number + 1))?;
-            let record = serde_json::from_str(&line)
-                .with_context(|| format!("decoding {} line {}", path.display(), number + 1))?;
-            records.push(record);
-        }
-        Ok(records)
+        parse_records(BufReader::new(file), &path)
+    }
+
+    /// Reads this window's records file whole, without parsing it: what a rebuild holds of a
+    /// window it reads ahead, at the file's own size. [`Window::records_grouped_from`] parses
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read.
+    pub(crate) fn records_file(&self) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        let _reading = read_probe::Reading::begin(&self.dir, read_probe::RECORDS);
+        let path = self.dir.join("records.jsonl");
+        fs::read(&path).with_context(|| format!("reading {}", path.display()))
     }
 
     /// Loads this window's records grouped by the source that emitted them, each source's in
@@ -149,14 +247,30 @@ impl Window {
     /// Returns an error when the manifest or the records cannot be read.
     pub fn records_by_source(&self) -> Result<(DateTime<Utc>, RecordsBySource)> {
         let fetched_at = self.manifest()?.generated_at;
-        let mut by_source = RecordsBySource::new();
-        for sourced in self.records()? {
-            by_source
-                .entry(sourced.source)
-                .or_default()
-                .push(sourced.record);
-        }
-        Ok((fetched_at, by_source))
+        Ok((fetched_at, by_source(self.records()?)))
+    }
+
+    /// Parses `bytes`, this window's records file as [`Window::records_file`] read it, into
+    /// its records grouped by source, as [`Window::records_by_source`] groups them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when one line is invalid, naming the file and the line.
+    pub(crate) fn records_grouped_from(&self, bytes: &[u8]) -> Result<RecordsBySource> {
+        let path = self.dir.join("records.jsonl");
+        Ok(by_source(parse_records(bytes, &path)?))
+    }
+
+    /// The size in bytes of this window's records file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be inspected.
+    pub(crate) fn records_bytes(&self) -> Result<u64> {
+        let path = self.dir.join("records.jsonl");
+        Ok(fs::metadata(&path)
+            .with_context(|| format!("inspecting {}", path.display()))?
+            .len())
     }
 
     /// Loads the optional open-item snapshot written by the delta engine.
@@ -339,6 +453,32 @@ pub fn previous(windows: &Path, before: &WindowId) -> Result<Option<Window>> {
     Ok(None)
 }
 
+/// Parses the lines of a records file at `path`, one record each, naming the file and the line
+/// in each error.
+fn parse_records(reader: impl std::io::BufRead, path: &Path) -> Result<Vec<SourcedRecord>> {
+    let mut records = Vec::new();
+    for (number, line) in reader.lines().enumerate() {
+        let line =
+            line.with_context(|| format!("reading {} line {}", path.display(), number + 1))?;
+        let record = serde_json::from_str(&line)
+            .with_context(|| format!("decoding {} line {}", path.display(), number + 1))?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+/// Groups `records` by the source that emitted them, each source's in the order given.
+fn by_source(records: Vec<SourcedRecord>) -> RecordsBySource {
+    let mut grouped = RecordsBySource::new();
+    for sourced in records {
+        grouped
+            .entry(sourced.source)
+            .or_default()
+            .push(sourced.record);
+    }
+    grouped
+}
+
 /// Returns the completed windows after `marker`, oldest first.
 ///
 /// A tree with no window directory yet has nothing pending, which is not an error.
@@ -457,6 +597,18 @@ pub(crate) fn window_ids(windows: &Path) -> Result<Vec<WindowId>> {
     }
     ids.sort();
     Ok(ids)
+}
+
+/// Every window the directory names, sorted, complete or not; names only, with no file checked,
+/// so a caller can check each window's files on threads of its own.
+pub(crate) fn listed(windows: &Path) -> Result<Vec<Window>> {
+    Ok(window_ids(windows)?
+        .into_iter()
+        .map(|id| Window {
+            dir: windows.join(id.as_str()),
+            id,
+        })
+        .collect())
 }
 
 /// Whether a window holds the three files that mark it complete.

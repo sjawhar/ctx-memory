@@ -1308,12 +1308,16 @@ mod tests {
         index.keep(&dirs.data, || Ok(()))?;
         let mut index = FetchIndex::open(&dirs.data, &dirs.fresh_state("next-run"))?;
         assert!(matches!(index.opened(), Opened::Kept { .. }));
-        let before = crate::windows::RECORDS_READ.with(std::cell::Cell::get);
+        let records_read = || {
+            crate::windows::read_probe::reads(
+                &dirs.data.windows(),
+                crate::windows::read_probe::RECORDS,
+            )
+            .begun
+        };
+        let before = records_read();
         assert_eq!(index.catch_up(&dirs.data)?, 0);
-        assert_eq!(
-            crate::windows::RECORDS_READ.with(std::cell::Cell::get) - before,
-            0
-        );
+        assert_eq!(records_read() - before, 0);
 
         window(
             &dirs.data,
@@ -1321,18 +1325,12 @@ mod tests {
             13,
             &[record("slack:C0EXAMPLE01/2", "B")],
         )?;
-        let before = crate::windows::RECORDS_READ.with(std::cell::Cell::get);
+        let before = records_read();
         assert_eq!(index.catch_up(&dirs.data)?, 1);
-        assert_eq!(
-            crate::windows::RECORDS_READ.with(std::cell::Cell::get) - before,
-            1
-        );
-        let before = crate::windows::RECORDS_READ.with(std::cell::Cell::get);
+        assert_eq!(records_read() - before, 1);
+        let before = records_read();
         assert_eq!(index.catch_up(&dirs.data)?, 0);
-        assert_eq!(
-            crate::windows::RECORDS_READ.with(std::cell::Cell::get) - before,
-            0
-        );
+        assert_eq!(records_read() - before, 0);
         assert!(unchanged(&index, "slack:C0EXAMPLE01/2", "B")?);
         Ok(())
     }

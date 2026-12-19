@@ -28,6 +28,7 @@ pub mod plugin;
 pub mod pointer;
 pub mod proc;
 pub mod protocol;
+mod read_ahead;
 pub mod record;
 pub mod records_schema;
 pub mod redact;
