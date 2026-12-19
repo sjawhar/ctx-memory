@@ -73,7 +73,9 @@ const SAMPLE_VALUES: &[&str] = &[
 ///   argument, and with each two of them, with what the allowlist check answers for it: `runs`,
 ///   or `refused` and the [`cli::Command::remote`] class of clap's parse. A probe for which no
 ///   argv of up to two added arguments parses says `no argv parses`, which is how a conflict
-///   between two arguments, a global one among them, shows.
+///   between two arguments, a global one among them, shows. It shows too where the two run
+///   together but no one value of the probe's set fits both, since every argument of a probe is
+///   given the same value: `open --kind` takes only `meeting`, and `--linked` only `FIELD=VALUE`.
 /// - `values`: which of a fixed set of sample values each argument that takes one accepts, a
 ///   global one in each command, so a new value parser shows where it takes another set of them.
 fn remote_grammar() -> String {

@@ -93,14 +93,15 @@ pub struct OpenItemView {
     pub meeting: Option<MeetingView>,
 }
 
-/// What `ctx open --kind meeting` names of each meeting beside what every item carries, for a
-/// pass that marks a meeting whose date passed: its `date`, and the `source` it came from, such
-/// as a calendar event's pointer, which for an instance of a series names the series and the
-/// instance. Each is `null` in JSON when the record has none.
+/// What `ctx open --kind meeting` names of each meeting beside what every item carries: its
+/// `date`, `null` in JSON when it has none, and in `sources` every pointer its frontmatter cites,
+/// its top-level `source` and then the `source` of each of its `quotes`, each once. A meeting
+/// still `open` or `scheduled` may cite its notes or its transcript among them; `--threads` adds
+/// every thread the record cites anywhere in its text.
 #[derive(Debug, Serialize)]
 pub struct MeetingView {
     pub date: Option<NaiveDate>,
-    pub source: Option<String>,
+    pub sources: Vec<String>,
 }
 
 /// Returns the currently open items using today's UTC date.
@@ -197,7 +198,10 @@ pub fn open_items_with_filters(
         }
         items.push(open_item(document, filter.kind, today));
     }
-    sort_items(&mut items);
+    match filter.kind {
+        None => sort_items(&mut items),
+        Some(OpenKind::Meeting) => sort_meetings(&mut items),
+    }
     Ok(items)
 }
 
@@ -244,9 +248,26 @@ fn open_item(document: &Doc, kind: Option<OpenKind>, today: NaiveDate) -> OpenIt
         threads: None,
         meeting: kind.map(|OpenKind::Meeting| MeetingView {
             date: document.front.date,
-            source: document.front.extra_str("source").map(str::to_owned),
+            sources: cited_sources(document),
         }),
     }
+}
+
+/// The pointers a record's frontmatter cites: its top-level `source`, then the `source` of each
+/// of its `quotes`, each once, in that order.
+fn cited_sources(document: &Doc) -> Vec<String> {
+    let front = &document.front;
+    let quoted = front
+        .quotes
+        .iter()
+        .filter_map(|entry| entry.source.as_deref());
+    let mut sources: Vec<String> = Vec::new();
+    for source in front.extra_str("source").into_iter().chain(quoted) {
+        if !sources.iter().any(|known| known == source) {
+            sources.push(source.to_owned());
+        }
+    }
+    sources
 }
 
 /// How many days past its deadline an item is on `today`; none on the deadline itself.
@@ -265,6 +286,15 @@ fn sort_items(items: &mut [OpenItemView]) {
             item.deadline.is_none(),
             item.deadline,
         )
+    });
+}
+
+/// Orders meetings by date, oldest first, and an undated one last; meetings of one date keep the
+/// tree's order.
+fn sort_meetings(items: &mut [OpenItemView]) {
+    items.sort_by_key(|item| {
+        let date = item.meeting.as_ref().and_then(|meeting| meeting.date);
+        (date.is_none(), date)
     });
 }
 
@@ -459,11 +489,7 @@ pub fn print(items: &[OpenItemView], out: &mut dyn Write) -> std::io::Result<()>
         )?;
         writeln!(out, "     {}", printable(&item.title))?;
         writeln!(out, "     {}", printable(&item.path).dimmed())?;
-        if let Some(source) = item
-            .meeting
-            .as_ref()
-            .and_then(|meeting| meeting.source.as_deref())
-        {
+        for source in item.meeting.iter().flat_map(|meeting| &meeting.sources) {
             writeln!(out, "     source {}", printable(source))?;
         }
         for (label, values) in [

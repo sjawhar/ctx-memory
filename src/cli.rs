@@ -118,8 +118,10 @@ pub enum Command {
     /// still open or scheduled.
     Open {
         /// List this kind of record in place of the open items: `meeting` lists the meetings
-        /// whose status is `open` or `scheduled`, whatever their date, each with its `date` and
-        /// its `source`. The other filters apply to them as to any item.
+        /// whose status is `open` or `scheduled`, whatever their date, by date, each with its
+        /// `date` and, in `sources`, its top-level `source` and the `source` of each of its
+        /// `quotes`. The other filters apply to them as to any item: `--overdue` still keeps the
+        /// items past their `revisit_by` or `due`, not the meetings whose date passed.
         #[arg(long, value_enum)]
         kind: Option<OpenKind>,
         #[arg(
