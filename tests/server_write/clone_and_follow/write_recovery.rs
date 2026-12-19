@@ -343,6 +343,11 @@ fn a_stranded_commit_in_a_clone_ctx_made_is_never_published() -> Result<()> {
 /// A copy that writes nothing still serves its tree, so the follow loop puts a clone `ctx`
 /// made back the way the remote has it rather than wait for the next write. The commit is
 /// stranded while the loop runs (`strand_a_commit`).
+///
+/// The clone counts as healed only once a probe found the tree free after HEAD was back at the
+/// remote's: `/healthz` does not wait for the tree lock, and a pass that moved HEAD may not have
+/// run its `git clean` yet. A reset that read the index before the stranding was whole leaves
+/// the record untracked, and only that `clean` removes it.
 #[test]
 fn the_follow_loop_throws_away_a_stranded_commit() -> Result<()> {
     let (seed, bare, clone) = clone_ctx_makes("follow-stranded")?;
@@ -357,7 +362,8 @@ fn the_follow_loop_throws_away_a_stranded_commit() -> Result<()> {
     let healed = within(60, || {
         let head = git(&clone, &["rev-parse", "HEAD"])?;
         let health = server.get(server.tailnet_address()?, "/healthz", &[])?;
-        Ok((head == remote_head && health.status == 200).then_some(()))
+        let idle = health.body.get("busy") == Some(&json!(false));
+        Ok((head == remote_head && health.status == 200 && idle).then_some(()))
     });
     drop(server);
     let left = clone.join("decisions/stranded.md").exists();
