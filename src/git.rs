@@ -31,6 +31,11 @@ pub const REMOTE_ENV: &str = "CTX_MEMORY_REMOTE";
 /// [`REMOTE_ENV`]. It holds the remote's URL. git never commits or shows it.
 const CLONE_MARK: &str = "ctx-memory-clone";
 
+/// The file, in a clone's git directory, `ctx serve` holds an exclusive lock on while it runs,
+/// so that a second copy on the same clone refuses to start ([`Repo::hold_as_the_server`]).
+/// Its name ends in no `.lock`, so no lock sweep sees it, and git does not know it.
+const SERVE_MARK: &str = "ctx-memory-serve";
+
 /// How long one call to the remote — a fetch or a push — may take before git is asked to stop.
 ///
 /// The write lease lets another copy take over 30 seconds after the last check this copy
@@ -551,8 +556,11 @@ impl Repo {
     ///   fails until something clears it.
     /// - A clone `ctx` made that holds a lock file git left ([`Repo::stale_locks`]): every git
     ///   call that takes that lock fails. Every git `ctx` runs in the clone runs under the tree
-    ///   lock, as this check does, so no `ctx` git holds it now. In a tree somebody keeps it may
-    ///   be their own running git's.
+    ///   lock, as this check does, and automatic maintenance runs inside those calls rather
+    ///   than detaching from them ([`Repo::command`]), so no git of `ctx`'s holds a lock while
+    ///   this check reads. One a person's own git holds, or a killed copy's, reads as wedged
+    ///   until it ends: the next start keeps it while it is young ([`Repo::remove_stale_locks`]).
+    ///   In a tree somebody keeps, a lock is never read at all.
     /// - A clone `ctx` made that holds a commit the remote does not have. Outside a write that
     ///   commit is one whose caller was told the write failed, and the next push would publish
     ///   it. A tree somebody keeps may be ahead of the remote: those commits are theirs to push.
@@ -647,22 +655,89 @@ impl Repo {
         Ok(locks)
     }
 
-    /// Removes the lock files ([`Repo::stale_locks`]) from a clone `ctx` made, and returns
-    /// them. Only safe where no other git can be running in the clone, as at the server's
-    /// start. A tree somebody keeps is never touched: a lock there may be their own git's.
+    /// Takes the lock that makes this copy the only `ctx serve` in the clone, and holds it as
+    /// long as the returned file is open: for the server's whole life.
+    ///
+    /// A second copy on the same clone would remove the first copy's lock files and reset its
+    /// tree under a write it has in flight. On Cloud Run each copy has a filesystem of its
+    /// own, so this is for a clone that persists: a dev box, or a container somebody runs
+    /// twice.
+    ///
+    /// The lock file sits in the git directory, beside the clone's mark, and its name ends in
+    /// no `.lock`, so no lock sweep ([`Repo::stale_locks`]) ever sees it. git does not know it.
     ///
     /// # Errors
     ///
-    /// Returns an error when the git directory cannot be listed or a lock cannot be removed.
+    /// Returns an error when another copy holds it, or when the file cannot be opened or
+    /// locked.
+    pub fn hold_as_the_server(&self) -> Result<std::fs::File> {
+        let git_dir = self
+            .git_dir
+            .get()
+            .ok_or_else(|| anyhow!("{} has no git directory", self.root.display()))?;
+        let path = git_dir.join(SERVE_MARK);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(file),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => bail!(
+                "another ctx serve is running on {}: two copies on one clone would reset it \
+                 under each other's writes",
+                self.root.display()
+            ),
+            Err(error) => Err(error).with_context(|| format!("locking {}", path.display())),
+        }
+    }
+
+    /// How old a lock file must be before a start removes it.
+    ///
+    /// A git that is running holds a lock for well under a second: the longest `ctx` runs is a
+    /// push, bounded at [`NETWORK_TIMEOUT`], and it holds no ref lock while it talks to the
+    /// remote. A killed server's git is no longer killed with it, since each git runs in a
+    /// process group of its own ([`Repo::command`]), so a quick restart can meet one that is
+    /// still running. A lock older than this is one no live git is waiting on.
+    const LOCK_IS_STALE_AFTER: Duration = Duration::from_secs(600);
+
+    /// Removes the lock files of a clone `ctx` made that are older than
+    /// [`Repo::LOCK_IS_STALE_AFTER`] ([`Repo::stale_locks`]), and returns them.
+    ///
+    /// Only for a command that owns the clone, `ctx serve` or `ctx fetch` as it starts. Even
+    /// then a git of someone else's may be running in it — a person's on a dev box, or one of a
+    /// copy that was killed — so a lock young enough to be theirs is left, and the git that
+    /// holds it keeps it. A tree somebody keeps is never touched at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the git directory cannot be listed, a lock's age cannot be read,
+    /// or a lock cannot be removed.
     pub fn remove_stale_locks(&self) -> Result<Vec<PathBuf>> {
         if !self.cloned_by_ctx() {
             return Ok(Vec::new());
         }
-        let locks = self.stale_locks()?;
-        for lock in &locks {
-            std::fs::remove_file(lock).with_context(|| format!("removing {}", lock.display()))?;
+        let mut removed = Vec::new();
+        for lock in self.stale_locks()? {
+            let age = std::fs::metadata(&lock)
+                .and_then(|metadata| metadata.modified())
+                .with_context(|| format!("reading the age of {}", lock.display()))?
+                .elapsed()
+                .unwrap_or_default();
+            if age < Self::LOCK_IS_STALE_AFTER {
+                continue;
+            }
+            match std::fs::remove_file(&lock) {
+                // A git of its own may have ended and removed it since the listing.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("removing {}", lock.display()))
+                }
+                Ok(()) => removed.push(lock),
+            }
         }
-        Ok(locks)
+        Ok(removed)
     }
 
     /// Which of `paths` hold other bytes at commit `to` than at commit `from`, a file added or
@@ -1036,11 +1111,20 @@ impl Repo {
     /// ([`crate::proc`]). A Ctrl-C to a `ctx serve` running in a terminal reaches the server's
     /// process group; in it, a fast-forward or a checkout could stop part way and leave the tree
     /// half written. Out of it, git finishes, and the server's graceful stop waits for it.
+    ///
+    /// Automatic maintenance runs in the foreground, not detached. Detached, it goes on after
+    /// `ctx`'s own git has returned and the tree lock is free, holding `packed-refs.lock` and
+    /// ref locks: git 2.47 packs refs and expires reflogs inside the detached process, so the
+    /// next git call `ctx` makes can fail on those locks, and a health check in that window
+    /// reads the clone as wedged. In the foreground it finishes inside this call, under the
+    /// tree lock. git 2.56 does that work before it detaches, so there it costs nothing.
     fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new("git");
         command
             .arg("-C")
             .arg(&self.root)
+            .args(["-c", "maintenance.autoDetach=false"])
+            .args(["-c", "gc.autoDetach=false"])
             .args(arguments)
             .env("GIT_LITERAL_PATHSPECS", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -1067,19 +1151,27 @@ pub enum Push {
     RemoteFailed(String),
 }
 
-/// Clones `CTX_MEMORY_REMOTE` into `root` when that path holds no tree yet, and brings it up
-/// to the remote when it does.
+/// Clones `CTX_MEMORY_REMOTE` into `root` when that path holds no tree yet, and, for the
+/// command that owns the clone, brings an existing one up to the remote.
 ///
 /// The server and the fetch job start from an empty container filesystem, so both call this
 /// before they load a tree. With no `CTX_MEMORY_REMOTE` set, a local tree is left alone.
 ///
-/// A clone this function made is marked as `ctx`'s own, and brought up to date by being put
-/// back the way the remote has it: whatever a stopped copy left in it is nobody's work, and a
-/// pull would refuse to run over it. That includes the lock file of a git the copy was killed
-/// in, which would fail the reset: the server and the fetch job call this as they start, each
-/// in a container of its own, so no other git can be running in the clone, and the lock files
-/// go first ([`Repo::remove_stale_locks`]), one line on standard error each. Any other tree is
-/// somebody's, and is only fast-forwarded.
+/// `owns_clone` says whether the caller is one of those two, each starting alone in a
+/// container of its own, so that nothing else is running in the clone. Only such a caller
+/// touches a clone that is already there:
+///
+/// - A clone `ctx` made is put back the way the remote has it. Whatever a stopped copy left in
+///   it is nobody's work, and a pull would refuse to run over it. That includes the lock file
+///   of a git the copy was killed in, which would fail the reset, so the lock files go first
+///   ([`Repo::remove_stale_locks`]), one line on standard error each.
+/// - Any other tree is somebody's, and is only fast-forwarded.
+///
+/// Every other command may run beside a server or a fetch job — `docker exec <server> ctx
+/// search` does, since the container carries both variables — so it leaves an existing clone
+/// exactly as it stands: a lock there may be a running git's, and a reset would throw away a
+/// write in flight. It reads the tree as the owner last left it. It still clones into an empty
+/// directory, which has nothing to lose.
 ///
 /// The graph repository is private, so the clone and the pull carry a read credential
 /// ([`credential_for`]): the token of the remote's owner from the token secret
@@ -1092,7 +1184,7 @@ pub enum Push {
 /// Returns an error when the clone fails, when `root` holds files that are not a clone of the
 /// remote, when the token secret cannot be read or holds no token for the remote's owner, or
 /// when the `github_app` credential is named but cannot be read or parsed.
-pub fn clone_when_empty(root: &Path) -> Result<()> {
+pub fn clone_when_empty(root: &Path, owns_clone: bool) -> Result<()> {
     let Some(remote) = std::env::var_os(REMOTE_ENV) else {
         return Ok(());
     };
@@ -1102,6 +1194,9 @@ pub fn clone_when_empty(root: &Path) -> Result<()> {
         .to_owned();
     let credentials = credentials::Config::new();
     if root.join(".git").exists() {
+        if !owns_clone {
+            return Ok(());
+        }
         let repo = Repo::open_with_credential(root, &credentials, Access::Read)?;
         if repo.cloned_by_ctx() {
             for lock in repo.remove_stale_locks()? {
