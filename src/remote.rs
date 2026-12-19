@@ -418,6 +418,50 @@ impl Client {
         )
     }
 
+    /// Sends one change stamped with the thread whose extraction made it, so the server writes
+    /// the thread's ledger entry; a change with no puts writes only the entry. Every put names
+    /// its expected hash, so the change is sent again after a timeout as any guarded write is.
+    /// It is sent only to a server that takes the stamp ([`protocol::LEDGER_SINCE`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the server is older than the stamp, cannot be reached, or refuses
+    /// the change for a reason other than a check finding or a stale record, such as a stamp
+    /// the store contradicts.
+    pub fn stamped_change(
+        &self,
+        puts: Vec<RecordFile>,
+        session: &str,
+        stamp: protocol::ThreadStamp,
+    ) -> Result<Stamped> {
+        if let Some(server) = self.too_old_for(protocol::LEDGER_SINCE)? {
+            bail!(
+                "server too old for the thread ledger: it speaks protocol {server}, a stamped \
+                 change needs {}; nothing was written",
+                protocol::LEDGER_SINCE
+            );
+        }
+        let request = ChangeRequest {
+            deletes: Vec::new(),
+            puts,
+            session: Some(session.to_owned()),
+            thread: Some(stamp),
+        };
+        let (status, value) = self.answer_write(CHANGE_ROUTE, &request, Resend::Again)?;
+        match classify(status, &value)? {
+            Some(Written::Refused(refused)) => return Ok(Stamped::Refused(refused)),
+            Some(Written::Stale(stale)) => return Ok(Stamped::Stale(stale)),
+            Some(_) | None => {}
+        }
+        if !status.is_success() {
+            bail!("{}", error_text(status, &value));
+        }
+        let answered: protocol::StampedChange = serde_json::from_value(value).map_err(|error| {
+            anyhow!("the server answered a stamped change without its ledger entry: {error}")
+        })?;
+        Ok(Stamped::Answered(answered))
+    }
+
     /// Moves the agent marker through the server.
     ///
     /// An advance to a window named by its id is sent again while the server defers it, as a
@@ -532,23 +576,8 @@ impl Client {
 
     fn write(&self, path: &str, body: &impl Serialize, resend: Resend<'_>) -> Result<Written> {
         let (status, value) = self.answer_write(path, body, resend)?;
-        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-            // A refusal carries the findings that refused the write. Without them the caller
-            // has nothing to act on, and the answer is not a refusal this client knows.
-            let refused = Refused::deserialize(&value).with_context(|| {
-                format!(
-                    "the server answered {status} to {path} without the findings that refused it: {value}"
-                )
-            })?;
-            return Ok(Written::Refused(refused));
-        }
-        if status == reqwest::StatusCode::CONFLICT
-            && value.get("code").and_then(Value::as_str) == Some(STALE_RECORD)
-        {
-            let stale = Stale::deserialize(&value).with_context(|| {
-                format!("the server answered {status} {STALE_RECORD} to {path} without its paths: {value}")
-            })?;
-            return Ok(Written::Stale(stale));
+        if let Some(written) = classify(status, &value)? {
+            return Ok(written);
         }
         if !status.is_success() {
             bail!("{}", error_text(status, &value));
@@ -702,6 +731,27 @@ impl Client {
     }
 }
 
+/// A write's answer as a refusal by its checks or a stale record, when it is one.
+fn classify(status: reqwest::StatusCode, value: &Value) -> Result<Option<Written>> {
+    if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        // A refusal carries the findings that refused the write. Without them the caller has
+        // nothing to act on, and the answer is not a refusal this client knows.
+        let refused = Refused::deserialize(value).with_context(|| {
+            format!("the server answered {status} without the findings that refused it: {value}")
+        })?;
+        return Ok(Some(Written::Refused(refused)));
+    }
+    if status == reqwest::StatusCode::CONFLICT
+        && value.get("code").and_then(Value::as_str) == Some(STALE_RECORD)
+    {
+        let stale = Stale::deserialize(value).with_context(|| {
+            format!("the server answered {status} {STALE_RECORD} without its paths: {value}")
+        })?;
+        return Ok(Some(Written::Stale(stale)));
+    }
+    Ok(None)
+}
+
 /// Whether a request got no answer: it timed out, or its connection failed or ended before the
 /// answer was read. A redirect the client refused is no such failure, nor is a request it could
 /// not build.
@@ -768,6 +818,16 @@ pub enum Written {
     /// The write is one change and the server speaks this protocol, older than
     /// [`protocol::CHANGED_SINCE`], so it was not sent.
     TooOldForChange(u32),
+}
+
+/// What a stamped change did.
+#[derive(Debug)]
+pub enum Stamped {
+    /// The server wrote the thread's ledger entry, after the commit for a change that wrote.
+    Answered(protocol::StampedChange),
+    Refused(Refused),
+    /// A record the change guards changed since its writer read it, so nothing was written.
+    Stale(Stale),
 }
 
 /// Why a guarded write was not sent to a server of protocol `server`.

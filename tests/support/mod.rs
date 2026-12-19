@@ -512,6 +512,7 @@ pub fn binary() -> Command {
 }
 
 /// What one local `ctx` run produced.
+#[derive(Debug)]
 pub struct Local {
     pub stdout: String,
     pub stderr: String,

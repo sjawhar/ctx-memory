@@ -1,0 +1,463 @@
+//! The renderer: code writes every byte of a record, from the verdict, the status table and the
+//! record's own text, so the same verdict gives the same bytes.
+
+use anyhow::{anyhow, Context as _, Result};
+use chrono::NaiveDate;
+use serde_json::{json, Value};
+
+use ctx_memory::extract::config::Config;
+use ctx_memory::extract::{render, verdict};
+use ctx_memory::unit::Unit;
+
+use super::{answered, fixture_schemas, message, question_unit, record, unit, ANSWER, REPLY, ROOT};
+
+const TODAY: &str = "2026-12-19";
+const QUESTION_RAW: &str = "---\ntype: question\nstatus: open\ntitle: 'When does the widget release launch?'\nquestion: >-\n  When does the widget\n  release launch?\nrevisit_by: 2026-11-13\nowner: Kim Lee\nquotes:\n  - quote: \"Could someone confirm the launch date for the widget release?\"\n    source: \"slack:C0EXAMPLE01/1793000000.000100\"\n    tier: 1\n---\nAsked in the release channel.\n";
+
+fn today() -> Result<NaiveDate> {
+    Ok(TODAY.parse()?)
+}
+
+fn parsed(answer: &Value) -> Result<verdict::Verdict> {
+    verdict::parse(answer).map_err(|reasons| anyhow!("{reasons:?}"))
+}
+
+/// The one record `answer` edits on `unit`, applied to `raw`.
+fn edited(unit: &Unit, answer: &Value, raw: &str) -> Result<String> {
+    let plan = render::plan(unit, &parsed(answer)?, &Config::default(), today()?)?;
+    let [edit] = plan.edits.as_slice() else {
+        anyhow::bail!("one edit, not {}", plan.edits.len());
+    };
+    render::apply(raw, edit)
+}
+
+/// A settled question gets its status, the quote it lacks and one `## Changes` line; its title
+/// and question, however they are written, keep their bytes; and the same verdict applied to
+/// the result changes nothing.
+#[test]
+fn applying_a_verdict_twice_edits_nothing_the_second_time() -> Result<()> {
+    let question = question_unit()?;
+    let once = edited(&question, &answered(), QUESTION_RAW)?;
+    assert!(once.contains("\nstatus: answered\n"), "{once}");
+    assert!(
+        once.contains("\ntitle: 'When does the widget release launch?'\nquestion: >-\n  When does the widget\n  release launch?\n"),
+        "{once}"
+    );
+    // With no `[tiers]`, the colleague is a counterparty: tier 1.
+    assert!(
+        once.contains(&format!(
+            "  - quote: \"{ANSWER}\"\n    source: \"{REPLY}\"\n    tier: 1\n---\n"
+        )),
+        "{once}"
+    );
+    assert!(
+        once.ends_with(&format!(
+            "Asked in the release channel.\n\n## Changes\n\n- 2026-10-30 answered: \"{ANSWER}\" ({REPLY})\n"
+        )),
+        "{once}"
+    );
+    assert_eq!(edited(&question, &answered(), &once)?, once);
+    Ok(())
+}
+
+/// A meeting row's outcome lands at the end of a table row's last cell, so the table keeps one
+/// row a line, and as one indented line under a numbered row.
+#[test]
+fn a_row_outcome_lands_in_its_row_and_the_table_keeps_one_row_a_line() -> Result<()> {
+    let notes = "drive:1notes000000000000000000000";
+    let notes_text = "Kim drafted the plan and shared it with the team.\nThe beta ships on Monday.";
+    let raw = "---\ntype: meeting\ntitle: Weekly sync 2026-10-30\ndate: 2026-10-30\nattendees:\n  - kim@example.com\nstatus: held\nquote: Weekly sync\nsource: gcal:primary/weeklysync0000_20261030T173000Z\ntier: 3\n---\n# Weekly sync\n\n## Decisions\n\n1. Ship the beta on Monday\n2. Keep the old API\n\n## Actions\n\n| Owner | Action |\n| --- | --- |\n| Kim | Draft the plan |\n| Bo | Book the room |\n";
+    let mut view = record(
+        "meetings/2026-10-30-weekly-sync.md",
+        "meeting",
+        "held",
+        (notes, "The beta ships on Monday."),
+    );
+    if let Some(object) = view.as_object_mut() {
+        object.insert(
+            "rows".to_owned(),
+            json!([
+                {"id": "d1", "text": "Ship the beta on Monday", "open": true},
+                {"id": "d2", "text": "Keep the old API", "open": true},
+                {"id": "a1", "text": "Kim | Draft the plan", "open": true},
+                {"id": "a2", "text": "Bo | Book the room", "open": true}
+            ]),
+        );
+    }
+    let meeting = unit(&json!({
+        "thread_key": notes,
+        "messages": [{
+            "pointer": notes, "window": super::W1, "ts": "2026-10-30T18:40:00Z",
+            "stream": "drive", "kind": "drive", "author": "Kim Lee", "author_kind": "person",
+            "title": "Weekly sync - 2026/10/30 10:28 PDT - Notes by Gemini",
+            "text": notes_text, "new": true, "cited": false
+        }],
+        "records": [view]
+    }))?;
+    let answer = json!({
+        "records": [{
+            "id": "r1", "evidence": [],
+            "rows": [
+                {"row": "a1", "outcome": "Plan drafted | shared\nwith the team", "pointer": notes, "quote": "Kim drafted the plan and shared it with the team."},
+                {"row": "d1", "outcome": "The beta ships on Monday", "pointer": notes, "quote": "The beta ships on Monday."}
+            ]
+        }],
+        "new_records": [],
+        "dispositions": []
+    });
+    let written = edited(&meeting, &answer, raw)?;
+    assert!(
+        written.contains(&format!(
+            "\n| Kim | Draft the plan; outcome 2026-10-30: Plan drafted / shared with the team ({notes}) |\n| Bo | Book the room |\n"
+        )),
+        "{written}"
+    );
+    assert!(
+        written.contains(&format!(
+            "\n1. Ship the beta on Monday\n   Outcome 2026-10-30: The beta ships on Monday ({notes})\n2. Keep the old API\n"
+        )),
+        "{written}"
+    );
+    let table: Vec<&str> = written
+        .lines()
+        .skip_while(|line| !line.starts_with("## Actions"))
+        .filter(|line| line.starts_with('|'))
+        .collect();
+    assert_eq!(table.len(), 4, "{written}");
+    assert!(
+        table
+            .iter()
+            .all(|line| line.ends_with('|') && line.matches('|').count() == 3),
+        "{table:?}"
+    );
+    assert_eq!(edited(&meeting, &answer, &written)?, written);
+    Ok(())
+}
+
+/// A meeting's action row links the commitment it mints, at the end of the row's last cell,
+/// once; the minted commitment is a new record of its own.
+#[test]
+fn a_meeting_action_row_links_the_commitment_it_mints() -> Result<()> {
+    let notes = "drive:1notes000000000000000000000";
+    let raw = "---\ntype: meeting\ntitle: Weekly sync 2026-10-30\ndate: 2026-10-30\nattendees:\n  - kim@example.com\nstatus: held\nquote: Weekly sync\nsource: gcal:primary/weeklysync0000_20261030T173000Z\ntier: 3\n---\n# Weekly sync\n\n## Actions\n\n| Owner | Action |\n| --- | --- |\n| Kim | Draft the plan |\n| Bo | Book the room |\n";
+    let mut view = record(
+        "meetings/2026-10-30-weekly-sync.md",
+        "meeting",
+        "held",
+        (notes, "Bo books the room for Friday."),
+    );
+    if let Some(object) = view.as_object_mut() {
+        object.insert(
+            "rows".to_owned(),
+            json!([
+                {"id": "a1", "text": "Kim | Draft the plan", "open": true},
+                {"id": "a2", "text": "Bo | Book the room", "open": true}
+            ]),
+        );
+    }
+    let meeting = unit(&json!({
+        "thread_key": notes,
+        "messages": [{
+            "pointer": notes, "window": super::W1, "ts": "2026-10-30T18:40:00Z",
+            "stream": "drive", "kind": "drive", "author": "Kim Lee", "author_kind": "person",
+            "title": "Weekly sync - 2026/10/30 10:28 PDT - Notes by Gemini",
+            "text": "Bo books the room for Friday.", "new": true, "cited": false
+        }],
+        "records": [view]
+    }))?;
+    let answer = json!({
+        "records": [{"id": "r1", "evidence": []}],
+        "new_records": [{
+            "key": "book-the-room", "type": "commitment", "title": "Bo books the room",
+            "item": "Book the room for Friday.", "owner": "Bo Berg", "owner_note": null,
+            "date": null, "waiting_on": [], "state": "open",
+            "quotes": [{"pointer": notes, "quote": "Bo books the room for Friday."}],
+            "from_row": {"id": "r1", "row": "a2"}
+        }],
+        "dispositions": []
+    });
+    let plan = render::plan(&meeting, &parsed(&answer)?, &Config::default(), today()?)?;
+    assert!(plan
+        .new
+        .iter()
+        .any(|file| file.path == "commitments/book-the-room.md"));
+    let [edit] = plan.edits.as_slice() else {
+        anyhow::bail!("one edit, not {}", plan.edits.len());
+    };
+    let written = render::apply(raw, edit)?;
+    assert!(
+        written.contains(
+            "\n| Kim | Draft the plan |\n| Bo | Book the room [[commitments/book-the-room]] |\n"
+        ),
+        "{written}"
+    );
+    assert_eq!(render::apply(&written, edit)?, written);
+    Ok(())
+}
+
+/// A new record of each mintable type, with no date and no owner where its type has them,
+/// renders the review date 14 days after its source message and `owner: unassigned` with its
+/// note, and passes its type's schema. Control: the commitment without `due` fails its schema.
+#[test]
+fn a_new_record_of_each_mintable_type_renders_its_review_date_and_passes_its_schema() -> Result<()>
+{
+    let question = question_unit()?;
+    let quote = json!([{"pointer": REPLY, "quote": ANSWER}]);
+    let minted = |kind: &str, key: &str| {
+        json!({
+            "key": key, "type": kind, "title": format!("The launch {kind}"),
+            "item": "The widget release launches on November 12.", "owner": null,
+            "owner_note": null, "date": null, "waiting_on": [], "state": "open", "quotes": quote
+        })
+    };
+    let mut meeting = minted("meeting", "launch-review");
+    let mut metric = minted("metric", "launch-count");
+    if let (Some(meeting), Some(metric)) = (meeting.as_object_mut(), metric.as_object_mut()) {
+        meeting.insert("state".to_owned(), json!("scheduled"));
+        meeting.insert("attendees".to_owned(), json!(["kim@example.com"]));
+        meeting.insert(
+            "event".to_owned(),
+            json!("gcal:primary/launchreview00_20261030T173000Z"),
+        );
+        metric.insert("state".to_owned(), json!("current"));
+        metric.insert("name".to_owned(), json!("launches"));
+        metric.insert("value".to_owned(), json!(1));
+        metric.insert("unit".to_owned(), json!("launch"));
+        metric.insert("as_of".to_owned(), json!("2026-10-30"));
+    }
+    let answer = json!({
+        "records": [{"id": "r1", "evidence": []}],
+        "new_records": [
+            minted("question", "launch-question"),
+            minted("commitment", "launch-commitment"),
+            minted("decision", "launch-decision"),
+            meeting,
+            metric
+        ],
+        "dispositions": [{"pointer": ROOT, "reason": "already-recorded"}]
+    });
+    let plan = render::plan(&question, &parsed(&answer)?, &Config::default(), today()?)?;
+    let schemas = fixture_schemas()?;
+    let file = |path: &str| -> Result<String> {
+        plan.new
+            .iter()
+            .find(|file| file.path == path)
+            .map(|file| file.content.clone())
+            .with_context(|| format!("no new {path}"))
+    };
+    for (path, field) in [
+        ("questions/launch-question.md", "revisit_by"),
+        ("commitments/launch-commitment.md", "due"),
+        ("decisions/launch-decision.md", "revisit_by"),
+    ] {
+        let content = file(path)?;
+        assert!(
+            content.contains(&format!("\n{field}: 2026-11-13\n")),
+            "{content}"
+        );
+        assert!(content.contains("\nowner: unassigned\n"), "{content}");
+        assert!(
+            content.contains("\nowner_note: \"No source names a person who must act\"\n"),
+            "{content}"
+        );
+        assert!(
+            content.contains("\nNo date stated; review by 2026-11-13\n"),
+            "{content}"
+        );
+        assert_eq!(
+            render::schema_findings(&content, &schemas)?,
+            Vec::<String>::new(),
+            "{content}"
+        );
+    }
+    for path in ["meetings/launch-review.md", "metrics/launch-count.md"] {
+        let content = file(path)?;
+        assert_eq!(
+            render::schema_findings(&content, &schemas)?,
+            Vec::<String>::new(),
+            "{content}"
+        );
+    }
+    let meeting = file("meetings/launch-review.md")?;
+    assert!(
+        meeting.contains("\nseries: \"launchreview00\"\n"),
+        "{meeting}"
+    );
+    // A new meeting with no date takes its source message's day, never the 14-day review date.
+    assert!(meeting.contains("\ndate: 2026-10-30\n"), "{meeting}");
+    assert!(!meeting.contains("2026-11-13"), "{meeting}");
+    let commitment = file("commitments/launch-commitment.md")?;
+    let without_due = commitment
+        .lines()
+        .filter(|line| !line.starts_with("due:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_ne!(
+        render::schema_findings(&without_due, &schemas)?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+/// A new current metric supersedes every older current value of its own series name, with
+/// `superseded_by` and no text, and leaves another series alone.
+#[test]
+fn a_current_metric_supersedes_only_older_values_of_its_name() -> Result<()> {
+    let spend = "slack:C0EXAMPLE06/1794600000.000100";
+    let spend_text = "Daily spend: 120 USD for November 13.";
+    let current = |path: &str, as_of: &str, digit: char| json!({"path": path, "sha256": digit.to_string().repeat(64), "as_of": as_of});
+    let thread = unit(&json!({
+        "thread_key": spend,
+        "messages": [message(spend, "2026-11-13T09:00:00Z", "Bo Berg", "U0BO", spend_text)],
+        "series": [
+            {"name": "daily spend", "as_of": "2026-11-12", "value": 115, "unit": "USD",
+             "current": [current("metrics/daily-spend-2026-11-11.md", "2026-11-11", '1'),
+                         current("metrics/daily-spend-2026-11-12.md", "2026-11-12", '2')]},
+            {"name": "weekly spend", "as_of": "2026-11-01", "value": 700, "unit": "USD",
+             "current": [current("metrics/weekly-spend-2026-11-01.md", "2026-11-01", '3')]}
+        ]
+    }))?;
+    let minted = |as_of: &str| {
+        json!({
+            "records": [],
+            "new_records": [{
+                "key": format!("daily-spend-{as_of}"), "type": "metric",
+                "title": format!("Daily spend {as_of}"), "item": "Daily spend: 120 USD.",
+                "owner": null, "owner_note": null, "date": null, "waiting_on": [],
+                "state": "current", "name": "daily spend", "value": 120, "unit": "USD",
+                "as_of": as_of,
+                "quotes": [{"pointer": spend, "quote": "Daily spend: 120 USD for November 13."}]
+            }],
+            "dispositions": []
+        })
+    };
+    let plan = render::plan(
+        &thread,
+        &parsed(&minted("2026-11-13"))?,
+        &Config::default(),
+        today()?,
+    )?;
+    let mut superseded: Vec<(&str, &str)> = plan
+        .edits
+        .iter()
+        .map(|edit| (edit.path.as_str(), edit.sha256.as_str()))
+        .collect();
+    superseded.sort_unstable();
+    // Each current record is put with its own hash.
+    assert_eq!(
+        superseded,
+        vec![
+            ("metrics/daily-spend-2026-11-11.md", "1".repeat(64).as_str()),
+            ("metrics/daily-spend-2026-11-12.md", "2".repeat(64).as_str())
+        ]
+    );
+    // Control: a new value older than a current one supersedes nothing newer than itself, and
+    // is itself superseded by the newer value.
+    let older = render::plan(
+        &thread,
+        &parsed(&minted("2026-11-10"))?,
+        &Config::default(),
+        today()?,
+    )?;
+    assert!(
+        older
+            .edits
+            .iter()
+            .all(|edit| edit.path != "metrics/daily-spend-2026-11-12.md"),
+        "{older:?}"
+    );
+    let older_file = older.new.first().context("the older value")?;
+    assert!(
+        older_file.content.contains("\nstatus: superseded\n")
+            && older_file
+                .content
+                .contains("\nsuperseded_by: \"metrics/daily-spend-2026-11-12.md\"\n"),
+        "{}",
+        older_file.content
+    );
+    let raw = "---\ntype: metric\nstatus: current\nname: daily spend\nvalue: 110\nunit: USD\nas_of: 2026-11-11\nquote: Daily spend\nsource: slack:C0EXAMPLE06/1794400000.000100\ntier: 3\n---\nSpend.\n";
+    let edit = plan.edits.first().context("an edit")?;
+    let written = render::apply(raw, edit)?;
+    assert_eq!(
+        written,
+        raw.replace("status: current\n", "status: superseded\n",)
+            .replace(
+                "tier: 3\n---\n",
+                "tier: 3\nsuperseded_by: \"metrics/daily-spend-2026-11-13.md\"\n---\n",
+            )
+    );
+    Ok(())
+}
+
+/// Every status of the table is in its type's schema enum, decision `deferred` among them.
+#[test]
+fn every_status_of_the_table_is_in_its_schema_s_enum() -> Result<()> {
+    assert!(render::STATUS_TABLE
+        .iter()
+        .any(|(kind, state, status)| (*kind, *state, *status)
+            == ("decision", "deferred", "deferred")));
+    for (kind, text) in fixture_schemas()? {
+        let schema = render::yaml_value(&text)?;
+        let Some(allowed) = schema
+            .pointer("/properties/status/enum")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for (_, _, status) in render::STATUS_TABLE.iter().filter(|(of, _, _)| *of == kind) {
+            assert!(
+                allowed.contains(&json!(status)),
+                "{kind} {status} is not in {allowed:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A meeting whose date has passed with no notes, transcript or cancellation of its own becomes
+/// `unconfirmed`, with its body line, even when the answer says it was held; no path makes it
+/// `closed`.
+#[test]
+fn a_passed_meeting_with_no_notes_becomes_unconfirmed() -> Result<()> {
+    let event = "gcal:primary/weeklysync0000_20261030T173000Z";
+    let event_text = "Weekly sync\nWhen: 2026-10-30 17:30 to 18:00 UTC\nAttendees: kim@example.com";
+    let mut view = record(
+        "meetings/2026-10-30-weekly-sync.md",
+        "meeting",
+        "scheduled",
+        (event, "Weekly sync"),
+    );
+    if let Some(object) = view.as_object_mut() {
+        object.insert("date".to_owned(), json!("2026-10-30"));
+    }
+    let meeting = unit(&json!({
+        "thread_key": event,
+        "messages": [{
+            "pointer": event, "window": super::W1, "ts": "2026-10-28T09:00:00Z",
+            "stream": "primary", "kind": "calendar", "author": "kim@example.com",
+            "author_kind": "person", "title": "Weekly sync", "text": event_text,
+            "new": true, "cited": false
+        }],
+        "records": [view]
+    }))?;
+    let raw = "---\ntype: meeting\ntitle: Weekly sync 2026-10-30\ndate: 2026-10-30\nattendees:\n  - kim@example.com\nstatus: scheduled\nquote: Weekly sync\nsource: gcal:primary/weeklysync0000_20261030T173000Z\ntier: 3\n---\n# Weekly sync\n";
+    for state in ["scheduled", "held"] {
+        let answer = json!({
+            "records": [{"id": "r1", "evidence": [], "state": state,
+                         "state_pointer": event, "state_quote": "Weekly sync"}],
+            "new_records": [],
+            "dispositions": [{"pointer": event, "reason": "already-recorded"}]
+        });
+        let written = edited(&meeting, &answer, raw)?;
+        assert!(
+            written.contains("\nstatus: unconfirmed\n"),
+            "{state}: {written}"
+        );
+        assert!(!written.contains("closed"), "{written}");
+        assert!(
+            written.ends_with("\nDate passed; no source read shows it was held or cancelled.\n"),
+            "{written}"
+        );
+    }
+    Ok(())
+}

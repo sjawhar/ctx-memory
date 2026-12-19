@@ -857,6 +857,28 @@ pub(super) fn long_enough(quote: &str) -> bool {
     long
 }
 
+/// Whether `quote` is in `text` once both are normalised as `ctx cite verify` normalises them:
+/// each part of the quote between its ellipses, in order. The thread ingest checks its answer's
+/// quotes this way before it writes, so a misquote costs a retry rather than a refused write.
+#[must_use]
+pub fn quote_holds(text: &str, quote: &str) -> bool {
+    let quote = normalise_quote_text(quote);
+    let text = normalise_piece(text);
+    let mut rest = text.as_str();
+    let mut parts = 0;
+    for fragment in fragments(&quote) {
+        parts += 1;
+        let Some(after) = rest
+            .find(fragment)
+            .and_then(|at| rest.get(at + fragment.len()..))
+        else {
+            return false;
+        };
+        rest = after;
+    }
+    parts > 0
+}
+
 /// `text` as a quote is compared: trimmed, and read as [`normalise_piece`] reads it.
 fn normalise_quote_text(text: &str) -> String {
     normalise_piece(text).trim().to_owned()

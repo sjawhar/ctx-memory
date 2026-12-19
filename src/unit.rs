@@ -27,7 +27,7 @@ use std::sync::LazyLock;
 use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::context::Context;
 use crate::context_source::{self, Scope, WindowContext};
@@ -115,7 +115,7 @@ impl ContextAccess {
 }
 
 /// One thread's unit.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Unit {
     pub thread_key: String,
     /// The SHA-256 of the thread's eligible messages as the store holds them, each as its
@@ -157,20 +157,24 @@ pub struct Unit {
 }
 
 /// One message of the thread.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Message {
     pub pointer: String,
     /// The window that last delivered this version of it as a new message.
     pub window: Option<String>,
     pub ts: DateTime<Utc>,
     pub stream: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The kind of the source that delivered it (`slack`, `github`, `drive`, …), which decides
+    /// how a quote of it is tiered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_id: Option<String>,
     /// `person`, `agent`, `bot` or `unknown`, as the eligibility rule tells.
-    pub author_kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub text: String,
     pub new: bool,
@@ -179,49 +183,52 @@ pub struct Message {
 }
 
 /// One quote of a record: the pointer it cites and its words.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Quote {
     pub pointer: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<String>,
 }
 
 /// A record as a unit gives it: its state and fields, the message that raised its item, and its
 /// quotes; never its body, which restates the quotes.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RecordView {
     pub path: String,
     /// The SHA-256 `ctx record show` gives, which a write of it names as the text it read.
     pub sha256: String,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// Who raised the item, whose message may change it when the record is a candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raised_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revisit_by: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub what: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<String>,
     /// The message that raised the item: the record's `source`, or its earliest quote's.
     pub first_source: Option<Quote>,
@@ -230,12 +237,12 @@ pub struct RecordView {
     /// The pointers of its other quotes.
     pub other_quotes: Vec<String>,
     /// A meeting record's decision and action rows.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<meeting::Row>>,
 }
 
 /// A record of another thread a join found, and how.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Candidate {
     #[serde(flatten)]
     pub record: RecordView,
@@ -243,15 +250,22 @@ pub struct Candidate {
 }
 
 /// The text of one message a record of the unit cites outside the thread.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Cited {
     pub pointer: String,
     pub cited_by: Vec<String>,
     pub ts: DateTime<Utc>,
     pub stream: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The kind of the source that delivered it, as a message's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
+    /// `person`, `agent`, `bot` or `unknown`, as the eligibility rule tells.
+    pub author_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// At most [`CITED_EXCERPT_TOKENS`] of its text, around the quote that cites it.
     pub excerpt: String,
@@ -260,13 +274,25 @@ pub struct Cited {
     pub eligible: bool,
 }
 
-/// One metric series of the thread's channel or repository, at its newest value.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// One metric series of the thread's channel or repository, at its newest value, with every
+/// current record of it there, which a newer value supersedes.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Series {
     pub name: String,
     pub as_of: String,
     pub value: Option<serde_json::Value>,
     pub unit: Option<String>,
+    #[serde(default)]
+    pub current: Vec<SeriesRecord>,
+}
+
+/// One current record of a metric series: its path, the SHA-256 a write of it names, and its
+/// `as_of`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SeriesRecord {
+    pub path: String,
+    pub sha256: String,
+    pub as_of: String,
 }
 
 /// What the store holds of one thread, as a stamp is checked against it.
@@ -427,18 +453,9 @@ pub fn build(
     let (records, cited_here) = citing_records(&sources, &key, &citing_paths)?;
     let messages: Vec<Message> = eligible
         .iter()
-        .map(|stored| Message {
-            pointer: stored.record.pointer.clone(),
-            window: stored.window.clone(),
-            ts: stored.record.ts,
-            stream: stored.record.stream.clone(),
-            author: stored.record.author.clone(),
-            author_id: stored.record.author_id.clone(),
-            author_kind: eligibility.verdict(&stored.record).author_kind.name(),
-            title: stored.record.title.clone(),
-            text: stored.record.text.clone(),
-            new: is_new(stored),
-            cited: cited_here.contains(&stored.record.pointer),
+        .map(|stored| {
+            let cited = cited_here.contains(&stored.record.pointer);
+            message(stored, &sources, &eligibility, is_new(stored), cited)
         })
         .collect();
 
@@ -494,6 +511,31 @@ pub fn build(
         newest_stored: newest_window(&stored),
     };
     fit(unit, messages, options, bounds)
+}
+
+/// One stored message as the unit gives it.
+fn message(
+    stored: &Stored,
+    sources: &Sources<'_>,
+    eligibility: &Eligibility,
+    new: bool,
+    cited: bool,
+) -> Message {
+    let record = &stored.record;
+    Message {
+        pointer: record.pointer.clone(),
+        window: stored.window.clone(),
+        ts: record.ts,
+        stream: record.stream.clone(),
+        kind: sources.kind(&stored.source).map(str::to_owned),
+        author: record.author.clone(),
+        author_id: record.author_id.clone(),
+        author_kind: eligibility.verdict(record).author_kind.name().to_owned(),
+        title: record.title.clone(),
+        text: record.text.clone(),
+        new,
+        cited,
+    }
 }
 
 /// The context source's answer for the thread `input` names, read here, or `None` when the tree
@@ -618,6 +660,7 @@ pub(crate) fn view(sources: &Sources<'_>, doc: &Doc, key: &str) -> Result<Record
         status: front.status.clone(),
         title: front.title.clone(),
         owner: front.owner.clone(),
+        raised_by: front.extra_str("raised_by").map(str::to_owned),
         waiting_on: front.waiting_on.clone(),
         due: front.due.map(|day| day.to_string()),
         revisit_by: front.revisit_by.map(|day| day.to_string()),
@@ -692,16 +735,20 @@ fn cited_excerpts<'p>(
             kept
         };
         let record = stored.record;
+        let verdict = eligibility.verdict(&record);
         found.push((
             own_unit,
             Cited {
                 excerpt: excerpt(&record.text, quote.as_deref()),
-                eligible: eligibility.admits(&record),
+                eligible: verdict.kept(),
+                author_kind: verdict.author_kind.name().to_owned(),
+                kind: sources.kind(&stored.source).map(str::to_owned),
                 pointer,
                 cited_by,
                 ts: record.ts,
                 stream: record.stream,
                 author: record.author,
+                author_id: record.author_id,
                 title: record.title,
             },
         ));
@@ -764,7 +811,7 @@ pub(crate) fn container(kind: Option<&str>, stream: &str, thread_key: &str) -> O
 }
 
 /// The metric series the current metric records of the thread's channel or repository hold,
-/// each at its newest `as_of`.
+/// each at its newest `as_of`, with every current record of it there.
 fn series(sources: &Sources<'_>, eligible: &[&Stored]) -> Result<Vec<Series>> {
     let Some(here) = eligible.iter().find_map(|stored| {
         container(
@@ -787,8 +834,9 @@ fn series(sources: &Sources<'_>, eligible: &[&Stored]) -> Result<Vec<Series>> {
         ) else {
             continue;
         };
+        let path = doc.rel.to_string_lossy().into_owned();
         let mut in_here = false;
-        for pointer in sources.citing.pointers_of(&doc.rel.to_string_lossy()) {
+        for pointer in sources.citing.pointers_of(&path) {
             if let Some(found) = sources.store.authorship(pointer)? {
                 if container(
                     sources.kind(&found.source),
@@ -806,18 +854,31 @@ fn series(sources: &Sources<'_>, eligible: &[&Stored]) -> Result<Vec<Series>> {
         if !in_here {
             continue;
         }
-        if newest.get(&name).is_some_and(|known| known.as_of >= as_of) {
-            continue;
+        let record = SeriesRecord {
+            path,
+            sha256: sha256_hex(doc.raw.as_bytes()),
+            as_of: as_of.clone(),
+        };
+        let value = front.extra.get("value").cloned();
+        let unit = front.extra_str("unit").map(str::to_owned);
+        let series = newest.entry(name.clone()).or_insert_with(|| Series {
+            name,
+            as_of: as_of.clone(),
+            value: value.clone(),
+            unit: unit.clone(),
+            current: Vec::new(),
+        });
+        if as_of > series.as_of {
+            series.as_of = as_of;
+            series.value = value;
+            series.unit = unit;
         }
-        newest.insert(
-            name.clone(),
-            Series {
-                name,
-                as_of,
-                value: front.extra.get("value").cloned(),
-                unit: front.extra_str("unit").map(str::to_owned),
-            },
-        );
+        series.current.push(record);
+    }
+    for series in newest.values_mut() {
+        series
+            .current
+            .sort_by(|left, right| left.as_of.cmp(&right.as_of));
     }
     Ok(newest.into_values().collect())
 }
