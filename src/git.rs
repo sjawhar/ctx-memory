@@ -32,9 +32,10 @@ pub const REMOTE_ENV: &str = "CTX_MEMORY_REMOTE";
 const CLONE_MARK: &str = "ctx-memory-clone";
 
 /// The file, in a clone's git directory, that the one command owning the clone — `ctx serve`
-/// or `ctx fetch` — holds an exclusive lock on while it runs, so that a second refuses to
-/// start ([`Repo::hold_as_the_owner`]). It holds that command's name, so the refusal can name
-/// the holder. Its name ends in no `.lock`, so no lock sweep sees it, and git does not know it.
+/// or `ctx fetch` — holds an exclusive lock on while it runs ([`Repo::hold_as_the_owner`]). A
+/// second `ctx serve` refuses to start; a `ctx fetch` goes on, leaving the clone as it stands.
+/// The file holds that command's name, so either message can name the holder. Its name ends in
+/// no `.lock`, so no lock sweep sees it, and git does not know it.
 const SERVE_MARK: &str = "ctx-memory-serve";
 
 /// Another command that owns a clone holds it ([`Repo::hold_as_the_owner`]).
@@ -610,8 +611,9 @@ impl Repo {
     pub fn wedged(&self) -> Result<Option<&'static str>> {
         if self.cloned_by_ctx() && !self.stale_locks()?.is_empty() {
             return Ok(Some(
-                "git left a lock file in the clone, so every git call that takes that lock fails \
-                 until the copy restarts and removes it",
+                "git left a lock file in the clone, so every git call that takes that lock \
+                 fails until the lock is ten minutes old and the copy restarts, which removes \
+                 it",
             ));
         }
         if self.rebase_in_progress() {
@@ -696,10 +698,12 @@ impl Repo {
     /// `ctx serve` and `ctx fetch` own the clone they work in: each resets it to the remote as
     /// it starts, removing lock files and whatever a stopped copy left, so two of them at once
     /// would do that under each other's writes. Each takes this lock before it touches
-    /// anything, so the second refuses while the first runs, having changed nothing. `kind`
-    /// names the command, and goes into the file so the refusal can name the holder. On Cloud
-    /// Run each copy has a filesystem of its own, so this is for a clone that persists: a dev
-    /// box, or a container somebody runs twice.
+    /// anything. A second `ctx serve` then refuses, having changed nothing, since it would
+    /// serve a clone another copy writes in; a `ctx fetch` goes on with the clone left as it
+    /// stands, reading the tree as the owner left it and writing its windows to the share
+    /// ([`crate::cli`]). `kind` names the command, and goes into the file so either message
+    /// can name the holder. On Cloud Run each copy has a filesystem of its own, so this is for
+    /// a clone that persists: a dev box, or a container somebody runs twice.
     ///
     /// The lock file sits in the git directory, beside the clone's mark, and its name ends in
     /// no `.lock`, so no lock sweep ([`Repo::stale_locks`]) ever sees it. git does not know it.
@@ -707,8 +711,8 @@ impl Repo {
     ///
     /// # Errors
     ///
-    /// Returns an error when another command holds it, or when the file cannot be opened,
-    /// locked or written.
+    /// Returns [`Held`] when another command holds it, and an error when the file cannot be
+    /// opened, locked or written.
     pub fn hold_as_the_owner(&self, kind: &str) -> Result<std::fs::File> {
         let git_dir = self
             .git_dir

@@ -939,14 +939,23 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
         return Ok(outcome);
     }
 
-    // `ctx serve` and `ctx fetch` own the clone they work in: each puts it back the way the
-    // remote has it as it starts. So each takes the clone for itself before it touches
-    // anything, and holds it for its whole run. A second `ctx serve` refuses, having changed
-    // nothing: it would serve a clone another copy is writing in. A `ctx fetch` goes on
-    // instead, leaving the clone exactly as it stands, as a command that owns none does: it
-    // writes windows to the share, and reads the tree as the copy that owns it left it.
-    // Every other command owns nothing either: a lock or a file in the clone may be a running
-    // git's.
+    // `ctx serve` and `ctx fetch` can each put the clone they work in back the way the remote
+    // has it as they start, which on a clone another copy is writing in would throw that
+    // write away. So each takes the clone for itself before it touches anything, and holds it
+    // for its whole run.
+    //
+    // A second `ctx serve` refuses, having changed nothing: it would serve a clone another
+    // copy writes in. A `ctx fetch` goes on instead, leaving the clone exactly as it stands,
+    // as a command that owns none does: it writes its windows to the share, and reads the
+    // tree as the copy that owns it left it.
+    //
+    // The fetch takes the clone only where it could reset one, which is a clone `ctx` made
+    // from `CTX_MEMORY_REMOTE`. In a tree somebody keeps it resets nothing, so the lock would
+    // protect nothing and would stop them starting a `ctx serve` while a fetch runs, which is
+    // the usual way one tree is shared on a dev box. The server takes it in either tree: a
+    // second copy serving one tree is two writers whatever made it.
+    //
+    // Every other command owns nothing: a lock or a file in the clone may be a running git's.
     let owner = match cli.command {
         Command::Serve(_) => Some("serve"),
         Command::Fetch(_) => Some("fetch"),
@@ -955,7 +964,9 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
     let mut held = None;
     let mut owns = owner.is_some();
     if let Some(root) = cli.memory.as_deref() {
-        if let Some(kind) = owner {
+        let resets = std::env::var_os(git::REMOTE_ENV).is_some();
+        let takes = owner.filter(|kind| *kind != "fetch" || resets);
+        if let Some(kind) = takes {
             match git::try_hold_clone(root, kind)? {
                 git::Holding::Took(file) => held = file,
                 git::Holding::Taken(holder) if kind == "fetch" => {
@@ -975,7 +986,7 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
         }
         git::clone_when_empty(root, owns)?;
         // A directory that held no clone holds one now: take it before anything else can.
-        if let (true, None, Some(kind)) = (owns, held.as_ref(), owner) {
+        if let (true, None, Some(kind)) = (owns, held.as_ref(), takes) {
             if let git::Holding::Took(file) = git::try_hold_clone(root, kind)? {
                 held = file;
             }

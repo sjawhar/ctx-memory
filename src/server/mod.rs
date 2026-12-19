@@ -687,7 +687,7 @@ async fn run(
         );
     }
     // Two copies on one clone would reset it under each other's writes, so `ctx` took the
-    // clone for this copy before it touched anything (`git::hold_clone`). Holding the file
+    // clone for this copy before it touched anything (`git::try_hold_clone`). Holding the file
     // open here holds that lock for as long as this copy runs. On Cloud Run each copy has a
     // filesystem of its own, so this is for a clone that persists.
     //

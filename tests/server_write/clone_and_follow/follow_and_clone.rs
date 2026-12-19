@@ -677,10 +677,75 @@ fn work_only_the_clone_has(clone: &Path) -> Result<(String, PathBuf)> {
     Ok((head, canary))
 }
 
-/// One command owns a clone at a time. A second `ctx serve`, and a `ctx fetch`, must refuse
-/// while a copy serves it, and must touch nothing before they refuse: the refusal used to come
-/// after the start had already reset the clone, which moved HEAD off a commit only the clone
-/// held and cleaned an untracked file away. Control: `ctx rules`, which owns nothing, runs.
+/// In a tree somebody keeps, a `ctx fetch` resets nothing: only a clone `ctx` made from
+/// `CTX_MEMORY_REMOTE` is put back the way the remote has it. So the fetch takes no clone
+/// there, and a `ctx serve` started while one runs still starts, which is how one tree is
+/// shared on a dev box. Control: the fetch is still running when the server binds.
+#[test]
+fn a_serve_starts_while_a_fetch_runs_in_a_tree_nobody_cloned() -> Result<()> {
+    let tree = fixture_clone("fetch-beside-serve")?;
+    let root = tree.parent().context("the fixture has a root")?;
+    // The echo source waits, so the fetch is still running when the server starts.
+    std::fs::write(
+        tree.join("ctx.toml"),
+        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"slow\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\nsleep_seconds = 20\n",
+    )?;
+    // A tree somebody keeps takes no serve while it holds work of its own, so the source this
+    // test configures is committed and pushed, as its owner would.
+    git(&tree, &["add", "ctx.toml"])?;
+    commit(&tree, "a source that waits")?;
+    git(&tree, &["push", "--quiet", "origin", "HEAD:main"])?;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let path = format!(
+        "{}:{}",
+        fixtures.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
+    let started = root.join("echo-started");
+    let started_text = started.to_str().context("marker path is not valid UTF-8")?;
+    let mut fetching = support::binary()
+        .args([
+            "--memory",
+            tree_text,
+            "fetch",
+            "--window-end",
+            "2026-01-01T00:00:00Z",
+        ])
+        .envs(support::tree_env(&tree)?)
+        .env("PATH", &path)
+        .env("ECHO_REQUEST_OUT", started_text)
+        .env_remove("CTX_MEMORY_REMOTE")
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    // The source writes the request it was given, which says the fetch reached it and waits.
+    let waited = within(120, || Ok(started.exists().then_some(())));
+    let serving = waited.and_then(|()| start_serve(&tree, &[("PATH", path.as_str())]));
+    let running = fetching.try_wait()?.is_none();
+    let fetched = fetching.wait_with_output()?;
+    remove_fixture(&tree)?;
+
+    anyhow::ensure!(
+        matches!(serving?, Started::Serving),
+        "ctx serve did not start while a fetch ran in a tree nobody cloned"
+    );
+    assert!(
+        running,
+        "the fetch had ended before the server started, so this test checks nothing"
+    );
+    assert!(
+        fetched.status.success(),
+        "the fetch failed: {}",
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    Ok(())
+}
+
+/// One command owns a clone at a time, and neither a second `ctx serve` nor a `ctx fetch`
+/// touches one a copy already serves: the start used to reset the clone and only then refuse,
+/// which moved HEAD off a commit only the clone held and cleaned an untracked file away. The
+/// second serve refuses, naming the holder; the fetch says it leaves the clone as it stands
+/// and goes on. Control: `ctx rules`, which owns no clone, runs.
 #[test]
 fn a_second_owner_of_a_live_clone_is_refused_before_it_touches_anything() -> Result<()> {
     let tree = fixture_clone("serve-second-copy")?;
