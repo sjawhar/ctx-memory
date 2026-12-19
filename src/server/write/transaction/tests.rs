@@ -193,7 +193,7 @@ fn two_puts_in(root: &std::path::Path) -> Result<()> {
     for path in ["first.md", "second.md"] {
         let change = Change::Put(vec![RecordFile {
             path: path.to_owned(),
-            content: "---\ntype: index\n---\n# Record\n".to_owned(),
+            content: "---\ntype: index\n---\n# Cached record\n".to_owned(),
             expect_sha256: None,
         }]);
         committed(&shared, &change)?;
