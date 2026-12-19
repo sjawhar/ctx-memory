@@ -32,11 +32,24 @@ fn stderr_of(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// The text of `/proc/<pid>/<file>`, or none once the process is gone. A process that goes
+/// between the open and the read fails the read with ESRCH, not ENOENT.
+fn proc_file(pid: &str, file: &str) -> Result<Option<String>> {
+    match std::fs::read_to_string(format!("/proc/{pid}/{file}")) {
+        Ok(text) => Ok(Some(text)),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error).with_context(|| format!("reading /proc/{pid}/{file}")),
+    }
+}
+
 fn process_state(pid: &str) -> Result<Option<char>> {
-    let stat = match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
-        Ok(stat) => stat,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("reading the test process state"),
+    let Some(stat) = proc_file(pid.trim(), "stat")? else {
+        return Ok(None);
     };
     let state = stat
         .rsplit_once(')')
@@ -64,16 +77,99 @@ fn cpu_ticks(pid: &str) -> Result<u64> {
     Ok(user + system)
 }
 
-/// Waits until `path` exists, for at most `seconds`.
-fn wait_for(path: &Path, seconds: u64) -> Result<()> {
+/// Waits until `done` answers true, for at most `seconds`; `failure` says what did not happen.
+fn wait_until(seconds: u64, failure: &str, mut done: impl FnMut() -> Result<bool>) -> Result<()> {
     let deadline = Instant::now() + Wait::from_secs(seconds);
-    while !path.exists() {
+    while !done()? {
         if Instant::now() > deadline {
-            bail!("{} did not appear within {seconds} s", path.display());
+            bail!("{failure} within {seconds} s");
         }
         std::thread::sleep(Wait::from_millis(50));
     }
     Ok(())
+}
+
+/// Waits until `path` exists, for at most `seconds`.
+fn wait_for(path: &Path, seconds: u64) -> Result<()> {
+    wait_until(
+        seconds,
+        &format!("{} did not appear", path.display()),
+        || Ok(path.exists()),
+    )
+}
+
+/// Waits until `path` holds a whole line, for at most `seconds`, and answers it without its
+/// newline. A shell's `echo $$ > path` creates the file before it writes the line.
+fn wait_for_line(path: &Path, seconds: u64) -> Result<String> {
+    let mut text = String::new();
+    wait_until(
+        seconds,
+        &format!("{} got no whole line", path.display()),
+        || {
+            text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => {
+                    return Err(error).with_context(|| format!("reading {}", path.display()))
+                }
+            };
+            Ok(text.ends_with('\n'))
+        },
+    )?;
+    text.pop();
+    Ok(text)
+}
+
+/// The size of `path` in bytes; a file not yet created has none.
+fn file_size(path: &Path) -> Result<u64> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error).with_context(|| format!("sizing {}", path.display())),
+    }
+}
+
+/// Whether the process `pid` can run no more of its own code: it is gone, a zombie, or SIGKILL
+/// is pending for it. The kernel queues SIGKILL before `kill` returns, and no process blocks or
+/// handles it, but a process acts on it only once the kernel next runs it, which a loaded machine
+/// can put off for longer than any fixed wait.
+fn killed(pid: &str) -> Result<bool> {
+    let Some(status) = proc_file(pid, "status")? else {
+        return Ok(true);
+    };
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::trim)
+            .with_context(|| format!("the test process status has no {name}"))
+    };
+    if field("State:")?.starts_with(['Z', 'X']) {
+        return Ok(true);
+    }
+    // The kernel lists pending signals in hexadecimal, signal n at bit n - 1: the thread's own in
+    // SigPnd, and in ShdPnd those sent to its whole process, as a process group's are. A thread
+    // that starts to exit clears its own SIGKILL, but the whole process's stays until it is reaped.
+    let sigkill = 1_u64 << (libc::SIGKILL - 1);
+    for pending in ["SigPnd:", "ShdPnd:"] {
+        if u64::from_str_radix(field(pending)?, 16)? & sigkill != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the process `pid` is there and not a zombie.
+fn running(pid: &str) -> Result<bool> {
+    Ok(process_state(pid)?.is_some_and(|state| !matches!(state, 'Z' | 'X')))
+}
+
+/// Sends SIGKILL to the process group that `pid` leads, to clean up after a failed check.
+fn kill_group(pid: &str) {
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Waits for `child` to exit, for at most `seconds`. One that does not is killed, with the
@@ -613,7 +709,10 @@ fn slow_ownership_reads_do_not_postpone_the_local_stop_deadline() -> Result<()> 
 /// lost by age, and once the program has seen SIGTERM, to 3 seconds before takeover, so the grace
 /// ends within a second instead of 30. Renewals come every 30 seconds, after this test is over,
 /// so another copy's takeover meanwhile never refuses one. A refused write gets no grace at all
-/// ([`a_taken_over_lease_kills_the_program_before_its_term_trap_writes`]).
+/// ([`a_taken_over_lease_kills_the_program_before_its_term_trap_writes`]). Whether the run killed
+/// both processes is read from the kernel the moment it returns: each must be gone, a zombie, or
+/// have SIGKILL pending. The test then waits for both to exit, since a loaded machine can be slow
+/// to run a killed process, and checks that the descendant's work has stopped.
 #[test]
 fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result<()> {
     use std::ffi::OsString;
@@ -632,11 +731,14 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
     let skewed = Arc::clone(&skew);
     let clock =
         Clock::from_fn(move || Utc::now() + Duration::seconds(skewed.load(Ordering::SeqCst)));
+    // Both loops end once this test's process is gone, so a test that fails early leaves nothing
+    // running.
+    let test_process = std::process::id();
     let program: Vec<OsString> = [
         "sh".to_owned(),
         "-c".to_owned(),
         format!(
-            "cd '{}' && trap 'echo term > term' TERM; sh -c 'trap \"\" TERM; echo $$ > descendant; while :; do echo alive >> activity; sleep 0.05; done' & echo $$ > pid; while :; do wait; sleep 0.1; done",
+            "cd '{}' && trap 'echo term > term' TERM; sh -c 'trap \"\" TERM; echo $$ > descendant; while kill -0 {test_process} 2>/dev/null; do echo alive >> activity; sleep 0.05; done' & echo $$ > pid; while kill -0 {test_process} 2>/dev/null; do wait; sleep 0.1; done",
             dir.display()
         ),
     ]
@@ -647,15 +749,21 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
         let ended = run_with(Some(BUCKET), "ingest", 3, &program, &clock);
         let _ = send.send(ended.map_err(|error| format!("{error:#}")));
     });
-    wait_for(&dir.join("descendant"), 30)?;
-    wait_for(&dir.join("activity"), 30)?;
-    let pid = std::fs::read_to_string(dir.join("pid"))?;
-    let descendant = std::fs::read_to_string(dir.join("descendant"))?;
-    let activity = std::fs::metadata(dir.join("activity"))?.len();
-    std::thread::sleep(Wait::from_millis(200));
-    assert!(
-        std::fs::metadata(dir.join("activity"))?.len() > activity,
-        "the descendant control never did observable work"
+    // The program writes its pid after it starts the descendant, which can write first.
+    let pid = wait_for_line(&dir.join("pid"), 30)?;
+    let descendant = wait_for_line(&dir.join("descendant"), 30)?;
+    let activity = dir.join("activity");
+    let seen = file_size(&activity)?;
+    wait_until(
+        30,
+        "the descendant control never did observable work",
+        || Ok(file_size(&activity)? > seen),
+    )?;
+    // Control: before the stop, the readings taken after the run see both processes running and
+    // not killed.
+    anyhow::ensure!(
+        running(&pid)? && running(&descendant)? && !killed(&pid)? && !killed(&descendant)?,
+        "control: the program and its descendant did not read as running before the stop"
     );
     let takeover = Lease::acquire_with(
         BUCKET,
@@ -672,37 +780,44 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
     } else {
         Wait::ZERO
     });
+    // These readings come before this test kills anything itself: they show whether either
+    // process could still run once the run returned.
+    let killed_on_return = killed(&pid).and_then(|parent| Ok((parent, killed(&descendant)?)));
     if ended.is_err() {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", pid.trim())])
-            .status();
+        kill_group(&pid);
     }
     supervisor
         .join()
         .map_err(|_| anyhow::anyhow!("the supervisor panicked"))?;
     terminated?;
     let elapsed = started.elapsed();
-    std::thread::sleep(Wait::from_millis(100));
-    let parent_running = process_state(&pid)?.is_some_and(|state| state != 'Z');
-    let descendant_running = process_state(&descendant)?.is_some_and(|state| state != 'Z');
-    let activity = std::fs::metadata(dir.join("activity"))?.len();
+    let (parent_killed, descendant_killed) = killed_on_return?;
+    // A killed process exits once the kernel next runs it, however long a loaded machine takes.
+    let exited = wait_until(30, "forced shutdown left processes running", || {
+        Ok(!running(&pid)? && !running(&descendant)?)
+    });
+    let parent_running = running(&pid)?;
+    let descendant_running = running(&descendant)?;
+    let written = file_size(&activity)?;
     std::thread::sleep(Wait::from_millis(200));
-    let stopped_activity = std::fs::metadata(dir.join("activity"))?.len();
-    takeover.check()?;
-    if parent_running || descendant_running {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", pid.trim())])
-            .status();
+    let written_later = file_size(&activity)?;
+    if exited.is_err() {
+        kill_group(&pid);
     }
+    takeover.check()?;
     remove(&dir)?;
     assert_eq!(ended, Ok(Ok(1)), "the run did not end as a lost lease");
     assert!(
         elapsed < Wait::from_secs(32),
         "the program outlived its shutdown grace: {elapsed:?}"
     );
+    assert!(
+        parent_killed && descendant_killed,
+        "the run returned before it killed the program and its descendant: parent {parent_killed}, descendant {descendant_killed}"
+    );
     assert!(!parent_running && !descendant_running, "forced shutdown left processes running: parent {parent_running}, descendant {descendant_running}");
     assert_eq!(
-        activity, stopped_activity,
+        written, written_later,
         "the descendant kept working after forced shutdown"
     );
     Ok(())
