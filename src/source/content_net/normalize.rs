@@ -8,17 +8,24 @@ use unicode_normalization::UnicodeNormalization as _;
 /// `text` as a reader of it would see it, when that differs from how it reads: folded
 /// iCalendar lines unfolded, HTML tags taken out, entities and percent-escapes decoded, folded
 /// to NFKC, every format character (`\p{Cf}`, soft hyphens and zero-width characters among them)
-/// dropped, every control character (`\p{Cc}`) but tab, line feed and carriage return dropped,
-/// as the human printers drop them ([`crate::output::printable`]), Unicode dashes read as `-`,
-/// and a line break after a hyphen joined. `None` when `text` holds nothing any of those would
-/// change.
-pub(super) fn normalized(text: &str) -> Option<String> {
-    if !text.bytes().any(|byte| {
-        matches!(byte, b'<' | b'&' | b'%' | b'\n')
-            || !byte.is_ascii()
-            || (byte.is_ascii_control() && !matches!(byte, b'\t' | b'\r'))
-    }) {
-        return None;
+/// dropped, Unicode dashes read as `-`, and a line break after a hyphen joined.
+///
+/// That reading comes in two forms, each `None` when it would not differ from `text`: the first
+/// keeps control characters (`\p{Cc}`), so one an escape decodes to (`X%01SYNTH-12`) still bounds
+/// a key or separates a term's words; the second reads vertical tab, form feed and U+0085 as a
+/// space and drops every other control character but tab, line feed and carriage return, so a
+/// key that NULs split (UTF-16 read without its byte-order mark) reads whole. The net withholds
+/// what either form names.
+pub(super) fn normalized(text: &str) -> [Option<String>; 2] {
+    // Markup, an escape, a line break or a character beyond ASCII: what the reading can change.
+    let rewritable = text
+        .bytes()
+        .any(|byte| matches!(byte, b'<' | b'&' | b'%' | b'\n') || !byte.is_ascii());
+    let controls = text
+        .bytes()
+        .any(|byte| byte.is_ascii_control() && !matches!(byte, b'\t' | b'\n' | b'\r'));
+    if !rewritable && !controls {
+        return [None, None];
     }
     let unfolded = unfold(text);
     let untagged = strip_tags(&unfolded);
@@ -26,16 +33,28 @@ pub(super) fn normalized(text: &str) -> Option<String> {
     let unescaped = decode_percents(&decoded);
     let read = unescaped
         .nfkc()
-        .filter(|c| {
-            get_general_category(*c) != GeneralCategory::Format
-                && (!c.is_control() || matches!(c, '\t' | '\n' | '\r'))
-        })
+        .filter(|c| get_general_category(*c) != GeneralCategory::Format)
         .map(|c| match c {
             '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FE58}' | '\u{FE63}' | '\u{FF0D}' => '-',
             c => c,
         })
         .collect::<String>();
-    Some(join_hyphenated_lines(read))
+    let dropped = read
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+        .then(|| {
+            join_hyphenated_lines(
+                read.chars()
+                    .filter_map(|c| match c {
+                        '\u{b}' | '\u{c}' | '\u{85}' => Some(' '),
+                        c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => None,
+                        c => Some(c),
+                    })
+                    .collect(),
+            )
+        });
+    let kept = rewritable.then(|| join_hyphenated_lines(read));
+    [kept, dropped]
 }
 
 /// `text` with each line break that follows a hyphen taken out, with the spaces and tabs that

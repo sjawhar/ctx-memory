@@ -136,13 +136,13 @@ fn a_key_is_matched_through_escapes_format_characters_and_compatibility_forms() 
     Ok(())
 }
 
-/// The net reads text as the human printers show it ([`crate::output::printable`]): every
-/// control character but tab, line feed and carriage return is dropped. So a key that NULs
-/// split, as reading UTF-16 with no byte-order mark as UTF-8 splits every character, still names
-/// the key, as do a bell and an escape inside it. Control: the same text naming another key does
-/// not match, and the text with no control character matches.
+/// The net also reads text with its control characters dropped: every one but tab, line feed
+/// and carriage return, after vertical tab, form feed and U+0085 are read as a space. So a key
+/// that NULs split, as reading UTF-16 with no byte-order mark as UTF-8 splits every character,
+/// still names the key, as do a bell, an escape and a C1 control inside it. Control: the same
+/// text naming another key does not match, and the text with no control character matches.
 #[test]
-fn a_key_that_control_characters_split_is_read_as_the_printers_show_it() -> Result<()> {
+fn a_key_that_control_characters_split_is_read_whole() -> Result<()> {
     let synth = net(&["SYNTH"])?;
     let utf16_le = |text: &str| text.chars().flat_map(|c| [c, '\0']).collect::<String>();
     for (text, other) in [
@@ -158,6 +158,60 @@ fn a_key_that_control_characters_split_is_read_as_the_printers_show_it() -> Resu
         assert!(!synth.matches(&other), "{other:?}");
     }
     assert!(synth.matches("the follow-up is tracked in SYNTH-12"));
+    Ok(())
+}
+
+/// The reading with control characters dropped is beside, not instead of, the reading that keeps
+/// them, and a hit in either withholds. So a control character an escape decodes to, which is the
+/// only boundary before a key or the only space inside a term, still bounds it, as it did before
+/// control characters were dropped; a key split by a NUL is named; and a control character
+/// written as itself bounds as before. Control: each text naming another key or term is named by
+/// neither reading.
+#[test]
+fn a_control_character_an_escape_decodes_to_still_bounds_a_key_or_a_term() -> Result<()> {
+    let net = ContentNet::build(
+        &NetLists {
+            keys: &["SYNTH".to_owned()],
+            terms: &["Project Falcon".to_owned()],
+            ..NetLists::default()
+        },
+        &|_| Ok(None),
+    )?;
+    let key = || Some(Hit::Key("SYNTH".to_owned()));
+    for (text, other, hit) in [
+        ("X%01SYNTH-12", "X%01SYNTHB-12", key()),
+        ("X&#1SYNTH-12", "X&#1SYNTHB-12", key()),
+        ("X%C2%85SYNTH-12", "X%C2%85SYNTHB-12", key()),
+        ("X%7FSYNTH-12", "X%7FSYNTHB-12", key()),
+        ("Project%0BFalcon", "Project%0BFalconer", Some(Hit::Term)),
+        (
+            "Project&#11;Falcon",
+            "Project&#11;Falconer",
+            Some(Hit::Term),
+        ),
+        (
+            "Project%C2%85Falcon",
+            "Project%C2%85Falconer",
+            Some(Hit::Term),
+        ),
+        (
+            "Project&#12;Falcon",
+            "Project&#12;Falconer",
+            Some(Hit::Term),
+        ),
+        ("SYN\0TH-12", "SYN\0THB-12", key()),
+        ("X\u{1}SYNTH-12", "X\u{1}SYNTHB-12", key()),
+        ("X&#1;SYNTH-12", "X&#1;SYNTHB-12", key()),
+        (
+            "Project\u{b}Falcon",
+            "Project\u{b}Falconer",
+            Some(Hit::Term),
+        ),
+        ("SYNTH-\r\n12", "SYNTHB-\r\n12", key()),
+    ] {
+        assert_eq!(net.hit_in(text), hit, "{text:?}");
+        assert_eq!(net.hit_in(other), None, "{other:?}");
+    }
     Ok(())
 }
 

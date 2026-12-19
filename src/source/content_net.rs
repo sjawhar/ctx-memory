@@ -388,13 +388,17 @@ impl ContentNet {
     }
 
     /// Why the net withholds an item whose text is `text`: an excluded key or term it names, as
-    /// it reads or as a reader of it would see it ([`normalized`]).
+    /// it reads or as a reader of it would see it, in either form [`normalized`] gives.
     pub(super) fn hit_in(&self, text: &str) -> Option<Hit> {
         if !self.has_text_net() {
             return None;
         }
-        self.hit_as_read(text)
-            .or_else(|| normalized(text).and_then(|seen| self.hit_as_read(&seen)))
+        self.hit_as_read(text).or_else(|| {
+            normalized(text)
+                .into_iter()
+                .flatten()
+                .find_map(|seen| self.hit_as_read(&seen))
+        })
     }
 
     /// The excluded key, term or repository `text` names as it reads.
