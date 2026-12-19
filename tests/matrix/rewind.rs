@@ -653,6 +653,89 @@ fn a_rewound_room_keeps_a_bridge_batch_longer_than_a_page() -> Result<()> {
     Ok(())
 }
 
+/// What a rewind stores of a busy room: 2,100 messages dated after `from` and before the first
+/// fetch's 24-hour backfill, placed before the event the cursor keeps. Returns how many records
+/// of the room the fetches after the rewind stored, and every warning their windows carry.
+fn busy_room_rewound(label: &str, timestamp_to_event: bool) -> Result<(u64, Vec<String>)> {
+    let now = Utc::now().trunc_subsecs(0);
+    let ends = [50, 40, 30, 20, 10].map(|minutes| now - Duration::minutes(minutes));
+    let [first_end, ..] = ends;
+    let server = homeserver()?;
+    if !timestamp_to_event {
+        server.without_timestamp_to_event()?;
+    }
+    let busy = (first_end - Duration::hours(30)).timestamp_millis();
+    for index in 0..2100_i64 {
+        server.text(FAMILY, ALICE, busy + index * 1000, &format!("Busy {index}"))?;
+    }
+    server.text(
+        FAMILY,
+        ALICE,
+        (first_end - Duration::minutes(60)).timestamp_millis(),
+        "Family news",
+    )?;
+    let root = scratch(label)?;
+    let tree = tree_with(&root, &server, "")?;
+    let data = root.join("data");
+
+    let mut outputs = vec![fetch(&root, &tree, first_end)?];
+    let from = first_end - Duration::hours(31);
+    tree_with(&root, &server, &entry(FAMILY, from, ends[1]))?;
+    for end in &ends[1..] {
+        outputs.push(fetch(&root, &tree, *end)?);
+    }
+    let windows = manifests(&data);
+    remove(&root)?;
+
+    for output in &outputs {
+        assert_ok(output);
+    }
+    let rewinding = outputs.get(1).context("no fetch after the rewind")?;
+    assert_rewound(&rewind_lines(rewinding), FAMILY, from)?;
+    let windows = windows?;
+    let mut stored = 0;
+    let mut warnings = Vec::new();
+    for window in windows.iter().skip(1) {
+        stored += room(window, FAMILY)?.records;
+        if let Some(said) = window.get("warnings").and_then(Value::as_array) {
+            warnings.extend(said.iter().map(Value::to_string));
+        }
+    }
+    Ok((stored, warnings))
+}
+
+/// A busy room whose gap is longer than the read back from the kept event reaches, on a
+/// homeserver with `/timestamp_to_event`: the room is read forward from `from` instead, across
+/// runs, so all 2,100 messages are stored and no window says a span was left unread.
+#[test]
+fn a_rewound_busy_room_is_read_whole_from_its_time() -> Result<()> {
+    let (stored, warnings) = busy_room_rewound("cli-rewind-busy", true)?;
+    assert_eq!(stored, 2100, "{warnings:?}");
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.contains("pages back from where")),
+        "{warnings:?}"
+    );
+    Ok(())
+}
+
+/// Control, and the documented limit of a homeserver without `/timestamp_to_event`: the read
+/// back from the kept event stops at 20 pages of 100, so 2,000 of the 2,100 are stored and a
+/// window names the span left unread.
+#[test]
+fn a_rewound_busy_room_without_timestamp_to_event_reads_twenty_pages_back() -> Result<()> {
+    let (stored, warnings) = busy_room_rewound("cli-rewind-busy-no-ts", false)?;
+    assert_eq!(stored, 2000, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("20 pages back from where this room's read starts")),
+        "{warnings:?}"
+    );
+    Ok(())
+}
+
 /// An entry that reaches the fetch job after its `at` — a held change merged late, after
 /// fetches moved the room's cursor past `at` — still applies, once.
 #[test]
