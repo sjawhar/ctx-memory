@@ -10,7 +10,7 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{Context as _, Result};
 
 /// The file's name at the tree root.
 pub const EXTRACT_FILE: &str = "extract.toml";
@@ -78,22 +78,8 @@ pub fn transcript_streams(tree_root: &Path) -> Result<Vec<String>> {
 ///
 /// # Errors
 ///
-/// Returns an error when the file cannot be read, or the setting is not a string naming an IANA
-/// time zone.
+/// Returns an error when the file cannot be read, or is not the settings' shape, as when the
+/// setting names no IANA time zone.
 pub fn meetings_zone(tree_root: &Path) -> Result<Option<chrono_tz::Tz>> {
-    let Some(table) = load(tree_root)? else {
-        return Ok(None);
-    };
-    let Some(zone) = table
-        .get("meetings")
-        .and_then(|meetings| meetings.get("zone"))
-    else {
-        return Ok(None);
-    };
-    let name = zone
-        .as_str()
-        .ok_or_else(|| anyhow!("{EXTRACT_FILE}: meetings.zone is not a string"))?;
-    name.parse::<chrono_tz::Tz>()
-        .map(Some)
-        .map_err(|_| anyhow!("{EXTRACT_FILE}: meetings.zone {name:?} is no IANA time zone name"))
+    Ok(config(tree_root)?.meetings.zone)
 }

@@ -281,7 +281,8 @@ fn changes_and_rows(
 }
 
 /// Check 4's rule for `superseded_by`: it comes only with the state `replaced`, and names a
-/// record of the unit, a current value of one of its series, or a new record of the answer.
+/// record of the unit, a current value of one of its series, or a new record of the answer,
+/// never the record itself.
 fn superseded_by(
     id: &str,
     path: &str,
@@ -300,7 +301,13 @@ fn superseded_by(
             ),
         ));
     }
-    if !replaceable.contains(replacement) {
+    if replacement == path {
+        reasons.push(Reason::new(
+            "superseded-by",
+            id,
+            format!("{id} ({path}): superseded_by names {replacement}, the record itself"),
+        ));
+    } else if !replaceable.contains(replacement) {
         reasons.push(Reason::new(
             "superseded-by",
             id,

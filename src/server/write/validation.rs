@@ -600,8 +600,6 @@ fn rules_findings(sweep: &sweep::Findings) -> Vec<Finding> {
     findings
 }
 
-pub(super) use crate::tree::instruction_file;
-
 /// Whether `path` names the rules page, in any letter case: a filesystem that folds case
 /// would take `RULES.md` for it, and a reader that looks for it by name would too.
 pub(super) fn is_rules_page(path: &str) -> bool {

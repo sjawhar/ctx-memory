@@ -529,9 +529,10 @@ fn with_new(mut answer: Value, new: Value) -> Value {
 }
 
 /// `superseded_by` comes only with the state `replaced`, and names a given record, a current
-/// value of one of the unit's series, or a new record of this answer by its key. Control: the
-/// key of a new record passes. A build that takes any value with a `/` takes
-/// `../../../etc/passwd`.
+/// value of one of the unit's series, or a new record of this answer by its key, never the
+/// record itself. Control: the key of a new record passes. A build that takes any value with a
+/// `/` takes `../../../etc/passwd`, and one that takes any given record takes the record's own
+/// path.
 #[test]
 fn superseded_by_comes_only_with_replaced_and_names_a_record_the_answer_can_name() -> Result<()> {
     let question = question_unit()?;
@@ -547,7 +548,11 @@ fn superseded_by_comes_only_with_replaced_and_names_a_record_the_answer_can_name
         refusals(&question, &replaced("confirm-the-launch"))?,
         Vec::<String>::new()
     );
-    for by in ["../../../etc/passwd", "anything/at-all"] {
+    for by in [
+        "../../../etc/passwd",
+        "anything/at-all",
+        "questions/launch-date.md",
+    ] {
         let refused = refusals(&question, &replaced(by))?;
         assert!(mentions(&refused, by), "{by}: {refused:?}");
     }

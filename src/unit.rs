@@ -725,7 +725,7 @@ pub(crate) fn notes_stored(sources: &Sources<'_>, doc: &Doc) -> Result<bool> {
     let meeting = crate::settle::meeting::Meeting {
         date,
         transcript_streams: &sources.meetings.transcript_streams,
-        zone: sources.meetings.zone,
+        zone: sources.meetings.zone.unwrap_or(chrono_tz::Tz::UTC),
     };
     crate::settle::meeting::holds_own_notes(&meeting, &titled.iter().collect::<Vec<_>>())
 }

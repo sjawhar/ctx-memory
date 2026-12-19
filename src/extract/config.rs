@@ -48,35 +48,25 @@ pub struct Tiers {
 }
 
 /// `[meetings]`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Meetings {
     /// The streams whose every message is a meeting transcript.
     #[serde(default)]
     pub transcript_streams: Vec<String>,
-    /// The IANA zone a meeting record with no event time reads its transcripts' days in; `UTC`
-    /// when the file names none. A name that is no IANA zone is refused, as an unknown key is.
-    #[serde(default = "utc", deserialize_with = "iana_zone")]
-    pub zone: Tz,
-}
-
-impl Default for Meetings {
-    fn default() -> Self {
-        Self {
-            transcript_streams: Vec::new(),
-            zone: utc(),
-        }
-    }
-}
-
-fn utc() -> Tz {
-    Tz::UTC
+    /// The IANA zone a meeting record with no event time reads its transcripts' days in, or
+    /// `None` when the file names none, which is UTC. A name that is no IANA zone is refused, as
+    /// an unknown key is. The one parser of the setting: `ctx settle`, `ctx sweep` and the
+    /// thread unit all read it through here.
+    #[serde(default, deserialize_with = "iana_zone")]
+    pub zone: Option<Tz>,
 }
 
 /// An IANA zone name, such as `America/Los_Angeles`.
-fn iana_zone<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Tz, D::Error> {
+fn iana_zone<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Tz>, D::Error> {
     let name = String::deserialize(deserializer)?;
     name.parse::<Tz>()
+        .map(Some)
         .map_err(|_| de::Error::custom(format!("{name} is no IANA time zone name")))
 }
 

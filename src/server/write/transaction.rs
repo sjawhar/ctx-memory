@@ -17,10 +17,11 @@ use crate::tree::record_path;
 
 use super::super::{identity::Caller, unpoisoned, Deadline, FindingsCache};
 use super::validation::{
-    check, credential_findings, in_the_way, ingest_notes_path, inside_the_tree, instruction_file,
-    is_rules_page, structure, too_long, unloaded, Base, Structure,
+    check, credential_findings, in_the_way, ingest_notes_path, inside_the_tree, is_rules_page,
+    structure, too_long, unloaded, Base, Structure,
 };
 use super::{Applied, Change, Edit, Named, Shared, Unheld};
+use crate::tree::instruction_file;
 
 /// Why one write did not happen.
 ///
