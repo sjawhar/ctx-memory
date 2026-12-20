@@ -15,7 +15,6 @@ mod policy;
 #[path = "../support/progress.rs"]
 mod progress;
 mod repeats;
-mod review_capture;
 mod settle;
 /// The server tests' helpers: a real `ctx serve` child and the fixtures it serves, so a live
 /// session can read through the real client against a real server.
