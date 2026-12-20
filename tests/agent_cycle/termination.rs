@@ -98,7 +98,8 @@ const HOOK_VARIABLES: &[&str] = &[
 ///   a signal it kept: for `$TERM_BEFORE_OMP`, holds the subshell until omp has started or omp's
 ///   process has exited (`ps` reads it as a zombie or finds it gone), so the signal passed on
 ///   never lands in the moment a just-forked process loses it. With no `ps` on `PATH` it says so
-///   and ends the subshell, so the test fails rather than catch its fault only some of the time.
+///   and ends the subshell, so that test fails rather than catch its fault only some of the time;
+///   other tests do not need `ps`.
 /// - `session_noted`, in the subshell once it has noted omp's process: writes `<dir>.noted`.
 /// - `after_omp_exit`, in the subshell once it has noted that omp exited: a termination signal
 ///   to the subshell, `$TERM_AFTER_OMP_EXIT`.
@@ -150,8 +151,8 @@ after_omp_start() {
 	sh -c 'kill -TERM "$PPID"'
 }
 before_pass_on() {
-	command -v ps >/dev/null || { echo "test hook: no ps" >&2; exit 1; }
 	[ "${1##*/}" = "${TERM_BEFORE_OMP-}" ] || return 0
+	command -v ps >/dev/null || { echo "test hook: no ps" >&2; exit 1; }
 	waited=0
 	until [ -e "$1.omp-started" ]; do
 		state=$(ps -o stat= -p "$2" 2>/dev/null | tr -d ' ')
