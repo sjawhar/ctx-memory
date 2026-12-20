@@ -309,16 +309,21 @@ fn sublimit_windows_obey_the_aggregate_byte_limit() -> Result<()> {
     Ok(())
 }
 
-/// A window that holds whole many messages the index notes takes the write lock once per batch
-/// of 256, not once for the whole window: one window can hold whole as many messages as it has
-/// records, and in `ctx serve` a command holds the tree while that write runs. Every message is
-/// held whole either way, and the window's own records go in under one more lock.
+/// A window that holds whole many messages the index notes reads the window that held them once,
+/// and takes the write lock once per batch ([`crate::store::cited::hold_batch`]), not once for
+/// the whole window: one window can hold whole as many messages as it has records, and in
+/// `ctx serve` a command holds the tree while that write runs. Every message is held whole
+/// either way, and the window's own records go in under one more lock. The test sets a batch of
+/// 256, so its 600 messages take three.
 #[test]
 fn one_windows_promotions_take_the_write_lock_a_batch_at_a_time() -> Result<()> {
     use crate::config::TreeConfig;
     use crate::eligibility::Eligibility;
+    use crate::store::cited::HOLD_BATCH_IN_TEST;
     use crate::store::dropped::batch_probe;
+    use crate::windows::read_probe::{reads_of, RECORDS};
     let messages: usize = 600;
+    let batch: usize = 256;
     let root = scratch("promotion-batches")?;
     let data = DataDir::new(root.join("data"));
     let comments: Vec<Record> = (0..messages)
@@ -343,9 +348,15 @@ fn one_windows_promotions_take_the_write_lock_a_batch_at_a_time() -> Result<()> 
     let state = StateDir::new(root.join("state"));
     drop(Store::load(&data, &state, &ruled)?);
     window(&data, "20261025T110000Z-0000", at(11), &comments)?;
+    let old_window = data.windows().join("20261025T100000Z-0000");
+    let before = reads_of(&old_window, RECORDS);
     batch_probe::reset();
-    let store = Store::load(&data, &state, &Keep::everything())?;
+    HOLD_BATCH_IN_TEST.with(|size| size.set(Some(batch)));
+    let loaded = Store::load(&data, &state, &Keep::everything());
+    HOLD_BATCH_IN_TEST.with(|size| size.set(None));
+    let store = loaded?;
     let batches = batch_probe::taken();
+    let scans = reads_of(&old_window, RECORDS) - before;
     let noted: i64 = store
         .conn
         .query_row("SELECT COUNT(*) FROM dropped", [], |row| row.get(0))?;
@@ -362,8 +373,9 @@ fn one_windows_promotions_take_the_write_lock_a_batch_at_a_time() -> Result<()> 
     assert_eq!(whole, i64::try_from(messages)?, "control: every message");
     assert_eq!(
         batches,
-        messages.div_ceil(256),
+        messages.div_ceil(batch),
         "one window's promotions must take the lock a batch at a time"
     );
+    assert_eq!(scans, 1, "the old window must be scanned once per load");
     Ok(())
 }

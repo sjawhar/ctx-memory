@@ -14,10 +14,30 @@ use super::{Keep, Store};
 use crate::context::Context;
 use crate::pointer::Schemes;
 
-/// How many messages a load holds whole at a time ([`Store::hold_cited`],
-/// [`Store::retry_stuck`]): their bodies are read and held together, and each window that holds
-/// any of them is read once.
-pub(super) const HOLD_BATCH: usize = 256;
+/// How many messages a load holds whole in one write transaction ([`Store::hold_cited`],
+/// [`Store::retry_stuck`], and a window's promotions): their bodies are read and held together,
+/// and each window that holds any of them is read once. Each transaction costs a sync of the
+/// index, which takes tens of milliseconds on a busy disk, so a batch this size keeps the syncs
+/// few while one batch's transaction stays far inside the five seconds another writer waits
+/// ([`super::BUSY_TIMEOUT`]); `src/store/tests/promotion.rs` measures one.
+const HOLD_BATCH: usize = 8192;
+
+#[cfg(test)]
+thread_local! {
+    /// A batch size for the loads a test runs on its own thread, in place of [`HOLD_BATCH`], so
+    /// a test can see several batches without writing thousands of messages.
+    pub(in crate::store) static HOLD_BATCH_IN_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The batch size of a load's promotions: [`HOLD_BATCH`], or a test's own.
+pub(super) fn hold_batch() -> usize {
+    #[cfg(test)]
+    if let Some(batch) = HOLD_BATCH_IN_TEST.with(std::cell::Cell::get) {
+        return batch;
+    }
+    HOLD_BATCH
+}
 
 impl Store {
     /// Holds whole every message `keep` cites that the index notes, as a rebuild under those
@@ -31,7 +51,7 @@ impl Store {
     /// those records' digests. A context whose citations this index was found to hold whole is
     /// not checked again ([`Context::citations_held`]). Citations already read as a set, as the
     /// server's start reads them, are each looked up. A lookup costs two indexed reads, and
-    /// windows are read only for a cited message the index still notes, [`HOLD_BATCH`] messages
+    /// windows are read only for a cited message the index still notes, [`hold_batch`] messages
     /// at a time.
     ///
     /// A message one of whose versions is in no window, or in a window that cannot be read,
@@ -138,7 +158,7 @@ impl Store {
         }
         let noted = self.noted_among(cited)?;
         let pointers: Vec<&String> = noted.keys().collect();
-        for batch in pointers.chunks(HOLD_BATCH) {
+        for batch in pointers.chunks(hold_batch()) {
             let batch: BTreeSet<String> = batch.iter().map(|pointer| (*pointer).clone()).collect();
             for pointer in self.promote(&batch)? {
                 if let Some(citations) = noted.get(&pointer) {
@@ -154,6 +174,16 @@ impl Store {
     /// each is said on standard error with why, naming the window.
     pub(super) fn promote(&self, pointers: &BTreeSet<String>) -> Result<BTreeSet<String>> {
         let mut bodies = Bodies::of(&self.conn, &self.windows, pointers)?;
+        self.promote_prepared(pointers, &mut bodies)
+    }
+
+    /// Holds whole one batch using bodies read before the write lock. The notes are checked
+    /// again inside the transaction because another connection can promote them meanwhile.
+    pub(super) fn promote_prepared(
+        &self,
+        pointers: &BTreeSet<String>,
+        bodies: &mut Bodies,
+    ) -> Result<BTreeSet<String>> {
         let mut left = BTreeMap::new();
         let ready: BTreeSet<String> = pointers
             .iter()
@@ -172,7 +202,7 @@ impl Store {
             let transaction =
                 Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
                     .context("starting to hold noted messages whole")?;
-            left.extend(read_back(&transaction, &self.windows, &ready, &mut bodies)?);
+            left.extend(read_back(&transaction, &self.windows, &ready, bodies)?);
             transaction
                 .commit()
                 .context("committing the noted messages held whole")?;
@@ -203,7 +233,7 @@ impl Store {
             .collect::<rusqlite::Result<_>>()
             .context("collecting the stuck messages")?;
         let pointers: Vec<&String> = stuck.iter().collect();
-        for batch in pointers.chunks(HOLD_BATCH) {
+        for batch in pointers.chunks(hold_batch()) {
             let batch: BTreeSet<String> = batch.iter().map(|pointer| (*pointer).clone()).collect();
             self.promote(&batch)?;
         }

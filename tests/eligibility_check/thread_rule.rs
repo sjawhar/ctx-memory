@@ -19,7 +19,7 @@ pub(super) const BOT_ON_A_MENTION: &str = "gmail:cccccccccccccccc";
 
 /// A bot's mail that names `@example-perſon`, with a long s, which is not the person's ASCII
 /// login: dropped.
-const LONG_S: &str = "gmail:dddddddddddddddd";
+pub(super) const LONG_S: &str = "gmail:dddddddddddddddd";
 
 /// The fixture's window with a tree whose Gmail source rules GitHub's notification mail and
 /// whose context source takes `OPS-<n>` keys, and the three mails of [`MAIL_THREAD`], listed as

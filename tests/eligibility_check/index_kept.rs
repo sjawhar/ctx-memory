@@ -406,30 +406,48 @@ fn a_read_answers_under_another_writer_after_a_record_changed() -> Result<()> {
 /// The person's mail of the fixture's Gmail thread, long enough to be quoted.
 const OWN_TEXT: &str = "Closed as completed once the fix landed on the release branch, see OPS-71.";
 
+/// The text of the fixture's other dropped mail, whose long s keeps the rule dropping it: a
+/// second source of the same thread, read from its window as the index notes it.
+const OTHER_TEXT: &str =
+    "Lint passed for OPS-74 on the release branch, cc @example-perſon for the release note.";
+
 /// A noted mail of a Gmail thread whose line was removed from its window by hand is left out of
 /// the quote check of another mail of that thread, which the index holds whole. A quote found in
 /// the mails that can be read verifies, and standard error names the mail left out and its
 /// window. A quote found in none of them fails, naming that mail, and never passes.
 #[test]
 fn a_gmail_sibling_removed_by_hand_does_not_break_the_quote_check_of_another_mail() -> Result<()> {
-    use super::thread_rule::{mail_window, BOT_ON_A_MENTION, MAIL_THREAD, OWN_THREAD};
+    use super::thread_rule::{mail_window, BOT_ON_A_MENTION, LONG_S, MAIL_THREAD, OWN_THREAD};
     let fixture = mail_window()?;
     fixture.edit_records(|records| {
         for record in records.iter_mut() {
-            if is_record_of(record, OWN_THREAD) {
-                *record
-                    .pointer_mut("/record/text")
-                    .context("the person's mail's text")? = json!(OWN_TEXT);
-            }
+            let text = if is_record_of(record, OWN_THREAD) {
+                OWN_TEXT
+            } else if is_record_of(record, LONG_S) {
+                OTHER_TEXT
+            } else {
+                continue;
+            };
+            *record
+                .pointer_mut("/record/text")
+                .context("a mail's text")? = json!(text);
         }
         Ok(())
     })?;
-    let quoting = |quote: &str| -> Result<()> {
+    let quoting = |claims: &[(&str, &str)]| -> Result<()> {
         std::fs::create_dir_all(fixture.path("tree/decisions"))?;
+        let mut written = String::new();
+        for (quote, source) in claims {
+            use std::fmt::Write as _;
+            writeln!(
+                written,
+                "  - quote: \"{quote}\"\n    source: \"{source}\"\n    tier: 1"
+            )?;
+        }
         fixture.write(
             "tree/decisions/closed.md",
             &format!(
-                "---\ntype: decision\nstatus: open\nquotes:\n  - quote: \"{quote}\"\n    source: \"{OWN_THREAD}\"\n    tier: 1\n---\nThe crash is fixed.\n"
+                "---\ntype: decision\nstatus: open\nquotes:\n{written}---\nThe crash is fixed.\n"
             ),
         )?;
         Ok(())
@@ -440,9 +458,14 @@ fn a_gmail_sibling_removed_by_hand_does_not_break_the_quote_check_of_another_mai
         records.retain(|record| !is_record_of(record, BOT_ON_A_MENTION));
         Ok(())
     })?;
-    quoting(OWN_TEXT)?;
+    // Two claims, on the two mails of the thread that can be read: the line that names the mail
+    // neither read could give is said once for the check, not once for each thread read.
+    quoting(&[(OWN_TEXT, OWN_THREAD), (OTHER_TEXT, LONG_S)])?;
     let held = fixture.ctx(&["--json", "cite", "verify"])?;
-    quoting("Reopened because the fix never landed on the release branch at all.")?;
+    quoting(&[(
+        "Reopened because the fix never landed on the release branch at all.",
+        OWN_THREAD,
+    )])?;
     let (wrong, wrong_exit) = json_of(&fixture, &["cite", "verify"])?;
 
     assert!(
@@ -456,11 +479,18 @@ fn a_gmail_sibling_removed_by_hand_does_not_break_the_quote_check_of_another_mai
         "a quote found in the mails that can be read verifies: {} {warned}",
         stdout(&held)
     );
+    assert_eq!(
+        warned
+            .matches(&format!(
+                "ctx: left out of a thread this record quotes, as it cannot be read: {BOT_ON_A_MENTION}"
+            ))
+            .count(),
+        1,
+        "standard error names the mail left out once for the check: {warned}"
+    );
     assert!(
-        warned.contains(BOT_ON_A_MENTION)
-            && warned.contains("left out")
-            && warned.contains(&format!("is not in window {WINDOW}")),
-        "standard error names the mail left out and its window: {warned}"
+        warned.contains(&format!("is not in window {WINDOW}")),
+        "standard error names the window it could not read: {warned}"
     );
     assert_eq!(wrong_exit, Some(1), "a quote found nowhere fails: {wrong}");
     let why = wrong

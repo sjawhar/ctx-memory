@@ -35,7 +35,7 @@ mod probes;
 pub(crate) use probes::note_probe;
 #[cfg(test)]
 pub(super) use probes::{
-    batch_probe, insert_probe, memory_probe, race_probe, say_probe, scan_probe,
+    batch_probe, insert_probe, memory_probe, race_probe, say_probe, scan_probe, write_race_probe,
 };
 
 /// Says on standard error that `pointer` stays noted without its body, and why, naming the
@@ -789,19 +789,28 @@ fn insert_row(conn: &Connection, row: &Row) -> Result<()> {
     Ok(())
 }
 
-/// The noted versions of `pointers`.
+/// The noted versions of `pointers`, read [`LOOKUP`] pointers at a time: a load that holds whole
+/// a window's messages reads the notes twice, once before the write lock and once under it, so
+/// the cost of a statement per pointer tells on a window that sights many noted messages again.
 fn noted(conn: &Connection, pointers: &BTreeSet<String>) -> Result<Notes> {
+    /// How many pointers one statement asks for. Each lookup of this many is one prepared
+    /// statement, which SQLite's cache keeps, and every lookup but the last asks for this many.
+    const LOOKUP: usize = 512;
     let mut notes = Notes::new();
-    let mut lookup = conn
-        .prepare_cached(
-            "SELECT version, fetched_at, last_seen, window, COALESCE(delivered_window, window),
-                 source
-             FROM dropped WHERE pointer = ?1",
-        )
-        .context("preparing the noted versions lookup")?;
-    for pointer in pointers {
+    let all: Vec<&String> = pointers.iter().collect();
+    for chunk in all.chunks(LOOKUP) {
+        let places = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut lookup = conn
+            .prepare_cached(&format!(
+                "SELECT pointer, version, fetched_at, last_seen, window,
+                     COALESCE(delivered_window, window), source
+                 FROM dropped WHERE pointer IN ({places})"
+            ))
+            .context("preparing the noted versions lookup")?;
         let rows = lookup
-            .query_map([pointer], |row| {
+            .query_map(rusqlite::params_from_iter(chunk), |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -809,16 +818,17 @@ fn noted(conn: &Connection, pointers: &BTreeSet<String>) -> Result<Notes> {
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             })
-            .with_context(|| format!("reading the noted versions of {pointer}"))?;
+            .context("reading the noted versions")?;
         for row in rows {
-            let (version, fetched_at, last_seen, window, delivered_window, source) =
-                row.with_context(|| format!("reading a noted version of {pointer}"))?;
+            let (pointer, version, fetched_at, last_seen, window, delivered_window, source) =
+                row.context("reading a noted version")?;
             let window = WindowId::parse(&window)
                 .with_context(|| format!("reading the window of a noted version of {pointer}"))?;
             notes.insert(
-                (pointer.clone(), version),
+                (pointer, version),
                 Note {
                     window,
                     delivered_window,

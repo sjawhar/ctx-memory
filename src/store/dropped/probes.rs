@@ -21,6 +21,25 @@ pub(in crate::store) mod race_probe {
     }
 }
 
+/// Pauses a load after it decides which promotions stayed noted and before its window write.
+pub(in crate::store) mod write_race_probe {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce() -> anyhow::Result<()>>;
+    thread_local! {
+        static BEFORE_WRITE: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(in crate::store) fn install(hook: Hook) {
+        BEFORE_WRITE.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+
+    pub(in crate::store) fn run() -> anyhow::Result<()> {
+        let hook = BEFORE_WRITE.with(|slot| slot.borrow_mut().take());
+        hook.map_or(Ok(()), |run| run())
+    }
+}
+
 /// Counts the noted bodies held at once, read from windows or kept from a batch, over every read
 /// since the last reset: the largest number alive together, as a body counts from when it is read
 /// until the row made from it is dropped.

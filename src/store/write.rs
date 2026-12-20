@@ -142,22 +142,22 @@ impl Store {
             .map(|record| from.is_none_or(|(_, keep)| keep.keeps(record)))
             .collect();
         let kept = self.promote_noted(records, &held)?;
+        #[cfg(test)]
+        dropped::write_race_probe::run()?;
         self.put_decided(source, records, fetched_at, from, &held, &kept)
     }
 
-    /// Holds whole, before this batch's own write, every message it holds whole that the index
-    /// notes already, a batch of messages at a time ([`Store::promote`]), and returns the ones
-    /// it left noted. One window can hold whole as many messages as it has records, so a window
-    /// that sees a hundred thousand noted messages again under a relaxed rule would hold the
-    /// write lock for the whole lot in one transaction; here each batch is its own, and this
-    /// batch's write takes the lock once more for the records themselves.
+    /// Reads the noted bodies once per window before taking the write lock, then holds the
+    /// messages whole in batches. The selected bodies of this window's re-sighted messages
+    /// stay in memory until their batches commit.
     fn promote_noted(&self, records: &[Record], held: &[bool]) -> Result<BTreeSet<String>> {
         let noted = self.noted_and_held(records, held)?;
+        let mut bodies = dropped::Bodies::of(&self.conn, &self.windows, &noted)?;
         let pointers: Vec<&String> = noted.iter().collect();
         let mut kept = BTreeSet::new();
-        for batch in pointers.chunks(super::cited::HOLD_BATCH) {
+        for batch in pointers.chunks(super::cited::hold_batch()) {
             let batch: BTreeSet<String> = batch.iter().map(|pointer| (*pointer).clone()).collect();
-            kept.extend(self.promote(&batch)?);
+            kept.extend(self.promote_prepared(&batch, &mut bodies)?);
         }
         Ok(kept)
     }
@@ -218,9 +218,10 @@ impl Store {
                 let scheme = Self::record_scheme(record)?;
                 let version = version(record)?;
                 let noted = if *held {
-                    // A message held whole before the lock that stayed noted is noted here too,
-                    // and recorded as stuck; it was said on standard error where it stayed.
-                    kept.contains(&record.pointer)
+                    // Another load can promote the message before this transaction takes the
+                    // lock. Do not recreate a note for a message now held whole.
+                    (kept.contains(&record.pointer)
+                        && Self::is_noted(&transaction, &record.pointer)?)
                         || self.stays_noted(&transaction, &record.pointer, &mut bodies)?
                 } else {
                     !Self::holds_whole(&transaction, &record.pointer)?

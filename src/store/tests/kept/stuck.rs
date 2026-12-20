@@ -448,6 +448,42 @@ fn share_with_a_copy(root: &Path, label: &str, gone: bool) -> Result<DataDir> {
     Ok(data)
 }
 
+/// A second load can promote a message after the first load finds its window missing, but
+/// before that first load writes its sighting. The first load must not recreate its note or a
+/// stuck row after the second load has already held every version whole.
+#[test]
+fn concurrent_load_cannot_renote_a_message_another_load_promoted() -> Result<()> {
+    use crate::store::dropped::write_race_probe;
+    for _ in 0..10 {
+        let root = scratch("kept-concurrent-promotion")?;
+        let data = share_with_a_copy(&root, "ruled", true)?;
+        let other_root = root.clone();
+        let other_data = data.windows();
+        write_race_probe::install(Box::new(move || {
+            std::fs::rename(
+                other_root.join("aside"),
+                other_data.join("20261025T110000Z-0000"),
+            )?;
+            drop(built(&other_root, "ruled", &kept(&[])?)?);
+            Ok(())
+        }));
+        let first = built(&root, "ruled", &kept(&[])?);
+        let store = first?;
+        let notes = noted_versions(&store, BOT)?;
+        let stuck = stuck_rows(&root, "ruled")?;
+        let versions = store.versions(&pointer(BOT)?)?.len();
+        drop(store);
+        let again = built(&root, "ruled", &kept(&[])?)?;
+        let reread = again.versions(&pointer(BOT)?)?.len();
+        drop(again);
+        remove_scratch(&root)?;
+        assert_eq!(notes, 0, "a held message must not also be noted");
+        assert!(stuck.is_empty(), "a held message must not be stuck");
+        assert_eq!((versions, reread), (3, 3), "both loads keep every version");
+    }
+    Ok(())
+}
+
 /// A message a window should hold whole but cannot, as the window of one of its versions is
 /// gone, is recorded as stuck and its window is read: the two loads after the first parse no
 /// window whole, as a control where nothing is stuck does. Each retries that one message, and
