@@ -1,28 +1,42 @@
 # The disposition vocabulary of the runner, defined once and included by every program that reads
-# or writes it: what identifies a note, the shapes of a record path, of a window id, of a window
-# id as the server mints one and of a thread key, the reasons a session may give for a message no
-# record holds, how a ledger line spells the reason of a released thread or of a declined
-# handoff, and the names a run gives its sessions, which the ledger, the thread state, the session
-# results, the job log and the prompts carry. The strings here are the ones on disk, in the
-# disposition ledger and the thread state, so a change here changes what the ledger holds and
-# what counts as a complete line in it: what the runner keeps of a session's result line is never
-# what it then ignores in the ledger as incomplete.
+# or writes it: the shapes of a record path, of a window id, of a window id as the server mints
+# one and of a thread key, the reasons a session may give for a message no record holds, how a
+# ledger line spells the reason of a released thread or of a declined handoff, the names a run
+# gives its sessions, which the ledger, the thread state, the session results, the job log and the
+# prompts carry, and how thread mode's `ctx extract` lines are read. The strings here are the ones
+# on disk, in the disposition ledger and the thread state, so a change here changes what the
+# ledger holds and what counts as a complete line in it: what the runner keeps of a session's
+# result line is never what it then ignores in the ledger as incomplete.
 
 # Whether the input is the name of a session of execution $execution, in any task attempt of it:
 # the execution's name, then `.a<N>` for a later attempt N from 1 to 99 (run-cycle.sh's run_name),
 # then nothing (a cycle's session, or the runner's own requests), `-retry` (its fresh session),
 # `.t<K>` (ctx extract's call for the run's thread K), or `.c<K>`, `.c<K>r`, `.c<K>a` and `.c<K>b`
 # (chunk K of a maintenance pass, its fresh session, and the two halves its records run again as
-# when its time limit stopped it). It also takes the names the earlier thread mode's sessions had,
-# which the trial driver reads in that mode's runs: `.r<R>w<K>` (worker K of round R), `.r<R>v<K>`
-# (review K), `.r<R>x[<K>][r]` (the cross-thread step for chunk K of the notes, no number for the
-# first, and its fresh session) and `.r<R>g[r]` (the cite gate and its fresh session). $execution
-# must be an execution's name, letters, digits, `_` and `-` starting with a letter or digit, or
-# nothing is.
+# when its time limit stopped it). $execution must be an execution's name, letters, digits, `_`
+# and `-` starting with a letter or digit, or nothing is.
 def session_name($execution):
 	type == "string"
 	and ($execution | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_-]*$"))
-	and test("^" + $execution + "([.]a[1-9][0-9]?)?(-retry|[.]r[1-9][0-9]*(w[1-9][0-9]*|v[1-9][0-9]*|x([2-9]|[1-9][0-9]+)?r?|gr?)|[.]t[1-9][0-9]*|[.]c[1-9][0-9]*[rab]?)?$");
+	and test("^" + $execution + "([.]a[1-9][0-9]?)?(-retry|[.]t[1-9][0-9]*|[.]c[1-9][0-9]*[rab]?)?$");
+
+# The `message_end` lines of execution $execution's `ctx extract` calls, from an array of a job
+# log's JSON objects: one a model call, and one cost-0 line for a thread that made none, each
+# naming its thread and its session, a name session_name takes for the execution. Every other
+# line, and a line that names no such session, is left out.
+def extract_lines($execution):
+	map(select(.type == "message_end" and (.thread | type) == "string" and (.session | session_name($execution))));
+
+# Whether a `message_end` line is a model call: every line but a skipped or filtered thread's
+# cost-0 line, so an `error` line is one.
+def model_call: .message.stopReason | IN("skipped", "filtered") | not;
+
+# The sum of the costs of an array of `message_end` lines, and of their seconds: null, never a
+# zero, when a line has no cost or no duration_ms.
+def cost_sum: if all(.[]; (.cost | type) == "number") then map(.cost) | add // 0 else null end;
+def seconds_sum:
+	if all(.[]; (.duration_ms | type) == "number" and .duration_ms >= 0)
+	then (map(.duration_ms) | add // 0) / 1000 else null end;
 
 # The shape of the record path a disposition or a note names.
 def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
@@ -65,6 +79,16 @@ def window_id: type == "string" and test("^[0-9A-Za-z-]{1,64}$");
 # `\A` and `\z` anchor it to the whole string: jq's `$` also matches before a trailing newline.
 def minted_window_id: type == "string" and test("\\A[0-9]{8}T[0-9]{6}Z-[0-9A-Fa-f]{4}\\z");
 
+# The window thread $key's ledger entry covers once its `ctx extract` ended, from an array of
+# that extract's JSON lines: the `covered_through` of the thread's one `extract_end` line, when it
+# is a window id as the server mints one; null when the thread printed no such line or more than
+# one, or one whose `covered_through` has another shape (null for a held thread or a unit that
+# covers no window). Thread mode's runner moves the marker by it (threads.sh, extract_thread), and
+# the trial counts a thread done when it is a window.
+def extract_covered($key):
+	[.[] | select(.type == "extract_end" and .thread == $key)]
+	| if length == 1 and (.[0].covered_through | minted_window_id) then .[0].covered_through else null end;
+
 # The shape of a thread key that thread mode passes to `ctx extract`, one argument a key, and the
 # one `ctx extract` takes: a scheme of a lowercase letter, then lowercase letters, digits, `+`,
 # `.` or `-`; `:`; then 1 to 2,000 characters, none of them white space or a control character.
@@ -72,11 +96,6 @@ def minted_window_id: type == "string" and test("\\A[0-9]{8}T[0-9]{6}Z-[0-9A-Fa-
 # The cases `tests/support/thread_keys.rs` lists hold it and `ctx extract`'s key check to the same
 # answers.
 def thread_key: type == "string" and test("\\A[a-z][a-z0-9+.-]*:[^[:space:]\\p{Cc}]{1,2000}\\z");
-
-# What identifies a note of the earlier thread mode: its origin thread, the record it changes,
-# the pointer that proves the change, and the assigned new pointer it completes, null for a note
-# without one. The trial driver's reads of that mode's runs use it.
-def note_identity: [.thread, .record, .pointer, .for];
 
 # The reasons a session gives for a message no record holds.
 def worker_reasons: ["nothing-new", "not-a-record", "already-recorded"];

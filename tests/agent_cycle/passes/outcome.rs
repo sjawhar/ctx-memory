@@ -478,54 +478,6 @@ fn a_maintenance_pass_that_ended_on_a_model_error_gets_one_fresh_session() -> Re
     Ok(())
 }
 
-/// A pass's chunk results lie beside the thread workers' on the share, and `thread-report.sh`
-/// read over the whole directory reports threads: a chunk's result, which names records, adds no
-/// row and no cost to its total, and one with no cost does not fail it.
-#[test]
-fn the_thread_report_leaves_out_a_passs_chunk_results() -> Result<()> {
-    let dir = scratch("thread-report-chunks")?;
-    let write = |name: &str, result: &Value| -> Result<()> {
-        std::fs::write(dir.join(format!("{name}.result.json")), result.to_string())?;
-        Ok(())
-    };
-    let outcome = (|| -> Result<std::process::Output> {
-        write(
-            "trial-A.r1w1",
-            &json!({"session": "trial-A.r1w1", "threads": ["A"], "done": [], "cost": 0.42, "started": 100, "ended": 160, "turns": 2}),
-        )?;
-        write(
-            "pass-1.c1",
-            &json!({"session": "pass-1.c1", "kind": "chunk", "threads": [], "records": ["questions/q1.md"], "done": [], "cost": 2.0, "started": 100, "ended": 400, "turns": 9}),
-        )?;
-        write(
-            "pass-1.c2",
-            &json!({"session": "pass-1.c2", "kind": "chunk", "threads": [], "records": ["questions/q2.md"], "done": [], "cost": null, "started": 100, "ended": 400, "turns": 0}),
-        )?;
-        Ok(Command::new("sh")
-            .arg(crate::fixtures::repo().join("runner/thread-report.sh"))
-            .arg(&dir)
-            .output()?)
-    })();
-    remove_scratch(&dir)?;
-    let out = outcome?;
-    ensure!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let rows = String::from_utf8(out.stdout)?;
-    ensure!(
-        rows.lines().collect::<Vec<_>>()
-            == vec![
-                "thread_key\tsession\toutcome\tcost_usd\twall_seconds\tturns",
-                "A\ttrial-A.r1w1\tnot-done\t0.42\t60\t2",
-                "total\t\t\t0.42\t60\t2",
-            ],
-        "the report counted a chunk's result: {rows}"
-    );
-    Ok(())
-}
-
 /// A chunk's result keeps the fields its pass gives it and has a cost only when every model turn
 /// of its session reports one: their sum, 0 among them; one turn without usage leaves it null.
 #[test]

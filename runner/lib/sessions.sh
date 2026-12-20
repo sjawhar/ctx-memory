@@ -227,8 +227,7 @@ summarize_events() {
 		# a column, that a middle was elided, where to read the full output, that a line was shown
 		# only in part or exceeds its limit, or that some output was not saved
 		# (packages/tui/src/tools/output-meta.ts at the pinned release). A page notice, "[Showing
-		# lines 1-300 of …]", cuts nothing: it says how to read on. `omp_cut` in
-		# runner/lib/reads.jq recognizes the same notices for the trial read reports.
+		# lines 1-300 of …]", cuts nothing: it says how to read on.
 		def cut: result_text | split("\n")
 			| any(.[]; startswith("[") and endswith("]")
 				and (contains("Some lines truncated to ") or contains(" elided") or contains("for full output")
@@ -691,7 +690,6 @@ model_error_fields() {
 # Writes $1.result.json, the result of a maintenance pass's chunk session $1 (passes.sh): its name,
 # kind $2 (`chunk`), its start and end times, status $3 (judge_session's), its cost and its model
 # turns, and the fields of JSON object $4, which the pass builds from the chunk's records.
-# thread-report.sh leaves a chunk's result out of its thread report.
 write_session_result() {
 	result_end="$(cat "$1.ended")"
 	result_start="$(stat -c %Y "$1/.started")"

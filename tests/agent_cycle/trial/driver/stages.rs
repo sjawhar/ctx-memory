@@ -1,0 +1,536 @@
+//! The trial's cheap stages, each a check that stops it before a run spends: the overlay and the
+//! filter check, the settling map and the joined records it requires, the 1,000-thread guard, the
+//! reach stage and its control, and the C3 subset's stop, with the settled rule it and the C3
+//! table judge by.
+
+use super::*;
+use crate::fixtures::function_in;
+use crate::jq_programs::jq_version;
+
+/// The settling map is required: without `--c3-settling` the trial refuses with a usage error,
+/// exit 2, before it starts a server or a run, so the reach stage and the subset are never
+/// skipped while run B spends.
+#[test]
+fn the_trial_refuses_to_run_without_a_settling_map() -> Result<()> {
+    let rig = Rig::new()?;
+    let out = rig.trial_command(false, false, false, None)?.output()?;
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--c3-settling <map.tsv>"),
+        "{}",
+        stderr(&out)
+    );
+    for started in ["server-8181", "runs", "out"] {
+        assert!(!rig.root.join(started).exists(), "{started}");
+    }
+    Ok(())
+}
+
+/// A run is one replay call, which takes at most 1000 threads, so 1001 trial threads stop the
+/// trial before the reach stage and any run. Control: 1000 threads pass the guard, and the trial
+/// goes on to the reach stage, which a settling pointer the share does not hold stops before any
+/// run. The stand-in answers every pointer with one thread answer, built once.
+#[test]
+fn more_threads_than_one_replay_call_takes_stop_the_trial_before_the_reach_stage() -> Result<()> {
+    for threads in [1001_usize, 1000] {
+        let rig = Rig::new()?;
+        let keys = std::iter::once("echo:C0EXAMPLE01".to_owned())
+            .chain((2..=threads).map(|n| format!("echo:C0EXAMPLE{n:04}")));
+        let answer = json!({"data":{"threads":keys
+            .map(|key| json!({"thread_key":key,"records":[],"stored_messages":2}))
+            .collect::<Vec<_>>()}});
+        std::fs::write(rig.root.join("thread-answer"), answer.to_string())?;
+        std::fs::write(
+            rig.root.join("settling.txt"),
+            "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE07/nowhere\n",
+        )?;
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1), "{threads}: {}", stderr(&out));
+        let guard = "thread-trial: 1001 trial threads are more than the 1000 one replay call takes";
+        if threads > 1000 {
+            assert!(stderr(&out).contains(guard), "{}", stderr(&out));
+            assert!(!rig.root.join("out/settling.tsv").exists());
+        } else {
+            assert!(
+                !stderr(&out).contains("one replay call takes"),
+                "{}",
+                stderr(&out)
+            );
+            assert!(
+                stderr(&out).contains("thread-trial: C3 record decisions/other.md has no settling message its extraction reads (echo:C0EXAMPLE07/nowhere not-stored)"),
+                "{}",
+                stderr(&out)
+            );
+        }
+        assert!(!rig.root.join("runs").exists(), "{threads}");
+    }
+    Ok(())
+}
+
+/// The filter check runs on the overlay's extract.toml and samples before any server starts or
+/// any run spends, and a failing check stops the trial there. Control: a passing check is given
+/// the overlay's own files, and the trial goes on.
+#[test]
+fn a_failing_filter_check_stops_the_trial_before_any_run() -> Result<()> {
+    let rig = Rig::new()?;
+    succeeded(&rig.run(false, false)?)?;
+    let checked = std::fs::read_to_string(rig.root.join("filter-checked"))?;
+    for file in ["extract.toml", "samples/filter.jsonl"] {
+        let text = std::fs::read_to_string(rig.root.join("overlay").join(file))?;
+        assert!(checked.contains(&text), "{file}: {checked}");
+    }
+    let rig = Rig::new()?;
+    std::fs::write(rig.root.join("filter-fails"), "")?;
+    let out = rig.run(false, false)?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains(
+            "thread-trial: the filter check failed on the overlay; stopping before any run spends"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 wrong"));
+    assert!(!rig.root.join("runs").exists());
+    assert!(!rig.root.join("server-8181").exists());
+    Ok(())
+}
+
+/// The overlay puts the other repository's schemas, extract.toml, filter samples, ingest notes
+/// and rules.md, at the commit the trial names, in place of the base tree's, in one commit on
+/// the base, which every run starts from: a schema the base alone holds goes, a file the overlay
+/// does not name stays the base's, and the base's records are untouched.
+#[test]
+fn the_overlay_replaces_the_base_trees_files_in_one_commit_on_the_base() -> Result<()> {
+    let rig = Rig::new()?;
+    let base = rig.root.join("base");
+    std::fs::create_dir_all(base.join("schemas"))?;
+    std::fs::write(base.join("schemas/old.yaml"), "type: object\n")?;
+    std::fs::write(
+        base.join("rules.md"),
+        "---\ntype: rules\n---\nBase rules.\n",
+    )?;
+    std::fs::write(base.join("README.md"), "The base's own.\n")?;
+    git(&base, &["add", "."])?;
+    git(&base, &["commit", "-qm", "base rules and schemas"])?;
+    let original = git_output(&base, &["rev-parse", "HEAD"])?;
+    succeeded(&rig.run(false, false)?)?;
+    let summary = rig.json("summary.json")?;
+    let overlaid = summary
+        .get("base")
+        .and_then(Value::as_str)
+        .context("base")?;
+    assert_eq!(
+        summary.get("overlay_commit"),
+        Some(&json!(rig.overlay_commit))
+    );
+    let tree = rig.root.join("tree-B");
+    let cloned = Command::new("git")
+        .arg("clone")
+        .arg("-q")
+        .arg(rig.root.join("out/tree-B.bundle"))
+        .arg(&tree)
+        .status()?;
+    ensure!(cloned.success(), "could not clone tree-B.bundle");
+    assert_eq!(
+        git_output(&tree, &["rev-parse", &format!("{overlaid}^")])?,
+        original
+    );
+    let show = |path: &str| git_output(&tree, &["show", &format!("{overlaid}:{path}")]);
+    for path in [
+        "rules.md",
+        "extract.toml",
+        "ingest-notes.md",
+        "samples/filter.jsonl",
+        "schemas/meeting.yaml",
+    ] {
+        assert_eq!(
+            show(path)?,
+            std::fs::read_to_string(rig.root.join("overlay").join(path))?.trim_end(),
+            "{path}"
+        );
+    }
+    assert!(
+        show("schemas/old.yaml").is_err(),
+        "the base's own schema stayed"
+    );
+    assert_eq!(show("README.md")?, "The base's own.");
+    assert_eq!(
+        show("decisions/example.md")?,
+        "---\ntype: question\nstatus: open\nsource: echo:C0EXAMPLE01/old\n---\n# Record"
+    );
+    Ok(())
+}
+
+/// An overlay commit the overlay's remote does not hold, and one that lacks a file the overlay
+/// names, stop the trial before any server starts.
+#[test]
+fn the_trial_refuses_an_overlay_commit_it_cannot_read_whole() -> Result<()> {
+    let rig = Rig::new()?;
+    let missing = "0".repeat(40);
+    let out = rig
+        .command(false, false)?
+        .args(["--overlay-commit", &missing])
+        .output()?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains(&format!("the overlay remote holds no commit {missing}")),
+        "{}",
+        stderr(&out)
+    );
+    let rig = Rig::new()?;
+    let overlay = rig.root.join("overlay");
+    git(&overlay, &["rm", "-q", "ingest-notes.md"])?;
+    git(&overlay, &["commit", "-qm", "no ingest notes"])?;
+    let lacking = git_output(&overlay, &["rev-parse", "HEAD"])?;
+    let out = rig
+        .command(false, false)?
+        .args(["--overlay-commit", &lacking])
+        .output()?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains(&format!("the overlay commit {lacking} lacks one of")),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!rig.root.join("server-8181").exists());
+    Ok(())
+}
+
+/// The reach stage takes a record a join found as reaching its settling message, and says how
+/// many records reach theirs with the joins off. Control: with no join finding the record, it
+/// reaches nothing, and the trial stops before any run spends, naming why.
+#[test]
+fn the_reach_stage_counts_joins_and_stops_on_a_record_no_unit_holds() -> Result<()> {
+    for joined in [true, false] {
+        let rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("settling.txt"),
+            "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE02/reply\n",
+        )?;
+        if joined {
+            std::fs::write(
+                rig.root.join("candidates"),
+                "echo:C0EXAMPLE02 decisions/other.md\n",
+            )?;
+        }
+        let out = rig.run(false, false)?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        if joined {
+            succeeded(&out)?;
+            assert!(
+                stdout.contains("decisions/other.md\techo:C0EXAMPLE02/reply\ty\t20261127T030000Z-0000\techo:C0EXAMPLE02\ty\ty\tcandidate\tnone\t0\techo:C0EXAMPLE02\n"),
+                "{stdout}"
+            );
+            assert!(
+                stdout.contains("thread-trial: reach: 2 of 2 C3 records reach a settling message; with the joins off, 1 of 2\n"),
+                "{stdout}"
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(1));
+            assert!(
+                stderr(&out).contains("thread-trial: C3 record decisions/other.md has no settling message its extraction reads (echo:C0EXAMPLE02/reply not-given); stopping before any run spends"),
+                "{}",
+                stderr(&out)
+            );
+            assert!(!rig.root.join("runs").exists());
+        }
+    }
+    Ok(())
+}
+
+/// The C3 subset runs before the windows control and the full runs, and stops the trial there
+/// when run subset-B leaves a C3 record as it was or run subset-C, with subset-B's ledger kept,
+/// commits. `settled` makes every base record already settled for its type, so a record subset-B
+/// leaves as it was is caught by that alone, not by its status. Control: a subset whose records
+/// changed and whose second run wrote nothing lets the trial go on to run W.
+#[test]
+fn the_c3_subset_stops_the_trial_when_a_record_is_unchanged_or_its_second_run_writes() -> Result<()>
+{
+    for (case, settled, stops) in [
+        (None, false, false),
+        (Some("subset-unchanged"), false, true),
+        (Some("subset-unchanged"), true, true),
+        (Some("force-subset-C"), false, true),
+    ] {
+        let rig = Rig::new()?;
+        if let Some(file) = case {
+            std::fs::write(rig.root.join(file), "")?;
+        }
+        if settled {
+            for name in ["example", "other"] {
+                std::fs::write(
+                    rig.root.join(format!("base/decisions/{name}.md")),
+                    c3_text("question", "answered", "echo:C0EXAMPLE01/old", "# Record"),
+                )?;
+            }
+            git(
+                &rig.root.join("base"),
+                &["commit", "-qam", "settled base records"],
+            )?;
+        }
+        let out = rig.run(false, false)?;
+        let runs: Vec<String> = rig
+            .lines("runs")
+            .iter()
+            .filter_map(|line| line.split('|').next().map(str::to_owned))
+            .collect();
+        if stops {
+            assert_eq!(out.status.code(), Some(1), "{case:?} settled {settled}");
+            let said = stderr(&out);
+            assert!(
+                said.contains("thread-trial: C3 subset: ")
+                    && said.contains("stopping before the windows control and the full runs spend"),
+                "{case:?} settled {settled}: {said}"
+            );
+            if settled {
+                assert!(
+                    said.contains(
+                        "records run subset-B left as they were: decisions/example.md decisions/other.md"
+                    ) && said.contains("not settled for their type: -"),
+                    "{said}"
+                );
+            }
+            assert_eq!(
+                runs,
+                ["trial-subset-B", "trial-subset-C"],
+                "{case:?} settled {settled}"
+            );
+            assert!(rig.root.join("out/subset.tsv").exists());
+        } else {
+            succeeded(&out)?;
+            assert!(runs.contains(&"trial-W".to_owned()), "{runs:?}");
+            assert_eq!(
+                std::fs::read_to_string(rig.root.join("out/subset.tsv"))?,
+                "record\tstatus_base\tstatus_subset_B\tchanged_subset_B\tsettled_subset_B\n\
+                 decisions/example.md\topen\tanswered\ty\ty\n\
+                 decisions/other.md\topen\tanswered\ty\ty\n"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The C3 subset also stops the trial when run subset-B leaves a C3 record in a status that is
+/// not settled for its type, though it changed it: both records rewritten and left `open` stop it
+/// after subset-C, before W and B. Control: the same rewrite to `answered`, settled for a
+/// question, lets the trial go on.
+#[test]
+fn the_c3_subset_stops_the_trial_when_subset_b_leaves_a_record_unsettled() -> Result<()> {
+    for (status, stops) in [("open", true), ("answered", false)] {
+        let rig = Rig::new()?;
+        for name in ["example", "other"] {
+            std::fs::write(
+                rig.root.join(format!("subset-b-{name}")),
+                c3_text("question", status, "echo:C0EXAMPLE01/reply", "# Rewritten"),
+            )?;
+        }
+        let out = rig.run(false, false)?;
+        let runs: Vec<String> = rig
+            .lines("runs")
+            .iter()
+            .filter_map(|line| line.split('|').next().map(str::to_owned))
+            .collect();
+        if stops {
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+            assert!(
+                stderr(&out).contains(
+                    "records it left in a status not settled for their type: decisions/example.md:open decisions/other.md:open"
+                ),
+                "{}",
+                stderr(&out)
+            );
+            assert_eq!(runs, ["trial-subset-B", "trial-subset-C"]);
+        } else {
+            succeeded(&out)?;
+            assert!(runs.contains(&"trial-B".to_owned()), "{runs:?}");
+        }
+    }
+    Ok(())
+}
+
+/// The reach stage's control: with the joins off, it must miss each record `--joined-records`
+/// names. `decisions/other.md`, which only a join reaches, passes it, and summary.json and the
+/// C3 line say the control ran; `decisions/example.md`, which its own thread's unit holds, stops
+/// the trial before any run, named with the settling message and the thread that reached it.
+#[test]
+fn the_reach_control_stops_the_trial_when_the_joins_off_reach_reaches_a_joined_record() -> Result<()>
+{
+    for (joined, stops) in [
+        ("decisions/other.md", false),
+        ("decisions/example.md", true),
+    ] {
+        let rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("settling.txt"),
+            "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE02/reply\n",
+        )?;
+        std::fs::write(
+            rig.root.join("candidates"),
+            "echo:C0EXAMPLE02 decisions/other.md\n",
+        )?;
+        std::fs::write(rig.root.join("joined.txt"), format!("{joined}\n"))?;
+        let out = rig.run(false, false)?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let reached = u8::from(stops);
+        assert!(
+            stdout.contains(&format!(
+                "thread-trial: reach control: with the joins off, {reached} of 1 joined records reach a settling message\n"
+            )),
+            "{stdout}"
+        );
+        if stops {
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+            assert!(
+                stderr(&out).contains(
+                    "thread-trial: reach control: with the joins off, decisions/example.md reaches its settling message echo:C0EXAMPLE01/reply through thread echo:C0EXAMPLE01 (record); only a join may reach it"
+                ),
+                "{}",
+                stderr(&out)
+            );
+            assert!(!rig.root.join("runs").exists());
+        } else {
+            succeeded(&out)?;
+            assert_eq!(
+                rig.json("summary.json")?.get("reach_control"),
+                Some(&json!({"run": true, "named": 1, "reached": 0}))
+            );
+            assert!(stdout.contains(", reach control: run\n"), "{stdout}");
+        }
+    }
+    Ok(())
+}
+
+/// An empty `--joined-records` file names no record, so the reach control is not run: the trial
+/// says so, goes on with the exit it would have had, and records it in summary.json and on the C3
+/// line, so whoever reads C3 sees the control did not run.
+#[test]
+fn an_empty_joined_records_file_runs_no_reach_control_and_says_so() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::write(rig.root.join("joined.txt"), "")?;
+    let out = rig.run(false, false)?;
+    succeeded(&out)?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        stdout.contains("thread-trial: reach control not run: --joined-records names no record\n"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("joined records reach a settling message"),
+        "{stdout}"
+    );
+    assert_eq!(
+        rig.json("summary.json")?.get("reach_control"),
+        Some(&json!({"run": false, "named": 0, "reached": 0}))
+    );
+    assert!(stdout.contains(", reach control: not run\n"), "{stdout}");
+    Ok(())
+}
+
+/// Each record `--joined-records` names must be a record of the settling map: one that is not
+/// stops the trial before it starts a server.
+#[test]
+fn the_trial_refuses_a_joined_record_the_settling_map_does_not_name() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::write(rig.root.join("joined.txt"), "decisions/nowhere.md\n")?;
+    let out = rig.run(false, false)?;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "thread-trial: joined-records names records the settling map does not: decisions/nowhere.md"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!rig.root.join("server-8181").exists());
+    Ok(())
+}
+
+/// What `settled($type; $status)`, as `runner/thread-trial.sh`'s `settled_def` prints it, answers
+/// for each `[type, status]` pair of `values`, in order, under the jq this suite runs.
+fn trial_settled(values: &[Value]) -> Result<Vec<bool>> {
+    let script = std::fs::read_to_string(repo().join("runner/thread-trial.sh"))?;
+    let function =
+        function_in(&script, "settled_def")?.context("thread-trial.sh defines no settled_def")?;
+    let definition = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{function}\nsettled_def"))
+        .output()?;
+    ensure!(definition.status.success(), "settled_def failed");
+    let out = Command::new("jq")
+        .arg("-nc")
+        .args(["--argjson", "values"])
+        .arg(serde_json::to_string(values)?)
+        .arg(format!(
+            "{} $values | map(settled(.[0]; .[1]))",
+            String::from_utf8(definition.stdout)?
+        ))
+        .output()
+        .context("running jq")?;
+    ensure!(
+        out.status.success(),
+        "jq failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let answers: Vec<bool> = serde_json::from_slice(&out.stdout)?;
+    ensure!(answers.len() == values.len(), "jq answered {answers:?}");
+    Ok(answers)
+}
+
+/// The trial's `settled($type; $status)` (`thread-trial.sh`, `settled_def`) takes a
+/// status that ends a record's item and no other, for each record type. The rows are every
+/// status the tree's record schemas (`schemas/<type>.yaml`) list for the type, and the ones the
+/// extractor's status table writes (`src/extract/inventory.rs`). Settled: a commitment
+/// `completed`, a question `answered`, a decision `decided`, any of them `closed` or
+/// `superseded`; a meeting `held`, `cancelled` or `unconfirmed`; a metric `superseded`. Not
+/// settled: what `ctx open` still lists (`open` and `deferred`, and a meeting `open` or
+/// `scheduled`), a metric `current`, and a question `not_found`, which records a search that
+/// found nothing rather than a message that settled it.
+#[test]
+fn settled_takes_the_statuses_that_end_each_types_item_and_no_other() -> Result<()> {
+    let cases = [
+        ("commitment", "open", false),
+        ("commitment", "completed", true),
+        ("commitment", "deferred", false),
+        ("commitment", "superseded", true),
+        ("commitment", "closed", true),
+        ("question", "open", false),
+        ("question", "answered", true),
+        ("question", "deferred", false),
+        ("question", "superseded", true),
+        ("question", "closed", true),
+        ("question", "not_found", false),
+        ("decision", "open", false),
+        ("decision", "decided", true),
+        ("decision", "deferred", false),
+        ("decision", "superseded", true),
+        ("decision", "closed", true),
+        ("meeting", "scheduled", false),
+        ("meeting", "held", true),
+        ("meeting", "cancelled", true),
+        ("meeting", "unconfirmed", true),
+        ("meeting", "open", false),
+        ("metric", "current", false),
+        ("metric", "superseded", true),
+        ("person", "open", false),
+        ("person", "superseded", true),
+    ];
+    let values: Vec<Value> = cases
+        .iter()
+        .map(|(kind, status, _)| json!([kind, status]))
+        .collect();
+    let taken = trial_settled(&values)?;
+    let wrong: Vec<String> = cases
+        .iter()
+        .zip(&taken)
+        .filter(|((_, _, want), got)| want != *got)
+        .map(|((kind, status, want), _)| format!("{kind} {status}: want {want}"))
+        .collect();
+    ensure!(
+        wrong.is_empty(),
+        "under {}, settled:\n{}",
+        jq_version()?,
+        wrong.join("\n")
+    );
+    Ok(())
+}
