@@ -1,12 +1,12 @@
 # Record rules
 
-Read this before the first write in either ingest procedure or a maintenance pass.
+Read this before the first write in the ingest procedure or a maintenance pass.
 
 ## Citations and tiers
 
 - Only configured sources are citable.
 - A citation points to committed tree content or to a pointer `ctx_resolve` answers, copied
-  from a window, an assignment, resolve output or a linked source resolved through context.
+  from a window, resolve output or a linked source resolved through context.
   A web address a message holds is text of that message:
   never a record's source, nor a `tracked_by` entry but as
   `skill://ctx-memory-ingest/references/context.md` allows.
@@ -19,10 +19,8 @@ Read this before the first write in either ingest procedure or a maintenance pas
 
 - A commitment is a person's own undertaking, or an explicit named-person meeting action
   under meetings.md. A system alert or a problem report is a question, not a commitment.
-- Read human Slack messages with their thread, one-line replies included. Thread mode
-  follows the newest-200 plus quoted-pointer coverage rule in
-  `skill://ctx-memory-ingest/references/long-reads.md` and states the unread count as a gap.
-  A direct unanswered question is open; a person's own "I will" or "I'll" is their commitment.
+- Read human Slack messages with their thread, one-line replies included. A direct
+  unanswered question is open; a person's own "I will" or "I'll" is their commitment.
 
 ### Metric series
 

@@ -744,6 +744,150 @@ fn the_cycle_refuses_a_session_user_that_cannot_read_the_windows() -> Result<()>
     result
 }
 
+/// A windows-mode release runs after the checks a cycle's session needs: a share whose windows the
+/// session's user cannot read refuses the release, and it writes no disposition-ledger line and no
+/// thread state.
+#[test]
+fn a_windows_release_with_unreadable_windows_is_refused() -> Result<()> {
+    let rig = CycleRig::new("release-unreadable")?;
+    rig.pretend_root()?;
+    std::fs::set_permissions(
+        rig.data.join("windows"),
+        std::fs::Permissions::from_mode(0o000),
+    )?;
+    let output = rig
+        .command()?
+        .args(["release", "echo:C0EXAMPLE01", "nothing-new"])
+        .env("CTX_INGEST_MODE", "windows")
+        .output()
+        .context("running run-cycle.sh release")?;
+    std::fs::set_permissions(
+        rig.data.join("windows"),
+        std::fs::Permissions::from_mode(0o755),
+    )?;
+    let result = assert_refused(&rig, &output, "cannot read").and_then(|()| {
+        ensure!(
+            !rig.data.join("agent-sessions/thread-state.json").exists(),
+            "the refused release wrote thread state"
+        );
+        let files = std::fs::read_dir(rig.data.join("dispositions")).map_or(0, Iterator::count);
+        ensure!(
+            files == 0,
+            "the refused release wrote {files} ledger file(s)"
+        );
+        Ok(())
+    });
+    rig.remove()?;
+    result
+}
+
+/// `run-cycle.sh release <thread key> nothing-new` in windows mode, through the whole runner and
+/// every check a cycle's session needs: it writes one disposition-ledger line for each of the
+/// thread's new messages, `released:nothing-new` under the run's name, and keeps the thread in
+/// `thread-state.json`, root's 0600, with the ledger left closed to the session's user and no
+/// session started.
+#[test]
+fn a_windows_release_writes_the_threads_ledger_lines_and_state() -> Result<()> {
+    let window = "20261102T080000Z-0001";
+    let thread = "echo:C0EXAMPLE01";
+    let pointers = ["echo:C0EXAMPLE01/1", "echo:C0EXAMPLE01/2"];
+    let rig = CycleRig::new("windows-release")?;
+    rig.pretend_root()?;
+    let pending = serde_json::json!({"version": 1, "command": "pending", "data": {
+        "marker": null, "later_windows": 0,
+        "windows": [{
+            "window": window, "dir": format!("windows/{window}"), "new_messages": 2,
+            "listed_messages": 2, "listed_pointers": pointers
+        }],
+        "threads": [{"thread_key": thread, "new_pointers": pointers, "windows": [window]}]
+    }});
+    let ctx = format!(
+        "#!/bin/sh\n[ \"$1\" != --json ] || shift\ncase \"$*\" in\n\
+         *pending*) printf '%s\\n' '{pending}' ;;\n\
+         *marker*) printf '%s\\n' '{{\"version\":1,\"command\":\"marker show\",\"data\":{{\"marker\":null}}}}' ;;\n\
+         *) printf '%s\\n' '{{\"version\":1}}' ;;\nesac\n"
+    );
+    let omp = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+        rig.omp_log.display()
+    );
+    let output = rig
+        .session_command(&ctx, &omp, &[("CTX_INGEST_MODE", "windows")])?
+        .args(["release", thread, "nothing-new"])
+        .output()
+        .context("running run-cycle.sh release")?;
+    let lines = share_ledger_lines(&rig, window);
+    let state = std::fs::read_to_string(rig.data.join("agent-sessions/thread-state.json"));
+    let state_mode = std::fs::metadata(rig.data.join("agent-sessions/thread-state.json"))
+        .map(|meta| meta.permissions().mode() & 0o777);
+    let ledger_mode = std::fs::metadata(rig.data.join("dispositions"))
+        .map(|meta| meta.permissions().mode() & 0o777);
+    let started = rig.omp_started();
+    rig.remove()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.success() && !started,
+        "the release failed or started a session ({}, started {started}): {stdout}\n{stderr}",
+        output.status
+    );
+    ensure!(
+        stdout.contains(&format!(
+            "run-cycle: released thread {thread} as nothing-new; the next cycle may pass its window"
+        )),
+        "the release did not say it released the thread: {stdout}\n{stderr}"
+    );
+    let mut written = lines
+        .iter()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for line in &mut written {
+        let at = line
+            .as_object_mut()
+            .and_then(|fields| fields.remove("at"))
+            .and_then(|at| at.as_str().map(str::to_owned));
+        ensure!(
+            at.is_some_and(|at| at.len() == 20 && at.ends_with('Z')),
+            "a ledger line has no UTC time: {line}"
+        );
+    }
+    let expected: Vec<serde_json::Value> = pointers
+        .iter()
+        .map(|pointer| {
+            serde_json::json!({"pointer": pointer, "window": window, "disposition": "none",
+                "reason": "released:nothing-new", "mode": "threads", "session": "ctx-agent-test-1"})
+        })
+        .collect();
+    assert_eq!(written, expected, "the release's ledger lines");
+    let state: serde_json::Value = serde_json::from_str(&state.context("reading thread state")?)?;
+    let handled = state
+        .get("handled")
+        .and_then(|handled| handled.get(thread))
+        .context("the thread state does not hold the released thread")?;
+    assert_eq!(
+        handled.get("pointers"),
+        Some(&serde_json::json!(pointers)),
+        "{state}"
+    );
+    assert_eq!(
+        handled.get("windows"),
+        Some(&serde_json::json!([window])),
+        "{state}"
+    );
+    assert_eq!(
+        handled.get("outcome"),
+        Some(&serde_json::json!("released:nothing-new")),
+        "{state}"
+    );
+    assert_eq!(state_mode.ok(), Some(0o600), "the thread state's mode");
+    assert_eq!(
+        ledger_mode.ok(),
+        Some(0o700),
+        "the disposition ledger's mode"
+    );
+    Ok(())
+}
+
 /// The session reads windows that outside parties wrote; if it could also write the share,
 /// one obeyed instruction could move `cursors.json` past material never stored or rewrite
 /// a window.
@@ -4069,7 +4213,7 @@ start_session "$SESSION_TEST_ROOT/d1" 25 p1
 start_session "$SESSION_TEST_ROOT/d2" 25 p2
 wait_sessions
 for d in d1 d2; do
-    write_session_result "$SESSION_TEST_ROOT/$d" worker "$(cat "$SESSION_TEST_ROOT/$d.status")" '{{"threads":[],"done":[]}}'
+    write_session_result "$SESSION_TEST_ROOT/$d" chunk "$(cat "$SESSION_TEST_ROOT/$d.status")" '{{"threads":[],"done":[],"records":["decisions/example.md"]}}'
 done
 test -f "$SESSION_TEST_ROOT/d1.events.json"
 test -f "$SESSION_TEST_ROOT/d2.events.json"

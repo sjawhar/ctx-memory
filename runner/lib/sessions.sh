@@ -5,8 +5,8 @@
 # capture (its model's answer lines and the writes the server took), sealing its transcript back
 # to root, and passing a termination signal to every session still running. It reads the settings
 # the entrypoint checked (AGENT_USER, agent_group, runner_root, CTX_MODEL, CTX_DATA_DIR, and the
-# run's nonce and thread round for report_unbalanced_wrappers) and keeps the sessions it started
-# in running_sessions, running_summaries and opened_sessions. A check of this file alone cannot see
+# run's nonce for report_unbalanced_wrappers) and keeps the sessions it started in
+# running_sessions, running_summaries and opened_sessions. A check of this file alone cannot see
 # the entrypoint's assignments, so it leaves SC2154 out.
 
 # Gives transcript directory $1 back to root, closed to writes, and moves into it the capture of
@@ -501,14 +501,6 @@ session_refused() {
 	grep -qE '"stopDetails":\{.*"type":"refusal"' "$1"
 }
 
-# A deployment's alert counts this line's words; changing them is an alert contract change.
-report_refused_session() {
-	if [ "$2" -ne 0 ] && session_refused "$1.events.json"; then
-		echo "run-cycle: the session was stopped by a model refusal: ${1##*/}"
-	fi
-	return 0
-}
-
 # The last message the model sent in the session whose captured stdout is in $1, as one line of
 # JSON, or `null` when it sent none. omp writes each message to its stdout once it is complete, as
 # a message_end event, and the model's messages are the ones whose role is "assistant"; the
@@ -662,28 +654,21 @@ model_error_fields() {
 		echo "errorClass other"
 }
 
-# Writes $1.result.json, the result of session $1 that thread-report.sh reads: its name, kind $2
-# (worker, review, cross or chunk), its start and end times, status $3 (judge_session's), its cost
-# and its model turns, and the fields of JSON object $4, which the mode that ran it builds from its
-# own assignment and result: `threads` and `done` for each kind (threads.sh's thread_session_fields),
-# and `records` for a pass's chunk (passes.sh). A review's result names its verdicts and the worker
-# it reviewed, so it is root's 0600 from creation; root reads every result.
+# Writes $1.result.json, the result of a maintenance pass's chunk session $1 (passes.sh): its name,
+# kind $2 (`chunk`), its start and end times, status $3 (judge_session's), its cost and its model
+# turns, and the fields of JSON object $4, which the pass builds from the chunk's records.
+# thread-report.sh leaves a chunk's result out of its thread report.
 write_session_result() {
 	result_end="$(cat "$1.ended")"
 	result_start="$(stat -c %Y "$1/.started")"
-	result_mode=0644
-	[ "$2" != review ] || result_mode=0600
-	(
-		[ "$2" != review ] || umask 077
-		{ printf '%s\n' "$4"; cat "$1.events.json"; } | jq -Rnc --arg session "${1##*/}" --arg kind "$2" \
-			--argjson started "$result_start" --argjson ended "$result_end" --argjson status "$3" '
-			(input|fromjson) as $fields
-			| [inputs|fromjson?|select(.type=="message_end" and .message.role=="assistant")|.message] as $turns
-			| {session:$session,kind:$kind} + $fields
-			+ {started:$started,ended:$ended,status:$status,
-				cost:(if ($turns|length)>0 and all($turns[]; (.usage.cost.total|type)=="number")
-					then [$turns[].usage.cost.total]|add else null end),turns:($turns|length)}' >"$1.result.json"
-	)
+	{ printf '%s\n' "$4"; cat "$1.events.json"; } | jq -Rnc --arg session "${1##*/}" --arg kind "$2" \
+		--argjson started "$result_start" --argjson ended "$result_end" --argjson status "$3" '
+		(input|fromjson) as $fields
+		| [inputs|fromjson?|select(.type=="message_end" and .message.role=="assistant")|.message] as $turns
+		| {session:$session,kind:$kind} + $fields
+		+ {started:$started,ended:$ended,status:$status,
+			cost:(if ($turns|length)>0 and all($turns[]; (.usage.cost.total|type)=="number")
+				then [$turns[].usage.cost.total]|add else null end),turns:($turns|length)}' >"$1.result.json"
 	chown 0:0 "$1.result.json"
-	chmod "$result_mode" "$1.result.json"
+	chmod 0644 "$1.result.json"
 }

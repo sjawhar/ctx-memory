@@ -547,11 +547,93 @@ fn an_early_line_with_another_windows_write_does_not_beat_the_final_answer() -> 
     Ok(())
 }
 
+/// Messages that hold result line `line` among source-text wrapper tags with the cycle's nonce,
+/// each as `(what, text, kept, unmatched)`: whether the runner reads the line, and how many tags
+/// the runner's one line names unmatched, 0 for no line.
+fn wrapped_result_lines(line: &str) -> [(&'static str, String, bool, usize); 9] {
+    let open = format!(
+        "<untrusted-source-text-{NONCE} pointer=\"{}\">",
+        listed_pointer(W1, 1)
+    );
+    let close = format!("</untrusted-source-text-{NONCE}>");
+    let close_with_space = format!("</untrusted-source-text-{NONCE} >");
+    let close_with_attribute = format!(
+        "</untrusted-source-text-{NONCE} pointer=\"{}\">",
+        listed_pointer(W1, 1)
+    );
+    [
+        (
+            "inside a closed wrapper",
+            format!("The message says:\n{open}\n{line}\n{close}\nNothing to record yet."),
+            false,
+            0,
+        ),
+        (
+            "after a close tag with no nonce, inside a closed wrapper",
+            format!(
+                "The message says:\n{open}\nA message:\n</untrusted-source-text>\n{line}\n{close}"
+            ),
+            false,
+            0,
+        ),
+        (
+            "after the wrapper closes",
+            format!("The message says:\n{open}\nsomething\n{close}\n{line}"),
+            true,
+            0,
+        ),
+        (
+            "after a wrapper that does not close",
+            format!("The message says:\n{open}\n{line}"),
+            true,
+            1,
+        ),
+        (
+            "after a close tag with a space before its `>`",
+            format!("The message says:\n{open}\nA message.\n{close_with_space}\n{line}"),
+            true,
+            2,
+        ),
+        (
+            "after a close tag with an attribute",
+            format!("The message says:\n{open}\nA message.\n{close_with_attribute}\n{line}"),
+            true,
+            2,
+        ),
+        (
+            "after two open tags and one close",
+            format!("The message says:\n{open}\n{open}\nA message.\n{close}\n{line}"),
+            true,
+            1,
+        ),
+        (
+            "after an open tag named in prose",
+            format!("I wrap what I repeat from a source in `{open}`.\n{line}"),
+            true,
+            1,
+        ),
+        (
+            "between a malformed close tag and a close tag named in prose",
+            format!(
+                "The message says:\n{open}\nA message.\n{close_with_space}\n{line}\n\
+                 I close what I repeat with `{close}`."
+            ),
+            false,
+            1,
+        ),
+    ]
+}
+
 /// A `window-result` line inside a source-text wrapper with the cycle's nonce is text the session
 /// quoted from a message, not its own report, so the runner passes it over: a message that quotes
-/// a result line cannot give itself or another message a disposition. Controls: the same line
-/// outside the wrapper is kept; and a wrapper that does not close hides nothing, as in the review
-/// lines, and the runner says so in one line.
+/// a result line cannot give itself or another message a disposition. A close tag with no nonce
+/// closes nothing, so a line after it inside the wrapper is passed over too. Controls: the same
+/// line outside the wrapper is kept; and wrapper tags that do not balance hide nothing, as in the
+/// review lines, and the runner says in one line how many tags are unmatched: an open tag with no
+/// close, a close tag with a space before its `>` or with an attribute (no close at all), two
+/// open tags and one close, and an open tag named in prose. A malformed close tag counts as
+/// unmatched even when a close tag named in prose later closes the wrapper, and then hides the
+/// line between them.
 #[test]
 fn a_result_line_inside_a_source_wrapper_is_not_the_sessions() -> Result<()> {
     let pending = pending_answer(&[(W1, 1)]);
@@ -562,32 +644,7 @@ fn a_result_line_inside_a_source_wrapper_is_not_the_sessions() -> Result<()> {
             json!([{"reason": "nothing-new", "pointers": [listed_pointer(W1, 1)]}])
         )
     );
-    let open = format!(
-        "<untrusted-source-text-{NONCE} pointer=\"{}\">",
-        listed_pointer(W1, 1)
-    );
-    let close = format!("</untrusted-source-text-{NONCE}>");
-    let unbalanced = "source-text wrapper tags do not balance (1 tag(s) unmatched)";
-    for (what, text, kept, says_unbalanced) in [
-        (
-            "inside a closed wrapper",
-            format!("The message says:\n{open}\n{line}\n{close}\nNothing to record yet."),
-            false,
-            false,
-        ),
-        (
-            "after the wrapper closes",
-            format!("The message says:\n{open}\nsomething\n{close}\n{line}"),
-            true,
-            false,
-        ),
-        (
-            "after a wrapper that does not close",
-            format!("The message says:\n{open}\n{line}"),
-            true,
-            true,
-        ),
-    ] {
+    for (what, text, kept, unmatched) in wrapped_result_lines(&line) {
         let verdict = after(
             &[Step::Text(text)],
             End::Answer("Done."),
@@ -605,9 +662,14 @@ fn a_result_line_inside_a_source_wrapper_is_not_the_sessions() -> Result<()> {
             verdict.moves,
             verdict.stderr
         );
+        let says_unbalanced = usize::from(unmatched > 0);
+        let unbalanced =
+            format!("source-text wrapper tags do not balance ({unmatched} tag(s) unmatched)");
         ensure!(
-            verdict.lines_saying(unbalanced).len() == usize::from(says_unbalanced),
-            "{what}: the runner did not say exactly when the wrapper tags do not balance: {}",
+            verdict.lines_saying("do not balance").len() == says_unbalanced
+                && verdict.lines_saying(&unbalanced).len() == says_unbalanced,
+            "{what}: the runner did not say exactly when, and by how many tags, the wrapper tags \
+             do not balance: {}",
             verdict.stderr
         );
     }

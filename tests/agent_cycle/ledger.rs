@@ -7,8 +7,10 @@
 //! the whole runner on `filesystem.rs`'s rig.
 //!
 //! The cases where a read was refused are in `refusals`, those of a session its time limit
-//! stopped in `time_limit`, and the window ids a ledger file may have in `window_ids`.
+//! stopped in `time_limit`, the window ids a ledger file may have in `window_ids`, and the ledger
+//! lines and thread state windows mode still writes and reads in `kept`.
 
+mod kept;
 mod refusals;
 mod time_limit;
 mod window_ids;

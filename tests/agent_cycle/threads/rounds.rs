@@ -3,16 +3,18 @@
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 
-use super::replay::ReplayFixture;
+use super::harness::Harness;
 
-fn action(h: &ReplayFixture, pending: &Value, done: &[&str]) -> Result<String> {
+fn action(h: &Harness, pending: &Value, done: &[&str]) -> Result<String> {
     std::fs::write(h.root.join("marker-pending.json"), pending.to_string())?;
     std::fs::write(h.root.join("done.json"), json!(done).to_string())?;
-    let out = h.run(r#"
+    let out = h.run(
+        r#"
         pending=$(cat "$TEST_ROOT/marker-pending.json")
-        coverage=$(jq -c 'map({key:.,value:{covered:"w9",outcome:"written"}}) | from_entries' "$TEST_ROOT/done.json")
+        coverage=$(jq -c 'map({key:.,value:"w9"}) | from_entries' "$TEST_ROOT/done.json")
         marker_action "$pending" "$(thread_passable_windows "$coverage")"
-    "#)?;
+    "#,
+    )?;
     ensure!(
         out.status.success(),
         "{}",
@@ -38,7 +40,7 @@ fn pending(windows: &[(&str, Option<Value>)], threads: &[(&str, &[&str])]) -> Va
 
 #[test]
 fn marker_action_passes_a_window_only_when_every_thread_in_it_is_done() -> Result<()> {
-    let h = ReplayFixture::new("thread-marker-all")?;
+    let h = Harness::new("thread-marker-all", &[], &json!({}))?;
     let p = pending(
         &[("w1", None), ("w2", None)],
         &[("A", &["w1"]), ("B", &["w1"]), ("C", &["w2"])],
@@ -56,7 +58,7 @@ fn marker_action_passes_a_window_only_when_every_thread_in_it_is_done() -> Resul
 
 #[test]
 fn an_empty_window_is_passed_with_the_finished_ones() -> Result<()> {
-    let h = ReplayFixture::new("thread-empty-window")?;
+    let h = Harness::new("thread-empty-window", &[], &json!({}))?;
     let p = pending(
         &[("w0", None), ("w1", None), ("w2", None), ("w3", None)],
         &[("A", &["w1"]), ("B", &["w3"])],
@@ -67,7 +69,7 @@ fn an_empty_window_is_passed_with_the_finished_ones() -> Result<()> {
 
 #[test]
 fn marker_action_records_a_page_and_never_passes_a_paged_window() -> Result<()> {
-    let h = ReplayFixture::new("thread-marker-page")?;
+    let h = Harness::new("thread-marker-page", &[], &json!({}))?;
     for (last, want) in [(false, "advance w0\npage w1 A/0\n"), (true, "advance w1\n")] {
         let p = pending(
             &[
@@ -86,14 +88,19 @@ fn marker_action_records_a_page_and_never_passes_a_paged_window() -> Result<()> 
 
 #[test]
 fn each_thread_round_writes_the_backlog_line_of_its_own_pending_read() -> Result<()> {
-    let h = ReplayFixture::new("thread-round-backlog")?;
+    let h = Harness::new("thread-round-backlog", &[], &json!({}))?;
     let first = json!({"data":{"windows":[{"window":"w1","window_end":"2026-12-12T00:15:00Z","listed_pointers":["echo:A/0"]}],"threads":[{"thread_key":"echo:A","new_pointers":["echo:A/0"],"windows":["w1"]}]}});
     let second = json!({"data":{"windows":[{"window":"w2","window_end":"2026-12-12T00:45:00Z","listed_pointers":["echo:B/0"]}],"threads":[{"thread_key":"echo:B","new_pointers":["echo:B/0"],"windows":["w2"]}]}});
     let empty = json!({"data":{"windows":[],"threads":[]}});
     std::fs::write(h.root.join("pending-1"), first.to_string())?;
     std::fs::write(h.root.join("pending-2"), second.to_string())?;
     std::fs::write(h.root.join("pending-3"), empty.to_string())?;
+    // The clock reads 2026-12-12T02:18:00Z, 7,380 s after the first page's window ends.
     let out = h.run(r#"
+        date() {
+            if [ "$*" = "+%s" ]; then printf '1797041880\n'
+            else printf '2026-12-12T02:18:00Z\n'; fi
+        }
         job_ctx() {
             case "$*" in
                 'pending --threads --json')

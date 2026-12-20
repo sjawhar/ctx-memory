@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use super::{after_one_session, reported, waiting_line, W1};
 use crate::fixtures::resolve_parts;
 use crate::outcome::{answer, events, listed_pointer, pending_answer, prompt, Around};
+use crate::threads::harness::Harness;
 
 /// A session that ends on a final answer that holds no `window-result` line, as a session whose
 /// `ctx_rules` read was refused as too long ends
@@ -236,10 +237,8 @@ fn a_message_not_read_in_every_part_keeps_its_window_waiting_until_its_thread_is
 
 /// Runs the runner's windows-mode release over W1's two messages and reads its disposition ledger.
 fn release_thread_of_window() -> Result<(String, String)> {
-    let root = crate::fixtures::scratch("ledger-release")?;
-    let data = root.join("data");
-    std::fs::create_dir_all(data.join("agent-sessions"))?;
-    std::fs::create_dir_all(data.join("dispositions"))?;
+    let h = Harness::new("ledger-release", &[], &json!({}))?;
+    std::fs::create_dir_all(h.root.join("data/agent-sessions"))?;
     let mut pending: Value = serde_json::from_str(&pending_answer(&[(W1, 2)]))?;
     pending
         .pointer_mut("/data")
@@ -253,41 +252,20 @@ fn release_thread_of_window() -> Result<(String, String)> {
                 "windows": [W1], "records": [], "stored_messages": 2, "streams": ["example"]
             }]),
         );
-    std::fs::write(root.join("pending"), pending.to_string())?;
-    let out = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(
-            r#"
-set -eu
-runner_lib="$RUNNER_LIB"
-ledger_dir="$CTX_DATA_DIR/dispositions"
-run_name=ledger-release
-AGENT_USER=ctx-agent
-CTX_INGEST_MODE=windows
-. "$runner_lib/ledger.sh"
-. "$runner_lib/threads.sh"
-as_agent_user() { return 1; }
-chown() { :; }
-refuse() { printf '%s\n' "$*" >&2; exit 1; }
-validate_pending() { :; }
-report_backlog() { :; }
-job_ctx() {
-    [ "$*" = "pending --threads --json" ] || return 1
-    cat "$TEST_ROOT/pending"
-}
-release_thread echo:C0EXAMPLE01 nothing-new
-"#,
-        )
-        .env("RUNNER_LIB", crate::fixtures::runner_lib())
-        .env("CTX_DATA_DIR", &data)
-        .env("TEST_ROOT", &root)
-        .output()?;
+    h.pending(&pending)?;
+    let out = h.run("CTX_INGEST_MODE=windows\nrelease_thread echo:C0EXAMPLE01 nothing-new")?;
     ensure!(
         out.status.success(),
         "the release failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let ledger = std::fs::read_to_string(data.join(format!("dispositions/{W1}.jsonl")))
+    ensure!(
+        h.lines("calls").is_empty() && h.lines("releases").is_empty(),
+        "the windows-mode release ran ctx extract: {:?} {:?}",
+        h.lines("calls"),
+        h.lines("releases")
+    );
+    let ledger = std::fs::read_to_string(h.root.join(format!("data/dispositions/{W1}.jsonl")))
         .context("the release wrote no ledger file")?;
     Ok((String::from_utf8(out.stdout)?, ledger))
 }

@@ -244,6 +244,27 @@ impl PassRig {
 
     /// Runs `run_pass` for `pass`, with chunks of at most `per_chunk` records when it is given.
     pub(crate) fn run(&self, pass: &str, per_chunk: Option<usize>) -> Result<PassVerdict> {
+        let output = self
+            .command(pass, per_chunk, "")?
+            .output()
+            .context("running run_pass")?;
+        Ok(PassVerdict {
+            status: output.status,
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            starts: self.text("starts").lines().map(str::to_owned).collect(),
+        })
+    }
+
+    /// The `sh` command that runs `run_pass` for `pass`, with chunks of at most `per_chunk`
+    /// records when it is given, and `definitions` after the stand-ins: a runner function defined
+    /// there takes its stand-in's place.
+    pub(crate) fn command(
+        &self,
+        pass: &str,
+        per_chunk: Option<usize>,
+        definitions: &str,
+    ) -> Result<Command> {
         let functions = FUNCTIONS
             .iter()
             .map(|name| script_function(name))
@@ -253,7 +274,7 @@ impl PassRig {
         command
             .args(["-eu", "-c"])
             .arg(format!(
-                "{functions}\n{}\n{PRELUDE}\nstatus=0\nrun_pass || status=$?\nexit \"$status\"\n",
+                "{functions}\n{}\n{PRELUDE}\n{definitions}\nstatus=0\nrun_pass || status=$?\nexit \"$status\"\n",
                 pass_settings()?
             ))
             .env("TEST_ROOT", &self.root)
@@ -262,13 +283,7 @@ impl PassRig {
         if let Some(per_chunk) = per_chunk {
             command.env("TEST_PER_CHUNK", per_chunk.to_string());
         }
-        let output = command.output().context("running run_pass")?;
-        Ok(PassVerdict {
-            status: output.status,
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            starts: self.text("starts").lines().map(str::to_owned).collect(),
-        })
+        Ok(command)
     }
 
     /// What the rig's file `name` holds, empty when there is none.

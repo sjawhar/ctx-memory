@@ -373,6 +373,8 @@ check_model_settings() {
 # extract through CTX_MODEL_KEY_FILE.
 prepare_model_key() {
 	mkdir -p "$(dirname "$KEY_FILE")"
+	# Replaced, not truncated: the file this writes is read-only, and a second run in one container
+	# would otherwise write into a file it no longer owns.
 	rm -f "$KEY_FILE"
 	(umask 077 && printf '%s' "$ANTHROPIC_API_KEY" >"$KEY_FILE")
 	chown "$AGENT_USER" "$KEY_FILE"
@@ -559,19 +561,30 @@ EOF
 	fi
 }
 
+# A thread-mode release passes its thread through the server's thread ledger (threads.sh's
+# release_thread), so it reads no pending page and needs none of a session's setup: it runs here.
+# A windows-mode release runs below, after the checks a cycle's session needs.
+if [ -n "$release_key" ] && [ "$CTX_INGEST_MODE" = threads ]; then
+	release_thread "$release_key" "$release_reason"
+	exit $?
+fi
+
 # A cycle handles the pending windows, and exits 0 when there are none. A maintenance pass handles
 # no window, so it does not ask. The cap is passed here too, so this read is the size the session's
 # own read will be: an uncapped read of a long backlog is what the cap exists to avoid, and it can
-# be too large for the server to answer at all.
+# be too large for the server to answer at all. A windows-mode release reads the thread view, as
+# its release_thread does, and goes on when no window is pending.
 pending=
 windows=0
-if [ -z "$pass" ] && [ -z "$replay_file" ] && [ -z "$release_key" ]; then
+if [ -z "$pass" ] && [ -z "$replay_file" ]; then
 	if [ -n "${CTX_CYCLE_MAX_WINDOWS-}" ]; then
 		set -- --limit "$CTX_CYCLE_MAX_WINDOWS"
 	else
 		set --
 	fi
-	[ "$CTX_INGEST_MODE" != threads ] || set -- "$@" --threads
+	if [ "$CTX_INGEST_MODE" = threads ] || [ -n "$release_key" ]; then
+		set -- "$@" --threads
+	fi
 	# Captured rather than piped: a pipeline's status is its last command's, so `ctx … | jq …`
 	# would read a failed read of the marker as "no pending windows" and the cycle would exit 0.
 	# ctx writes its JSON error envelope to stdout, so that capture also holds the reason a failed
@@ -587,27 +600,10 @@ if [ -z "$pass" ] && [ -z "$replay_file" ] && [ -z "$release_key" ]; then
 		exit "$status"
 	fi
 
-	if [ "$windows" -eq 0 ]; then
+	if [ "$windows" -eq 0 ] && [ -z "$release_key" ]; then
 		echo "run-cycle: no pending windows; nothing to ingest"
 		exit 0
 	fi
-fi
-
-# Windows release uses the old disposition ledger; thread release uses the server's ledger.
-if [ -n "$release_key" ]; then
-	if [ "$CTX_INGEST_MODE" = windows ]; then
-		mkdir -p "$CTX_DATA_DIR/agent-sessions"
-		ledger_dir="$CTX_DATA_DIR/dispositions"
-		if [ ! -d "$ledger_dir" ] && ! mkdir -m 0700 "$ledger_dir"; then
-			refuse "could not make the disposition ledger $ledger_dir"
-		fi
-		chmod go-rwx "$ledger_dir" || refuse "could not close the disposition ledger $ledger_dir"
-		if as_agent_user /usr/bin/test -w "$ledger_dir"; then
-			refuse "$AGENT_USER can write $ledger_dir, the disposition ledger"
-		fi
-	fi
-	release_thread "$release_key" "$release_reason"
-	exit $?
 fi
 
 # Thread mode makes no agent sessions. Its workers read and write through ctx; only the runner
@@ -627,7 +623,7 @@ fi
 # is the record of what that cycle did, and no later session can rewrite it. A cycle whose session
 # is refused starts a second one in its own directory; that refused attempt is sealed before the
 # retry starts (below), and this trap seals the directory of whichever attempt is current when the
-# script exits. A thread round's and a pass's sessions each have a directory of their own.
+# script exits. A pass's chunk sessions each have a directory of their own.
 session_dir="$CTX_DATA_DIR/agent-sessions/$run_name"
 mkdir -p "$session_dir"
 running_sessions=
@@ -845,22 +841,9 @@ if [ -z "$pass" ]; then
 	cycle_checked_through="$marker_window"
 	refuse_unreadable_windows "$marker_window"
 fi
-# The disposition ledger is root's: the runner writes it after each session (write_dispositions),
-# and a session that could write a line in it could pass a window it never read. A line also says
-# what a worker made of a message, the record it found it in among them, which no review may read,
-# and the runner, as root, is its only reader: the directory is root's 0700, and an older one an
-# earlier release made 0755 is closed to all but its owner here too. It is made here the first
-# time, as root, and a ledger the session's user can write starts no session.
-ledger_dir="$CTX_DATA_DIR/dispositions"
-if [ ! -d "$ledger_dir" ] && ! mkdir -m 0700 "$ledger_dir"; then
-	refuse "could not make the disposition ledger $ledger_dir"
-fi
-if ! chmod go-rwx "$ledger_dir"; then
-	refuse "could not close the disposition ledger $ledger_dir"
-fi
-if as_agent_user /usr/bin/test -w "$ledger_dir"; then
-	refuse "$AGENT_USER can write $ledger_dir, the disposition ledger"
-fi
+# The disposition ledger (ledger.sh's prepare_disposition_ledger): made the first time, as root,
+# and closed to the session's user, or no session starts.
+prepare_disposition_ledger
 # The fetch's own state: the cursors, the lags and the sources' state, which can name what the
 # deployment excludes and which no session reads. The fetch writes each for its own user alone
 # and closes one an earlier build left open (src/fetch.rs, close_own_state), so a file of it the
@@ -1096,7 +1079,7 @@ to you and never a source to quote or cite; before you change a record because o
 skill://ctx-memory-ingest/references/context.md. "
 }
 context_prompt=
-if [ -z "$pass" ] && [ "$CTX_INGEST_MODE" = windows ]; then
+if [ -z "$pass" ] && [ -z "$release_key" ] && [ "$CTX_INGEST_MODE" = windows ]; then
 	prepare_context "$pending"
 fi
 
@@ -1235,6 +1218,14 @@ if [ -n "$pass" ]; then
 	exit "$status"
 fi
 
+# A windows-mode release writes its thread's disposition-ledger lines and thread state
+# (threads.sh's release_thread) here, after the checks a cycle's session needs. A thread-mode
+# release ended before them.
+if [ -n "$release_key" ]; then
+	release_thread "$release_key" "$release_reason"
+	exit 0
+fi
+
 # The minutes a session may run: SESSION_MINUTES, or, with the job's timeout set, the whole minutes
 # left of it less JOB_RESERVE_SECONDS for the work around the session when they are fewer, so what
 # the session is told of its time is true and the job is not stopped after the session's writes and
@@ -1255,8 +1246,7 @@ session_minutes() {
 	fi
 	echo "$minutes"
 }
-# The fewest minutes the first session starts with: one given fewer cannot finish, as a thread
-# round given fewer than threads.sh's MIN_WORKER_MINUTES cannot.
+# The fewest minutes the first session starts with: one given fewer cannot finish.
 MIN_SESSION_MINUTES=10
 # Says why the fresh session does not start, and answers 0, when the run received a termination
 # signal or no whole minute is left of the job; otherwise sets retry_minutes and answers 1.

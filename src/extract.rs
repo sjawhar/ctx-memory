@@ -2,13 +2,16 @@
 //! server builds (`ctx thread --unit`), makes one model call whose answer is the input of one
 //! tool, checks the answer, renders every byte it writes, and sends the thread's records in one
 //! change stamped with the thread, so the server writes the thread's ledger entry. A thread
-//! whose ledger entry names its present thread and extractor versions, whose unit covers no
-//! window, or whose every new message a filter rule drops makes no call.
+//! whose ledger entry (written, unchanged, filtered or released) names its present thread and
+//! extractor versions, whose unit covers no window, or whose every new message a filter rule
+//! drops makes no call.
 //!
 //! It runs as a client of the server: its reads go to `/v1/command` and its change to
 //! `/v1/records/change`. It prints one `message_end` line for each call, and a cost-0 one for a
 //! thread that makes none, then one summary line per thread:
-//! `ctx extract: <key> <outcome> calls <n> cost <usd> seconds <s> puts <n> extractor <version>`.
+//! `ctx extract: <key> <outcome> calls <n> cost <usd> seconds <s> puts <n> extractor <version>`,
+//! followed by `covered_through <window>`, the window the thread's entry covers, unless the
+//! thread was held or its unit covers no window.
 //! Once a thread's unit is read, no failure of the server or the model ends the run: the thread
 //! is held, its line naming the cause by name, id and path, and the run goes on. A log line
 //! carries no source text and no prose of an error, which may quote it.
@@ -182,12 +185,14 @@ fn refusal(refused: &Refused) -> String {
     format!("the server refused the change: {}", findings.join("; "))
 }
 
-/// How one thread ended.
+/// How one thread ended. Every ending but a held one or a unit that covers no window names the
+/// window the thread's ledger entry covers once it ended: the server's answer for a change it
+/// took, or the entry that made the thread skip.
 enum Ending {
     /// The server wrote the entry this outcome names: `written` or `unchanged`.
-    Stamped(ledger::Outcome),
-    Filtered(String),
-    Skipped(&'static str),
+    Stamped(ledger::Outcome, String),
+    Filtered(String, String),
+    Skipped(&'static str, Option<String>),
     /// Held, with why, as a log line may carry it.
     Held(String),
 }
@@ -312,15 +317,15 @@ impl Extraction<'_> {
         };
         let mut tally = Tally::default();
         let ending = self.extract(&thread, &mut tally, sink)?;
-        let outcome = match &ending {
-            Ending::Stamped(outcome) => outcome.name(),
-            Ending::Filtered(rules) => {
+        let (outcome, covered) = match &ending {
+            Ending::Stamped(outcome, covered) => (outcome.name(), Some(covered.as_str())),
+            Ending::Filtered(rules, covered) => {
                 writeln!(sink.out, "ctx extract: {key} filtered: {rules}")?;
-                "filtered"
+                ("filtered", Some(covered.as_str()))
             }
-            Ending::Skipped(why) => {
+            Ending::Skipped(why, covered) => {
                 writeln!(sink.out, "ctx extract: {key} skipped: {why}")?;
-                "skipped"
+                ("skipped", covered.as_deref())
             }
             Ending::Held(why) => {
                 writeln!(
@@ -328,12 +333,14 @@ impl Extraction<'_> {
                     "ctx extract: {key} held: {}",
                     crate::redact::one_line(why)
                 )?;
-                "held"
+                ("held", None)
             }
         };
+        let covered =
+            covered.map_or_else(String::new, |window| format!(" covered_through {window}"));
         writeln!(
             sink.out,
-            "ctx extract: {key} {outcome} calls {} cost {:.6} seconds {:.1} puts {} extractor {}",
+            "ctx extract: {key} {outcome} calls {} cost {:.6} seconds {:.1} puts {} extractor {}{covered}",
             tally.calls,
             tally.cost,
             thread.started.elapsed().as_secs_f64(),
@@ -419,7 +426,8 @@ impl Extraction<'_> {
     }
 
     /// What ends a thread before any call: a ledger entry naming its present versions, a unit
-    /// that covers no window, or new messages a filter rule all drops.
+    /// that covers no window, or new messages a filter rule all drops. A `released` entry
+    /// skips as the others do: the operator passed the thread, and nothing has come since.
     fn before_call(
         &self,
         thread: &Thread<'_>,
@@ -427,22 +435,24 @@ impl Extraction<'_> {
         dropped: &[(&str, &str)],
         sink: &mut Sink<'_>,
     ) -> Result<Option<Ending>> {
-        if unit.ledger.as_ref().is_some_and(|entry| {
-            entry.thread_version == unit.thread_version
-                && entry.extractor_version == self.version
-                && matches!(
-                    entry.outcome,
-                    ledger::Outcome::Written
-                        | ledger::Outcome::Unchanged
-                        | ledger::Outcome::Filtered
-                )
+        if let Some(entry) = unit.ledger.as_ref().filter(|entry| {
+            entry.thread_version == unit.thread_version && entry.extractor_version == self.version
         }) {
+            let why = match entry.outcome {
+                ledger::Outcome::Released => "released",
+                ledger::Outcome::Written
+                | ledger::Outcome::Unchanged
+                | ledger::Outcome::Filtered => "unchanged",
+            };
             thread.no_call("skipped", sink)?;
-            return Ok(Some(Ending::Skipped("unchanged")));
+            return Ok(Some(Ending::Skipped(
+                why,
+                Some(entry.covered_through.clone()),
+            )));
         }
         if unit.covered_through.is_none() {
             thread.no_call("skipped", sink)?;
-            return Ok(Some(Ending::Skipped("the unit covers no window")));
+            return Ok(Some(Ending::Skipped("the unit covers no window", None)));
         }
         let new = unit.messages.iter().filter(|message| message.new).count();
         if new == 0 || dropped.len() < new {
@@ -462,9 +472,9 @@ impl Extraction<'_> {
             .client
             .stamped_change(Vec::new(), &thread.session, stamped)
         {
-            Ok(Stamped::Answered(_)) => {
+            Ok(Stamped::Answered(answered)) => {
                 thread.no_call("filtered", sink)?;
-                Ending::Filtered(reason)
+                Ending::Filtered(reason, answered.ledger.covered_through)
             }
             Ok(Stamped::Refused(refused)) => Ending::Held(refusal(&refused)),
             Ok(Stamped::Stale(_)) => {
@@ -507,7 +517,10 @@ impl Extraction<'_> {
             match self.client.stamped_change(all, &thread.session, stamped) {
                 Ok(Stamped::Answered(answered)) => {
                     tally.puts = sent;
-                    return Sent::Ended(Ending::Stamped(answered.ledger.outcome));
+                    return Sent::Ended(Ending::Stamped(
+                        answered.ledger.outcome,
+                        answered.ledger.covered_through,
+                    ));
                 }
                 Ok(Stamped::Stale(stale))
                     if stale

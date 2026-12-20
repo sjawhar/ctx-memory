@@ -279,6 +279,10 @@ fn a_model_refusal_is_held_with_its_stop_details() -> Result<()> {
     assert_eq!(line.get("tool_calls"), Some(&json!(0)), "{line}");
     assert_eq!(outcome(&output, ROOT_Q)?, "held");
     assert_eq!(world.entry(ROOT_Q)?, None);
+    assert!(
+        summary_field(&output, ROOT_Q, "covered_through").is_err(),
+        "a held thread's summary names a window: {output:?}"
+    );
     Ok(())
 }
 
@@ -605,6 +609,84 @@ fn an_unchanged_thread_makes_no_request() -> Result<()> {
     Ok(())
 }
 
+/// Each thread's summary line names the window its ledger entry covers once `ctx extract` is
+/// done with it, so the runner needs no read of its own: `covered_through <window>` for a thread
+/// the server answered (`written`) and for one the ledger skipped (`unchanged`). A held thread
+/// has no entry, and its line names none.
+#[test]
+fn the_summary_line_names_the_window_the_entry_covers() -> Result<()> {
+    let mut world = World::new("extract-covered-line")?;
+    question_thread(&world)?;
+    world.start()?;
+    world.model.answer(&answered())?;
+    let first = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(first.exit_code, 0, "{first:?}");
+    assert_eq!(outcome(&first, ROOT_Q)?, "written");
+    assert_eq!(summary_field(&first, ROOT_Q, "covered_through")?, W1);
+    let again = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(again.exit_code, 0, "{again:?}");
+    assert_eq!(outcome(&again, ROOT_Q)?, "skipped");
+    assert_eq!(summary_field(&again, ROOT_Q, "covered_through")?, W1);
+    Ok(())
+}
+
+/// A released thread with no new message since its release makes no request: the release
+/// passed it, so it prints `skipped: released` and the window its entry covers. Controls: a
+/// changed extractor version, here a different cap, makes one request, as for any other entry;
+/// and, in a second tree, a new message in the thread after its release, which changes its
+/// thread version, makes one request.
+#[test]
+fn a_released_thread_with_no_new_message_makes_no_request() -> Result<()> {
+    let mut world = World::new("extract-released-skip")?;
+    question_thread(&world)?;
+    world.start()?;
+    world.model.answer(&answered())?;
+    let released = world.extract(&["release", ROOT_Q, "--reason", "passed by hand"])?;
+    assert_eq!(released.exit_code, 0, "{released:?}");
+    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    assert_eq!(world.model.calls()?, 0, "{output:?}");
+    assert!(
+        extract_lines(&output, ROOT_Q)
+            .contains(&format!("ctx extract: {ROOT_Q} skipped: released").as_str()),
+        "{output:?}"
+    );
+    assert_eq!(summary_field(&output, ROOT_Q, "covered_through")?, W1);
+    let capped = world.extract(&["--session", "test-run", "--max-tokens", "140000", ROOT_Q])?;
+    assert_eq!(capped.exit_code, 0, "{capped:?}");
+    assert_eq!(world.model.calls()?, 1, "{capped:?}");
+
+    let mut world = World::new("extract-released-new-message")?;
+    question_thread(&world)?;
+    world.start()?;
+    world.model.answer(&answered())?;
+    let released = world.extract(&["release", ROOT_Q, "--reason", "passed by hand"])?;
+    assert_eq!(released.exit_code, 0, "{released:?}");
+    world.window(
+        "20261031T120000Z-0000",
+        &[(
+            "slack",
+            with(
+                slack(
+                    "slack:C0EXAMPLE01/1793090000.000100",
+                    "2026-10-31T11:00:00Z",
+                    "Kim Lee",
+                    "U0KIM",
+                    "Confirmed again for the widget release.",
+                ),
+                &json!({ "thread": ROOT_Q }),
+            ),
+        )],
+    )?;
+    let again = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert!(
+        world.model.calls()? > 0,
+        "a new message after the release made no call: {again:?}"
+    );
+    assert_ne!(outcome(&again, ROOT_Q)?, "skipped", "{again:?}");
+    Ok(())
+}
+
 /// A replay of a one-window thread with no entry and no marker, trimmed by its cap, covers no
 /// window: `ctx extract` makes no request and sends no change, prints a cost-0 `message_end`
 /// line with `stopReason` `skipped` and `skipped: the unit covers no window`, and leaves the
@@ -733,6 +815,7 @@ fn a_filtered_thread_makes_no_request() -> Result<()> {
         "{entry}"
     );
     assert_eq!(entry.get("covered_through"), Some(&json!(W1)), "{entry}");
+    assert_eq!(summary_field(&output, issue, "covered_through")?, W1);
     Ok(())
 }
 
@@ -822,102 +905,22 @@ fn a_release_passes_a_held_thread_with_a_released_entry() -> Result<()> {
     Ok(())
 }
 
-/// The runner's thread-mode release reaches a real server. It writes only the thread ledger,
-/// not the windows-mode disposition ledger or thread state.
-#[test]
-fn the_runner_releases_a_thread_through_the_server() -> Result<()> {
-    let mut world = World::new("runner-thread-release")?;
-    question_thread(&world)?;
-    let delta = crate::support::ctx_local(&world.tree(), &["delta", "--window", W1, "--write"])?;
-    assert_eq!(delta.exit_code, 0, "{delta:?}");
-    world.start()?;
-    let runner = std::env::var_os("CTX_TEST_RELEASE_RUNNER_LIB").map_or_else(
-        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("runner/lib"),
-        std::path::PathBuf::from,
-    );
-    let output = std::process::Command::new("sh")
-        .args([
-            "-eu",
-            "-c",
-            r#"
-            runner_lib="$RUNNER_LIB"
-            ledger_dir="$CTX_DATA_DIR/dispositions"
-            AGENT_USER=ctx-agent
-            run_name=runner-test
-            mkdir -p "$ledger_dir" "$CTX_DATA_DIR/agent-sessions"
-            . "$RUNNER_LIB/ledger.sh"
-            . "$RUNNER_LIB/threads.sh"
-            job_ctx() { "$CTX_BIN" "$@"; }
-            as_agent_user() { return 1; }
-            chown() { :; }
-            validate_pending() { :; }
-            report_backlog() { :; }
-            refuse() { echo "$*" >&2; exit 1; }
-            load_thread_state
-            release_thread "$THREAD_KEY" nothing-new
-        "#,
-        ])
-        .env("RUNNER_LIB", runner)
-        .env("CTX_BIN", env!("CARGO_BIN_EXE_ctx"))
-        .env("CTX_INGEST_MODE", "threads")
-        .env("CTX_MODEL", super::MODEL)
-        .env("CTX_SERVER", world.origin()?)
-        .env("CTX_DATA_DIR", world.data())
-        .env("THREAD_KEY", ROOT_Q)
-        .env_remove("CTX_SERVER_AUDIENCE")
-        .output()?;
-    assert!(output.status.success(), "{output:?}");
-    let entry = world
-        .entry(ROOT_Q)?
-        .context("the server wrote a thread entry")?;
-    assert_eq!(entry.get("outcome"), Some(&json!("released")));
-    assert_eq!(entry.get("reason"), Some(&json!("nothing-new")));
-    assert_eq!(entry.get("covered_through"), Some(&json!(W1)));
-    assert_eq!(
-        std::fs::read_dir(world.data().join("dispositions"))?.count(),
-        0
-    );
-    assert!(!world
-        .data()
-        .join("agent-sessions/thread-state.json")
-        .exists());
-    assert_eq!(world.model.calls()?, 0);
-    Ok(())
-}
+/// The thread runner's setup, which the agent-cycle tests' thread-runner harness shares.
+const THREAD_RUNNER: &str = include_str!("../fixtures/thread-runner.sh");
 
-/// The runner's thread mode end to end: `run_threads` reads the server's pending thread view,
-/// runs the real `ctx extract` with the fake model, reads the ledger entry the server wrote with
-/// `ctx thread --unit`, and moves the server's marker past the window that entry covers. The
-/// refusal line is not printed for a call the model answered.
-#[test]
-fn the_runner_extracts_a_thread_and_moves_the_marker_through_the_server() -> Result<()> {
-    let mut world = World::new("runner-thread-extract")?;
-    question_thread(&world)?;
-    let delta = crate::support::ctx_local(&world.tree(), &["delta", "--window", W1, "--write"])?;
-    assert_eq!(delta.exit_code, 0, "{delta:?}");
-    world.start()?;
-    world.model.answer(&answered())?;
+/// Runs `body` after the thread runner's setup, from the runner library that
+/// `CTX_TEST_RELEASE_RUNNER_LIB` names or this checkout's, with `job_ctx` running this build's
+/// `ctx` as a client of the world's server and its fake model.
+fn run_runner(world: &World, body: &str) -> Result<std::process::Output> {
     let runner = std::env::var_os("CTX_TEST_RELEASE_RUNNER_LIB").map_or_else(
         || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("runner/lib"),
         std::path::PathBuf::from,
     );
-    let output = std::process::Command::new("sh")
-        .args([
-            "-eu",
-            "-c",
-            r#"
-            runner_lib="$RUNNER_LIB"
-            run_name=runner-test
-            CTX_EXTRACT_WORKERS=4
-            replay_mode=false
-            . "$RUNNER_LIB/ledger.sh"
-            . "$RUNNER_LIB/threads.sh"
-            job_ctx() { "$CTX_BIN" "$@"; }
-            validate_pending() { :; }
-            read_thread_pending
-            run_threads
-        "#,
-        ])
+    Ok(std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "{THREAD_RUNNER}\njob_ctx() {{ \"$CTX_BIN\" \"$@\"; }}\n{body}\n"
+        ))
         .env("RUNNER_LIB", runner)
         .env("CTX_BIN", env!("CARGO_BIN_EXE_ctx"))
         .env("CTX_SERVER", world.origin()?)
@@ -929,7 +932,58 @@ fn the_runner_extracts_a_thread_and_moves_the_marker_through_the_server() -> Res
         .env_remove("CTX_MEMORY")
         .env_remove("CTX_SESSION")
         .env_remove("CTX_SERVER_AUDIENCE")
-        .output()?;
+        .output()?)
+}
+
+/// The window the server's marker names, if any.
+fn marker_window(world: &World) -> Result<Option<String>> {
+    let shown = crate::support::ctx_local(&world.tree(), &["--json", "marker", "show"])?;
+    let shown: Value = serde_json::from_str(&shown.stdout)?;
+    Ok(shown
+        .pointer("/data/marker/window")
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
+/// The runner's thread-mode release reaches a real server. It writes only the thread ledger,
+/// not the windows-mode disposition ledger or thread state.
+#[test]
+fn the_runner_releases_a_thread_through_the_server() -> Result<()> {
+    let mut world = World::new("runner-thread-release")?;
+    question_thread(&world)?;
+    let delta = crate::support::ctx_local(&world.tree(), &["delta", "--window", W1, "--write"])?;
+    assert_eq!(delta.exit_code, 0, "{delta:?}");
+    world.start()?;
+    let output = run_runner(&world, &format!("release_thread '{ROOT_Q}' nothing-new"))?;
+    assert!(output.status.success(), "{output:?}");
+    let entry = world
+        .entry(ROOT_Q)?
+        .context("the server wrote a thread entry")?;
+    assert_eq!(entry.get("outcome"), Some(&json!("released")));
+    assert_eq!(entry.get("reason"), Some(&json!("nothing-new")));
+    assert_eq!(entry.get("covered_through"), Some(&json!(W1)));
+    assert!(!world.data().join("dispositions").exists());
+    assert!(!world
+        .data()
+        .join("agent-sessions/thread-state.json")
+        .exists());
+    assert_eq!(world.model.calls()?, 0);
+    Ok(())
+}
+
+/// The runner's thread mode end to end: `run_threads` reads the server's pending thread view,
+/// runs the real `ctx extract` with the fake model, and moves the server's marker past the window
+/// the entry the server wrote covers. The refusal line is not printed for a call the model
+/// answered.
+#[test]
+fn the_runner_extracts_a_thread_and_moves_the_marker_through_the_server() -> Result<()> {
+    let mut world = World::new("runner-thread-extract")?;
+    question_thread(&world)?;
+    let delta = crate::support::ctx_local(&world.tree(), &["delta", "--window", W1, "--write"])?;
+    assert_eq!(delta.exit_code, 0, "{delta:?}");
+    world.start()?;
+    world.model.answer(&answered())?;
+    let output = run_runner(&world, "read_thread_pending\nrun_threads")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(world.model.calls()?, 1);
@@ -943,13 +997,36 @@ fn the_runner_extracts_a_thread_and_moves_the_marker_through_the_server() -> Res
         "{stdout}"
     );
     assert!(!stdout.contains("stopped by a model refusal"), "{stdout}");
-    let shown = crate::support::ctx_local(&world.tree(), &["--json", "marker", "show"])?;
-    let shown: Value = serde_json::from_str(&shown.stdout)?;
-    assert_eq!(
-        shown.pointer("/data/marker/window"),
-        Some(&json!(W1)),
-        "{shown}"
+    assert_eq!(marker_window(&world)?.as_deref(), Some(W1));
+    Ok(())
+}
+
+/// A thread whose entry already names its present thread and extractor versions costs the runner
+/// no model request: the runner's own `ctx extract` call skips it, and the marker still moves past
+/// the window the entry covers. The entry is written first by `ctx extract` called as the runner
+/// calls it, so a runner call that changes the extractor version (another `--max-tokens`, say)
+/// asks the model again.
+#[test]
+fn the_runner_asks_no_model_for_a_thread_already_extracted_and_moves_the_marker() -> Result<()> {
+    let mut world = World::new("runner-thread-skip")?;
+    question_thread(&world)?;
+    let delta = crate::support::ctx_local(&world.tree(), &["delta", "--window", W1, "--write"])?;
+    assert_eq!(delta.exit_code, 0, "{delta:?}");
+    world.start()?;
+    world.model.answer(&answered())?;
+    let first = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(first.exit_code, 0, "{first:?}");
+    assert_eq!(world.model.calls()?, 1);
+    assert_eq!(marker_window(&world)?, None);
+    let output = run_runner(&world, "read_thread_pending\nrun_threads")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(world.model.calls()?, 1, "{stdout}");
+    assert!(
+        stdout.contains(&format!("ctx extract: {ROOT_Q} skipped: unchanged")),
+        "{stdout}"
     );
+    assert_eq!(marker_window(&world)?.as_deref(), Some(W1));
     Ok(())
 }
 

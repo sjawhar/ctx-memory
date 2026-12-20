@@ -10,14 +10,14 @@
 # Whether the input is the name of a session of execution $execution, in any task attempt of it:
 # the execution's name, then `.a<N>` for a later attempt N from 1 to 99 (run-cycle.sh's run_name),
 # then nothing (a cycle's session, or the runner's own requests), `-retry` (its fresh session),
-# `.r<R>w<K>` (thread worker K of round R), `.r<R>v<K>` (review session K of round R),
-# `.r<R>x[<K>][r]` (the cross-thread step's session for chunk K of the round's notes, no number
-# for the first, and its fresh session), `.r<R>g[r]` (cite gate and its fresh
-# session), `.t<K>` (ctx extract's call for the run's thread K), or `.c<K>`, `.c<K>r`, `.c<K>a`
-# and `.c<K>b`
+# `.t<K>` (ctx extract's call for the run's thread K), or `.c<K>`, `.c<K>r`, `.c<K>a` and `.c<K>b`
 # (chunk K of a maintenance pass, its fresh session, and the two halves its records run again as
-# when its time limit stopped it). $execution must be an execution's name, letters, digits, `_`
-# and `-` starting with a letter or digit, or nothing is.
+# when its time limit stopped it). It also takes the names the earlier thread mode's sessions had,
+# which the trial driver reads in that mode's runs: `.r<R>w<K>` (worker K of round R), `.r<R>v<K>`
+# (review K), `.r<R>x[<K>][r]` (the cross-thread step for chunk K of the notes, no number for the
+# first, and its fresh session) and `.r<R>g[r]` (the cite gate and its fresh session). $execution
+# must be an execution's name, letters, digits, `_` and `-` starting with a letter or digit, or
+# nothing is.
 def session_name($execution):
 	type == "string"
 	and ($execution | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_-]*$"))
@@ -55,21 +55,6 @@ def unwrapped_lines($nonce):
 	| split("\n") | to_entries[] | .key as $line
 	| select(all($regions[]; $line <= .[0] or $line > .[1]))
 	| .value;
-
-# The verdicts a worker's record-review line may give; a line with any other judges nothing.
-def worker_review_verdicts: ["closed", "updated", "unchanged", "noted"];
-def review_verdicts: ["confirmed", "changed"];
-def review_reasons($verdict):
-	if $verdict == "confirmed" then ["current", "unsettled", "conflict"]
-	elif $verdict == "changed" then ["settled", "superseded", "held", "unconfirmed", "new-evidence"]
-	else [] end;
-def closed_status($type; $status):
-	if $type == "commitment" then $status | IN("completed", "closed", "superseded")
-	elif $type == "question" then $status | IN("answered", "closed", "superseded")
-	elif $type == "decision" then $status | IN("superseded", "closed")
-	elif $type == "meeting" then $status == "cancelled"
-	elif $type == "metric" then $status == "superseded"
-	else $status | IN("superseded", "closed") end;
 
 # The shape of a window id, which names the window's ledger file `<window id>.jsonl`.
 def window_id: type == "string" and test("^[0-9A-Za-z-]{1,64}$");

@@ -1,6 +1,6 @@
 # Not a record
 
-Read this before you mint a record in either ingest procedure. Check each new record
+Read this before you mint a record in the ingest procedure. Check each new record
 against these rules; each says where a fact worth keeping goes instead.
 
 - One step of a thread: a step, one review point, a checklist or action row, and an agent's

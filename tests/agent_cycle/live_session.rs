@@ -1145,49 +1145,38 @@ fn record_steps_ended_as_expected(results: &[(String, bool, String)]) -> Result<
     Ok(())
 }
 
-/// The change evidence the runner reads from a capture (`accepted_changes`, which windows mode's
-/// `window_result_lines` counts as a session's writes): each `{path, changed}` of an accepted
-/// `ctx_record_put` or `ctx_record_rm`, sorted, each distinct entry once.
-fn read_record_changes(events: &str) -> Result<Value> {
-    use std::io::Write;
-    let functions = crate::fixtures::script_function("accepted_changes_def")?;
-    let mut child = Command::new("sh")
-        .args(["-eu", "-c"])
-        .arg(format!(
-            "{functions}\njq -Rnc \"$(accepted_changes_def)\"'[inputs | fromjson? | objects | accepted_changes] | unique | sort_by(.path, .changed)' /dev/stdin"
-        ))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .take()
-        .context("record-change parser input")?
-        .write_all(events.as_bytes())?;
-    let out = child.wait_with_output()?;
-    ensure!(
-        out.status.success(),
-        "record-change parser exited {}",
-        out.status
-    );
-    serde_json::from_slice(&out.stdout).context("decoding record-change evidence")
+/// The writes the runner counts for a window-result line of capture `events`: `saved` of the line
+/// that `window_result_lines` reads from a model message appended to the capture, which lists,
+/// sorted, every path that a write the server took names (`accepted_changes`), each once, whether
+/// or not that write changed the record.
+fn read_saved_writes(events: &str) -> Result<Vec<String>> {
+    let report = r#"{"windows":[]}"#;
+    let message = json!({"type": "message_end", "message": {"role": "assistant",
+        "content": [{"type": "text", "text": format!("window-result {report}")}]}});
+    let lines = read_result_lines(&format!("{events}\n{message}"))?;
+    let line = lines
+        .last()
+        .filter(|line| line["text"] == report)
+        .with_context(|| format!("the appended window-result line was not read: {lines:?}"))?;
+    serde_json::from_value(line["saved"].clone()).context("decoding the line's saved writes")
 }
 
+/// The stored put, both writes of the batch (the one that changed nothing among them) and the
+/// stored removal are the writes the runner counts; the refused, stale and unguarded puts are not.
 fn record_change_evidence_reaches_the_runner(events: &str) -> Result<()> {
-    let changes = read_record_changes(events)?;
     assert_eq!(
-        changes,
-        json!([
-            {"path":"decisions/left.md","changed":true},
-            {"path":"decisions/probe.md","changed":true},
-            {"path":"decisions/right.md","changed":false}
-        ])
+        read_saved_writes(events)?,
+        [
+            "decisions/left.md",
+            "decisions/probe.md",
+            "decisions/right.md"
+        ]
     );
     Ok(())
 }
 
-/// A guarded removal also puts the pages that unlink its record. Those writes are change
-/// evidence as ordinary puts are; failed calls give none.
+/// A guarded removal also puts the pages that unlink its record. The runner counts those writes
+/// as it counts ordinary puts, one that changed nothing among them; a failed call gives none.
 #[test]
 fn a_removals_puts_reach_the_change_evidence() -> Result<()> {
     let events = [
@@ -1213,13 +1202,13 @@ fn a_removals_puts_reach_the_change_evidence() -> Result<()> {
     .collect::<Vec<_>>()
     .join("\n");
     assert_eq!(
-        read_record_changes(&events)?,
-        json!([
-            {"path": "decisions/removed.md", "changed": true},
-            {"path": "projects/page.md", "changed": true},
-            {"path": "projects/put.md", "changed": true},
-            {"path": "projects/unchanged.md", "changed": false}
-        ])
+        read_saved_writes(&events)?,
+        [
+            "decisions/removed.md",
+            "projects/page.md",
+            "projects/put.md",
+            "projects/unchanged.md"
+        ]
     );
     Ok(())
 }
@@ -1408,12 +1397,12 @@ printf '%s\n' '{{"data":{{"commit":"stored","changes":[{{"path":"decisions/remov
         "an extra delete without the primary guard was not refused: {results:?}"
     );
     assert_eq!(
-        read_record_changes(&end.stdout)?,
-        json!([
-            {"path": "decisions/other.md", "changed": true},
-            {"path": "decisions/removed.md", "changed": true},
-            {"path": "projects/page.md", "changed": true}
-        ])
+        read_saved_writes(&end.stdout)?,
+        [
+            "decisions/other.md",
+            "decisions/removed.md",
+            "projects/page.md"
+        ]
     );
     Ok(())
 }

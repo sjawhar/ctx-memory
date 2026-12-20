@@ -1,165 +1,20 @@
-//! Thread ingest's runner contract, exercised through the actual shell functions with a `ctx`
-//! stand-in. The stand-in stores entries independently per thread and records marker moves.
+//! Thread ingest's runner contract, exercised through the actual shell functions with the
+//! thread runner's harness (`threads::harness`), whose stand-in `ctx` stores entries
+//! independently per thread and records marker moves.
 
-use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Command;
 
 use anyhow::{ensure, Context as _, Result};
-use serde_json::{json, Value};
+use serde_json::json;
 
-use crate::fixtures::{remove_scratch, runner_lib, scratch};
+use crate::fixtures::{remove_scratch, scratch};
+use crate::threads::harness::{preamble, Harness, W1};
 
-const W1: &str = "20261030T120000Z-0000";
+const W2: &str = "20261030T121500Z-0000";
 const A: &str = "echo:A";
 const B: &str = "echo:B";
 const C: &str = "echo:C";
 const D: &str = "echo:D";
-
-// The stand-in's per-thread entry files avoid sharing a writable JSON document between the
-// parallel workers. `starts/` is a barrier: in the concurrency test no worker can finish until
-// four have actually entered `ctx extract`.
-const HARNESS: &str = r#"
-set -eu
-CTX_DATA_DIR="$TEST_ROOT/data"
-CTX_EXTRACT_WORKERS=4
-CTX_INGEST_MODE=threads
-run_name=runner-test
-replay_mode=false
-replay_file=
-CTX_CYCLE_MAX_WINDOWS=
-CTX_JOB_TIMEOUT_SECONDS=
-runner_lib="$RUNNER_LIB"
-mkdir -p "$TEST_ROOT/entries" "$TEST_ROOT/starts" "$CTX_DATA_DIR"
-. "$runner_lib/ledger.sh"
-. "$runner_lib/threads.sh"
-validate_pending() { :; }
-refuse() { echo "run-cycle: $*" >&2; exit 1; }
-job_ctx() { ctx "$@"; }
-ctx() {
-    [ "${1-}" != --json ] || shift
-    case "${1-}" in
-    pending)
-        mark=$(cat "$TEST_ROOT/marker" 2>/dev/null || :)
-        jq -c --arg mark "$mark" '.data.windows |= map(select(.window > $mark)) |
-            .data.threads |= map(.windows |= map(select(. > $mark)) | select(.windows | length > 0))' "$TEST_ROOT/pending" ;;
-    marker)
-        case "${2-}" in
-        advance) printf '%s\n' "$3" > "$TEST_ROOT/marker"; printf 'advance %s\n' "$3" >> "$TEST_ROOT/moves" ;;
-        page) printf 'page %s %s\n' "$3" "$4" >> "$TEST_ROOT/moves" ;;
-        show) jq -nc --arg w "$(cat "$TEST_ROOT/marker" 2>/dev/null || :)" '{data:{marker: (if $w=="" then null else {window:$w} end)}}' ;;
-        *) return 2 ;;
-        esac ;;
-    thread)
-        shift
-        key=
-        for arg in "$@"; do case "$arg" in --*) ;; *) key=$arg ;; esac; done
-        file="$TEST_ROOT/entries/$(printf '%s' "$key" | tr ':/ ' '___')"
-        if [ -f "$file" ]; then entry=$(cat "$file"); else entry=null; fi
-        jq -nc --argjson entry "$entry" '{data:{ledger:$entry}}' ;;
-    extract)
-        shift
-        if [ "${1-}" = release ]; then
-            key=$2
-            printf '%s\n' "$key" >> "$TEST_ROOT/releases"
-            file="$TEST_ROOT/entries/$(printf '%s' "$key" | tr ':/ ' '___')"
-            jq -nc --arg w "$TEST_WINDOW" '{covered_through:$w,outcome:"released"}' > "$file"
-            return 0
-        fi
-        session=runner-test
-        number=1
-        while [ "$#" -gt 0 ]; do
-            case "$1" in
-            --session) session=$2; shift 2 ;;
-            --first) number=$2; shift 2 ;;
-            --replay|--json) shift ;;
-            --max-tokens) shift 2 ;;
-            *) break ;;
-            esac
-        done
-        result=0
-        for key in "$@"; do
-            printf '%s\n' "$key" >> "$TEST_ROOT/calls"
-            file="$TEST_ROOT/entries/$(printf '%s' "$key" | tr ':/ ' '___')"
-            if [ -f "$TEST_ROOT/barrier" ]; then
-                : > "$TEST_ROOT/starts/$(printf '%s' "$key" | tr ':/ ' '___')"
-                n=0
-                while [ "$(find "$TEST_ROOT/starts" -type f | wc -l)" -lt 4 ]; do
-                    n=$((n+1)); [ "$n" -lt 100 ] || return 1; sleep 0.1
-                done
-            fi
-            kind=$(jq -r --arg key "$key" '.[$key] // "written"' "$TEST_ROOT/outcomes")
-            if [ "$kind" = held ] || [ "$kind" = held-no-details ]; then
-                result=1
-                if [ "$kind" = held-no-details ]; then
-                    printf '{"type":"message_end","session":"%s.t%s","message":{"stopReason":"refusal"}}\n' "$session" "$number"
-                else
-                    printf '{"type":"message_end","session":"%s.t%s","message":{"stopReason":"refusal","stopDetails":{"type":"refusal"}}}\n' "$session" "$number"
-                fi
-                printf 'ctx extract: %s held: model refusal\n' "$key"
-            else
-                [ "$kind" = unchanged ] || [ "$kind" = filtered ] || printf '%s\n' "$key" >> "$TEST_ROOT/model-calls"
-                jq -nc --arg w "$TEST_WINDOW" --arg kind "$kind" '{covered_through:$w,outcome:$kind}' > "$file"
-                printf '{"type":"message_end","session":"%s.t%s","message":{"stopReason":"%s"},"cost":0}\n' "$session" "$number" "$kind"
-            fi
-            number=$((number+1))
-        done
-        return "$result" ;;
-    *) return 2 ;;
-    esac
-}
-pending=$(cat "$TEST_ROOT/pending")
-"#;
-
-/// The runner library a test runs: this checkout's, or the one `CTX_TEST_THREAD_RUNNER_LIB`
-/// names, so a test can be run against another runner (main's, or a deliberately broken copy).
-fn test_runner_lib() -> PathBuf {
-    std::env::var_os("CTX_TEST_THREAD_RUNNER_LIB").map_or_else(runner_lib, PathBuf::from)
-}
-
-struct Harness(PathBuf);
-impl Harness {
-    fn new(label: &str, threads: &[&str], outcomes: &Value) -> Result<Self> {
-        let root = scratch(label)?;
-        let pending = json!({"data":{
-            "windows":[{"window":W1,"listed_pointers":threads}],
-            "threads":threads.iter().map(|key|json!({"thread_key":key,"new_pointers":[key],"windows":[W1]})).collect::<Vec<_>>()
-        }});
-        std::fs::write(root.join("pending"), pending.to_string())?;
-        std::fs::write(root.join("outcomes"), outcomes.to_string())?;
-        Ok(Self(root))
-    }
-    fn run(&self, command: &str) -> Result<Output> {
-        Command::new("sh")
-            .arg("-c")
-            .arg(format!("{HARNESS}\n{command}\n"))
-            .env("TEST_ROOT", &self.0)
-            .env("TEST_WINDOW", W1)
-            .env("RUNNER_LIB", test_runner_lib())
-            .output()
-            .context("running the thread runner")
-    }
-    fn lines(&self, name: &str) -> Vec<String> {
-        std::fs::read_to_string(self.0.join(name))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect()
-    }
-    fn succeeded(&self, command: &str) -> Result<String> {
-        let out = self.run(command)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(String::from_utf8(out.stdout)?)
-    }
-}
-impl Drop for Harness {
-    fn drop(&mut self) {
-        let _ = remove_scratch(&self.0);
-    }
-}
 
 #[test]
 fn marker_waits_when_only_one_of_two_threads_is_covered() -> Result<()> {
@@ -211,26 +66,26 @@ fn a_held_thread_can_recover_on_the_next_cycle() -> Result<()> {
     let first = h.run("run_threads")?;
     assert_eq!(first.status.code(), Some(1), "{first:?}");
     assert_eq!(h.lines("moves"), Vec::<String>::new());
-    std::fs::write(h.0.join("outcomes"), json!({(A):"written"}).to_string())?;
+    std::fs::write(h.root.join("outcomes"), json!({(A):"written"}).to_string())?;
     let second = h.run("run_threads")?;
     assert!(second.status.success(), "{second:?}");
     assert_eq!(h.lines("calls"), vec![A, A]);
     assert_eq!(h.lines("moves"), vec![format!("advance {W1}")]);
     Ok(())
 }
+
 #[test]
 fn a_filtered_thread_passes_its_window() -> Result<()> {
     let h = Harness::new("extract-filtered", &[A], &json!({(A):"filtered"}))?;
     h.succeeded("run_threads")?;
     assert_eq!(h.lines("moves"), vec![format!("advance {W1}")]);
-    assert_eq!(h.lines("model-calls"), Vec::<String>::new());
     Ok(())
 }
 
 #[test]
 fn four_workers_run_at_once_and_each_thread_goes_to_one_worker() -> Result<()> {
     let h = Harness::new("extract-workers", &[A, B, C, D], &json!({}))?;
-    std::fs::write(h.0.join("barrier"), "")?;
+    std::fs::write(h.root.join("barrier"), "")?;
     h.succeeded("run_threads")?;
     let mut calls = h.lines("calls");
     calls.sort();
@@ -239,17 +94,84 @@ fn four_workers_run_at_once_and_each_thread_goes_to_one_worker() -> Result<()> {
     Ok(())
 }
 
+/// Threads whose extracts find nothing changed still pass their window. That such an extract asks
+/// no model is `ctx extract`'s, which the `extract` tests' runner flow checks against the server.
 #[test]
-fn unchanged_threads_make_no_model_request_and_move_the_marker() -> Result<()> {
+fn unchanged_threads_move_the_marker() -> Result<()> {
     let h = Harness::new(
         "extract-unchanged",
         &[A, B],
         &json!({(A):"unchanged", (B):"unchanged"}),
     )?;
     h.succeeded("run_threads")?;
-    assert_eq!(h.lines("model-calls"), Vec::<String>::new());
     assert_eq!(h.lines("calls").len(), 2);
     assert_eq!(h.lines("moves"), vec![format!("advance {W1}")]);
+    Ok(())
+}
+
+/// A thread whose entry covers only an earlier window holds every later window it has a message
+/// in: A has messages in W1 and W2 and its entry covers only W1, as when its unit was cut to fit
+/// the token cap, so the marker passes W1 and stops before W2, though B, W2's other thread,
+/// covers W2. Control, in the same test: with A covering W2 too, the marker passes W2.
+#[test]
+fn a_thread_covered_through_an_earlier_window_holds_its_later_window() -> Result<()> {
+    for (a_covers, moves) in [
+        (W1, vec![format!("advance {W1}")]),
+        (W2, vec![format!("advance {W2}")]),
+    ] {
+        let h = Harness::new("extract-partial-cover", &[], &json!({}))?;
+        h.pending(&json!({"data":{
+            "windows":[{"window":W1,"listed_pointers":[format!("{A}/1")]},
+                       {"window":W2,"listed_pointers":[format!("{A}/2"),format!("{B}/1")]}],
+            "threads":[{"thread_key":A,"new_pointers":[format!("{A}/1"),format!("{A}/2")],"windows":[W1,W2]},
+                       {"thread_key":B,"new_pointers":[format!("{B}/1")],"windows":[W2]}]
+        }}))?;
+        h.covered_through(A, Some(a_covers))?;
+        h.covered_through(B, Some(W2))?;
+        h.succeeded("run_threads")?;
+        let mut calls = h.lines("calls");
+        calls.sort();
+        assert_eq!(calls, vec![A, B], "A covers {a_covers}");
+        assert_eq!(h.lines("moves"), moves, "A covers {a_covers}");
+    }
+    Ok(())
+}
+
+/// A thread whose extract names no window is read from the server, and a read that fails covers
+/// nothing, whatever it printed, so the thread's window waits and the runner says why. The extract
+/// names no window when it wrote its entry but did not name it (`uncovered`), and when it failed;
+/// the failed one's entry is an earlier cycle's. Controls, in the same test: each read succeeding
+/// lets the window pass, and a thread whose unit covers no window, so its extract writes no entry,
+/// holds the window with a read that succeeded.
+#[test]
+fn a_thread_whose_ledger_read_fails_holds_its_window() -> Result<()> {
+    let waits = "run-cycle: could not read the ledger for echo:B; its windows wait";
+    for (outcome, read_fails, moves) in [
+        ("uncovered", true, vec![]),
+        ("uncovered", false, vec![format!("advance {W1}")]),
+        ("failed", true, vec![]),
+        ("failed", false, vec![format!("advance {W1}")]),
+        ("none", false, vec![]),
+    ] {
+        let what = format!("{outcome}, read fails: {read_fails}");
+        let h = Harness::new("extract-failed-read", &[A, B], &json!({}))?;
+        if outcome == "none" {
+            h.covered_through(B, None)?;
+        } else {
+            std::fs::write(h.root.join("outcomes"), json!({(B): outcome}).to_string())?;
+        }
+        if outcome == "failed" {
+            h.entry(B, W1)?;
+        }
+        if read_fails {
+            h.fail_unit_read(B)?;
+        }
+        let out = h.run("run_threads")?;
+        let stderr = String::from_utf8(out.stderr)?;
+        assert_eq!(h.lines("unit-reads"), vec![B], "{what}");
+        assert_eq!(h.lines("moves"), moves, "{what}: {stderr}");
+        assert_eq!(stderr.contains(waits), read_fails, "{what}: {stderr}");
+    }
     Ok(())
 }
 
@@ -317,8 +239,52 @@ fn missing_references(text: &str, skill: &std::path::Path) -> Result<Vec<String>
         .collect())
 }
 
-/// The old thread-only procedures are gone and every remaining prompt and skill reference has
-/// a target. A missing `threads.md` planted in a fixture is detected, while a real target is not.
+/// The phrases that name a procedure of the earlier thread mode, which this runner deleted.
+const DELETED_PROCEDURES: [&str; 5] = [
+    "cross-thread procedure",
+    "cross-thread note procedure",
+    "thread-citation boundary",
+    "run-cycle.sh review",
+    "the `review` verb",
+];
+
+/// Each phrase of [`DELETED_PROCEDURES`] that `text` holds.
+fn deleted_procedures(text: &str) -> Vec<&'static str> {
+    DELETED_PROCEDURES
+        .into_iter()
+        .filter(|phrase| text.contains(phrase))
+        .collect()
+}
+
+/// `text` without the Markdown section headed `heading`, which runs to the next heading of its
+/// level or higher.
+fn without_section(text: &str, heading: &str) -> String {
+    let level = heading.chars().take_while(|c| *c == '#').count();
+    let mut kept = String::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let depth = line.chars().take_while(|c| *c == '#').count();
+        if line == heading {
+            inside = true;
+        } else if inside && depth > 0 && depth <= level && line[depth..].starts_with(' ') {
+            inside = false;
+        }
+        if !inside {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
+}
+
+/// The trial driver's section of the deployment guide, which still describes the earlier thread
+/// mode's sessions: the trial driver moves onto `ctx extract` in its own change.
+const TRIAL_SECTION: &str = "### Measuring the thread ingest on a copy";
+
+/// The old thread-only procedures are gone, every remaining prompt, skill and guide reference has
+/// a target, and no kept file names a deleted procedure. Controls: a missing `threads.md` planted
+/// in a fixture is found while a real target is not, a planted deleted-procedure phrase is found,
+/// and one outside the trial driver's section is still found once that section is cut.
 #[test]
 fn no_prompt_or_skill_references_a_missing_file() -> Result<()> {
     let root = scratch("extract-skill-links")?;
@@ -332,6 +298,17 @@ fn no_prompt_or_skill_references_a_missing_file() -> Result<()> {
         Vec::<String>::new()
     );
     remove_scratch(&root)?;
+    assert_eq!(
+        deleted_procedures("never one the thread-citation boundary forbids"),
+        vec!["thread-citation boundary"]
+    );
+    let guide = format!(
+        "## A\nthe cross-thread procedure\n{TRIAL_SECTION}\nrun-cycle.sh review\n### B\nkept\n"
+    );
+    assert_eq!(
+        deleted_procedures(&without_section(&guide, TRIAL_SECTION)),
+        vec!["cross-thread procedure"]
+    );
 
     let repo = crate::fixtures::repo();
     let skill = repo.join("skills/ctx-memory-ingest");
@@ -347,10 +324,17 @@ fn no_prompt_or_skill_references_a_missing_file() -> Result<()> {
         );
     }
     let mut files = vec![repo.join("runner/run-cycle.sh"), skill.join("SKILL.md")];
-    for directory in [repo.join("runner/lib"), skill.join("references")] {
+    for directory in [
+        repo.join("runner/lib"),
+        skill.join("references"),
+        skill.join("maintenance"),
+        repo.join("docs"),
+    ] {
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
-            if entry.file_type()?.is_file() {
+            let name = entry.file_name();
+            let trial = name.to_string_lossy().starts_with("trial-");
+            if entry.file_type()?.is_file() && !trial {
                 files.push(entry.path());
             }
         }
@@ -359,79 +343,9 @@ fn no_prompt_or_skill_references_a_missing_file() -> Result<()> {
         let text = std::fs::read_to_string(&file)?;
         let missing = missing_references(&text, &skill)?;
         assert!(missing.is_empty(), "{}: {missing:?}", file.display());
+        let named = deleted_procedures(&without_section(&text, TRIAL_SECTION));
+        assert!(named.is_empty(), "{} names {named:?}", file.display());
     }
-    Ok(())
-}
-
-/// The same too-long message, released by main's original runner and this runner, must leave
-/// identical disposition lines, state and output. Both calls use one time read from the clock.
-#[test]
-fn windows_release_matches_main_for_a_long_message() -> Result<()> {
-    let baseline = Harness::new("release-main", &[A], &json!({}))?;
-    let current = Harness::new("release-windows", &[A], &json!({}))?;
-    let now = Command::new("date")
-        .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
-        .output()?;
-    ensure!(now.status.success(), "reading the clock");
-    let now = String::from_utf8(now.stdout)?.trim().to_owned();
-    let initial = json!({"version":1,"handled":{},"failed":{(A):{"count":2}},
-        "notes":[{"thread":A,"for":A},{"thread":B}],"reviews":[],"review_waiting":[]});
-    for h in [&baseline, &current] {
-        std::fs::create_dir_all(h.0.join("data/agent-sessions"))?;
-        std::fs::create_dir_all(h.0.join("data/dispositions"))?;
-        std::fs::write(
-            h.0.join("data/agent-sessions/thread-state.json"),
-            initial.to_string(),
-        )?;
-        let mut pending: Value = serde_json::from_slice(&std::fs::read(h.0.join("pending"))?)?;
-        *pending
-            .pointer_mut("/data/threads/0")
-            .and_then(Value::as_object_mut)
-            .context("the fixture's pending answer lists a thread")?
-            .entry("text")
-            .or_insert(Value::Null) = json!("x".repeat(262_145));
-        std::fs::write(h.0.join("pending"), pending.to_string())?;
-    }
-    let setup = format!(
-        "CTX_INGEST_MODE=windows\nAGENT_USER=ctx-agent\nledger_dir=\"$CTX_DATA_DIR/dispositions\"\n\
-         as_agent_user() {{ return 1; }}\nchown() {{ :; }}\ndate() {{ printf '%s\\n' '{now}'; }}\n"
-    );
-    let base_script =
-        format!("{setup}\n. \"$BASELINE\"\nload_thread_state\nrelease_thread '{A}' nothing-new");
-    let base = Command::new("sh")
-        .arg("-c")
-        .arg(format!("{HARNESS}\n{base_script}\n"))
-        .env("TEST_ROOT", &baseline.0)
-        .env("TEST_WINDOW", W1)
-        .env("RUNNER_LIB", runner_lib())
-        .env(
-            "BASELINE",
-            crate::fixtures::repo().join("tests/fixtures/release-main.sh"),
-        )
-        .output()?;
-    ensure!(
-        base.status.success(),
-        "baseline: {}",
-        String::from_utf8_lossy(&base.stderr)
-    );
-    let actual = current.run(&format!("{setup}\nrelease_thread '{A}' nothing-new"))?;
-    ensure!(
-        actual.status.success(),
-        "current: {}",
-        String::from_utf8_lossy(&actual.stderr)
-    );
-    for path in [
-        format!("data/dispositions/{W1}.jsonl"),
-        "data/agent-sessions/thread-state.json".to_owned(),
-    ] {
-        let expected =
-            std::fs::read(baseline.0.join(&path)).context("main wrote its release output")?;
-        let observed =
-            std::fs::read(current.0.join(&path)).context("this runner wrote its release output")?;
-        assert_eq!(observed, expected, "{path}");
-    }
-    assert_eq!(actual.stdout, base.stdout);
-    assert!(!current.0.join("releases").exists());
     Ok(())
 }
 
@@ -467,7 +381,7 @@ fn termination_stops_an_in_flight_extract_before_the_lease_returns() -> Result<(
     use std::time::{Duration, Instant};
     let h = Harness::new("extract-termination", &[A], &json!({}))?;
     let script = format!(
-        r#"{HARNESS}
+        r#"{}
 job_ctx() {{
     if [ "${{1-}}" = extract ]; then
         sh -c 'sleep 2; printf done > "$TEST_ROOT/completed"' &
@@ -478,7 +392,8 @@ job_ctx() {{
     fi
 }}
 run_threads
-"#
+"#,
+        preamble()
     );
     let mut command = if std::env::var_os("CTX_TEST_NO_LEASE_CONTROL").is_some() {
         let mut command = Command::new("sh");
@@ -489,17 +404,15 @@ run_threads
         command.args(["lease", "run", "ingest", "--", "sh", "-c", &script]);
         command
     };
-    let mut child = command
-        .env("TEST_ROOT", &h.0)
-        .env("TEST_WINDOW", W1)
-        .env("RUNNER_LIB", test_runner_lib())
+    let mut child = h
+        .environment(&mut command)
         .env_remove("CTX_LEASE_BUCKET")
         .env_remove("CTX_SERVER")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !h.0.join("started").exists() {
+    while !h.root.join("started").exists() {
         if let Some(status) = child.try_wait()? {
             anyhow::bail!("runner exited before extraction started: {status}");
         }
@@ -518,7 +431,7 @@ run_threads
     assert!(!status.success(), "{status}");
     std::thread::sleep(Duration::from_millis(2400));
     assert!(
-        !h.0.join("completed").exists(),
+        !h.root.join("completed").exists(),
         "an extract child survived lease shutdown"
     );
     assert_eq!(h.lines("moves"), Vec::<String>::new());
@@ -536,10 +449,120 @@ fn an_oldest_held_thread_is_not_starved_by_newer_keys() -> Result<()> {
         "threads":[{"thread_key":A,"new_pointers":[A],"windows":[later]},
                    {"thread_key":"echo:Z","new_pointers":["echo:Z"],"windows":[W1]}]
     }});
-    std::fs::write(h.0.join("pending"), pending.to_string())?;
+    h.pending(&pending)?;
     let out = h.run("CTX_EXTRACT_WORKERS=1; run_threads")?;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(h.lines("calls"), vec!["echo:Z", A]);
     assert_eq!(h.lines("moves"), Vec::<String>::new());
+    Ok(())
+}
+
+/// A worker slot is refilled as soon as it frees: with four workers, the fifth extract starts
+/// while three of the first four still run. Each of those three waits for the fifth to start, and
+/// notes itself starved if it does not within 5 s, as a pool that waits for a whole batch does.
+#[test]
+fn a_fifth_extract_starts_while_three_of_the_first_four_run() -> Result<()> {
+    let keys = ["echo:E1", "echo:E2", "echo:E3", "echo:E4", "echo:E5"];
+    let wait = json!("wait:echo:E5");
+    let h = Harness::new(
+        "extract-refill",
+        &keys,
+        &json!({"echo:E2": wait, "echo:E3": wait, "echo:E4": wait}),
+    )?;
+    h.succeeded("run_threads")?;
+    assert_eq!(h.lines("starved"), Vec::<String>::new());
+    let mut calls = h.lines("calls");
+    calls.sort();
+    assert_eq!(calls, keys);
+    assert_eq!(h.lines("moves"), vec![format!("advance {W1}")]);
+    Ok(())
+}
+
+/// A page of 12 threads whose every unit read takes 3 s finishes within a 60 s job, which leaves
+/// 30 s for `ctx` calls: the runner reads no unit of its own, since each `ctx extract` names the
+/// window its entry covers, so the four workers' extracts are all the page costs. A runner that
+/// read every thread's unit before and after the extracts, one at a time, spends 72 s on reads
+/// alone and never moves the marker.
+#[test]
+fn a_page_of_slow_units_finishes_within_the_job() -> Result<()> {
+    let keys: Vec<String> = (1..=12).map(|n| format!("echo:T{n:02}")).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let h = Harness::new("extract-budget", &keys, &json!({}))?;
+    let out = h.run_timed(60, "UNIT_SECONDS=3; export UNIT_SECONDS; run_threads")?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(h.lines("moves"), vec![format!("advance {W1}")], "{out:?}");
+    assert_eq!(h.lines("unit-reads"), Vec::<String>::new());
+    assert_eq!(h.lines("calls").len(), 12);
+    Ok(())
+}
+
+/// A thread key is passed as one word whatever it holds: a key with `*` names one thread even
+/// when files that it would match as a pattern lie in the working directory.
+#[test]
+fn a_key_with_a_pattern_character_is_one_key() -> Result<()> {
+    let key = "echo:k*";
+    let h = Harness::new("extract-glob", &[key], &json!({}))?;
+    let work = h.root.join("work");
+    std::fs::create_dir_all(&work)?;
+    for name in ["echo:ka", "echo:kb"] {
+        std::fs::write(work.join(name), "")?;
+    }
+    let out = h.run_in(&work, "run_threads")?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(h.lines("calls"), vec![key]);
+    assert_eq!(h.lines("moves"), vec![format!("advance {W1}")]);
+    Ok(())
+}
+
+/// A key that is not a thread key holds only its own windows: the runner names it and goes on
+/// with the page, so an earlier window of a good thread still passes.
+#[test]
+fn a_key_of_the_wrong_shape_holds_only_its_windows() -> Result<()> {
+    let later = "20261030T121500Z-0000";
+    let bad = "not a key";
+    let h = Harness::new("extract-bad-key", &[A], &json!({}))?;
+    h.page(&[(A, W1), (bad, later)])?;
+    let out = h.run("run_threads")?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(h.lines("calls"), vec![A]);
+    assert_eq!(h.lines("moves"), vec![format!("advance {W1}")]);
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(
+        stderr
+            .contains("run-cycle: thread key \"not a key\" is not a thread key; its windows wait"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// The runner reads a thread's entry only when its `ctx extract` names no window, and then only
+/// that thread's: a written thread costs no read.
+#[test]
+fn only_a_thread_whose_extract_names_no_window_is_read() -> Result<()> {
+    let h = Harness::new("extract-read-once", &[A, B], &json!({(B): "uncovered"}))?;
+    h.succeeded("run_threads")?;
+    assert_eq!(h.lines("unit-reads"), vec![B]);
+    assert_eq!(h.lines("moves"), vec![format!("advance {W1}")]);
+    Ok(())
+}
+
+/// A replay's pointers go to `ctx thread` one word each, whatever they hold: a pointer with `*`
+/// is one pointer even when files it would match as a pattern lie in the working directory.
+#[test]
+fn a_replay_pointer_with_a_pattern_character_is_one_pointer() -> Result<()> {
+    let h = Harness::new("replay-glob", &[A], &json!({}))?;
+    let work = h.root.join("work");
+    std::fs::create_dir_all(&work)?;
+    for name in ["echo:ka", "echo:kb"] {
+        std::fs::write(work.join(name), "")?;
+    }
+    std::fs::write(h.root.join("pointers"), "echo:k*\n")?;
+    let out = h.run_in(
+        &work,
+        r#"job_ctx() { printf '%s\n' "$@" >> "$TEST_ROOT/replay-args"; printf '{"data":{"threads":[]}}'; }
+read_replay_threads "$TEST_ROOT/pointers""#,
+    )?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(h.lines("replay-args"), vec!["thread", "--json", "echo:k*"]);
     Ok(())
 }

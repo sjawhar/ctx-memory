@@ -6,6 +6,7 @@ use std::process::{Command, Output};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 
+use super::harness::Harness;
 use crate::fixtures::{runner_lib, scratch};
 
 struct ReportFixture {
@@ -26,27 +27,24 @@ impl Drop for ReportFixture {
     }
 }
 
+/// `load_thread_state` refuses a thread-state file the session's user could rewrite, and names
+/// the file. Control, in the same test: with the file closed to that user, the state loads.
 #[test]
-fn a_thread_state_file_the_session_could_write_starts_no_session() -> Result<()> {
-    let out = Command::new("sh")
-        .args([
-            "-eu",
-            "-c",
-            r#"
-            . "$RUNNER_LIB/threads.sh"
-            CTX_DATA_DIR=/unused
-            AGENT_USER=ctx-agent
-            as_agent_user() { return 0; }
-            refuse() { echo "$*" >&2; exit 1; }
-            start_session() { echo unexpected-start; }
-            load_thread_state
-        "#,
-        ])
-        .env("RUNNER_LIB", runner_lib())
-        .output()?;
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty(), "a session started");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("thread-state.json"));
+fn load_thread_state_refuses_a_state_file_the_session_could_write() -> Result<()> {
+    let h = Harness::new("thread-state-writable", &[], &json!({}))?;
+    let refused = h.run("as_agent_user() { return 0; }\nload_thread_state")?;
+    assert!(!refused.status.success(), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("ctx-agent can rewrite") && stderr.contains("thread-state.json"),
+        "{stderr}"
+    );
+    let loaded = h.run("load_thread_state")?;
+    ensure!(
+        loaded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&loaded.stderr)
+    );
     Ok(())
 }
 
@@ -70,8 +68,11 @@ fn session_names_taken(execution: &str, names: &[&str]) -> Result<Vec<bool>> {
 
 /// The runner's one pattern of session names takes every name an execution gives its sessions, in
 /// its first task attempt and in a later one, a maintenance pass's chunk sessions, their fresh
-/// sessions and the two halves of a chunk run again among them, and no name of another
-/// execution, of an attempt numbered 0 or with a leading zero, or of another shape.
+/// sessions and the two halves of a chunk run again among them, and the earlier thread mode's
+/// review sessions and cross-thread sessions after the first, numbered from 2; and no name of
+/// another execution, of an attempt numbered 0 or with a leading zero, of a review session
+/// numbered 0, of a cross-thread session numbered 0 or 1 or with a leading zero, or of another
+/// shape.
 #[test]
 fn one_session_name_pattern_takes_both_attempt_forms_and_nothing_else() -> Result<()> {
     let taken = [
@@ -81,6 +82,11 @@ fn one_session_name_pattern_takes_both_attempt_forms_and_nothing_else() -> Resul
         "trial-test.r9w8",
         "trial-test.r1x",
         "trial-test.r1xr",
+        "trial-test.r1x2",
+        "trial-test.r1x2r",
+        "trial-test.r1x10",
+        "trial-test.r1v1",
+        "trial-test.a3.r2v12",
         "trial-test.r1g",
         "trial-test.r1gr",
         "trial-test.a2.r9g",
@@ -126,6 +132,13 @@ fn one_session_name_pattern_takes_both_attempt_forms_and_nothing_else() -> Resul
         "trial-test.t01",
         "trial-test.t1r",
         "trial-test.r1t1",
+        "trial-test.r1x1",
+        "trial-test.r1x0",
+        "trial-test.r1x01",
+        "trial-test.r1x2rr",
+        "trial-test.r1v0",
+        "trial-test.rv1",
+        "trial-test.r1v",
         "",
     ];
     assert_eq!(
@@ -358,32 +371,26 @@ fn the_thread_report_without_an_execution_fails_on_a_result_it_cannot_read() -> 
 fn stderr(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
-/// What starting a session named `name` with `start_session` (the runner's function, or `function`
-/// in its place) leaves: the start's output, whether the session's program ran, and what `ctx`
-/// said on standard error when that program sent a request as the session.
-fn start_session_named(
+/// Runs `body` in `sh` after `functions` (the runner's, or text in place of one) and stand-ins
+/// for the rest of what a session start calls, with `program` in setpriv's place as the session's
+/// program, `$1` set to `name`, and `$STUB_ROOT` to `root`, which holds the sessions' directory
+/// `agent-sessions`.
+fn run_with_session_program(
     root: &std::path::Path,
-    function: &str,
+    functions: &str,
+    program: &str,
     name: &str,
-) -> Result<(std::process::Output, bool, String)> {
+    body: &str,
+) -> Result<std::process::Output> {
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin)?;
     std::fs::create_dir_all(root.join("agent-sessions"))?;
-    // The session's program in setpriv's place: it notes that it ran and sends one request as
-    // the session, to a server that is not there.
-    crate::fixtures::write_executable(
-        &bin.join("setpriv"),
-        "#!/bin/sh\n: > \"$STUB_ROOT/ran\"\n\
-         env -u CTX_MEMORY CTX_SERVER=http://127.0.0.1:9 \"$TEST_CTX_BIN\" record rm -- decisions/x.md 2> \"$STUB_ROOT/ctx-stderr\" || :\n",
-    )?;
+    crate::fixtures::write_executable(&bin.join("setpriv"), program)?;
     let script = format!(
-        "{function}\n{}\n{}\nsummarize_events() {{ cat >/dev/null; }}\nterminate_sessions() {{ :; }}\nseal_opened_sessions() {{ :; }}\nseal_session() {{ :; }}\n\
-         AGENT_USER=$(id -un)\nagent_group=$(id -g)\nrunner_root=/nonexistent\nCTX_MODEL=example/model\n\
-         start_session \"$STUB_ROOT/agent-sessions/$1\" 1 prompt && wait_sessions\n",
-        crate::fixtures::script_function("wait_session_process")?,
-        crate::fixtures::script_function("wait_sessions")?,
+        "{functions}\nsummarize_events() {{ cat >/dev/null; }}\nterminate_sessions() {{ :; }}\nseal_opened_sessions() {{ :; }}\nseal_session() {{ :; }}\n\
+         AGENT_USER=$(id -un)\nagent_group=$(id -g)\nrunner_root=/nonexistent\nCTX_MODEL=example/model\n{body}"
     );
-    let out = std::process::Command::new("sh")
+    Ok(std::process::Command::new("sh")
         .args(["-eu", "-c"])
         .arg(&script)
         .args(["sh", name])
@@ -397,10 +404,156 @@ fn start_session_named(
         )
         .env("STUB_ROOT", root)
         .env("TEST_CTX_BIN", env!("CARGO_BIN_EXE_ctx"))
-        .output()?;
+        .output()?)
+}
+
+/// The runner's functions `names`, one after the other.
+fn runner_functions(names: &[&str]) -> Result<String> {
+    Ok(names
+        .iter()
+        .map(|name| crate::fixtures::script_function(name))
+        .collect::<Result<Vec<_>>>()?
+        .join("\n"))
+}
+
+/// The shell line that starts session `$1` with a time limit of `minutes` and waits for it.
+fn start_and_wait(minutes: u32) -> String {
+    format!("start_session \"$STUB_ROOT/agent-sessions/$1\" {minutes} prompt && wait_sessions\n")
+}
+
+/// What starting a session named `name` with `start_session` (the runner's function, or `function`
+/// in its place) leaves: the start's output, whether the session's program ran, and what `ctx`
+/// said on standard error when that program sent a request as the session.
+fn start_session_named(
+    root: &std::path::Path,
+    function: &str,
+    name: &str,
+) -> Result<(std::process::Output, bool, String)> {
+    let functions = format!(
+        "{function}\n{}",
+        runner_functions(&["wait_session_process", "wait_sessions"])?
+    );
+    // The session's program: it notes that it ran and sends one request as the session, to a
+    // server that is not there.
+    let out = run_with_session_program(
+        root,
+        &functions,
+        "#!/bin/sh\n: > \"$STUB_ROOT/ran\"\n\
+         env -u CTX_MEMORY CTX_SERVER=http://127.0.0.1:9 \"$TEST_CTX_BIN\" record rm -- decisions/x.md 2> \"$STUB_ROOT/ctx-stderr\" || :\n",
+        name,
+        &start_and_wait(1),
+    )?;
     let ran = root.join("ran").exists();
     let said = std::fs::read_to_string(root.join("ctx-stderr")).unwrap_or_default();
     Ok((out, ran, said))
+}
+
+/// An execution name can be used again, so an earlier run of a session's name can have left its
+/// control files beside its directory: `.ended`, `.terminated` and `.status`. `start_session`
+/// removes them before the session's program starts, so neither a termination signal nor the
+/// judgement of the session's end reads the earlier run's. Control: the program sees the limit
+/// the start keeps beside them, `.minutes`, so it looks where they are.
+#[test]
+fn a_session_start_clears_an_earlier_runs_control_files() -> Result<()> {
+    let name = "trial-test.c1";
+    let root = scratch("session-reused-name")?;
+    let sessions = root.join("agent-sessions");
+    std::fs::create_dir_all(&sessions)?;
+    for (suffix, text) in [("ended", "1\n"), ("terminated", ""), ("status", "143\n")] {
+        std::fs::write(sessions.join(format!("{name}.{suffix}")), text)?;
+    }
+    let out = runner_functions(&["start_session", "wait_session_process", "wait_sessions"])
+        .and_then(|functions| {
+            run_with_session_program(
+                &root,
+                &functions,
+                "#!/bin/sh\nsession=\"$STUB_ROOT/agent-sessions/$CTX_SESSION\"\n\
+                 for file in minutes ended terminated status; do\n\
+                 \t[ ! -e \"$session.$file\" ] || printf '%s\\n' \"$file\"\n\
+                 done > \"$STUB_ROOT/seen\"\n",
+                name,
+                &start_and_wait(1),
+            )
+        });
+    let seen = std::fs::read_to_string(root.join("seen"));
+    let status = std::fs::read_to_string(sessions.join(format!("{name}.status")));
+    let terminated = sessions.join(format!("{name}.terminated")).exists();
+    crate::fixtures::remove_scratch(&root)?;
+    let out = out?;
+    ensure!(
+        out.status.success(),
+        "the session did not run (exit {}): {}",
+        out.status,
+        stderr(&out)
+    );
+    let seen = seen.context("the session's program did not run")?;
+    ensure!(
+        seen == "minutes\n",
+        "the session's program found these of its control files: {seen:?}"
+    );
+    let status = status?;
+    ensure!(
+        status == "0\n" && !terminated,
+        "the session's end was not its own: status {status:?}, terminated {terminated}"
+    );
+    Ok(())
+}
+
+/// The line about a session its time limit stopped names that session's own limit, the minutes
+/// `start_session` gave it: here its program ends while the model still asks for a tool, as omp
+/// does when the limit passes during a tool call.
+#[test]
+fn a_session_stopped_at_its_time_limit_names_its_own_minutes() -> Result<()> {
+    let functions = runner_functions(&[
+        "start_session",
+        "wait_session_process",
+        "wait_sessions",
+        "last_model_message",
+        "judge_session",
+    ])?;
+    let event = json!({"type": "message_end", "message": {
+        "role": "assistant", "stopReason": "toolUse",
+        "content": [{"type": "toolCall", "id": "toolu_0", "name": "ctx_pending", "arguments": {}}]
+    }});
+    for minutes in [7, 25] {
+        let root = scratch("session-time-limit")?;
+        let out = run_with_session_program(
+            &root,
+            &functions,
+            &format!("#!/bin/sh\nprintf '%s\\n' '{event}'\n"),
+            "trial-test.c1",
+            &format!(
+                "{}judge_session \"$STUB_ROOT/agent-sessions/$1\" ''\n",
+                start_and_wait(minutes)
+            ),
+        );
+        crate::fixtures::remove_scratch(&root)?;
+        let out = out?;
+        ensure!(
+            out.status.success(),
+            "{minutes} minutes: the session was not judged (exit {}): {}",
+            out.status,
+            stderr(&out)
+        );
+        let said = stderr(&out);
+        let lines: Vec<&str> = said
+            .lines()
+            .filter(|line| line.contains("time limit"))
+            .collect();
+        ensure!(
+            lines
+                == [format!(
+                    "run-cycle: the session stopped at its {minutes}-minute time limit before it finished"
+                )],
+            "{minutes} minutes: the time-limit line does not name the session's own limit: {said}"
+        );
+        let judged: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        ensure!(
+            judged.get("stop") == Some(&json!("time-limit")),
+            "{minutes} minutes: the session was judged {judged}"
+        );
+    }
+    Ok(())
 }
 
 /// `start_session` starts nothing for a name longer than the 128 characters a session id holds,
