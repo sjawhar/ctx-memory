@@ -1,14 +1,14 @@
 //! Thread ingest's runner contract, exercised through the actual shell functions with the
-//! thread runner's harness (`threads::harness`), whose stand-in `ctx` stores entries
-//! independently per thread and records marker moves.
+//! thread runner's harness (`super::harness`), whose stand-in `ctx` stores entries independently
+//! per thread and records marker moves.
 
 use std::process::Command;
 
 use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 
+use super::harness::{preamble, Harness, W1};
 use crate::fixtures::{remove_scratch, scratch};
-use crate::threads::harness::{preamble, Harness, W1};
 
 const W2: &str = "20261030T121500Z-0000";
 const A: &str = "echo:A";
@@ -37,6 +37,36 @@ fn a_held_thread_holds_its_window_until_release() -> Result<()> {
         out.contains("run-cycle: the session was stopped by a model refusal:"),
         "{out}"
     );
+    Ok(())
+}
+
+/// A held thread's human lines carry text the model chose, such as the pointer of a refused
+/// answer, which can end the way a summary line names its window. The runner takes coverage only
+/// from the thread's last `message_end` line, whose `covered_through` is null for a held thread,
+/// so the window waits and the runner reads the thread's entry instead.
+#[test]
+fn a_held_line_that_ends_in_a_window_moves_no_marker() -> Result<()> {
+    let h = Harness::new(
+        "extract-crafted-pointer",
+        &[A],
+        &json!({(A): "held-crafted"}),
+    )?;
+    let out = h.run("run_threads")?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(h.lines("moves"), Vec::<String>::new(), "{out:?}");
+    assert_eq!(h.lines("unit-reads"), vec![A], "{out:?}");
+    Ok(())
+}
+
+/// A thread held before any model call prints no `message_end` line, only its human lines. The
+/// runner then reads the thread's entry, once, and the window waits.
+#[test]
+fn a_thread_held_before_any_call_is_read_once_and_waits() -> Result<()> {
+    let h = Harness::new("extract-held-early", &[A], &json!({(A): "held-early"}))?;
+    let out = h.run("run_threads")?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(h.lines("moves"), Vec::<String>::new(), "{out:?}");
+    assert_eq!(h.lines("unit-reads"), vec![A], "{out:?}");
     Ok(())
 }
 
@@ -137,12 +167,13 @@ fn a_thread_covered_through_an_earlier_window_holds_its_later_window() -> Result
     Ok(())
 }
 
-/// A thread whose extract names no window is read from the server, and a read that fails covers
-/// nothing, whatever it printed, so the thread's window waits and the runner says why. The extract
-/// names no window when it wrote its entry but did not name it (`uncovered`), and when it failed;
-/// the failed one's entry is an earlier cycle's. Controls, in the same test: each read succeeding
-/// lets the window pass, and a thread whose unit covers no window, so its extract writes no entry,
-/// holds the window with a read that succeeded.
+/// A thread whose last `message_end` line names no window is read from the server, and a read that
+/// fails covers nothing, whatever it printed, so the thread's window waits and the runner says
+/// why. That line names no window when the extract wrote its entry but named its window only in
+/// the human summary line (`uncovered`), which the runner does not read, and when the extract
+/// failed; the failed one's entry is an earlier cycle's. Controls, in the same test: each read
+/// succeeding lets the window pass, and a thread whose unit covers no window, so its extract
+/// writes no entry, holds the window with a read that succeeded.
 #[test]
 fn a_thread_whose_ledger_read_fails_holds_its_window() -> Result<()> {
     let waits = "run-cycle: could not read the ledger for echo:B; its windows wait";
@@ -377,8 +408,9 @@ fn release_respects_windows_mode() -> Result<()> {
 /// unsupervised shell is the control: its child writes the completion marker after it is killed.
 #[test]
 fn termination_stops_an_in_flight_extract_before_the_lease_returns() -> Result<()> {
+    use std::os::unix::process::CommandExt as _;
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let h = Harness::new("extract-termination", &[A], &json!({}))?;
     let script = format!(
         r#"{}
@@ -410,24 +442,22 @@ run_threads
         .env_remove("CTX_SERVER")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !h.root.join("started").exists() {
-        if let Some(status) = child.try_wait()? {
-            anyhow::bail!("runner exited before extraction started: {status}");
-        }
-        if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            anyhow::bail!("extract did not start");
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let started = h.root.join("started");
+    if let Err(stall) =
+        crate::progress::wait_until(&mut child, &h.root, "extraction to start", || {
+            started.exists()
+        })
+    {
+        let stderr = crate::progress::stop(child, &h.root);
+        anyhow::bail!("{stall:#}: {stderr}");
     }
     let signal = Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
         .status()?;
     assert!(signal.success());
-    let status = child.wait()?;
+    let status = crate::progress::wait_for_child(child, &h.root)?.status;
     assert!(!status.success(), "{status}");
     std::thread::sleep(Duration::from_millis(2400));
     assert!(
@@ -515,28 +545,34 @@ fn a_key_with_a_pattern_character_is_one_key() -> Result<()> {
 }
 
 /// A key that is not a thread key holds only its own windows: the runner names it and goes on
-/// with the page, so an earlier window of a good thread still passes.
+/// with the page, so an earlier window of a good thread still passes. Two shapes are refused: no
+/// scheme at all, and a scheme followed by a space.
 #[test]
 fn a_key_of_the_wrong_shape_holds_only_its_windows() -> Result<()> {
     let later = "20261030T121500Z-0000";
-    let bad = "not a key";
-    let h = Harness::new("extract-bad-key", &[A], &json!({}))?;
-    h.page(&[(A, W1), (bad, later)])?;
-    let out = h.run("run_threads")?;
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    assert_eq!(h.lines("calls"), vec![A]);
-    assert_eq!(h.lines("moves"), vec![format!("advance {W1}")]);
-    let stderr = String::from_utf8(out.stderr)?;
-    assert!(
-        stderr
-            .contains("run-cycle: thread key \"not a key\" is not a thread key; its windows wait"),
-        "{stderr}"
-    );
+    for (label, bad) in [
+        ("extract-bad-key", "not a key"),
+        ("extract-bad-key-space", "echo:two words"),
+    ] {
+        let h = Harness::new(label, &[A], &json!({}))?;
+        h.page(&[(A, W1), (bad, later)])?;
+        let out = h.run("run_threads")?;
+        assert_eq!(out.status.code(), Some(1), "{bad}: {out:?}");
+        assert_eq!(h.lines("calls"), vec![A], "{bad}");
+        assert_eq!(h.lines("moves"), vec![format!("advance {W1}")], "{bad}");
+        let stderr = String::from_utf8(out.stderr)?;
+        assert!(
+            stderr.contains(&format!(
+                "run-cycle: thread key \"{bad}\" is not a thread key; its windows wait"
+            )),
+            "{bad}: {stderr}"
+        );
+    }
     Ok(())
 }
 
-/// The runner reads a thread's entry only when its `ctx extract` names no window, and then only
-/// that thread's: a written thread costs no read.
+/// The runner reads a thread's entry only when its last `message_end` line names no window, and
+/// then only that thread's: a written thread costs no read.
 #[test]
 fn only_a_thread_whose_extract_names_no_window_is_read() -> Result<()> {
     let h = Harness::new("extract-read-once", &[A, B], &json!({(B): "uncovered"}))?;

@@ -12,8 +12,13 @@ use serde_json::{json, Value};
 use super::{W1, W2};
 use crate::outcome::{listed_pointer, pending_answer};
 
-/// The run name the release and the writes here give their ledger lines.
-const RUN_NAME: &str = "ledger-kept";
+/// The runner as `run-cycle.sh` sets it up for a release: its settings, its library, and
+/// stand-ins for the steps only a deployment can take.
+const THREAD_RUNNER: &str = include_str!("../../fixtures/thread-runner.sh");
+
+/// The run name the runner's setup ([`THREAD_RUNNER`]) gives the release and the writes here,
+/// which their ledger lines carry.
+const RUN_NAME: &str = "runner-test";
 
 /// A scratch root with `data/dispositions`, the ledger, and `data/agent-sessions`, where the
 /// thread state is kept.
@@ -34,38 +39,19 @@ impl Rig {
         self.root.join(format!("data/dispositions/{window}.jsonl"))
     }
 
-    /// Runs `body` in `sh` after the runner's `ledger.sh` and `threads.sh`, as root runs them: the
+    /// Runs `body` in `sh` after the runner's setup ([`THREAD_RUNNER`]), as root runs it: the
     /// session's user can write neither the ledger nor the thread state, `chown` changes nothing,
-    /// and `ctx pending --threads --json` answers the file `pending` in the root.
+    /// the share is `data` in the root, and `ctx pending --threads --json` answers the file
+    /// `pending` in the root.
     fn run(&self, body: &str) -> Result<Output> {
         Ok(Command::new("sh")
-            .args([
-                "-eu",
-                "-c",
-                r#"
-runner_lib="$RUNNER_LIB"
-CTX_DATA_DIR="$TEST_ROOT/data"
-ledger_dir="$CTX_DATA_DIR/dispositions"
-run_name="$TEST_RUN_NAME"
-AGENT_USER=ctx-agent
-. "$runner_lib/ledger.sh"
-. "$runner_lib/threads.sh"
-as_agent_user() { return 1; }
-chown() { :; }
-refuse() { printf '%s\n' "$*" >&2; exit 1; }
-validate_pending() { :; }
-report_backlog() { :; }
-job_ctx() {
-    [ "$*" = "pending --threads --json" ] || return 1
-    cat "$TEST_ROOT/pending"
-}
-eval "$TEST_BODY"
-"#,
-            ])
+            .arg("-c")
+            .arg(format!(
+                "{THREAD_RUNNER}\njob_ctx() {{\n    [ \"$*\" = \"pending --threads --json\" ] || return 1\n    cat \"$TEST_ROOT/pending\"\n}}\n{body}\n"
+            ))
             .env("RUNNER_LIB", crate::fixtures::runner_lib())
+            .env("CTX_DATA_DIR", self.root.join("data"))
             .env("TEST_ROOT", &self.root)
-            .env("TEST_RUN_NAME", RUN_NAME)
-            .env("TEST_BODY", body)
             .output()?)
     }
 }
@@ -140,7 +126,7 @@ fn a_declined_handoff_line_still_counts_as_a_complete_disposition() -> Result<()
         ],
     )?;
     let out = rig.run(&format!(
-        "undisposed '{W1}' '{}' pointers",
+        "prepare_disposition_ledger\nundisposed '{W1}' '{}' pointers",
         json!([first, second, third])
     ))?;
     ensure!(out.status.success(), "undisposed failed: {}", stderr(&out));
@@ -185,7 +171,7 @@ fn a_threads_mode_write_adds_no_second_line_for_a_pointer_that_has_one() -> Resu
         {"reason": "released:nothing-new", "pointers": [first, second, third]}
     ]}]});
     let out = rig.run(&format!(
-        "write_dispositions threads \"$run_name\" '{result}'"
+        "prepare_disposition_ledger\nwrite_dispositions threads \"$run_name\" '{result}'"
     ))?;
     ensure!(
         out.status.success(),

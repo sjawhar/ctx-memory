@@ -94,14 +94,17 @@ What a refused record, or a message you could not read every part of, means in e
 - The cycle log: write no entry this cycle and name its path in your report.
 - The page that would link a new record: link the record from another page that
   `ctx_record_show` returns whole, and name the refused page. Another page is a parent page,
-  an index, or a related record the message's thread cites. When no such page comes back
-  whole, write nothing for that record and give its message no disposition, so its window
-  waits. Never write a record no page links: the server refuses an orphan.
-- A record you must judge or write: write nothing to that record, and name it and the refusal
-  in your report. Windows mode names that record in no disposition, as for a write it could
-  not land.
+  an index, or a related record this thread cites.
+  When no such page comes back whole, write nothing for that record
+  and give its message no disposition, so its window waits.
+  Never write a record no page links: the server refuses an orphan.
+- A record you must judge or write: write nothing to that record, and name it and the
+  refusal in your report.
+  Windows mode names that record in no disposition, as for a write it could not
+  land.
 - A message whose parts you could not all read: write nothing for it, give it no
-  disposition, and name it in your report. In windows mode its window waits, and the marker
-  does not move. The backlog-age alert is the signal, and the operator releases that
-  message's thread with `release <key> <reason>`, which writes a ledger line for each of the
-  thread's new messages, so the next windows cycle passes.
+  disposition, and name it in your report. In
+  windows mode its window waits, and the marker does not move. The backlog-age alert is the
+  signal, and the operator releases that message's thread with `release <key> <reason>`:
+  `release` writes a ledger line for each of that thread's new
+  messages, so the next windows cycle passes.

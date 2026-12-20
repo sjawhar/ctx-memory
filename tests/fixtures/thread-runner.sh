@@ -1,9 +1,10 @@
 # shellcheck shell=sh disable=SC1091,SC2034,SC2153
 # The thread runner as run-cycle.sh sets it up for run_threads, read_replay_threads and
-# release_thread: its settings, its library, and stand-ins for the steps only a deployment can
-# take. The caller's environment names the library, RUNNER_LIB; a release in windows mode also
-# reads CTX_DATA_DIR, the share, which must exist. A test whose ctx is not the one on PATH defines
-# its own job_ctx after this text, and a test that runs another mode sets CTX_INGEST_MODE after it.
+# release_thread, and for the ledger functions they call: its settings, its library, and
+# stand-ins for the steps only a deployment can take. The caller's environment names the library,
+# RUNNER_LIB; a release in windows mode and prepare_disposition_ledger also read CTX_DATA_DIR, the
+# share, which must exist. A test whose ctx is not the one on PATH defines its own job_ctx after
+# this text, and a test that runs another mode sets CTX_INGEST_MODE after it.
 set -eu
 runner_lib="$RUNNER_LIB"
 CTX_INGEST_MODE=threads

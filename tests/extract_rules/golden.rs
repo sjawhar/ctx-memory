@@ -178,9 +178,11 @@ fn now() -> Result<Value> {
         "dispositions": []
     });
     let refused = verdict::parse(&refused).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+    // What the checks give: each reason's rule, what it is about and the words sent back to
+    // the model. The log form of a reason (`Reason::summary`) reaches no model and no record.
     let refusals: Vec<String> = check::check(&question, &refused, &[], &config)
         .iter()
-        .map(|reason| format!("{}: {}", reason.summary(), reason.detail))
+        .map(|reason| format!("{} {}: {}", reason.kind, reason.about, reason.detail))
         .collect();
     let person = |kind, stream, author, author_id| Facts {
         kind: Some(kind),

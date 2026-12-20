@@ -10,12 +10,20 @@
 # for root and the server.
 #
 # To recapture, from a clone that holds the commit: remove captured/ beside this script, then run
-# this script. It writes captured/ and changes nothing else.
+# this script. It writes captured/ and changes nothing else. Given a directory that does not exist
+# yet as its one argument, it writes there instead of captured/; the test
+# captured_is_what_mains_runner_leaves, in tests/agent_cycle/release_baseline.rs, runs it so, to
+# check that captured/ is still what main's runner leaves.
 set -eu
 MAIN_COMMIT=3976c6ad
 RELEASE_FIXTURE="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-if [ -e "$RELEASE_FIXTURE/captured" ]; then
-	echo "capture.sh: $RELEASE_FIXTURE/captured exists; remove it to recapture" >&2
+if [ "$#" -gt 1 ]; then
+	echo "usage: capture.sh [output directory]" >&2
+	exit 2
+fi
+output="${1:-$RELEASE_FIXTURE/captured}"
+if [ -e "$output" ]; then
+	echo "capture.sh: $output exists; remove it to recapture" >&2
 	exit 1
 fi
 work="$(mktemp -d)"
@@ -46,6 +54,6 @@ if [ "$(cat "$work/root/out/status")" != 0 ]; then
 	echo "capture.sh: main's release failed; its output is in $work/root/out" >&2
 	exit 1
 fi
-mv "$work/root/out" "$RELEASE_FIXTURE/captured"
+mv -- "$work/root/out" "$output"
 rm -rf -- "$work"
-echo "capture.sh: wrote $RELEASE_FIXTURE/captured from $MAIN_COMMIT"
+echo "capture.sh: wrote $output from $MAIN_COMMIT"

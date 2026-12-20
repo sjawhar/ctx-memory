@@ -1,11 +1,12 @@
 # The disposition vocabulary of the runner, defined once and included by every program that reads
-# or writes it: what identifies a note, the shapes of a record path and of a window id, the reasons
-# a session may give for a message no record holds, how a ledger line spells the reason of a
-# released thread or of a declined handoff, and the names a run gives its sessions, which the
-# ledger, the thread state, the session results, the job log and the prompts carry. The strings
-# here are the ones on disk, in the disposition ledger and the thread state, so a change here
-# changes what the ledger holds and what counts as a complete line in it: what the runner keeps of
-# a session's result line is never what it then ignores in the ledger as incomplete.
+# or writes it: what identifies a note, the shapes of a record path, of a window id and of a
+# thread key, the reasons a session may give for a message no record holds, how a ledger line
+# spells the reason of a released thread or of a declined handoff, and the names a run gives its
+# sessions, which the ledger, the thread state, the session results, the job log and the prompts
+# carry. The strings here are the ones on disk, in the disposition ledger and the thread state, so
+# a change here changes what the ledger holds and what counts as a complete line in it: what the
+# runner keeps of a session's result line is never what it then ignores in the ledger as
+# incomplete.
 
 # Whether the input is the name of a session of execution $execution, in any task attempt of it:
 # the execution's name, then `.a<N>` for a later attempt N from 1 to 99 (run-cycle.sh's run_name),
@@ -58,6 +59,9 @@ def unwrapped_lines($nonce):
 
 # The shape of a window id, which names the window's ledger file `<window id>.jsonl`.
 def window_id: type == "string" and test("^[0-9A-Za-z-]{1,64}$");
+
+# The shape of a thread key that thread mode passes to `ctx extract`, one argument a key.
+def thread_key: type == "string" and test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$");
 
 # What identifies a note of the earlier thread mode: its origin thread, the record it changes,
 # the pointer that proves the change, and the assigned new pointer it completes, null for a note

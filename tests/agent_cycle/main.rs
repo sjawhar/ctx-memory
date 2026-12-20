@@ -21,7 +21,6 @@ mod settle;
 /// session can read through the real client against a real server.
 #[path = "../support/mod.rs"]
 mod support;
-mod thread_extract;
 mod threads;
 mod trial;
 mod trial_stores;

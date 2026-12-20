@@ -19,8 +19,8 @@ Read this before the first write in the ingest procedure or a maintenance pass.
 
 - A commitment is a person's own undertaking, or an explicit named-person meeting action
   under meetings.md. A system alert or a problem report is a question, not a commitment.
-- Read human Slack messages with their thread, one-line replies included. A direct
-  unanswered question is open; a person's own "I will" or "I'll" is their commitment.
+- Read human Slack messages with their thread, one-line replies included.
+  A direct unanswered question is open; a person's own "I will" or "I'll" is their commitment.
 
 ### Metric series
 

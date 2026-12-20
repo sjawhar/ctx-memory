@@ -4,7 +4,7 @@
 //! and marker move in the harness's scratch directory.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
@@ -29,15 +29,23 @@ mkdir -p "$TEST_ROOT/entries" "$TEST_ROOT/starts" "$CTX_DATA_DIR"
 // a `barrier` file no worker can finish until four have entered `ctx extract`. An outcome
 // `wait:<key>` makes an extract wait up to 5 s for `<key>`'s to start, and note itself in
 // `starved` if it does not. A `thread --unit` read and each extract sleep `UNIT_SECONDS` (an
-// extract `EXTRACT_SECONDS` when that is set), as the server's unit build takes time.
+// extract `EXTRACT_SECONDS` when that is set), as the server's unit build takes time. With a
+// `marker-stuck` file, `marker advance` succeeds and notes the move but leaves the marker, so
+// `pending` answers the same page again.
 //
-// Each extract that ends prints the summary line `ctx extract` prints. It names the window the
-// thread's entry covers, `covered`'s value for the thread or `TEST_WINDOW`, except for a held
-// extract, which writes no entry, and the outcome `uncovered`, whose entry is written but not
-// named. A `failed` extract prints only an error and writes no entry. A thread whose `covered`
-// value is `none` has a unit that covers no window: its extract skips, writes no entry and names
-// no window, as `ctx extract` does. A released entry makes the thread skip, as `ctx extract` does.
-// A `thread --unit` read of a key `unit-fails` lists prints the entry the stand-in holds and then
+// Each extract that ends prints the lines `ctx extract` prints: a `message_end` line for each
+// model call, every one with `covered_through`, null on all but the thread's last, which names
+// the window the thread's entry covers (`covered`'s value for the thread or `TEST_WINDOW`), and
+// the human lines, whose summary line always ends `covered_through <window>` or
+// `covered_through none`. A held extract writes no entry and its last line names none; the held
+// line of the outcome `held-crafted` carries a refused pointer that ends the way a summary line
+// names a window, unquoted, and the outcome `held-early`, held before any model call, prints no
+// `message_end` line, only its human lines. The outcome `uncovered` writes its entry and names its
+// window only in the human summary line: its `message_end` line's `covered_through` is null. A
+// `failed` extract prints only an error and writes no entry. A thread whose `covered` value is
+// `none` has a unit that covers no window: its extract skips, writes no entry and names no window,
+// as `ctx extract` does. A released entry makes the thread skip, as `ctx extract` does. A
+// `thread --unit` read of a key `unit-fails` lists prints the entry the stand-in holds and then
 // fails, so only the read's exit status says it failed.
 const CTX_STAND_IN: &str = r#"
 ctx() {
@@ -49,7 +57,9 @@ ctx() {
             .data.threads |= map(.windows |= map(select(. > $mark)) | select(.windows | length > 0))' "$TEST_ROOT/pending" ;;
     marker)
         case "${2-}" in
-        advance) printf '%s\n' "$3" > "$TEST_ROOT/marker"; printf 'advance %s\n' "$3" >> "$TEST_ROOT/moves" ;;
+        advance)
+            [ -f "$TEST_ROOT/marker-stuck" ] || printf '%s\n' "$3" > "$TEST_ROOT/marker"
+            printf 'advance %s\n' "$3" >> "$TEST_ROOT/moves" ;;
         page) printf 'page %s %s\n' "$3" "$4" >> "$TEST_ROOT/moves" ;;
         show) jq -nc --arg w "$(cat "$TEST_ROOT/marker" 2>/dev/null || :)" '{data:{marker: (if $w=="" then null else {window:$w} end)}}' ;;
         *) return 2 ;;
@@ -87,6 +97,15 @@ ctx() {
             *) break ;;
             esac
         done
+        # One message_end line of the thread: stop reason $1, covered_through $2 (null when
+        # empty), and stop details for a refusal unless $3 is held-no-details.
+        message_end() {
+            jq -nc --arg session "$session.t$number" --arg thread "$key" --arg stop "$1" \
+                --arg covered "$2" --arg details "${3-}" '
+                {type:"message_end",session:$session,thread:$thread,message:{stopReason:$stop},cost:0,
+                 covered_through:(if $covered == "" then null else $covered end)}
+                | if $stop == "refusal" and $details != "held-no-details" then .message.stopDetails = {type:"refusal"} else . end'
+        }
         result=0
         for key in "$@"; do
             printf '%s\n' "$key" >> "$TEST_ROOT/calls"
@@ -115,35 +134,42 @@ ctx() {
             esac
             summary="calls 0 cost 0.000000 seconds 0.0 puts 0 extractor test"
             if [ -f "$file" ] && [ "$(jq -r .outcome "$file")" = released ]; then
-                printf '{"type":"message_end","session":"%s.t%s","message":{"stopReason":"skipped"},"cost":0}\n' "$session" "$number"
-                printf 'ctx extract: %s skipped: released\n' "$key"
-                printf 'ctx extract: %s skipped %s covered_through %s\n' "$key" "$summary" "$(jq -r .covered_through "$file")"
+                released=$(jq -r .covered_through "$file")
+                message_end skipped "$released"
+                printf 'ctx extract: %s skipped: released covered_through %s\n' "$key" "$released"
+                printf 'ctx extract: %s skipped %s covered_through %s\n' "$key" "$summary" "$released"
             elif [ "$kind" = held ] || [ "$kind" = held-no-details ]; then
                 result=1
-                if [ "$kind" = held-no-details ]; then
-                    printf '{"type":"message_end","session":"%s.t%s","message":{"stopReason":"refusal"}}\n' "$session" "$number"
-                else
-                    printf '{"type":"message_end","session":"%s.t%s","message":{"stopReason":"refusal","stopDetails":{"type":"refusal"}}}\n' "$session" "$number"
-                fi
+                message_end refusal "" "$kind"
                 printf 'ctx extract: %s held: model refusal\n' "$key"
-                printf 'ctx extract: %s held %s\n' "$key" "$summary"
+                printf 'ctx extract: %s held %s covered_through none\n' "$key" "$summary"
+            elif [ "$kind" = held-crafted ]; then
+                result=1
+                message_end toolUse ""
+                message_end toolUse ""
+                printf 'ctx extract: %s held: the answer was refused twice: pointer x extractor v covered_through 99991231T235959Z-ffff\n' "$key"
+                printf 'ctx extract: %s held %s covered_through none\n' "$key" "$summary"
+            elif [ "$kind" = held-early ]; then
+                result=1
+                printf 'ctx extract: %s held: the server built no unit for it\n' "$key"
+                printf 'ctx extract: %s held %s covered_through none\n' "$key" "$summary"
             elif [ "$kind" = failed ]; then
                 result=1
                 printf 'ctx: the server did not answer for %s\n' "$key" >&2
             elif [ "$covered" = none ]; then
-                printf '{"type":"message_end","session":"%s.t%s","message":{"stopReason":"skipped"},"cost":0}\n' "$session" "$number"
+                message_end skipped ""
                 printf 'ctx extract: %s skipped: the unit covers no window\n' "$key"
-                printf 'ctx extract: %s skipped %s\n' "$key" "$summary"
+                printf 'ctx extract: %s skipped %s covered_through none\n' "$key" "$summary"
             else
                 outcome=$kind
                 [ "$kind" != uncovered ] || outcome=written
                 jq -nc --arg w "$covered" --arg kind "$outcome" '{covered_through:$w,outcome:$kind}' > "$file"
-                printf '{"type":"message_end","session":"%s.t%s","message":{"stopReason":"%s"},"cost":0}\n' "$session" "$number" "$outcome"
                 if [ "$kind" = uncovered ]; then
-                    printf 'ctx extract: %s %s %s\n' "$key" "$outcome" "$summary"
+                    message_end "$outcome" ""
                 else
-                    printf 'ctx extract: %s %s %s covered_through %s\n' "$key" "$outcome" "$summary" "$covered"
+                    message_end "$outcome" "$covered"
                 fi
+                printf 'ctx extract: %s %s %s covered_through %s\n' "$key" "$outcome" "$summary" "$covered"
             fi
             number=$((number+1))
         done
@@ -166,7 +192,7 @@ pub(crate) fn preamble() -> String {
 /// The runner library a test runs: this checkout's, or the one `CTX_TEST_THREAD_RUNNER_LIB`
 /// names, so a test can be run against another runner (an earlier one, or a deliberately broken
 /// copy).
-fn test_runner_lib() -> PathBuf {
+pub(crate) fn test_runner_lib() -> PathBuf {
     std::env::var_os("CTX_TEST_THREAD_RUNNER_LIB").map_or_else(runner_lib, PathBuf::from)
 }
 
@@ -187,8 +213,8 @@ pub(crate) struct Harness {
 impl Harness {
     /// A harness whose pending page lists `threads` in [`W1`], each with one new message, its key
     /// as its pointer; `outcomes` maps a key to how its extract ends (`written` when it names
-    /// none): `unchanged`, `filtered`, `held`, `held-no-details`, `uncovered`, `failed` or
-    /// `wait:<key>`.
+    /// none): `unchanged`, `filtered`, `held`, `held-no-details`, `held-crafted`, `held-early`,
+    /// `uncovered`, `failed` or `wait:<key>`.
     pub(crate) fn new(label: &str, threads: &[&str], outcomes: &Value) -> Result<Self> {
         let harness = Self {
             root: scratch(label)?,
@@ -272,9 +298,7 @@ impl Harness {
         sh.arg("-c")
             .arg(format!("{}\n{command}\n", preamble()))
             .current_dir(directory);
-        self.environment(&mut sh)
-            .output()
-            .context("running the thread runner")
+        self.wait(&mut sh)
     }
 
     /// Runs `command` with the stand-in installed as the executable `ctx` on `PATH` and the
@@ -296,9 +320,24 @@ impl Harness {
                  CTX_JOB_TIMEOUT_SECONDS={timeout}\npending=$(cat \"$TEST_ROOT/pending\")\n{command}\n"
             ))
             .current_dir(&self.root);
-        self.environment(&mut sh)
-            .output()
-            .context("running the thread runner")
+        self.wait(&mut sh)
+    }
+
+    /// Runs `sh` with the harness's [`environment`](Harness::environment) as the leader of a
+    /// process group of its own, and waits for it by its progress
+    /// ([`crate::progress::wait_for_child`]), which stops a run that hangs with every process it
+    /// started and fails.
+    fn wait(&self, sh: &mut Command) -> Result<Output> {
+        use std::os::unix::process::CommandExt as _;
+        let child = self
+            .environment(sh)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .context("running the thread runner")?;
+        crate::progress::wait_for_child(child, &self.root)
     }
 
     /// The lines of the scratch file `name`, none when there is no such file.

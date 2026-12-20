@@ -46,18 +46,19 @@ jobs:
       # it uses Cargo.lock as committed and fails when Cargo.toml needs another, rather than
       # resolve and download new versions. cargo fmt takes no such flag and resolves nothing.
       - run: cargo clippy --locked --all-targets -- -D warnings
-      # jaq and omp, for the two steps after cargo test, are GitHub release assets, and the root
-      # step's trial test reads its runner from tag v0.4.5, which the shallow checkout lacks. This
-      # step downloads all three with the workflow's token, and only it has the token: gh through
-      # the REST API, and git with the token as a header in its environment, never on a command
-      # line. A download with no token counts against the limit GitHub keeps for anonymous callers,
-      # which every job on the runner's address shares, and such a download of jaq was once refused
-      # with HTTP 403. Neither gh nor git retries, so each download gets three tries, ten seconds
-      # apart. The loop retries every failure, not only a server error or a dropped connection, so
-      # a wrong asset name or a missing release fails 20 seconds later. Each asset is checked
-      # against its SHA-256: jaq's here, omp's the one runner/omp.lock names, so a digest that does
-      # not match fails the step.
-      - name: Download jaq, omp and tag v0.4.5
+      # jaq and omp, for the two steps after cargo test, and jq 1.7.1, for the step after them, are
+      # GitHub release assets; the root step's trial test reads its runner from tag v0.4.5, and
+      # cargo test's release-baseline recapture runs main's runner from commit 3976c6ad; the
+      # shallow checkout lacks both. This step downloads all five with the workflow's token, and
+      # only it has the token: gh through the REST API, and git with the token as a header in its
+      # environment, never on a command line. A download with no token counts against the limit
+      # GitHub keeps for anonymous callers, which every job on the runner's address shares, and
+      # such a download of jaq was once refused with HTTP 403. Neither gh nor git retries, so each
+      # download gets three tries, ten seconds apart. The loop retries every failure, not only a
+      # server error or a dropped connection, so a wrong asset name or a missing release fails 20
+      # seconds later. Each asset is checked against its SHA-256: jaq's and jq's here, omp's the
+      # one runner/omp.lock names, so a digest that does not match fails the step.
+      - name: Download jaq, jq 1.7.1, omp, tag v0.4.5 and main's commit 3976c6ad
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -71,6 +72,10 @@ jobs:
           retry gh release download v3.1.1 --repo 01mf02/jaq --pattern jaq-x86_64-unknown-linux-gnu --clobber --output "$RUNNER_TEMP/jaq"
           printf '%s  %s\n' 5922c7b67d9bd6841d6676d1f954410c6bf04b47203dcb661c4f052dfef7f454 "$RUNNER_TEMP/jaq" | sha256sum --check --strict
           chmod +x "$RUNNER_TEMP/jaq"
+          mkdir -p "$RUNNER_TEMP/jq-1.7.1"
+          retry gh release download jq-1.7.1 --repo jqlang/jq --pattern jq-linux-amd64 --clobber --output "$RUNNER_TEMP/jq-1.7.1/jq"
+          printf '%s  %s\n' 5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5 "$RUNNER_TEMP/jq-1.7.1/jq" | sha256sum --check --strict
+          chmod +x "$RUNNER_TEMP/jq-1.7.1/jq"
           release="$(sed -n 's/^OMP_RELEASE=//p' runner/omp.lock)"
           digest="$(sed -n 's/^OMP_SHA256_LINUX_X64=//p' runner/omp.lock)"
           test -n "$release" && test -n "$digest"
@@ -84,6 +89,7 @@ jobs:
             export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
             export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
             retry git fetch --no-tags --depth=1 origin +refs/tags/v0.4.5:refs/tags/v0.4.5
+            retry git fetch --no-tags --depth=1 origin 3976c6ad7b7d8e34127fabd0655261ab4a31b341
           )
       - run: cargo test --locked
       - name: fetch report under jaq
@@ -91,6 +97,18 @@ jobs:
           set -o pipefail
           CTX_TEST_JAQ="$RUNNER_TEMP/jaq" cargo test --locked --test fetch_runs -- --ignored --exact fetch_runs_reports_the_same_lines_under_jaq | tee "$RUNNER_TEMP/jaq-test-output"
           grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/jaq-test-output"
+      # The agent image installs jq 1.7.1, Debian trixie's, and this runner's jq is newer, so the
+      # runner's jq programs, and the cases of the program that takes a thread's coverage from
+      # ctx extract's lines, run again under jq 1.7.1's release binary, which the download step
+      # checked against its SHA-256. The step fails when that is not the jq the tests run, and
+      # when the filter runs no test.
+      - name: runner jq programs under jq 1.7.1
+        run: |
+          set -o pipefail
+          export PATH="$RUNNER_TEMP/jq-1.7.1:$PATH"
+          test "$(jq --version)" = jq-1.7.1
+          cargo test --locked --test agent_cycle -- jq_programs:: | tee "$RUNNER_TEMP/jq-1.7.1-test-output"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/jq-1.7.1-test-output"
       # The ingest runner's live probe drives the omp release runner/omp.lock pins, which the
       # download step checked against the SHA-256 the lock names. The probe is #[ignore]d in the
       # plain run above, which has no omp. The test that needs root runs in the next step.
@@ -116,5 +134,10 @@ jobs:
       # entrypoint, the library it sources from runner/lib, the trial and its report; so are the
       # driver that runs the eligibility check on a copy of the data directory, the one that reads
       # how long the fetch job's runs take, the script that reads and checks the Rust version, and
-      # the one that sets a release pull request's `test` status.
-      - run: shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/remote-smoke.sh scripts/sweep-runs scripts/release-pr-status
+      # the one that sets a release pull request's `test` status. The tests' shell fixtures that
+      # run the runner's library are checked too: the release baseline's capture, which sources
+      # its release.sh (-x), and the thread runner's setup, which a test prepends to its own sh.
+      - run: |
+          shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/remote-smoke.sh scripts/sweep-runs scripts/release-pr-status
+          shellcheck -x tests/fixtures/release-baseline/capture.sh tests/fixtures/release-baseline/release.sh
+          shellcheck -s sh tests/fixtures/thread-runner.sh

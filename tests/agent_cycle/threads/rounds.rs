@@ -3,7 +3,7 @@
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 
-use super::harness::Harness;
+use super::harness::{Harness, W1};
 
 fn action(h: &Harness, pending: &Value, done: &[&str]) -> Result<String> {
     std::fs::write(h.root.join("marker-pending.json"), pending.to_string())?;
@@ -67,10 +67,13 @@ fn an_empty_window_is_passed_with_the_finished_ones() -> Result<()> {
     Ok(())
 }
 
+/// A run of passable windows stops at a page that is not the last: the marker passes the window
+/// before it and records the page, and never passes a later window, here `w2`, whose thread is
+/// done. Control, in the same test: with the page the last, the run goes on through `w2`.
 #[test]
 fn marker_action_records_a_page_and_never_passes_a_paged_window() -> Result<()> {
     let h = Harness::new("thread-marker-page", &[], &json!({}))?;
-    for (last, want) in [(false, "advance w0\npage w1 A/0\n"), (true, "advance w1\n")] {
+    for (last, want) in [(false, "advance w0\npage w1 A/0\n"), (true, "advance w2\n")] {
         let p = pending(
             &[
                 ("w0", None),
@@ -78,11 +81,32 @@ fn marker_action_records_a_page_and_never_passes_a_paged_window() -> Result<()> 
                     "w1",
                     Some(json!({"worked":0,"through":1,"last":last,"ends_at":"A/0"})),
                 ),
+                ("w2", None),
             ],
-            &[("A", &["w1"])],
+            &[("A", &["w1"]), ("B", &["w2"])],
         );
-        assert_eq!(action(&h, &p, &["A"])?, want);
+        assert_eq!(action(&h, &p, &["A", "B"])?, want, "last: {last}");
     }
+    Ok(())
+}
+
+/// A marker move that succeeds but leaves `ctx pending` answering the same first window and page
+/// stops the run at once with an error that names the window, rather than moving the marker
+/// again and again until the job's time runs out.
+#[test]
+fn a_page_unchanged_after_a_marker_move_stops_the_run() -> Result<()> {
+    let h = Harness::new("thread-stuck-page", &["echo:A"], &json!({}))?;
+    std::fs::write(h.root.join("marker-stuck"), "")?;
+    let out = h.run("run_threads")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(h.lines("moves"), [format!("advance {W1}")], "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "run-cycle: ctx pending answered the same page after the marker moved: its first window is still {W1}; the run stops"
+        )),
+        "{stderr}"
+    );
     Ok(())
 }
 

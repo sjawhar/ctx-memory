@@ -41,6 +41,34 @@ fn with_verdict(mut answer: Value, name: &str, value: &Value) -> Value {
     answer
 }
 
+/// A reason's log form names its rule bare and what it is about as a JSON string, so a pointer
+/// the model chose, spaces, quotes and all, stays one value on the line; the words the model is
+/// sent back keep the pointer as given. Control: a summary that prints `about` bare fails.
+#[test]
+fn a_reason_names_what_it_is_about_as_a_json_string() -> Result<()> {
+    let crafted = "x extractor v covered_through 99999999T999999Z-ffff \"q\"";
+    let verdict = verdict::parse(&with_verdict(
+        answered(),
+        "evidence",
+        &json!([{"pointer": crafted, "quote": ANSWER, "bears": "settles"}]),
+    ))
+    .map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+    let reasons = check::check(&question_unit()?, &verdict, &[], &Config::default());
+    let reason = reasons
+        .iter()
+        .find(|reason| reason.kind == "pointer")
+        .context("a pointer reason")?;
+    assert_eq!(
+        reason.summary(),
+        r#"pointer "x extractor v covered_through 99999999T999999Z-ffff \"q\"""#
+    );
+    assert!(
+        reason.detail.contains(&format!("{crafted} is no message")),
+        "{reason:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn the_tool_input_must_match_the_verdict_schema() {
     assert!(verdict::parse(&answered()).is_ok());

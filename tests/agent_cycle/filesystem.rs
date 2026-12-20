@@ -4213,7 +4213,7 @@ start_session "$SESSION_TEST_ROOT/d1" 25 p1
 start_session "$SESSION_TEST_ROOT/d2" 25 p2
 wait_sessions
 for d in d1 d2; do
-    write_session_result "$SESSION_TEST_ROOT/$d" chunk "$(cat "$SESSION_TEST_ROOT/$d.status")" '{{"threads":[],"done":[],"records":["decisions/example.md"]}}'
+    write_session_result "$SESSION_TEST_ROOT/$d" chunk "$(cat "$SESSION_TEST_ROOT/$d.status")" '{{"records":["decisions/example.md"]}}'
 done
 test -f "$SESSION_TEST_ROOT/d1.events.json"
 test -f "$SESSION_TEST_ROOT/d2.events.json"

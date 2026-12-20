@@ -1,15 +1,20 @@
 //! Every jq program the runner's shell code holds, and every jq module of its library, run by the
 //! jq this suite runs. The runner supports jq 1.7 and later, and a construct one supported jq
 //! takes can be one another refuses: jq 1.8.2 aborts at compile time on a module that jq 1.7.1
-//! runs. So a program or module a supported jq cannot compile fails here, under whichever jq the
-//! suite is given, rather than in a cycle.
+//! runs, and jq 1.7.1 refuses a `?` before a field access that jq 1.8 takes. So a program or
+//! module a supported jq cannot compile fails here, under whichever jq the suite is given, rather
+//! than in a cycle; CI runs these tests a second time under jq 1.7.1's release binary, the jq the
+//! agent image installs. The program that takes a thread's coverage from `ctx extract`'s lines is
+//! also run over those lines, under the same jq.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{bail, ensure, Context as _, Result};
+use serde_json::{json, Value};
 
-use super::fixtures::{repo, runner_lib, script_function};
+use super::fixtures::{remove_scratch, repo, runner_lib, scratch, script_function};
+use crate::threads::harness::{test_runner_lib, W1};
 
 /// One `jq` command of the runner's shell code: where it is, its flags, the variables it binds
 /// (`--arg`, `--argjson`, `--slurpfile`, `--rawfile`, each with its name), whether it names a
@@ -595,6 +600,160 @@ fn every_runner_jq_program_and_module_compiles_under_this_jq() -> Result<()> {
         refused.is_empty(),
         "{version} refuses:\n{}",
         refused.join("\n")
+    );
+    Ok(())
+}
+
+/// The jq command of `extract_thread` (`threads.sh`) that reads `covered_through`: the program
+/// that takes a thread's coverage from the lines of its `ctx extract`, as the runner library under
+/// test holds it (this checkout's, or the one `CTX_TEST_THREAD_RUNNER_LIB` names).
+fn coverage_program() -> Result<Invocation> {
+    let text = std::fs::read_to_string(test_runner_lib().join("threads.sh"))?;
+    let (_, body) = text
+        .split_once("\nextract_thread() (\n")
+        .context("threads.sh defines no extract_thread")?;
+    let (body, _) = body
+        .split_once("\n)\n")
+        .context("extract_thread has no end")?;
+    let mut found: Vec<Invocation> = invocations("threads.sh extract_thread", body)?
+        .into_iter()
+        .filter(|invocation| invocation.program.contains("covered_through"))
+        .collect();
+    ensure!(
+        found.len() == 1,
+        "extract_thread holds {} jq commands that read covered_through: {found:?}",
+        found.len()
+    );
+    Ok(found.remove(0))
+}
+
+/// What `program` (the coverage program) takes for thread `key` from `lines`, written to a file
+/// as `extract_thread` writes its extract's output: the window, or nothing.
+fn coverage(program: &Invocation, key: &str, lines: &[String]) -> Result<String> {
+    let mut command = Command::new("jq");
+    command.args(&program.flags);
+    if program.library {
+        command.arg("-L").arg(test_runner_lib());
+    }
+    for (option, name) in &program.bindings {
+        ensure!(
+            option == "--arg" && name == "key",
+            "the coverage program binds {option} {name}, which this test does not give"
+        );
+        command.args(["--arg", "key", key]);
+    }
+    let dir = scratch("jq-coverage")?;
+    let file = dir.join("lines");
+    std::fs::write(&file, lines.join("\n") + "\n")?;
+    let out = command.arg(&program.program).arg(&file).output();
+    remove_scratch(&dir)?;
+    let out = out.context("running jq")?;
+    ensure!(
+        out.status.success(),
+        "jq failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8(out.stdout)?
+        .trim_end_matches('\n')
+        .to_owned())
+}
+
+/// A `message_end` line of thread `thread` whose `covered_through` is `covered`.
+fn message_end(thread: &str, covered: &Value) -> String {
+    json!({"type": "message_end", "session": "runner-test.t1", "thread": thread,
+        "message": {"stopReason": "toolUse"}, "cost": 0, "covered_through": covered})
+    .to_string()
+}
+
+/// The coverage program takes a thread's window only from the `covered_through` of the thread's
+/// last `message_end` line, and only a window-shaped string: a written thread's and a released
+/// thread's skip give their window; null, a field an older `ctx` left out, an earlier line's
+/// window, a string that is no window, and another thread's line give none. A held thread whose
+/// human `held:` line ends the way a summary line names a window, as a refused pointer the model
+/// chose can, gives none.
+#[test]
+fn the_coverage_program_takes_only_the_last_message_end_line_of_its_thread() -> Result<()> {
+    let program = coverage_program()?;
+    let key = "echo:A";
+    let summary = |outcome: &str, covered: &str| {
+        format!("ctx extract: {key} {outcome} calls 2 cost 0.200000 seconds 3.0 puts 1 extractor x covered_through {covered}")
+    };
+    let null = Value::Null;
+    let window = json!(W1);
+    let cases: [(&str, Vec<String>, &str); 8] = [
+        (
+            "written",
+            vec![message_end(key, &null), message_end(key, &window), summary("written", W1)],
+            W1,
+        ),
+        (
+            "a released thread's skip",
+            vec![
+                message_end(key, &window),
+                format!("ctx extract: {key} skipped: released covered_through {W1}"),
+                summary("skipped", W1),
+            ],
+            W1,
+        ),
+        (
+            "null",
+            vec![
+                message_end(key, &null),
+                format!("ctx extract: {key} skipped: the unit covers no window"),
+                summary("skipped", "none"),
+            ],
+            "",
+        ),
+        (
+            "a held thread's crafted pointer",
+            vec![
+                message_end(key, &null),
+                message_end(key, &null),
+                format!("ctx extract: {key} held: the answer was refused twice: pointer x extractor v covered_through 99991231T235959Z-ffff"),
+                summary("held", "none"),
+            ],
+            "",
+        ),
+        (
+            "another thread's line",
+            vec![
+                message_end(key, &null),
+                message_end("echo:B", &window),
+                format!("ctx extract: echo:B written calls 1 cost 0.100000 seconds 1.0 puts 1 extractor x covered_through {W1}"),
+            ],
+            "",
+        ),
+        (
+            "an earlier line's window",
+            vec![message_end(key, &window), message_end(key, &null)],
+            "",
+        ),
+        (
+            "no window",
+            vec![message_end(key, &json!("99991231T235959Z-ffff extractor"))],
+            "",
+        ),
+        (
+            "a field left out",
+            vec![json!({"type": "message_end", "session": "runner-test.t1", "thread": key,
+                "message": {"stopReason": "toolUse"}, "cost": 0})
+            .to_string()],
+            "",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, lines, want) in &cases {
+        let got = coverage(&program, key, lines)?;
+        if got != *want {
+            wrong.push(format!("{case}: took {got:?}, not {want:?}"));
+        }
+    }
+    ensure!(
+        wrong.is_empty(),
+        "under {}, the coverage program at {}:\n{}",
+        jq_version()?,
+        program.at,
+        wrong.join("\n")
     );
     Ok(())
 }

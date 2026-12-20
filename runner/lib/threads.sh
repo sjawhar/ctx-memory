@@ -1,7 +1,9 @@
 # shellcheck shell=sh disable=SC2154
 # Thread mode runs ctx extract over the pending thread keys. Only the server writes the thread
-# ledger; the runner reads each entry and passes a window only when every listed message's thread
-# covers it. The entrypoint supplies pending, run_name, runner_lib, and the worker limit.
+# ledger; the runner takes the window each thread's entry covers from its extract's last
+# message_end line, or reads the entry when that line names none, and passes a window only when
+# every listed message's thread covers it. The entrypoint supplies pending, run_name, runner_lib,
+# and the worker limit.
 
 # Read a fresh pending page, retaining the window cap and the backlog line.
 read_thread_pending() {
@@ -112,9 +114,11 @@ release_window_thread() {
 
 # One extract invocation streams its output to the job log and retains it long enough to print
 # the alert's refused line for each model refusal. It writes to file $3 the window the thread's
-# ledger entry covers once it ended: the covered_through its summary line names, or, when that
-# line names none, the entry the server holds, which a replay does not read. The directory and
-# FIFO belong to this worker.
+# ledger entry covers once it ended: the `covered_through` of the thread's last `message_end`
+# line, when that is a window id, or, when it is not (null for a held thread or a unit that
+# covers no window), the entry the server holds, which a replay does not read. The human
+# `ctx extract:` lines carry text the model chose, so coverage is never read from them. The
+# directory and FIFO belong to this worker.
 extract_thread() (
 	extract_dir="$(mktemp -d "${TMPDIR:-/tmp}/ctx-extract.XXXXXX")" || return 1
 	if ! mkfifo "$extract_dir/out"; then rmdir "$extract_dir"; return 1; fi
@@ -132,10 +136,10 @@ extract_thread() (
 		(.message.stopReason == "refusal" or .message.stopDetails.type == "refusal")) |
 		.session | select(type == "string") | "run-cycle: the session was stopped by a model refusal: \(.)"' \
 		"$extract_dir/lines" || extract_status=1
-	extract_covered="$(jq -Rrs --arg prefix "ctx extract: $1 " '
-		[split("\n")[] | select(startswith($prefix)) |
-		 capture(" extractor [^ ]+ covered_through (?<window>[^ ]+)$")?.window] | last // ""' \
-		"$extract_dir/lines")" || extract_covered=
+	extract_covered="$(jq -nRr -L "$runner_lib" --arg key "$1" '
+		include "contract";
+		[inputs | fromjson? | objects | select(.type == "message_end" and .thread == $key)] |
+		last | .covered_through | select(window_id)' "$extract_dir/lines")" || extract_covered=
 	if [ -z "$extract_covered" ] && [ "${replay_mode:-false}" != true ]; then
 		extract_covered="$(entry_covered "$1")" || extract_covered=
 	fi
@@ -214,7 +218,9 @@ thread_passable_windows() {
 # Extracts each pending thread once a run, oldest pending window first, and moves the marker past
 # the windows the extracts' entries cover, page by page. `ctx extract` itself skips a thread whose
 # entry already names its present versions. A key that is not a thread key is named and never
-# extracted, so only its own windows wait.
+# extracted, so only its own windows wait. A marker move after which `ctx pending` answers the
+# same first window and page stops the run, which would otherwise move the marker again and
+# again until the job's time runs out.
 run_threads() {
 	attempted='[]'
 	coverage='{}'
@@ -229,30 +235,37 @@ run_threads() {
 			echo 'run-cycle: ctx pending gave an invalid thread view; the marker stays' >&2
 			return 1
 		fi
-		printf '%s\n' "$pending" "$attempted" | jq -rs '
+		bad_keys="$(printf '%s\n' "$pending" "$attempted" | jq -rs -L "$runner_lib" '
+			include "contract";
 			.[1] as $attempted | .[0].data.threads[].thread_key |
-			select(test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$") | not) |
-			select(. as $key | $attempted | index($key) | not) |
-			"run-cycle: thread key \(tojson) is not a thread key; its windows wait"' >&2 || return 1
-		if printf '%s\n' "$pending" "$attempted" | jq -se '
-			.[1] as $attempted | any(.[0].data.threads[].thread_key;
-				(test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$") | not) and
-				(. as $key | $attempted | index($key) | not))' >/dev/null; then
+			select((thread_key | not) and (. as $key | $attempted | index($key) | not)) |
+			"run-cycle: thread key \(tojson) is not a thread key; its windows wait"')" || return 1
+		if [ -n "$bad_keys" ]; then
+			printf '%s\n' "$bad_keys" >&2
 			run_status=1
 		fi
-		keys="$(printf '%s\n' "$pending" "$attempted" | jq -rs '
+		keys="$(printf '%s\n' "$pending" "$attempted" | jq -rs -L "$runner_lib" '
+			include "contract";
 			.[0].data.threads as $threads | .[1] as $attempted |
 			[$threads[] | select(.thread_key as $key | ($attempted | index($key)) == null)] |
 			unique_by(.thread_key) | sort_by([(.windows | min // ""), .thread_key]) |
-			.[].thread_key | select(test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$"))')" || return 1
+			.[].thread_key | select(thread_key)')" || return 1
 		attempted="$(printf '%s\n' "$pending" "$attempted" | jq -cs '.[1] + [.[0].data.threads[].thread_key] | unique')" || return 1
 		[ -z "$keys" ] || extract_pool "$keys" || return 1
 		[ "${replay_mode:-false}" != true ] || break
 		passable="$(thread_passable_windows "$coverage")" || return 1
 		moves="$(marker_action "$pending" "$passable")" || return 1
 		[ -n "$moves" ] || break
+		moved_from="$pending"
 		move_marker "$moves" || return 1
 		read_thread_pending || return 1
+		stuck_window="$(printf '%s\n' "$moved_from" "$pending" | jq -rs '
+			(.[0].data.windows[0] | {window, page}) as $before |
+			if (.[1].data.windows[0] | {window, page}) == $before then $before.window else empty end')" || return 1
+		if [ -n "$stuck_window" ]; then
+			echo "run-cycle: ctx pending answered the same page after the marker moved: its first window is still $stuck_window; the run stops" >&2
+			return 1
+		fi
 	done
 	[ "$run_status" -eq 0 ]
 }

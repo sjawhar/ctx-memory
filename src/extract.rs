@@ -4,17 +4,20 @@
 //! change stamped with the thread, so the server writes the thread's ledger entry. A thread
 //! whose ledger entry (written, unchanged, filtered or released) names its present thread and
 //! extractor versions, whose unit covers no window, or whose every new message a filter rule
-//! drops makes no call.
+//! drops makes no call; a named replay (`--replay`) passes a released entry.
 //!
 //! It runs as a client of the server: its reads go to `/v1/command` and its change to
 //! `/v1/records/change`. It prints one `message_end` line for each call, and a cost-0 one for a
-//! thread that makes none, then one summary line per thread:
-//! `ctx extract: <key> <outcome> calls <n> cost <usd> seconds <s> puts <n> extractor <version>`,
-//! followed by `covered_through <window>`, the window the thread's entry covers, unless the
-//! thread was held or its unit covers no window.
+//! thread that makes none. Each line carries `covered_through`: on the thread's last line, which
+//! is printed once its change is answered or once it is skipped, filtered or held, the window
+//! the thread's ledger entry covers, or null when it has none; on an earlier line, null. Then one
+//! summary line per thread, for operators:
+//! `ctx extract: <key> <outcome> calls <n> cost <usd> seconds <s> puts <n> extractor <version>
+//! covered_through <window>`, the window `none` for a thread held or whose unit covers no window.
 //! Once a thread's unit is read, no failure of the server or the model ends the run: the thread
 //! is held, its line naming the cause by name, id and path, and the run goes on. A log line
-//! carries no source text and no prose of an error, which may quote it.
+//! carries no source text and no prose of an error, which may quote it, and names a string the
+//! model chose only as a JSON string.
 
 pub mod check;
 pub mod filter_check;
@@ -174,13 +177,14 @@ fn release(
     }
 }
 
-/// A server refusal as a log line names it: each finding's kind and path, never its detail,
-/// which may quote the record.
+/// A server refusal as a log line names it: each finding's kind and path, the path as a JSON
+/// string since a new record's path holds the key the model chose, never its detail, which may
+/// quote the record.
 fn refusal(refused: &Refused) -> String {
     let findings: Vec<String> = refused
         .findings
         .iter()
-        .map(|finding| format!("{} {}", finding.kind, finding.path))
+        .map(|finding| format!("{} {}", finding.kind, line::quoted(&finding.path)))
         .collect();
     format!("the server refused the change: {}", findings.join("; "))
 }
@@ -192,7 +196,8 @@ enum Ending {
     /// The server wrote the entry this outcome names: `written` or `unchanged`.
     Stamped(ledger::Outcome, String),
     Filtered(String, String),
-    Skipped(&'static str, Option<String>),
+    /// Skipped, with why, as its reason line names it.
+    Skipped(String, Option<String>),
     /// Held, with why, as a log line may carry it.
     Held(String),
 }
@@ -213,12 +218,39 @@ enum Checked {
     Refused(Vec<Reason>),
 }
 
-/// What one thread's extraction has spent and sent so far.
+/// What one thread's extraction has spent and sent so far, and its latest `message_end` line,
+/// held back until the next line replaces it or the thread ends, so that only the thread's last
+/// line carries the window its ledger entry covers.
 #[derive(Default)]
 struct Tally {
     calls: usize,
     cost: f64,
     puts: usize,
+    line: Option<Value>,
+}
+
+impl Tally {
+    /// Holds `line` as the thread's latest `message_end` line, and prints the line it replaces,
+    /// whose `covered_through` stays null.
+    fn hold(&mut self, line: Value, sink: &mut Sink<'_>) -> Result<()> {
+        if let Some(earlier) = self.line.replace(line) {
+            writeln!(sink.out, "{earlier}")?;
+        }
+        Ok(())
+    }
+
+    /// Prints the thread's last `message_end` line, if it has one, with `covered_through` the
+    /// window its ledger entry covers, or null.
+    fn print_last(&mut self, covered: Option<&str>, sink: &mut Sink<'_>) -> Result<()> {
+        let Some(mut line) = self.line.take() else {
+            return Ok(());
+        };
+        if let Some(fields) = line.as_object_mut() {
+            fields.insert("covered_through".to_owned(), json!(covered));
+        }
+        writeln!(sink.out, "{line}")?;
+        Ok(())
+    }
 }
 
 /// One run of `ctx extract`: the server, the model, the system prompt, the tree's rules and the
@@ -258,15 +290,14 @@ impl Thread<'_> {
         }
     }
 
-    /// Prints the cost-0 `message_end` line of a thread that made no call.
-    fn no_call(&self, reason: &str, sink: &mut Sink<'_>) -> Result<()> {
-        writeln!(sink.out, "{}", line::message_end(&self.turn(reason)))?;
-        Ok(())
+    /// Holds the cost-0 `message_end` line of a thread that made no call.
+    fn no_call(&self, reason: &str, tally: &mut Tally, sink: &mut Sink<'_>) -> Result<()> {
+        tally.hold(line::message_end(&self.turn(reason)), sink)
     }
 }
 
-/// What a change's send came to: an ending, or a record another thread changed, which builds
-/// the unit again.
+/// What a change's send came to: an ending, or records another thread changed, which build the
+/// unit again, named as JSON strings.
 enum Sent {
     Ended(Ending),
     Rebuild(String),
@@ -280,7 +311,7 @@ struct Links {
     index: Page,
 }
 
-/// Why a thread whose unit was built again is held.
+/// Why a thread whose unit was built again is held: `paths` changed, each named as a JSON string.
 fn again(paths: &str) -> String {
     format!("{paths} changed again since the unit was built a second time")
 }
@@ -298,17 +329,20 @@ fn pages(client: &Client, path: &str) -> Result<(Page, Page), String> {
         })
 }
 
-/// Why a thread is held when the record at `path` could not be read, with the cause.
+/// Why a thread is held when the record at `path` could not be read, with the cause; the path
+/// as a JSON string, since a new record's path holds the key the model chose.
 fn unread(path: &str, error: &anyhow::Error) -> String {
     format!(
-        "reading {path} from the server failed: {}",
+        "reading {} from the server failed: {}",
+        line::quoted(path),
         failure::named(error)
     )
 }
 
 impl Extraction<'_> {
-    /// Extracts the thread `key`, the `number`-th of the run, and prints its lines; whether it
-    /// was held.
+    /// Extracts the thread `key`, the `number`-th of the run, and prints its lines: its last
+    /// `message_end` line, with the window its ledger entry covers, then its reason line, if any,
+    /// and its summary line. Whether it was held.
     fn thread(&self, key: &str, number: usize, sink: &mut Sink<'_>) -> Result<bool> {
         let thread = Thread {
             key,
@@ -317,35 +351,37 @@ impl Extraction<'_> {
         };
         let mut tally = Tally::default();
         let ending = self.extract(&thread, &mut tally, sink)?;
-        let (outcome, covered) = match &ending {
-            Ending::Stamped(outcome, covered) => (outcome.name(), Some(covered.as_str())),
-            Ending::Filtered(rules, covered) => {
-                writeln!(sink.out, "ctx extract: {key} filtered: {rules}")?;
-                ("filtered", Some(covered.as_str()))
-            }
-            Ending::Skipped(why, covered) => {
-                writeln!(sink.out, "ctx extract: {key} skipped: {why}")?;
-                ("skipped", covered.as_deref())
-            }
-            Ending::Held(why) => {
-                writeln!(
-                    sink.out,
-                    "ctx extract: {key} held: {}",
-                    crate::redact::one_line(why)
-                )?;
-                ("held", None)
-            }
+        let (outcome, covered, reason) = match &ending {
+            Ending::Stamped(outcome, covered) => (outcome.name(), Some(covered.as_str()), None),
+            Ending::Filtered(rules, covered) => (
+                "filtered",
+                Some(covered.as_str()),
+                Some(format!("filtered: {rules}")),
+            ),
+            Ending::Skipped(why, covered) => (
+                "skipped",
+                covered.as_deref(),
+                Some(format!("skipped: {why}")),
+            ),
+            Ending::Held(why) => (
+                "held",
+                None,
+                Some(format!("held: {}", crate::redact::one_line(why))),
+            ),
         };
-        let covered =
-            covered.map_or_else(String::new, |window| format!(" covered_through {window}"));
+        tally.print_last(covered, sink)?;
+        if let Some(reason) = reason {
+            writeln!(sink.out, "ctx extract: {key} {reason}")?;
+        }
         writeln!(
             sink.out,
-            "ctx extract: {key} {outcome} calls {} cost {:.6} seconds {:.1} puts {} extractor {}{covered}",
+            "ctx extract: {key} {outcome} calls {} cost {:.6} seconds {:.1} puts {} extractor {} covered_through {}",
             tally.calls,
             tally.cost,
             thread.started.elapsed().as_secs_f64(),
             tally.puts,
-            self.version
+            self.version,
+            covered.unwrap_or("none")
         )?;
         Ok(matches!(ending, Ending::Held(_)))
     }
@@ -383,7 +419,7 @@ impl Extraction<'_> {
                 })
                 .collect();
             if build == 0 {
-                if let Some(ending) = self.before_call(thread, &unit, &dropped, sink)? {
+                if let Some(ending) = self.before_call(thread, &unit, &dropped, tally, sink)? {
                     return Ok(ending);
                 }
             }
@@ -411,7 +447,7 @@ impl Extraction<'_> {
                     Sent::Rebuild(paths) => paths,
                 },
                 Err(Stop::Held(why)) => return Ok(Ending::Held(why)),
-                Err(Stop::Stale(path)) => path,
+                Err(Stop::Stale(path)) => line::quoted(&path),
             };
             if build > 0 {
                 return Ok(Ending::Held(again(&changed)));
@@ -426,33 +462,42 @@ impl Extraction<'_> {
     }
 
     /// What ends a thread before any call: a ledger entry naming its present versions, a unit
-    /// that covers no window, or new messages a filter rule all drops. A `released` entry
-    /// skips as the others do: the operator passed the thread, and nothing has come since.
+    /// that covers no window, or new messages a filter rule all drops. A `released` entry skips
+    /// as the others do, since the operator passed the thread and nothing has come since, except
+    /// in a named replay, which is an operator asking for the thread.
     fn before_call(
         &self,
         thread: &Thread<'_>,
         unit: &Unit,
         dropped: &[(&str, &str)],
+        tally: &mut Tally,
         sink: &mut Sink<'_>,
     ) -> Result<Option<Ending>> {
         if let Some(entry) = unit.ledger.as_ref().filter(|entry| {
-            entry.thread_version == unit.thread_version && entry.extractor_version == self.version
+            entry.thread_version == unit.thread_version
+                && entry.extractor_version == self.version
+                && !(self.arguments.replay && entry.outcome == ledger::Outcome::Released)
         }) {
             let why = match entry.outcome {
-                ledger::Outcome::Released => "released",
+                ledger::Outcome::Released => {
+                    format!("released covered_through {}", entry.covered_through)
+                }
                 ledger::Outcome::Written
                 | ledger::Outcome::Unchanged
-                | ledger::Outcome::Filtered => "unchanged",
+                | ledger::Outcome::Filtered => "unchanged".to_owned(),
             };
-            thread.no_call("skipped", sink)?;
+            thread.no_call("skipped", tally, sink)?;
             return Ok(Some(Ending::Skipped(
                 why,
                 Some(entry.covered_through.clone()),
             )));
         }
         if unit.covered_through.is_none() {
-            thread.no_call("skipped", sink)?;
-            return Ok(Some(Ending::Skipped("the unit covers no window", None)));
+            thread.no_call("skipped", tally, sink)?;
+            return Ok(Some(Ending::Skipped(
+                "the unit covers no window".to_owned(),
+                None,
+            )));
         }
         let new = unit.messages.iter().filter(|message| message.new).count();
         if new == 0 || dropped.len() < new {
@@ -473,7 +518,7 @@ impl Extraction<'_> {
             .stamped_change(Vec::new(), &thread.session, stamped)
         {
             Ok(Stamped::Answered(answered)) => {
-                thread.no_call("filtered", sink)?;
+                thread.no_call("filtered", tally, sink)?;
                 Ending::Filtered(reason, answered.ledger.covered_through)
             }
             Ok(Stamped::Refused(refused)) => Ending::Held(refusal(&refused)),
@@ -535,7 +580,11 @@ impl Extraction<'_> {
                     links.page = page;
                     links.index = index;
                 }
-                Ok(Stamped::Stale(stale)) => return Sent::Rebuild(stale.paths.join(", ")),
+                Ok(Stamped::Stale(stale)) => {
+                    let paths: Vec<String> =
+                        stale.paths.iter().map(|path| line::quoted(path)).collect();
+                    return Sent::Rebuild(paths.join(", "));
+                }
                 Ok(Stamped::Refused(refused)) => {
                     return Sent::Ended(Ending::Held(refusal(&refused)))
                 }
@@ -618,9 +667,9 @@ impl Extraction<'_> {
         Err(Stop::Held("the answer was refused twice".to_owned()))
     }
 
-    /// One call with `messages`, its `message_end` line printed: the answer's content and its
-    /// `submit_verdicts` call. A refusal, a stop at `max_tokens` or a call that failed past its
-    /// retries holds the thread.
+    /// One call with `messages`, its `message_end` line held in `tally` until the next line or the
+    /// thread's end prints it: the answer's content and its `submit_verdicts` call. A refusal, a
+    /// stop at `max_tokens` or a call that failed past its retries holds the thread.
     fn call(
         &self,
         thread: &Thread<'_>,
@@ -650,7 +699,7 @@ impl Extraction<'_> {
                     duration_ms: failed.duration.as_millis(),
                     ..thread.turn("error")
                 });
-                let _ = writeln!(sink.out, "{line}");
+                let _ = tally.hold(line, sink);
                 let status = failed.status.map_or_else(
                     || "no status".to_owned(),
                     |status| format!("status {status}"),
@@ -682,7 +731,7 @@ impl Extraction<'_> {
             duration_ms: answer.duration.as_millis(),
             ..thread.turn(&stop)
         });
-        let _ = writeln!(sink.out, "{line}");
+        let _ = tally.hold(line, sink);
         match answer.stop_reason.as_str() {
             "refusal" => Err(Stop::Held("the model refused the thread".to_owned())),
             "max_tokens" => Err(Stop::Held("the answer stopped at max_tokens".to_owned())),
@@ -767,7 +816,7 @@ impl Extraction<'_> {
             let findings = self.rules.validators.findings(&put.content).map_err(|_| {
                 Stop::Held(format!(
                     "checking {} against its type's schema failed",
-                    put.path
+                    line::quoted(&put.path)
                 ))
             })?;
             reasons.extend(findings.into_iter().map(|finding| {

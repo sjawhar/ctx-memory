@@ -147,9 +147,10 @@ pub struct Turn<'a> {
     pub duration_ms: u128,
 }
 
-/// The `message_end` line of `turn`, as one line of JSON.
+/// The `message_end` line of `turn`, as JSON, with `covered_through` null: the caller sets the
+/// window on a thread's last line.
 #[must_use]
-pub fn message_end(turn: &Turn<'_>) -> String {
+pub fn message_end(turn: &Turn<'_>) -> Value {
     let mut message = Map::new();
     message.insert("role".to_owned(), json!("assistant"));
     message.insert("stopReason".to_owned(), json!(turn.stop_reason));
@@ -188,9 +189,16 @@ pub fn message_end(turn: &Turn<'_>) -> String {
         "usage": turn.usage.json(),
         "message": Value::Object(message),
         "tool_calls": turn.tool_calls,
-        "duration_ms": turn.duration_ms
+        "duration_ms": turn.duration_ms,
+        "covered_through": Value::Null
     })
-    .to_string()
+}
+
+/// `text` as a JSON string: how a log line names a string the model may have chosen, so no text
+/// of it reads as a field of the line.
+#[must_use]
+pub fn quoted(text: &str) -> String {
+    Value::from(text).to_string()
 }
 
 /// Whether `text` is shaped as a name, as `runner/lib/sessions.sh` tests one: a letter, then at

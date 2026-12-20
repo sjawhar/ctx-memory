@@ -9,6 +9,8 @@ mod support;
 mod causes;
 #[path = "extract/flow.rs"]
 mod flow;
+#[path = "extract/runner.rs"]
+mod runner;
 #[path = "extract/writes.rs"]
 mod writes;
 
@@ -563,34 +565,50 @@ fn extract_lines<'o>(output: &'o Local, key: &str) -> Vec<&'o str> {
         .collect()
 }
 
-/// The field `name` of the summary line `ctx extract: <key> <outcome> calls <n> cost <usd>
-/// seconds <s> puts <n> extractor <version>`.
+/// The summary line `ctx extract: <key> <outcome> calls <n> cost <usd> seconds <s> puts <n>
+/// extractor <version> covered_through <window|none>`, read whole and anchored, so a line that
+/// only holds those words, such as a held line naming a model-chosen pointer, is not taken.
+const SUMMARY: &str = r"^ctx extract: (?<key>[^ ]+) (?<outcome>written|unchanged|filtered|skipped|held) calls (?<calls>[0-9]+) cost (?<cost>[0-9.]+) seconds (?<seconds>[0-9.]+) puts (?<puts>[0-9]+) extractor (?<extractor>[^ ]+) covered_through (?<covered_through>[0-9A-Za-z-]{1,64})$";
+
+/// The field `name` of `key`'s one summary line ([`SUMMARY`]): `outcome`, `calls`, `cost`,
+/// `seconds`, `puts`, `extractor` or `covered_through`.
 fn summary_field(output: &Local, key: &str, name: &str) -> Result<String> {
-    let lines = extract_lines(output, key);
-    let summary = lines
-        .iter()
-        .find(|line| line.contains(" calls ") && line.contains(" extractor "))
-        .with_context(|| format!("no summary line for {key}: {}", output.stdout))?;
-    let words: Vec<&str> = summary.split_whitespace().collect();
-    words
-        .iter()
-        .position(|word| *word == name)
-        .and_then(|at| words.get(at + 1))
-        .map(|word| (*word).to_owned())
-        .with_context(|| format!("the summary line has no {name}: {summary}"))
+    let shape = regex::Regex::new(SUMMARY)?;
+    let summaries: Vec<regex::Captures<'_>> = output
+        .stdout
+        .lines()
+        .filter_map(|line| shape.captures(line))
+        .filter(|summary| &summary["key"] == key)
+        .collect();
+    let [summary] = summaries.as_slice() else {
+        bail!(
+            "{key} has {} summary lines, not one: {}",
+            summaries.len(),
+            output.stdout
+        );
+    };
+    summary
+        .name(name)
+        .map(|field| field.as_str().to_owned())
+        .with_context(|| format!("the summary line has no field {name}"))
 }
 
 fn outcome(output: &Local, key: &str) -> Result<String> {
-    let lines = extract_lines(output, key);
-    let summary = lines
+    summary_field(output, key, "outcome")
+}
+
+/// The `covered_through` of each of `key`'s `message_end` lines, in order. Every line carries
+/// the field: a window, or null.
+fn covered_fields(output: &Local, key: &str) -> Result<Vec<Value>> {
+    message_ends(output)
         .iter()
-        .find(|line| line.contains(" calls "))
-        .with_context(|| format!("no summary line for {key}: {}", output.stdout))?;
-    summary
-        .split_whitespace()
-        .nth(3)
-        .map(str::to_owned)
-        .context("the summary line names no outcome")
+        .filter(|line| line.get("thread").and_then(Value::as_str) == Some(key))
+        .map(|line| {
+            line.get("covered_through")
+                .cloned()
+                .with_context(|| format!("a message_end line has no covered_through: {line}"))
+        })
+        .collect()
 }
 
 fn number(value: Option<&Value>) -> Option<f64> {
