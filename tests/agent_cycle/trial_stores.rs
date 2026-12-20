@@ -508,6 +508,26 @@ impl Trial {
             &std::fs::read_to_string(repo().join("tests/fixtures/ctx-source-echo"))?,
         )
     }
+
+    /// Commits `text` as the overlay's extract.toml on its branch `pr-5`, over the files of
+    /// [`write_overlay`], and makes that commit the one the trial overlays.
+    fn overlay_extract(&mut self, text: &str) -> Result<()> {
+        let overlay = self.root.join("overlay");
+        git(&overlay, &["checkout", "-q", "pr-5"])?;
+        std::fs::write(overlay.join("extract.toml"), text)?;
+        git(&overlay, &["commit", "-qam", "another extract.toml"])?;
+        let commit = Command::new("git")
+            .arg("-C")
+            .arg(&overlay)
+            .args(["rev-parse", "HEAD"])
+            .output()?;
+        ensure!(commit.status.success(), "no overlay commit");
+        git(&overlay, &["checkout", "-q", "main"])?;
+        String::from_utf8(commit.stdout)?
+            .trim()
+            .clone_into(&mut self.overlay_commit);
+        Ok(())
+    }
 }
 
 impl Drop for Trial {
@@ -518,6 +538,86 @@ impl Drop for Trial {
 
 /// A commit of example-org/tasks, which the eligibility rule drops.
 const COMMIT: &str = "github:example-org/tasks@d56570d1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7";
+
+/// An overlay whose extract.toml parses and holds no `[[filter]]` rule has nothing for the filter
+/// check to judge, and its must-drop sample alone would fail the check: the trial logs `no filter
+/// rule`, runs no check, and goes on to its runs.
+#[test]
+fn an_overlay_with_no_filter_rule_skips_the_filter_check_and_says_so() -> Result<()> {
+    let mut trial = Trial::new()?;
+    trial.overlay_extract("[meetings]\ntranscript_streams = [\"meet\"]\n")?;
+    let out = trial.run()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    ensure!(
+        out.status.success(),
+        "{}\n{stdout}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ensure!(
+        stdout.contains("thread-trial: no filter rule\n"),
+        "the trial did not log that the overlay has no filter rule: {stdout}"
+    );
+    ensure!(
+        !stdout.contains("ctx extract filter:"),
+        "the trial ran the filter check: {stdout}"
+    );
+    ensure!(
+        trial.root.join("out/summary.json").exists(),
+        "the trial stopped before its runs"
+    );
+    Ok(())
+}
+
+/// An overlay whose extract.toml holds a `[[filter]]` rule still has it checked against the
+/// samples: the trial names the count of rules, and the check's own line follows.
+#[test]
+fn an_overlay_with_a_filter_rule_still_runs_the_filter_check() -> Result<()> {
+    let trial = Trial::new()?;
+    let out = trial.run()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    ensure!(
+        out.status.success(),
+        "{}\n{stdout}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ensure!(
+        stdout.contains("thread-trial: filter check: 1 rule(s)\n"),
+        "the trial did not name the rules it checks: {stdout}"
+    );
+    ensure!(
+        stdout.contains("ctx extract filter: 1 must-drop, 1 must-keep, 0 wrong"),
+        "the trial did not run the filter check: {stdout}"
+    );
+    ensure!(
+        !stdout.contains("no filter rule"),
+        "the trial says the overlay has no rule: {stdout}"
+    );
+    Ok(())
+}
+
+/// An overlay whose extract.toml does not parse stops the trial before any server starts or any
+/// run spends, naming the parse error, as `ctx rules` gives it.
+#[test]
+fn an_overlay_extract_toml_that_does_not_parse_stops_the_trial() -> Result<()> {
+    let mut trial = Trial::new()?;
+    trial.overlay_extract("[[filter]\nname = \"broken\"\n")?;
+    let out = trial.run()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(
+        out.status.code() == Some(1),
+        "exit {:?}: {stderr}",
+        out.status
+    );
+    ensure!(
+        stderr.contains("thread-trial: the overlay's extract.toml does not parse: "),
+        "the trial did not name the parse error: {stderr}"
+    );
+    ensure!(
+        !trial.root.join("server-8181").exists(),
+        "the trial started a server"
+    );
+    Ok(())
+}
 
 /// Each of the trial's servers binds port 0 and announces the port it got, which the trial's
 /// calls then use: server A, server B for the C3 subset, the windows control's W, and server B

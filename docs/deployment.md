@@ -298,9 +298,14 @@ stages that spend:
    base, and that commit is the base every run starts from. A commit the clone lacks, or one that
    lacks any of those paths, stops the trial. The job log has `thread-trial: base <commit>, with
    <paths> of <overlay commit>`.
-2. **The filter check.** `ctx extract filter --check` on the overlay's `extract.toml` and samples.
-   A failure prints `thread-trial: the filter check failed on the overlay; stopping before any run
-   spends` and stops the trial before any server starts.
+2. **The filter check.** ctx's own `rules` answer for the overlaid tree reads its `extract.toml`.
+   A file that does not parse stops the trial before any server starts, with `thread-trial: the
+   overlay's extract.toml does not parse: <error>`. A file with no `[[filter]]` rule has nothing
+   for the check to judge, and its must-drop samples alone would fail it, so the job log has
+   `thread-trial: no filter rule` and no check runs. Otherwise the log has `thread-trial: filter
+   check: <n> rule(s)`, and `ctx extract filter --check` runs on the overlay's `extract.toml` and
+   samples; a failure prints `thread-trial: the filter check failed on the overlay; stopping before
+   any run spends` and stops the trial before any server starts.
 3. **The reach stage**: for each settling pointer, `settling.tsv` (below) says whether the
    extraction of run B reads it beside its record, from `ctx --json thread --unit <key> --replay`
    on server A. A pointer reaches its record (`record` or `candidate`) when the unit of its thread

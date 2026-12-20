@@ -462,8 +462,11 @@ mod driver {
     /// candidates, each pointer a given record names outside the thread as a cited excerpt, and
     /// the thread's ledger entry.
     ///
-    /// `extract filter --check` notes the files it checks in `filter-checked` and fails while
-    /// `filter-fails` exists. `extract release <key>` writes the thread's `released` entry in the
+    /// `rules` with `CTX_MEMORY_REMOTE` clones it, as the real one does; with none, it answers
+    /// for the tree at `--memory`, giving its extract.toml one filter rule for each `[[filter]]`
+    /// line, so the trial's filter stage reads the rule count from it. `extract filter --check`
+    /// notes the files it checks in `filter-checked` and fails while `filter-fails` exists.
+    /// `extract release <key>` writes the thread's `released` entry in the
     /// server's ledger. `extract --replay --session <execution> --first <K> <key>` runs the
     /// shared stand-in, [`EXTRACT_STAND_IN`], with [`WRITE_RECORDS`] as its writer.
     const CTX: &str = r#"#!/bin/sh
@@ -473,7 +476,10 @@ if [ "${1-}" = --memory ]; then memory="$2";shift 2;fi
 [ "${1-}" != --json ] || shift
 case "$1" in
 lease) while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;;
-rules) git clone -q "$CTX_MEMORY_REMOTE" "$memory";echo '{"data":{}}' ;;
+rules)
+ if [ -n "${CTX_MEMORY_REMOTE-}" ]; then git clone -q "$CTX_MEMORY_REMOTE" "$memory"; echo '{"data":{}}'; exit 0; fi
+ rules=$(awk '$0 == "[[filter]]" {n++} END {print n+0}' "$memory/extract.toml")
+ jq -nc --argjson n "$rules" '{data:{extract:{filter:[range($n)|{}]}}}' ;;
 serve)
  case "$*" in *8182*) slot=8182;;*) slot=8181;;esac
  if [ -n "$(ls -A "$CTX_STATE_DIR" 2>/dev/null)" ]; then echo "$slot kept" >> "$TEST_ROOT/server-starts"; else echo "$slot empty" >> "$TEST_ROOT/server-starts"; fi

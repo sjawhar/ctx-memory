@@ -220,11 +220,25 @@ if ! git -C "$scratch/overlay-work" diff --cached --quiet; then
 fi
 base="$(git --git-dir="$scratch/tree.git" rev-parse refs/heads/main)"
 printf 'thread-trial: base %s, with %s and %s of %s\n' "$base" "$overlay_paths" "$samples" "$overlay_commit"
-# The filter check, on the overlay's extract.toml and samples, before any server starts or any
-# run spends: every must-drop sample dropped, every must-keep one kept, and no rule that drops
-# nothing another does not.
-if ! ctx extract filter --check "$scratch/overlay-work/extract.toml" --samples "$scratch/overlay-work/$samples"; then
-    fail 'the filter check failed on the overlay; stopping before any run spends'
+# The filter stage, on the overlay's extract.toml and samples, before any server starts or any
+# run spends. ctx's own rules answer for the overlaid tree gives its extract.toml as ctx parses
+# it: a file that does not parse stops the trial; a file with no [[filter]] rule has nothing for
+# the check to judge, and its must-drop samples alone would fail it, so the trial says so and
+# runs no check; otherwise the check runs: every must-drop sample dropped, every must-keep one
+# kept, and no rule that drops nothing another does not.
+extract_answer="$(env -u CTX_SERVER -u CTX_SERVER_AUDIENCE -u CTX_MEMORY -u CTX_MEMORY_REMOTE -u CTX_DATA_DIR \
+    CTX_STATE_DIR="$scratch/overlay-rules-state" ctx --memory "$scratch/overlay-work" --json rules)" ||
+    fail "ctx rules failed on the overlay's tree"
+extract_error="$(printf '%s' "$extract_answer" | jq -r '.data.extract_error // empty')"
+[ -z "$extract_error" ] || fail "the overlay's extract.toml does not parse: $extract_error"
+filter_rules="$(printf '%s' "$extract_answer" | jq '.data.extract.filter // [] | length')"
+if [ "$filter_rules" -eq 0 ]; then
+    echo 'thread-trial: no filter rule'
+else
+    printf 'thread-trial: filter check: %s rule(s)\n' "$filter_rules"
+    if ! ctx extract filter --check "$scratch/overlay-work/extract.toml" --samples "$scratch/overlay-work/$samples"; then
+        fail 'the filter check failed on the overlay; stopping before any run spends'
+    fi
 fi
 git clone -q "$scratch/tree.git" "$scratch/inspect"
 
