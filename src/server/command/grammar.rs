@@ -805,6 +805,7 @@ fn the_snapshot_holds_with_an_empty_ctx_memory() -> Result<()> {
     let child = crate::test_environment::run_child(
         "server::command::grammar::the_remote_grammar_is_the_one_its_protocol_version_names",
         &[("CTX_MEMORY", "")],
+        &[],
     );
     match child {
         Err(error)

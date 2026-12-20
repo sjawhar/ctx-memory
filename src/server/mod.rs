@@ -609,7 +609,7 @@ fn recover(context: &mut Context, shared: &Shared) -> Result<()> {
     } else if !clean_after_taint(shared, repo.as_ref())? {
         return Ok(());
     }
-    context.replace(Context::open(&root)?);
+    context.reload()?;
     Ok(())
 }
 
@@ -949,7 +949,7 @@ fn reset_clone(context: Context, credentials: &crate::credentials::Config) -> Re
     }
     repo.with_credential(credentials, Access::Read)?
         .discard_strays()?;
-    Context::open(&root)
+    context.reopen()
 }
 
 /// What the follow loop prints, at most once every [`HEARTBEAT_EVERY`], while its passes
@@ -1158,7 +1158,7 @@ fn follow_once(shared: &Shared) -> Result<()> {
         let mut tree = shared.tree()?;
         let root = tree.tree.root.clone();
         let pulled = match Repo::open_optional(&root) {
-            Ok(Some(repo)) => follow_main(repo, &mut tree, &root, shared),
+            Ok(Some(repo)) => follow_main(repo, &mut tree, shared),
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
@@ -1184,7 +1184,7 @@ fn dirs_of(tree: &Context) -> Result<(DataDir, StateDir)> {
 /// which was never published and may have been refused. In a tree somebody keeps nothing of
 /// theirs is thrown away, so after a failed rollback the tree is not read back from disk,
 /// whatever the pull moved, until it holds nothing the remote lacks ([`clean_after_taint`]).
-fn follow_main(repo: Repo, tree: &mut Context, root: &Path, shared: &Shared) -> Result<()> {
+fn follow_main(repo: Repo, tree: &mut Context, shared: &Shared) -> Result<()> {
     let repo = repo.with_credential(&tree.config.credentials, Access::Read)?;
     let before = repo.head().ok();
     let discarded = repo.discard_strays()?;
@@ -1198,7 +1198,7 @@ fn follow_main(repo: Repo, tree: &mut Context, root: &Path, shared: &Shared) -> 
         return pulled;
     }
     if tainted || discarded || repo.head().ok() != before {
-        tree.replace(Context::open(root)?);
+        tree.reload()?;
     }
     pulled
 }
@@ -2170,6 +2170,94 @@ mod tests {
                 ("a marker advance waiting for the tree", 400),
                 ("a page record waiting for the tree", 400),
             ]
+        );
+        Ok(())
+    }
+
+    /// A write reloads the tree it wrote, and the reloaded tree keeps the state directory it
+    /// was served with, so a test's write puts nothing in the user's own state directory.
+    ///
+    /// The body runs in a child ([`crate::test_environment::run_child`], which fails when the
+    /// child runs no test) whose user state directory, `CTX_STATE_DIR`, is a scratch directory
+    /// this test lists afterwards: a write there is one it sees. The child's `HOME` is scratch
+    /// too, and it gets no `XDG_CONFIG_HOME` or `XDG_STATE_HOME`, no data directory, no lease
+    /// bucket and no Cloud Run service name, so it reads no user configuration and touches no
+    /// real share or lease.
+    #[test]
+    fn a_reloaded_tree_keeps_the_state_directory_it_was_served_with() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("ctx-reload-{}", std::process::id()));
+        if crate::test_environment::isolated()? {
+            let written = write_and_read_the_state_directory(&root);
+            std::fs::remove_dir_all(&root)?;
+            return written;
+        }
+        if root.exists() {
+            std::fs::remove_dir_all(&root)?;
+        }
+        let users_state = root.join("users-state");
+        let home = root.join("home");
+        std::fs::create_dir_all(&users_state)?;
+        std::fs::create_dir_all(&home)?;
+        let name =
+            anyhow::Context::context(std::thread::current().name(), "test thread has no name")?
+                .to_owned();
+        let path_text = |path: &std::path::Path| {
+            anyhow::Context::context(
+                path.to_str().map(str::to_owned),
+                "a scratch path is not UTF-8",
+            )
+        };
+        let child = crate::test_environment::run_child(
+            &name,
+            &[
+                ("CTX_STATE_DIR", &path_text(&users_state)?),
+                ("HOME", &path_text(&home)?),
+            ],
+            &[
+                "XDG_CONFIG_HOME",
+                "XDG_STATE_HOME",
+                "CTX_DATA_DIR",
+                "CTX_LEASE_BUCKET",
+                "K_SERVICE",
+            ],
+        );
+        let written: Vec<std::path::PathBuf> = std::fs::read_dir(&users_state)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<_>>()?;
+        std::fs::remove_dir_all(&root)?;
+
+        assert!(
+            written.is_empty(),
+            "a test's write put {written:?} in the user's state directory"
+        );
+        child
+    }
+
+    /// Serves a clone under `root` with its state under `root/state`, writes one record, and
+    /// checks that the tree the write reloaded still keeps its state there.
+    fn write_and_read_the_state_directory(root: &std::path::Path) -> Result<()> {
+        let tree = served_clone(&root.join("served"))?;
+        let state = root.join("state");
+        let shared = Arc::new(Shared::new(Context::open_isolated(&tree, &state)?)?);
+        shared.index_done();
+        let (address, _runtime) = serving(Arc::clone(&shared))?;
+        let written = joined(send(
+            address,
+            "/v1/records/put",
+            Some(serde_json::json!({
+                "content": "---\ntype: index\n---\n# Index, again\n",
+                "path": "index.md",
+                "session": "reload",
+            })),
+            None,
+        ))?;
+        let (_, reloaded) = dirs_of(&*shared.tree()?)?;
+        anyhow::ensure!(written == 200, "the write was answered {written}");
+        anyhow::ensure!(
+            reloaded.root() == state.join("served"),
+            "the reloaded tree keeps its state in {}, not in {}",
+            reloaded.root().display(),
+            state.join("served").display()
         );
         Ok(())
     }

@@ -146,7 +146,7 @@ pub(super) fn apply(
         let tainted = shared.tainted();
         shared.untaint();
         if discarded || tainted {
-            tree.replace(Context::open(&root)?);
+            tree.reload()?;
         }
     } else {
         // In a tree somebody works in, what the remote does not have is theirs. A failed write
@@ -165,7 +165,7 @@ pub(super) fn apply(
         // What a failed rollback left is gone with the rest, so the tree may be read again.
         if shared.tainted() {
             shared.untaint();
-            tree.replace(Context::open(&root)?);
+            tree.reload()?;
         }
     }
     // Nothing has been written yet, so a failed pull needs no undoing: a fetch stopped at its
@@ -197,7 +197,7 @@ pub(super) fn apply(
         // published and may have been refused, and reading it back would serve it. The mark
         // keeps the follow loop and panic recovery from reading it back too.
         match repo.reset_to(&before) {
-            Ok(()) => tree.replace(Context::open(&root)?),
+            Ok(()) => tree.reload()?,
             Err(error) => {
                 shared.taint();
                 eprintln!(
@@ -404,7 +404,6 @@ fn sent_again(edits: &[Edit<'_>], held: &[Option<Vec<u8>>]) -> bool {
 fn stale_upstream(
     repo: &Repo,
     tree: &mut Context,
-    root: &Path,
     before: &str,
     upstream: &str,
     edits: &[Edit<'_>],
@@ -419,7 +418,7 @@ fn stale_upstream(
         return Ok(None);
     }
     repo.reset_to(upstream)?;
-    tree.replace(Context::open(root)?);
+    tree.reload()?;
     Ok(Some(Applied::Stale(changed)))
 }
 
@@ -527,7 +526,7 @@ fn attempt(
     // is written.
     let refused = refused_before_writing(repo, root, edits, &paths)?;
     if !refused.is_empty() {
-        tree.replace(Context::open(root)?);
+        tree.reload()?;
         return Ok(Applied::Refused(refused));
     }
     let held = read_held(&absolutes)?;
@@ -537,7 +536,7 @@ fn attempt(
     // than this one is stale. The tree served is read again, so the writer reads it anew.
     let stale = stale_paths(edits, &held);
     if !stale.is_empty() {
-        tree.replace(Context::open(root)?);
+        tree.reload()?;
         return Ok(Applied::Stale(stale));
     }
     let report_base_error = |error: &anyhow::Error| {
@@ -560,7 +559,7 @@ fn attempt(
         }
         apply_to_disk(absolute, edit)?;
     }
-    let mut candidate = Context::open(root)?;
+    let mut candidate = tree.reopen()?;
     let warned_ingest_notes = warn_ingest_notes(&candidate);
     protect_ingest_notes(&candidate, edits)?;
 
@@ -574,7 +573,7 @@ fn attempt(
     if !checked.findings.is_empty() {
         repo.reset_to(before)?;
         if !base_unreadable {
-            tree.replace(Context::open(root)?);
+            tree.reload()?;
         }
         return Ok(Applied::Refused(checked.findings));
     }
@@ -613,7 +612,7 @@ fn attempt(
         // The remote's `main` the rebase replays this write onto, named while `HEAD` is still
         // on the branch: a rebase that stops part-way leaves it detached.
         let upstream = repo.remote_branch()?;
-        let guard = |tree: &mut Context| stale_upstream(repo, tree, root, before, &upstream, edits);
+        let guard = |tree: &mut Context| stale_upstream(repo, tree, before, &upstream, edits);
         if let Err(error) = repo.pull_rebase(&author) {
             if !repo.rebase_in_progress() {
                 // No rebase started: the fetch never reached the remote, or the rebase failed
@@ -645,7 +644,7 @@ fn attempt(
                 "the write was rebased onto a newer main and conflicted ({why}): {error:#}"
             );
             repo.reset_to(before)?;
-            tree.replace(Context::open(root)?);
+            tree.reload()?;
             return Ok(Applied::Conflict(why));
         }
         if let Some(stale) = guard(tree)? {
@@ -663,7 +662,7 @@ fn attempt(
             &rebased,
             &report_base_error,
         )?;
-        candidate = Context::open(root)?;
+        candidate = tree.reopen()?;
         if !warned_ingest_notes {
             warn_ingest_notes(&candidate);
         }
@@ -680,7 +679,7 @@ fn attempt(
             // remote has it and tell the caller what broke.
             repo.reset_to(before)?;
             if !base_unreadable {
-                tree.replace(Context::open(root)?);
+                tree.reload()?;
             }
             return Ok(Applied::Refused(checked.findings));
         }
@@ -692,7 +691,7 @@ fn attempt(
                 return Ok(stale);
             }
             repo.reset_to(before)?;
-            tree.replace(Context::open(root)?);
+            tree.reload()?;
             return Ok(Applied::Conflict(why));
         }
     }
