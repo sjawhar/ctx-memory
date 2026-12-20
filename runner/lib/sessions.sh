@@ -41,25 +41,35 @@ session_is_live() {
 		[ -n "$(find "$1/.started" -maxdepth 0 -type f -user 0 -mmin "-$SESSION_MINUTES" -print)" ]
 }
 
-# The termination trap, which the first start_session installs. It records that the run must
-# stop, also when no session runs, and every later session start checks that record: no
-# maintenance chunk or fresh session of a cycle or pass starts after the signal, and a cycle
-# starts no further context read. It also passes the signal to every session still running and
-# marks it terminated. A session whose omp has exited already (start_session's $dir.ended) keeps
-# the end it had, and is judged on it. Before the first session no trap is set, and the signal
-# ends the script itself.
+# The termination trap, which start_session installs before it starts the first session. It
+# records that the run must stop, also when no session runs, and every later session start checks
+# that record: no maintenance chunk or fresh session of a cycle or pass starts after the signal,
+# and a cycle starts no further context read. It also marks every session still running
+# terminated and then passes it the signal; a session it cannot mark is sent the signal all the
+# same, with a line that says so. A session whose omp has exited already (start_session's
+# $dir.ended) keeps the end it had, and is judged on it. Before the first session no trap is set,
+# and the signal ends the script itself. A signal that comes while it runs changes nothing: it
+# stops every session it lists, and any other was stopped when the run was first told to stop.
+# Given an argument, it stops only the sessions the argument lists, one "<pid> <directory>" a
+# line as running_sessions lists them: start_session gives it a session the trap passed over.
 terminate_sessions() {
 	# Read by the run's later steps in the entrypoint and passes.sh.
 	# shellcheck disable=SC2034
 	run_terminated=1
+	[ -z "${terminating_sessions-}" ] || return 0
+	terminating_sessions=1
 	while read -r terminating_pid terminating_dir; do
 		[ -n "$terminating_pid" ] || continue
 		[ ! -e "$terminating_dir.ended" ] || continue
-		: >"$terminating_dir.terminated"
+		# A failed redirection of `:` would end the runner; one of `true` fails only that command.
+		# start_session writes the mark of a session that starts after the signal the same way.
+		true 2>/dev/null >"$terminating_dir.terminated" ||
+			echo "run-cycle: could not mark $terminating_dir terminated; it is sent the signal all the same" >&2
 		kill -TERM "$terminating_pid" 2>/dev/null || :
 	done <<EOF
-${running_sessions-}
+${1-${running_sessions-}}
 EOF
+	terminating_sessions=
 }
 
 seal_opened_sessions() {
@@ -343,6 +353,16 @@ summarize_events() {
 # stamp in it. They are removed before the session starts, or a termination signal would pass
 # over the session as one that had ended (terminate_sessions) and judge_session would read the
 # earlier run's end; that run's transcript and captures stay, as evidence.
+# A termination signal stops the session whenever it comes. The trap is in place before the
+# session starts. A session that starts after the run was told to stop is marked terminated
+# before it starts. A signal that came after that and before the session was in
+# running_sessions passed over it, so start_session stops it once it is there. A child the shell
+# has just forked runs the shell's trap until it resets its traps, and a signal that comes then
+# is lost. So omp starts only when the run had not been told to stop when the session started,
+# the session is not marked terminated (terminate_sessions marks before it signals) and the
+# subshell has kept no signal. The subshell passes omp a signal that came before it had noted
+# omp's process. Once the subshell has noted that omp exited, it signals nothing: omp's process
+# ID may be another's by then.
 start_session() {
 	start_dir="$1"
 	start_minutes="$2"
@@ -392,9 +412,14 @@ $start_dir"
 		--no-session \
 		"$start_prompt"
 
+	trap terminate_sessions TERM INT HUP
+	trap seal_opened_sessions EXIT
+	[ -z "${run_terminated-}" ] || true 2>/dev/null >"$start_dir.terminated" ||
+		echo "run-cycle: could not mark $start_dir terminated before it started" >&2
 	(
 		session_child=
-		trap '[ -z "$session_child" ] || kill -TERM "$session_child" 2>/dev/null || :' TERM INT HUP
+		session_signalled=
+		trap 'if [ -n "$session_child" ]; then kill -TERM "$session_child" 2>/dev/null || :; else session_signalled=1; fi' TERM INT HUP
 		export CTX_SESSION="${start_dir##*/}"
 		# The second (since the epoch) at which --max-time stops the session, read before omp starts,
 		# so a little early, and the minutes before it under which the session stops reading parts:
@@ -404,20 +429,25 @@ $start_dir"
 		CTX_SESSION_ENDS_AT=$(($(date +%s) + start_minutes * 60))
 		CTX_SESSION_STOP_AT_MINUTES="$start_stop_minutes"
 		export CTX_SESSION_ENDS_AT CTX_SESSION_STOP_AT_MINUTES
-		"$@" &
+		# A session marked before it started is sent no signal (below), a signal after the mark can
+		# be lost (above), and so can a signal kept before the fork, which this subshell passes on
+		# right after it. So omp starts only when the run had not been told to stop when the session
+		# started, as this process's copy of run_terminated says whatever became of the mark, and
+		# there is neither a mark nor a signal kept before the fork.
+		{ [ -z "${run_terminated-}" ] && [ -z "$session_signalled" ] && [ ! -e "$start_dir.terminated" ] || exit 143; exec "$@"; } &
 		session_child=$!
+		[ -z "$session_signalled" ] || kill -TERM "$session_child" 2>/dev/null || :
 		child_status=0
 		wait "$session_child" || child_status=$?
 		while kill -0 "$session_child" 2>/dev/null; do
 			wait "$session_child" || child_status=$?
 		done
+		session_child=
 		date +%s >"$start_dir.ended"
 		chmod 0644 "$start_dir.ended"
 		exit "$child_status"
 	) >"$event_log" &
 	session_pid=$!
-	trap terminate_sessions TERM INT HUP
-	trap seal_opened_sessions EXIT
 	# tail follows the capture from its first line, and once the session is gone it reads what the
 	# session wrote last and stops (--pid). The share is a network filesystem, where tail polls the
 	# file rather than being told it grew, so it looks every tenth of a second. omp writes the
@@ -428,6 +458,10 @@ $start_dir"
 $!"
 	running_sessions="${running_sessions-}
 $session_pid $start_dir"
+	# A signal that came before the line above passed over the session; it stops it now.
+	if [ -n "${run_terminated-}" ] && [ ! -e "$start_dir.terminated" ]; then
+		terminate_sessions "$session_pid $start_dir"
+	fi
 }
 
 # Waits for session process $1, whose transcript directory is $2, again after each signal that

@@ -15,7 +15,7 @@ use anyhow::{anyhow, ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::fixtures::{
-    remove_scratch, runner_lib_setting, scratch, script_function, write_executable,
+    remove_scratch, runner_lib_setting, scratch, script_function, write_executable, SETPRIV,
 };
 
 /// The longest a job-log line may be: far under the about 100 KB at which Cloud Logging stops
@@ -1158,10 +1158,7 @@ fn run_session_with_stand_ins(root: &Path) -> Result<Streamed> {
     std::fs::write(root.join("before.jsonl"), &before)?;
     std::fs::write(root.join("after.jsonl"), &after)?;
     let log = root.join("job.log");
-    write_executable(
-        &bin.join("setpriv"),
-        "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
-    )?;
+    write_executable(&bin.join("setpriv"), SETPRIV)?;
     write_executable(
         &bin.join("omp"),
         &format!(
@@ -1252,10 +1249,7 @@ fn told_for(minutes: u64, stop: &str) -> Result<String> {
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin)?;
         std::fs::create_dir_all(root.join("data/agent-sessions"))?;
-        write_executable(
-            &bin.join("setpriv"),
-            "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
-        )?;
+        write_executable(&bin.join("setpriv"), SETPRIV)?;
         // The stand-in directory is first on PATH; any other `date` call goes to the next one.
         write_executable(
             &bin.join("date"),

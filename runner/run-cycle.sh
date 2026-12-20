@@ -628,6 +628,8 @@ session_dir="$CTX_DATA_DIR/agent-sessions/$run_name"
 mkdir -p "$session_dir"
 running_sessions=
 running_summaries=
+terminating_sessions=
+run_terminated=
 opened_sessions="$session_dir"
 trap 'seal_session "$session_dir" || { echo "run-cycle: could not seal $session_dir" >&2; exit 1; }' EXIT
 # A capture beside the directory is an earlier attempt's of this execution that never reached it.

@@ -224,6 +224,12 @@ fn reopen_directories(path: &Path) {
     }
 }
 
+/// The `setpriv` stand-in a test puts first on `PATH`: it drops the options the runner gives the
+/// real one (`--reuid`, `--regid`, `--init-groups`, `--no-new-privs`) and runs the command after
+/// them as the test's own user.
+pub(super) const SETPRIV: &str =
+    "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n";
+
 /// Writes `text` to `path` as an executable, from a child process.
 ///
 /// Tests run on many threads, and each child another thread forks holds a copy of every file
