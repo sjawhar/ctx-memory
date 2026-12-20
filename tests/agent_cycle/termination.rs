@@ -71,7 +71,11 @@ const HOOK_VARIABLES: &[&str] = &[
 ///   `$UNMARKABLE_BEFORE_START`; or a dangling link there, so the mark cannot be written and
 ///   nothing reads as a mark, as a full disk would leave it, then that signal,
 ///   `$DANGLING_MARK_BEFORE_START`. `after_session_start` then holds the runner until omp has
-///   started or the session's process has ended, so the runner's next step comes after it.
+///   started or the session's process has ended, so the runner's next step comes after it; for
+///   `$TERM_RUNNER_BEFORE_START`, until omp has started or the subshell has noted that omp exited
+///   (`after_omp_exit` writes `<dir>.exit-noted`), and `after_omp_exit` then holds the subshell
+///   until `start_session` has returned, so the runner's stop after the listing comes before the
+///   session's end is written and does not pass over it as ended.
 /// - `after_session_start`, right after `start_session` has started the session in the
 ///   background: a termination signal to the runner, `$TERM_RUNNER_AFTER_START`.
 /// - `after_session_registered`, right after `start_session` has put the session in
@@ -125,7 +129,8 @@ chown() {
 after_session_start() {
 	[ "${1##*/}" != "${TERM_RUNNER_AFTER_START-}" ] || command kill -TERM $$
 	case "${1##*/}" in
-	"${TERM_RUNNER_BEFORE_START-}" | "${UNMARKABLE_BEFORE_START-}" | "${DANGLING_MARK_BEFORE_START-}") wait_for_omp_started "$1" ;;
+	"${TERM_RUNNER_BEFORE_START-}") wait_for "$1.omp-started" "$1.exit-noted" ;;
+	"${UNMARKABLE_BEFORE_START-}" | "${DANGLING_MARK_BEFORE_START-}") wait_for_omp_started "$1" ;;
 	esac
 }
 after_session_registered() {
@@ -161,6 +166,7 @@ session_noted() {
 }
 after_omp_exit() {
 	case "${1##*/}" in
+	"${TERM_RUNNER_BEFORE_START-}") : >"$1.exit-noted"; wait_for "$1.returned" ;;
 	"${TERM_RUNNER_AFTER_REGISTER-}" | "${UNMARKABLE_AFTER_OMP-}") wait_for "$1.returned" ;;
 	esac
 	[ "${1##*/}" != "${TERM_AFTER_OMP_EXIT-}" ] || sh -c 'kill -TERM "$PPID"'
@@ -451,7 +457,7 @@ fn a_termination_before_a_session_starts_starts_no_omp() -> Result<()> {
             let sends = ran.term_sends();
             ensure!(
                 sends.is_empty(),
-                "a session marked before it started was sent a signal ({sends:?}): {}",
+                "a session started after the signal was sent a signal ({sends:?}): {}",
                 ran.stderr()
             );
             check_no_omp(ran)
