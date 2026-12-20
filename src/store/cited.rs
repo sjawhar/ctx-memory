@@ -15,11 +15,14 @@ use crate::context::Context;
 use crate::pointer::Schemes;
 
 /// How many messages a load holds whole in one write transaction ([`Store::hold_cited`],
-/// [`Store::retry_stuck`], and a window's promotions): their bodies are read and held together,
-/// and each window that holds any of them is read once. Each transaction costs a sync of the
-/// index, which takes tens of milliseconds on a busy disk, so a batch this size keeps the syncs
-/// few while one batch's transaction stays far inside the five seconds another writer waits
-/// ([`super::BUSY_TIMEOUT`]); `src/store/tests/promotion.rs` measures one.
+/// [`Store::retry_stuck`], and a window's promotions). For the cited and the stuck messages,
+/// each batch's bodies are read before its transaction, each window that holds any of them once.
+/// A window's promotions read the bodies of every message the window sights again once, before
+/// the first batch, so the whole window's bodies are in memory until its batches have taken
+/// them. Each transaction costs a sync of the index, which takes tens of milliseconds on a busy
+/// disk, so a batch this size keeps the syncs few. One full batch held the lock for 0.62 to
+/// 1.49 s in the measurement of the pull request that set this size, far inside the five
+/// seconds another writer waits ([`super::BUSY_TIMEOUT`]); no test times it.
 const HOLD_BATCH: usize = 8192;
 
 #[cfg(test)]

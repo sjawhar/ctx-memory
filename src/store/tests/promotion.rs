@@ -379,3 +379,88 @@ fn one_windows_promotions_take_the_write_lock_a_batch_at_a_time() -> Result<()> 
     assert_eq!(scans, 1, "the old window must be scanned once per load");
     Ok(())
 }
+
+/// A batch that holds whole more messages than one lookup of their notes asks for (512) reads
+/// every message's notes, before the lock and again under it: each of 700 bot comments the index
+/// noted, sighted again in a later window with new text, ends whole with both its versions. The
+/// test sets a batch of 1,024, so the 700 messages are one batch and its lookup under the lock
+/// takes two statements.
+#[test]
+fn a_batch_of_more_messages_than_one_note_lookup_holds_every_version() -> Result<()> {
+    use crate::config::TreeConfig;
+    use crate::eligibility::Eligibility;
+    use crate::store::cited::HOLD_BATCH_IN_TEST;
+    use crate::store::dropped::batch_probe;
+    let messages: usize = 700;
+    let comments = |text: &str| -> Vec<Record> {
+        (0..messages)
+            .map(|number| {
+                let mut comment = record(
+                    &format!("github:example-org/tasks#7/comment/{}", 100 + number),
+                    &format!("{text} {number}"),
+                );
+                comment.stream = "github:example-org/tasks".to_owned();
+                comment.label = Some("comment".to_owned());
+                comment.author = Some("ci[bot]".to_owned());
+                comment
+            })
+            .collect()
+    };
+    let ruled = Keep::with(
+        Eligibility::configured(&toml::from_str::<TreeConfig>(
+            "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n",
+        )?)?,
+        std::collections::BTreeSet::new(),
+    );
+    let root = scratch("promotion-wide-batch")?;
+    let data = DataDir::new(root.join("data"));
+    let state = StateDir::new(root.join("state"));
+    window(
+        &data,
+        "20261025T100000Z-0000",
+        at(10),
+        &comments("lint passed on build"),
+    )?;
+    let first = Store::load(&data, &state, &ruled)?;
+    let noted_first: i64 =
+        first
+            .conn
+            .query_row("SELECT COUNT(DISTINCT pointer) FROM dropped", [], |row| {
+                row.get(0)
+            })?;
+    drop(first);
+    window(
+        &data,
+        "20261025T110000Z-0000",
+        at(11),
+        &comments("lint passed again on build"),
+    )?;
+    batch_probe::reset();
+    HOLD_BATCH_IN_TEST.with(|size| size.set(Some(1024)));
+    let loaded = Store::load(&data, &state, &Keep::everything());
+    HOLD_BATCH_IN_TEST.with(|size| size.set(None));
+    let store = loaded?;
+    let batches = batch_probe::taken();
+    let noted: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM dropped", [], |row| row.get(0))?;
+    let rows: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM record", [], |row| row.get(0))?;
+    drop(store);
+    remove_scratch(&root)?;
+
+    assert_eq!(
+        noted_first,
+        i64::try_from(messages)?,
+        "control: the first window notes every comment"
+    );
+    assert_eq!(batches, 1, "control: the 700 messages are one batch");
+    assert_eq!(noted, 0, "every message must be held whole");
+    assert_eq!(
+        rows,
+        i64::try_from(2 * messages)?,
+        "every message must hold both its versions"
+    );
+    Ok(())
+}
