@@ -1427,14 +1427,14 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
-    /// Every runner the trial starts gets past its own checks and starts its session as
-    /// `ctx-agent`: the S1 release's windows-mode runner for run W, v0.4.5's run-cycle.sh with its
-    /// policy and record tools as the trial image installs them, and this checkout's for the
-    /// replays A, B and C, each with the key file it writes moved into the rig. The session's
-    /// user is a real second user, so each check is the kernel's: v0.4.6 made its scratch with
-    /// `mktemp -d`, root's and 0700, so every runner refused before its session. The trial starts
-    /// with umask 077, so the directories it makes have the modes the runners need whatever the
-    /// job's umask.
+    /// Every runner the trial starts gets past its own checks: the S1 release's windows-mode
+    /// runner for run W, v0.4.5's run-cycle.sh with its policy and record tools as the trial image
+    /// installs them, starts its session as `ctx-agent`, and this checkout's runner for the replays
+    /// A, B and C, each with the key file it writes moved into the rig, runs `ctx extract` and
+    /// starts no session at all, since thread mode has none. The session's user is a real second
+    /// user, so each check is the kernel's: v0.4.6 made its scratch with `mktemp -d`, root's and
+    /// 0700, so every runner refused before its session. The trial starts with umask 077, so the
+    /// directories it makes have the modes the runners need whatever the job's umask.
     ///
     /// The test makes and removes the system user `ctx-agent` and `/home/ctx-agent-s1`, so it
     /// runs as root only where `CI=true` or `CTX_TEST_THROWAWAY_MACHINE=1` says the machine is a
@@ -1523,12 +1523,29 @@ exec /usr/bin/jq "$@"
             String::from_utf8_lossy(&out.stderr)
         );
         let started = std::fs::read_to_string(root.join("agent-log/started")).unwrap_or_default();
-        for run in ["trial-W ", "trial-A.", "trial-B.", "trial-C."] {
+        sessions_were_started_by_mode(&started, &said)
+    }
+
+    /// Run W, a windows-mode run, started its session as `ctx-agent`; each replay A, B and C
+    /// reached `ctx extract` and started no session; and no runner refused its session. `started`
+    /// is the stand-in session's log of `<session> <user>` lines, `said` the trial's output.
+    fn sessions_were_started_by_mode(started: &str, said: &str) -> Result<()> {
+        ensure!(
+            started
+                .lines()
+                .any(|line| line.starts_with("trial-W ") && line.ends_with(" ctx-agent")),
+            "no session of trial-W started as ctx-agent (started: {started:?}): {said}"
+        );
+        for run in ["A", "B", "C"] {
             ensure!(
-                started
+                said.contains(&format!("ctx extract --replay --session trial-{run} ")),
+                "run {run}'s runner did not reach ctx extract: {said}"
+            );
+            ensure!(
+                !started
                     .lines()
-                    .any(|line| line.starts_with(run) && line.ends_with(" ctx-agent")),
-                "no session of {run} started as ctx-agent (started: {started:?}): {said}"
+                    .any(|line| line.starts_with(&format!("trial-{run}."))),
+                "thread mode started a session for run {run} (started: {started:?}): {said}"
             );
         }
         ensure!(
@@ -1537,6 +1554,43 @@ exec /usr/bin/jq "$@"
         );
         Ok(())
     }
+
+    /// The root test's check on the lines a real trial writes as root: it passes
+    /// when run W started its session and each replay reached `ctx extract` with none, and fails
+    /// when a replay started a session, when a replay's output is missing (so an absence of
+    /// sessions proves nothing), and when run W started none.
+    #[test]
+    fn the_session_check_reads_each_runs_mode() -> Result<()> {
+        let replays = ["A", "B", "C"]
+            .map(|run| {
+                format!(
+                    "unknown ctx extract --replay --session trial-{run} --first 1 echo:C0EXAMPLE02\n"
+                )
+            })
+            .concat();
+        let windows = "trial-W ctx-agent\n";
+        sessions_were_started_by_mode(windows, &replays)?;
+        for (what, started, said) in [
+            (
+                "a replay that started a session",
+                format!("{windows}trial-A.t1 ctx-agent\n"),
+                replays.clone(),
+            ),
+            (
+                "a replay that never ran",
+                windows.to_owned(),
+                replays.replace("trial-B", "trial-W"),
+            ),
+            ("a run W with no session", String::new(), replays.clone()),
+        ] {
+            ensure!(
+                sessions_were_started_by_mode(&started, &said).is_err(),
+                "control: the check passes {what}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn thread_trial_reads_real_resolve_results_without_parsing_source_text() -> Result<()> {
         let rig = Rig::new()?;
