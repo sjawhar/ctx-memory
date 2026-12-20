@@ -96,6 +96,33 @@ fn a_failing_filter_check_stops_the_trial_before_any_run() -> Result<()> {
     Ok(())
 }
 
+/// The filter stage counts an extract.toml's rules as ctx parses the file: a `[[filter]]` header
+/// with a comment after it is still a rule, so the check runs on it.
+#[test]
+fn a_filter_rule_whose_header_carries_a_comment_is_still_checked() -> Result<()> {
+    let rig = Rig::new()?;
+    let overlay = rig.root.join("overlay");
+    std::fs::write(
+        overlay.join("extract.toml"),
+        "[meetings]\ntranscript_streams = [\"meet\"]\n\n[[filter]] # the farm's build requests\n\
+         name = \"build requests\"\nchannel = \"C0EXAMPLE01\"\npattern = \"^Build request:\"\n",
+    )?;
+    git(&overlay, &["commit", "-qam", "a commented rule header"])?;
+    let commented = git_output(&overlay, &["rev-parse", "HEAD"])?;
+    let out = rig
+        .command(false, false)?
+        .args(["--overlay-commit", &commented])
+        .output()?;
+    succeeded(&out)?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("thread-trial: filter check: 1 rule(s)\n"),
+        "{stdout}"
+    );
+    assert!(rig.root.join("filter-checked").exists(), "{stdout}");
+    Ok(())
+}
+
 /// The overlay puts the other repository's schemas, extract.toml, filter samples, ingest notes
 /// and rules.md, at the commit the trial names, in place of the base tree's, in one commit on
 /// the base, which every run starts from: a schema the base alone holds goes, a file the overlay

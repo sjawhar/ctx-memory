@@ -539,9 +539,9 @@ impl Drop for Trial {
 /// A commit of example-org/tasks, which the eligibility rule drops.
 const COMMIT: &str = "github:example-org/tasks@d56570d1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7";
 
-/// An overlay whose extract.toml parses and holds no `[[filter]]` rule has nothing for the filter
-/// check to judge, and its must-drop sample alone would fail the check: the trial logs `no filter
-/// rule`, runs no check, and goes on to its runs.
+/// An overlay whose extract.toml is the thread ingest's settings and holds no `[[filter]]` rule
+/// has nothing for the filter check to judge, and its must-drop sample alone would fail the check:
+/// the trial logs `no filter rule`, runs no check on the samples, and goes on to its runs.
 #[test]
 fn an_overlay_with_no_filter_rule_skips_the_filter_check_and_says_so() -> Result<()> {
     let mut trial = Trial::new()?;
@@ -616,6 +616,43 @@ fn an_overlay_extract_toml_that_does_not_parse_stops_the_trial() -> Result<()> {
         !trial.root.join("server-8181").exists(),
         "the trial started a server"
     );
+    Ok(())
+}
+
+/// An overlay whose extract.toml parses as TOML but is not the thread ingest's settings, which
+/// thread --unit refuses (a zone that is no IANA name, a key the settings type does not know),
+/// stops the trial before any server starts, naming ctx's own reason. Control: the overlay with no
+/// filter rule, whose settings are valid, goes on
+/// ([`an_overlay_with_no_filter_rule_skips_the_filter_check_and_says_so`]).
+#[test]
+fn an_overlay_extract_toml_that_is_not_the_settings_stops_the_trial() -> Result<()> {
+    for (text, reason) in [
+        (
+            "[meetings]\ntranscript_streams = [\"meet\"]\nzone = \"America/Los Angeles\"\n",
+            "America/Los Angeles is no IANA time zone name",
+        ),
+        ("[tierz]\nemail_domains = [\"example.org\"]\n", "tierz"),
+    ] {
+        let mut trial = Trial::new()?;
+        trial.overlay_extract(text)?;
+        let out = trial.run()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(
+            out.status.code() == Some(1),
+            "{text:?}: exit {:?}: {stderr}",
+            out.status
+        );
+        ensure!(
+            stderr.contains(
+                "thread-trial: the overlay's extract.toml is not the thread ingest's settings: "
+            ) && stderr.contains(reason),
+            "{text:?}: the trial did not name the settings error: {stderr}"
+        );
+        ensure!(
+            !trial.root.join("server-8181").exists(),
+            "{text:?}: the trial started a server"
+        );
+    }
     Ok(())
 }
 
