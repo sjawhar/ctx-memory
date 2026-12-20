@@ -9,7 +9,7 @@ use ctx_memory::protocol::VERSION;
 
 use crate::fixtures::{
     install_runner, remove_scratch, repo, runner, runner_code, runner_lib, runner_lib_setting,
-    runner_library, scratch, script_function, write_executable, EXAMPLE_MODEL,
+    runner_library, scratch, script_function, write_executable, EXAMPLE_MODEL, SETPRIV,
 };
 use crate::outcome::{answer, listed_pointer, pending_answer, wrote};
 
@@ -112,10 +112,7 @@ impl CycleRig {
                 gid.trim()
             ),
         )?;
-        write_executable(
-            &self.bin.join("setpriv"),
-            "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
-        )?;
+        write_executable(&self.bin.join("setpriv"), SETPRIV)?;
         write_executable(&self.bin.join("chown"), "#!/bin/sh\nexit 0\n")
     }
 
@@ -4228,10 +4225,7 @@ fn parallel_session_fixture(
     let root = scratch("parallel-sessions")?;
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin)?;
-    write_executable(
-        &bin.join("setpriv"),
-        "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
-    )?;
+    write_executable(&bin.join("setpriv"), SETPRIV)?;
     write_executable(
         &bin.join("omp"),
         r#"#!/bin/sh

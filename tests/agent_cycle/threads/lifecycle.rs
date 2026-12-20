@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 
-use crate::fixtures::{runner_lib, script_function};
+use crate::fixtures::{runner_lib, script_function, SETPRIV};
 use crate::thread_fixtures::{answer, field, thread, Harness};
 
 #[test]
@@ -40,10 +40,7 @@ fn interrupting_two_live_workers_waits_for_exit_and_reassigns_unfinished_threads
     )?;
     let bin = h.root.join("bin");
     std::fs::create_dir(&bin)?;
-    write_executable(
-        &bin.join("setpriv"),
-        "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
-    )?;
+    write_executable(&bin.join("setpriv"), SETPRIV)?;
     write_executable(
         &bin.join("omp"),
         r#"#!/bin/sh
@@ -176,10 +173,7 @@ fn live_run_from(h: &Harness, omp: &str, run_name: &str, definitions: &str) -> R
     use std::process::Stdio;
     let bin = h.root.join("bin");
     std::fs::create_dir(&bin)?;
-    write_executable(
-        &bin.join("setpriv"),
-        "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
-    )?;
+    write_executable(&bin.join("setpriv"), SETPRIV)?;
     write_executable(&bin.join("omp"), omp)?;
     let body = format!("{definitions}\nagent_group=0\nrunner_root=\"$TEST_ROOT\"\nCTX_MODEL=example/model\nCTX_THREADS_PER_SESSION=1\nrun_name='{run_name}'\nrun_threads");
     let mut command = h.command(&body)?;
