@@ -46,6 +46,7 @@ use crate::slack_login;
 use crate::source::{
     self, FetchRequest, Request as SourceRequest, ResolveRequest, Session, SourceRef,
 };
+use crate::store::Keep;
 use crate::sweep;
 use crate::thread::{self, Citing, ThreadInfo, ThreadView};
 use crate::tree::Doc;
@@ -1645,36 +1646,16 @@ fn run_context(
 /// `ctx eligible`: what the eligibility rule keeps and drops in one window or a range of them,
 /// or with `--check`, C1's report on them.
 fn run_eligible(run: &mut Run<'_, '_>, arguments: &EligibleArgs) -> Result<Outcome> {
-    let range = arguments
-        .from
-        .as_deref()
-        .map(|from| -> Result<Range> {
-            Ok(Range {
-                from: WindowId::parse(from)?,
-                until: arguments
-                    .until
-                    .as_deref()
-                    .map(WindowId::parse)
-                    .transpose()?,
-            })
-        })
-        .transpose()?;
     if !arguments.check {
-        let selection = match (&arguments.window, range) {
-            (Some(id), _) => Selection::Window {
-                id: id.clone(),
-                only: arguments.only,
-            },
-            (None, Some(range)) => Selection::Range(range),
-            // clap requires --window unless --from is given.
-            (None, None) => return Err(anyhow!("ctx eligible needs --window or --from")),
-        };
-        let report = eligible::report(run.context, &selection)?;
-        run.emit("eligible", &report, eligible::print)?;
-        return Ok(Outcome::Pass);
+        return run_taken(
+            take_eligible(arguments, run.context)?,
+            &|| false,
+            run.json,
+            run.sink,
+        );
     }
     // clap requires --from with --check.
-    let range = range.context("ctx eligible --check needs --from")?;
+    let range = eligible_range(arguments)?.context("ctx eligible --check needs --from")?;
     let EligibleArgs {
         expect_kept,
         expect_ready,
@@ -1702,6 +1683,180 @@ fn run_eligible(run: &mut Run<'_, '_>, arguments: &EligibleArgs) -> Result<Outco
     } else {
         Outcome::StructuralDefects
     })
+}
+
+/// A command that runs with the tree given back, with its arguments and what it took of the
+/// tree while it held it ([`take`]). It reads no record of the tree it was not handed here.
+///
+/// `keep` is what the record index holds whole. The server's ([`take`]) is chosen while it holds
+/// the tree and reads no record's citations unless the index needs a rebuild
+/// ([`Keep::for_load`]). A local `ctx resolve`'s reads the citations of the records that changed
+/// since the index last held them whole ([`Keep::of`]), so a local command holds whole a message
+/// a record now cites, as every local command does.
+pub enum Taken<'a> {
+    /// `ctx eligible`, which reads windows of the share: every window of a range, which over a
+    /// whole share takes minutes.
+    Eligible {
+        selection: Selection,
+        inputs: eligible::Inputs,
+    },
+    /// `ctx resolve`, which asks a source live for a pointer the store lacks, for as long as the
+    /// source's timeout allows, judging threads by `eligibility`.
+    Resolve {
+        inputs: resolve::Inputs,
+        keep: Keep<'a>,
+        eligibility: Eligibility,
+        pointers: Vec<String>,
+        reach: Reach,
+    },
+    /// `ctx cite verify --live`, which asks the source of each pointer it checks live, with
+    /// copies of the records it checks.
+    Verify {
+        inputs: resolve::Inputs,
+        keep: Keep<'a>,
+        documents: Vec<Doc>,
+    },
+}
+
+/// What `cli`'s command takes of `context`, the loaded tree, when a server runs it with the
+/// tree given back; `None` for a command that holds the tree for as long as it runs. `drafts`
+/// are the records a remote caller sent for `cite verify` to check as text. Each is checked in
+/// the order a local run checks it, so a refusal names the same thing.
+#[must_use]
+pub fn take(cli: &Cli, context: &Context, drafts: &[Doc]) -> Option<Result<Taken<'static>>> {
+    Some(match &cli.command {
+        Command::Eligible(arguments @ EligibleArgs { check: false, .. }) => {
+            take_eligible(arguments, context)
+        }
+        Command::Resolve {
+            thread,
+            newest,
+            pointers,
+        } => Keep::for_load(context).and_then(|keep| {
+            take_resolve(context, keep, pointers, resolve_reach(*thread, *newest))
+        }),
+        Command::Cite {
+            command: CiteCommand::Verify { live: true, files },
+        } => resolve::copied_documents(context, files, drafts).and_then(|documents| {
+            Ok(Taken::Verify {
+                inputs: resolve::Inputs::of(context)?,
+                keep: Keep::for_load(context)?,
+                documents,
+            })
+        }),
+        _ => return None,
+    })
+}
+
+/// `ctx eligible` without `--check`: the window or the range `arguments` select, then what it
+/// reads of `context`.
+fn take_eligible(arguments: &EligibleArgs, context: &Context) -> Result<Taken<'static>> {
+    let range = eligible_range(arguments)?;
+    let selection = match (&arguments.window, range) {
+        (Some(id), _) => Selection::Window {
+            id: id.clone(),
+            only: arguments.only,
+        },
+        (None, Some(range)) => Selection::Range(range),
+        // clap requires --window unless --from is given.
+        (None, None) => return Err(anyhow!("ctx eligible needs --window or --from")),
+    };
+    Ok(Taken::Eligible {
+        selection,
+        inputs: eligible::Inputs::of(context)?,
+    })
+}
+
+/// `ctx resolve` of `pointers`, each as far as `reach` goes, loading the index under `keep`: what
+/// it reads of `context`, then the rule it judges threads by.
+fn take_resolve<'a>(
+    context: &Context,
+    keep: Keep<'a>,
+    pointers: &[String],
+    reach: Reach,
+) -> Result<Taken<'a>> {
+    Ok(Taken::Resolve {
+        inputs: resolve::Inputs::of(context)?,
+        keep,
+        eligibility: Eligibility::configured(&context.config)?,
+        pointers: pointers.to_vec(),
+        reach,
+    })
+}
+
+/// Runs a command from what it took of the tree ([`take`]): the server with its tree given
+/// back, and a local run, so both print the same. Before each window, pointer or record it
+/// reads it asks `gave_up` whether its caller stopped waiting, and stops if so.
+///
+/// # Errors
+///
+/// Returns an error when the command fails or `gave_up` stopped it.
+pub fn run_taken(
+    taken: Taken<'_>,
+    gave_up: &dyn Fn() -> bool,
+    json: bool,
+    sink: &mut Sink<'_>,
+) -> Result<Outcome> {
+    match taken {
+        Taken::Eligible { selection, inputs } => {
+            let report = eligible::report(&inputs, &selection, gave_up)?;
+            output::emit(sink, json, "eligible", &report, eligible::print)?;
+            Ok(Outcome::Pass)
+        }
+        Taken::Resolve {
+            inputs,
+            keep,
+            eligibility,
+            pointers,
+            reach,
+        } => {
+            let payload = ResolvePayload {
+                results: resolve::resolve(&inputs, &keep, &eligibility, &pointers, reach, gave_up)?,
+            };
+            let source_errors = payload.results.iter().any(|result| result.source_error);
+            let unresolvable = payload
+                .results
+                .iter()
+                .any(|result| result.pointer.is_none() || result.missing);
+            output::emit(sink, json, "resolve", &payload, |payload, out| {
+                resolve::print_resolved(&payload.results, out)
+            })?;
+            Ok(if source_errors {
+                Outcome::SourceErrors
+            } else if unresolvable {
+                Outcome::StructuralDefects
+            } else {
+                Outcome::Pass
+            })
+        }
+        Taken::Verify {
+            inputs,
+            keep,
+            documents,
+        } => {
+            let documents: Vec<&Doc> = documents.iter().collect();
+            let verification = resolve::verify_with(&inputs, &keep, &documents, true, gave_up)?;
+            report_verify(&verification, json, sink)
+        }
+    }
+}
+
+/// The windows `--from` and `--until` name, when `--from` is given.
+fn eligible_range(arguments: &EligibleArgs) -> Result<Option<Range>> {
+    arguments
+        .from
+        .as_deref()
+        .map(|from| -> Result<Range> {
+            Ok(Range {
+                from: WindowId::parse(from)?,
+                until: arguments
+                    .until
+                    .as_deref()
+                    .map(WindowId::parse)
+                    .transpose()?,
+            })
+        })
+        .transpose()
 }
 
 fn run_pending(run: &mut Run<'_, '_>, limit: Option<usize>, threads: bool) -> Result<Outcome> {
@@ -1845,29 +2000,32 @@ fn resolve_reach(thread: bool, newest: Option<NonZeroUsize>) -> Reach {
 }
 
 fn run_resolve(run: &mut Run<'_, '_>, pointers: &[String], reach: Reach) -> Result<Outcome> {
-    let payload = ResolvePayload {
-        results: resolve::resolve(run.context, pointers, reach)?,
-    };
-    let source_errors = payload.results.iter().any(|result| result.source_error);
-    let unresolvable = payload
-        .results
-        .iter()
-        .any(|result| result.pointer.is_none() || result.missing);
-    run.emit("resolve", &payload, |payload, out| {
-        resolve::print_resolved(&payload.results, out)
-    })?;
-    Ok(if source_errors {
-        Outcome::SourceErrors
-    } else if unresolvable {
-        Outcome::StructuralDefects
-    } else {
-        Outcome::Pass
-    })
+    run_taken(
+        take_resolve(run.context, Keep::of(run.context)?, pointers, reach)?,
+        &|| false,
+        run.json,
+        run.sink,
+    )
 }
 
 fn run_verify(run: &mut Run<'_, '_>, files: &[PathBuf], live: bool) -> Result<Outcome> {
     let verification = resolve::verify(run.context, files, run.drafts, live)?;
-    run.emit("cite verify", &verification, resolve::print_verification)?;
+    report_verify(&verification, run.json, run.sink)
+}
+
+/// Prints what `ctx cite verify` found, and answers its outcome.
+fn report_verify(
+    verification: &resolve::Verification,
+    json: bool,
+    sink: &mut Sink<'_>,
+) -> Result<Outcome> {
+    output::emit(
+        sink,
+        json,
+        "cite verify",
+        verification,
+        resolve::print_verification,
+    )?;
     // A quote nothing could check is not a checked one, and the writer refuses it as it
     // refuses a broken one: the exit code says so to a cycle that reads only the code.
     Ok(if verification.source_errors {

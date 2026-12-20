@@ -56,6 +56,11 @@ macro_rules! newest_version {
 /// Numbers the staging files of rebuilds that run at the same time in one process.
 static NEXT_REBUILD: AtomicUsize = AtomicUsize::new(0);
 
+/// Numbers the files live resolutions keep, so two of one source that end in the same
+/// microsecond in one process, as resolves a server runs at once can, keep a file each. Padded,
+/// so the files of one microsecond still sort in the order they were written.
+static NEXT_RESOLVED: AtomicUsize = AtomicUsize::new(0);
+
 /// Lets one rebuild at a time run in this process. A copy that builds its index while it
 /// answers reads would otherwise replay every window once per caller, each replay reading the
 /// whole share; and a replay publishes a whole database, so the last one to be published is
@@ -802,9 +807,10 @@ impl Store {
                 jsonl.push(b'\n');
             }
             let name = format!(
-                "{}-{}-{source}.jsonl",
+                "{}-{}-{:010}-{source}.jsonl",
                 fetched_at.format("%Y%m%dT%H%M%S%.6fZ"),
-                std::process::id()
+                std::process::id(),
+                NEXT_RESOLVED.fetch_add(1, Ordering::Relaxed)
             );
             write_replace(&self.resolved.join(name), &jsonl)?;
         }
@@ -3145,6 +3151,45 @@ mod tests {
             stray.map(|record| record.text),
             None,
             "a record of the stray log's own index was read into the rebuilt one"
+        );
+        Ok(())
+    }
+
+    /// Two live resolutions of one source that end in the same microsecond, as two resolves this
+    /// copy runs at once can, keep a file each: a rebuilt index replays both.
+    #[test]
+    fn two_resolves_of_one_source_in_one_microsecond_keep_a_file_each() -> Result<()> {
+        let root = scratch("resolved-names")?;
+        let resolved = root.join("resolved");
+        let store = Store::open(
+            &root.join("store.sqlite3"),
+            &DataDir::new(root.clone()),
+            &resolved,
+        )?;
+        let fetched_at = at(12);
+        store.put_resolved(
+            "slack",
+            None,
+            &[record("slack:C0EXAMPLE01/1", "the first resolve")],
+            fetched_at,
+        )?;
+        store.put_resolved(
+            "slack",
+            None,
+            &[record("slack:C0EXAMPLE01/2", "the second resolve")],
+            fetched_at,
+        )?;
+        drop(store);
+        let kept: Vec<String> = super::read_resolved(&resolved)?
+            .into_iter()
+            .map(|kept| kept.record.pointer)
+            .collect();
+        remove_scratch(&root)?;
+
+        assert_eq!(
+            kept,
+            ["slack:C0EXAMPLE01/1", "slack:C0EXAMPLE01/2"],
+            "a resolve's file replaced another's"
         );
         Ok(())
     }

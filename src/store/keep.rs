@@ -72,6 +72,27 @@ impl Keep<'static> {
     pub fn without_citations(context: &Context) -> Self {
         Self::with(rule_of(context), BTreeSet::new())
     }
+
+    /// What a load that runs with the tree given back keeps whole, read while the tree is held.
+    /// When the index of `context`'s tree needs a rebuild ([`super::Store::needs_rebuild`]), the
+    /// tree's citations are read now ([`Keep::read_now`]), so the rebuild never notes a message
+    /// the tree cites. Otherwise no citation is read ([`Keep::without_citations`]): a load of a
+    /// usable index only reads new windows in, which hold no message the rule drops, and a read
+    /// that names a message noted without its body reads it from its window. The check opens the
+    /// index's file and reads its schema version; reading every record's citations of a tree a
+    /// write or a pull just loaded took seconds on a tree of 10,000 records.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state directory cannot be resolved, the index's file cannot be
+    /// read, or the tree's pointer schemes cannot be read.
+    pub fn for_load(context: &Context) -> Result<Self> {
+        if super::Store::needs_rebuild(context.state()?)? {
+            Self::read_now(context)
+        } else {
+            Ok(Self::without_citations(context))
+        }
+    }
 }
 
 impl<'a> Keep<'a> {

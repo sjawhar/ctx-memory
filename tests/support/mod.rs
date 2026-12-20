@@ -902,6 +902,35 @@ impl Server {
             .map_err(|_| anyhow!("a thread reading the server's output panicked"))?;
         Ok(stdout.iter().collect())
     }
+
+    /// Waits up to `within` for the server to log a request whose line holds every field of
+    /// `fields`, and answers that line; `None` when it logged none in that time. The lines it
+    /// reads on the way are gone: [`Server::stop_and_read_stdout`] no longer returns them.
+    pub fn wait_for_log(&self, fields: &Value, within: Duration) -> Result<Option<Value>> {
+        let wanted = fields
+            .as_object()
+            .context("the fields to wait for are not an object")?;
+        let stdout = self
+            .stdout
+            .lock()
+            .map_err(|_| anyhow!("a thread reading the server's output panicked"))?;
+        let until = std::time::Instant::now() + within;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let Ok(line) = stdout.recv_timeout(left) else {
+                return Ok(None);
+            };
+            let Ok(logged) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if wanted
+                .iter()
+                .all(|(name, value)| logged.get(name) == Some(value))
+            {
+                return Ok(Some(logged));
+            }
+        }
+    }
 }
 
 impl Drop for Server {

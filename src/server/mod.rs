@@ -163,9 +163,13 @@ impl Deadline {
             .ok()
             .and_then(|text| text.trim().parse().ok())
             .ok_or_else(|| format!("{header} is not milliseconds, a whole number"))?;
-        Ok(arrived
-            .checked_add(Duration::from_millis(milliseconds))
-            .map(Self))
+        Ok(Self::after(arrived, Duration::from_millis(milliseconds)))
+    }
+
+    /// The deadline `wait` after `arrived`; `None` when the clock cannot hold it.
+    #[must_use]
+    pub fn after(arrived: std::time::Instant, wait: Duration) -> Option<Self> {
+        arrived.checked_add(wait).map(Self)
     }
 
     /// Whether the deadline has passed.
@@ -179,18 +183,22 @@ impl Deadline {
 /// done, and one line on standard error, `request dropped: <route> 504 <why>`. It is not
 /// `write failed:`, which an alert matches: the server is not at fault, its caller gave up.
 pub fn dropped(shared: &Shared, route: &str) -> Response {
+    gave_up(shared, route, protocol::DEADLINE_PASSED)
+}
+
+/// The answer to a command the server stopped part-way because its deadline passed while it
+/// ran: `504`, and the line [`dropped`] prints, with its own `<why>`.
+pub fn abandoned(shared: &Shared, route: &str) -> Response {
+    gave_up(shared, route, protocol::DEADLINE_PASSED_RUNNING)
+}
+
+/// `504` with `why`, and the line `request dropped: <route> 504 <why>` on standard error.
+fn gave_up(shared: &Shared, route: &str, why: &str) -> Response {
     eprintln!(
         "{}",
-        one_line(&format!(
-            "request dropped: {route} 504 {}",
-            protocol::DEADLINE_PASSED
-        ))
+        one_line(&format!("request dropped: {route} 504 {why}"))
     );
-    command::error_response(
-        shared,
-        StatusCode::GATEWAY_TIMEOUT,
-        protocol::DEADLINE_PASSED,
-    )
+    command::error_response(shared, StatusCode::GATEWAY_TIMEOUT, why)
 }
 
 /// Everything the request handlers share: one loaded tree behind one lock, the structural
@@ -1137,6 +1145,7 @@ fn warm_open(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
 /// under the eligibility rule with no citation read ([`Keep::without_citations`]): the windows
 /// a fetch wrote since the last pass hold no message the rule drops, the fetch having left
 /// those out, and a read that names a message noted without its body reads it from its window.
+/// [`Keep::for_load`] makes that choice, as a `ctx resolve` or a `ctx cite verify --live` does.
 ///
 /// A failed pull is not the end of the pass: the windows the fetch job wrote are on the
 /// share, not in the clone, so they are still indexed while the remote is unreachable.
@@ -1153,14 +1162,7 @@ fn follow_once(shared: &Shared) -> Result<()> {
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
-        let dirs = dirs_of(&tree).and_then(|(data, state)| {
-            let keep = if Store::needs_rebuild(&state)? {
-                Keep::read_now(&tree)?
-            } else {
-                Keep::without_citations(&tree)
-            };
-            Ok(((data, state), keep))
-        });
+        let dirs = dirs_of(&tree).and_then(|dirs| Ok((dirs, Keep::for_load(&tree)?)));
         (pulled, dirs)
     };
     let indexed = dirs.and_then(|((data, state), keep)| index_windows(&data, &state, &keep));
@@ -1169,10 +1171,7 @@ fn follow_once(shared: &Shared) -> Result<()> {
 
 /// Where the tree as it is loaded now keeps the share's windows and this copy's index.
 fn dirs_of(tree: &Context) -> Result<(DataDir, StateDir)> {
-    Ok((
-        DataDir::new(tree.data()?.root().to_path_buf()),
-        StateDir::new(tree.state()?.root().to_path_buf()),
-    ))
+    Ok((tree.data()?.clone(), tree.state()?.clone()))
 }
 
 /// Brings the clone up to the remote: puts a clone `ctx` made back the way the remote has it
@@ -1868,7 +1867,9 @@ mod tests {
 
     /// Serves `shared` at the local door on a loopback port, on a runtime of its own, which the
     /// caller keeps for as long as it sends requests.
-    fn serving(shared: Arc<Shared>) -> Result<(std::net::SocketAddr, tokio::runtime::Runtime)> {
+    pub(super) fn serving(
+        shared: Arc<Shared>,
+    ) -> Result<(std::net::SocketAddr, tokio::runtime::Runtime)> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1886,23 +1887,25 @@ mod tests {
         Ok((address, runtime))
     }
 
+    /// Runs git in `directory` as a fixed test author, with signing off.
+    pub(super) fn git(directory: &std::path::Path, args: &[&str]) -> Result<()> {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+            .args(["-c", "commit.gpgsign=false", "-C"])
+            .arg(directory)
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
     /// A clone of a bare remote under `root`, whose `main` holds a tree with a rules page that
     /// links `index.md`.
-    fn served_clone(root: &std::path::Path) -> Result<std::path::PathBuf> {
-        let git = |directory: &std::path::Path, args: &[&str]| -> Result<()> {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
-                .args(["-c", "commit.gpgsign=false", "-C"])
-                .arg(directory)
-                .args(args)
-                .output()?;
-            anyhow::ensure!(
-                output.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            Ok(())
-        };
+    pub(super) fn served_clone(root: &std::path::Path) -> Result<std::path::PathBuf> {
         std::fs::create_dir_all(root)?;
         git(
             root,
@@ -1944,7 +1947,7 @@ mod tests {
     /// Sends `body` to `route` at `address`, or a `GET` of `route` when there is no body, on a
     /// thread of its own, speaking this release's protocol as its client does and naming
     /// `deadline` when it is given; the handle answers the status.
-    fn send(
+    pub(super) fn send(
         address: std::net::SocketAddr,
         route: &'static str,
         body: Option<serde_json::Value>,
@@ -2052,7 +2055,8 @@ mod tests {
         answers
     }
 
-    fn joined(handle: std::thread::JoinHandle<Result<u16>>) -> Result<u16> {
+    /// What a request thread answered.
+    pub(super) fn joined<T>(handle: std::thread::JoinHandle<Result<T>>) -> Result<T> {
         handle
             .join()
             .map_err(|_| anyhow::anyhow!("a request thread panicked"))?

@@ -180,7 +180,7 @@ pub struct MeetingSettle {
     pub date_passed: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct SourceConfig {
     pub id: String,
     pub kind: String,
@@ -439,7 +439,7 @@ pub fn state_base_from(environment: &[(&str, &str)], user: &UserConfig) -> Resul
     )
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct StateDir {
     root: PathBuf,
 }
@@ -500,7 +500,7 @@ pub fn data_dir_from(environment: Option<PathBuf>, config: &TreeConfig) -> Optio
 }
 
 /// The directory holding fetch windows, cursors, and the other files shared between machines.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DataDir {
     root: PathBuf,
 }

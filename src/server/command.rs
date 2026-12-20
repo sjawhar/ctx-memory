@@ -1,7 +1,10 @@
 //! `/v1/command`: run one allowlisted read command and answer with what it printed.
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -13,12 +16,12 @@ use serde_json::json;
 
 use super::identity::Allowed;
 use super::request_log::Note;
-use super::{dropped, window_count, Deadline, Following, Listener, Shared};
+use super::{abandoned, dropped, window_count, Deadline, Following, Listener, Shared};
 use crate::cli::{self, Remote};
 use crate::context::Context;
 use crate::context_source::{self, Scope, WindowContext};
 use crate::git::Repo;
-use crate::output::Sink;
+use crate::output::{Outcome, Sink};
 use crate::protocol::{self, Captured, CommandRequest, Draft};
 use crate::redact::one_line;
 use crate::remote::{flags_of, global_flag, Global};
@@ -36,28 +39,45 @@ const ALLOWED: &[&str] = &[
     "record", "eligible", "thread",
 ];
 
-/// Runs one command against a loaded tree and captures what it would have printed. A
-/// `thread --unit` says of the context source what `unit_context` allows.
+/// Runs one command against a loaded tree and captures what it would have printed. `drafts`
+/// are the records a remote caller sent for `cite verify` to check as text. A `thread --unit`
+/// says of the context source what `unit_context` allows.
 ///
 /// It reports through [`cli::run_reported`], the policy the binary itself uses, so a remote
 /// caller sees the same text, on the same stream, with the same exit code as a local run.
 #[must_use]
 pub fn run_captured(
     argv: &[String],
-    drafts: Vec<Draft>,
+    drafts: &[Doc],
     context: &Context,
     unit_context: ContextAccess,
 ) -> Captured {
-    let drafts: Vec<Doc> = drafts
+    captured(argv, move |parsed, sink| {
+        cli::run_loaded_with(parsed, context, drafts, unit_context, sink)
+    })
+}
+
+/// The records a remote caller sent for `cite verify` to check as text, each standing for the
+/// file the caller named by its path.
+fn documents(drafts: Vec<Draft>) -> Vec<Doc> {
+    drafts
         .into_iter()
         .map(|draft| Doc::from_text(PathBuf::from(draft.path), draft.content))
-        .collect();
+        .collect()
+}
+
+/// Runs `argv` with `run`, reported as [`cli::run_reported`] reports any command, and captures
+/// what it printed.
+fn captured(
+    argv: &[String],
+    run: impl FnOnce(&cli::Cli, &mut Sink<'_>) -> anyhow::Result<Outcome>,
+) -> Captured {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let exit_code = cli::run_reported(
         std::iter::once("ctx").chain(argv.iter().map(String::as_str)),
         &mut Sink::new(&mut stdout, &mut stderr),
-        move |parsed, sink| cli::run_loaded_with(parsed, context, &drafts, unit_context, sink),
+        run,
     );
     Captured {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -69,8 +89,8 @@ pub fn run_captured(
 /// What a `thread --unit` of `key` may say of the context source, for the caller `email`, read
 /// before the command takes the tree for its unit: the program runs without the tree, as
 /// `/v1/context` runs it, so a slow context source holds up no other request. A caller
-/// `context_source.callers` does not name gets no answer. `None` when the request's deadline
-/// passed while it waited for the tree.
+/// `context_source.callers` does not name gets no answer. `None` when the caller stopped
+/// `waiting` while it waited for the tree: its deadline passed, or it hung up.
 ///
 /// # Errors
 ///
@@ -79,11 +99,11 @@ fn unit_context(
     shared: &Shared,
     key: &str,
     email: &str,
-    deadline: Option<Deadline>,
+    waiting: &Waiting,
 ) -> anyhow::Result<Option<ContextAccess>> {
     let prepared = {
         let context = shared.tree()?;
-        if deadline.is_some_and(Deadline::passed) {
+        if waiting.gave_up() {
             return Ok(None);
         }
         let Some(source) = &context.config.context_source else {
@@ -130,8 +150,8 @@ pub async fn command(
             return error_response(shared, StatusCode::UNAUTHORIZED, &format!("{error:#}"))
         }
     };
-    let arrived = note.arrived().unwrap_or_else(std::time::Instant::now);
-    let deadline = match Deadline::of(&headers, arrived) {
+    let arrived = note.arrived().unwrap_or_else(Instant::now);
+    let deadline = match deadline_of(&headers, arrived) {
         Ok(deadline) => deadline,
         Err(why) => return error_response(shared, StatusCode::BAD_REQUEST, &why),
     };
@@ -157,44 +177,38 @@ pub async fn command(
         } => Some(key.clone()),
         _ => None,
     });
+    // Held until this handler ends: hyper drops the handler of a request whose client hung up,
+    // and with it this, which tells the command its client has gone.
+    let (waiting, _present) = Waiting::until(deadline);
     // The index this copy builds as it comes up is read by `resolve`, `cite verify` and the
     // mentions an answer carries, and a command that took the tree and then waited for that
     // build would hold it, so every later command waited too. The wait is here instead,
-    // before the tree is taken. A command whose deadline passed in either wait is dropped:
-    // its caller has given up on it.
+    // before the tree is taken. A command whose client gave up in either wait is dropped.
     shared.index_ready().await;
-    if deadline.is_some_and(Deadline::passed) {
+    if waiting.gave_up() {
         return dropped(shared, protocol::COMMAND_ROUTE);
     }
     let running = Arc::clone(shared);
-    let captured = tokio::task::spawn_blocking(move || {
-        let access = match unit {
-            Some(key) => match unit_context(&running, &key, &caller.email, deadline)? {
-                Some(access) => access,
-                None => return anyhow::Ok(None),
-            },
-            None => ContextAccess::Withheld,
-        };
-        let context = running.tree()?;
-        if deadline.is_some_and(Deadline::passed) {
-            return anyhow::Ok(None);
-        }
-        anyhow::Ok(Some(run_captured(
-            &request.argv,
-            request.drafts,
-            &context,
-            access,
-        )))
+    let ran = tokio::task::spawn_blocking(move || {
+        run_held(
+            &running,
+            request,
+            parsed.as_ref(),
+            unit.as_deref(),
+            &caller.email,
+            &waiting,
+        )
     })
     .await;
-    match captured {
-        Ok(Ok(None)) => dropped(shared, protocol::COMMAND_ROUTE),
+    match ran {
+        Ok(Ok(Ran::Dropped)) => dropped(shared, protocol::COMMAND_ROUTE),
+        Ok(Ok(Ran::Stopped)) => abandoned(shared, protocol::COMMAND_ROUTE),
         // What the command printed can quote the server's own paths, in an error or in its
         // output alike, so both streams go out with those named by their placeholders. The one
         // exception is what a `record show` that succeeded printed: that is a record of the
         // tree, which a cycle writes back whole, so a placeholder in it would change the
         // record. It names nothing the tree does not already hold.
-        Ok(Ok(Some(captured))) => {
+        Ok(Ok(Ran::Answered(captured))) => {
             note.exit_code(captured.exit_code);
             (
                 StatusCode::OK,
@@ -221,6 +235,121 @@ pub async fn command(
             &format!("running the command failed: {error}"),
         ),
     }
+}
+
+/// The deadline of one command: the one its request names ([`Deadline::of`]), or, when it names
+/// none, [`protocol::REQUEST_TIMEOUT`] after it `arrived`. A client older than the deadline
+/// header names none, and stops waiting after that time all the same, so a command run past it
+/// runs for nobody.
+///
+/// # Errors
+///
+/// Returns why the request names no one deadline, which the caller is answered with.
+fn deadline_of(headers: &HeaderMap, arrived: Instant) -> Result<Option<Deadline>, String> {
+    Ok(Deadline::of(headers, arrived)?
+        .or_else(|| Deadline::after(arrived, protocol::REQUEST_TIMEOUT)))
+}
+
+/// Whether the client of one command still waits for its answer. It stops waiting when the
+/// command's deadline passes, or when it hangs up, which drops the handler's [`Present`].
+#[derive(Clone)]
+struct Waiting {
+    deadline: Option<Deadline>,
+    gone: Arc<AtomicBool>,
+}
+
+impl Waiting {
+    /// A client that waits until `deadline`, and the guard its handler holds while it runs.
+    fn until(deadline: Option<Deadline>) -> (Self, Present) {
+        let gone = Arc::new(AtomicBool::new(false));
+        let present = Present(Arc::clone(&gone));
+        (Self { deadline, gone }, present)
+    }
+
+    /// Whether the client has stopped waiting.
+    fn gave_up(&self) -> bool {
+        self.deadline.is_some_and(Deadline::passed) || self.gone.load(Ordering::SeqCst)
+    }
+}
+
+/// Held by a command's handler, and dropped with it: hyper drops the handler of a request
+/// whose client hung up, and then this says the client has gone. A handler that answers drops
+/// it too, once the command is over and nothing asks any more.
+struct Present(Arc<AtomicBool>);
+
+impl Drop for Present {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// How a command the server took up ended.
+enum Ran {
+    /// Its client gave up while it waited for the tree, so it did nothing.
+    Dropped,
+    /// It stopped part-way, because its client gave up while it ran.
+    Stopped,
+    /// It ran to its end, and printed this.
+    Answered(Captured),
+}
+
+/// Runs one command once it holds the tree, unless its client gave up while it waited.
+///
+/// A `thread --unit` of `unit` first reads what the context source may say of it for the
+/// caller `email` ([`unit_context`]), before it takes the tree. A command [`cli::take`] covers
+/// takes what it reads of the tree and gives the tree back before it reads the share or asks a
+/// source, each of which can take minutes, so no write and no other command waits for that:
+/// `ctx eligible`, `ctx resolve` and `ctx cite verify --live`. The share's windows are the
+/// fetch's, which never writes them under this copy's tree lock. The record index is written
+/// under it, by commands that still hold the tree and by a write's checks; what makes reading it
+/// without the lock safe is SQLite's own locking of its write-ahead log, which the follow loop's
+/// lock-free passes already rely on. Each asks `waiting` before each window, pointer or record
+/// it reads, and stops once its client gave up. Every other command holds the tree to its end.
+fn run_held(
+    shared: &Shared,
+    request: CommandRequest,
+    parsed: Option<&cli::Cli>,
+    unit: Option<&str>,
+    email: &str,
+    waiting: &Waiting,
+) -> anyhow::Result<Ran> {
+    let access = match unit {
+        Some(key) => match unit_context(shared, key, email, waiting)? {
+            Some(access) => access,
+            None => return Ok(Ran::Dropped),
+        },
+        None => ContextAccess::Withheld,
+    };
+    let drafts = documents(request.drafts);
+    let tree = shared.tree()?;
+    if waiting.gave_up() {
+        return Ok(Ran::Dropped);
+    }
+    let Some(taken) = parsed.and_then(|parsed| cli::take(parsed, &tree, &drafts)) else {
+        return Ok(Ran::Answered(run_captured(
+            &request.argv,
+            &drafts,
+            &tree,
+            access,
+        )));
+    };
+    drop(tree);
+    let stopped = Cell::new(false);
+    let gave_up = || {
+        let gone = waiting.gave_up();
+        if gone {
+            stopped.set(true);
+        }
+        gone
+    };
+    let captured = captured(&request.argv, |parsed, sink| {
+        cli::run_taken(taken?, &gave_up, parsed.json, sink)
+    });
+    Ok(if stopped.get() {
+        Ran::Stopped
+    } else {
+        Ran::Answered(captured)
+    })
 }
 
 /// What the request log says of a command: its name, the record a `record show`, `record put`
@@ -534,10 +663,18 @@ pub(super) fn error_response(shared: &Shared, status: StatusCode, message: &str)
 #[cfg(test)]
 mod grammar;
 
+/// A command that reads the share does so without the tree, and one whose caller gave up stops.
+#[cfg(test)]
+mod tree_lock_tests;
+
 #[cfg(test)]
 mod tests {
-    use super::{allowed, command_name};
-    use crate::cli;
+    use std::time::{Duration, Instant};
+
+    use axum::http::{HeaderMap, HeaderValue};
+
+    use super::{allowed, command_name, deadline_of, Deadline};
+    use crate::{cli, protocol};
 
     fn argv(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()
@@ -547,6 +684,36 @@ mod tests {
     fn answer(words: &[&str]) -> Result<(), String> {
         let argv = argv(words);
         allowed(&argv, cli::parse_argv(&argv).ok().as_ref())
+    }
+
+    /// A command whose request names no deadline, as a client older than the header sends it,
+    /// is held to the request timeout every client waits: that client gives up then all the same.
+    /// One that names a deadline is held to it.
+    #[test]
+    fn a_command_naming_no_deadline_is_held_to_the_request_timeout() -> Result<(), String> {
+        let now = Instant::now();
+        let ago = |wait: Duration| {
+            now.checked_sub(wait)
+                .ok_or_else(|| "the clock started too recently for this test".to_owned())
+        };
+        let passed = |headers: &HeaderMap, arrived: Instant| -> Result<bool, String> {
+            Ok(deadline_of(headers, arrived)?.is_some_and(Deadline::passed))
+        };
+        let none = HeaderMap::new();
+        let mut named = HeaderMap::new();
+        named.insert(protocol::DEADLINE_HEADER, HeaderValue::from_static("1000"));
+
+        assert!(
+            passed(
+                &none,
+                ago(protocol::REQUEST_TIMEOUT + Duration::from_secs(1))?
+            )?,
+            "a command that named no deadline was still wanted past the request timeout"
+        );
+        assert!(!passed(&none, now)?);
+        assert!(passed(&named, ago(Duration::from_secs(2))?)?);
+        assert!(!passed(&named, now)?);
+        Ok(())
     }
 
     /// A `cite verify` that names no file checks every record and holds the tree for minutes,

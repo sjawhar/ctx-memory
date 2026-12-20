@@ -81,9 +81,6 @@ pub struct Client {
     retry: Retry,
 }
 
-/// How long a client waits for one answer before it gives up, in a release build.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-
 /// How long, from when a client is built, it goes on sending again a request that is safe to
 /// send again, in a release build. A server copy that starts answers no request until its record
 /// index is built, which took 7 to 13 minutes in production, and a restart leaves no other copy to
@@ -94,9 +91,10 @@ const RETRY_BUDGET: Duration = Duration::from_mins(15);
 /// build. It doubles at each send, to at most [`LONGEST_PAUSE`] times itself.
 const FIRST_PAUSE: Duration = Duration::from_secs(5);
 
-/// [`REQUEST_TIMEOUT`], or in a debug build `CTX_TEST_REQUEST_TIMEOUT_MS` ([`test_setting`]).
+/// [`protocol::REQUEST_TIMEOUT`], how long a client waits for one answer before it gives up in a
+/// release build, or in a debug build `CTX_TEST_REQUEST_TIMEOUT_MS` ([`test_setting`]).
 fn request_timeout() -> Duration {
-    test_setting("CTX_TEST_REQUEST_TIMEOUT_MS", REQUEST_TIMEOUT)
+    test_setting("CTX_TEST_REQUEST_TIMEOUT_MS", protocol::REQUEST_TIMEOUT)
 }
 
 /// `standard`, or in a debug build, which only the tests run, the milliseconds `variable`
@@ -1945,7 +1943,7 @@ mod tests {
 
     use super::{
         answer_text, error_text, forwarded_order, gateway, origin, seconds, server_url, Retry,
-        FIRST_PAUSE, REQUEST_TIMEOUT, RETRY_BUDGET,
+        FIRST_PAUSE, RETRY_BUDGET,
     };
     use crate::config::UserConfig;
 
@@ -1954,7 +1952,7 @@ mod tests {
     /// first request.
     #[test]
     fn pauses_double_from_5_s_to_60_s_within_a_15_minute_budget() {
-        assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(crate::protocol::REQUEST_TIMEOUT, Duration::from_secs(120));
         assert_eq!(FIRST_PAUSE, Duration::from_secs(5));
         assert_eq!(RETRY_BUDGET, Duration::from_mins(15));
         let retry = Retry {
