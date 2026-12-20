@@ -46,12 +46,13 @@ jobs:
       # it uses Cargo.lock as committed and fails when Cargo.toml needs another, rather than
       # resolve and download new versions. cargo fmt takes no such flag and resolves nothing.
       - run: cargo clippy --locked --all-targets -- -D warnings
-      # jaq and omp, for the two steps after cargo test, and jq 1.7.1, for the step after them, are
-      # GitHub release assets; the root step's trial test reads its runner from tag v0.4.5, and
-      # cargo test's release-baseline recapture runs main's runner from commit 3976c6ad; the
-      # shallow checkout lacks both. This step downloads all five with the workflow's token, and
-      # only it has the token: gh through the REST API, and git with the token as a header in its
-      # environment, never on a command line. A download with no token counts against the limit
+      # jaq and omp, for the two steps after cargo test, and jq release jq-1.7.1, for the step
+      # after them, are GitHub release assets; the root step's trial test reads its runner from
+      # tag v0.4.5, and cargo test's release-baseline recapture runs main's runner from commit
+      # 3976c6ad; the shallow checkout lacks both. This step downloads all five with the
+      # workflow's token, and only it has the token: gh through the REST API, and git with the
+      # token as a header in its environment, never on a command line. A download with no token
+      # counts against the limit
       # GitHub keeps for anonymous callers, which every job on the runner's address shares, and
       # such a download of jaq was once refused with HTTP 403. Neither gh nor git retries, so each
       # download gets three tries, ten seconds apart. The loop retries every failure, not only a
