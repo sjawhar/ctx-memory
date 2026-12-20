@@ -42,14 +42,14 @@ session_is_live() {
 }
 
 # The termination trap, which the first start_session installs. It records that the run must
-# stop, also when no session runs, and every later session start checks that record: no thread
-# worker, cross-thread session or fresh session of a cycle or pass starts after the signal, and a
-# thread run starts no further context read or round. It also passes the signal to every session
-# still running and marks it terminated. A session whose omp has exited already (start_session's
-# $dir.ended) keeps the end it had, and is judged on it. Before the first session no trap is set,
-# and the signal ends the script itself.
+# stop, also when no session runs, and every later session start checks that record: no
+# maintenance chunk or fresh session of a cycle or pass starts after the signal, and a cycle
+# starts no further context read. It also passes the signal to every session still running and
+# marks it terminated. A session whose omp has exited already (start_session's $dir.ended) keeps
+# the end it had, and is judged on it. Before the first session no trap is set, and the signal
+# ends the script itself.
 terminate_sessions() {
-	# Read by the run's later steps in the entrypoint and threads.sh.
+	# Read by the run's later steps in the entrypoint and passes.sh.
 	# shellcheck disable=SC2034
 	run_terminated=1
 	while read -r terminating_pid terminating_dir; do
@@ -541,7 +541,7 @@ last_answer_line() {
 }
 
 # The jq definition of the writes the server took, which the window-result reader (ledger.sh's
-# window_result_lines) and thread mode's record_changes put before their programs:
+# window_result_lines) puts before its program:
 # accepted_changes is, for one event of the capture, each change of a ctx_record_put or
 # ctx_record_rm call that is not an error, as runner/ctx-record.ts returns ctx's answer in
 # details.changes: {path, changed}, with a string path and a boolean changed, the shape of the
@@ -561,7 +561,7 @@ accepted_changes_def() {
 # Logs one line for each model message in the capture of session $1 whose source-text wrappers
 # with the run's nonce do not balance (contract.jq's source_wrappers): the result-line readers read
 # every line such a message has outside a closed wrapper, so a session that broke its wrapper shows
-# here, not as a line hidden or read. In thread mode the line names its round.
+# here, not as a line hidden or read.
 report_unbalanced_wrappers() {
 	jq -Rnr -L "$runner_lib" --arg nonce "$nonce" '
 		include "contract";
@@ -569,7 +569,7 @@ report_unbalanced_wrappers() {
 		[.message.content[]? | select(.type=="text") | .text | strings] | join("\n") |
 		source_wrappers($nonce).unmatched | select(. > 0)' "$1.events.json" |
 		while IFS= read -r unbalanced_tags; do
-			echo "run-cycle: ${round:+round $round: }${1##*/}: a message's source-text wrapper tags do not balance ($unbalanced_tags tag(s) unmatched); only a closed wrapper hides its lines" >&2
+			echo "run-cycle: ${1##*/}: a message's source-text wrapper tags do not balance ($unbalanced_tags tag(s) unmatched); only a closed wrapper hides its lines" >&2
 		done
 }
 

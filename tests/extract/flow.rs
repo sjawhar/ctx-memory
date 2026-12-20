@@ -822,6 +822,137 @@ fn a_release_passes_a_held_thread_with_a_released_entry() -> Result<()> {
     Ok(())
 }
 
+/// The runner's thread-mode release reaches a real server. It writes only the thread ledger,
+/// not the windows-mode disposition ledger or thread state.
+#[test]
+fn the_runner_releases_a_thread_through_the_server() -> Result<()> {
+    let mut world = World::new("runner-thread-release")?;
+    question_thread(&world)?;
+    let delta = crate::support::ctx_local(&world.tree(), &["delta", "--window", W1, "--write"])?;
+    assert_eq!(delta.exit_code, 0, "{delta:?}");
+    world.start()?;
+    let runner = std::env::var_os("CTX_TEST_RELEASE_RUNNER_LIB").map_or_else(
+        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("runner/lib"),
+        std::path::PathBuf::from,
+    );
+    let output = std::process::Command::new("sh")
+        .args([
+            "-eu",
+            "-c",
+            r#"
+            runner_lib="$RUNNER_LIB"
+            ledger_dir="$CTX_DATA_DIR/dispositions"
+            AGENT_USER=ctx-agent
+            run_name=runner-test
+            mkdir -p "$ledger_dir" "$CTX_DATA_DIR/agent-sessions"
+            . "$RUNNER_LIB/ledger.sh"
+            . "$RUNNER_LIB/threads.sh"
+            job_ctx() { "$CTX_BIN" "$@"; }
+            as_agent_user() { return 1; }
+            chown() { :; }
+            validate_pending() { :; }
+            report_backlog() { :; }
+            refuse() { echo "$*" >&2; exit 1; }
+            load_thread_state
+            release_thread "$THREAD_KEY" nothing-new
+        "#,
+        ])
+        .env("RUNNER_LIB", runner)
+        .env("CTX_BIN", env!("CARGO_BIN_EXE_ctx"))
+        .env("CTX_INGEST_MODE", "threads")
+        .env("CTX_MODEL", super::MODEL)
+        .env("CTX_SERVER", world.origin()?)
+        .env("CTX_DATA_DIR", world.data())
+        .env("THREAD_KEY", ROOT_Q)
+        .env_remove("CTX_SERVER_AUDIENCE")
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let entry = world
+        .entry(ROOT_Q)?
+        .context("the server wrote a thread entry")?;
+    assert_eq!(entry.get("outcome"), Some(&json!("released")));
+    assert_eq!(entry.get("reason"), Some(&json!("nothing-new")));
+    assert_eq!(entry.get("covered_through"), Some(&json!(W1)));
+    assert_eq!(
+        std::fs::read_dir(world.data().join("dispositions"))?.count(),
+        0
+    );
+    assert!(!world
+        .data()
+        .join("agent-sessions/thread-state.json")
+        .exists());
+    assert_eq!(world.model.calls()?, 0);
+    Ok(())
+}
+
+/// The runner's thread mode end to end: `run_threads` reads the server's pending thread view,
+/// runs the real `ctx extract` with the fake model, reads the ledger entry the server wrote with
+/// `ctx thread --unit`, and moves the server's marker past the window that entry covers. The
+/// refusal line is not printed for a call the model answered.
+#[test]
+fn the_runner_extracts_a_thread_and_moves_the_marker_through_the_server() -> Result<()> {
+    let mut world = World::new("runner-thread-extract")?;
+    question_thread(&world)?;
+    let delta = crate::support::ctx_local(&world.tree(), &["delta", "--window", W1, "--write"])?;
+    assert_eq!(delta.exit_code, 0, "{delta:?}");
+    world.start()?;
+    world.model.answer(&answered())?;
+    let runner = std::env::var_os("CTX_TEST_RELEASE_RUNNER_LIB").map_or_else(
+        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("runner/lib"),
+        std::path::PathBuf::from,
+    );
+    let output = std::process::Command::new("sh")
+        .args([
+            "-eu",
+            "-c",
+            r#"
+            runner_lib="$RUNNER_LIB"
+            run_name=runner-test
+            CTX_EXTRACT_WORKERS=4
+            replay_mode=false
+            . "$RUNNER_LIB/ledger.sh"
+            . "$RUNNER_LIB/threads.sh"
+            job_ctx() { "$CTX_BIN" "$@"; }
+            validate_pending() { :; }
+            read_thread_pending
+            run_threads
+        "#,
+        ])
+        .env("RUNNER_LIB", runner)
+        .env("CTX_BIN", env!("CARGO_BIN_EXE_ctx"))
+        .env("CTX_SERVER", world.origin()?)
+        .env("CTX_MODEL_BASE_URL", world.model.url())
+        .env("CTX_MODEL", super::MODEL)
+        .env("CTX_MODELS_FILE", super::models_file())
+        .env("CTX_MODEL_KEY_FILE", world.root.join("model-key"))
+        .env("TMPDIR", world.root.join("state"))
+        .env_remove("CTX_MEMORY")
+        .env_remove("CTX_SESSION")
+        .env_remove("CTX_SERVER_AUDIENCE")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(world.model.calls()?, 1);
+    let entry = world
+        .entry(ROOT_Q)?
+        .context("the server wrote a thread entry")?;
+    assert_eq!(entry.get("outcome"), Some(&json!("written")), "{entry}");
+    assert_eq!(entry.get("covered_through"), Some(&json!(W1)), "{entry}");
+    assert!(
+        stdout.contains("\"session\":\"runner-test.t1\""),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("stopped by a model refusal"), "{stdout}");
+    let shown = crate::support::ctx_local(&world.tree(), &["--json", "marker", "show"])?;
+    let shown: Value = serde_json::from_str(&shown.stdout)?;
+    assert_eq!(
+        shown.pointer("/data/marker/window"),
+        Some(&json!(W1)),
+        "{shown}"
+    );
+    Ok(())
+}
+
 /// `ctx extract --version` and `ctx extract release` call no model, so neither needs the model
 /// key: with the key file gone, both answer. A build that reads the key before every command
 /// fails both.

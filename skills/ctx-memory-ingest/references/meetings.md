@@ -1,8 +1,7 @@
 # Converting a meeting
 
-The meeting step of `skill://ctx-memory-ingest/references/threads.md` and the windows-mode
-procedure in `skill://ctx-memory-ingest/references/windows.md` send you here for meeting
-notes, a transcript or a calendar event.
+The windows-mode procedure in `skill://ctx-memory-ingest/references/windows.md` sends you here
+for meeting notes, a transcript or a calendar event.
 
 ## Meeting status
 
@@ -50,6 +49,5 @@ the meeting was held.
 ## Linked rows
 
 When a decision or action row links a record you close or update, write the outcome and
-its source pointer in the meeting row. Do the same when the linked record's own text
-shows the outcome. Follow the thread-citation boundary when the meeting is another
-thread's record.
+its source pointer in the meeting row. Do the same when the linked record's own text shows the
+outcome.

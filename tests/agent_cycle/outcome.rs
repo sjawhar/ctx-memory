@@ -138,9 +138,10 @@ pub(crate) struct Around<'a> {
     pub(crate) read_seconds: Option<u64>,
 }
 
-/// The line of `run-cycle.sh` its mode selection starts with: what the script runs once its checks
-/// have passed, which these tests run with its library's functions and stand-ins for the sessions.
-const MODE_SELECTION: &str = "if [ \"${CTX_INGEST_MODE:-windows}\" = threads ]";
+/// The line of `run-cycle.sh` that starts a windows-mode cycle: what the script runs once its
+/// checks have passed and no maintenance pass, release or thread run took the job, which these
+/// tests run with its library's functions and stand-ins for the sessions.
+const MODE_SELECTION: &str = "session_minutes() {";
 
 /// Runs the post-session code of an ingest cycle with what `around` sets up.
 pub(crate) fn verdict(attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<Verdict> {
@@ -149,7 +150,7 @@ pub(crate) fn verdict(attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<V
     let selection = lines
         .iter()
         .position(|line| line.starts_with(MODE_SELECTION))
-        .context("run-cycle.sh has no mode selection")?;
+        .context("run-cycle.sh has no windows-mode cycle")?;
     let after_launch = lines.get(selection..).unwrap_or_default().join("\n");
     let setting = |name: &str| {
         lines
@@ -347,7 +348,6 @@ fn run_after_launch(
 . '{runner_lib}/ledger.sh'
 . '{runner_lib}/context.sh'
 . '{runner_lib}/threads.sh'
-. '{runner_lib}/cross.sh'
 {refuse}
 {validate_pending}
 {write_context}

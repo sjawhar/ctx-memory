@@ -13,14 +13,15 @@
 # `.r<R>w<K>` (thread worker K of round R), `.r<R>v<K>` (review session K of round R),
 # `.r<R>x[<K>][r]` (the cross-thread step's session for chunk K of the round's notes, no number
 # for the first, and its fresh session), `.r<R>g[r]` (cite gate and its fresh
-# session), or `.c<K>`, `.c<K>r`, `.c<K>a` and `.c<K>b`
+# session), `.t<K>` (ctx extract's call for the run's thread K), or `.c<K>`, `.c<K>r`, `.c<K>a`
+# and `.c<K>b`
 # (chunk K of a maintenance pass, its fresh session, and the two halves its records run again as
 # when its time limit stopped it). $execution must be an execution's name, letters, digits, `_`
 # and `-` starting with a letter or digit, or nothing is.
 def session_name($execution):
 	type == "string"
 	and ($execution | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_-]*$"))
-	and test("^" + $execution + "([.]a[1-9][0-9]?)?(-retry|[.]r[1-9][0-9]*(w[1-9][0-9]*|v[1-9][0-9]*|x([2-9]|[1-9][0-9]+)?r?|gr?)|[.]c[1-9][0-9]*[rab]?)?$");
+	and test("^" + $execution + "([.]a[1-9][0-9]?)?(-retry|[.]r[1-9][0-9]*(w[1-9][0-9]*|v[1-9][0-9]*|x([2-9]|[1-9][0-9]+)?r?|gr?)|[.]t[1-9][0-9]*|[.]c[1-9][0-9]*[rab]?)?$");
 
 # The shape of the record path a disposition or a note names.
 def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
@@ -73,46 +74,25 @@ def closed_status($type; $status):
 # The shape of a window id, which names the window's ledger file `<window id>.jsonl`.
 def window_id: type == "string" and test("^[0-9A-Za-z-]{1,64}$");
 
-# What identifies a note: its origin thread, the record it changes, the pointer that proves the
-# change, and the assigned new pointer it completes, null for a note without one.
+# What identifies a note of the earlier thread mode: its origin thread, the record it changes,
+# the pointer that proves the change, and the assigned new pointer it completes, null for a note
+# without one. The trial driver's reads of that mode's runs use it.
 def note_identity: [.thread, .record, .pointer, .for];
-
-# The input note with what the cross-thread step made of it by acknowledgement list $acks, as the
-# round's notes file and the last cross-thread session's `earlier` list give it: `ack` is
-# `applied`, `declined` with the decline's `reason`, or `none` for a note no session acknowledged.
-def note_ack($acks):
-	. as $note
-	| ([$acks[] | select(note_identity == ($note | note_identity))] | first) as $ack
-	| {thread, record, pointer} + (if has("for") then {for} else {} end) + {change}
-	+ (if $ack == null then {ack: "none"}
-		elif $ack.disposition == "record" then {ack: "applied"}
-		else {ack: "declined", reason: $ack.reason} end);
-
-# The sessions of list $sessions, entries {thread, record, pointer, for, session} in the order the
-# runner handed the notes on, that were handed the input note: a handed-on pointer's ledger line
-# and a waiting thread's failure name the last of them.
-def held_by($sessions):
-	. as $note
-	| $sessions[] | select(note_identity == ($note | note_identity))
-	| .session;
 
 # The reasons a session gives for a message no record holds.
 def worker_reasons: ["nothing-new", "not-a-record", "already-recorded"];
 def worker_reason: type == "string" and IN(worker_reasons[]);
 
-# The reasons the cross-thread step gives for a note it declines.
+# The reasons the earlier thread mode's cross-thread step gave for a note it declined, which a
+# `handoff-declined:` ledger line written then names.
 def decline_reasons: ["nothing-new", "not-a-record", "already-recorded", "context-only", "unsupported", "conflict"];
 def decline_reason: type == "string" and IN(decline_reasons[]);
 
 # The ledger reason of a thread released for worker reason $reason.
 def released_reason($reason): "released:" + $reason;
 
-# The ledger reason of a handed-on pointer whose every note the cross-thread step declined, for
-# the decline reasons in list $reasons.
-def declined_reason($reasons): "handoff-declined:" + ($reasons | unique | join(","));
-
-# Whether a ledger line's reason is one the runner writes: a worker reason, a released one, or a
-# declined handoff's with one or more decline reasons.
+# Whether a ledger line's reason is one the runner writes or wrote: a worker reason, a released
+# one, or an earlier thread mode's declined handoff with one or more decline reasons.
 def ledger_reason:
 	type == "string" and (
 		worker_reason

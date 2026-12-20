@@ -1,5 +1,4 @@
-//! The lifecycle of a thread run's sessions: start and wait, termination signals, task attempts
-//! and the names sessions carry, and the time limit a session's line names.
+//! Session names and historical thread reports, shared with maintenance and trial reporting.
 
 use std::collections::BTreeSet;
 use std::process::{Command, Output};
@@ -7,450 +6,47 @@ use std::process::{Command, Output};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 
-use crate::fixtures::{runner_lib, script_function};
-use crate::thread_fixtures::{answer, field, thread, Harness};
+use crate::fixtures::{runner_lib, scratch};
+
+struct ReportFixture {
+    root: std::path::PathBuf,
+}
+
+impl ReportFixture {
+    fn new(label: &str) -> Result<Self> {
+        Ok(Self {
+            root: scratch(label)?,
+        })
+    }
+}
+
+impl Drop for ReportFixture {
+    fn drop(&mut self) {
+        let _ = crate::fixtures::remove_scratch(&self.root);
+    }
+}
 
 #[test]
 fn a_thread_state_file_the_session_could_write_starts_no_session() -> Result<()> {
-    let h = Harness::new("thread-state-writable")?;
-    let out = h.run("as_agent_user() { return 0; }; load_thread_state")?;
+    let out = Command::new("sh")
+        .args([
+            "-eu",
+            "-c",
+            r#"
+            . "$RUNNER_LIB/threads.sh"
+            CTX_DATA_DIR=/unused
+            AGENT_USER=ctx-agent
+            as_agent_user() { return 0; }
+            refuse() { echo "$*" >&2; exit 1; }
+            start_session() { echo unexpected-start; }
+            load_thread_state
+        "#,
+        ])
+        .env("RUNNER_LIB", runner_lib())
+        .output()?;
     assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "a session started");
     assert!(String::from_utf8_lossy(&out.stderr).contains("thread-state.json"));
-    assert!(!h.calls().contains("start "));
-    Ok(())
-}
-
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one test observes the complete process interruption and restart"
-)]
-fn interrupting_two_live_workers_waits_for_exit_and_reassigns_unfinished_threads_on_restart(
-) -> Result<()> {
-    use crate::fixtures::write_executable;
-    use std::os::unix::process::CommandExt as _;
-    use std::process::Stdio;
-    let h = Harness::new("thread-process-interruption")?;
-    h.put(
-        "pending",
-        &answer(
-            &[("w1", None)],
-            &[thread("A", 1, &["w1"]), thread("B", 1, &["w1"])],
-        ),
-    )?;
-    let bin = h.root.join("bin");
-    std::fs::create_dir(&bin)?;
-    write_executable(
-        &bin.join("setpriv"),
-        "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
-    )?;
-    write_executable(
-        &bin.join("omp"),
-        r#"#!/bin/sh
-dir=
-while [ "$#" -gt 0 ]; do
-    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
-    shift
-done
-[ -n "$dir" ] || dir="${CTX_DATA_DIR:-$TEST_ROOT/data}/agent-sessions/$CTX_SESSION"
-trap 'touch "$dir.exited"; exit 143' TERM INT HUP
-echo "$$" > "$dir.live"
-while [ ! -f "$TEST_ROOT/release" ]; do sleep 0.02; done
-result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{reason:"nothing-new",pointers:.new_pointers}]}],notes:[]}' "$dir.threads.json")
-jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}]}}'
-touch "$dir.exited"
-"#,
-    )?;
-    let definitions = [
-        "start_session",
-        "wait_session_process",
-        "wait_sessions",
-        "terminate_sessions",
-        "seal_session",
-        "seal_opened_sessions",
-        "summarize_events",
-    ]
-    .iter()
-    .map(|n| script_function(n))
-    .collect::<Result<Vec<_>>>()?
-    .join("\n");
-    let body = format!("{definitions}\nagent_group=0\nrunner_root=\"$TEST_ROOT\"\nCTX_MODEL=example/model\nCTX_THREADS_PER_SESSION=1\nrun_threads");
-    let mut command = h.command(&body)?;
-    command
-        .env(
-            "PATH",
-            format!("{}:{}", bin.display(), std::env::var("PATH")?),
-        )
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    let mut child = command.spawn()?;
-    let started =
-        crate::progress::wait_until(&mut child, &h.root, "the two workers to start", || {
-            (1..=2).all(|n| {
-                h.root
-                    .join(format!("data/agent-sessions/trial-test.r1w{n}.live"))
-                    .exists()
-            })
-        });
-    if let Err(stall) = started {
-        let stderr = crate::progress::stop(child, &h.root);
-        anyhow::bail!("workers did not rendezvous: {stall:#}: {stderr}");
-    }
-    ensure!(Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()?
-        .success());
-    let out = crate::progress::wait_for_child(child, &h.root)?;
-    assert!(
-        !out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    for n in 1..=2 {
-        let dir = h
-            .root
-            .join(format!("data/agent-sessions/trial-test.r1w{n}"));
-        assert!(std::path::PathBuf::from(format!("{}.exited", dir.display())).exists());
-        assert!(
-            dir.join("events.jsonl").exists(),
-            "session was not sealed after exit"
-        );
-        let pid = std::fs::read_to_string(format!("{}.live", dir.display()))?;
-        assert!(
-            !Command::new("kill")
-                .args(["-0", pid.trim()])
-                .stderr(Stdio::null())
-                .status()?
-                .success(),
-            "worker still lives after sealing"
-        );
-    }
-    assert!(!h.calls().contains("marker advance"));
-    assert_eq!(
-        h.get("data/agent-sessions/thread-state.json")?
-            .get("failed"),
-        Some(&json!({}))
-    );
-    h.put("release", &json!(true))?;
-    let out = crate::progress::wait_for_child(command.spawn()?, &h.root)?;
-    ensure!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(h.calls().contains("marker advance w1"));
-    Ok(())
-}
-
-/// A run of the threads in `h`'s pending answer, one thread a worker, through the runner's own
-/// `start_session`, `wait_sessions`, termination trap and seal, where each worker's omp is the
-/// script `omp` (handed omp's arguments; `setpriv` runs it as it is) and `run_name` is the name the
-/// entrypoint gives the run's attempt. Its output is piped, and it leads a process group of its
-/// own, so [`crate::progress::wait_for_child`] can stop every process it started.
-fn live_run(h: &Harness, omp: &str, run_name: &str) -> Result<Command> {
-    live_run_from(h, omp, run_name, &session_functions()?)
-}
-
-/// The runner's session functions a run of [`live_run`] defines.
-fn session_functions() -> Result<String> {
-    Ok([
-        "start_session",
-        "wait_session_process",
-        "wait_sessions",
-        "terminate_sessions",
-        "seal_session",
-        "seal_opened_sessions",
-        "summarize_events",
-    ]
-    .iter()
-    .map(|n| script_function(n))
-    .collect::<Result<Vec<_>>>()?
-    .join("\n"))
-}
-
-/// [`live_run`], defining `definitions` as the runner's session functions.
-fn live_run_from(h: &Harness, omp: &str, run_name: &str, definitions: &str) -> Result<Command> {
-    use crate::fixtures::write_executable;
-    use std::os::unix::process::CommandExt as _;
-    use std::process::Stdio;
-    let bin = h.root.join("bin");
-    std::fs::create_dir(&bin)?;
-    write_executable(
-        &bin.join("setpriv"),
-        "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
-    )?;
-    write_executable(&bin.join("omp"), omp)?;
-    let body = format!("{definitions}\nagent_group=0\nrunner_root=\"$TEST_ROOT\"\nCTX_MODEL=example/model\nCTX_THREADS_PER_SESSION=1\nrun_name='{run_name}'\nrun_threads");
-    let mut command = h.command(&body)?;
-    command
-        .env(
-            "PATH",
-            format!("{}:{}", bin.display(), std::env::var("PATH")?),
-        )
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    Ok(command)
-}
-
-/// Waits for `child`, a run [`live_run`] started in `h`, to end. A run that stops making progress
-/// is stopped, with every process it started, and the wait fails: a session the runner failed to
-/// stop would otherwise hold the test forever.
-fn wait_for_run(h: &Harness, child: std::process::Child) -> Result<Output> {
-    crate::progress::wait_for_child(child, &h.root)
-}
-
-/// The end of a worker's omp in [`live_run`]: it reports every thread of its assignment done with
-/// nothing new, as its final answer.
-const ANSWER_DONE: &str = r#"result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{reason:"nothing-new",pointers:.new_pointers}]}],notes:[]}' "$dir.threads.json")
-jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}]}}'
-"#;
-
-/// The start of a worker's omp in [`live_run`]: it reads its session directory into `dir`, from
-/// `--session-dir` when it has one, else from its session name.
-const READ_SESSION_DIR: &str = r#"#!/bin/sh
-dir=
-while [ "$#" -gt 0 ]; do
-    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
-    shift
-done
-[ -n "$dir" ] || dir="${CTX_DATA_DIR:-$TEST_ROOT/data}/agent-sessions/$CTX_SESSION"
-"#;
-
-/// The worker of [`live_run`] for threads A and B of [`terminate_one_of_two_workers`]: A's answers
-/// at once, B's runs until a termination signal.
-fn one_ends_one_runs() -> String {
-    format!(
-        r#"{READ_SESSION_DIR}trap 'exit 143' TERM INT HUP
-if ! jq -e '.threads[0].thread_key == "A"' "$dir.threads.json" >/dev/null; then
-    echo "$$" > "$dir.live"
-    while :; do sleep 0.02; done
-fi
-{ANSWER_DONE}"#
-    )
-}
-
-/// Runs threads A and B, one a worker, in the run whose attempt is named `run_name`: A's worker
-/// answers at once, B's runs until a termination signal, which reaches the run once A's worker has
-/// ended and B's runs. Then checks that A's worker is judged finished with status 0 and A is
-/// handled, while B's is marked terminated and counts no failure.
-fn terminate_one_of_two_workers(h: &Harness, run_name: &str) -> Result<()> {
-    h.put(
-        "pending",
-        &answer(
-            &[("w1", None)],
-            &[thread("A", 1, &["w1"]), thread("B", 1, &["w1"])],
-        ),
-    )?;
-    let mut child = live_run(h, &one_ends_one_runs(), run_name)?.spawn()?;
-    let sessions = h.root.join("data/agent-sessions");
-    let started = crate::progress::wait_until(
-        &mut child,
-        &h.root,
-        "one worker to end while the other runs",
-        || {
-            sessions.join(format!("{run_name}.r1w1.ended")).exists()
-                && sessions.join(format!("{run_name}.r1w2.live")).exists()
-        },
-    );
-    if let Err(stall) = started {
-        let stderr = crate::progress::stop(child, &h.root);
-        anyhow::bail!(
-            "{run_name}: the first worker did not end while the second ran: {stall:#}: {stderr}"
-        );
-    }
-    ensure!(Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()?
-        .success());
-    let out = wait_for_run(h, child)?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{stderr}");
-    assert!(
-        !sessions
-            .join(format!("{run_name}.r1w1.terminated"))
-            .exists(),
-        "the worker that had ended was marked terminated: {stderr}"
-    );
-    assert!(
-        sessions
-            .join(format!("{run_name}.r1w2.terminated"))
-            .exists(),
-        "the running worker was not marked terminated: {stderr}"
-    );
-    let result = h.get(&format!("data/agent-sessions/{run_name}.r1w1.result.json"))?;
-    assert_eq!(field(&result, "/status")?, &json!(0), "{result}");
-    assert_eq!(field(&result, "/done/0/thread")?, &json!("A"), "{result}");
-    let state = h.get("data/agent-sessions/thread-state.json")?;
-    ensure!(state.pointer("/handled/A").is_some(), "{state}");
-    ensure!(state.pointer("/handled/B").is_none(), "{state}");
-    assert_eq!(field(&state, "/failed")?, &json!({}), "{state}");
-    Ok(())
-}
-
-/// A termination signal marks only the sessions still running. A worker that ended with its final
-/// answer before the signal keeps that end: it is judged finished with status 0 and its done thread
-/// is handled, while the worker still running is marked terminated and counts no failure.
-#[test]
-fn a_termination_marks_only_the_workers_still_running() -> Result<()> {
-    let h = Harness::new("thread-termination-finished-worker")?;
-    terminate_one_of_two_workers(&h, "trial-test")
-}
-
-/// A runner that dies on the termination signal without stopping its sessions, as one without
-/// the `terminate_sessions` trap, leaves its workers running, and they hold the run's output
-/// pipes after it has ended. The wait must not hang on them: it fails once the run has made no
-/// progress for its idle limit, and leaves no process of the run behind.
-#[test]
-fn a_run_that_leaves_its_workers_running_fails_the_wait_and_leaves_none() -> Result<()> {
-    let h = Harness::new("thread-termination-untrapped")?;
-    h.put(
-        "pending",
-        &answer(
-            &[("w1", None)],
-            &[thread("A", 1, &["w1"]), thread("B", 1, &["w1"])],
-        ),
-    )?;
-    let trap = "trap terminate_sessions TERM INT HUP\n";
-    let definitions = session_functions()?;
-    ensure!(definitions.matches(trap).count() == 1, "the session trap");
-    let untrapped = definitions.replacen(trap, "", 1);
-    let mut child = live_run_from(&h, &one_ends_one_runs(), "trial-test", &untrapped)?.spawn()?;
-    let group = child.id();
-    let sessions = h.root.join("data/agent-sessions");
-    let started = crate::progress::wait_until(
-        &mut child,
-        &h.root,
-        "one worker to end while the other runs",
-        || {
-            sessions.join("trial-test.r1w1.ended").exists()
-                && sessions.join("trial-test.r1w2.live").exists()
-        },
-    );
-    if let Err(stall) = started {
-        let stderr = crate::progress::stop(child, &h.root);
-        anyhow::bail!("the first worker did not end while the second ran: {stall:#}: {stderr}");
-    }
-    ensure!(Command::new("kill")
-        .args(["-TERM", &group.to_string()])
-        .status()?
-        .success());
-    let idle_limit = std::time::Duration::from_secs(10);
-    let waited = crate::progress::wait_for_child_within(
-        child,
-        &h.root,
-        idle_limit,
-        crate::progress::RUN_CAP,
-    );
-    let failure = match waited {
-        Ok(out) => anyhow::bail!("the wait passed a run that left its workers: {out:?}"),
-        Err(failure) => format!("{failure:#}"),
-    };
-    assert!(failure.contains("made no progress"), "{failure}");
-    // The group is killed before the wait returns; its processes may take a moment to be reaped.
-    let mut left = String::new();
-    for _ in 0..300 {
-        let found = Command::new("pgrep")
-            .args(["-g", &group.to_string()])
-            .output()?;
-        left = String::from_utf8_lossy(&found.stdout).trim().to_owned();
-        if left.is_empty() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    assert!(left.is_empty(), "processes of the run left behind: {left}");
-    Ok(())
-}
-
-/// An execution name can be used again (`CTX_EXECUTION` is the deployment's to set, not only
-/// Cloud Run's), and an earlier run of that name left its sessions' control files beside their
-/// directories: `.ended`, `.terminated` and `.status`. They change nothing in the new run: its
-/// finished worker is judged on its own end, and the termination signal reaches and stops its
-/// running worker, though the earlier run left that name `.ended`. The earlier run's transcript
-/// stays, and the new capture is kept beside it.
-#[test]
-fn a_reused_session_names_earlier_control_files_change_nothing() -> Result<()> {
-    let h = Harness::new("thread-reused-name")?;
-    let sessions = h.root.join("data/agent-sessions");
-    let earlier = sessions.join("trial-test.r1w1");
-    std::fs::create_dir_all(&earlier)?;
-    std::fs::write(
-        earlier.join("events.jsonl"),
-        "the earlier run's transcript\n",
-    )?;
-    for (name, text) in [
-        ("trial-test.r1w1.terminated", ""),
-        ("trial-test.r1w1.ended", "1\n"),
-        ("trial-test.r1w1.status", "143\n"),
-        ("trial-test.r1w2.ended", "1\n"),
-    ] {
-        std::fs::write(sessions.join(name), text)?;
-    }
-    terminate_one_of_two_workers(&h, "trial-test")?;
-    let pid = std::fs::read_to_string(sessions.join("trial-test.r1w2.live"))?;
-    ensure!(
-        !Command::new("kill")
-            .args(["-0", pid.trim()])
-            .stderr(std::process::Stdio::null())
-            .status()?
-            .success(),
-        "the running worker still lives after the run"
-    );
-    assert_eq!(
-        std::fs::read_to_string(earlier.join("events.jsonl"))?,
-        "the earlier run's transcript\n"
-    );
-    ensure!(
-        earlier.join("events.1.jsonl").exists(),
-        "the new run's capture was not kept beside the earlier transcript"
-    );
-    Ok(())
-}
-
-/// Cloud Run runs a failed execution's task again under the execution's name, and the later
-/// attempt names its sessions `<execution>.a<N>…`. What the first attempt left at its own names, a
-/// sealed transcript and its `.terminated`, `.ended`, `.status` and `.result.json`, changes nothing
-/// in the later attempt: its finished worker is judged on its own end, and a worker of it still
-/// running when the signal comes is marked terminated, though the first attempt left that name
-/// `.ended`. The first attempt's transcript and result stay as they were.
-#[test]
-fn an_earlier_task_attempts_session_files_change_nothing_in_a_later_attempt() -> Result<()> {
-    let h = Harness::new("thread-later-attempt")?;
-    let sessions = h.root.join("data/agent-sessions");
-    let earlier = sessions.join("trial-test.r1w1");
-    std::fs::create_dir_all(&earlier)?;
-    std::fs::write(
-        earlier.join("events.jsonl"),
-        "the first attempt's transcript\n",
-    )?;
-    let earlier_result = json!({"session":"trial-test.r1w1","kind":"worker","threads":["A"],"started":1,"ended":2,"status":143,"done":[],"cost":null,"turns":0});
-    h.put(
-        "data/agent-sessions/trial-test.r1w1.result.json",
-        &earlier_result,
-    )?;
-    for (name, text) in [
-        ("trial-test.r1w1.terminated", ""),
-        ("trial-test.r1w1.ended", "1\n"),
-        ("trial-test.r1w1.status", "143\n"),
-        ("trial-test.r1w2.ended", "1\n"),
-    ] {
-        std::fs::write(sessions.join(name), text)?;
-    }
-    terminate_one_of_two_workers(&h, "trial-test.a1")?;
-    assert_eq!(
-        std::fs::read_to_string(earlier.join("events.jsonl"))?,
-        "the first attempt's transcript\n"
-    );
-    assert_eq!(
-        h.get("data/agent-sessions/trial-test.r1w1.result.json")?,
-        earlier_result
-    );
-    ensure!(
-        !earlier.join("events.1.jsonl").exists(),
-        "a later attempt's capture went into the first attempt's transcript"
-    );
     Ok(())
 }
 
@@ -501,6 +97,9 @@ fn one_session_name_pattern_takes_both_attempt_forms_and_nothing_else() -> Resul
         "trial-test.c1a",
         "trial-test.c12b",
         "trial-test.a2.c3a",
+        "trial-test.t1",
+        "trial-test.t12",
+        "trial-test.a2.t3",
     ];
     let refused = [
         "trial-test2",
@@ -523,6 +122,10 @@ fn one_session_name_pattern_takes_both_attempt_forms_and_nothing_else() -> Resul
         "trial-test.c1ar",
         "trial-test.c1ra",
         "trial-test.c1c",
+        "trial-test.t0",
+        "trial-test.t01",
+        "trial-test.t1r",
+        "trial-test.r1t1",
         "",
     ];
     assert_eq!(
@@ -558,7 +161,7 @@ fn one_session_name_pattern_takes_both_attempt_forms_and_nothing_else() -> Resul
 /// sessions of its first attempt and of a later one, and no other execution's.
 #[test]
 fn the_thread_report_reads_every_attempt_of_its_execution() -> Result<()> {
-    let h = Harness::new("thread-report-attempts")?;
+    let h = ReportFixture::new("thread-report-attempts")?;
     let dir = h.root.join("sessions");
     std::fs::create_dir(&dir)?;
     for (session, key) in [
@@ -602,7 +205,7 @@ fn the_thread_report_reads_every_attempt_of_its_execution() -> Result<()> {
 /// of other executions, `ctx-agent-execution-<n>.r1w1`, and one each of `ctx-agent-target` and
 /// `ctx-agent-target2`, every one with thread `k`, cost 0.5, one second and one turn. Their paths
 /// together pass the command-line limit for one program.
-fn long_running_share(h: &Harness) -> Result<std::path::PathBuf> {
+fn long_running_share(h: &ReportFixture) -> Result<std::path::PathBuf> {
     let dir = h.root.join("agent-sessions-of-a-long-running-share");
     std::fs::create_dir(&dir)?;
     let result = |session: &str| {
@@ -635,7 +238,7 @@ fn thread_report(dir: &std::path::Path, execution: Option<&str>) -> Result<Outpu
 /// another's still reports only its own results.
 #[test]
 fn the_thread_report_reads_its_execution_among_thirty_thousand_others() -> Result<()> {
-    let h = Harness::new("thread-report-scale")?;
+    let h = ReportFixture::new("thread-report-scale")?;
     let dir = long_running_share(&h)?;
     let out = thread_report(&dir, Some("ctx-agent-target"))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -657,7 +260,7 @@ fn the_thread_report_reads_its_execution_among_thirty_thousand_others() -> Resul
 /// them than one command line takes.
 #[test]
 fn the_thread_report_without_an_execution_reads_thirty_thousand_results() -> Result<()> {
-    let h = Harness::new("thread-report-scale-all")?;
+    let h = ReportFixture::new("thread-report-scale-all")?;
     let dir = long_running_share(&h)?;
     let out = thread_report(&dir, None)?;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -680,7 +283,7 @@ fn the_thread_report_without_an_execution_reads_thirty_thousand_results() -> Res
 
 /// A small directory: three results, named so that byte order (`B` before `a`, `-` before `.`)
 /// decides their order, a cross-thread step among them.
-fn small_share(h: &Harness) -> Result<std::path::PathBuf> {
+fn small_share(h: &ReportFixture) -> Result<std::path::PathBuf> {
     let dir = h.root.join("sessions");
     std::fs::create_dir(&dir)?;
     for result in [
@@ -707,7 +310,7 @@ fn small_share(h: &Harness) -> Result<std::path::PathBuf> {
 /// its files through find, byte for byte: the same rows, in the shell glob's byte order.
 #[test]
 fn the_thread_report_without_an_execution_keeps_its_rows_and_order() -> Result<()> {
-    let h = Harness::new("thread-report-small")?;
+    let h = ReportFixture::new("thread-report-small")?;
     let dir = small_share(&h)?;
     let out = thread_report(&dir, None)?;
     ensure!(
@@ -732,7 +335,7 @@ fn the_thread_report_without_an_execution_keeps_its_rows_and_order() -> Result<(
 #[test]
 fn the_thread_report_without_an_execution_fails_on_a_result_it_cannot_read() -> Result<()> {
     for broken in ["directory", "not-json"] {
-        let h = Harness::new("thread-report-unreadable")?;
+        let h = ReportFixture::new("thread-report-unreadable")?;
         let dir = small_share(&h)?;
         let path = dir.join("zz.r1w1.result.json");
         if broken == "directory" {
@@ -752,230 +355,129 @@ fn the_thread_report_without_an_execution_fails_on_a_result_it_cannot_read() -> 
     Ok(())
 }
 
-/// Each session's requests and commits carry its own name in `CTX_SESSION`, and the runner's own
-/// requests carry the execution's: the marker move after a round's workers is the runner's, not
-/// the last worker's.
+fn stderr(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+/// What starting a session named `name` with `start_session` (the runner's function, or `function`
+/// in its place) leaves: the start's output, whether the session's program ran, and what `ctx`
+/// said on standard error when that program sent a request as the session.
+fn start_session_named(
+    root: &std::path::Path,
+    function: &str,
+    name: &str,
+) -> Result<(std::process::Output, bool, String)> {
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    std::fs::create_dir_all(root.join("agent-sessions"))?;
+    // The session's program in setpriv's place: it notes that it ran and sends one request as
+    // the session, to a server that is not there.
+    crate::fixtures::write_executable(
+        &bin.join("setpriv"),
+        "#!/bin/sh\n: > \"$STUB_ROOT/ran\"\n\
+         env -u CTX_MEMORY CTX_SERVER=http://127.0.0.1:9 \"$TEST_CTX_BIN\" record rm -- decisions/x.md 2> \"$STUB_ROOT/ctx-stderr\" || :\n",
+    )?;
+    let script = format!(
+        "{function}\n{}\n{}\nsummarize_events() {{ cat >/dev/null; }}\nterminate_sessions() {{ :; }}\nseal_opened_sessions() {{ :; }}\nseal_session() {{ :; }}\n\
+         AGENT_USER=$(id -un)\nagent_group=$(id -g)\nrunner_root=/nonexistent\nCTX_MODEL=example/model\n\
+         start_session \"$STUB_ROOT/agent-sessions/$1\" 1 prompt && wait_sessions\n",
+        crate::fixtures::script_function("wait_session_process")?,
+        crate::fixtures::script_function("wait_sessions")?,
+    );
+    let out = std::process::Command::new("sh")
+        .args(["-eu", "-c"])
+        .arg(&script)
+        .args(["sh", name])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("STUB_ROOT", root)
+        .env("TEST_CTX_BIN", env!("CARGO_BIN_EXE_ctx"))
+        .output()?;
+    let ran = root.join("ran").exists();
+    let said = std::fs::read_to_string(root.join("ctx-stderr")).unwrap_or_default();
+    Ok((out, ran, said))
+}
+
+/// `start_session` starts nothing for a name longer than the 128 characters a session id holds,
+/// and says so: ctx would send that session's requests and commits under no session id. The
+/// control starts the same name with the limit in the refusal raised past it, and its request
+/// goes with no id.
 #[test]
-fn the_runner_names_the_execution_and_each_session_its_own_name() -> Result<()> {
-    let h = Harness::new("thread-session-names")?;
-    let first = answer(
-        &[("w1", None)],
-        &[thread("A", 1, &["w1"]), thread("B", 1, &["w1"])],
+fn a_session_name_longer_than_a_session_id_starts_nothing() -> Result<()> {
+    let function = crate::fixtures::script_function("start_session")?;
+    let limit = "[ \"${#start_name}\" -gt 128 ]";
+    ensure!(
+        function.contains(limit),
+        "start_session no longer holds the limit this test raises: {function}"
     );
-    h.put("pending", &first)?;
-    // The first round works the answer above; the next read finds nothing pending.
-    h.put("pending-answers", &json!([answer(&[], &[])]))?;
-    let omp = format!(
-        "{READ_SESSION_DIR}printf '%s %s\\n' \"${{dir##*/}}\" \"${{CTX_SESSION-}}\" >> \"$TEST_ROOT/omp-sessions\"\n{ANSWER_DONE}"
+    let name = "a".repeat(129);
+    let refused_root = crate::fixtures::scratch("session-name-refused")?;
+    let refused = start_session_named(&refused_root, &function, &name);
+    let started_root = crate::fixtures::scratch("session-name-control")?;
+    let started = start_session_named(
+        &started_root,
+        &function.replace(limit, "[ \"${#start_name}\" -gt 100000 ]"),
+        &name,
     );
-    let out = wait_for_run(&h, live_run(&h, &omp, "trial-test")?.spawn()?)?;
+    let refused_dir = refused_root.join("agent-sessions").join(&name).exists();
+    crate::fixtures::remove_scratch(&refused_root)?;
+    crate::fixtures::remove_scratch(&started_root)?;
+    let (out, ran, _) = refused?;
+    ensure!(
+        !out.status.success() && !ran && !refused_dir,
+        "a 129-character name started a session (exit {}, ran {ran}, directory {refused_dir}): {}",
+        out.status,
+        stderr(&out)
+    );
+    // The refusal names the session and its length, whatever its wording.
+    let said = stderr(&out);
+    assert!(said.contains(&name) && said.contains("129"), "{said}");
+    let (out, ran, said) = started?;
+    ensure!(
+        out.status.success() && ran,
+        "the control did not start its session (exit {}): {}",
+        out.status,
+        stderr(&out)
+    );
+    ensure!(
+        said.contains("CTX_SESSION is not sent to the server as this session's id"),
+        "the control's session sent its request with an id: {said}"
+    );
+    Ok(())
+}
+
+#[test]
+fn thread_report_names_a_review_session_review() -> Result<()> {
+    let h = ReportFixture::new("review-thread-report")?;
+    let dir = h.root.join("sessions");
+    std::fs::create_dir(&dir)?;
+    std::fs::write(
+        dir.join("trial-test.r1v1.result.json"),
+        json!({
+            "session":"trial-test.r1v1","kind":"review","threads":["A"],
+            "started":0,"ended":10,"status":0,"done":[],"cost":0.5,"turns":2
+        })
+        .to_string(),
+    )?;
+    let out = std::process::Command::new("sh")
+        .arg(crate::fixtures::repo().join("runner/thread-report.sh"))
+        .arg(&dir)
+        .arg("trial-test")
+        .output()?;
     ensure!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let seen = std::fs::read_to_string(h.root.join("omp-sessions"))?;
-    let mut seen: Vec<&str> = seen.lines().collect();
-    seen.sort_unstable();
-    assert_eq!(
-        seen,
-        [
-            "trial-test.r1w1 trial-test.r1w1",
-            "trial-test.r1w2 trial-test.r1w2"
-        ]
+    let report = String::from_utf8(out.stdout)?;
+    assert!(
+        report.contains("A\ttrial-test.r1v1\treview\t0.5\t10\t2"),
+        "{report}"
     );
-    let named = std::fs::read_to_string(h.root.join("ctx-sessions"))?;
-    ensure!(
-        named.contains("trial-test --json marker advance w1"),
-        "no marker advance: {named}"
-    );
-    ensure!(
-        named
-            .lines()
-            .all(|line| line.split(' ').next() == Some("trial-test")),
-        "a runner request carries a session's name: {named}"
-    );
-    Ok(())
-}
-
-/// The line about a worker its time limit stopped names that worker's own limit, 25 minutes, and
-/// not the 50 minutes of a windows-mode session.
-#[test]
-fn a_worker_stopped_at_its_time_limit_names_its_own_limit() -> Result<()> {
-    let h = Harness::new("thread-worker-time-limit")?;
-    h.put(
-        "pending",
-        &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
-    )?;
-    h.put("pending-answers", &json!([answer(&[], &[])]))?;
-    let omp = format!(
-        "{READ_SESSION_DIR}printf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{{\"type\":\"toolCall\",\"name\":\"bash\"}}]}}}}'\n"
-    );
-    let out = wait_for_run(&h, live_run(&h, &omp, "trial-test")?.spawn()?)?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let lines: Vec<&str> = stderr
-        .lines()
-        .filter(|line| line.contains("time limit"))
-        .collect();
-    assert_eq!(
-        lines,
-        ["run-cycle: the session stopped at its 25-minute time limit before it finished"],
-        "{stderr}"
-    );
-    Ok(())
-}
-
-/// A termination signal can arrive while no session runs: after a round's workers end, or after
-/// its cross-thread session ends. The run must record it there, start no further session and
-/// begin no further round.
-#[test]
-fn a_termination_between_sessions_starts_no_further_session_or_round() -> Result<()> {
-    let definitions = script_function("terminate_sessions")?;
-    for (after, wanted) in [
-        ("r1w1", vec!["start trial-test.r1w1"]),
-        ("r1x", vec!["start trial-test.r1w1", "start trial-test.r1x"]),
-    ] {
-        let h = Harness::new("thread-termination-between-sessions")?;
-        h.put(
-            "pending",
-            &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
-        )?;
-        h.put(
-            "pending-answers",
-            &json!([answer(&[("w2", None)], &[thread("B", 1, &["w2"])])]),
-        )?;
-        h.put("answers",&json!([{"notes":[{"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1","change":"settle"}]},{"written":["decisions/x.md"]}]))?;
-        std::fs::write(
-            h.root.join("after-session"),
-            format!("#!/bin/sh\ncase \"$1\" in *.{after}) ;; *) exit 0 ;; esac\n: > \"$TEST_ROOT/termed\"\nkill -TERM \"$RUNNER_PID\"\n"),
-        )?;
-        let out = h.run(&format!(
-            "{definitions}\nRUNNER_PID=$$; export RUNNER_PID\nrunning_sessions=\ntrap terminate_sessions TERM INT HUP\nrun_threads"
-        ))?;
-        let calls = h.calls();
-        let starts: Vec<_> = calls.lines().filter(|l| l.starts_with("start ")).collect();
-        assert!(h.root.join("termed").exists(), "{after}: {calls}");
-        assert_eq!(starts, wanted, "{after}: {calls}");
-        assert!(!calls.contains("pending"), "{after}: {calls}");
-        assert!(!out.status.success(), "{after}: {calls}");
-        if after == "r1w1" {
-            assert!(!calls.contains("marker advance"), "{calls}");
-        }
-    }
-    Ok(())
-}
-
-/// A termination signal that arrives while the runner reads a worker's context stops the run
-/// before the next context read, so it ends within the 30 seconds its supervisor allows instead of
-/// reading on for the rest of the round's 300-second context budget.
-#[test]
-fn a_termination_during_context_reads_stops_before_the_next_read_and_starts_no_session(
-) -> Result<()> {
-    let h = Harness::new("thread-termination-context")?;
-    h.put(
-        "pending",
-        &answer(
-            &[("w1", None)],
-            &[thread("A", 1, &["w1"]), thread("B", 1, &["w1"])],
-        ),
-    )?;
-    let definitions = script_function("terminate_sessions")?;
-    let out = h.run(&format!(
-        r#"{definitions}
-RUNNER_PID=$$; export RUNNER_PID
-running_sessions=
-trap terminate_sessions TERM INT HUP
-timeout() {{
-    [ "$1" != --foreground ] || shift
-    shift
-    if [ ! -f "$TEST_ROOT/termed" ]; then : > "$TEST_ROOT/termed"; kill -TERM "$RUNNER_PID"; fi
-    "$@"
-}}
-run_threads"#
-    ))?;
-    let calls = h.calls();
-    assert!(h.root.join("termed").exists(), "{calls}");
-    assert_eq!(
-        calls.lines().filter(|l| l.contains(" context ")).count(),
-        1,
-        "{calls}"
-    );
-    assert!(!calls.contains("start "), "{calls}");
-    assert!(!out.status.success(), "{calls}");
-    Ok(())
-}
-
-/// A termination signal can also arrive inside the cross-thread step before its session starts:
-/// during `ctx rules`, during the round sweep, whether it finds a problem or none, or after a
-/// first cross-thread session a model error ended and before its retry. No cross-thread session
-/// starts after it, and the round moves no marker.
-#[test]
-fn a_termination_before_a_cross_thread_session_starts_no_cross_thread_session() -> Result<()> {
-    let definitions = script_function("terminate_sessions")?;
-    let note = json!({"notes":[{"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1","change":"settle"}]});
-    for during in ["rules", "sweep", "clean sweep", "retry"] {
-        let h = Harness::new("thread-termination-before-cross")?;
-        h.put(
-            "pending",
-            &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
-        )?;
-        let answers = match during {
-            "rules" => json!([note, {"written":["decisions/x.md"]}]),
-            "sweep" | "clean sweep" => json!([{}, {"written":["decisions/x.md"]}]),
-            _ => json!([note, {"stop":"error"}, {"written":["decisions/x.md"]}]),
-        };
-        h.put("answers", &answers)?;
-        if during == "retry" {
-            std::fs::write(
-                h.root.join("after-session"),
-                "#!/bin/sh\ncase \"$1\" in *.r1x) ;; *) exit 0 ;; esac\n: > \"$TEST_ROOT/termed\"\nprintf 'TERM\\n' >> \"$TEST_ROOT/calls\"\nkill -TERM \"$RUNNER_PID\"\n",
-            )?;
-        }
-        // The step the signal arrives in, and whether the sweep finds a problem.
-        let at = during.trim_start_matches("clean ");
-        let finds = during == "sweep";
-        let body = format!(
-            r#"{definitions}
-RUNNER_PID=$$; export RUNNER_PID
-running_sessions=
-trap terminate_sessions TERM INT HUP
-term_once() {{
-    if [ "$1" = {at} ] && [ ! -f "$TEST_ROOT/termed" ]; then
-        : > "$TEST_ROOT/termed"; printf 'TERM\n' >> "$TEST_ROOT/calls"; kill -TERM "$RUNNER_PID"
-    fi
-}}
-ctx() {{
-    printf '%s\n' "$*" >> "$TEST_ROOT/calls"
-    [ "${{1-}}" != --json ] || shift
-    case "$*" in
-    *pending*) cat "$TEST_ROOT/pending" ;;
-    'rules '*) term_once rules; echo '{{"data":{{"cycle_log":null}}}}' ;;
-    sweep*)
-        term_once sweep
-        if [ {finds} = true ]; then echo '{{"data":{{"findings":["planted"]}}}}'; return 1; fi ;;
-    *'marker show'*) cat "$TEST_ROOT/marker" ;;
-    'marker advance '*) jq -n --arg w "$3" '{{data:{{marker:{{window:$w}}}}}}' > "$TEST_ROOT/marker" ;;
-    'record show '*) printf '%s\n' '{{"data":{{}}}}' ;;
-    *context*) printf '%s\n' '{{"data":{{"subjects":[],"items":[]}}}}' ;;
-    *) printf '%s\n' '{{"data":{{}}}}' ;;
-    esac
-}}
-run_threads"#
-        );
-        let out = h.run(&body)?;
-        let calls = h.calls();
-        let after: Vec<&str> = calls.lines().skip_while(|l| *l != "TERM").collect();
-        assert!(h.root.join("termed").exists(), "{during}: {calls}");
-        assert!(
-            !after.iter().any(|l| l.starts_with("start ")),
-            "{during}: a session started after SIGTERM: {after:?}\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            !after.iter().any(|l| l.contains("marker advance")),
-            "{during}: {after:?}"
-        );
-        assert!(!out.status.success(), "{during}: {calls}");
-    }
     Ok(())
 }

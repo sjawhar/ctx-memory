@@ -4010,46 +4010,37 @@ fn thread_report_accepts_a_real_zero_cost_without_treating_missing_cost_as_zero(
 #[test]
 fn thread_report_reads_large_runner_results_with_each_childs_end_time_and_complete_cost_only(
 ) -> Result<()> {
-    use super::thread_fixtures::Harness;
     for missing in [true, false] {
-        let h = Harness::new("thread-report-runner-results")?;
-        for (worker, threads, costs, ended) in [
-            (
-                "w1",
-                vec!["A"],
-                vec![Some(0.125), if missing { None } else { Some(0.375) }],
-                160,
-            ),
-            ("w2", vec!["B", "C"], vec![Some(0.25), Some(0.75)], 200),
+        let dir = scratch("thread-report-runner-results")?;
+        for (worker, threads, cost, ended) in [
+            ("w1", vec!["A"], if missing { None } else { Some(0.5) }, 160),
+            ("w2", vec!["B", "C"], Some(1.0), 200),
         ] {
             let session = format!("trial-A.r1{worker}");
-            std::fs::create_dir(h.root.join(&session))?;
-            h.put(&format!("{session}/.started"), &json!(true))?;
-            let touched = Command::new("touch")
-                .args(["-d", "@100"])
-                .arg(h.root.join(format!("{session}/.started")))
-                .status()?;
-            ensure!(touched.success(), "could not set fixture start time");
-            h.put(&format!("{session}.ended"), &json!(ended))?;
-            h.put("assignment",&json!({"threads":threads.iter().map(|key|json!({"thread_key":key})).collect::<Vec<_>>()}))?;
+            let result_path = dir.join(format!("{session}.result.json"));
             let proofs = (0..5000)
                 .map(|n| format!("echo:C0EXAMPLE01/{n:020}"))
                 .collect::<Vec<_>>();
-            h.put("result",&json!({"done":threads.iter().map(|key|json!({"thread":key,"dispositions":[{"record":"decisions/x.md","pointers":proofs}]})).collect::<Vec<_>>(),"notes":[]}))?;
-            assert!(std::fs::metadata(h.root.join("result"))?.len() > 128 * 1024);
-            let events=costs.into_iter().map(|cost|json!({"type":"message_end","message":{"role":"assistant","content":[],"usage":cost.map(|n|json!({"cost":{"total":n}}))}}).to_string()).collect::<Vec<_>>().join("\n");
+            let done = threads
+                .iter()
+                .map(|key| {
+                    json!({
+                        "thread": key,
+                        "dispositions": [{"record": "decisions/x.md", "pointers": proofs}]
+                    })
+                })
+                .collect::<Vec<_>>();
             std::fs::write(
-                h.root.join(format!("{session}.events.json")),
-                format!("{events}\n"),
+                &result_path,
+                serde_json::to_vec(&json!({
+                    "session": session, "kind": "worker", "threads": threads, "done": done,
+                    "started": 100, "ended": ended, "status": 0, "cost": cost, "turns": 2
+                }))?,
             )?;
-            let out=h.run(&format!("ctx_session={session}; write_session_result \"$TEST_ROOT/{session}\" worker 0 \"$(thread_session_fields \"$TEST_ROOT/assignment\" \"$(cat \"$TEST_ROOT/result\")\")\""))?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            assert!(std::fs::metadata(&result_path)?.len() > 128 * 1024);
         }
-        let out = report(&h.root)?;
+        let out = report(&dir)?;
+        remove_scratch(&dir)?;
         if missing {
             assert_eq!(out.status.code(), Some(1));
             assert!(String::from_utf8_lossy(&out.stderr).contains("no cost for thread A"));

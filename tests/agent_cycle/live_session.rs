@@ -1145,16 +1145,17 @@ fn record_steps_ended_as_expected(results: &[(String, bool, String)]) -> Result<
     Ok(())
 }
 
+/// The change evidence the runner reads from a capture (`accepted_changes`, which windows mode's
+/// `window_result_lines` counts as a session's writes): each `{path, changed}` of an accepted
+/// `ctx_record_put` or `ctx_record_rm`, sorted, each distinct entry once.
 fn read_record_changes(events: &str) -> Result<Value> {
     use std::io::Write;
-    let functions = [
-        crate::fixtures::script_function("accepted_changes_def")?,
-        crate::fixtures::script_function("record_changes")?,
-    ]
-    .join("\n");
+    let functions = crate::fixtures::script_function("accepted_changes_def")?;
     let mut child = Command::new("sh")
         .args(["-eu", "-c"])
-        .arg(format!("{functions}\nrecord_changes /dev/stdin"))
+        .arg(format!(
+            "{functions}\njq -Rnc \"$(accepted_changes_def)\"'[inputs | fromjson? | objects | accepted_changes] | unique | sort_by(.path, .changed)' /dev/stdin"
+        ))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -1185,10 +1186,10 @@ fn record_change_evidence_reaches_the_runner(events: &str) -> Result<()> {
     Ok(())
 }
 
-/// A guarded removal also puts the pages that unlink its record. Those writes must reach the
-/// same review and citation checks as ordinary puts; failed calls count no change.
+/// A guarded removal also puts the pages that unlink its record. Those writes are change
+/// evidence as ordinary puts are; failed calls give none.
 #[test]
-fn a_removals_puts_reach_the_record_change_reducer() -> Result<()> {
+fn a_removals_puts_reach_the_change_evidence() -> Result<()> {
     let events = [
         json!({
             "type": "tool_execution_end", "toolName": "ctx_record_rm", "isError": false,
