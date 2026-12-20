@@ -136,9 +136,10 @@ fn compare_outputs(expected: &Path, observed: &Path) -> Result<()> {
 /// `captured/` is still what main's runner leaves: capture.sh, run again into a scratch directory,
 /// writes the files of `captured/` with the same bytes, `tree` among them. The test above shows
 /// that this runner leaves `captured/`, and this one that `captured/` is still main's, so a change
-/// to both fails here. capture.sh takes main's runner from git, so in a clone without the commit it
-/// names, such as a shallow one, this test says so and passes. Its control changes one byte of each
-/// file of a copy of `captured/` in turn, and the comparison must fail on that file.
+/// to both fails here. capture.sh takes main's runner from git. In a clone without the commit it
+/// names, such as a shallow one, this test says so and passes, unless `CI` is `true`: CI fetches
+/// that commit, so there a clone without it fails. Its control changes one byte of each file of a
+/// copy of `captured/` in turn, and the comparison must fail on that file.
 #[test]
 fn captured_is_what_mains_runner_leaves() -> Result<()> {
     let fixture = repo().join("tests/fixtures/release-baseline");
@@ -151,14 +152,21 @@ fn captured_is_what_mains_runner_leaves() -> Result<()> {
         .output()
         .context("running git cat-file")?;
     if !probe.status.success() {
+        let absent = format!(
+            "commit {commit}, whose runner capture.sh runs, is not in this clone ({}; git cat-file \
+             -e: {})",
+            probe.status,
+            String::from_utf8_lossy(&probe.stderr).trim()
+        );
+        ensure!(
+            std::env::var_os("CI").is_none_or(|ci| ci != "true"),
+            "CI is true and {absent}, so captured/ is not checked against main's runner"
+        );
         // The process's own standard error, which the test harness does not capture, so that a
         // run that skips says so in its log.
         writeln!(
             std::io::stderr(),
-            "captured_is_what_mains_runner_leaves skipped: commit {commit}, whose runner \
-             capture.sh runs, is not in this clone ({}; git cat-file -e: {})",
-            probe.status,
-            String::from_utf8_lossy(&probe.stderr).trim()
+            "captured_is_what_mains_runner_leaves skipped: {absent}"
         )?;
         return Ok(());
     }

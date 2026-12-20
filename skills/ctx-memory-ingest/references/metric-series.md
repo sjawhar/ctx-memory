@@ -9,7 +9,8 @@ For each older `as_of` of the same `name`, set `status: superseded` and
 to `quotes`. Keep the older value and its citations. Only the newest value is `current`.
 
 Write the newer value's quote and at most one sentence that says what it says, with no link
-between sources, in the body.
+between sources, in the body. Do not add a link between sources, a cause, a purpose, a
+remaining gap or a next step that no cited source states.
 
 A later correction of a value for the same date, or of what that value measures, also
 supersedes the old record in this way.

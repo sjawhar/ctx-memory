@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
 use super::support::fake_http::{self, Response};
-use super::{extract_lines, World};
+use super::{covered, extract_lines, World};
 
 /// Words the stand-in server puts in each of its error answers, which no held line may carry.
 const SERVER_WORDS: &str = "the record says the launch moves to the secret date";
@@ -88,7 +88,8 @@ fn stand_in(rules: Value) -> Result<String> {
 /// the command's exit, a success that is not JSON, no answer within the client's timeout, a
 /// gateway's answer past the resend budget, an error answered in text, which is read by its
 /// status, not as malformed, and a command answer of another shape, which is malformed. The run
-/// goes on to every key, and no held line carries the server's words. Controls: a build that
+/// goes on to every key, each held thread ends with an `extract_end` line whose
+/// `covered_through` is null, and no held line carries the server's words. Controls: a build that
 /// names no cause prints the bare "the server built no unit for it"; one that reads every
 /// answer that is not JSON as malformed prints `malformed (413)`; one that decodes a command's
 /// answer with no cause prints `unknown`.
@@ -119,6 +120,7 @@ fn a_held_line_names_the_cause_the_server_failed_the_thread_with() -> Result<()>
             format!("ctx extract: {key} held: the server built no unit for it: {cause}"),
             "{output:?}"
         );
+        assert_eq!(covered(&output, key)?, Value::Null, "{output:?}");
     }
     assert!(!output.stdout.contains(SERVER_WORDS), "{output:?}");
     Ok(())
@@ -126,8 +128,9 @@ fn a_held_line_names_the_cause_the_server_failed_the_thread_with() -> Result<()>
 
 /// Settings that hold every thread of the run are read once, from the rules answer: an
 /// `extract.toml` that does not parse, and one that is not the settings' shape, each hold every
-/// key with its reason before any unit is read. Control: a build that reads a unit first holds
-/// them with "the server built no unit for it" instead.
+/// key with its reason, and its `extract_end` line with `covered_through` null, before any unit
+/// is read. Control: a build that reads a unit first holds them with "the server built no unit
+/// for it" instead.
 #[test]
 fn settings_that_hold_the_run_hold_every_thread_before_any_unit_is_read() -> Result<()> {
     let world = World::new("extract-run-settings")?;
@@ -156,6 +159,7 @@ fn settings_that_hold_the_run_hold_every_thread_before_any_unit_is_read() -> Res
                     .contains(&format!("ctx extract: {key} held: {held}").as_str()),
                 "{output:?}"
             );
+            assert_eq!(covered(&output, key)?, Value::Null, "{output:?}");
         }
     }
     Ok(())

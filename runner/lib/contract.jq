@@ -60,8 +60,11 @@ def unwrapped_lines($nonce):
 # The shape of a window id, which names the window's ledger file `<window id>.jsonl`.
 def window_id: type == "string" and test("^[0-9A-Za-z-]{1,64}$");
 
-# The shape of a thread key that thread mode passes to `ctx extract`, one argument a key.
-def thread_key: type == "string" and test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$");
+# The shape of a thread key that thread mode passes to `ctx extract`, one argument a key, and the
+# one `ctx extract` takes: a scheme of a lowercase letter, then lowercase letters, digits, `+`,
+# `.` or `-`; `:`; then 1 to 2,000 characters, none of them white space or a control character.
+# `\A` and `\z` anchor it to the whole string: jq's `$` also matches before a trailing newline.
+def thread_key: type == "string" and test("\\A[a-z][a-z0-9+.-]*:[^[:space:]\\p{Cc}]{1,2000}\\z");
 
 # What identifies a note of the earlier thread mode: its origin thread, the record it changes,
 # the pointer that proves the change, and the assigned new pointer it completes, null for a note

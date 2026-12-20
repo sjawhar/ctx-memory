@@ -1,7 +1,9 @@
 //! The lines `ctx extract` prints for the job log: one `message_end` line for each model call,
 //! in the shape the runner's session summary writes (`runner/lib/sessions.sh`, `turn_line`), so
 //! the cost metric, the refusal alert and the trial's readers take them as they take a
-//! session's; and a cost-0 line for a thread that makes no call.
+//! session's; a cost-0 line for a thread that makes no call; and one `extract_end` line when a
+//! thread ends, which carries the window its ledger entry covers and which those readers pass
+//! over, since its type is another and it has no cost.
 
 use std::path::Path;
 
@@ -147,8 +149,7 @@ pub struct Turn<'a> {
     pub duration_ms: u128,
 }
 
-/// The `message_end` line of `turn`, as JSON, with `covered_through` null: the caller sets the
-/// window on a thread's last line.
+/// The `message_end` line of `turn`, as JSON.
 #[must_use]
 pub fn message_end(turn: &Turn<'_>) -> Value {
     let mut message = Map::new();
@@ -189,9 +190,20 @@ pub fn message_end(turn: &Turn<'_>) -> Value {
         "usage": turn.usage.json(),
         "message": Value::Object(message),
         "tool_calls": turn.tool_calls,
-        "duration_ms": turn.duration_ms,
-        "covered_through": Value::Null
+        "duration_ms": turn.duration_ms
     })
+}
+
+/// The `extract_end` line that ends thread `thread`'s lines, its fields in this order:
+/// `{"type":"extract_end","thread":<key>,"covered_through":<window|null>}`, the window its
+/// ledger entry covers once it ended, or null when it has none.
+#[must_use]
+pub fn extract_end(thread: &str, covered_through: Option<&str>) -> String {
+    format!(
+        r#"{{"type":"extract_end","thread":{},"covered_through":{}}}"#,
+        quoted(thread),
+        json!(covered_through)
+    )
 }
 
 /// `text` as a JSON string: how a log line names a string the model may have chosen, so no text

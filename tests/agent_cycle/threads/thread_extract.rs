@@ -41,25 +41,94 @@ fn a_held_thread_holds_its_window_until_release() -> Result<()> {
 }
 
 /// A held thread's human lines carry text the model chose, such as the pointer of a refused
-/// answer, which can end the way a summary line names its window. The runner takes coverage only
-/// from the thread's last `message_end` line, whose `covered_through` is null for a held thread,
-/// so the window waits and the runner reads the thread's entry instead.
+/// answer, which can end the way a summary line names its window (`held-crafted`), or be itself a
+/// JSON object printed on a line of its own (`held-json`): a `message_end` line naming the thread's
+/// window, a second `extract_end` line of the thread naming it, or another thread's `extract_end`
+/// line naming it. The runner takes coverage only from the thread's one `extract_end` line, whose
+/// `covered_through` is null for a held thread, so the window waits and the runner reads the
+/// thread's entry instead, once.
 #[test]
 fn a_held_line_that_ends_in_a_window_moves_no_marker() -> Result<()> {
-    let h = Harness::new(
-        "extract-crafted-pointer",
-        &[A],
-        &json!({(A): "held-crafted"}),
-    )?;
-    let out = h.run("run_threads")?;
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    assert_eq!(h.lines("moves"), Vec::<String>::new(), "{out:?}");
-    assert_eq!(h.lines("unit-reads"), vec![A], "{out:?}");
+    let pointers = [
+        ("held-crafted", None),
+        (
+            "held-json",
+            Some(
+                json!({"type": "message_end", "session": "runner-test.t1", "thread": A,
+                "message": {"stopReason": "toolUse"}, "cost": 0, "covered_through": W1}),
+            ),
+        ),
+        (
+            "held-json",
+            Some(json!({"type": "extract_end", "thread": A, "covered_through": W1})),
+        ),
+        (
+            "held-json",
+            Some(json!({"type": "extract_end", "thread": B, "covered_through": W1})),
+        ),
+    ];
+    for (outcome, pointer) in pointers {
+        let what = format!("{outcome} {pointer:?}");
+        let h = Harness::new("extract-crafted-pointer", &[A], &json!({(A): outcome}))?;
+        if let Some(pointer) = &pointer {
+            h.refused_pointer(pointer)?;
+        }
+        let out = h.run("run_threads")?;
+        assert_eq!(out.status.code(), Some(1), "{what}: {out:?}");
+        assert_eq!(h.lines("moves"), Vec::<String>::new(), "{what}: {out:?}");
+        assert_eq!(h.lines("unit-reads"), vec![A], "{what}: {out:?}");
+    }
     Ok(())
 }
 
-/// A thread held before any model call prints no `message_end` line, only its human lines. The
-/// runner then reads the thread's entry, once, and the window waits.
+/// A key holding quotes, a backslash, and jq, shell and regex metacharacters is matched only as a
+/// whole string. Its own `extract_end` line names its window, which passes with no read. Another
+/// thread's `extract_end` line naming the window gives that key nothing, whether it comes after
+/// the key's own line (a held thread's refused pointer, `held-json`) or with no line of the key's
+/// own (an earlier thread's line of a call stopped before the key's thread ended, `killed`), and
+/// whether the key matches the other key as a pattern (`echo:A"x`), begins it (`<key>/1`), or
+/// would match every key if it were pasted into the runner's jq program (`echo:A"or(true)or"`,
+/// which would read `.thread == "echo:A" or (true) or ""`). Each such thread's entry is read
+/// once, and its window waits.
+#[test]
+fn a_key_with_quotes_and_pattern_characters_is_matched_whole() -> Result<()> {
+    let pattern = r#"echo:A"\.*[$(x)]"#;
+    let pasted = r#"echo:A"or(true)or""#;
+    for (key, others) in [
+        (
+            pattern,
+            vec![r#"echo:A"x"#.to_owned(), format!("{pattern}/1")],
+        ),
+        (pasted, vec![B.to_owned()]),
+    ] {
+        let h = Harness::new("extract-crafted-key", &[key], &json!({}))?;
+        let out = h.succeeded("run_threads")?;
+        assert_eq!(h.lines("unit-reads"), Vec::<String>::new(), "{key}: {out}");
+        assert_eq!(
+            h.lines("moves"),
+            vec![format!("advance {W1}")],
+            "{key}: {out}"
+        );
+        for other in others {
+            let line = json!({"type": "extract_end", "thread": other, "covered_through": W1});
+            for outcome in ["held-json", "killed"] {
+                let what = format!("{key}, {other}, {outcome}");
+                let h = Harness::new("extract-crafted-key", &[key], &json!({(key): outcome}))?;
+                h.refused_pointer(&line)?;
+                h.foreign_line(&line)?;
+                let out = h.run("run_threads")?;
+                assert_eq!(out.status.code(), Some(1), "{what}: {out:?}");
+                assert_eq!(h.lines("moves"), Vec::<String>::new(), "{what}: {out:?}");
+                assert_eq!(h.lines("unit-reads"), vec![key], "{what}: {out:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A thread held before any model call prints no `message_end` line, only its `extract_end` line,
+/// whose `covered_through` is null, and its human lines. The runner then reads the thread's entry,
+/// once, and the window waits.
 #[test]
 fn a_thread_held_before_any_call_is_read_once_and_waits() -> Result<()> {
     let h = Harness::new("extract-held-early", &[A], &json!({(A): "held-early"}))?;
@@ -67,6 +136,47 @@ fn a_thread_held_before_any_call_is_read_once_and_waits() -> Result<()> {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(h.lines("moves"), Vec::<String>::new(), "{out:?}");
     assert_eq!(h.lines("unit-reads"), vec![A], "{out:?}");
+    Ok(())
+}
+
+/// An extract stopped after its model call and before its change is answered has printed its
+/// call's `message_end` line, which the runner passes on to the job log, and no `extract_end`
+/// line. The runner then reads the thread's entry, once; the thread has none, so its window waits.
+#[test]
+fn a_thread_stopped_before_its_end_line_is_read_once_and_waits() -> Result<()> {
+    let h = Harness::new("extract-killed", &[A], &json!({(A): "killed"}))?;
+    let out = h.run("run_threads")?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(h.lines("moves"), Vec::<String>::new(), "{out:?}");
+    assert_eq!(h.lines("unit-reads"), vec![A], "{out:?}");
+    let cost_lines: Vec<serde_json::Value> = String::from_utf8(out.stdout)?
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|line: &serde_json::Value| line["type"] == "message_end")
+        .collect();
+    assert_eq!(
+        cost_lines,
+        vec![
+            json!({"type": "message_end", "session": "runner-test.t1", "thread": A,
+            "message": {"stopReason": "toolUse"}, "cost": 0})
+        ]
+    );
+    Ok(())
+}
+
+/// An `extract_end` line whose `covered_through` does not have the shape of a window id, such as
+/// the path `../x`, gives no coverage: the runner reads the thread's entry, once, and the entry's
+/// window passes. Control, in the same test: a written thread's `extract_end` line names its
+/// window, which the runner takes with no read.
+#[test]
+fn an_end_line_whose_coverage_is_no_window_is_read_from_the_ledger() -> Result<()> {
+    for (outcome, reads) in [("path-shaped", vec![A]), ("written", vec![])] {
+        let h = Harness::new("extract-path-shaped", &[A], &json!({(A): outcome}))?;
+        let out = h.run("run_threads")?;
+        assert!(out.status.success(), "{outcome}: {out:?}");
+        assert_eq!(h.lines("unit-reads"), reads, "{outcome}: {out:?}");
+        assert_eq!(h.lines("moves"), vec![format!("advance {W1}")], "{outcome}");
+    }
     Ok(())
 }
 
@@ -167,13 +277,14 @@ fn a_thread_covered_through_an_earlier_window_holds_its_later_window() -> Result
     Ok(())
 }
 
-/// A thread whose last `message_end` line names no window is read from the server, and a read that
-/// fails covers nothing, whatever it printed, so the thread's window waits and the runner says
-/// why. That line names no window when the extract wrote its entry but named its window only in
-/// the human summary line (`uncovered`), which the runner does not read, and when the extract
-/// failed; the failed one's entry is an earlier cycle's. Controls, in the same test: each read
-/// succeeding lets the window pass, and a thread whose unit covers no window, so its extract
-/// writes no entry, holds the window with a read that succeeded.
+/// A thread whose `extract_end` line names no window, or that printed none, is read from the
+/// server, and a read that fails covers nothing, whatever it printed, so the thread's window waits
+/// and the runner says why. That line names no window when the extract wrote its entry but named
+/// its window only in the human summary line (`uncovered`), which the runner does not read; there
+/// is no such line when the extract failed or was stopped before its change was answered
+/// (`killed`). The failed and the stopped one's entry is an earlier cycle's. Controls, in the same
+/// test: each read succeeding lets the window pass, and a thread whose unit covers no window, so
+/// its extract writes no entry, holds the window with a read that succeeded.
 #[test]
 fn a_thread_whose_ledger_read_fails_holds_its_window() -> Result<()> {
     let waits = "run-cycle: could not read the ledger for echo:B; its windows wait";
@@ -182,6 +293,8 @@ fn a_thread_whose_ledger_read_fails_holds_its_window() -> Result<()> {
         ("uncovered", false, vec![format!("advance {W1}")]),
         ("failed", true, vec![]),
         ("failed", false, vec![format!("advance {W1}")]),
+        ("killed", true, vec![]),
+        ("killed", false, vec![format!("advance {W1}")]),
         ("none", false, vec![]),
     ] {
         let what = format!("{outcome}, read fails: {read_fails}");
@@ -191,7 +304,7 @@ fn a_thread_whose_ledger_read_fails_holds_its_window() -> Result<()> {
         } else {
             std::fs::write(h.root.join("outcomes"), json!({(B): outcome}).to_string())?;
         }
-        if outcome == "failed" {
+        if outcome == "failed" || outcome == "killed" {
             h.entry(B, W1)?;
         }
         if read_fails {
@@ -488,8 +601,9 @@ fn an_oldest_held_thread_is_not_starved_by_newer_keys() -> Result<()> {
 }
 
 /// A worker slot is refilled as soon as it frees: with four workers, the fifth extract starts
-/// while three of the first four still run. Each of those three waits for the fifth to start, and
-/// notes itself starved if it does not within 5 s, as a pool that waits for a whole batch does.
+/// while three of the first four still run. Each of those three waits for the fifth to start, so
+/// the fifth starts before any of them ends. A pool that waits for a whole batch never starts the
+/// fifth while they wait: each gives up after 100 s and ends first.
 #[test]
 fn a_fifth_extract_starts_while_three_of_the_first_four_run() -> Result<()> {
     let keys = ["echo:E1", "echo:E2", "echo:E3", "echo:E4", "echo:E5"];
@@ -500,7 +614,20 @@ fn a_fifth_extract_starts_while_three_of_the_first_four_run() -> Result<()> {
         &json!({"echo:E2": wait, "echo:E3": wait, "echo:E4": wait}),
     )?;
     h.succeeded("run_threads")?;
-    assert_eq!(h.lines("starved"), Vec::<String>::new());
+    let events = h.lines("events");
+    let at = |event: String| {
+        events
+            .iter()
+            .position(|line| *line == event)
+            .with_context(|| format!("no `{event}` among {events:?}"))
+    };
+    let fifth = at("start echo:E5".to_owned())?;
+    for key in ["echo:E2", "echo:E3", "echo:E4"] {
+        ensure!(
+            fifth < at(format!("end {key}"))?,
+            "{key} ended before echo:E5 started: {events:?}"
+        );
+    }
     let mut calls = h.lines("calls");
     calls.sort();
     assert_eq!(calls, keys);
@@ -508,21 +635,25 @@ fn a_fifth_extract_starts_while_three_of_the_first_four_run() -> Result<()> {
     Ok(())
 }
 
-/// A page of 12 threads whose every unit read takes 3 s finishes within a 60 s job, which leaves
-/// 30 s for `ctx` calls: the runner reads no unit of its own, since each `ctx extract` names the
-/// window its entry covers, so the four workers' extracts are all the page costs. A runner that
-/// read every thread's unit before and after the extracts, one at a time, spends 72 s on reads
-/// alone and never moves the marker.
+/// A page of 12 threads whose every unit read and extract takes 3 s extracts every thread and
+/// moves the marker within the job, with no unit read of the runner's own: each `ctx extract`
+/// names the window its entry covers on its `extract_end` line, so the four workers' extracts are
+/// all the page costs. The test counts reads rather than time: a runner that read every thread's
+/// unit before and after the extracts, one at a time, makes 24 reads, 72 s of them, however loaded
+/// the machine is. The job's timeout, 400 s, which bounds each `ctx` call through the runner's
+/// `job_ctx`, is one only a hang reaches.
 #[test]
 fn a_page_of_slow_units_finishes_within_the_job() -> Result<()> {
     let keys: Vec<String> = (1..=12).map(|n| format!("echo:T{n:02}")).collect();
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let h = Harness::new("extract-budget", &keys, &json!({}))?;
-    let out = h.run_timed(60, "UNIT_SECONDS=3; export UNIT_SECONDS; run_threads")?;
+    let out = h.run_timed(400, "UNIT_SECONDS=3; export UNIT_SECONDS; run_threads")?;
     assert!(out.status.success(), "{out:?}");
+    assert_eq!(h.lines("unit-reads"), Vec::<String>::new(), "{out:?}");
+    let mut calls = h.lines("calls");
+    calls.sort();
+    assert_eq!(calls, keys, "{out:?}");
     assert_eq!(h.lines("moves"), vec![format!("advance {W1}")], "{out:?}");
-    assert_eq!(h.lines("unit-reads"), Vec::<String>::new());
-    assert_eq!(h.lines("calls").len(), 12);
     Ok(())
 }
 
@@ -544,35 +675,37 @@ fn a_key_with_a_pattern_character_is_one_key() -> Result<()> {
     Ok(())
 }
 
-/// A key that is not a thread key holds only its own windows: the runner names it and goes on
-/// with the page, so an earlier window of a good thread still passes. Two shapes are refused: no
-/// scheme at all, and a scheme followed by a space.
+/// A key that is not a thread key holds only its own windows: the runner names it, as a JSON
+/// string, and goes on with the page, so an earlier window of a good thread still passes. The
+/// shapes refused: no scheme at all, a scheme followed by a space, a control character (ESC), and
+/// a trailing newline, which would otherwise reach the worker pool as the key without it.
 #[test]
 fn a_key_of_the_wrong_shape_holds_only_its_windows() -> Result<()> {
     let later = "20261030T121500Z-0000";
     for (label, bad) in [
         ("extract-bad-key", "not a key"),
         ("extract-bad-key-space", "echo:two words"),
+        ("extract-bad-key-escape", "echo:B\u{1b}[2J"),
+        ("extract-bad-key-newline", "echo:B\n"),
     ] {
         let h = Harness::new(label, &[A], &json!({}))?;
         h.page(&[(A, W1), (bad, later)])?;
         let out = h.run("run_threads")?;
-        assert_eq!(out.status.code(), Some(1), "{bad}: {out:?}");
-        assert_eq!(h.lines("calls"), vec![A], "{bad}");
-        assert_eq!(h.lines("moves"), vec![format!("advance {W1}")], "{bad}");
+        assert_eq!(out.status.code(), Some(1), "{bad:?}: {out:?}");
+        assert_eq!(h.lines("calls"), vec![A], "{bad:?}");
+        assert_eq!(h.lines("moves"), vec![format!("advance {W1}")], "{bad:?}");
         let stderr = String::from_utf8(out.stderr)?;
-        assert!(
-            stderr.contains(&format!(
-                "run-cycle: thread key \"{bad}\" is not a thread key; its windows wait"
-            )),
-            "{bad}: {stderr}"
+        let named = format!(
+            "run-cycle: thread key {} is not a thread key; its windows wait",
+            serde_json::to_string(bad)?
         );
+        assert!(stderr.contains(&named), "{bad:?}: {stderr}");
     }
     Ok(())
 }
 
-/// The runner reads a thread's entry only when its last `message_end` line names no window, and
-/// then only that thread's: a written thread costs no read.
+/// The runner reads a thread's entry only when its `extract_end` line names no window, and then
+/// only that thread's: a written thread costs no read.
 #[test]
 fn only_a_thread_whose_extract_names_no_window_is_read() -> Result<()> {
     let h = Harness::new("extract-read-once", &[A, B], &json!({(B): "uncovered"}))?;

@@ -604,7 +604,7 @@ fn every_runner_jq_program_and_module_compiles_under_this_jq() -> Result<()> {
     Ok(())
 }
 
-/// The jq command of `extract_thread` (`threads.sh`) that reads `covered_through`: the program
+/// The jq command of `extract_thread` (`threads.sh`) that reads `extract_end` lines: the program
 /// that takes a thread's coverage from the lines of its `ctx extract`, as the runner library under
 /// test holds it (this checkout's, or the one `CTX_TEST_THREAD_RUNNER_LIB` names).
 fn coverage_program() -> Result<Invocation> {
@@ -617,11 +617,11 @@ fn coverage_program() -> Result<Invocation> {
         .context("extract_thread has no end")?;
     let mut found: Vec<Invocation> = invocations("threads.sh extract_thread", body)?
         .into_iter()
-        .filter(|invocation| invocation.program.contains("covered_through"))
+        .filter(|invocation| invocation.program.contains("extract_end"))
         .collect();
     ensure!(
         found.len() == 1,
-        "extract_thread holds {} jq commands that read covered_through: {found:?}",
+        "extract_thread holds {} jq commands that read extract_end lines: {found:?}",
         found.len()
     );
     Ok(found.remove(0))
@@ -658,38 +658,64 @@ fn coverage(program: &Invocation, key: &str, lines: &[String]) -> Result<String>
         .to_owned())
 }
 
-/// A `message_end` line of thread `thread` whose `covered_through` is `covered`.
-fn message_end(thread: &str, covered: &Value) -> String {
+/// A `message_end` line of thread `thread`, as `ctx extract` prints it, with no coverage.
+fn message_end(thread: &str) -> String {
     json!({"type": "message_end", "session": "runner-test.t1", "thread": thread,
-        "message": {"stopReason": "toolUse"}, "cost": 0, "covered_through": covered})
+        "message": {"stopReason": "toolUse"}, "cost": 0})
     .to_string()
 }
 
+/// The `extract_end` line of thread `thread` whose `covered_through` is `covered`.
+fn extract_end(thread: &str, covered: &Value) -> String {
+    json!({"type": "extract_end", "thread": thread, "covered_through": covered}).to_string()
+}
+
 /// The coverage program takes a thread's window only from the `covered_through` of the thread's
-/// last `message_end` line, and only a window-shaped string: a written thread's and a released
-/// thread's skip give their window; null, a field an older `ctx` left out, an earlier line's
-/// window, a string that is no window, and another thread's line give none. A held thread whose
-/// human `held:` line ends the way a summary line names a window, as a refused pointer the model
-/// chose can, gives none.
+/// one `extract_end` line, and only a string with the shape of a window id: a written thread's
+/// and a released thread's skip give their window; null, no `extract_end` line, a field left out,
+/// another thread's line, two lines of the thread, and a value that is no window (a path such as
+/// `../x`, a string `contract.jq`'s looser `window_id` takes, a number, an object) give none. A
+/// `message_end` line gives none, even one that names a window. A held thread's refused pointer
+/// gives none, whether it ends the way a summary line names a window or is itself a `message_end`
+/// or an `extract_end` line naming one, printed on a line of its own. A key holding quotes, a
+/// backslash, and jq, shell and regex metacharacters is matched only as a whole string: its own
+/// line gives its window, and another thread's line whose key it matches as a pattern, begins, or
+/// would match if it were pasted into the program gives none.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table lists every line the coverage program must take or refuse"
+)]
 #[test]
-fn the_coverage_program_takes_only_the_last_message_end_line_of_its_thread() -> Result<()> {
+fn the_coverage_program_takes_only_the_extract_end_line_of_its_thread() -> Result<()> {
     let program = coverage_program()?;
     let key = "echo:A";
     let summary = |outcome: &str, covered: &str| {
         format!("ctx extract: {key} {outcome} calls 2 cost 0.200000 seconds 3.0 puts 1 extractor x covered_through {covered}")
     };
+    let held = format!("ctx extract: {key} held: the answer was refused twice: pointer");
     let null = Value::Null;
     let window = json!(W1);
-    let cases: [(&str, Vec<String>, &str); 8] = [
+    let crafted = json!({"type": "message_end", "session": "runner-test.t2", "thread": key,
+        "message": {"stopReason": "toolUse"}, "cost": 0, "covered_through": W1})
+    .to_string();
+    let mut cases: Vec<(&str, &str, Vec<String>, &str)> = vec![
         (
             "written",
-            vec![message_end(key, &null), message_end(key, &window), summary("written", W1)],
+            key,
+            vec![
+                message_end(key),
+                message_end(key),
+                extract_end(key, &window),
+                summary("written", W1),
+            ],
             W1,
         ),
         (
             "a released thread's skip",
+            key,
             vec![
-                message_end(key, &window),
+                message_end(key),
+                extract_end(key, &window),
                 format!("ctx extract: {key} skipped: released covered_through {W1}"),
                 summary("skipped", W1),
             ],
@@ -697,52 +723,159 @@ fn the_coverage_program_takes_only_the_last_message_end_line_of_its_thread() -> 
         ),
         (
             "null",
+            key,
             vec![
-                message_end(key, &null),
+                message_end(key),
+                extract_end(key, &null),
                 format!("ctx extract: {key} skipped: the unit covers no window"),
                 summary("skipped", "none"),
             ],
             "",
         ),
         (
+            "no extract_end line",
+            key,
+            vec![message_end(key), message_end(key)],
+            "",
+        ),
+        (
             "a held thread's crafted pointer",
+            key,
             vec![
-                message_end(key, &null),
-                message_end(key, &null),
-                format!("ctx extract: {key} held: the answer was refused twice: pointer x extractor v covered_through 99991231T235959Z-ffff"),
+                message_end(key),
+                message_end(key),
+                extract_end(key, &null),
+                format!("{held} x extractor v covered_through 99991231T235959Z-ffff"),
                 summary("held", "none"),
             ],
             "",
         ),
         (
-            "another thread's line",
+            "a held thread's pointer that is a message_end line naming a window",
+            key,
             vec![
-                message_end(key, &null),
-                message_end("echo:B", &window),
+                message_end(key),
+                extract_end(key, &null),
+                held.clone(),
+                crafted.clone(),
+                summary("held", "none"),
+            ],
+            "",
+        ),
+        (
+            "a held thread's pointer that is a second extract_end line of its thread",
+            key,
+            vec![
+                message_end(key),
+                extract_end(key, &null),
+                held.clone(),
+                extract_end(key, &window),
+                summary("held", "none"),
+            ],
+            "",
+        ),
+        (
+            "a held thread's pointer that is another thread's extract_end line",
+            key,
+            vec![
+                message_end(key),
+                extract_end(key, &null),
+                held.clone(),
+                extract_end("echo:B", &window),
+                summary("held", "none"),
+            ],
+            "",
+        ),
+        (
+            "a message_end line naming a window, with no extract_end line",
+            key,
+            vec![message_end(key), crafted],
+            "",
+        ),
+        (
+            "another thread's line",
+            key,
+            vec![
+                message_end(key),
+                extract_end("echo:B", &window),
                 format!("ctx extract: echo:B written calls 1 cost 0.100000 seconds 1.0 puts 1 extractor x covered_through {W1}"),
             ],
             "",
         ),
         (
-            "an earlier line's window",
-            vec![message_end(key, &window), message_end(key, &null)],
+            "a path",
+            key,
+            vec![message_end(key), extract_end(key, &json!("../x"))],
             "",
         ),
         (
-            "no window",
-            vec![message_end(key, &json!("99991231T235959Z-ffff extractor"))],
+            "a string contract.jq's window_id takes",
+            key,
+            vec![message_end(key), extract_end(key, &json!("zzzz"))],
+            "",
+        ),
+        (
+            "a string that holds a window",
+            key,
+            vec![extract_end(key, &json!(format!("{W1} extractor")))],
+            "",
+        ),
+        (
+            "a number",
+            key,
+            vec![extract_end(key, &json!(20_261_030))],
+            "",
+        ),
+        (
+            "an object",
+            key,
+            vec![extract_end(key, &json!({"window": W1}))],
             "",
         ),
         (
             "a field left out",
-            vec![json!({"type": "message_end", "session": "runner-test.t1", "thread": key,
-                "message": {"stopReason": "toolUse"}, "cost": 0})
-            .to_string()],
+            key,
+            vec![json!({"type": "extract_end", "thread": key}).to_string()],
             "",
         ),
     ];
+    let pattern = r#"echo:A"\.*[$(x)]"#;
+    let prefixed = format!("{pattern}/1");
+    let pasted = r#"echo:A"or(true)or""#;
+    cases.extend([
+        (
+            "a key with quotes and pattern characters, its own line",
+            pattern,
+            vec![message_end(pattern), extract_end(pattern, &window)],
+            W1,
+        ),
+        (
+            "a key with pattern characters, another thread's line it matches",
+            pattern,
+            vec![extract_end(r#"echo:A"x"#, &window)],
+            "",
+        ),
+        (
+            "a key, another thread's line whose key it begins",
+            pattern,
+            vec![extract_end(&prefixed, &window)],
+            "",
+        ),
+        (
+            "a key that would match every thread if pasted into the program",
+            pasted,
+            vec![extract_end("echo:B", &window)],
+            "",
+        ),
+        (
+            "a key that would match every thread if pasted into the program, its own line",
+            pasted,
+            vec![extract_end("echo:B", &null), extract_end(pasted, &window)],
+            W1,
+        ),
+    ]);
     let mut wrong = Vec::new();
-    for (case, lines, want) in &cases {
+    for (case, key, lines, want) in &cases {
         let got = coverage(&program, key, lines)?;
         if got != *want {
             wrong.push(format!("{case}: took {got:?}, not {want:?}"));
@@ -753,6 +886,78 @@ fn the_coverage_program_takes_only_the_last_message_end_line_of_its_thread() -> 
         "under {}, the coverage program at {}:\n{}",
         jq_version()?,
         program.at,
+        wrong.join("\n")
+    );
+    Ok(())
+}
+
+/// `contract.jq`'s `thread_key`, as the runner library under test holds it, takes the keys
+/// `ctx extract` takes (`thread_key_shaped` in `src/extract.rs`): a scheme of a lowercase letter,
+/// then lowercase letters, digits, `+`, `.` or `-`; `:`; then 1 to 2,000 characters, none of them
+/// white space or a control character. So it refuses a control character (ESC, DEL, the C1
+/// control U+009B), Unicode white space, and a trailing newline, which jq's `$` would let
+/// through; it takes 2,000 characters after the `:` but not 2,001, and takes a format character
+/// such as U+200B, which is neither white space nor a control character.
+#[test]
+fn the_thread_key_shape_is_the_one_ctx_extract_takes() -> Result<()> {
+    let longest = "a".repeat(2000);
+    let cases = [
+        ("echo:A".to_owned(), true),
+        (format!("slack:{longest}"), true),
+        ("git+ssh.v2-x:example.com/widgets#9".to_owned(), true),
+        ("echo:a:b".to_owned(), true),
+        ("echo:\u{c4}".to_owned(), true),
+        ("echo:B\u{200b}".to_owned(), true),
+        ("echo:B\u{1b}[2J".to_owned(), false),
+        ("echo:B\n".to_owned(), false),
+        ("echo:\nB".to_owned(), false),
+        ("echo:B\u{7f}".to_owned(), false),
+        ("echo:B\u{9b}".to_owned(), false),
+        ("echo:B\t".to_owned(), false),
+        ("echo:B\u{a0}".to_owned(), false),
+        ("echo:B\u{2028}".to_owned(), false),
+        ("echo:B\u{3000}".to_owned(), false),
+        (format!("slack:a{longest}"), false),
+        ("echo:two words".to_owned(), false),
+        ("Echo:A".to_owned(), false),
+        ("1echo:A".to_owned(), false),
+        ("echoA".to_owned(), false),
+        ("echo:".to_owned(), false),
+        (String::new(), false),
+    ];
+    let keys: Vec<&str> = cases.iter().map(|(key, _)| key.as_str()).collect();
+    let out = Command::new("jq")
+        .arg("-nc")
+        .arg("-L")
+        .arg(test_runner_lib())
+        .args(["--argjson", "keys"])
+        .arg(serde_json::to_string(&keys)?)
+        .arg(r#"include "contract"; $keys | map(thread_key)"#)
+        .output()
+        .context("running jq")?;
+    ensure!(
+        out.status.success(),
+        "jq failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let taken: Vec<bool> = serde_json::from_slice(&out.stdout)?;
+    ensure!(taken.len() == cases.len(), "jq answered {taken:?}");
+    let wrong: Vec<String> = cases
+        .iter()
+        .zip(&taken)
+        .filter(|((_, want), got)| want != *got)
+        .map(|((key, want), _)| {
+            let shown: String = key.chars().take(40).collect();
+            format!(
+                "{shown:?} ({} characters): want {want}",
+                key.chars().count()
+            )
+        })
+        .collect();
+    ensure!(
+        wrong.is_empty(),
+        "under {}, thread_key:\n{}",
+        jq_version()?,
         wrong.join("\n")
     );
     Ok(())

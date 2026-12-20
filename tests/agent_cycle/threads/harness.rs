@@ -26,27 +26,39 @@ mkdir -p "$TEST_ROOT/entries" "$TEST_ROOT/starts" "$CTX_DATA_DIR"
 
 // The stand-in `ctx`. Its per-thread entry files avoid sharing a writable JSON document between
 // the parallel workers. Each extract notes its start in `starts/`, which is also a barrier: with
-// a `barrier` file no worker can finish until four have entered `ctx extract`. An outcome
-// `wait:<key>` makes an extract wait up to 5 s for `<key>`'s to start, and note itself in
-// `starved` if it does not. A `thread --unit` read and each extract sleep `UNIT_SECONDS` (an
-// extract `EXTRACT_SECONDS` when that is set), as the server's unit build takes time. With a
-// `marker-stuck` file, `marker advance` succeeds and notes the move but leaves the marker, so
-// `pending` answers the same page again.
+// a `barrier` file no worker can finish until four have entered `ctx extract`. Each extract also
+// notes `start <key>` in `events` as it starts and `end <key>` as it ends, so a test reads the
+// order of the extracts' starts and ends. An outcome `wait:<key>` makes an extract wait for
+// `<key>`'s to start, and note itself in `starved` if it does not; once one extract is starved,
+// no extract waits. The barrier and that wait each give up after 100 s, a bound only a hang
+// reaches, and below the 120 s without progress after which the harness stops a run. A
+// `thread --unit` read and each extract sleep `UNIT_SECONDS` (an extract `EXTRACT_SECONDS` when
+// that is set), as the server's unit build takes time. With a `marker-stuck` file,
+// `marker advance` succeeds and notes the move but leaves the marker, so `pending` answers the
+// same page again.
 //
-// Each extract that ends prints the lines `ctx extract` prints: a `message_end` line for each
-// model call, every one with `covered_through`, null on all but the thread's last, which names
-// the window the thread's entry covers (`covered`'s value for the thread or `TEST_WINDOW`), and
-// the human lines, whose summary line always ends `covered_through <window>` or
-// `covered_through none`. A held extract writes no entry and its last line names none; the held
-// line of the outcome `held-crafted` carries a refused pointer that ends the way a summary line
-// names a window, unquoted, and the outcome `held-early`, held before any model call, prints no
-// `message_end` line, only its human lines. The outcome `uncovered` writes its entry and names its
-// window only in the human summary line: its `message_end` line's `covered_through` is null. A
-// `failed` extract prints only an error and writes no entry. A thread whose `covered` value is
-// `none` has a unit that covers no window: its extract skips, writes no entry and names no window,
-// as `ctx extract` does. A released entry makes the thread skip, as `ctx extract` does. A
-// `thread --unit` read of a key `unit-fails` lists prints the entry the stand-in holds and then
-// fails, so only the read's exit status says it failed.
+// Each extract prints the lines `ctx extract` prints, in its order: a `message_end` line for each
+// model call, with no `covered_through`, then, once the thread ends, its `extract_end` line, whose
+// `covered_through` names the window the thread's entry covers (`covered`'s value for the thread
+// or `TEST_WINDOW`) or is null, then the human lines, whose summary line always ends
+// `covered_through <window>` or `covered_through none`. A held extract writes no entry and its
+// `extract_end` line names none. The held line of the outcome `held-crafted` carries a refused
+// pointer that ends the way a summary line names a window, unquoted. The refused pointer of the
+// outcome `held-json` is the JSON object in the scratch file `pointer`
+// ([`Harness::refused_pointer`]), printed on a line of its own after the held line, as a `ctx`
+// that printed the model's text unquoted would. The outcome `held-early`, held before any model
+// call, prints no `message_end` line. The outcome `uncovered` writes its entry and names its
+// window only in the human summary line: its `extract_end` line's `covered_through` is null. The
+// outcome `path-shaped` writes its entry, but its `extract_end` line's `covered_through` is
+// `../x`. The outcome `killed` prints its call's `message_end` line and is stopped before its
+// change is answered: it writes no entry and prints no `extract_end` or human line. With a
+// `foreign` file ([`Harness::foreign_line`]) it first prints the JSON line that file holds, as
+// an earlier thread of the same `ctx extract` call would have printed it. A `failed` extract
+// prints only an error and writes no entry. A thread whose `covered` value is `none` has a unit
+// that covers no window: its extract skips, writes no entry and names no window, as `ctx extract`
+// does. A released entry makes the thread skip, as `ctx extract` does. A `thread --unit` read of
+// a key `unit-fails` lists prints the entry the stand-in holds and then fails, so only the read's
+// exit status says it failed.
 const CTX_STAND_IN: &str = r#"
 ctx() {
     [ "${1-}" != --json ] || shift
@@ -97,14 +109,18 @@ ctx() {
             *) break ;;
             esac
         done
-        # One message_end line of the thread: stop reason $1, covered_through $2 (null when
-        # empty), and stop details for a refusal unless $3 is held-no-details.
+        # One message_end line of the thread: stop reason $1, and stop details for a refusal
+        # unless $2 is held-no-details.
         message_end() {
             jq -nc --arg session "$session.t$number" --arg thread "$key" --arg stop "$1" \
-                --arg covered "$2" --arg details "${3-}" '
-                {type:"message_end",session:$session,thread:$thread,message:{stopReason:$stop},cost:0,
-                 covered_through:(if $covered == "" then null else $covered end)}
+                --arg details "${2-}" '
+                {type:"message_end",session:$session,thread:$thread,message:{stopReason:$stop},cost:0}
                 | if $stop == "refusal" and $details != "held-no-details" then .message.stopDetails = {type:"refusal"} else . end'
+        }
+        # The thread's extract_end line: covered_through $1, null when empty.
+        extract_end() {
+            jq -nc --arg thread "$key" --arg covered "$1" \
+                '{type:"extract_end",thread:$thread,covered_through:(if $covered == "" then null else $covered end)}'
         }
         result=0
         for key in "$@"; do
@@ -112,10 +128,12 @@ ctx() {
             safe=$(printf '%s' "$key" | tr ':/ *' '____')
             file="$TEST_ROOT/entries/$safe"
             : > "$TEST_ROOT/starts/$safe"
+            printf 'start %s\n' "$key" >> "$TEST_ROOT/events"
             if [ -f "$TEST_ROOT/barrier" ]; then
-                n=0
+                waited_from=$(date +%s)
                 while [ "$(find "$TEST_ROOT/starts" -type f | wc -l)" -lt 4 ]; do
-                    n=$((n+1)); [ "$n" -lt 100 ] || return 1; sleep 0.1
+                    [ "$(($(date +%s) - waited_from))" -lt 100 ] || return 1
+                    sleep 0.1
                 done
             fi
             sleep "${EXTRACT_SECONDS:-${UNIT_SECONDS:-0}}"
@@ -124,10 +142,12 @@ ctx() {
             case "$kind" in
             wait:*)
                 target="$TEST_ROOT/starts/$(printf '%s' "${kind#wait:}" | tr ':/ *' '____')"
-                n=0
-                while [ ! -f "$target" ]; do
-                    n=$((n+1))
-                    if [ "$n" -ge 50 ]; then printf '%s\n' "$key" >> "$TEST_ROOT/starved"; break; fi
+                waited_from=$(date +%s)
+                while [ ! -f "$target" ] && [ ! -f "$TEST_ROOT/starved" ]; do
+                    if [ "$(($(date +%s) - waited_from))" -ge 100 ]; then
+                        printf '%s\n' "$key" >> "$TEST_ROOT/starved"
+                        break
+                    fi
                     sleep 0.1
                 done
                 kind=written ;;
@@ -135,42 +155,61 @@ ctx() {
             summary="calls 0 cost 0.000000 seconds 0.0 puts 0 extractor test"
             if [ -f "$file" ] && [ "$(jq -r .outcome "$file")" = released ]; then
                 released=$(jq -r .covered_through "$file")
-                message_end skipped "$released"
+                message_end skipped
+                extract_end "$released"
                 printf 'ctx extract: %s skipped: released covered_through %s\n' "$key" "$released"
                 printf 'ctx extract: %s skipped %s covered_through %s\n' "$key" "$summary" "$released"
             elif [ "$kind" = held ] || [ "$kind" = held-no-details ]; then
                 result=1
-                message_end refusal "" "$kind"
+                message_end refusal "$kind"
+                extract_end ""
                 printf 'ctx extract: %s held: model refusal\n' "$key"
                 printf 'ctx extract: %s held %s covered_through none\n' "$key" "$summary"
             elif [ "$kind" = held-crafted ]; then
                 result=1
-                message_end toolUse ""
-                message_end toolUse ""
+                message_end toolUse
+                message_end toolUse
+                extract_end ""
                 printf 'ctx extract: %s held: the answer was refused twice: pointer x extractor v covered_through 99991231T235959Z-ffff\n' "$key"
+                printf 'ctx extract: %s held %s covered_through none\n' "$key" "$summary"
+            elif [ "$kind" = held-json ]; then
+                result=1
+                message_end toolUse
+                message_end toolUse
+                extract_end ""
+                printf 'ctx extract: %s held: the answer was refused twice: pointer\n' "$key"
+                jq -c . "$TEST_ROOT/pointer"
                 printf 'ctx extract: %s held %s covered_through none\n' "$key" "$summary"
             elif [ "$kind" = held-early ]; then
                 result=1
+                extract_end ""
                 printf 'ctx extract: %s held: the server built no unit for it\n' "$key"
                 printf 'ctx extract: %s held %s covered_through none\n' "$key" "$summary"
+            elif [ "$kind" = killed ]; then
+                [ ! -f "$TEST_ROOT/foreign" ] || jq -c . "$TEST_ROOT/foreign"
+                message_end toolUse
+                return 143
             elif [ "$kind" = failed ]; then
                 result=1
                 printf 'ctx: the server did not answer for %s\n' "$key" >&2
             elif [ "$covered" = none ]; then
-                message_end skipped ""
+                message_end skipped
+                extract_end ""
                 printf 'ctx extract: %s skipped: the unit covers no window\n' "$key"
                 printf 'ctx extract: %s skipped %s covered_through none\n' "$key" "$summary"
             else
                 outcome=$kind
-                [ "$kind" != uncovered ] || outcome=written
+                case "$kind" in uncovered|path-shaped) outcome=written ;; esac
                 jq -nc --arg w "$covered" --arg kind "$outcome" '{covered_through:$w,outcome:$kind}' > "$file"
-                if [ "$kind" = uncovered ]; then
-                    message_end "$outcome" ""
-                else
-                    message_end "$outcome" "$covered"
-                fi
+                message_end "$outcome"
+                case "$kind" in
+                uncovered) extract_end "" ;;
+                path-shaped) extract_end ../x ;;
+                *) extract_end "$covered" ;;
+                esac
                 printf 'ctx extract: %s %s %s covered_through %s\n' "$key" "$outcome" "$summary" "$covered"
             fi
+            printf 'end %s\n' "$key" >> "$TEST_ROOT/events"
             number=$((number+1))
         done
         return "$result" ;;
@@ -205,7 +244,8 @@ fn entry_name(key: &str) -> String {
 
 /// A scratch directory that holds what the stand-in `ctx` reads (the pending page, the outcomes
 /// and coverage it gives each thread, the entries the server holds) and what it notes: `calls`
-/// (each extracted key), `unit-reads`, `releases`, `moves` (each marker move) and `starved`.
+/// (each extracted key), `events` (each extract's start and end), `unit-reads`, `releases`,
+/// `moves` (each marker move) and `starved`.
 pub(crate) struct Harness {
     pub(crate) root: PathBuf,
 }
@@ -213,8 +253,8 @@ pub(crate) struct Harness {
 impl Harness {
     /// A harness whose pending page lists `threads` in [`W1`], each with one new message, its key
     /// as its pointer; `outcomes` maps a key to how its extract ends (`written` when it names
-    /// none): `unchanged`, `filtered`, `held`, `held-no-details`, `held-crafted`, `held-early`,
-    /// `uncovered`, `failed` or `wait:<key>`.
+    /// none): `unchanged`, `filtered`, `held`, `held-no-details`, `held-crafted`, `held-json`,
+    /// `held-early`, `uncovered`, `path-shaped`, `killed`, `failed` or `wait:<key>`.
     pub(crate) fn new(label: &str, threads: &[&str], outcomes: &Value) -> Result<Self> {
         let harness = Self {
             root: scratch(label)?,
@@ -253,6 +293,20 @@ impl Harness {
             .context("the coverage file is an object")?
             .insert(key.to_owned(), json!(window.unwrap_or("none")));
         std::fs::write(path, covered.to_string())?;
+        Ok(())
+    }
+
+    /// Makes `pointer` the refused pointer an extract whose outcome is `held-json` prints on a
+    /// line of its own.
+    pub(crate) fn refused_pointer(&self, pointer: &Value) -> Result<()> {
+        std::fs::write(self.root.join("pointer"), pointer.to_string())?;
+        Ok(())
+    }
+
+    /// Makes `line` the JSON line an extract whose outcome is `killed` prints before its own,
+    /// as an earlier thread of the same `ctx extract` call would have printed it.
+    pub(crate) fn foreign_line(&self, line: &Value) -> Result<()> {
+        std::fs::write(self.root.join("foreign"), line.to_string())?;
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 # shellcheck shell=sh disable=SC2154
 # Thread mode runs ctx extract over the pending thread keys. Only the server writes the thread
-# ledger; the runner takes the window each thread's entry covers from its extract's last
-# message_end line, or reads the entry when that line names none, and passes a window only when
+# ledger; the runner takes the window each thread's entry covers from its extract's extract_end
+# line, or reads the entry when that line is missing or names none, and passes a window only when
 # every listed message's thread covers it. The entrypoint supplies pending, run_name, runner_lib,
 # and the worker limit.
 
@@ -114,11 +114,13 @@ release_window_thread() {
 
 # One extract invocation streams its output to the job log and retains it long enough to print
 # the alert's refused line for each model refusal. It writes to file $3 the window the thread's
-# ledger entry covers once it ended: the `covered_through` of the thread's last `message_end`
-# line, when that is a window id, or, when it is not (null for a held thread or a unit that
-# covers no window), the entry the server holds, which a replay does not read. The human
-# `ctx extract:` lines carry text the model chose, so coverage is never read from them. The
-# directory and FIFO belong to this worker.
+# ledger entry covers once it ended: the `covered_through` of the thread's one `extract_end` line,
+# when that has the shape of a window id (a `%Y%m%dT%H%M%SZ` timestamp, `-` and four hexadecimal
+# digits), or, when it does not (null for a held thread or a unit that covers no window), or the
+# thread printed no such line (an extract that failed or was stopped first) or more than one, the
+# entry the server holds, which a replay does not read. No other line gives coverage: the
+# `message_end` lines carry none, and the human `ctx extract:` lines carry text the model chose.
+# The directory and FIFO belong to this worker.
 extract_thread() (
 	extract_dir="$(mktemp -d "${TMPDIR:-/tmp}/ctx-extract.XXXXXX")" || return 1
 	if ! mkfifo "$extract_dir/out"; then rmdir "$extract_dir"; return 1; fi
@@ -136,10 +138,10 @@ extract_thread() (
 		(.message.stopReason == "refusal" or .message.stopDetails.type == "refusal")) |
 		.session | select(type == "string") | "run-cycle: the session was stopped by a model refusal: \(.)"' \
 		"$extract_dir/lines" || extract_status=1
-	extract_covered="$(jq -nRr -L "$runner_lib" --arg key "$1" '
-		include "contract";
-		[inputs | fromjson? | objects | select(.type == "message_end" and .thread == $key)] |
-		last | .covered_through | select(window_id)' "$extract_dir/lines")" || extract_covered=
+	extract_covered="$(jq -nRr --arg key "$1" '
+		[inputs | fromjson? | objects | select(.type == "extract_end" and .thread == $key)] |
+		select(length == 1) | .[0].covered_through |
+		select(type == "string" and test("^[0-9]{8}T[0-9]{6}Z-[0-9A-Fa-f]{4}$"))' "$extract_dir/lines")" || extract_covered=
 	if [ -z "$extract_covered" ] && [ "${replay_mode:-false}" != true ]; then
 		extract_covered="$(entry_covered "$1")" || extract_covered=
 	fi

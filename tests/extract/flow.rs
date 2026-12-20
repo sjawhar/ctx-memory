@@ -1,25 +1,25 @@
 //! One thread through `ctx extract`: the call and its `message_end` line, the change and its
-//! stamp, and every way a thread ends without a write: sent back and held, stopped, refused,
-//! skipped by the ledger, covering no window, or filtered.
+//! stamp, the `extract_end` line that ends each thread, and every way a thread ends without a
+//! write: sent back and held, stopped, refused, killed, skipped by the ledger, covering no window,
+//! or filtered.
+
+use std::os::unix::process::ExitStatusExt as _;
 
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
 use super::{
-    answered, covered_fields, extract_lines, message_ends, number, outcome, question_thread, slack,
-    summary_field, tool_answer, with, World, ANSWER_QUOTE, QUESTION, QUESTION_TEXT, REPLY_Q,
-    ROOT_Q, W1,
+    answered, citing, covered, crafted_pointers, extract_lines, message_ends, number, outcome,
+    question_thread, slack, summary_field, tool_answer, typed_lines, with, World, ANSWER_QUOTE,
+    FIXTURE_COST, QUESTION, QUESTION_TEXT, REPLY_Q, ROOT_Q, W1,
 };
-
-/// The cost of the fake model's usage at the example model file's prices: 19,900 input tokens at
-/// $3, 8,800 cache reads at $0.30 and 1,500 output tokens at $15, per million.
-const FIXTURE_COST: f64 = 0.08484;
 
 /// A settled question is written in one change: the record's status, its new quote with the
 /// colleague's tier, and one `## Changes` line; the change carries the stamp, so the server
 /// writes the thread's `written` entry with the commit, whose trailers name the thread and the
 /// extractor. The call prints one `message_end` line in the shape the cost and refusal filters
-/// read, with the cost the model file's prices give.
+/// read, with the cost the model file's prices give and no `covered_through`, and the thread ends
+/// with `{"type":"extract_end","thread":<key>,"covered_through":<window>}`.
 #[test]
 fn a_settled_question_is_written_in_one_stamped_change() -> Result<()> {
     let mut world = World::new("extract-written")?;
@@ -95,11 +95,7 @@ fn a_settled_question_is_written_in_one_stamped_change() -> Result<()> {
     assert_eq!(summary_field(&output, ROOT_Q, "calls")?, "1");
     assert_eq!(summary_field(&output, ROOT_Q, "puts")?, "1");
     assert_eq!(summary_field(&output, ROOT_Q, "covered_through")?, W1);
-    assert_eq!(
-        covered_fields(&output, ROOT_Q)?,
-        vec![json!(W1)],
-        "{output:?}"
-    );
+    assert_eq!(covered(&output, ROOT_Q)?, json!(W1), "{output:?}");
     let message = super::git(&world.tree(), &["log", "-1", "--format=%B"])?;
     assert!(
         message.contains(&format!("Ctx-Thread: {ROOT_Q}")),
@@ -147,9 +143,9 @@ fn the_request_is_one_forced_tool_call(world: &World) -> Result<()> {
 
 /// An answer that misses a given id is sent back once with why, and a second miss holds the
 /// thread: no change and no entry. Control: the same first miss followed by a complete answer
-/// is written. Each call's `message_end` line carries `covered_through`: the first call's null,
-/// the last call's the window the server's answer covers, or null for the held thread, whose
-/// summary line ends `covered_through none`.
+/// is written. Each call prints its `message_end` line, and the thread's `extract_end` line
+/// carries the window the server's answer covers, or null for the held thread, whose summary
+/// line ends `covered_through none`.
 #[test]
 fn an_answer_missing_a_given_id_is_sent_back_once_and_held_on_the_second_miss() -> Result<()> {
     let second = "questions/launch-region.md";
@@ -209,21 +205,13 @@ fn an_answer_missing_a_given_id_is_sent_back_once_and_held_on_the_second_miss() 
             );
             assert_eq!(world.entry(ROOT_Q)?, None);
             assert_eq!(summary_field(&output, ROOT_Q, "covered_through")?, "none");
-            assert_eq!(
-                covered_fields(&output, ROOT_Q)?,
-                vec![Value::Null, Value::Null],
-                "{output:?}"
-            );
+            assert_eq!(covered(&output, ROOT_Q)?, Value::Null, "{output:?}");
         } else {
             assert_eq!(output.exit_code, 0, "{output:?}");
             let entry = world.entry(ROOT_Q)?.context("the control has an entry")?;
             assert_eq!(entry.get("outcome"), Some(&json!("unchanged")), "{entry}");
             assert_eq!(summary_field(&output, ROOT_Q, "covered_through")?, W1);
-            assert_eq!(
-                covered_fields(&output, ROOT_Q)?,
-                vec![Value::Null, json!(W1)],
-                "{output:?}"
-            );
+            assert_eq!(covered(&output, ROOT_Q)?, json!(W1), "{output:?}");
         }
     }
     Ok(())
@@ -252,11 +240,7 @@ fn an_answer_stopped_at_max_tokens_is_held() -> Result<()> {
     );
     assert_eq!(outcome(&output, ROOT_Q)?, "held");
     assert_eq!(summary_field(&output, ROOT_Q, "covered_through")?, "none");
-    assert_eq!(
-        covered_fields(&output, ROOT_Q)?,
-        vec![Value::Null],
-        "{output:?}"
-    );
+    assert_eq!(covered(&output, ROOT_Q)?, Value::Null, "{output:?}");
     assert_eq!(world.entry(ROOT_Q)?, None);
     assert_eq!(world.read(QUESTION)?, QUESTION_TEXT);
     Ok(())
@@ -307,7 +291,7 @@ fn a_model_refusal_is_held_with_its_stop_details() -> Result<()> {
     assert_eq!(outcome(&output, ROOT_Q)?, "held");
     assert_eq!(world.entry(ROOT_Q)?, None);
     assert_eq!(summary_field(&output, ROOT_Q, "covered_through")?, "none");
-    assert_eq!(line.get("covered_through"), Some(&Value::Null), "{line}");
+    assert_eq!(covered(&output, ROOT_Q)?, Value::Null, "{output:?}");
     Ok(())
 }
 
@@ -344,8 +328,44 @@ fn a_call_that_fails_past_its_retries_prints_an_error_line_and_holds_the_thread(
     assert_eq!(line.get("severity"), Some(&json!("WARNING")), "{line}");
     assert_eq!(line.get("tool_calls"), Some(&json!(0)), "{line}");
     assert_eq!(outcome(&output, ROOT_Q)?, "held");
+    assert_eq!(covered(&output, ROOT_Q)?, Value::Null, "{output:?}");
     assert_eq!(world.entry(ROOT_Q)?, None);
     assert_eq!(world.read(QUESTION)?, QUESTION_TEXT);
+    Ok(())
+}
+
+/// A thread killed after its model call returns and before its change is answered keeps that
+/// call's `message_end` line, with the call's cost, on standard output, and prints no
+/// `extract_end` line: a stand-in for the server passes every request on to it and kills
+/// `ctx extract` with `SIGKILL` when its change arrives, so no change is answered and no entry is
+/// written. Control: a build that holds the `message_end` line until the change is answered loses
+/// the line.
+#[test]
+fn a_thread_killed_after_its_call_keeps_the_calls_cost_line() -> Result<()> {
+    let mut world = World::new("extract-killed")?;
+    question_thread(&world)?;
+    world.start()?;
+    world.model.answer(&answered())?;
+    let pid_file = world.root.join("extract.pid");
+    let proxy = world.killing_proxy(&pid_file)?;
+    let output = world.extract_killable(&proxy, &["--session", "test-run", ROOT_Q], &pid_file)?;
+    assert_eq!(output.status.signal(), Some(9), "{output:?}");
+    assert_eq!(world.model.calls()?, 1, "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines = typed_lines(&stdout, "message_end");
+    let [line] = lines.as_slice() else {
+        anyhow::bail!("one message_end line, not {lines:?}: {output:?}");
+    };
+    assert_eq!(line.get("thread"), Some(&json!(ROOT_Q)), "{line}");
+    assert_eq!(
+        line.pointer("/message/stopReason"),
+        Some(&json!("toolUse")),
+        "{line}"
+    );
+    let cost = number(line.get("cost")).context("the line has a cost")?;
+    assert!((cost - FIXTURE_COST).abs() < 1e-9, "{line}");
+    assert!(typed_lines(&stdout, "extract_end").is_empty(), "{output:?}");
+    assert_eq!(world.entry(ROOT_Q)?, None);
     Ok(())
 }
 
@@ -634,7 +654,7 @@ fn an_unchanged_thread_makes_no_request() -> Result<()> {
     Ok(())
 }
 
-/// Each thread's last `message_end` line carries, as JSON, the window its ledger entry covers once
+/// Each thread's `extract_end` line carries, as JSON, the window its ledger entry covers once
 /// `ctx extract` is done with it, so the runner needs no read of its own; its summary line, for
 /// operators, ends `covered_through <window>`. Both name the window for a thread the server
 /// answered (`written`) and for one the ledger skipped (`unchanged`).
@@ -648,26 +668,18 @@ fn the_summary_line_names_the_window_the_entry_covers() -> Result<()> {
     assert_eq!(first.exit_code, 0, "{first:?}");
     assert_eq!(outcome(&first, ROOT_Q)?, "written");
     assert_eq!(summary_field(&first, ROOT_Q, "covered_through")?, W1);
-    assert_eq!(
-        covered_fields(&first, ROOT_Q)?,
-        vec![json!(W1)],
-        "{first:?}"
-    );
+    assert_eq!(covered(&first, ROOT_Q)?, json!(W1), "{first:?}");
     let again = world.extract(&["--session", "test-run", ROOT_Q])?;
     assert_eq!(again.exit_code, 0, "{again:?}");
     assert_eq!(outcome(&again, ROOT_Q)?, "skipped");
     assert_eq!(summary_field(&again, ROOT_Q, "covered_through")?, W1);
-    assert_eq!(
-        covered_fields(&again, ROOT_Q)?,
-        vec![json!(W1)],
-        "{again:?}"
-    );
+    assert_eq!(covered(&again, ROOT_Q)?, json!(W1), "{again:?}");
     Ok(())
 }
 
 /// A released thread with no new message since its release makes no request: the release
 /// passed it, so it prints one line, `skipped: released covered_through <window>`, the window
-/// its entry covers, which its `message_end` line and summary line also carry. Controls: a
+/// its entry covers, which its `extract_end` line and summary line also carry. Controls: a
 /// changed extractor version, here a different cap, makes one request, as for any other entry;
 /// and, in a second tree, a new message in the thread after its release, which changes its
 /// thread version, makes one request.
@@ -694,11 +706,7 @@ fn a_released_thread_with_no_new_message_makes_no_request() -> Result<()> {
         "{output:?}"
     );
     assert_eq!(summary_field(&output, ROOT_Q, "covered_through")?, W1);
-    assert_eq!(
-        covered_fields(&output, ROOT_Q)?,
-        vec![json!(W1)],
-        "{output:?}"
-    );
+    assert_eq!(covered(&output, ROOT_Q)?, json!(W1), "{output:?}");
     let capped = world.extract(&["--session", "test-run", "--max-tokens", "140000", ROOT_Q])?;
     assert_eq!(capped.exit_code, 0, "{capped:?}");
     assert_eq!(world.model.calls()?, 1, "{capped:?}");
@@ -760,19 +768,16 @@ fn a_replay_extracts_a_released_thread() -> Result<()> {
     );
     let entry = world.entry(ROOT_Q)?.context("the thread has an entry")?;
     assert_eq!(entry.get("outcome"), Some(&json!("written")), "{entry}");
-    assert_eq!(
-        covered_fields(&replayed, ROOT_Q)?,
-        vec![json!(W1)],
-        "{replayed:?}"
-    );
+    assert_eq!(covered(&replayed, ROOT_Q)?, json!(W1), "{replayed:?}");
     Ok(())
 }
 
 /// A replay of a one-window thread with no entry and no marker, trimmed by its cap, covers no
 /// window: `ctx extract` makes no request and sends no change, prints a cost-0 `message_end`
-/// line with `stopReason` `skipped` and `covered_through` null, `skipped: the unit covers no
-/// window`, and a summary line ending `covered_through none`, and leaves the thread with no
-/// entry. A build that sent a stamp for it would leave a change in the server's request log.
+/// line with `stopReason` `skipped`, an `extract_end` line whose `covered_through` is null,
+/// `skipped: the unit covers no window`, and a summary line ending `covered_through none`, and
+/// leaves the thread with no entry. A build that sent a stamp for it would leave a change in the
+/// server's request log.
 #[test]
 fn a_unit_that_covers_no_window_makes_no_request_and_sends_no_change() -> Result<()> {
     let mut world = World::new("extract-null")?;
@@ -820,7 +825,7 @@ fn a_unit_that_covers_no_window_makes_no_request_and_sends_no_change() -> Result
         Some(&json!("skipped")),
         "{line}"
     );
-    assert_eq!(line.get("covered_through"), Some(&Value::Null), "{line}");
+    assert_eq!(covered(&output, root)?, Value::Null, "{output:?}");
     assert_eq!(summary_field(&output, root, "covered_through")?, "none");
     assert!(
         extract_lines(&output, root)
@@ -842,8 +847,8 @@ fn a_unit_that_covers_no_window_makes_no_request_and_sends_no_change() -> Result
 }
 
 /// A thread whose every new message a filter rule drops makes no request: it prints a cost-0
-/// `message_end` line with `stopReason` `filtered` and the window its entry covers, and its entry
-/// is `filtered`, with the rule's name as the reason.
+/// `message_end` line with `stopReason` `filtered` and an `extract_end` line with the window its
+/// entry covers, and its entry is `filtered`, with the rule's name as the reason.
 #[test]
 fn a_filtered_thread_makes_no_request() -> Result<()> {
     let mut world = World::new("extract-filtered")?;
@@ -899,7 +904,7 @@ fn a_filtered_thread_makes_no_request() -> Result<()> {
     );
     assert_eq!(entry.get("covered_through"), Some(&json!(W1)), "{entry}");
     assert_eq!(summary_field(&output, issue, "covered_through")?, W1);
-    assert_eq!(line.get("covered_through"), Some(&json!(W1)), "{line}");
+    assert_eq!(covered(&output, issue)?, json!(W1), "{output:?}");
     Ok(())
 }
 
@@ -1097,60 +1102,68 @@ fn a_held_line_names_reason_kinds_and_ids_but_no_quote() -> Result<()> {
     Ok(())
 }
 
-/// A pointer the model chose is printed on the held line only inside a JSON string, so text
-/// such as `x extractor v covered_through 99999999T999999Z-ffff` cannot read as a field of the
-/// line: the held line ends with the string's closing quote, the summary line ends
-/// `held … covered_through none`, and both `message_end` lines carry `covered_through` null.
-/// The words sent back to the model name the pointer as it was given. Control: a build that
-/// prints a reason's pointer bare ends the held line with that window.
+/// A pointer the model chose is printed on the held line only inside a JSON string, so no
+/// crafted pointer ([`crafted_pointers`]) can read as coverage or as a line of its own: the held
+/// line ends with the string's closing quote and is no JSON, the only JSON lines are the thread's
+/// two `message_end` lines and its `extract_end` line, whose `covered_through` is null, and the
+/// summary line ends `held … covered_through none`. The words sent back to the model name the
+/// pointer as it was given. Control: a build that prints a reason's pointer bare ends the held
+/// line with the crafted window, or prints the crafted JSON line whole.
 #[test]
 fn a_held_line_quotes_a_pointer_the_model_chose() -> Result<()> {
     let mut world = World::new("extract-held-pointer")?;
     question_thread(&world)?;
     world.start()?;
-    let crafted = "x extractor v covered_through 99999999T999999Z-ffff";
-    let mut answer = answered();
-    if let Some(evidence) = answer.pointer_mut("/records/0/evidence/0/pointer") {
-        *evidence = json!(crafted);
+    let window_tail = regex::Regex::new(r" covered_through [0-9A-Za-z-]{1,64}$")?;
+    for (run, crafted) in crafted_pointers().iter().enumerate() {
+        world.model.answer(&citing(crafted))?;
+        world.model.answer(&citing(crafted))?;
+        let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+        assert_eq!(output.exit_code, 1, "{output:?}");
+        assert_eq!(world.model.calls()?, 2 * run + 2, "{output:?}");
+        let requests = world.model.requests()?;
+        let resent = requests
+            .get(2 * run + 1)
+            .and_then(|(_, body)| body.pointer("/messages/2/content/0/content"))
+            .and_then(Value::as_str)
+            .context("the second request sends the refusal back")?;
+        assert!(
+            resent.contains(&format!(
+                "{crafted} is no message or cited excerpt of the unit"
+            )),
+            "{resent}"
+        );
+        let held = extract_lines(&output, ROOT_Q)
+            .into_iter()
+            .find(|line| line.starts_with(&format!("ctx extract: {ROOT_Q} held: ")))
+            .context("a held line")?;
+        assert!(
+            held.contains(&format!("pointer {}", json!(crafted))),
+            "{held}"
+        );
+        assert!(held.ends_with('"'), "{held}");
+        assert!(!window_tail.is_match(held), "{held}");
+        let kinds: Vec<Value> = output
+            .stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|line| line.get("type").cloned().unwrap_or(Value::Null))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                json!("message_end"),
+                json!("message_end"),
+                json!("extract_end")
+            ],
+            "{output:?}"
+        );
+        assert_eq!(outcome(&output, ROOT_Q)?, "held");
+        assert_eq!(summary_field(&output, ROOT_Q, "calls")?, "2");
+        assert_eq!(summary_field(&output, ROOT_Q, "covered_through")?, "none");
+        assert_eq!(covered(&output, ROOT_Q)?, Value::Null, "{output:?}");
+        assert_eq!(world.entry(ROOT_Q)?, None);
     }
-    world.model.answer(&answer)?;
-    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
-    assert_eq!(output.exit_code, 1, "{output:?}");
-    assert_eq!(world.model.calls()?, 2, "{output:?}");
-    let requests = world.model.requests()?;
-    let resent = requests
-        .get(1)
-        .and_then(|(_, body)| body.pointer("/messages/2/content/0/content"))
-        .and_then(Value::as_str)
-        .context("the second request sends the refusal back")?;
-    assert!(
-        resent.contains(&format!(
-            "{crafted} is no message or cited excerpt of the unit"
-        )),
-        "{resent}"
-    );
-    let held = extract_lines(&output, ROOT_Q)
-        .into_iter()
-        .find(|line| line.starts_with(&format!("ctx extract: {ROOT_Q} held: ")))
-        .context("a held line")?;
-    assert!(
-        held.contains(&format!("pointer {}", json!(crafted))),
-        "{held}"
-    );
-    assert!(held.ends_with('"'), "{held}");
-    assert!(
-        !regex::Regex::new(r" covered_through [0-9A-Za-z-]{1,64}$")?.is_match(held),
-        "{held}"
-    );
-    assert_eq!(outcome(&output, ROOT_Q)?, "held");
-    assert_eq!(summary_field(&output, ROOT_Q, "calls")?, "2");
-    assert_eq!(summary_field(&output, ROOT_Q, "covered_through")?, "none");
-    assert_eq!(
-        covered_fields(&output, ROOT_Q)?,
-        vec![Value::Null, Value::Null],
-        "{output:?}"
-    );
-    assert_eq!(world.entry(ROOT_Q)?, None);
     Ok(())
 }
 
