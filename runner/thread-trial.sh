@@ -810,13 +810,14 @@ if [ -n "$c3" ]; then
     [ "$w_exit" -eq 0 ] || trial_status=1
 fi
 
-# Run B starts from the base tree and an empty ledger. Server B only fast-forwards its clone to
-# the remote, so it would keep serving the subset's commits after `main` is reset: it is restarted
-# onto a fresh clone of the base. Its state directory, which holds its index of the share and
-# nothing a source was asked live, is kept, so the restart reads no window again. The ledger the
-# subset wrote goes, so run B starts with none.
+# Run B starts from the base tree and an empty ledger. While it runs, server B only fast-forwards
+# its clone to the remote, so it would keep serving the subset's commits after `main` is reset
+# behind them; it is restarted instead, since a server that starts on a clone ctx made resets that
+# clone to the remote (src/git.rs, clone_when_empty). Its state directory, which holds its index
+# of the share and nothing a source was asked live, is kept, so the restart reads no window again.
+# The ledger the subset wrote goes, so run B starts with none.
 stop_server "$pid_main"; pid_main=
-rm -rf "$scratch/served-B" "$ledger"
+rm -rf "$ledger"
 git --git-dir="$scratch/tree.git" update-ref refs/heads/main "$base"
 start_server ctx "$scratch/tree.git" B 8181 "$data" "$share_state"
 pid_main="$new_pid"
@@ -848,31 +849,36 @@ head_b="$(cat "$scratch/head-B")" head_c="$(cat "$scratch/head-C")" head_cprime=
 # it), count in none of run C's totals: run C keeps B's ledger, so it rightly extracts what B did
 # not finish. Every other commit of run C counts, one with no trailer among them.
 printf 'run\tcommit\tthread\tstatus\tpath\n' >"$scratch/commit-log.tsv"
-# The tab-separated lines of standard input whose field $1 names none of the threads in the
-# space-separated list $2; a thread key holds no white space.
-without_threads() {
-    awk -F '\t' -v field="$1" -v threads="$2" '
-        BEGIN {n = split(threads, keys, " "); for (i = 1; i <= n; i++) skip[keys[i]] = 1}
-        !($field in skip)'
-}
 while IFS="$tab" read -r run run_threads; do
     before="$(cat "$scratch/before-$run")" head="$(cat "$scratch/head-$run")"
-    # One git log a run: each path its commits changed goes to the commit log, and each commit,
-    # with the thread its trailer names, to commits-<run>.tsv.
-    git --git-dir="$scratch/tree.git" log --reverse --no-renames \
-        --format='COMMIT%x09%H%x09%(trailers:key=Ctx-Thread,valueonly,separator=%x2C)' --name-status "$before..$head" |
-        awk -F '\t' -v run="$run" -v commits="$scratch/commits-$run.tsv" '
-            BEGIN {OFS = "\t"; printf "" > commits}
-            $1 == "COMMIT" {commit = $2; thread = $3; print commit, thread > commits; next}
-            NF >= 2 {print run, commit, thread, $1, $NF}' >>"$scratch/commit-log.tsv"
     held_by_b=''
     [ "$run" != C ] || held_by_b="$(printf '%s' "$runs" | jq -r '.B.held // [] | join(" ")')"
-    commit_list="$(without_threads 2 "$held_by_b" <"$scratch/commits-$run.tsv")"
-    unexplained="$(printf '%s\n' "$commit_list" | awk -F '\t' 'NR==FNR {thread[$0]=1; next} NF && !($2 in thread) {print $1}' "$run_threads" -)"
+    # One git log a run, and the one split of its commits: each commit goes to commits-<run>.tsv
+    # with the thread its trailer names and its kind, `catch_up` when that thread is one run B
+    # held (only in run C) and `counted` otherwise; each path it changed goes to the commit log,
+    # and to counted-<run>.tsv when its commit is counted. The run's totals read counted-<run>.tsv
+    # and the summary reads commits-C.tsv, so both take the split from here.
+    git --git-dir="$scratch/tree.git" log --reverse --no-renames \
+        --format='COMMIT%x09%H%x09%(trailers:key=Ctx-Thread,valueonly,separator=%x2C)' --name-status "$before..$head" |
+        awk -F '\t' -v run="$run" -v held="$held_by_b" \
+            -v commits="$scratch/commits-$run.tsv" -v counted="$scratch/counted-$run.tsv" '
+            BEGIN {
+                OFS = "\t"; printf "" > commits; printf "" > counted
+                n = split(held, keys, " "); for (i = 1; i <= n; i++) catch_up[keys[i]] = 1
+            }
+            $1 == "COMMIT" {
+                commit = $2; thread = $3; kind = (thread in catch_up) ? "catch_up" : "counted"
+                print commit, thread, kind > commits; next
+            }
+            NF >= 2 {
+                print run, commit, thread, $1, $NF
+                if (kind == "counted") print run, commit, thread, $1, $NF > counted
+            }' >>"$scratch/commit-log.tsv"
+    # A catch-up commit's trailer names a thread run B held, which is a thread of run C too, so it
+    # is always explained; the unexplained count reads every commit of the run.
+    unexplained="$(awk -F '\t' 'NR==FNR {thread[$0]=1; next} NF && !($2 in thread) {print $1}' "$run_threads" "$scratch/commits-$run.tsv")"
     unexplained_count=0
     [ -z "$unexplained" ] || unexplained_count="$(printf '%s\n' "$unexplained" | awk 'END {print NR}')"
-    awk -F '\t' -v run="$run" 'NR > 1 && $1 == run' "$scratch/commit-log.tsv" |
-        without_threads 3 "$held_by_b" >"$scratch/counted-$run.tsv"
     puts="$(awk 'END {print NR}' "$scratch/counted-$run.tsv")"
     added="$(awk -F '\t' '$4 == "A" {n++} END {print n+0}' "$scratch/counted-$run.tsv")"
     runs="$(printf '%s' "$runs" | jq -c --arg run "$run" --argjson puts "$puts" --argjson added "$added" --argjson unexplained "$unexplained_count" \
@@ -883,16 +889,14 @@ while IFS="$tab" read -r run run_threads; do
         trial_status=1
     fi
 done <"$scratch/run-names"
-# Run C's commits, as the loop above listed them, each by the thread its Ctx-Thread trailer names:
-# a catch-up commit, of a thread run B held, or a second-run write, every other commit of C, one
-# with no trailer among them. Each kind is listed with its commits' threads and paths; the
-# catch-up commits' changed puts and thread keys are reported apart.
-jq -Rn --argjson runs "$runs" --rawfile log "$scratch/commit-log.tsv" '
-    ($runs.B.held // []) as $held
-    | [$log | split("\n")[] | select(length > 0) | split("\t") | select(.[0] == "C")] as $rows
-    | [inputs | split("\t") | {commit: .[0], thread: (.[1] // "")}
-        | .paths = [.commit as $commit | $rows[] | select(.[1] == $commit) | .[4]]
-        | .catch_up = (.thread as $thread | any($held[]; . == $thread))]
+# Run C's commits by the kind the loop above gave each: a catch-up commit, of a thread run B held,
+# or a second-run write, every other commit of C, one with no trailer among them. Each kind is
+# listed with its commits' threads and paths; the catch-up commits' changed puts and thread keys
+# are reported apart.
+jq -Rn --rawfile log "$scratch/commit-log.tsv" '
+    [$log | split("\n")[] | select(length > 0) | split("\t") | select(.[0] == "C")] as $rows
+    | [inputs | split("\t") | {commit: .[0], thread: (.[1] // ""), catch_up: (.[2] == "catch_up")}
+        | .paths = [.commit as $commit | $rows[] | select(.[1] == $commit) | .[4]]]
     | {second_run: map(select(.catch_up | not) | del(.catch_up)),
        catch_up: map(select(.catch_up) | del(.catch_up))}' "$scratch/commits-C.tsv" >"$scratch/c-writes.json"
 c_commits="$(jq '.second_run | length' "$scratch/c-writes.json")"

@@ -329,8 +329,8 @@ stages that spend:
    settled for their type: <path>:<status> …; commits of run subset-C: <n>; stopping before the
    windows control and the full runs spend`.
 6. **Run W**, the windows-mode negative control, over the windows step 4 chose.
-7. **Run B** over every trial thread, from server B, restarted onto a fresh clone of the base tree
-   with its index kept, and an empty
+7. **Run B** over every trial thread, from server B, restarted after `main` is reset to the base
+   tree, with its index kept, and an empty
    ledger; **run C** over the same with B's ledger kept, as production keeps it from one run to the
    next, so a thread whose versions did not change makes no call; and **run Cprime** with the ledger
    removed and B's and C's writes kept, a second extraction of every thread. Run C also extracts
@@ -394,8 +394,9 @@ starting with no marker, so its runner can advance that marker independently. Th
 Every runner's data directory is inside the trial's scratch directory under `TMPDIR`, which the
 trial makes root's and 0755, and it sets umask 022 for the rest. Each server builds its own index
 of the whole share: server B, after server A's is removed, before the C3 subset, so the subset and
-run B start from the share alone and not from what A fetched live. Server B only fast-forwards its
-clone, so before run B it is restarted onto a fresh clone of the base tree; its state directory is
+run B start from the share alone and not from what A fetched live. A running server only
+fast-forwards its clone, so before run B, once `main` is reset to the base tree, server B is
+restarted: a server that starts on a clone `ctx` made resets it to the remote. Its state directory is
 kept, so the restart reads no window again and builds no second index. The records' base threads
 used to select the replay and check the cited route come from server A, before any run. The disk
 under `TMPDIR` holds one index of the

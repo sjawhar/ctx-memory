@@ -1,8 +1,11 @@
 //! The trial's cheap stages, each a check that stops it before a run spends: the overlay and the
 //! filter check, the settling map and the joined records it requires, the 1,000-thread guard, the
-//! reach stage and its control, and the C3 subset's stop.
+//! reach stage and its control, and the C3 subset's stop, with the settled rule it and the C3
+//! table judge by.
 
 use super::*;
+use crate::fixtures::function_in;
+use crate::jq_programs::jq_version;
 
 /// The settling map is required: without `--c3-settling` the trial refuses with a usage error,
 /// exit 2, before it starts a server or a run, so the reach stage and the subset are never
@@ -440,5 +443,94 @@ fn the_trial_refuses_a_joined_record_the_settling_map_does_not_name() -> Result<
         stderr(&out)
     );
     assert!(!rig.root.join("server-8181").exists());
+    Ok(())
+}
+
+/// What `settled($type; $status)`, as `runner/thread-trial.sh`'s `settled_def` prints it, answers
+/// for each `[type, status]` pair of `values`, in order, under the jq this suite runs.
+fn trial_settled(values: &[Value]) -> Result<Vec<bool>> {
+    let script = std::fs::read_to_string(repo().join("runner/thread-trial.sh"))?;
+    let function =
+        function_in(&script, "settled_def")?.context("thread-trial.sh defines no settled_def")?;
+    let definition = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{function}\nsettled_def"))
+        .output()?;
+    ensure!(definition.status.success(), "settled_def failed");
+    let out = Command::new("jq")
+        .arg("-nc")
+        .args(["--argjson", "values"])
+        .arg(serde_json::to_string(values)?)
+        .arg(format!(
+            "{} $values | map(settled(.[0]; .[1]))",
+            String::from_utf8(definition.stdout)?
+        ))
+        .output()
+        .context("running jq")?;
+    ensure!(
+        out.status.success(),
+        "jq failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let answers: Vec<bool> = serde_json::from_slice(&out.stdout)?;
+    ensure!(answers.len() == values.len(), "jq answered {answers:?}");
+    Ok(answers)
+}
+
+/// The trial's `settled($type; $status)` (`thread-trial.sh`, `settled_def`) takes a
+/// status that ends a record's item and no other, for each record type. The rows are every
+/// status the tree's record schemas (`schemas/<type>.yaml`) list for the type, and the ones the
+/// extractor's status table writes (`src/extract/inventory.rs`). Settled: a commitment
+/// `completed`, a question `answered`, a decision `decided`, any of them `closed` or
+/// `superseded`; a meeting `held`, `cancelled` or `unconfirmed`; a metric `superseded`. Not
+/// settled: what `ctx open` still lists (`open` and `deferred`, and a meeting `open` or
+/// `scheduled`), a metric `current`, and a question `not_found`, which records a search that
+/// found nothing rather than a message that settled it.
+#[test]
+fn settled_takes_the_statuses_that_end_each_types_item_and_no_other() -> Result<()> {
+    let cases = [
+        ("commitment", "open", false),
+        ("commitment", "completed", true),
+        ("commitment", "deferred", false),
+        ("commitment", "superseded", true),
+        ("commitment", "closed", true),
+        ("question", "open", false),
+        ("question", "answered", true),
+        ("question", "deferred", false),
+        ("question", "superseded", true),
+        ("question", "closed", true),
+        ("question", "not_found", false),
+        ("decision", "open", false),
+        ("decision", "decided", true),
+        ("decision", "deferred", false),
+        ("decision", "superseded", true),
+        ("decision", "closed", true),
+        ("meeting", "scheduled", false),
+        ("meeting", "held", true),
+        ("meeting", "cancelled", true),
+        ("meeting", "unconfirmed", true),
+        ("meeting", "open", false),
+        ("metric", "current", false),
+        ("metric", "superseded", true),
+        ("person", "open", false),
+        ("person", "superseded", true),
+    ];
+    let values: Vec<Value> = cases
+        .iter()
+        .map(|(kind, status, _)| json!([kind, status]))
+        .collect();
+    let taken = trial_settled(&values)?;
+    let wrong: Vec<String> = cases
+        .iter()
+        .zip(&taken)
+        .filter(|((_, _, want), got)| want != *got)
+        .map(|((kind, status, want), _)| format!("{kind} {status}: want {want}"))
+        .collect();
+    ensure!(
+        wrong.is_empty(),
+        "under {}, settled:\n{}",
+        jq_version()?,
+        wrong.join("\n")
+    );
     Ok(())
 }
