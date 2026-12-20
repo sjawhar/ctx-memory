@@ -13,16 +13,12 @@
 # then nothing (a cycle's session, or the runner's own requests), `-retry` (its fresh session),
 # `.t<K>` (ctx extract's call for the run's thread K), or `.c<K>`, `.c<K>r`, `.c<K>a` and `.c<K>b`
 # (chunk K of a maintenance pass, its fresh session, and the two halves its records run again as
-# when its time limit stopped it). It also takes the names the earlier thread mode's sessions had,
-# which the trial driver reads in that mode's runs: `.r<R>w<K>` (worker K of round R), `.r<R>v<K>`
-# (review K), `.r<R>x[<K>][r]` (the cross-thread step for chunk K of the notes, no number for the
-# first, and its fresh session) and `.r<R>g[r]` (the cite gate and its fresh session). $execution
-# must be an execution's name, letters, digits, `_` and `-` starting with a letter or digit, or
-# nothing is.
+# when its time limit stopped it). $execution must be an execution's name, letters, digits, `_`
+# and `-` starting with a letter or digit, or nothing is.
 def session_name($execution):
 	type == "string"
 	and ($execution | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_-]*$"))
-	and test("^" + $execution + "([.]a[1-9][0-9]?)?(-retry|[.]r[1-9][0-9]*(w[1-9][0-9]*|v[1-9][0-9]*|x([2-9]|[1-9][0-9]+)?r?|gr?)|[.]t[1-9][0-9]*|[.]c[1-9][0-9]*[rab]?)?$");
+	and test("^" + $execution + "([.]a[1-9][0-9]?)?(-retry|[.]t[1-9][0-9]*|[.]c[1-9][0-9]*[rab]?)?$");
 
 # The shape of the record path a disposition or a note names.
 def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");

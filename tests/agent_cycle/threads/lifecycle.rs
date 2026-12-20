@@ -67,17 +67,31 @@ fn session_names_taken(execution: &str, names: &[&str]) -> Result<Vec<bool>> {
 }
 
 /// The runner's one pattern of session names takes every name an execution gives its sessions, in
-/// its first task attempt and in a later one, a maintenance pass's chunk sessions, their fresh
-/// sessions and the two halves of a chunk run again among them, and the earlier thread mode's
-/// review sessions and cross-thread sessions after the first, numbered from 2; and no name of
-/// another execution, of an attempt numbered 0 or with a leading zero, of a review session
-/// numbered 0, of a cross-thread session numbered 0 or 1 or with a leading zero, or of another
+/// its first task attempt and in a later one: a windows cycle's session and its retry, a
+/// maintenance pass's chunk sessions, their fresh sessions and the two halves of a chunk run again
+/// among them, and thread mode's `ctx extract` threads; and no name of another execution, of an
+/// attempt numbered 0 or with a leading zero, of the earlier thread mode's round sessions
+/// (workers, reviews, cross-thread chunks and cite gates), which nothing reads now, or of another
 /// shape.
 #[test]
 fn one_session_name_pattern_takes_both_attempt_forms_and_nothing_else() -> Result<()> {
     let taken = [
         "trial-test",
         "trial-test-retry",
+        "trial-test.a1",
+        "trial-test.a1-retry",
+        "trial-test.c1",
+        "trial-test.c68r",
+        "trial-test.a2.c3",
+        "trial-test.a2.c3r",
+        "trial-test.c1a",
+        "trial-test.c12b",
+        "trial-test.a2.c3a",
+        "trial-test.t1",
+        "trial-test.t12",
+        "trial-test.a2.t3",
+    ];
+    let refused = [
         "trial-test.r1w1",
         "trial-test.r9w8",
         "trial-test.r1x",
@@ -91,23 +105,9 @@ fn one_session_name_pattern_takes_both_attempt_forms_and_nothing_else() -> Resul
         "trial-test.r1gr",
         "trial-test.a2.r9g",
         "trial-test.a2.r9gr",
-        "trial-test.a1",
-        "trial-test.a1-retry",
         "trial-test.a1.r1w1",
         "trial-test.a12.r2x",
         "trial-test.a99.r9xr",
-        "trial-test.c1",
-        "trial-test.c68r",
-        "trial-test.a2.c3",
-        "trial-test.a2.c3r",
-        "trial-test.c1a",
-        "trial-test.c12b",
-        "trial-test.a2.c3a",
-        "trial-test.t1",
-        "trial-test.t12",
-        "trial-test.a2.t3",
-    ];
-    let refused = [
         "trial-test2",
         "trial-test.a0",
         "trial-test.a01",
@@ -178,9 +178,9 @@ fn the_thread_report_reads_every_attempt_of_its_execution() -> Result<()> {
     let dir = h.root.join("sessions");
     std::fs::create_dir(&dir)?;
     for (session, key) in [
-        ("trial-test.r1w1", "A"),
-        ("trial-test.a1.r1w1", "B"),
-        ("trial-test2.r1w1", "C"),
+        ("trial-test", "A"),
+        ("trial-test.a1", "B"),
+        ("trial-test2", "C"),
     ] {
         std::fs::write(
             dir.join(format!("{session}.result.json")),
@@ -208,14 +208,14 @@ fn the_thread_report_reads_every_attempt_of_its_execution() -> Result<()> {
         .collect();
     assert_eq!(
         sessions,
-        BTreeSet::from(["trial-test.a1.r1w1", "trial-test.r1w1"]),
+        BTreeSet::from(["trial-test", "trial-test.a1"]),
         "{rows}"
     );
     Ok(())
 }
 
 /// A sessions directory as a share a schedule runs on holds it after about a month: 30,000 results
-/// of other executions, `ctx-agent-execution-<n>.r1w1`, and one each of `ctx-agent-target` and
+/// of other executions, `ctx-agent-execution-<n>`, and one each of `ctx-agent-target` and
 /// `ctx-agent-target2`, every one with thread `k`, cost 0.5, one second and one turn. Their paths
 /// together pass the command-line limit for one program.
 fn long_running_share(h: &ReportFixture) -> Result<std::path::PathBuf> {
@@ -227,10 +227,10 @@ fn long_running_share(h: &ReportFixture) -> Result<std::path::PathBuf> {
         .to_string()
     };
     for i in 0..30_000 {
-        let session = format!("ctx-agent-execution-{i}.r1w1");
+        let session = format!("ctx-agent-execution-{i}");
         std::fs::write(dir.join(format!("{session}.result.json")), result(&session))?;
     }
-    for session in ["ctx-agent-target.r1w1", "ctx-agent-target2.r1w1"] {
+    for session in ["ctx-agent-target", "ctx-agent-target2"] {
         std::fs::write(dir.join(format!("{session}.result.json")), result(session))?;
     }
     Ok(dir)
@@ -261,7 +261,7 @@ fn the_thread_report_reads_its_execution_among_thirty_thousand_others() -> Resul
         rows.lines().collect::<Vec<_>>(),
         [
             "thread_key\tsession\toutcome\tcost_usd\twall_seconds\tturns",
-            "k\tctx-agent-target.r1w1\tnot-done\t0.5\t1\t1",
+            "k\tctx-agent-target\tnot-done\t0.5\t1\t1",
             "total\t\t\t0.5\t1\t1"
         ],
         "{rows}"
@@ -289,8 +289,8 @@ fn the_thread_report_without_an_execution_reads_thirty_thousand_results() -> Res
         lines.last().copied(),
         Some("total\t\t\t15001\t30002\t30002")
     );
-    ensure!(lines.contains(&"k\tctx-agent-target.r1w1\tnot-done\t0.5\t1\t1"));
-    ensure!(lines.contains(&"k\tctx-agent-execution-29999.r1w1\tnot-done\t0.5\t1\t1"));
+    ensure!(lines.contains(&"k\tctx-agent-target\tnot-done\t0.5\t1\t1"));
+    ensure!(lines.contains(&"k\tctx-agent-execution-29999\tnot-done\t0.5\t1\t1"));
     Ok(())
 }
 
@@ -604,6 +604,9 @@ fn a_session_name_longer_than_a_session_id_starts_nothing() -> Result<()> {
     Ok(())
 }
 
+/// A review session's result, which the earlier thread mode left on a share and which no
+/// execution's session names take now, is still named `review` in a report of the whole
+/// directory.
 #[test]
 fn thread_report_names_a_review_session_review() -> Result<()> {
     let h = ReportFixture::new("review-thread-report")?;
@@ -620,7 +623,6 @@ fn thread_report_names_a_review_session_review() -> Result<()> {
     let out = std::process::Command::new("sh")
         .arg(crate::fixtures::repo().join("runner/thread-report.sh"))
         .arg(&dir)
-        .arg("trial-test")
         .output()?;
     ensure!(
         out.status.success(),

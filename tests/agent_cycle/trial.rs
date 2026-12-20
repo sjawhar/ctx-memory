@@ -21,8 +21,8 @@ fn report(dir: &Path) -> Result<Output> {
 fn thread_report_gives_each_thread_its_sessions_cost_and_wall_time() -> Result<()> {
     let dir = scratch("thread-report")?;
     for (name, threads, cost, ended) in [
-        ("trial-A.r1w1", vec!["A"], 0.42, 160),
-        ("trial-A.r1w2", vec!["B", "C"], 1.0, 200),
+        ("trial-A", vec!["A"], 0.42, 160),
+        ("trial-A.a1", vec!["B", "C"], 1.0, 200),
     ] {
         let done=threads.iter().map(|key|json!({"thread":key,"dispositions":[{"record":"decisions/x.md","pointers":[]}]})).collect::<Vec<_>>();
         std::fs::write(
@@ -45,9 +45,9 @@ fn thread_report_gives_each_thread_its_sessions_cost_and_wall_time() -> Result<(
         rows,
         vec![
             "thread_key\tsession\toutcome\tcost_usd\twall_seconds\tturns",
-            "A\ttrial-A.r1w1\twritten\t0.42\t60\t2",
-            "B\ttrial-A.r1w2\twritten\t0.5\t50\t1",
-            "C\ttrial-A.r1w2\twritten\t0.5\t50\t1",
+            "B\ttrial-A.a1\twritten\t0.5\t50\t1",
+            "C\ttrial-A.a1\twritten\t0.5\t50\t1",
+            "A\ttrial-A\twritten\t0.42\t60\t2",
             "total\t\t\t1.42\t160\t4"
         ]
     );
@@ -58,9 +58,9 @@ fn thread_report_gives_each_thread_its_sessions_cost_and_wall_time() -> Result<(
 fn thread_report_fails_when_a_thread_has_no_cost_line() -> Result<()> {
     let dir = scratch("thread-report-no-cost")?;
     std::fs::write(
-        dir.join("trial-A.r1w1.result.json"),
+        dir.join("trial-A.result.json"),
         serde_json::to_vec(
-            &json!({"session":"trial-A.r1w1","threads":["echo:C0EXAMPLE01/1"],"done":[],"cost":null,"started":100,"ended":160,"turns":0}),
+            &json!({"session":"trial-A","threads":["echo:C0EXAMPLE01/1"],"done":[],"cost":null,"started":100,"ended":160,"turns":0}),
         )?,
     )?;
     let out = report(&dir)?;
@@ -80,6 +80,88 @@ fn thread_report_refuses_an_empty_population_instead_of_reporting_zero_cost() ->
     Ok(())
 }
 
+/// A thread-mode job log: the runner's own lines, the `message_end` and `extract_end` lines
+/// `ctx extract` printed for execution `trial-A` (thread `A` twice called, thread `B` skipped,
+/// thread `C` filtered), a windows session's turn, which names no thread, and a line of execution
+/// `trial-AB`, whose name `trial-A` begins.
+fn job_log(cost_of_a: serde_json::Value) -> String {
+    let turn =
+        |session: &str, thread: Option<&str>, cost: serde_json::Value, stop: &str, ms: u64| {
+            let mut line = json!({"type":"message_end","session":session,"cost":cost,
+            "usage":{"input":1000,"cacheRead":0,"cacheWrite":0,"output":10},
+            "message":{"role":"assistant","stopReason":stop},"tool_calls":0,"duration_ms":ms});
+            if let (Some(object), Some(key)) = (line.as_object_mut(), thread) {
+                object.insert("thread".to_owned(), json!(key));
+            }
+            line.to_string()
+        };
+    [
+        "run-cycle: the server answered a read in 1s".to_owned(),
+        turn("trial-A.t1", Some("A"), cost_of_a, "toolUse", 30000),
+        turn("trial-A.t1", Some("A"), json!(0.25), "toolUse", 10000),
+        json!({"type":"extract_end","thread":"A","covered_through":"20261127T020000Z-0000"}).to_string(),
+        "ctx extract: A written calls 2 cost 0.75 seconds 40 puts 2 extractor x covered_through 20261127T020000Z-0000".to_owned(),
+        turn("trial-A.a1.t2", Some("B"), json!(0), "skipped", 500),
+        turn("trial-A.a1.t3", Some("C"), json!(0), "filtered", 1500),
+        turn("trial-A", None, json!(4), "stop", 9000),
+        turn("trial-AB.t1", Some("wrong"), json!(9), "toolUse", 9000),
+    ]
+    .join("\n")
+        + "\n"
+}
+
+/// thread-report.sh over a job log gives each thread of the execution the sum of its
+/// `message_end` lines' cost and `duration_ms`, counts as turns only the lines of a model call,
+/// and says which threads made none; it reads no line of another execution and no turn that
+/// names no thread.
+#[test]
+fn thread_report_gives_each_thread_of_a_job_log_its_lines_cost_seconds_and_turns() -> Result<()> {
+    let dir = scratch("thread-report-lines")?;
+    let log = dir.join("job.log");
+    std::fs::write(&log, job_log(json!(0.5)))?;
+    let out = report(&log)?;
+    remove_scratch(&dir)?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout)?.lines().collect::<Vec<_>>(),
+        [
+            "thread_key\tsession\toutcome\tcost_usd\twall_seconds\tturns",
+            "A\ttrial-A.t1\tcalled\t0.75\t40\t2",
+            "B\ttrial-A.a1.t2\tskipped\t0\t0.5\t0",
+            "C\ttrial-A.a1.t3\tfiltered\t0\t1.5\t0",
+            "total\t\t\t0.75\t42\t2"
+        ]
+    );
+    Ok(())
+}
+
+/// A `message_end` line whose cost is not a number makes its thread's cost unknown, and the
+/// report fails naming the thread, never a cost of zero; a log with no thread's line is no
+/// report of zero cost either.
+#[test]
+fn thread_report_of_a_job_log_fails_on_a_line_with_no_cost_and_on_no_line() -> Result<()> {
+    let dir = scratch("thread-report-lines-no-cost")?;
+    let log = dir.join("job.log");
+    std::fs::write(&log, job_log(json!(null)))?;
+    let missing = report(&log)?;
+    std::fs::write(&log, "run-cycle: nothing to ingest\n")?;
+    let empty = report(&log)?;
+    remove_scratch(&dir)?;
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("no cost for thread A"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    assert_eq!(empty.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("no message_end lines"));
+    Ok(())
+}
+
 mod driver {
     use crate::filesystem::{make_runner_root, AgentUser};
     use crate::fixtures::{
@@ -91,9 +173,7 @@ mod driver {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output, Stdio};
 
-    mod review_reports;
-    mod turn_accounting;
-    mod worker_verdicts;
+    mod extraction;
 
     fn git(dir: &Path, args: &[&str]) -> Result<()> {
         let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
@@ -103,6 +183,15 @@ mod driver {
             String::from_utf8_lossy(&out.stderr)
         );
         Ok(())
+    }
+    fn git_output(dir: &Path, args: &[&str]) -> Result<String> {
+        let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8(out.stdout)?.trim_end().to_owned())
     }
     /// The tree and data directory the real `ctx resolve` reads when the fake `ctx` passes a
     /// resolve on to it: two messages of one echo thread, the cited one quoting a header newer
@@ -141,8 +230,32 @@ mod driver {
         )?;
         Ok(())
     }
+    /// The other repository's files the trial overlays on its base, as a repository of their own
+    /// at `dir`, committed on `main`: the schemas, extract.toml, the filter samples, the ingest
+    /// notes and rules.md. Returns the commit.
+    fn write_overlay(dir: &Path) -> Result<String> {
+        std::fs::create_dir_all(dir.join("schemas"))?;
+        std::fs::create_dir_all(dir.join("samples"))?;
+        git(dir, &["init", "-q", "-b", "main"])?;
+        git(dir, &["config", "user.email", "example-person@example.org"])?;
+        git(dir, &["config", "user.name", "Example Person"])?;
+        for (path, text) in [
+            ("schemas/meeting.yaml", "type: object\nproperties:\n  event: {type: string}\n"),
+            ("extract.toml", "[meetings]\ntranscript_streams = [\"meet\"]\n\n[[filter]]\nname = \"build requests\"\nchannel = \"C0EXAMPLE01\"\npattern = \"^Build request:\"\n"),
+            ("samples/filter.jsonl", "{\"pointer\":\"echo:C0EXAMPLE01/build\",\"stream\":\"C0EXAMPLE01\",\"text\":\"Build request: the farm\",\"expect\":\"drop\"}\n{\"pointer\":\"echo:C0EXAMPLE01/reply\",\"stream\":\"C0EXAMPLE01\",\"text\":\"Settled source\",\"expect\":\"keep\"}\n"),
+            ("ingest-notes.md", "---\ntype: note\ntitle: Ingest notes\n---\nOverlay ingest notes.\n"),
+            ("rules.md", "---\ntype: rules\ningest_notes: ingest-notes.md\n---\nOverlay rules.\n"),
+            ("README.md", "Not overlaid.\n"),
+        ] {
+            std::fs::write(dir.join(path), text)?;
+        }
+        git(dir, &["add", "."])?;
+        git(dir, &["commit", "-qm", "overlay"])?;
+        git_output(dir, &["rev-parse", "HEAD"])
+    }
     struct Rig {
         root: PathBuf,
+        overlay_commit: String,
     }
     impl Rig {
         fn new() -> Result<Self> {
@@ -172,6 +285,7 @@ mod driver {
             }
             git(&root.join("base"), &["add", "."])?;
             git(&root.join("base"), &["commit", "-qm", "base"])?;
+            let overlay_commit = write_overlay(&root.join("overlay"))?;
             std::fs::write(
                 root.join("threads.txt"),
                 "echo:C0EXAMPLE01/reply\necho:C0EXAMPLE02/reply\n",
@@ -226,7 +340,10 @@ mod driver {
             write_executable(&root.join("bin/run-cycle.sh"), RUNNER)?;
             write_executable(&root.join("s1/bin/ctx"), CTX)?;
             write_executable(&root.join("s1/runner/run-cycle.sh"), RUNNER)?;
-            Ok(Self { root })
+            Ok(Self {
+                root,
+                overlay_commit,
+            })
         }
         /// The trial over this rig: `commit_c` makes run C commit, and `lease` passes a lease
         /// bucket and the principal its servers admit. `TEST_UMASK`, when a test sets it, is the
@@ -240,28 +357,13 @@ mod driver {
             lease: bool,
             control: bool,
         ) -> Result<Command> {
-            self.command_for(
-                &repo().join("runner/thread-trial.sh"),
-                commit_c,
-                lease,
-                control,
-            )
-        }
-        /// The trial at `script`, a copy installed elsewhere, over this rig.
-        fn command_for(
-            &self,
-            script: &Path,
-            commit_c: bool,
-            lease: bool,
-            control: bool,
-        ) -> Result<Command> {
             let mut cmd = Command::new("sh");
             cmd.args([
                 "-c",
                 "[ -z \"${TEST_UMASK-}\" ] || umask \"$TEST_UMASK\"; exec sh \"$@\"",
                 "sh",
             ])
-            .arg(script)
+            .arg(repo().join("runner/thread-trial.sh"))
             .arg("--tree-remote")
             .arg(self.root.join("base"))
             .arg("--data")
@@ -272,6 +374,10 @@ mod driver {
             .arg(self.root.join("records.txt"))
             .arg("--c3-settling")
             .arg(self.root.join("settling.txt"))
+            .arg("--overlay-remote")
+            .arg(self.root.join("overlay"))
+            .args(["--overlay-commit", &self.overlay_commit])
+            .args(["--filter-samples", "samples/filter.jsonl"])
             .arg("--windows-root")
             .arg(self.root.join("s1"))
             .arg("--out")
@@ -315,6 +421,14 @@ mod driver {
                 self.root.join("out").join(name),
             )?)?)
         }
+        /// The lines file `name` under the rig's root holds, or none when it is missing.
+        fn lines(&self, name: &str) -> Vec<String> {
+            std::fs::read_to_string(self.root.join(name))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
     }
     impl Drop for Rig {
         fn drop(&mut self) {
@@ -322,12 +436,33 @@ mod driver {
         }
     }
     /// The `ctx` the trial and its runners call. `serve` notes in `server-starts` whether its
-    /// state directory held anything, and binds (writes `server-<port>`) once its index is built:
-    /// at once, or, over the whole share with no index in its state directory, after
-    /// `TEST_BUILD_SECONDS`, as the real server builds its index before it binds. It binds
-    /// earlier only at its `--index-wait` (90 seconds unless named), and a thread read before the
-    /// build ends then fails, as the real client gives up a request after 120 seconds. `thread`
-    /// refuses a pointer that names `refused`, as the real one refuses an unregistered pointer.
+    /// state directory held anything, and binds (writes `server-<port>`, `server-<port>.data`
+    /// with its data directory, and its pid) once its index is built: at once, or, over the whole
+    /// share with no index in its state directory, after `TEST_BUILD_SECONDS`, as the real server
+    /// builds its index before it binds. It binds earlier only at its `--index-wait` (90 seconds
+    /// unless named), and a thread read before the build ends then fails, as the real client
+    /// gives up a request after 120 seconds. `thread` refuses a pointer that names `refused`, as
+    /// the real one refuses an unregistered pointer, and answers a pointer with `thread-answer`
+    /// when a test wrote one, built once for every pointer.
+    ///
+    /// `thread --unit <key>` answers the unit the server's tree and data give: the thread's
+    /// messages in the data's windows, less those `omitted` names (counted in `omitted`, plus
+    /// `unit-omitted`'s number), each record of the tree that names the key, as a given record,
+    /// the records `candidates` gives the key (`<key> <path>` a line) as candidates, each pointer
+    /// a given record names outside the thread as a cited excerpt, and the thread's ledger entry.
+    ///
+    /// `extract filter --check` notes the files it checks in `filter-checked` and fails while
+    /// `filter-fails` exists. `extract <key>` stands in for one thread's extraction as the runner
+    /// starts it: a thread whose ledger entry exists is skipped, with a cost-0 `skipped` line
+    /// and no request; any other makes a request, noted in `requests` as `<session> <key>`, and
+    /// prints one call's line, or the lines `lines-<run>` gives the key. Thread `echo:C0EXAMPLE01`
+    /// writes both records (as `b-<name>` says in run B), in one commit with the trailer
+    /// `Ctx-Thread: <key>` (`trailer-<run>` names another thread, or none when empty); a thread
+    /// that `held` names as `<run> <key>` writes no entry and exits 1. Every other thread writes
+    /// nothing. Run C writes again with `TEST_COMMIT_C=1`, run subset-B writes nothing with
+    /// `subset-unchanged`, run subset-C writes again with `subset-c-writes`, and run Cprime adds
+    /// `decisions/new.md` with `cprime-new` and changes `decisions/example.md` with
+    /// `cprime-change`.
     const CTX: &str = r#"#!/bin/sh
 set -eu
 memory=
@@ -339,12 +474,13 @@ rules) git clone -q "$CTX_MEMORY_REMOTE" "$memory";echo '{"data":{}}' ;;
 serve)
  case "$*" in *8182*) slot=8182;;*) slot=8181;;esac
  if [ -n "$(ls -A "$CTX_STATE_DIR" 2>/dev/null)" ]; then echo "$slot kept" >> "$TEST_ROOT/server-starts"; else echo "$slot empty" >> "$TEST_ROOT/server-starts"; fi
- rm -f "$TEST_ROOT/server-$slot.pid" "$TEST_ROOT/server-$slot"
+ rm -f "$TEST_ROOT/server-$slot.pid" "$TEST_ROOT/server-$slot" "$TEST_ROOT/server-$slot.data"
  wait=90 previous=
  for arg in "$@"; do [ "$previous" != --index-wait ] || wait="$arg"; previous="$arg"; done
  build=0
  if [ "${CTX_DATA_DIR##*/}" = trial-data ] && [ ! -e "$CTX_STATE_DIR/built" ]; then build="${TEST_BUILD_SECONDS:-0}"; fi
  if [ "$wait" -lt "$build" ]; then sleep "$wait"; : > "$TEST_ROOT/index-building-$slot"; else sleep "$build"; fi
+ echo "$CTX_DATA_DIR" > "$TEST_ROOT/server-$slot.data"
  echo "$CTX_MEMORY_REMOTE" > "$TEST_ROOT/server-$slot"
  echo "$$" > "$TEST_ROOT/server-$slot.pid"
  if [ -e "$TEST_ROOT/index-building-$slot" ]; then sleep $((build-wait)); rm -f "$TEST_ROOT/index-building-$slot"; fi
@@ -357,12 +493,33 @@ protocol)
  kill -0 "$(cat "$TEST_ROOT/server-$slot.pid" 2>/dev/null)" 2>/dev/null
  test -f "$TEST_ROOT/server-$slot"
  # This release's protocol (src/protocol.rs), which the runner checks before any session.
- echo '{"data":{"client":5,"server":5}}' ;;
+ echo '{"data":{"client":6,"server":6}}' ;;
 marker) echo '{"data":{"marker":{"version":1,"window":"20261127T010000Z-0000"}}}' ;;
 thread)
  server="${CTX_SERVER-}"
  if [ -n "$server" ] && [ -e "$TEST_ROOT/index-building-${server##*:}" ]; then echo 'ctx: the server did not answer within 120s' >&2; exit 1; fi
  case "$*" in
+ *--unit*)
+  key= take=
+  for arg do if [ -n "$take" ]; then key="$arg"; take=; fi; [ "$arg" != --unit ] || take=1; done
+  slot="${server##*:}"
+  data=$(cat "$TEST_ROOT/server-$slot.data"); remote=$(cat "$TEST_ROOT/server-$slot")
+  echo "$slot $key" >> "$TEST_ROOT/unit-reads"
+  messages=$(for dir in "$data"/windows/*; do [ -f "$dir/records.jsonl" ] || continue; jq -c --arg key "$key" --arg window "${dir##*/}" 'select(.record.thread == $key) | {pointer: .record.pointer, window: $window}' < "$dir/records.jsonl"; done | jq -sc .)
+  omitted='[]'; [ ! -f "$TEST_ROOT/omitted" ] || omitted=$(jq -Rnc '[inputs]' < "$TEST_ROOT/omitted")
+  extra=0; [ ! -f "$TEST_ROOT/unit-omitted" ] || extra=$(cat "$TEST_ROOT/unit-omitted")
+  records=$(git --git-dir="$remote" grep -l -F "$key" main -- '*.md' | sed 's/^main://' | jq -Rnc '[inputs | {path: .}]')
+  cited=$(printf '%s' "$records" | jq -r '.[].path' | while IFS= read -r path; do git --git-dir="$remote" show "main:$path" | grep -oE '(echo|github|gmail):[A-Za-z0-9._/@#-]*' | awk -v path="$path" '{print $0 "\t" path}'; done |
+   jq -Rnc --arg key "$key" '[inputs | split("\t") | select(.[0] != $key and (.[0] | startswith($key + "/") | not))] | group_by(.[0]) | map({pointer: .[0][0], cited_by: (map(.[1]) | unique)})')
+  candidates='[]'; [ ! -f "$TEST_ROOT/candidates" ] || candidates=$(jq -Rnc --arg key "$key" '[inputs | split(" ") | select(.[0] == $key) | {path: .[1], found_by: [{join: "author"}]}]' < "$TEST_ROOT/candidates")
+  entry="$data/threads/ledger/$(printf '%s' "$key" | sha256sum | cut -c1-64).json"
+  ledger=null; [ ! -f "$entry" ] || ledger=$(cat "$entry")
+  jq -nc --arg key "$key" --argjson messages "$messages" --argjson omitted "$omitted" --argjson extra "$extra" \
+   --argjson records "$records" --argjson cited "$cited" --argjson candidates "$candidates" --argjson ledger "$ledger" \
+   '{data:{thread_key:$key,replay:true,messages:[$messages[] | select(.pointer | IN($omitted[]) | not)],
+     omitted:(([$messages[] | select(.pointer | IN($omitted[]))] | length) + $extra),
+     records:$records,cited:$cited,candidates:$candidates,ledger:$ledger}}'
+  exit 0 ;;
  *--record*)
   # A test names more thread keys of a record in record-keys, one "<record> <key>" a line.
   eval "last=\${$#}"
@@ -371,14 +528,84 @@ thread)
    keys=$(jq -Rnc --arg record "$last" '["echo:C0EXAMPLE01"] + [inputs|split(" ")|select(.[0]==$record)|.[1]]' < "$TEST_ROOT/record-keys")
   fi ;;
  *refused*) echo '{"version":1,"command":"thread","error":{"message":"invalid or unregistered pointer"}}'; exit 1 ;;
- *) eval "last=\${$#}"; keys="$(jq -nc --arg key "${last%%/*}" '[$key]')" ;;
+ *) if [ -f "$TEST_ROOT/thread-answer" ]; then cat "$TEST_ROOT/thread-answer"; exit 0; fi
+  keys=$(for arg do case "$arg" in thread|--*) ;; *) printf '%s\n' "${arg%%/*}" ;; esac; done | jq -Rnc '[inputs] | unique') ;;
  esac
  # A test names thread keys that hold no stored message in empty-keys, one a line.
  count=2; [ ! -f "$TEST_ROOT/no-eligible" ] || count=0
  empty='[]'; [ ! -f "$TEST_ROOT/empty-keys" ] || empty=$(jq -Rnc '[inputs]' < "$TEST_ROOT/empty-keys")
  jq -nc --argjson keys "$keys" --argjson count "$count" --argjson empty "$empty" '{data:{threads:[$keys[]|. as $key|{thread_key:$key,records:[],stored_messages:(if any($empty[];.==$key) then 0 else $count end)}]}}' ;;
+extract)
+ shift
+ printf 'extract %s\n' "$*" >> "$TEST_ROOT/extracts"
+ if [ "${1-}" = filter ]; then
+  { cat "$3"; cat "$5"; } >> "$TEST_ROOT/filter-checked"
+  if [ -f "$TEST_ROOT/filter-fails" ]; then echo 'ctx extract filter: 1 must-drop, 1 must-keep, 1 wrong'; exit 1; fi
+  echo 'ctx extract filter: 1 must-drop, 1 must-keep, 0 wrong'; exit 0
+ fi
+ session= first=1
+ while [ "$#" -gt 1 ]; do
+  case "$1" in --replay) shift ;; --session) session="$2"; shift 2 ;; --first) first="$2"; shift 2 ;; *) break ;; esac
+ done
+ key="$1"
+ run="${session#trial-}"; run="${run%%.a*}"
+ turn="$session.t$first"
+ slot="${CTX_SERVER##*:}"
+ data=$(cat "$TEST_ROOT/server-$slot.data"); remote=$(cat "$TEST_ROOT/server-$slot")
+ entry="$data/threads/ledger/$(printf '%s' "$key" | sha256sum | cut -c1-64).json"
+ line() {
+  jq -nc --arg session "$turn" --arg key "$key" --arg stop "$1" --argjson cost "$2" --argjson input "$3" \
+   '{type:"message_end",severity:"INFO",session:$session,thread:$key,cost:$cost,usage:{input:$input,cacheRead:0,cacheWrite:0,output:0},message:{role:"assistant",stopReason:$stop},tool_calls:0,duration_ms:30000}'
+ }
+ end() { jq -nc --arg key "$key" --arg covered "$1" '{type:"extract_end",thread:$key,covered_through:(if $covered == "" then null else $covered end)}'; }
+ fixture="$TEST_ROOT/lines-$run"
+ force=false
+ [ "$run" != C ] || [ "$TEST_COMMIT_C" != 1 ] || force=true
+ [ "$run" != subset-C ] || [ ! -f "$TEST_ROOT/subset-c-writes" ] || force=true
+ if [ -f "$entry" ] && [ "$force" = false ]; then
+  if [ -f "$fixture" ]; then jq -c --arg key "$key" 'select(.thread == $key)' "$fixture"; else line skipped 0 0; fi
+  end "$(jq -r '.covered_through' "$entry")"
+  exit 0
+ fi
+ printf '%s %s\n' "$session" "$key" >> "$TEST_ROOT/requests"
+ if [ -f "$fixture" ]; then jq -c --arg key "$key" 'select(.thread == $key)' "$fixture"
+ else
+  cost=0.5; [ ! -f "$TEST_ROOT/no-cost" ] || [ "$key" != echo:C0EXAMPLE01 ] || cost=null
+  line toolUse "$cost" 1000
+ fi
+ if grep -qxF "$run $key" "$TEST_ROOT/held" 2>/dev/null; then end ''; exit 1; fi
+ outcome=unchanged commit=null
+ if [ "$key" = echo:C0EXAMPLE01 ] && { [ "$run" != subset-B ] || [ ! -f "$TEST_ROOT/subset-unchanged" ]; }; then
+  clone=$(mktemp -d "$TEST_ROOT/work.XXXXXX")
+  git clone -q "$remote" "$clone"
+  git -C "$clone" config user.email example-person@example.org
+  git -C "$clone" config user.name 'Example Person'
+  for name in example other; do
+   case "$name" in other) source=echo:C0EXAMPLE09/x;; *) source=echo:C0EXAMPLE01/reply;; esac
+   if [ "$run" = B ] && [ -f "$TEST_ROOT/b-$name" ]; then cp "$TEST_ROOT/b-$name" "$clone/decisions/$name.md"
+   else
+    { printf '%s\n' --- 'type: question' 'status: answered' "source: $source" --- '# new reply'; [ "$force" = false ] || echo 'second run'; } > "$clone/decisions/$name.md"
+   fi
+  done
+  if [ "$run" = Cprime ] && [ -f "$TEST_ROOT/cprime-new" ]; then printf '%s\n' --- 'type: question' 'status: open' 'source: echo:C0EXAMPLE01/reply' --- '# minted again' > "$clone/decisions/new.md"; fi
+  if [ "$run" = Cprime ] && [ -f "$TEST_ROOT/cprime-change" ]; then echo 'reworded' >> "$clone/decisions/example.md"; fi
+  git -C "$clone" add -A
+  if ! git -C "$clone" diff --cached --quiet; then
+   thread="$key"; [ ! -f "$TEST_ROOT/trailer-$run" ] || thread=$(cat "$TEST_ROOT/trailer-$run")
+   trailers="Ctx-Extractor: example"
+   [ -z "$thread" ] || trailers="Ctx-Thread: $thread
+$trailers"
+   git -C "$clone" commit -qm "put records of $key" -m "$trailers"
+   git -C "$clone" push -q origin HEAD:main
+   outcome=written commit="\"$(git -C "$clone" rev-parse HEAD)\""
+  fi
+ fi
+ mkdir -p "${entry%/*}"
+ jq -nc --arg key "$key" --arg outcome "$outcome" --argjson commit "$commit" --arg by "$turn" \
+  '{version:1,thread_key:$key,thread_version:"example",extractor_version:"example",covered_through:"20261127T020000Z-0000",outcome:$outcome,commit:$commit,reason:null,by:$by,at:"2026-12-20T00:00:00Z"}' > "$entry"
+ end 20261127T020000Z-0000 ;;
 record)
- if [ -f "$TEST_ROOT/hold-records" ] && grep -qs '^trial-C' "$TEST_ROOT/replays"; then : > "$TEST_ROOT/records-started"; sleep 5; fi
+ if [ -f "$TEST_ROOT/hold-records" ] && grep -qs '^trial-Cprime' "$TEST_ROOT/replays"; then : > "$TEST_ROOT/records-started"; sleep 5; fi
  path="$3"
  text=$(git -C "$memory" show "HEAD:$path")
  status=$(printf '%s\n' "$text" | jq -Rsr 'split("\n")|map(select(startswith("status: ")))|first|sub("status: ";"")')
@@ -388,11 +615,6 @@ record)
  jq -nc --arg status "$status" --arg kind "$kind" --arg pointer "$pointer" --argjson cites "$cites" '{data:{frontmatter:{type:$kind,status:$status,source:$pointer},cites:$cites}}' ;;
 resolve)
  shift
- if [ -f "$TEST_ROOT/omit-newest" ]; then
-  case "$*" in
-   *--newest*) jq -nc '{data:{results:[{text:"Old",records:[{pointer:"echo:C0EXAMPLE01/old",ts:"2026-11-27T00:00:00Z"}]}]}}'; exit 0 ;;
-  esac
- fi
  case "$*" in
   *C0EXAMPLE02*) jq -nc '{data:{results:[{text:"Other",records:[{pointer:"echo:C0EXAMPLE02/reply",ts:"2026-11-27T03:00:00Z"}]}]}}'; exit 0 ;;
   *C0EXAMPLE03*) jq -nc '{data:{results:[{text:"Later",records:[{pointer:"echo:C0EXAMPLE03/later",ts:"2026-11-27T04:00:00Z"}]}]}}'; exit 0 ;;
@@ -415,10 +637,16 @@ delta)
 *) echo "unknown ctx $*" >&2;exit 1;;
 esac
 "#;
+    /// The runner the trial starts. Run W, in windows mode, stands in for the S1 release's cycle:
+    /// it commits to the windows control's tree and moves its marker, and exits 1 on every cycle
+    /// with `fail-w` or on the cycle `w-fail-at` names. A replay stands in for thread mode as
+    /// runner/lib/threads.sh runs it: it notes the threads it was given in `replays` and its
+    /// settings in `env-<execution>`, prints `errors-<run>` on its standard error, and runs
+    /// `ctx extract --replay --session <execution> --first <K> <key>` for each key in turn.
     const RUNNER: &str = r#"#!/bin/sh
 set -eu
 echo "$CTX_EXECUTION|${CTX_LEASE_BUCKET-}|$HOME|${CTX_RUNNER_ROOT-}|$CTX_DATA_DIR|$*" >> "$TEST_ROOT/runs"
-printf '%s' "${CTX_REVIEW_CLOSED_PATHS-}" > "$TEST_ROOT/closed-$CTX_EXECUTION-${CLOUD_RUN_TASK_ATTEMPT:-0}"
+env | grep -E '^(CTX_THREADS_PER_SESSION|CTX_REVIEW_[A-Z_]*|CTX_EXTRACT_WORKERS|CTX_INGEST_MODE|CTX_INGEST_WORKERS|CLOUD_RUN_TASK_ATTEMPT)=' | sort > "$TEST_ROOT/env-$CTX_EXECUTION" || :
 printf 'trial-runner: %s\n' "$CTX_EXECUTION"
 if [ "$CTX_EXECUTION" = trial-W ]; then
  s=${CTX_DATA_DIR%/w-data}
@@ -449,283 +677,28 @@ if [ "$CTX_EXECUTION" = trial-W ]; then
   cp "$TEST_ROOT/window-events" "$CTX_DATA_DIR/agent-sessions/trial-W/events.jsonl"
  fi
  [ ! -f "$TEST_ROOT/fail-w" ] || exit 1
+ [ ! -f "$TEST_ROOT/w-fail-at" ] || [ "$count" != "$(cat "$TEST_ROOT/w-fail-at")" ] || exit 1
  exit 0
 fi
-run_name="$CTX_EXECUTION"
-[ "${CLOUD_RUN_TASK_ATTEMPT:-0}" = 0 ] || run_name="$CTX_EXECUTION.a$CLOUD_RUN_TASK_ATTEMPT"
-find "$CTX_DATA_DIR/agent-sessions" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort > "$TEST_ROOT/held-$run_name"
-# The runner's own directory for this call, as run-cycle.sh makes it before any session: a start
-# stamp and nothing else.
-if [ -f "$TEST_ROOT/call-directories" ]; then
- mkdir -p "$CTX_DATA_DIR/agent-sessions/$run_name"
- : > "$CTX_DATA_DIR/agent-sessions/$run_name/.started"
-fi
-# The review verb, which the trial calls after a run's last batch while reviews wait: it notes the
-# call, and empties the waiting reviews from the call that drain-empties-at names on.
-if [ "${1-}" = review ]; then
- echo "$run_name" >> "$TEST_ROOT/review-calls"
- calls=$(grep -c "^$CTX_EXECUTION" "$TEST_ROOT/review-calls")
- if [ -f "$TEST_ROOT/drain-empties-at" ] && [ "$calls" -ge "$(cat "$TEST_ROOT/drain-empties-at")" ]; then
-  jq -c '.reviews = []' "$CTX_DATA_DIR/agent-sessions/thread-state.json" > "$CTX_DATA_DIR/agent-sessions/thread-state.json.new"
-  mv "$CTX_DATA_DIR/agent-sessions/thread-state.json.new" "$CTX_DATA_DIR/agent-sessions/thread-state.json"
- fi
- # A review session of the drain call, sealed as the runner leaves one.
- if [ -f "$TEST_ROOT/drain-session" ]; then
-  mkdir -p "$CTX_DATA_DIR/agent-sessions/$run_name.r1v1"
-  echo '{"type":"message_end","message":{"role":"assistant","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/$run_name.r1v1/events.jsonl"
-  jq -nc --arg session "$run_name.r1v1" '{session:$session,kind:"review",threads:["echo:C0EXAMPLE01"],done:[],worker:"trial-B.r1w1",records:[],verdicts:[],missing:[],cost:0.5,started:300,ended:360,status:0,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$run_name.r1v1.result.json"
- fi
- exit 0
-fi
-if [ "$CTX_EXECUTION" = trial-A ] && [ "${CLOUD_RUN_TASK_ATTEMPT:-0}" = 0 ]; then
+[ "${1-}" = replay ] || { echo "the trial called the runner with $*" >&2; exit 2; }
+if [ "$CTX_EXECUTION" = trial-B ]; then
  s=${CTX_DATA_DIR%/runner-data}
  for path in state-W served-W w-data/agent-sessions w-tree.git; do
   if [ -e "$s/$path" ]; then state=present; else state=absent; fi
   echo "$path $state"
- done > "$TEST_ROOT/w-paths-at-a"
-if [ -f "$TEST_ROOT/live-capture" ]; then
- mkdir -p "$CTX_DATA_DIR/agent-sessions/unsealed"
- chmod 0777 "$CTX_DATA_DIR/agent-sessions/unsealed"
- printf 'unsealed' > "$CTX_DATA_DIR/agent-sessions/unsealed/events.jsonl"
+ done > "$TEST_ROOT/w-paths-at-b"
 fi
-# Directories that are no sealed session with only compressed events: one still open to others,
-# one with a capture beside it, one sealed with an event file the compression kept beside its
-# `.gz`, and one sealed with no event file at all. None may leave the scratch.
-if [ -f "$TEST_ROOT/odd-sessions" ]; then
- for odd in unsealed-gz beside-gz both-gz; do
-  mkdir -p "$CTX_DATA_DIR/agent-sessions/$odd"
-  printf '{}\n' | gzip -c > "$CTX_DATA_DIR/agent-sessions/$odd/events.jsonl.gz"
- done
- chmod 0777 "$CTX_DATA_DIR/agent-sessions/unsealed-gz"
- printf 'live capture' > "$CTX_DATA_DIR/agent-sessions/beside-gz.events.json"
- printf '{}\n' > "$CTX_DATA_DIR/agent-sessions/both-gz/events.jsonl"
- mkdir -p "$CTX_DATA_DIR/agent-sessions/no-events"
-fi
-# A worker's assignment beside its directory, which a review of its records that still waits reads
-# in a later call to build its inputs (runner/lib/review.sh, review_inputs).
-if [ -f "$TEST_ROOT/waiting-review" ]; then
- printf '%s\n' '{"replay":true,"threads":[{"thread_key":"echo:C0EXAMPLE01","stored_messages":2,"records":["decisions/example.md"]}]}' > "$CTX_DATA_DIR/agent-sessions/trial-A.r1w1.threads.json"
-fi
-fi
-if [ "$CTX_EXECUTION" = trial-A ] && [ "${CLOUD_RUN_TASK_ATTEMPT:-0}" = 1 ]; then
- first="$CTX_DATA_DIR/agent-sessions/trial-A.r1w1"
- [ -d "$first" ] || first="$TEST_ROOT/out/sessions/trial-A.r1w1"
- if [ -f "$first/events.jsonl.gz" ] && [ ! -e "$first/events.jsonl" ]; then
-  echo compressed > "$TEST_ROOT/batch-observation"
- else
-  echo uncompressed > "$TEST_ROOT/batch-observation"
- fi
- if [ -f "$TEST_ROOT/waiting-review" ]; then
-  jq -c --argjson threads '["echo:C0EXAMPLE01"]' \
-   '{replay:(.replay//false),threads:[.threads[] | select(.thread_key | IN($threads[])) | {thread_key,stored_messages}]}' \
-   "$CTX_DATA_DIR/agent-sessions/trial-A.r1w1.threads.json" > "$TEST_ROOT/review-inputs" 2>/dev/null ||
-   echo 'no assignment' > "$TEST_ROOT/review-inputs"
- fi
-fi
-echo "$run_name $(tr '\n' ' ' < "$2")" >> "$TEST_ROOT/replays"
-[ ! -e "$CTX_DATA_DIR/agent-sessions/thread-state.json" ] || echo "$run_name" >> "$TEST_ROOT/inherited-state"
+echo "$CTX_EXECUTION $(tr '\n' ' ' < "$2")" >> "$TEST_ROOT/replays"
+run="${CTX_EXECUTION#trial-}"
+[ ! -f "$TEST_ROOT/errors-$run" ] || cat "$TEST_ROOT/errors-$run" >&2
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/hold-b" ]; then : > "$TEST_ROOT/b-started"; { held=0; while [ ! -e "$TEST_ROOT/release-b" ] && [ "$held" -lt 6000 ]; do sleep 0.1; held=$((held + 1)); done; } > /dev/null 2>&1; : > "$TEST_ROOT/b-ended"; fi
-remote=$(cat "$TEST_ROOT/server-8181")
-clone="$TEST_ROOT/work-$run_name"
-git clone -q "$remote" "$clone"
-git -C "$clone" config user.email example-person@example.org
-git -C "$clone" config user.name 'Example Person'
-changed=false
-if [ "$CTX_EXECUTION" != trial-C ] || [ "$TEST_COMMIT_C" = 1 ]; then
- for name in example other; do
-  [ "$name" != other ] || [ "$CTX_EXECUTION" != trial-C ] || [ ! -f "$TEST_ROOT/no-events" ] || continue
-  if [ "$name" = other ] && [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/remove-b" ]; then
-   rm "$clone/decisions/other.md"; continue
-  fi
-  case "$name" in other) source=echo:C0EXAMPLE09/x;;*) source=echo:C0EXAMPLE01/reply;;esac
-  if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/b-$name" ]; then
-   cp "$TEST_ROOT/b-$name" "$clone/decisions/$name.md"
-  else
-   printf '%s\n' --- 'type: question' 'status: answered' "source: $source" --- '# new reply' "$CTX_EXECUTION" > "$clone/decisions/$name.md"
-  fi
- done
- git -C "$clone" add -A
- if ! git -C "$clone" diff --cached --quiet; then
-  changed=true
-  trailer="$run_name.r1w1"
-  if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/gate-session" ]; then trailer="$run_name.r1g"; fi
-  if [ "$CTX_EXECUTION" = trial-C ] && [ -f "$TEST_ROOT/foreign-trailer" ]; then trailer="$(cat "$TEST_ROOT/foreign-trailer")"; fi
-  git -C "$clone" commit -qm "$run_name" -m "Session: $trailer"
-  git -C "$clone" push -q origin main
- fi
-fi
-mkdir -p "$CTX_DATA_DIR/agent-sessions"
-if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-session" ]; then
- # One review session of B's worker: one record confirmed, one changed, one review still waiting.
- # Its result also lists other.md as missing, so the verdicts table has a `none` row. Its map
- # names both records, as the runner writes one for each review chunk.
- echo '{"version":1,"handled":{},"failed":{},"notes":[],"reviews":[{"record":"decisions/other.md","worker":"trial-B.r1w1","threads":["echo:C0EXAMPLE01"],"attempts":0}]}' > "$CTX_DATA_DIR/agent-sessions/thread-state.json"
- jq -nc '{worker:"trial-B.r1w1",records:["decisions/example.md","decisions/other.md"],threads:["echo:C0EXAMPLE01"]}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1v1.review.json"
- # With cited-evidence, the changed verdict's evidence is what B's other.md cites at B's head.
- other_evidence=echo:C0EXAMPLE01/reply
- [ ! -f "$TEST_ROOT/cited-evidence" ] || other_evidence=echo:C0EXAMPLE09/x
- # review-interval: a JSON object that replaces the result's started and ended (seconds).
- interval='{"started":100,"ended":220}'; [ ! -f "$TEST_ROOT/review-interval" ] || interval=$(cat "$TEST_ROOT/review-interval")
- jq -nc --arg other "$other_evidence" --argjson interval "$interval" '{session:"trial-B.r1v1",kind:"review",threads:["echo:C0EXAMPLE01"],done:[],worker:"trial-B.r1w1",records:["decisions/example.md","decisions/other.md"],
-  verdicts:[{record:"decisions/example.md",verdict:"confirmed",reason:"current",evidence:["echo:C0EXAMPLE01/reply"]},
-   {record:"decisions/other.md",verdict:"changed",reason:"settled",evidence:[$other]}],
-  missing:["decisions/other.md"],cost:1.25,status:0,turns:2} + $interval' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1v1.result.json"
- # review-unread: the review session's events cannot be read: `missing`, no directory at all;
- # `beside`, its capture left beside an unsealed directory, as a failed seal leaves it.
- review_dir="$CTX_DATA_DIR/agent-sessions/trial-B.r1v1" review_events="$CTX_DATA_DIR/agent-sessions/trial-B.r1v1/events.jsonl"
- unread=; [ ! -f "$TEST_ROOT/review-unread" ] || unread=$(cat "$TEST_ROOT/review-unread")
- [ "$unread" = missing ] || mkdir -p "$review_dir"
- if [ "$unread" = beside ]; then chmod 0777 "$review_dir"; review_events="$review_dir.events.json"; fi
- if [ "$unread" = missing ]; then
-  :
- elif [ -f "$TEST_ROOT/review-events" ]; then
-  cp "$TEST_ROOT/review-events" "$review_events"
- else
-  echo '{"type":"message_end","message":{"role":"assistant","content":[]}}' > "$review_events"
- fi
- isolation=passed; [ ! -f "$TEST_ROOT/isolation-failed" ] || isolation=failed
- echo '{"demand_records":2,"demand_sessions":1,"waves":1,"sessions_run":1,"wave_minutes":[15],"reviewed":2,"waiting_after":1,"rate_limited":0,"outside_puts":0,"isolation":"'"$isolation"'"}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1.review-round.json"
- echo '[{"thread":"echo:C0EXAMPLE01","record":"decisions/example.md","pointer":"echo:C0EXAMPLE01/reply","change":"settle","ack":"applied","session":"trial-B.r1x"},{"thread":"echo:C0EXAMPLE01","record":"decisions/other.md","pointer":"echo:C0EXAMPLE01/reply","for":"echo:C0EXAMPLE01/old","change":"update","ack":"declined","reason":"context-only","session":"trial-B.r1x"}]' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1.notes.json"
-else
- echo '{"version":1,"handled":{},"failed":{},"notes":[]}' > "$CTX_DATA_DIR/agent-sessions/thread-state.json"
-fi
-# review-abandoned: two review sessions of B's worker, in rounds 1 and 2, that each stopped at their
-# time limit with other.md left without a verdict; the runner counted an attempt for each and
-# dropped the review, so B's thread state lists none. Each chunk has its map, as the runner
-# writes one before it builds the chunk's inputs.
-if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-abandoned" ]; then
- for review in trial-B.r1v1 trial-B.r2v1; do
-  jq -nc '{worker:"trial-B.r1w1",records:["decisions/other.md"],threads:["echo:C0EXAMPLE01"]}' > "$CTX_DATA_DIR/agent-sessions/$review.review.json"
-  mkdir -p "$CTX_DATA_DIR/agent-sessions/$review"
-  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/$review/events.jsonl"
-  jq -nc --arg session "$review" '{session:$session,kind:"review",threads:["echo:C0EXAMPLE01"],done:[],worker:"trial-B.r1w1",records:["decisions/other.md"],verdicts:[],missing:["decisions/other.md"],cost:0.5,started:300,ended:1200,status:0,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$review.result.json"
- done
-fi
-# review-inputs-failed: two review chunks of B's worker, in rounds 1 and 2, whose inputs could not
-# be built: the runner wrote each chunk's map, ran no session and counted an attempt for each, then
-# dropped the review, so B's thread state lists none and no review result exists.
-if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-inputs-failed" ]; then
- for review in trial-B.r1v1 trial-B.r2v1; do
-  jq -nc '{worker:"trial-B.r1w1",records:["decisions/other.md"],threads:["echo:C0EXAMPLE01"]}' > "$CTX_DATA_DIR/agent-sessions/$review.review.json"
- done
-fi
-# B's cross step, as a test gives it: thread-state-B, B's thread state when it ends (its notes and
-# the failures the runner counted for their threads); notes-B, round 1's notes file (each note with
-# its ack and the last session handed it), and notes-at-<round>, the notes file of round <round>
-# (trial-B.r2, trial-B.a1.r2, ...); cross-status-B and gate-status-B, the status of round 1's cross
-# chunk trial-B.r1x and of its cite gate trial-B.r1g; review-at-<session>, the verdicts (a JSON
-# list) of review session <session> (trial-B.r2v1, ...) of B's worker for decisions/other.md.
-if [ "$CTX_EXECUTION" = trial-B ]; then
- [ ! -f "$TEST_ROOT/thread-state-B" ] || cp "$TEST_ROOT/thread-state-B" "$CTX_DATA_DIR/agent-sessions/thread-state.json"
- [ ! -f "$TEST_ROOT/notes-B" ] || cp "$TEST_ROOT/notes-B" "$CTX_DATA_DIR/agent-sessions/trial-B.r1.notes.json"
- for notes_file in "$TEST_ROOT"/notes-at-*; do
-  [ -f "$notes_file" ] || continue
-  cp "$notes_file" "$CTX_DATA_DIR/agent-sessions/${notes_file##*/notes-at-}.notes.json"
- done
- for verdicts_file in "$TEST_ROOT"/review-at-*; do
-  [ -f "$verdicts_file" ] || continue
-  review="${verdicts_file##*/review-at-}"
-  mkdir -p "$CTX_DATA_DIR/agent-sessions/$review"
-  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/$review/events.jsonl"
-  jq -nc --arg session "$review" --slurpfile verdicts "$verdicts_file" '{session:$session,kind:"review",threads:["echo:C0EXAMPLE01"],done:[],worker:"trial-B.r1w1",records:["decisions/other.md"],verdicts:$verdicts[0],missing:[],cost:0.5,started:300,ended:400,status:0,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$review.result.json"
- done
- for chunk in x:cross-status-B g:gate-status-B; do
-  name="trial-B.r1${chunk%%:*}" status_file="$TEST_ROOT/${chunk#*:}"
-  [ -f "$status_file" ] || continue
-  mkdir -p "$CTX_DATA_DIR/agent-sessions/$name"
-  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/$name/events.jsonl"
-  jq -nc --arg session "$name" --argjson status "$(cat "$status_file")" '{session:$session,kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:0,started:100,ended:200,status:$status,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$name.result.json"
- done
-fi
-if [ "$CTX_EXECUTION" = trial-A ] && [ -f "$TEST_ROOT/cross-cost" ]; then jq -nc '{session:"trial-A.r1x",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:3,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-A.r1x.result.json"; fi
-if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/cross-cost" ]; then jq -nc '{session:"trial-B.r1x",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:2,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x.result.json"; fi
-if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/gate-session" ]; then
- jq -nc '{session:"trial-B.r1g",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:2,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1g.result.json"
- mkdir -p "$CTX_DATA_DIR/agent-sessions/trial-B.r1g"
- jq -nc '{type:"tool_execution_end",toolName:"ctx_record_put",isError:false,result:{details:{changes:[{path:"decisions/example.md",changed:true},{path:"decisions/other.md",changed:true}]}}}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1g/events.jsonl"
-fi
-[ ! -f "$TEST_ROOT/no-results" ] || exit 0
-[ ! -f "$TEST_ROOT/no-result-$run_name" ] || exit 0
-cost=1;[ ! -f "$TEST_ROOT/no-cost" ] || cost=null
-threads="$(jq -Rsc 'split("\n")|map(select(length>0))' "$2")"
-done_threads="$threads"
-[ ! -f "$TEST_ROOT/undone-$CTX_EXECUTION" ] || done_threads="$(printf '%s' "$threads" | jq -c --rawfile undone "$TEST_ROOT/undone-$CTX_EXECUTION" 'map(select(. != ($undone | rtrimstr("\n"))))')"
-# A worker's status is judge_session's: 0 for a session that finished, non-zero for a time limit, a
-# refusal or a model error (worker-status-<execution>).
-status=0;[ ! -f "$TEST_ROOT/worker-status-$CTX_EXECUTION" ] || status=$(cat "$TEST_ROOT/worker-status-$CTX_EXECUTION")
-jq -nc --argjson cost "$cost" --argjson threads "$threads" --argjson done_threads "$done_threads" --argjson status "$status" --arg session "$run_name.r1w1" '{session:$session,kind:"worker",threads:$threads,done:[$done_threads[]|{thread:.,dispositions:[]}],cost:$cost,started:100,ended:200,status:$status,turns:2}' > "$CTX_DATA_DIR/agent-sessions/$run_name.r1w1.result.json"
-session="$run_name.r1w1"
-# A worker whose directory holds no events: its capture could not be sealed into it.
-if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/eventless-worker" ]; then
- mkdir -p "$CTX_DATA_DIR/agent-sessions/trial-B.r2w1"
- jq -nc --argjson threads "$threads" '{session:"trial-B.r2w1",kind:"worker",threads:$threads,done:[],cost:0,started:100,ended:200,turns:0}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r2w1.result.json"
-fi
-if [ -f "$TEST_ROOT/collision" ]; then
- mkdir -p "$CTX_DATA_DIR/agent-sessions/$session"
- printf 'existing gzip' > "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl.gz"
-fi
-if [ -f "$TEST_ROOT/live-capture" ]; then
- printf 'live capture' > "$CTX_DATA_DIR/agent-sessions/$session-live.events.json"
-fi
-if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/beside-capture" ]; then
- printf 'live capture' > "$CTX_DATA_DIR/agent-sessions/$session.events.json"
-fi
-mkdir -p "$CTX_DATA_DIR/agent-sessions/$session"
-if [ "$CTX_EXECUTION" != trial-C ] || [ ! -f "$TEST_ROOT/no-events" ]; then
- changes='[{"path":"decisions/example.md","changed":false}]'
- [ ! -f "$TEST_ROOT/kept" ] || changes='[{"path":"decisions/example.md","changed":false,"kept":["equivalent"]}]'
- if [ "$changed" = true ]; then
-  changes='[{"path":"decisions/example.md","changed":true},{"path":"decisions/other.md","changed":true}]'
-  if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/remove-b" ]; then
-   changes='[{"path":"decisions/example.md","changed":true}]'
-  fi
- fi
- jq -nc --argjson changes "$changes" '{type:"tool_execution_end",toolName:"ctx_record_put",isError:false,result:{details:{changes:$changes}}}' > "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
- [ ! -f "$TEST_ROOT/prompt" ] || jq -nc --rawfile text "$TEST_ROOT/prompt" '{type:"message_end",message:{role:"user",content:[{type:"text",text:$text}]}}' >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
- if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/remove-b" ] && [ ! -f "$TEST_ROOT/no-rm-event" ]; then
-  jq -nc '{type:"tool_execution_start",toolName:"ctx_record_rm",toolCallId:"remove-1",args:{path:"decisions/other.md"}},{type:"tool_execution_end",toolName:"ctx_record_rm",toolCallId:"remove-1",isError:false,result:{details:{}}}' >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
- fi
- reviews=''; [ ! -f "$TEST_ROOT/reviews" ] || reviews=$(cat "$TEST_ROOT/reviews")
- jq -nc --arg text "$reviews" '{type:"message_end",message:{role:"assistant",content:[{type:"text",text:$text}]}}' >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
- [ ! -f "$TEST_ROOT/read-events-$CTX_EXECUTION" ] || cat "$TEST_ROOT/read-events-$CTX_EXECUTION" >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
- [ ! -f "$TEST_ROOT/worker-events-$CTX_EXECUTION" ] || cat "$TEST_ROOT/worker-events-$CTX_EXECUTION" >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
- if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/two-attempts" ]; then
-  cp "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl" "$CTX_DATA_DIR/agent-sessions/$session/events.retry.jsonl"
- fi
- if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/distinct-attempts" ]; then
-  cp "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl" "$CTX_DATA_DIR/agent-sessions/$session/events.1.jsonl"
-  jq -nc '{type:"tool_execution_end",toolName:"ctx_record_put",isError:false,result:{details:{changes:[{path:"decisions/example.md",changed:false}]}}}' > "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
- if [ -f "$TEST_ROOT/numbered-collision" ]; then
-  gzip -c "$CTX_DATA_DIR/agent-sessions/$session/events.1.jsonl" > "$CTX_DATA_DIR/agent-sessions/$session/events.1.jsonl.gz"
- fi
- if [ -f "$TEST_ROOT/no-final-newline" ]; then
-  truncate -s -1 "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
-  truncate -s -1 "$CTX_DATA_DIR/agent-sessions/$session/events.1.jsonl"
- fi
- fi
-fi
-if [ -d "$CTX_DATA_DIR/agent-sessions/$session" ]; then
- mkdir -p "$TEST_ROOT/original/$session"
- cp "$CTX_DATA_DIR/agent-sessions/$session"/events*.jsonl "$TEST_ROOT/original/$session/" 2>/dev/null || :
-fi
-# The run's other sessions: read-events-<execution>.<suffix> makes the session <run>.r1<suffix>
-# with those events, a review for a `v` suffix and a cross session for any other, as the runner
-# names and marks them, its runner data directory written @CTX_DATA_DIR@ in them.
-# read-inputs-<execution>.<suffix> becomes its inputs, <session>.inputs, as review.sh writes
-# them. no-result-<suffix> leaves it with no result file.
-for extra_events in "$TEST_ROOT/read-events-$CTX_EXECUTION".*; do
- [ -f "$extra_events" ] || continue
- extra_suffix="${extra_events##*.}"
- extra_session="$run_name.r1$extra_suffix"
- mkdir -p "$CTX_DATA_DIR/agent-sessions/$extra_session"
- sed "s#@CTX_DATA_DIR@#$CTX_DATA_DIR#g" "$extra_events" > "$CTX_DATA_DIR/agent-sessions/$extra_session/events.jsonl"
- [ ! -d "$TEST_ROOT/read-inputs-$CTX_EXECUTION.$extra_suffix" ] ||
-  cp -R "$TEST_ROOT/read-inputs-$CTX_EXECUTION.$extra_suffix" "$CTX_DATA_DIR/agent-sessions/$extra_session.inputs"
- case "$extra_suffix" in v*) extra_kind=review ;; *) extra_kind=cross ;; esac
- [ -f "$TEST_ROOT/no-result-$extra_suffix" ] ||
-  jq -nc --arg session "$extra_session" --arg kind "$extra_kind" '{session:$session,kind:$kind,threads:[],done:[],cost:0,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$extra_session.result.json"
-done
-if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/no-result-b" ]; then rm -f "$CTX_DATA_DIR/agent-sessions/$session.result.json"; fi
+status=0 n=1
+while IFS= read -r key; do
+ [ -n "$key" ] || continue
+ ctx extract --replay --session "$CTX_EXECUTION" --first "$n" "$key" || status=1
+ n=$((n + 1))
+done < "$2"
+exit "$status"
 "#;
 
     /// Stops a trial whose wait failed with `stall`, and says `why` with what the trial wrote to
@@ -742,10 +715,19 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/no-result-b" ]; then rm -f
         stall.context(format!("{why}; its standard error: {stderr}"))
     }
 
+    fn succeeded(out: &Output) -> Result<()> {
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+
     /// A stop signal while a run works, such as Cloud Run's at the task timeout, reaches the trial
-    /// at once and not after the runner it waits on, and the trial prints what it has: run A's
-    /// report and a summary of the runs so far. Run B is held until the test releases it, so a
-    /// trial that waited for its runner would stall, and fail the wait.
+    /// at once and not after the runner it waits on, and the trial prints what it has: the
+    /// subset's reports and a summary of the runs so far. Run B is held until the test releases
+    /// it, so a trial that waited for its runner would stall, and fail the wait.
     #[test]
     fn thread_trial_prints_its_results_so_far_when_it_is_stopped() -> Result<()> {
         let rig = Rig::new()?;
@@ -781,100 +763,34 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/no-result-b" ]; then rm -f
             !b_ended,
             "the trial ended only after the run it waited on: {printed}"
         );
-        for name in ["report-A.tsv", "summary.json"] {
+        for name in ["report-subset-B.tsv", "subset.tsv", "summary.json"] {
             ensure!(
                 printed.contains(&format!("thread-trial: end {name}\n")),
                 "the stopped trial printed no {name}: {printed}"
             );
         }
-        // Stopped in run B, it read no round file and no run C: null, never an empty list.
+        // Stopped in run B, it read no run C, no Cprime and no join 3 miss: null, never empty.
         let summary = rig.json("summary.json")?;
         for field in [
-            "review_isolation_failed",
             "second_run_commits",
             "second_run_writes",
+            "cprime_new_records",
+            "join3_misses",
         ] {
             assert_eq!(summary.get(field), Some(&Value::Null), "{field}: {printed}");
         }
         Ok(())
     }
 
-    /// Each run starts with an empty thread state, so no note another run's cross-thread step
-    /// left unapplied is applied in it.
-    #[test]
-    fn thread_trial_starts_each_run_with_an_empty_thread_state() -> Result<()> {
-        let rig = Rig::new()?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let inherited =
-            std::fs::read_to_string(rig.root.join("inherited-state")).unwrap_or_default();
-        assert_eq!(
-            inherited, "",
-            "runs that started with another run's thread state"
-        );
-        Ok(())
-    }
-
-    /// The summary reports a run's worker cost and its cross-thread cost apart, and the cost per
-    /// thread is the worker sessions' alone: a cross-thread session runs once a call, whatever
-    /// the number of threads, so it says nothing about a thread's cost.
-    #[test]
-    fn thread_trial_reports_worker_and_cross_thread_cost_apart() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::write(rig.root.join("cross-cost"), "")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let summary = rig.json("summary.json")?;
-        assert_eq!(summary.pointer("/runs/A/worker_cost"), Some(&json!(1)));
-        assert_eq!(summary.pointer("/runs/A/cross_cost"), Some(&json!(3)));
-        assert_eq!(
-            rig.json("projection.json")?.get("cost_per_thread"),
-            Some(&json!(0.5))
-        );
-        Ok(())
-    }
-
-    /// The projected daily cost counts the cross-thread step as the ingest runs it: run B, which
-    /// runs with the ingest's settings, gives its cross-thread cost per thread (2 over its 2
-    /// threads), summary.json names it, and it is added to run A's worker cost per thread (0.5)
-    /// for each of the 3 threads a day.
-    #[test]
-    fn thread_trial_projects_daily_cost_with_run_bs_cross_thread_cost() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::write(rig.root.join("cross-cost"), "")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // jq writes 2 / 2 as the integer 1.
-        assert_eq!(
-            rig.json("summary.json")?.get("cross_cost_per_thread"),
-            Some(&json!(1))
-        );
-        assert_eq!(
-            rig.json("projection.json")?.get("cost_per_day"),
-            Some(&json!(4.5))
-        );
-        Ok(())
-    }
-
+    /// A stop while the trial counts run B's join 3 misses, after the runs, prints neither the
+    /// commit log nor the miss table: each reaches the output directory only once it is whole.
     #[test]
     fn thread_trial_does_not_print_partial_change_evidence_when_interrupted() -> Result<()> {
         let rig = Rig::new()?;
         write_executable(
             &rig.root.join("bin/jq"),
             r#"#!/bin/sh
-case "$*" in *'puts:0,removals:0'*) : > "$TEST_ROOT/evidence-started"; sleep 3;; esac
+case "$*" in *'no event for zone'*) : > "$TEST_ROOT/evidence-started"; sleep 3;; esac
 exec /usr/bin/jq "$@"
 "#,
         )?;
@@ -904,18 +820,12 @@ exec /usr/bin/jq "$@"
         let status = child.wait()?;
         assert!(!status.success());
         let printed = std::fs::read_to_string(stdout)?;
-        assert!(
-            !printed.contains("thread-trial: begin changes.tsv"),
-            "{printed}"
-        );
-        assert!(
-            !printed.contains("thread-trial: begin commit-log.tsv"),
-            "{printed}"
-        );
-        assert!(
-            !printed.contains("thread-trial: begin reviews.tsv"),
-            "{printed}"
-        );
+        for name in ["commit-log.tsv", "join3-misses.tsv"] {
+            assert!(
+                !printed.contains(&format!("thread-trial: begin {name}")),
+                "{printed}"
+            );
+        }
         Ok(())
     }
 
@@ -966,6 +876,14 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    /// Whether run W started: a runner call of execution trial-W, or its server.
+    fn w_started(rig: &Rig) -> bool {
+        rig.lines("runs")
+            .iter()
+            .any(|line| line.starts_with("trial-W|"))
+            || rig.root.join("server-8182").exists()
+    }
+
     /// The windows control reads every source its records cite through server A before run W
     /// spends anything, and one it cannot read stops the trial there, named.
     #[test]
@@ -986,10 +904,7 @@ exec /usr/bin/jq "$@"
             stderr.contains("decisions/other.md cites echo:C0EXAMPLE01/missing"),
             "{stderr}"
         );
-        ensure!(
-            !rig.root.join("runs").exists() && !rig.root.join("server-8182").exists(),
-            "run W started: {stderr}"
-        );
+        ensure!(!w_started(&rig), "run W started: {stderr}");
         Ok(())
     }
 
@@ -1042,6 +957,9 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    /// A settling pointer no unit lists, as a commit that has no eligible message, reaches its
+    /// record as a cited excerpt of the unit of a replayed thread of the record, with the joins
+    /// on and off.
     #[test]
     fn thread_trial_reads_an_ineligible_settling_pointer_as_a_cited_source() -> Result<()> {
         let rig = Rig::new()?;
@@ -1051,19 +969,19 @@ exec /usr/bin/jq "$@"
             format!("decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\t{COMMIT}\n"),
         )?;
         let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&out)?;
         let rows = std::fs::read_to_string(rig.root.join("out/settling.tsv"))?;
         let row = rows
             .lines()
             .find(|line| line.starts_with("decisions/other.md\t"))
             .context("settling row")?;
         let fields: Vec<_> = row.split('\t').collect();
-        assert_eq!(fields.get(5), Some(&"n"));
-        assert_eq!(fields.get(7..), Some(&["cited", "cited"][..]));
+        assert_eq!(fields.get(5), Some(&"n"), "{row}");
+        assert_eq!(
+            fields.get(7..),
+            Some(&["cited", "cited", "-", "echo:C0EXAMPLE01"][..]),
+            "{row}"
+        );
         Ok(())
     }
 
@@ -1107,10 +1025,7 @@ exec /usr/bin/jq "$@"
             "{stderr}"
         );
         ensure!(!stdout.contains("has no eligible messages"), "{stdout}");
-        ensure!(
-            !rig.root.join("runs").exists() && !rig.root.join("server-8182").exists(),
-            "run W started: {stderr}"
-        );
+        ensure!(!w_started(&rig), "run W started: {stderr}");
         Ok(())
     }
 
@@ -1139,10 +1054,7 @@ exec /usr/bin/jq "$@"
             !stdout.contains(&format!("control thread {unheld} ")),
             "{stdout}"
         );
-        ensure!(
-            !rig.root.join("runs").exists() && !rig.root.join("server-8182").exists(),
-            "run W started: {stderr}"
-        );
+        ensure!(!w_started(&rig), "run W started: {stderr}");
         Ok(())
     }
 
@@ -1238,12 +1150,7 @@ exec /usr/bin/jq "$@"
                 json!({"source":"echo","record":{"pointer":"echo:C0EXAMPLE02/early","stream":"C0EXAMPLE02","thread":"echo:C0EXAMPLE02","ts":"2026-11-20T00:00:00Z","text":"Early"}})
             ),
         )?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.run(false, false)?)?;
         let calls = std::fs::read_to_string(rig.root.join("delta-calls"))?;
         assert!(!calls.contains("20261120T000000Z-0000"), "{calls}");
         assert!(calls.contains("20261127T030000Z-0000"), "{calls}");
@@ -1261,27 +1168,18 @@ exec /usr/bin/jq "$@"
             .command(false, false)?
             .env("TEST_BUILD_SECONDS", "100")
             .output()?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&out)?;
         assert!(rig.root.join("out/summary.json").is_file());
         Ok(())
     }
 
     /// Every server starts from the share alone, server B as much as server A: with a state
     /// directory of its own, empty, so no record server A fetched live from a source, for the
-    /// windows control or run A's sessions, reaches run B's index.
+    /// windows control or the subset's runs, reaches run B's index.
     #[test]
     fn thread_trial_starts_each_server_with_an_empty_state_directory() -> Result<()> {
         let rig = Rig::new()?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.run(false, false)?)?;
         let starts = std::fs::read_to_string(rig.root.join("server-starts"))?;
         assert_eq!(
             starts.lines().collect::<Vec<_>>(),
@@ -1291,13 +1189,11 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
-    /// One replay call works its threads in rounds within the runner's 50-minute budget, and
-    /// only its first round is sure to run, so a call gets no more threads than its four workers
-    /// take in one round. Run A, one thread a session, replays six threads in calls of four and
-    /// two, task attempts 0 and 1 of execution trial-A, and every thread has its cost; B and C,
-    /// eight threads a session, replay them in one call.
+    /// Each run is one replay call of every thread of the run, which the runner extracts with
+    /// its workers: the subset's two runs over the threads the reach stage named, and B, C and
+    /// Cprime over every trial thread, in that order around the windows control.
     #[test]
-    fn thread_trial_replays_a_run_in_calls_of_one_round_each() -> Result<()> {
+    fn thread_trial_replays_each_run_in_one_call_in_the_order_of_its_stages() -> Result<()> {
         let rig = Rig::new()?;
         std::fs::write(
             rig.root.join("threads.txt"),
@@ -1306,15 +1202,10 @@ exec /usr/bin/jq "$@"
                 .collect::<Vec<_>>()
                 .concat(),
         )?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let replays = std::fs::read_to_string(rig.root.join("replays"))?;
-        let calls: Vec<(String, usize)> = replays
-            .lines()
+        succeeded(&rig.run(false, false)?)?;
+        let calls: Vec<(String, usize)> = rig
+            .lines("replays")
+            .iter()
             .filter_map(|line| {
                 let mut fields = line.split_whitespace();
                 Some((fields.next()?.to_owned(), fields.count()))
@@ -1323,15 +1214,31 @@ exec /usr/bin/jq "$@"
         assert_eq!(
             calls,
             [
-                ("trial-A".to_owned(), 4),
-                ("trial-A.a1".to_owned(), 2),
+                ("trial-subset-B".to_owned(), 1),
+                ("trial-subset-C".to_owned(), 1),
                 ("trial-B".to_owned(), 6),
-                ("trial-C".to_owned(), 6)
-            ],
-            "{replays}"
+                ("trial-C".to_owned(), 6),
+                ("trial-Cprime".to_owned(), 6)
+            ]
+        );
+        let order: Vec<String> = rig
+            .lines("runs")
+            .iter()
+            .filter_map(|line| line.split('|').next().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "trial-subset-B",
+                "trial-subset-C",
+                "trial-W",
+                "trial-B",
+                "trial-C",
+                "trial-Cprime"
+            ]
         );
         assert_eq!(
-            rig.json("summary.json")?.pointer("/runs/A/threads"),
+            rig.json("summary.json")?.pointer("/runs/B/threads"),
             Some(&json!(6))
         );
         Ok(())
@@ -1427,10 +1334,14 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    /// The trial's runs that replay threads, by the name each gives its execution after
+    /// `trial-`.
+    const REPLAYS: [&str; 5] = ["subset-B", "subset-C", "B", "C", "Cprime"];
+
     /// Every runner the trial starts gets past its own checks: the S1 release's windows-mode
     /// runner for run W, v0.4.5's run-cycle.sh with its policy and record tools as the trial image
-    /// installs them, starts its session as `ctx-agent`, and this checkout's runner for the replays
-    /// A, B and C, each with the key file it writes moved into the rig, runs `ctx extract` and
+    /// installs them, starts its session as `ctx-agent`, and this checkout's runner for the
+    /// replays, each with the key file it writes moved into the rig, runs `ctx extract` and
     /// starts no session at all, since thread mode has none. The session's user is a real second
     /// user, so each check is the kernel's: v0.4.6 made its scratch with `mktemp -d`, root's and
     /// 0700, so every runner refused before its session. The trial starts with umask 077, so the
@@ -1523,23 +1434,25 @@ exec /usr/bin/jq "$@"
             String::from_utf8_lossy(&out.stderr)
         );
         let started = std::fs::read_to_string(root.join("agent-log/started")).unwrap_or_default();
-        sessions_were_started_by_mode(&started, &said)
+        let extracts = std::fs::read_to_string(root.join("extracts")).unwrap_or_default();
+        sessions_were_started_by_mode(&started, &extracts, &said)
     }
 
-    /// Run W, a windows-mode run, started its session as `ctx-agent`; each replay A, B and C
-    /// reached `ctx extract` and started no session; and no runner refused its session. `started`
-    /// is the stand-in session's log of `<session> <user>` lines, `said` the trial's output.
-    fn sessions_were_started_by_mode(started: &str, said: &str) -> Result<()> {
+    /// Run W, a windows-mode run, started its session as `ctx-agent`; each replay reached
+    /// `ctx extract`, as `extracts` notes each call, and started no session; and no runner
+    /// refused its session. `started` is the stand-in session's log of `<session> <user>` lines,
+    /// `said` the trial's output.
+    fn sessions_were_started_by_mode(started: &str, extracts: &str, said: &str) -> Result<()> {
         ensure!(
             started
                 .lines()
                 .any(|line| line.starts_with("trial-W ") && line.ends_with(" ctx-agent")),
             "no session of trial-W started as ctx-agent (started: {started:?}): {said}"
         );
-        for run in ["A", "B", "C"] {
+        for run in REPLAYS {
             ensure!(
-                said.contains(&format!("ctx extract --replay --session trial-{run} ")),
-                "run {run}'s runner did not reach ctx extract: {said}"
+                extracts.contains(&format!("extract --replay --session trial-{run} ")),
+                "run {run}'s runner did not reach ctx extract (extracts: {extracts:?}): {said}"
             );
             ensure!(
                 !started
@@ -1555,36 +1468,34 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
-    /// The root test's check on the lines a real trial writes as root: it passes
-    /// when run W started its session and each replay reached `ctx extract` with none, and fails
-    /// when a replay started a session, when a replay's output is missing (so an absence of
-    /// sessions proves nothing), and when run W started none.
+    /// The root test's check on what a real trial writes as root: it passes when run W started
+    /// its session and each replay reached `ctx extract` with none, and fails when a replay
+    /// started a session, when a replay never reached `ctx extract` (so an absence of sessions
+    /// proves nothing), and when run W started none.
     #[test]
     fn the_session_check_reads_each_runs_mode() -> Result<()> {
-        let replays = ["A", "B", "C"]
+        let extracts = REPLAYS
             .map(|run| {
-                format!(
-                    "unknown ctx extract --replay --session trial-{run} --first 1 echo:C0EXAMPLE02\n"
-                )
+                format!("extract --replay --session trial-{run} --first 1 echo:C0EXAMPLE02\n")
             })
             .concat();
         let windows = "trial-W ctx-agent\n";
-        sessions_were_started_by_mode(windows, &replays)?;
-        for (what, started, said) in [
+        sessions_were_started_by_mode(windows, &extracts, "")?;
+        for (what, started, called) in [
             (
                 "a replay that started a session",
-                format!("{windows}trial-A.t1 ctx-agent\n"),
-                replays.clone(),
+                format!("{windows}trial-B.t1 ctx-agent\n"),
+                extracts.clone(),
             ),
             (
                 "a replay that never ran",
                 windows.to_owned(),
-                replays.replace("trial-B", "trial-W"),
+                extracts.replace("trial-Cprime", "trial-W"),
             ),
-            ("a run W with no session", String::new(), replays.clone()),
+            ("a run W with no session", String::new(), extracts.clone()),
         ] {
             ensure!(
-                sessions_were_started_by_mode(&started, &said).is_err(),
+                sessions_were_started_by_mode(&started, &called, "").is_err(),
                 "control: the check passes {what}"
             );
         }
@@ -1594,12 +1505,7 @@ exec /usr/bin/jq "$@"
     #[test]
     fn thread_trial_reads_real_resolve_results_without_parsing_source_text() -> Result<()> {
         let rig = Rig::new()?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.run(false, false)?)?;
         assert_eq!(
             rig.json("summary.json")?.pointer("/runs/W/windows"),
             Some(&json!(1))
@@ -1628,11 +1534,7 @@ exec /usr/bin/jq "$@"
                 .env("CTX_DATA_DIR", rig.root.join("resolve-data"))
                 .env("CTX_STATE_DIR", rig.root.join("resolve-state"))
                 .output()?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            succeeded(&out)?;
             let value: Value = serde_json::from_slice(&out.stdout)?;
             assert_eq!(value.pointer("/data/results/0/records"), Some(&expected));
             assert!(value
@@ -1644,15 +1546,10 @@ exec /usr/bin/jq "$@"
     }
 
     #[test]
-    fn thread_trial_runs_three_replays_and_counts_the_last_runs_commits() -> Result<()> {
+    fn thread_trial_counts_the_second_runs_commits() -> Result<()> {
         for (changed, n) in [(false, 0), (true, 1)] {
             let rig = Rig::new()?;
-            let out = rig.run(changed, false)?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            succeeded(&rig.run(changed, false)?)?;
             assert_eq!(
                 rig.json("summary.json")?.get("second_run_commits"),
                 Some(&json!(n))
@@ -1664,23 +1561,19 @@ exec /usr/bin/jq "$@"
     fn thread_trial_prints_each_result_file_between_begin_and_end_lines() -> Result<()> {
         let rig = Rig::new()?;
         let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&out)?;
         let text = String::from_utf8(out.stdout)?;
         let mut cursor = 0;
         for name in [
-            "report-A.tsv",
+            "settling.tsv",
+            "report-subset-B.tsv",
+            "report-subset-C.tsv",
+            "subset.tsv",
             "report-B.tsv",
             "report-C.tsv",
-            "changes.tsv",
+            "report-Cprime.tsv",
             "commit-log.tsv",
-            "reviews.tsv",
-            "review-verdicts.tsv",
-            "review-capacity.tsv",
-            "notes.tsv",
+            "join3-misses.tsv",
             "summary.json",
             "records.tsv",
             "record-diffs.txt",
@@ -1690,7 +1583,7 @@ exec /usr/bin/jq "$@"
             let begin = format!("thread-trial: begin {name}\n");
             let end = format!("thread-trial: end {name}\n");
             let rest = text.get(cursor..).context("remaining output")?;
-            let pos = rest.find(&begin).context("begin")? + cursor + begin.len();
+            let pos = rest.find(&begin).context(begin.clone())? + cursor + begin.len();
             let stop = text.get(pos..).context("body")?.find(&end).context("end")? + pos;
             assert_eq!(
                 text.get(pos..stop),
@@ -1701,37 +1594,34 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
     #[test]
-    fn thread_trial_reports_each_settling_pointers_state_before_any_run() -> Result<()> {
+    fn thread_trial_reports_each_settling_pointers_reach_before_any_run() -> Result<()> {
         let rig = Rig::new()?;
         let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&out)?;
         let stdout = String::from_utf8(out.stdout)?;
         assert!(
             stdout
                 .find("thread-trial: begin settling.tsv")
                 .context("settling block")?
-                < stdout.find("trial-runner: trial-W").context("W start")?
+                < stdout
+                    .find("trial-runner: trial-subset-B")
+                    .context("subset start")?
         );
-        assert!(stdout.contains("decisions/example.md\techo:C0EXAMPLE01/reply\ty\t20261127T020000Z-0000\techo:C0EXAMPLE01\ty\ty\tnewest-200\tthread"));
+        assert!(stdout.contains("decisions/example.md\techo:C0EXAMPLE01/reply\ty\t20261127T020000Z-0000\techo:C0EXAMPLE01\ty\ty\trecord\trecord\t0\techo:C0EXAMPLE01\n"), "{stdout}");
+        assert!(
+            stdout.contains("thread-trial: reach: 2 of 2 C3 records reach a settling message; with the joins off, 2 of 2\n"),
+            "{stdout}"
+        );
         Ok(())
     }
 
     #[test]
     fn thread_trial_with_a_settling_map_alone_runs_no_windows_control() -> Result<()> {
         let rig = Rig::new()?;
-        let out = rig.command_with_control(false, false, false)?.output()?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.command_with_control(false, false, false)?.output()?)?;
         let runs = std::fs::read_to_string(rig.root.join("runs"))?;
         assert!(!runs.contains("trial-W|"), "{runs}");
-        assert!(runs.contains("trial-A|"), "{runs}");
+        assert!(runs.contains("trial-B|"), "{runs}");
         assert!(rig.root.join("out/settling.tsv").exists());
         Ok(())
     }
@@ -1784,17 +1674,12 @@ exec /usr/bin/jq "$@"
             rig.root.join("settling.txt"),
             "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE07/nowhere\ndecisions/other.md\techo:C0EXAMPLE01/reply\n",
         )?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.run(false, false)?)?;
         let rows = std::fs::read_to_string(rig.root.join("out/settling.tsv"))?;
         assert!(rows.contains("none:not-stored"));
         assert!(rows.lines().any(|line| line
             .starts_with("decisions/other.md\techo:C0EXAMPLE01/reply\t")
-            && line.ends_with("\tthread")));
+            && line.ends_with("\trecord\trecord\t0\techo:C0EXAMPLE01")));
         Ok(())
     }
 
@@ -1809,13 +1694,16 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    /// A settling message the unit's cap left out reaches no record: the extraction never reads
+    /// it, so the trial stops before any run.
     #[test]
-    fn thread_trial_names_a_settling_message_beyond_the_read_limit() -> Result<()> {
+    fn thread_trial_names_a_settling_message_the_units_cap_left_out() -> Result<()> {
         let rig = Rig::new()?;
-        std::fs::write(rig.root.join("omit-newest"), "")?;
+        std::fs::write(rig.root.join("omitted"), "echo:C0EXAMPLE01/reply\n")?;
         let out = rig.run(false, false)?;
         assert_eq!(out.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&out.stdout).contains("none:outside-read-limit"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("\tnone:omitted\tnone\t1\t-\n"), "{stdout}");
         assert!(!rig.root.join("runs").exists());
         Ok(())
     }
@@ -1824,12 +1712,11 @@ exec /usr/bin/jq "$@"
     fn thread_trial_gives_run_w_the_windows_holding_settling_pointers() -> Result<()> {
         let rig = Rig::new()?;
         std::fs::write(rig.root.join("settling.txt"), "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE02/reply\n")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        std::fs::write(
+            rig.root.join("candidates"),
+            "echo:C0EXAMPLE02 decisions/other.md\n",
+        )?;
+        succeeded(&rig.run(false, false)?)?;
         let windows = std::fs::read_to_string(rig.root.join("w-windows"))?;
         assert!(windows.contains("20261127T020000Z-0000"), "{windows}");
         assert!(windows.contains("20261127T030000Z-0000"), "{windows}");
@@ -1849,19 +1736,19 @@ exec /usr/bin/jq "$@"
             ),
         )?;
         std::fs::write(rig.root.join("settling.txt"), "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE03/later\n")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let replays = std::fs::read_to_string(rig.root.join("replays"))?;
-        for run in ["trial-A", "trial-B", "trial-C"] {
+        std::fs::write(
+            rig.root.join("candidates"),
+            "echo:C0EXAMPLE03 decisions/other.md\n",
+        )?;
+        succeeded(&rig.run(false, false)?)?;
+        let replays = rig.lines("replays");
+        for run in REPLAYS {
             assert!(
                 replays
-                    .lines()
-                    .any(|line| line.starts_with(run) && line.contains("echo:C0EXAMPLE03")),
-                "{replays}"
+                    .iter()
+                    .any(|line| line.starts_with(&format!("trial-{run} "))
+                        && line.contains("echo:C0EXAMPLE03")),
+                "{replays:?}"
             );
         }
         Ok(())
@@ -1884,12 +1771,7 @@ exec /usr/bin/jq "$@"
     fn thread_trial_runs_w_until_no_window_waits() -> Result<()> {
         let rig = Rig::new()?;
         std::fs::write(rig.root.join("w-cycles"), "13")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.run(false, false)?)?;
         assert_eq!(
             rig.json("summary.json")?.pointer("/runs/W/cycles"),
             Some(&json!(13))
@@ -1901,67 +1783,45 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    /// Run W runs the S1 release's windows-mode runner over the settling windows, after the C3
+    /// subset and before run B, under the S1 release's HOME and runner root.
     #[test]
-    fn thread_trial_stops_w_after_two_cycles_without_progress() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::write(rig.root.join("w-stuck"), "")?;
-        let out = rig.run(false, false)?;
-        assert_eq!(out.status.code(), Some(1));
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("moved neither the marker nor the page")
-        );
-        assert_eq!(
-            rig.json("summary.json")?.pointer("/runs/W/cycles"),
-            Some(&json!(2))
-        );
-        assert_eq!(
-            rig.json("summary.json")?.pointer("/runs/W/windows_left"),
-            Some(&json!(1))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_runs_the_s1_windows_ingest_first_over_the_settling_windows() -> Result<()> {
+    fn thread_trial_runs_the_s1_windows_ingest_after_the_subset_over_the_settling_windows(
+    ) -> Result<()> {
         let rig = Rig::new()?;
         let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let runs = std::fs::read_to_string(rig.root.join("runs"))?;
-        let first = runs.lines().next().context("W run")?;
-        assert!(first.starts_with("trial-W|"), "{runs}");
-        assert!(first.contains("|/home/ctx-agent-s1|"));
-        assert!(first.contains(&rig.root.join("s1/runner").to_string_lossy().to_string()));
-        assert!(
-            std::fs::read_to_string(rig.root.join("out/records.tsv"))?.contains("status_after_W")
-        );
+        succeeded(&out)?;
+        let runs = rig.lines("runs");
+        let w = runs
+            .iter()
+            .find(|line| line.starts_with("trial-W|"))
+            .context("W run")?;
+        assert!(w.contains("|/home/ctx-agent-s1|"));
+        assert!(w.contains(&rig.root.join("s1/runner").to_string_lossy().to_string()));
         let rows = std::fs::read_to_string(rig.root.join("out/records.tsv"))?;
+        assert!(rows.contains("status_after_W"));
         assert!(
             rows.lines().any(|line| line
                 .starts_with("decisions/example.md\topen\tdeferred\tanswered\tanswered\t")),
             "{rows}"
         );
         let stdout = String::from_utf8(out.stdout)?;
+        let w_summary = stdout.find("thread-trial: W ").context("W summary")?;
         assert!(
-            stdout.find("thread-trial: W ").context("W summary")?
-                < stdout.find("trial-runner: trial-A").context("A start")?
+            stdout
+                .find("thread-trial: end subset.tsv")
+                .context("subset")?
+                < w_summary
         );
+        assert!(w_summary < stdout.find("trial-runner: trial-B\n").context("B start")?);
         Ok(())
     }
     #[test]
     fn thread_trial_gives_the_replays_its_lease_bucket() -> Result<()> {
         let rig = Rig::new()?;
-        let out = rig.run(false, true)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.run(false, true)?)?;
         let runs = std::fs::read_to_string(rig.root.join("runs"))?;
-        for run in ["A", "B", "C"] {
+        for run in REPLAYS {
             assert!(
                 runs.contains(&format!("trial-{run}|example-trial-lease|")),
                 "{runs}"
@@ -1969,18 +1829,17 @@ exec /usr/bin/jq "$@"
         }
         Ok(())
     }
+    /// The projection reads run B: its cost per thread (0.5 a call, 2 threads), the cost a day
+    /// at the three threads a day of the windows, and its throughput against the inflow.
     #[test]
     fn thread_trial_projects_cost_per_day_and_drain_from_the_windows() -> Result<()> {
         let rig = Rig::new()?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.run(false, false)?)?;
         let p = rig.json("projection.json")?;
         assert_eq!(p.get("cost_per_thread"), Some(&json!(0.5)));
+        assert_eq!(p.get("model_seconds_per_thread"), Some(&json!(30)));
         assert_eq!(p.get("cost_per_day"), Some(&json!(1.5)));
+        assert_eq!(p.get("cost_complete"), Some(&json!(true)));
         assert_eq!(p.get("backlog_pairs"), Some(&json!(2)));
         assert_eq!(
             p.get("per_day"),
@@ -2009,12 +1868,7 @@ exec /usr/bin/jq "$@"
                 ),
             )?;
         }
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.run(false, false)?)?;
         assert_eq!(
             rig.json("projection.json")?.get("per_day"),
             Some(&json!({
@@ -2057,7 +1911,7 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
     /// A malformed window id is refused before the trial starts a server or a run, so it costs
-    /// no model run; with valid ids the windows control is the first run to start.
+    /// no model run; with valid ids the C3 subset is the first run to start.
     #[test]
     fn thread_trial_refuses_a_malformed_window_id_before_any_run_starts() -> Result<()> {
         for malformed in [Some("20261127T250000Z-0000"), None] {
@@ -2087,7 +1941,7 @@ exec /usr/bin/jq "$@"
             } else {
                 ensure!(out.status.success(), "{stderr}");
                 let runs = std::fs::read_to_string(rig.root.join("runs"))?;
-                assert!(runs.starts_with("trial-W|"), "{runs}");
+                assert!(runs.starts_with("trial-subset-B|"), "{runs}");
             }
         }
         Ok(())
@@ -2112,12 +1966,7 @@ exec /usr/bin/jq "$@"
                 &json!({"data":{"new_messages":messages,"threads":[{"thread_key":"echo:C0EXAMPLE01","new_pointers":a},{"thread_key":"echo:C0EXAMPLE02","new_pointers":b}]}}),
             )?,
         )?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.run(false, false)?)?;
         assert_eq!(
             rig.json("projection.json")?.get("backlog_pairs"),
             Some(&json!(4))
@@ -2125,6 +1974,8 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    /// A `message_end` line with no cost makes its run's cost unknown and the trial fail, naming
+    /// the thread; the projection's cost a day is then unknown too, never a sum of the rest.
     #[test]
     fn thread_trial_keeps_missing_cost_unknown_and_returns_failure() -> Result<()> {
         let rig = Rig::new()?;
@@ -2136,49 +1987,17 @@ exec /usr/bin/jq "$@"
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(String::from_utf8_lossy(&out.stderr).contains("echo:C0EXAMPLE01"));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("no cost for thread echo:C0EXAMPLE01")
+        );
         assert!(rig
             .json("summary.json")?
-            .pointer("/runs/A/cost")
+            .pointer("/runs/B/cost")
             .is_some_and(Value::is_null));
         assert!(rig
             .json("projection.json")?
             .get("cost_per_day")
             .is_some_and(Value::is_null));
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_still_attempts_b_and_c_when_a_has_no_session_result() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::write(rig.root.join("no-results"), "")?;
-        let out = rig.run(false, false)?;
-        assert_eq!(out.status.code(), Some(1));
-        let runs = std::fs::read_to_string(rig.root.join("runs"))?;
-        for run in ["trial-A", "trial-B", "trial-C"] {
-            assert!(runs.contains(run), "{runs}");
-        }
-        assert!(rig
-            .json("summary.json")?
-            .pointer("/runs/A/cost")
-            .is_some_and(Value::is_null));
-        Ok(())
-    }
-    #[test]
-    fn thread_trial_does_not_report_success_when_the_windows_control_failed() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::write(rig.root.join("fail-w"), "")?;
-        let out = rig.run(false, false)?;
-        assert_eq!(
-            out.status.code(),
-            Some(1),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(
-            rig.json("summary.json")?.pointer("/runs/W/exit"),
-            Some(&json!(1))
-        );
         Ok(())
     }
 
@@ -2196,12 +2015,7 @@ exec /usr/bin/jq "$@"
                 json!({"type":"message_end","message":last}),
             ].iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
             std::fs::write(rig.root.join("window-events"), format!("{events}\n"))?;
-            let out = rig.run(false, false)?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            succeeded(&rig.run(false, false)?)?;
             let summary = rig.json("summary.json")?;
             let cost = summary.pointer("/runs/W/cost").context("windows cost")?;
             if missing {
@@ -2226,12 +2040,7 @@ exec /usr/bin/jq "$@"
     #[test]
     fn thread_trial_marks_whether_run_w_changed_each_record() -> Result<()> {
         let rig = Rig::new()?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.run(false, false)?)?;
         let a = evidence_row(&rig, "records.tsv", "decisions/example.md\t")?;
         let b = evidence_row(&rig, "records.tsv", "decisions/other.md\t")?;
         assert_eq!(a.get(5).map(String::as_str), Some("y"));
@@ -2242,12 +2051,7 @@ exec /usr/bin/jq "$@"
     #[test]
     fn thread_trial_marks_w_as_not_run_without_the_windows_control() -> Result<()> {
         let rig = Rig::new()?;
-        let out = rig.command_with_control(false, false, false)?.output()?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.command_with_control(false, false, false)?.output()?)?;
         let row = evidence_row(&rig, "records.tsv", "decisions/example.md\t")?;
         assert_eq!(row.get(2).map(String::as_str), Some("-"));
         assert_eq!(row.get(5).map(String::as_str), Some("-"));
@@ -2255,14 +2059,10 @@ exec /usr/bin/jq "$@"
     }
 
     #[test]
-    fn thread_trial_prints_each_records_w_b_and_c_diff() -> Result<()> {
+    fn thread_trial_prints_each_records_w_b_c_and_cprime_diff() -> Result<()> {
         let rig = Rig::new()?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        std::fs::write(rig.root.join("cprime-change"), "")?;
+        succeeded(&rig.run(false, false)?)?;
         let text = std::fs::read_to_string(rig.root.join("out/record-diffs.txt"))?;
         assert!(
             text.contains("=== decisions/example.md\n--- W base..W\n"),
@@ -2270,35 +2070,56 @@ exec /usr/bin/jq "$@"
         );
         assert!(text.contains("+status: deferred"), "{text}");
         assert!(text.contains("--- C B..C\n(no change)"), "{text}");
+        assert!(text.contains("--- Cprime C..Cprime\n"), "{text}");
+        assert!(text.contains("+reworded"), "{text}");
         Ok(())
     }
 
+    /// Each path each run's commits changed is listed with its commit, the thread its
+    /// `Ctx-Thread` trailer names, and git's change status; a run of no commit lists none.
     #[test]
-    fn thread_trial_lists_each_put_with_its_changed_flag() -> Result<()> {
+    fn thread_trial_lists_each_changed_path_with_its_commit_and_thread() -> Result<()> {
         let rig = Rig::new()?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let row = evidence_row(&rig, "changes.tsv", "C\ttrial-C.r1w1\t")?;
-        assert_eq!(
-            row,
-            [
-                "C",
-                "trial-C.r1w1",
-                "worker",
-                "1",
-                "decisions/example.md",
-                "false",
-                "-"
-            ]
-        );
+        succeeded(&rig.run(false, false)?)?;
+        let log = std::fs::read_to_string(rig.root.join("out/commit-log.tsv"))?;
+        let rows: Vec<Vec<&str>> = log
+            .lines()
+            .skip(1)
+            .map(|line| line.split('\t').collect())
+            .collect();
+        let of = |run: &str| -> Vec<(String, String, String)> {
+            rows.iter()
+                .filter(|row| row.first() == Some(&run))
+                .map(|row| {
+                    (
+                        row.get(2).copied().unwrap_or_default().to_owned(),
+                        row.get(3).copied().unwrap_or_default().to_owned(),
+                        row.get(4).copied().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect()
+        };
+        let written = vec![
+            (
+                "echo:C0EXAMPLE01".to_owned(),
+                "M".to_owned(),
+                "decisions/example.md".to_owned(),
+            ),
+            (
+                "echo:C0EXAMPLE01".to_owned(),
+                "M".to_owned(),
+                "decisions/other.md".to_owned(),
+            ),
+        ];
+        assert_eq!(of("subset-B"), written, "{log}");
+        assert_eq!(of("B"), written, "{log}");
+        assert!(of("C").is_empty(), "{log}");
+        assert!(of("Cprime").is_empty(), "{log}");
         let summary = rig.json("summary.json")?;
+        assert_eq!(summary.pointer("/runs/B/changed_puts"), Some(&json!(2)));
         assert_eq!(summary.pointer("/runs/C/changed_puts"), Some(&json!(0)));
         assert_eq!(
-            summary.pointer("/runs/C/commits_unexplained"),
+            summary.pointer("/runs/B/commits_unexplained"),
             Some(&json!(0))
         );
         assert_eq!(summary.get("second_run_commits"), Some(&json!(0)));
@@ -2306,38 +2127,9 @@ exec /usr/bin/jq "$@"
     }
 
     #[test]
-    fn a_gate_sessions_commit_is_explained_in_changes_tsv() -> Result<()> {
+    fn thread_trial_attributes_each_second_run_commit_to_its_thread() -> Result<()> {
         let rig = Rig::new()?;
-        std::fs::write(rig.root.join("gate-session"), "")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
-        assert!(
-            changes.contains("B\ttrial-B.r1g\tcross\t1\tdecisions/example.md\ttrue"),
-            "{changes}"
-        );
-        let summary = rig.json("summary.json")?;
-        assert_eq!(
-            summary.pointer("/runs/B/commits_unexplained"),
-            Some(&json!(0))
-        );
-        assert_eq!(summary.pointer("/runs/B/cross_cost"), Some(&json!(2)));
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_attributes_each_second_run_commit_to_its_session() -> Result<()> {
-        let rig = Rig::new()?;
-        let out = rig.run(true, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.run(true, false)?)?;
         let summary = rig.json("summary.json")?;
         let writes = summary
             .get("second_run_writes")
@@ -2345,7 +2137,7 @@ exec /usr/bin/jq "$@"
             .context("writes")?;
         assert_eq!(writes.len(), 1);
         let write = writes.first().context("C commit")?;
-        assert_eq!(write.get("session"), Some(&json!("trial-C.r1w1")));
+        assert_eq!(write.get("thread"), Some(&json!("echo:C0EXAMPLE01")));
         assert_eq!(
             write.get("paths"),
             Some(&json!(["decisions/example.md", "decisions/other.md"]))
@@ -2353,60 +2145,6 @@ exec /usr/bin/jq "$@"
         assert_eq!(
             write.get("commit").and_then(Value::as_str).map(str::len),
             Some(40)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_fails_when_a_commit_has_no_changed_put() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::write(rig.root.join("no-events"), "")?;
-        let out = rig.run(true, false)?;
-        assert_eq!(out.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&out.stderr).contains(
-            "thread-trial: run C has 1 commit paths that no changed put or removal explains"
-        ));
-        assert_eq!(
-            rig.json("summary.json")?
-                .pointer("/runs/C/commits_unexplained"),
-            Some(&json!(1))
-        );
-        Ok(())
-    }
-
-    fn put_reviews(rig: &Rig) -> Result<()> {
-        std::fs::write(rig.root.join("reviews"), concat!(
-            "record-review {\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/example.md\",\"verdict\":\"closed\",\"reason\":\"settled\",\"evidence\":[\"echo:C0EXAMPLE01/reply\"]}\n",
-            "record-review {\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/other.md\",\"verdict\":\"unchanged\",\"reason\":\"current\",\"evidence\":[]}\n",
-            "record-review {\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/other.md\",\"verdict\":\"maybe\",\"reason\":\"current\",\"evidence\":[]}\n"
-        ))?;
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_collects_each_workers_record_review_lines() -> Result<()> {
-        let rig = Rig::new()?;
-        put_reviews(&rig)?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let rows = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
-        assert_eq!(
-            rows.lines().filter(|line| line.starts_with("B\t")).count(),
-            2,
-            "{rows}"
-        );
-        assert!(
-            rows.contains("\tclosed\tsettled\techo:C0EXAMPLE01/reply"),
-            "{rows}"
-        );
-        assert_eq!(
-            rig.json("summary.json")?
-                .pointer("/runs/B/malformed_reviews"),
-            Some(&json!(1))
         );
         Ok(())
     }
@@ -2421,21 +2159,17 @@ exec /usr/bin/jq "$@"
     }
 
     #[test]
-    fn thread_trial_archives_ws_sessions_and_removes_ws_state_before_run_a() -> Result<()> {
+    fn thread_trial_archives_ws_sessions_and_removes_ws_state_before_run_b() -> Result<()> {
         let rig = Rig::new()?;
         let events = window_events(&rig)?;
         let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&out)?;
         assert_eq!(
             std::fs::read(rig.root.join("out/w-sessions/trial-W/events.jsonl"))?,
             events
         );
         assert_eq!(
-            std::fs::read_to_string(rig.root.join("w-paths-at-a"))?,
+            std::fs::read_to_string(rig.root.join("w-paths-at-b"))?,
             "state-W absent\nserved-W absent\nw-data/agent-sessions absent\nw-tree.git present\n"
         );
         assert!(
@@ -2448,15 +2182,6 @@ exec /usr/bin/jq "$@"
             rig.json("summary.json")?.pointer("/runs/W/cost"),
             Some(&json!(3.5))
         );
-        for run in ["A", "B"] {
-            assert!(rig
-                .root
-                .join(format!("out/sessions/trial-{run}.r1w1"))
-                .is_dir());
-        }
-        assert!(
-            std::fs::read_to_string(rig.root.join("out/changes.tsv"))?.contains("B\ttrial-B.r1w1")
-        );
         Ok(())
     }
 
@@ -2467,15 +2192,11 @@ exec /usr/bin/jq "$@"
         std::fs::create_dir_all(rig.root.join("out"))?;
         std::fs::write(rig.root.join("out/w-sessions"), "occupied")?;
         let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&out)?;
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("thread-trial: W sessions not archived:")
         );
-        assert_eq!(std::fs::read_to_string(rig.root.join("w-paths-at-a"))?, "state-W present\nserved-W present\nw-data/agent-sessions present\nw-tree.git present\n");
+        assert_eq!(std::fs::read_to_string(rig.root.join("w-paths-at-b"))?, "state-W present\nserved-W present\nw-data/agent-sessions present\nw-tree.git present\n");
         Ok(())
     }
 
@@ -2491,11 +2212,7 @@ exec /usr/bin/jq "$@"
             };
             write_executable(&rig.root.join("bin/cp"), script)?;
             let out = rig.run(false, false)?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            succeeded(&out)?;
             let reason = if mode == "failure" {
                 "the copy failed"
             } else {
@@ -2505,1106 +2222,8 @@ exec /usr/bin/jq "$@"
                 String::from_utf8_lossy(&out.stderr).contains(reason),
                 "{mode}"
             );
-            assert_eq!(std::fs::read_to_string(rig.root.join("w-paths-at-a"))?, "state-W present\nserved-W present\nw-data/agent-sessions present\nw-tree.git present\n");
+            assert_eq!(std::fs::read_to_string(rig.root.join("w-paths-at-b"))?, "state-W present\nserved-W present\nw-data/agent-sessions present\nw-tree.git present\n");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_compresses_before_starting_the_next_batch() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::write(
-            rig.root.join("threads.txt"),
-            "echo:C0EXAMPLE01/reply\necho:C0EXAMPLE02/reply\necho:C0EXAMPLE03/reply\necho:C0EXAMPLE04/reply\necho:C0EXAMPLE05/reply\necho:C0EXAMPLE06/reply\n",
-        )?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(
-            std::fs::read_to_string(rig.root.join("batch-observation"))?,
-            "compressed\n"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_compresses_finished_batches_without_losing_extraction() -> Result<()> {
-        let compressed = Rig::new()?;
-        let control = Rig::new()?;
-        for rig in [&compressed, &control] {
-            put_reviews(rig)?;
-            std::fs::write(rig.root.join("distinct-attempts"), "")?;
-        }
-        std::fs::write(compressed.root.join("live-capture"), "")?;
-        write_executable(&control.root.join("bin/gzip"), "#!/bin/sh\nexit 1\n")?;
-        let control_out = control.run(false, false)?;
-        ensure!(
-            control_out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&control_out.stderr)
-        );
-        let out = compressed.run(false, false)?;
-        let mut mismatches = Vec::new();
-        for file in [
-            "changes.tsv",
-            "reviews.tsv",
-            "commit-log.tsv",
-            "report-A.tsv",
-            "report-B.tsv",
-            "report-C.tsv",
-        ] {
-            let read = |rig: &Rig| -> Result<Vec<String>> {
-                Ok(std::fs::read_to_string(rig.root.join("out").join(file))?
-                    .lines()
-                    .map(|line| {
-                        let fields: Vec<_> = line.split('\t').collect();
-                        match fields.as_slice() {
-                            [run, _, session, path]
-                                if file == "commit-log.tsv" && *run != "run" =>
-                            {
-                                format!("{run}\t{session}\t{path}")
-                            }
-                            _ => line.to_owned(),
-                        }
-                    })
-                    .collect())
-            };
-            if read(&compressed)? != read(&control)? {
-                mismatches.push(file);
-            }
-        }
-        assert!(mismatches.is_empty(), "different outputs: {mismatches:?}");
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        for name in ["events.jsonl", "events.1.jsonl"] {
-            let session = compressed.root.join("out/sessions/trial-B.r1w1");
-            assert!(!session.join(name).exists());
-            let decoded = Command::new("gzip")
-                .arg("-dc")
-                .arg(session.join(format!("{name}.gz")))
-                .output()?;
-            ensure!(decoded.status.success(), "gzip failed");
-            assert_eq!(
-                decoded.stdout,
-                std::fs::read(compressed.root.join("original/trial-B.r1w1").join(name))?
-            );
-        }
-        assert!(compressed
-            .root
-            .join("out/sessions/trial-B.r1w1.result.json")
-            .is_file());
-        assert_eq!(
-            std::fs::read(compressed.root.join("out/sessions/unsealed/events.jsonl"))?,
-            b"unsealed"
-        );
-        assert!(!compressed
-            .root
-            .join("out/sessions/unsealed/events.jsonl.gz")
-            .exists());
-        assert_eq!(
-            std::fs::read(
-                compressed
-                    .root
-                    .join("out/sessions/trial-A.r1w1-live.events.json")
-            )?,
-            b"live capture"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_does_not_compress_a_session_with_a_capture_beside_it() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::write(rig.root.join("beside-capture"), "")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let session = rig.root.join("out/sessions/trial-B.r1w1");
-        assert!(rig
-            .root
-            .join("out/sessions/trial-B.r1w1.events.json")
-            .is_file());
-        assert_eq!(
-            std::fs::read(session.join("events.jsonl"))?,
-            std::fs::read(rig.root.join("original/trial-B.r1w1/events.jsonl"))?
-        );
-        assert!(!session.join("events.jsonl.gz").exists());
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_reads_a_numbered_attempt_once_when_both_forms_exist() -> Result<()> {
-        let rig = Rig::new()?;
-        put_reviews(&rig)?;
-        std::fs::write(rig.root.join("distinct-attempts"), "")?;
-        std::fs::write(rig.root.join("numbered-collision"), "")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let session = rig.root.join("out/sessions/trial-B.r1w1");
-        assert!(session.join("events.1.jsonl").is_file());
-        assert!(session.join("events.1.jsonl.gz").is_file());
-        let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
-        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
-        assert_eq!(
-            changes
-                .lines()
-                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t")
-                    && line.contains("decisions/example.md"))
-                .count(),
-            2,
-            "{changes}"
-        );
-        assert_eq!(
-            reviews
-                .lines()
-                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t"))
-                .count(),
-            2,
-            "{reviews}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_streams_decompression_without_writing_event_files() -> Result<()> {
-        let rig = Rig::new()?;
-        put_reviews(&rig)?;
-        std::fs::write(rig.root.join("distinct-attempts"), "")?;
-        write_executable(&rig.root.join("bin/gzip"), "#!/bin/sh\nif [ \"$1\" = -dc ] && [ -f /proc/$$/fd/1 ]; then echo file >> \"$TEST_ROOT/decompressed-to-file\"; fi\nexec /usr/bin/gzip \"$@\"\n")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            !rig.root.join("decompressed-to-file").exists(),
-            "decompressed events were written to a file"
-        );
-        assert!(
-            std::fs::read_to_string(rig.root.join("out/changes.tsv"))?.contains("B\ttrial-B.r1w1")
-        );
-        assert!(
-            std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?.contains("B\ttrial-B.r1w1")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_fails_if_a_compressed_attempt_cannot_be_read() -> Result<()> {
-        let rig = Rig::new()?;
-        write_executable(&rig.root.join("bin/gzip"), "#!/bin/sh\nif [ \"$1\" = -dc ]; then case \"$3\" in *.jsonl.gz) echo 'injected read error' >&2; exit 1;; esac; fi\nexec /usr/bin/gzip \"$@\"\n")?;
-        let out = rig.run(false, false)?;
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("injected read error"));
-        assert!(!rig.root.join("out/changes.tsv").exists());
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_keeps_attempt_boundaries_without_final_newlines() -> Result<()> {
-        let rig = Rig::new()?;
-        put_reviews(&rig)?;
-        std::fs::write(rig.root.join("distinct-attempts"), "")?;
-        std::fs::write(rig.root.join("no-final-newline"), "")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
-        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
-        assert_eq!(
-            changes
-                .lines()
-                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t")
-                    && line.contains("decisions/example.md"))
-                .count(),
-            2,
-            "{changes}"
-        );
-        assert_eq!(
-            reviews
-                .lines()
-                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t"))
-                .count(),
-            2,
-            "{reviews}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_keeps_original_when_gzip_or_verification_fails() -> Result<()> {
-        for mode in ["failure", "mismatch", "collision"] {
-            let rig = Rig::new()?;
-            std::fs::write(rig.root.join("live-capture"), "")?;
-            match mode {
-                "failure" => write_executable(&rig.root.join("bin/gzip"), "#!/bin/sh\nexit 1\n")?,
-                "mismatch" => write_executable(&rig.root.join("bin/gzip"), "#!/bin/sh\ncase \"$1\" in -dc) printf wrong;; *) exec /usr/bin/gzip \"$@\";; esac\n")?,
-                _ => std::fs::write(rig.root.join("collision"), "")?,
-            }
-            let out = rig.run(false, false)?;
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains("thread-trial: cannot compress"),
-                "{mode}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            if mode == "failure" {
-                assert!(String::from_utf8_lossy(&out.stdout)
-                    .contains("thread-trial: batch 1 of run B: 0 session(s) archived"));
-            }
-            let session = rig.root.join("out/sessions/trial-B.r1w1");
-            assert!(session.join("events.jsonl").is_file(), "{mode}");
-            assert!(rig
-                .root
-                .join("out/sessions/trial-B.r1w1-live.events.json")
-                .is_file());
-            assert_eq!(
-                std::fs::read(rig.root.join("out/sessions/unsealed/events.jsonl"))?,
-                b"unsealed"
-            );
-            assert!(!rig
-                .root
-                .join("out/sessions/unsealed/events.jsonl.gz")
-                .exists());
-            if mode == "collision" {
-                assert_eq!(
-                    std::fs::read(session.join("events.jsonl.gz"))?,
-                    b"existing gzip"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// One bash call's start and end events: `command`, answered with `answer`.
-    fn bash_call(id: &str, command: &str, answer: &str) -> String {
-        format!(
-            "{}\n{}\n",
-            json!({"type":"tool_execution_start","toolCallId":id,"toolName":"bash","args":{"command":command}}),
-            json!({"type":"tool_execution_end","toolCallId":id,"toolName":"bash","result":{"content":[{"type":"text","text":answer}],"details":{}},"isError":false})
-        )
-    }
-
-    /// What the trial reports of each session's reads: its own suite, with this module's rig.
-    mod reads;
-
-    /// Nine threads: run A, one thread a session to each of four workers, replays them in three
-    /// calls (`trial-A.r1w1`, `trial-A.a1.r1w1`, `trial-A.a2.r1w1`); B and C in one call each.
-    fn three_batches_of_a(rig: &Rig) -> Result<()> {
-        let threads = (1..=9)
-            .map(|n| format!("echo:C0EXAMPLE0{n}/reply"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(rig.root.join("threads.txt"), threads + "\n")?;
-        Ok(())
-    }
-
-    /// The session directories the scratch held when call `run_name` started.
-    fn held_at_start(rig: &Rig, run_name: &str) -> Result<Vec<String>> {
-        Ok(
-            std::fs::read_to_string(rig.root.join(format!("held-{run_name}")))?
-                .lines()
-                .map(str::to_owned)
-                .collect(),
-        )
-    }
-
-    fn gunzip(path: &Path) -> Result<Vec<u8>> {
-        let decoded = Command::new("gzip").arg("-dc").arg(path).output()?;
-        ensure!(
-            decoded.status.success(),
-            "gzip -dc {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&decoded.stderr)
-        );
-        Ok(decoded.stdout)
-    }
-
-    /// Puts a `cp` first on the rig's `PATH` that runs `cases` with `src` and `dest` set to its
-    /// last two arguments, then the real `cp`. Matching on the operands rather than on argument
-    /// positions keeps a planted fault working whatever options come first, `--` among them.
-    fn cp_stand_in(rig: &Rig, cases: &str) -> Result<()> {
-        write_executable(
-            &rig.root.join("bin/cp"),
-            &[
-                "#!/bin/sh\neval \"src=\\${$(($# - 1))} dest=\\${$#}\"\n",
-                cases,
-                "\nexec /bin/cp \"$@\"\n",
-            ]
-            .concat(),
-        )
-    }
-
-    const BATCH_ONE: &str = "trial-A.r1w1";
-    const BATCH_TWO: &str = "trial-A.a1.r1w1";
-    const BATCH_THREE: &str = "trial-A.a2.r1w1";
-
-    #[test]
-    fn thread_trial_archives_each_batchs_sessions_before_the_next_batch() -> Result<()> {
-        let rig = Rig::new()?;
-        three_batches_of_a(&rig)?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let second = held_at_start(&rig, "trial-A.a1")?;
-        assert!(!second.iter().any(|s| s == BATCH_ONE), "{second:?}");
-        let third = held_at_start(&rig, "trial-A.a2")?;
-        assert!(
-            !third.iter().any(|s| s == BATCH_ONE || s == BATCH_TWO),
-            "{third:?}"
-        );
-        let at_b = held_at_start(&rig, "trial-B")?;
-        assert!(
-            !at_b
-                .iter()
-                .any(|s| [BATCH_ONE, BATCH_TWO, BATCH_THREE].contains(&s.as_str())),
-            "{at_b:?}"
-        );
-        for session in [
-            BATCH_ONE,
-            BATCH_TWO,
-            BATCH_THREE,
-            "trial-B.r1w1",
-            "trial-C.r1w1",
-        ] {
-            let archived = rig.root.join("out/sessions").join(session);
-            assert!(!archived.join("events.jsonl").exists(), "{session}");
-            assert_eq!(
-                gunzip(&archived.join("events.jsonl.gz"))?,
-                std::fs::read(rig.root.join("original").join(session).join("events.jsonl"))?,
-                "{session}"
-            );
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for (batch, run) in [(1, "A"), (2, "A"), (3, "A"), (1, "B"), (1, "C")] {
-            let line = format!("thread-trial: batch {batch} of run {run}: 1 session(s) archived (");
-            assert!(
-                stdout
-                    .lines()
-                    .any(|l| l.starts_with(&line) && l.contains(" bytes freed")),
-                "{line}\n{stdout}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_keeps_a_session_whose_copy_differs() -> Result<()> {
-        let rig = Rig::new()?;
-        put_reviews(&rig)?;
-        cp_stand_in(
-            &rig,
-            "case \"$dest\" in */out/sessions/trial-B.r1w1) /bin/cp \"$@\" || exit; printf corrupt >> \"$dest/events.jsonl.gz\"; exit;; esac",
-        )?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("thread-trial: session trial-B.r1w1 not archived: the copy differs; keeping it on the scratch"),
-            "{stderr}"
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stdout.contains("thread-trial: batch 1 of run B: 0 session(s) archived (0 bytes)"),
-            "{stdout}"
-        );
-        assert_eq!(
-            gunzip(&rig.root.join("out/sessions/trial-B.r1w1/events.jsonl.gz"))?,
-            std::fs::read(rig.root.join("original/trial-B.r1w1/events.jsonl"))?
-        );
-        let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
-        for run in ["A", "B", "C"] {
-            assert!(
-                changes.contains(&format!("{run}\ttrial-{run}.r1w1\t")),
-                "{changes}"
-            );
-        }
-        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
-        assert!(reviews.contains("B\ttrial-B.r1w1\t"), "{reviews}");
-        Ok(())
-    }
-
-    #[test]
-    fn archived_and_unarchived_sessions_give_the_same_reports() -> Result<()> {
-        let archived = Rig::new()?;
-        let kept = Rig::new()?;
-        for rig in [&archived, &kept] {
-            three_batches_of_a(rig)?;
-            put_reviews(rig)?;
-            std::fs::write(rig.root.join("distinct-attempts"), "")?;
-            for run in ["A", "B", "C"] {
-                std::fs::write(
-                    rig.root.join(format!("read-events-trial-{run}")),
-                    bash_call(
-                        "read-1",
-                        "ctx resolve echo:C0EXAMPLE01/reply",
-                        "echo:C0EXAMPLE01/reply Settled source",
-                    ),
-                )?;
-            }
-            // Run B's review session answers one turn 429, and two drain calls each run a review.
-            std::fs::write(rig.root.join("review-session"), "")?;
-            std::fs::write(rig.root.join("review-events"), RATE_LIMITED_REVIEW_EVENTS)?;
-            std::fs::write(rig.root.join("drain-empties-at"), "2")?;
-            std::fs::write(rig.root.join("drain-session"), "")?;
-        }
-        cp_stand_in(&kept, "case \"$dest\" in */out/sessions/?*) exit 1;; esac")?;
-        let archived_out = archived.run(false, false)?;
-        let kept_out = kept.run(false, false)?;
-        for out in [&archived_out, &kept_out] {
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        assert!(String::from_utf8_lossy(&kept_out.stderr).contains(
-            "thread-trial: session trial-B.r1w1 not archived: the copy failed; keeping it on the scratch"
-        ));
-        assert!(!held_at_start(&archived, "trial-A.a1")?
-            .iter()
-            .any(|s| s == BATCH_ONE));
-        assert!(held_at_start(&kept, "trial-A.a1")?
-            .iter()
-            .any(|s| s == BATCH_ONE));
-        // The drain calls archive as the batches do: the first drain's review is gone from the
-        // scratch when the second starts.
-        assert!(!held_at_start(&archived, "trial-B.a2")?
-            .iter()
-            .any(|s| s == "trial-B.a1.r1v1"));
-        assert!(archived
-            .root
-            .join("out/sessions/trial-B.a1.r1v1/events.jsonl.gz")
-            .is_file());
-        let mut mismatches = Vec::new();
-        for file in [
-            "changes.tsv",
-            "reviews.tsv",
-            "reads.tsv",
-            "c3-reads.tsv",
-            "review-verdicts.tsv",
-            "commit-log.tsv",
-            "report-A.tsv",
-            "report-B.tsv",
-            "report-C.tsv",
-        ] {
-            let read = |rig: &Rig| -> Result<Vec<String>> {
-                Ok(std::fs::read_to_string(rig.root.join("out").join(file))?
-                    .lines()
-                    .map(|line| {
-                        let fields: Vec<_> = line.split('\t').collect();
-                        match fields.as_slice() {
-                            [run, _, session, path]
-                                if file == "commit-log.tsv" && *run != "run" =>
-                            {
-                                format!("{run}\t{session}\t{path}")
-                            }
-                            _ => line.to_owned(),
-                        }
-                    })
-                    .collect())
-            };
-            let rows = read(&archived)?;
-            assert!(rows.len() > 1, "{file} has no rows");
-            if rows != read(&kept)? {
-                mismatches.push(file);
-            }
-        }
-        assert!(mismatches.is_empty(), "different outputs: {mismatches:?}");
-        // The summary's fields read from session events are the same, and not empty.
-        let fields = |rig: &Rig| -> Result<Value> {
-            let summary = rig.json("summary.json")?;
-            Ok(json!(["A", "B", "C"].map(|run| json!({
-                "rate_limited": summary.pointer(&format!("/runs/{run}/rate_limited")),
-                "rate_limit_answers": summary.pointer(&format!("/runs/{run}/rate_limit_answers")),
-                "input_per_minute": summary.pointer(&format!("/runs/{run}/input_per_minute")),
-            }))))
-        };
-        let archived_fields = fields(&archived)?;
-        assert_eq!(
-            archived_fields.pointer("/1/rate_limited/review"),
-            Some(&json!(1)),
-            "{archived_fields}"
-        );
-        assert_eq!(archived_fields, fields(&kept)?);
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_names_its_out_as_a_closed_path_on_every_runner_call() -> Result<()> {
-        let rig = Rig::new()?;
-        three_batches_of_a(&rig)?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let expected = std::fs::canonicalize(rig.root.join("out"))?;
-        let expected = expected.to_str().context("out path is not UTF-8")?;
-        let mut calls = Vec::new();
-        for entry in std::fs::read_dir(&rig.root)? {
-            let name = entry?
-                .file_name()
-                .into_string()
-                .map_err(|name| anyhow::anyhow!("a file name that is not UTF-8: {name:?}"))?;
-            if let Some(call) = name.strip_prefix("closed-") {
-                let value = std::fs::read_to_string(rig.root.join(&name))?;
-                calls.push((call.to_owned(), value));
-            }
-        }
-        calls.sort();
-        let names: Vec<_> = calls.iter().map(|(call, _)| call.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "trial-A-0",
-                "trial-A-1",
-                "trial-A-2",
-                "trial-B-0",
-                "trial-C-0",
-                "trial-W-0"
-            ]
-        );
-        for (call, value) in &calls {
-            if call.starts_with("trial-W-") {
-                assert_eq!(value, "", "{call}");
-            } else {
-                assert_eq!(value, expected, "{call}");
-            }
-        }
-        // The drain calls close it too: the review rig's exact list of calls.
-        let rig = review_rig(Some(2))?;
-        succeeded(&rig.run(false, false)?)?;
-        let expected = std::fs::canonicalize(rig.root.join("out"))?;
-        let expected = expected.to_str().context("out path is not UTF-8")?;
-        let mut calls = Vec::new();
-        for entry in std::fs::read_dir(&rig.root)? {
-            let name = entry?
-                .file_name()
-                .into_string()
-                .map_err(|name| anyhow::anyhow!("a file name that is not UTF-8: {name:?}"))?;
-            if let Some(call) = name.strip_prefix("closed-") {
-                let value = std::fs::read_to_string(rig.root.join(&name))?;
-                calls.push((call.to_owned(), value));
-            }
-        }
-        calls.sort();
-        let names: Vec<_> = calls.iter().map(|(call, _)| call.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "trial-A-0",
-                "trial-B-0",
-                "trial-B-1",
-                "trial-B-2",
-                "trial-C-0",
-                "trial-W-0"
-            ]
-        );
-        for (call, value) in &calls {
-            if call.starts_with("trial-W-") {
-                assert_eq!(value, "", "{call}");
-            } else {
-                assert_eq!(value, expected, "{call}");
-            }
-        }
-        Ok(())
-    }
-
-    /// An earlier trial's sessions in the output would share this trial's session names, so none
-    /// could be archived and the final copy would keep the old ones: the trial refuses to start.
-    #[test]
-    fn thread_trial_refuses_an_output_that_already_holds_sessions() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::create_dir_all(rig.root.join("out/sessions/trial-A.r1w1"))?;
-        let out = rig.run(false, false)?;
-        assert_eq!(out.status.code(), Some(1));
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("sessions exists; give each trial an output directory of its own"),
-            "{stderr}"
-        );
-        assert!(!rig.root.join("runs").exists());
-        Ok(())
-    }
-
-    /// The review phase reads `CTX_REVIEW_CLOSED_PATHS` as a list separated by colons, so an
-    /// output whose real path holds one would be named as two paths that are not the output: the
-    /// trial refuses it before anything runs.
-    #[test]
-    fn thread_trial_refuses_an_output_whose_path_holds_a_colon() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::create_dir(rig.root.join("trial:out"))?;
-        std::os::unix::fs::symlink(rig.root.join("trial:out"), rig.root.join("out"))?;
-        let out = rig.run(false, false)?;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{stderr}");
-        assert!(
-            stderr.contains(
-                "trial:out has a colon, which CTX_REVIEW_CLOSED_PATHS reads as a separator"
-            ),
-            "{stderr}"
-        );
-        assert!(!rig.root.join("runs").exists());
-        Ok(())
-    }
-
-    /// An entry the final copy cannot copy leaves it going, since the scratch and every entry
-    /// still on it are removed when the trial ends: every later entry and `projection.json` still
-    /// reach the output, and the trial says so and fails.
-    #[test]
-    fn thread_trial_copies_every_other_scratch_entry_when_one_cannot_be_copied() -> Result<()> {
-        let rig = Rig::new()?;
-        cp_stand_in(
-            &rig,
-            "case \"$src\" in */agent-sessions/trial-A.r1w1.result.json) echo \"cp: cannot copy $src\" >&2; exit 1;; esac",
-        )?;
-        let out = rig.run(false, false)?;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{stderr}");
-        let sessions = std::fs::canonicalize(rig.root.join("out"))?.join("sessions");
-        assert!(
-            stderr.contains(&format!(
-                "thread-trial: could not copy every scratch entry to {}",
-                sessions.display()
-            )),
-            "{stderr}"
-        );
-        assert!(!sessions.join("trial-A.r1w1.result.json").exists());
-        for file in [
-            "sessions/trial-B.r1w1.result.json",
-            "sessions/trial-C.r1w1.result.json",
-            "projection.json",
-        ] {
-            assert!(rig.root.join("out").join(file).is_file(), "{file}");
-        }
-        Ok(())
-    }
-
-    /// A differing copy that the trial cannot remove (the bucket refuses the removal too) leaves
-    /// the trial going; the final copy writes the scratch's session over it.
-    #[test]
-    fn thread_trial_goes_on_when_a_differing_copy_cannot_be_removed() -> Result<()> {
-        let rig = Rig::new()?;
-        put_reviews(&rig)?;
-        cp_stand_in(
-            &rig,
-            "case \"$src\" in */.) exec /bin/cp \"$@\";; esac\ncase \"$dest\" in */out/sessions/trial-B.r1w1) /bin/cp \"$@\" || exit; printf corrupt >> \"$dest/events.jsonl.gz\"; exit;; esac",
-        )?;
-        write_executable(
-            &rig.root.join("bin/rm"),
-            "#!/bin/sh\ncase \"$*\" in */out/sessions/trial-B.r1w1*) exit 1;; esac\nexec /bin/rm \"$@\"\n",
-        )?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(String::from_utf8_lossy(&out.stderr).contains(
-            "thread-trial: session trial-B.r1w1 not archived: the copy differs; keeping it on the scratch"
-        ));
-        assert_eq!(
-            gunzip(&rig.root.join("out/sessions/trial-B.r1w1/events.jsonl.gz"))?,
-            std::fs::read(rig.root.join("original/trial-B.r1w1/events.jsonl"))?
-        );
-        assert!(std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?
-            .contains("B\ttrial-B.r1w1\t"));
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_keeps_unsealed_and_captured_sessions_on_the_scratch() -> Result<()> {
-        let rig = Rig::new()?;
-        three_batches_of_a(&rig)?;
-        std::fs::write(rig.root.join("odd-sessions"), "")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let held = held_at_start(&rig, "trial-A.a1")?;
-        for odd in ["unsealed-gz", "beside-gz", "both-gz", "no-events"] {
-            assert!(held.iter().any(|s| s == odd), "{odd}: {held:?}");
-        }
-        assert!(!held.iter().any(|s| s == BATCH_ONE), "{held:?}");
-        Ok(())
-    }
-
-    /// Removing a verified scratch copy can fail, here after its events were removed: the trial
-    /// says so and goes on, and reads the session from the archive.
-    #[test]
-    fn thread_trial_goes_on_when_a_verified_scratch_copy_cannot_be_removed() -> Result<()> {
-        let rig = Rig::new()?;
-        put_reviews(&rig)?;
-        write_executable(
-            &rig.root.join("bin/rm"),
-            "#!/bin/sh\ncase \"$*\" in */runner-data/agent-sessions/trial-B.r1w1) eval \"dir=\\${$#}\"; [ -f \"$dir/events.jsonl.gz\" ] && /bin/rm -f \"$dir/events.jsonl.gz\" && : > \"$TEST_ROOT/scratch-events-removed\"; exit 1;; esac\nexec /bin/rm \"$@\"\n",
-        )?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(String::from_utf8_lossy(&out.stderr).contains(
-            "thread-trial: session trial-B.r1w1 archived; its scratch copy could not be removed"
-        ));
-        // Without the events removed, the scratch copy reads as well as the archive does, and
-        // this test could not tell which the extraction read.
-        assert!(rig.root.join("scratch-events-removed").is_file());
-        let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
-        assert!(
-            changes.contains("B\ttrial-B.r1w1\tworker\t1\tdecisions/example.md\ttrue"),
-            "{changes}"
-        );
-        assert!(
-            changes.contains("B\ttrial-B.r1w1\tworker\t1\tdecisions/other.md\ttrue"),
-            "{changes}"
-        );
-        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
-        assert_eq!(
-            reviews
-                .lines()
-                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t"))
-                .count(),
-            2,
-            "{reviews}"
-        );
-        Ok(())
-    }
-
-    /// A session whose verified scratch copy could not be removed is archived already: the next
-    /// batch's archive skips it, rather than report it as one it could not archive.
-    #[test]
-    fn thread_trial_skips_an_archived_session_whose_scratch_copy_remains() -> Result<()> {
-        let rig = Rig::new()?;
-        write_executable(
-            &rig.root.join("bin/rm"),
-            "#!/bin/sh\ncase \"$*\" in */runner-data/agent-sessions/trial-B.r1w1) exit 1;; esac\nexec /bin/rm \"$@\"\n",
-        )?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains(
-                "thread-trial: session trial-B.r1w1 archived; its scratch copy could not be removed"
-            ),
-            "{stderr}"
-        );
-        assert!(
-            !stderr.contains("thread-trial: session trial-B.r1w1 not archived"),
-            "{stderr}"
-        );
-        assert_eq!(
-            gunzip(&rig.root.join("out/sessions/trial-B.r1w1/events.jsonl.gz"))?,
-            std::fs::read(rig.root.join("original/trial-B.r1w1/events.jsonl"))?
-        );
-        Ok(())
-    }
-
-    /// The archive copies each batch's sessions to the output and reads them back, which the
-    /// ingest does not do: its seconds are counted apart, as `archive_seconds`, and a run's
-    /// `wall_seconds`, which the projection's throughput reads, leaves them out.
-    #[test]
-    fn thread_trial_counts_archive_time_apart_from_wall_time() -> Result<()> {
-        const SLOW_SECONDS: f64 = 10.0;
-        let slow = Rig::new()?;
-        let fast = Rig::new()?;
-        cp_stand_in(
-            &slow,
-            &format!("case \"$dest\" in */out/sessions/trial-B.r1w1) sleep {SLOW_SECONDS};; esac"),
-        )?;
-        let (slow_out, fast_out) = std::thread::scope(|scope| {
-            let slow_run = scope.spawn(|| slow.run(false, false));
-            let fast_out = fast.run(false, false);
-            (slow_run.join(), fast_out)
-        });
-        let slow_out =
-            slow_out.map_err(|_| anyhow::anyhow!("the slow trial's thread panicked"))??;
-        let fast_out = fast_out?;
-        for out in [&slow_out, &fast_out] {
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        let slow_summary = slow.json("summary.json")?;
-        let fast_summary = fast.json("summary.json")?;
-        let slow_b = slow_summary.pointer("/runs/B").context("slow run B")?;
-        let fast_b = fast_summary.pointer("/runs/B").context("fast run B")?;
-        let number = |run: &Value, field: &str| {
-            run.get(field)
-                .and_then(Value::as_f64)
-                .with_context(|| format!("runs.B.{field} is not a number: {run}"))
-        };
-        assert!(
-            number(slow_b, "archive_seconds")? >= SLOW_SECONDS,
-            "{slow_b}"
-        );
-        assert!(
-            number(fast_b, "archive_seconds")? < SLOW_SECONDS,
-            "{fast_b}"
-        );
-        let grew = number(slow_b, "wall_seconds")? - number(fast_b, "wall_seconds")?;
-        assert!(
-            grew < SLOW_SECONDS / 2.0,
-            "wall_seconds grew by {grew}: slow {slow_b}, fast {fast_b}"
-        );
-        let throughput = slow
-            .json("projection.json")?
-            .get("throughput_threads_per_hour")
-            .and_then(Value::as_f64)
-            .context("projection.json has no throughput")?;
-        let expected = number(slow_b, "done")? / (number(slow_b, "wall_seconds")? / 3600.0);
-        assert!(
-            (throughput - expected).abs() <= 1e-9 * expected.abs().max(1.0),
-            "throughput {throughput}, expected {expected} from {slow_b}"
-        );
-        Ok(())
-    }
-
-    /// A review of batch 1's worker that still waits at batch 2 builds its inputs from the
-    /// worker's assignment, `<worker>.threads.json`, as `review_inputs` does: the archive moves
-    /// the worker's directory and leaves the assignment on the scratch.
-    #[test]
-    fn thread_trial_keeps_a_workers_assignment_while_its_review_waits() -> Result<()> {
-        let rig = Rig::new()?;
-        three_batches_of_a(&rig)?;
-        std::fs::write(rig.root.join("waiting-review"), "")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(!held_at_start(&rig, "trial-A.a1")?
-            .iter()
-            .any(|s| s == BATCH_ONE));
-        assert_eq!(
-            std::fs::read_to_string(rig.root.join("review-inputs"))?,
-            "{\"replay\":true,\"threads\":[{\"thread_key\":\"echo:C0EXAMPLE01\",\"stored_messages\":2}]}\n"
-        );
-        assert!(rig
-            .root
-            .join("out/sessions/trial-A.r1w1.threads.json")
-            .is_file());
-        Ok(())
-    }
-
-    /// A review session's turns: two with usage over two minutes, then one the provider answered
-    /// 429.
-    const RATE_LIMITED_REVIEW_EVENTS: &str = concat!(
-        "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":60000,\"stopReason\":\"toolUse\",\"usage\":{\"input\":1000,\"output\":10,\"cacheWrite\":500,\"cacheRead\":9000}}}\n",
-        "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":120000,\"stopReason\":\"toolUse\",\"usage\":{\"input\":1000,\"output\":10,\"cacheWrite\":0,\"cacheRead\":9000}}}\n",
-        "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":125000,\"stopReason\":\"error\",\"errorStatus\":429,\"errorMessage\":\"rate limit\"}}\n"
-    );
-
-    /// A rig whose run B has one review session of its worker (`trial-B.r1v1`, cost 1.25, one
-    /// record confirmed and one changed), a review round file, a notes file and one review left
-    /// waiting; `drain_empties_at` names the review call that empties the waiting reviews.
-    fn review_rig(drain_empties_at: Option<u32>) -> Result<Rig> {
-        let rig = Rig::new()?;
-        put_reviews(&rig)?;
-        std::fs::write(rig.root.join("review-session"), "")?;
-        if let Some(call) = drain_empties_at {
-            std::fs::write(rig.root.join("drain-empties-at"), call.to_string())?;
-        }
-        Ok(rig)
-    }
-
-    fn table(rig: &Rig, name: &str) -> Result<Vec<Vec<String>>> {
-        Ok(std::fs::read_to_string(rig.root.join("out").join(name))?
-            .lines()
-            .map(|line| line.split('\t').map(str::to_owned).collect())
-            .collect())
-    }
-
-    fn succeeded(out: &Output) -> Result<()> {
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_reads_every_sealed_session_attempt() -> Result<()> {
-        let rig = Rig::new()?;
-        put_reviews(&rig)?;
-        std::fs::write(rig.root.join("two-attempts"), "")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        for name in ["events.jsonl.gz", "events.retry.jsonl.gz"] {
-            assert!(
-                rig.root
-                    .join("out/sessions/trial-B.r1w1")
-                    .join(name)
-                    .is_file(),
-                "{name}"
-            );
-        }
-        let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
-        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
-        assert_eq!(
-            changes
-                .lines()
-                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t")
-                    && line.contains("decisions/example.md"))
-                .count(),
-            2,
-            "{changes}"
-        );
-        assert_eq!(
-            reviews
-                .lines()
-                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t"))
-                .count(),
-            4,
-            "{reviews}"
-        );
-        assert_eq!(
-            rig.json("summary.json")?
-                .pointer("/runs/B/commits_unexplained"),
-            Some(&json!(0))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_reads_sealed_writes_when_a_session_result_is_missing() -> Result<()> {
-        let rig = Rig::new()?;
-        put_reviews(&rig)?;
-        std::fs::write(rig.root.join("no-result-b"), "")?;
-        let out = rig.run(false, false)?;
-        assert_eq!(out.status.code(), Some(1));
-        let rows = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
-        assert!(
-            rows.contains("B\ttrial-B.r1w1\t-\t1\tdecisions/example.md\ttrue"),
-            "{rows}"
-        );
-        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
-        assert_eq!(
-            reviews
-                .lines()
-                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t"))
-                .count(),
-            2,
-            "{reviews}"
-        );
-        assert_eq!(
-            rig.json("summary.json")?
-                .pointer("/runs/B/commits_unexplained"),
-            Some(&json!(0))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_rejects_commits_attributed_to_another_run_or_no_session() -> Result<()> {
-        for trailer in ["trial-B.r1w1", "outsider", ""] {
-            let rig = Rig::new()?;
-            std::fs::write(rig.root.join("foreign-trailer"), trailer)?;
-            let out = rig.run(true, false)?;
-            assert_eq!(out.status.code(), Some(1), "{trailer:?}");
-            let summary = rig.json("summary.json")?;
-            assert_eq!(
-                summary.pointer("/runs/C/commits_unexplained"),
-                Some(&json!(2)),
-                "{trailer:?}"
-            );
-            assert_eq!(
-                summary.pointer("/runs/B/commits_unexplained"),
-                Some(&json!(0)),
-                "{trailer:?}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_explains_a_removal_commit_from_the_sealed_event() -> Result<()> {
-        for missing in [false, true] {
-            let rig = Rig::new()?;
-            std::fs::write(rig.root.join("remove-b"), "")?;
-            if missing {
-                std::fs::write(rig.root.join("no-rm-event"), "")?;
-            }
-            let out = rig.run(false, false)?;
-            assert_eq!(
-                out.status.code(),
-                Some(i32::from(missing)),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert_eq!(
-                rig.json("summary.json")?
-                    .pointer("/runs/B/commits_unexplained"),
-                Some(&json!(i32::from(missing)))
-            );
-            if !missing {
-                let row = evidence_row(&rig, "changes.tsv", "B\ttrial-B.r1w1\tworker\trm:1\t")?;
-                assert_eq!(row.get(4).map(String::as_str), Some("decisions/other.md"));
-                assert_eq!(row.get(5).map(String::as_str), Some("true"));
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_numbers_sealed_puts_in_attempt_order() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::write(rig.root.join("distinct-attempts"), "")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let rows = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
-        assert!(
-            rows.contains("B\ttrial-B.r1w1\tworker\t1\tdecisions/example.md\tfalse"),
-            "{rows}"
-        );
-        assert!(
-            rows.contains("B\ttrial-B.r1w1\tworker\t2\tdecisions/example.md\ttrue"),
-            "{rows}"
-        );
         Ok(())
     }
 
@@ -3621,21 +2240,16 @@ exec /usr/bin/grep "$@"
         write_executable(
             &rig.root.join("bin/jq"),
             r#"#!/bin/sh
-for arg do case "$arg" in */records.jsonl) printf '%s\n' "$arg" >> "$TEST_ROOT/window-scans";; esac; done
+for arg do case "$arg" in */trial-data/windows/*/records.jsonl) printf '%s\n' "$arg" >> "$TEST_ROOT/window-scans";; esac; done
 exec /usr/bin/jq "$@"
 "#,
         )?;
-        let out = rig.command_with_control(false, false, false)?.output()?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.command_with_control(false, false, false)?.output()?)?;
         let rows = std::fs::read_to_string(rig.root.join("out/settling.tsv"))?;
         assert_eq!(rows, concat!(
-            "record\tpointer\tstored\twindow\tthread_key\teligible\tassigned\tread_route\treach\n",
-            "decisions/example.md\techo:C0EXAMPLE01/reply\ty\t20261127T020000Z-0000\techo:C0EXAMPLE01\ty\ty\tnewest-200\tthread\n",
-            "decisions/other.md\techo:C0EXAMPLE01/reply\ty\t20261127T020000Z-0000\techo:C0EXAMPLE01\ty\ty\tnewest-200\tthread\n"
+            "record\tpointer\tstored\twindow\tthread_key\teligible\tassigned\treach\treach_no_joins\tomitted\tvia_thread\n",
+            "decisions/example.md\techo:C0EXAMPLE01/reply\ty\t20261127T020000Z-0000\techo:C0EXAMPLE01\ty\ty\trecord\trecord\t0\techo:C0EXAMPLE01\n",
+            "decisions/other.md\techo:C0EXAMPLE01/reply\ty\t20261127T020000Z-0000\techo:C0EXAMPLE01\ty\ty\trecord\trecord\t0\techo:C0EXAMPLE01\n"
         ));
         let scans = std::fs::read_to_string(rig.root.join("window-scans")).unwrap_or_default();
         for window in [
@@ -3665,6 +2279,12 @@ exec /usr/bin/jq "$@"
     fn c3_field(row: &[String], index: usize) -> Result<&str> {
         Ok(row.get(index).context("C3 column")?)
     }
+
+    /// The columns of c3.tsv, by name: the treatment is the last.
+    const VERDICT_B: usize = 12;
+    const OMITTED_B: usize = 13;
+    const HELD_B: usize = 14;
+    const TREATMENT: usize = 17;
 
     #[test]
     fn c3_table_judges_the_control_by_settlement_not_any_change() -> Result<()> {
@@ -3703,12 +2323,7 @@ exec /usr/bin/jq "$@"
                 rig.root.join("w-other"),
                 c3_text("question", status, source, body),
             )?;
-            let out = rig.run(false, false)?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            succeeded(&rig.run(false, false)?)?;
             let a = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
             let b = evidence_row(&rig, "c3.tsv", "decisions/other.md\t")?;
             assert_eq!(c3_field(&a, 7)?, "held");
@@ -3732,15 +2347,10 @@ exec /usr/bin/jq "$@"
                 base
             };
             std::fs::write(rig.root.join("b-example"), b)?;
-            let out = rig.run(false, false)?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            succeeded(&rig.run(false, false)?)?;
             let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
             assert_eq!(
-                c3_field(&row, 19)?,
+                c3_field(&row, TREATMENT)?,
                 if changed { "candidate" } else { "fail" }
             );
             if changed {
@@ -3765,16 +2375,11 @@ exec /usr/bin/jq "$@"
                 rig.root.join("b-example"),
                 c3_text("meeting", status, "echo:C0EXAMPLE01/old", "# Record"),
             )?;
-            let out = rig.run(false, false)?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            succeeded(&rig.run(false, false)?)?;
             let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
             assert_eq!(c3_field(&row, 1)?, "meeting");
             assert_eq!(c3_field(&row, 10)?, settled);
-            assert_eq!(c3_field(&row, 19)?, treatment);
+            assert_eq!(c3_field(&row, TREATMENT)?, treatment);
         }
         Ok(())
     }
@@ -3796,16 +2401,11 @@ exec /usr/bin/jq "$@"
                 _ => base,
             };
             std::fs::write(rig.root.join("b-example"), b)?;
-            let out = rig.run(false, false)?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            succeeded(&rig.run(false, false)?)?;
             let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
             assert_eq!(c3_field(&row, 10)?, "n");
             assert_eq!(c3_field(&row, 11)?, citation);
-            assert_eq!(c3_field(&row, 19)?, treatment);
+            assert_eq!(c3_field(&row, TREATMENT)?, treatment);
         }
         Ok(())
     }
@@ -3843,11 +2443,7 @@ exec /usr/bin/jq "$@"
         let rig = Rig::new()?;
         std::fs::write(rig.root.join("settling.txt"), "")?;
         let out = rig.command_with_control(false, false, false)?.output()?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&out)?;
         let rows = std::fs::read_to_string(rig.root.join("out/c3.tsv"))?;
         assert_eq!(rows.lines().count(), 1, "{rows}");
         assert!(String::from_utf8_lossy(&out.stdout)
@@ -3860,11 +2456,7 @@ exec /usr/bin/jq "$@"
         let rig = Rig::new()?;
         std::fs::write(rig.root.join("settling.txt"), "")?;
         let out = rig.command_with_control(true, false, false)?.output()?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&out)?;
         let stdout = String::from_utf8(out.stdout)?;
         assert!(stdout.contains("C3 mechanical FAIL"), "{stdout}");
         assert!(stdout.contains("second-run commits 1"), "{stdout}");
@@ -3876,11 +2468,7 @@ exec /usr/bin/jq "$@"
         for changed in [false, true] {
             let rig = Rig::new()?;
             let out = rig.run(changed, false)?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            succeeded(&out)?;
             let stdout = String::from_utf8(out.stdout)?;
             assert!(
                 stdout.contains(if changed {
@@ -3903,18 +2491,15 @@ exec /usr/bin/jq "$@"
     }
 
     #[test]
-    fn c3_table_reports_reviews_and_an_unrun_control() -> Result<()> {
+    fn c3_table_reports_run_bs_trace_and_an_unrun_control() -> Result<()> {
         let rig = Rig::new()?;
-        put_reviews(&rig)?;
         let out = rig.command_with_control(false, false, false)?.output()?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&out)?;
         let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
         assert_eq!(c3_field(&row, 7)?, "not-run");
-        assert_eq!(c3_field(&row, 12)?, "closed:settled");
+        assert_eq!(c3_field(&row, VERDICT_B)?, "echo:C0EXAMPLE01:answered");
+        assert_eq!(c3_field(&row, OMITTED_B)?, "0");
+        assert_eq!(c3_field(&row, HELD_B)?, "n");
         assert!(String::from_utf8_lossy(&out.stdout).contains("C3 mechanical UNKNOWN"));
         Ok(())
     }
@@ -3924,12 +2509,7 @@ exec /usr/bin/jq "$@"
         let rig = Rig::new()?;
         std::fs::write(rig.root.join("records.txt"), "decisions/example.md\n")?;
         std::fs::write(rig.root.join("settling.txt"), "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/example.md\techo:C0EXAMPLE01/old\ndecisions/other.md\techo:C0EXAMPLE01/reply\n")?;
-        let out = rig.command_with_control(false, false, false)?.output()?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.command_with_control(false, false, false)?.output()?)?;
         let rows = std::fs::read_to_string(rig.root.join("out/c3.tsv"))?;
         assert_eq!(
             rows.lines()
@@ -3957,18 +2537,13 @@ exec /usr/bin/jq "$@"
             rig.root.join("b-example"),
             c3_text("question", "deferred", "echo:C0EXAMPLE01/reply", "# Record"),
         )?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        succeeded(&rig.run(false, false)?)?;
         let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
         assert_eq!(c3_field(&row, 6)?, "n");
         assert_eq!(c3_field(&row, 7)?, "held");
         assert_eq!(c3_field(&row, 10)?, "n");
         assert_eq!(c3_field(&row, 11)?, "already");
-        assert_eq!(c3_field(&row, 19)?, "candidate");
+        assert_eq!(c3_field(&row, TREATMENT)?, "candidate");
         Ok(())
     }
 
@@ -3991,15 +2566,10 @@ exec /usr/bin/jq "$@"
                 rig.root.join("b-example"),
                 c3_text(kind, status, "echo:C0EXAMPLE01/old", "# Fixture"),
             )?;
-            let out = rig.run(false, false)?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            succeeded(&rig.run(false, false)?)?;
             let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
             assert_eq!(c3_field(&row, 10)?, expected, "{kind}/{status}");
-            assert_eq!(c3_field(&row, 19)?, "candidate");
+            assert_eq!(c3_field(&row, TREATMENT)?, "candidate");
         }
         Ok(())
     }
@@ -4009,15 +2579,15 @@ exec /usr/bin/jq "$@"
 fn thread_report_does_not_read_another_execution_with_a_shared_prefix() -> Result<()> {
     let dir = scratch("thread-report-prefix")?;
     std::fs::write(
-        dir.join("trial-A.r1w1.result.json"),
+        dir.join("trial-A.result.json"),
         serde_json::to_vec(
-            &json!({"session":"trial-A.r1w1","threads":["A"],"cost":1,"started":100,"ended":101,"turns":1}),
+            &json!({"session":"trial-A","threads":["A"],"cost":1,"started":100,"ended":101,"turns":1}),
         )?,
     )?;
     std::fs::write(
-        dir.join("trial-AB.r1w1.result.json"),
+        dir.join("trial-AB.result.json"),
         serde_json::to_vec(
-            &json!({"session":"trial-AB.r1w1","threads":["wrong"],"cost":null,"started":100,"ended":101,"turns":1}),
+            &json!({"session":"trial-AB","threads":["wrong"],"cost":null,"started":100,"ended":101,"turns":1}),
         )?,
     )?;
     let out = report(&dir)?;
@@ -4035,9 +2605,9 @@ fn thread_report_does_not_read_another_execution_with_a_shared_prefix() -> Resul
 fn thread_report_accepts_a_real_zero_cost_without_treating_missing_cost_as_zero() -> Result<()> {
     let dir = scratch("thread-report-zero-cost")?;
     std::fs::write(
-        dir.join("trial-A.r1w1.result.json"),
+        dir.join("trial-A.result.json"),
         serde_json::to_vec(
-            &json!({"session":"trial-A.r1w1","threads":["A"],"cost":0,"started":100,"ended":101,"turns":1}),
+            &json!({"session":"trial-A","threads":["A"],"cost":0,"started":100,"ended":101,"turns":1}),
         )?,
     )?;
     let out = report(&dir)?;
@@ -4066,11 +2636,15 @@ fn thread_report_reads_large_runner_results_with_each_childs_end_time_and_comple
 ) -> Result<()> {
     for missing in [true, false] {
         let dir = scratch("thread-report-runner-results")?;
-        for (worker, threads, cost, ended) in [
-            ("w1", vec!["A"], if missing { None } else { Some(0.5) }, 160),
-            ("w2", vec!["B", "C"], Some(1.0), 200),
+        for (session, threads, cost, ended) in [
+            (
+                "trial-A",
+                vec!["A"],
+                if missing { None } else { Some(0.5) },
+                160,
+            ),
+            ("trial-A.a1", vec!["B", "C"], Some(1.0), 200),
         ] {
-            let session = format!("trial-A.r1{worker}");
             let result_path = dir.join(format!("{session}.result.json"));
             let proofs = (0..5000)
                 .map(|n| format!("echo:C0EXAMPLE01/{n:020}"))
@@ -4105,16 +2679,13 @@ fn thread_report_reads_large_runner_results_with_each_childs_end_time_and_comple
                 String::from_utf8_lossy(&out.stderr)
             );
             let rows = String::from_utf8(out.stdout)?;
+            assert!(rows.contains("A\ttrial-A\twritten\t0.5\t60\t2\n"), "{rows}");
             assert!(
-                rows.contains("A\ttrial-A.r1w1\twritten\t0.5\t60\t2\n"),
+                rows.contains("B\ttrial-A.a1\twritten\t0.5\t50\t1\n"),
                 "{rows}"
             );
             assert!(
-                rows.contains("B\ttrial-A.r1w2\twritten\t0.5\t50\t1\n"),
-                "{rows}"
-            );
-            assert!(
-                rows.contains("C\ttrial-A.r1w2\twritten\t0.5\t50\t1\n"),
+                rows.contains("C\ttrial-A.a1\twritten\t0.5\t50\t1\n"),
                 "{rows}"
             );
             assert!(rows.contains("total\t\t\t1.5\t160\t4\n"), "{rows}");

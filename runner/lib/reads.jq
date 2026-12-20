@@ -3,16 +3,16 @@
 # bash call of one ctx read command, or a call of a ctx read tool. A row's arguments keep only
 # fixed shapes, so it holds no free text: a search query is its sha256 prefix from $hashes
 # ({"<query>": "<sha256 hex>"}), or (withheld) when $hashes lacks it, and its word count.
-# jq has no hash function, so thread-trial.sh hashes the queries `queries` prints.
+# jq has no hash function, so its caller hashes the queries `queries` prints. The thread trial
+# ran this program while thread mode ran sessions; thread mode starts none now, so no runner
+# script runs it, and only tests do.
 include "contract";
 
-# The sessions whose reads the trial reports, of execution $execution in any task attempt: a
-# round's worker (`.r<R>w<N>`), review (`.r<R>v<N>`), cross-thread chunk (`.r<R>x…`) and cite gate
-# (`.r<R>g`, `.r<R>gr`). Of the names session_name takes, they are those that hold `.r`: an
-# execution's name holds no `.`, and no other suffix holds `.r`. The runner's own directory for
-# each call, `<execution>` or `<execution>.a<N>`, holds only its `.started` stamp (run-cycle.sh)
-# and is no session, though session_name takes its name; a thread trial's runs start no windows
-# session and no pass's chunk.
+# The sessions whose reads the trial reported, of execution $execution in any task attempt: the
+# earlier thread mode's round sessions, a worker (`.r<R>w<N>`), a review (`.r<R>v<N>`), a
+# cross-thread chunk (`.r<R>x…`) and a cite gate (`.r<R>g`, `.r<R>gr`). Those sessions are gone,
+# and contract.jq's session_name no longer takes their names, so this matches no name now, and
+# nothing calls it.
 def read_session($execution):
   session_name($execution) and contains(".r");
 

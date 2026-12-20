@@ -2,7 +2,7 @@
 set -eu
 
 fail() { echo "thread-report: $*" >&2; exit 1; }
-[ "$#" -ge 1 ] && [ "$#" -le 2 ] || fail 'usage: thread-report.sh <sessions_dir> [<execution>]'
+[ "$#" -ge 1 ] && [ "$#" -le 2 ] || fail 'usage: thread-report.sh <sessions_dir | job log> [<execution>]'
 dir="$1"
 execution="${2-}"
 # With an execution, its sessions' results in every task attempt of it, as the runner's
@@ -14,11 +14,50 @@ case "$0" in
 */*) library="${0%/*}/lib" ;;
 *) library=lib ;;
 esac
-results='[]'
 if [ -n "$execution" ]; then
     case "$execution" in
     [!A-Za-z0-9]* | *[!A-Za-z0-9_-]*) fail "not an execution name: '$execution'" ;;
     esac
+fi
+# A file is a job log, as thread mode writes it: each thread's `message_end` lines, one a model
+# call, with its cost and its duration_ms, and one cost-0 line for a thread that made no call,
+# whose stopReason, `skipped` or `filtered`, says why. Other lines, and `message_end` lines that
+# name no thread (a windows or pass session's turns), are left out. A thread's row sums its
+# lines; its turns are its model calls, so a skipped or filtered line counts none, and an `error`
+# line counts one. Its outcome is `skipped` or `filtered` when every line of it says so, and
+# `called` otherwise. With an execution, only the lines of its sessions (`<execution>.t<K>`, in
+# any task attempt) count.
+if [ -f "$dir" ]; then
+    lines="$(jq -Rnc -L "$library" --arg execution "$execution" 'include "contract";
+        [inputs | fromjson? | objects
+            | select(.type == "message_end" and (.thread | type) == "string" and (.session | type) == "string")
+            | select($execution == "" or (.session | session_name($execution)))]' "$dir")" ||
+        fail "could not read $dir"
+    [ "$lines" != '[]' ] || fail "no message_end lines of a thread in $dir for '$execution'"
+    missing="$(printf '%s' "$lines" | jq -r '[.[] | select((.cost | type) != "number") | .thread] | unique | .[]')"
+    if [ -n "$missing" ]; then
+        printf '%s\n' "$missing" | while IFS= read -r key; do echo "thread-report: no cost for thread $key" >&2; done
+        exit 1
+    fi
+    printf '%s' "$lines" | jq -e 'all(.[]; (.duration_ms | type) == "number" and .duration_ms >= 0)' >/dev/null ||
+        fail "a message_end line in $dir has no duration_ms"
+    printf '%s' "$lines" | jq -r '
+        def turn: .message.stopReason | IN("skipped", "filtered") | not;
+        (reduce .[] as $line ({order: [], by: {}};
+            (if .by[$line.thread] == null then .order += [$line.thread] else . end)
+            | .by[$line.thread] += [$line])) as $threads
+        | ["thread_key","session","outcome","cost_usd","wall_seconds","turns"],
+          ($threads.order[] as $key | $threads.by[$key] as $own
+            | ($own | map(.message.stopReason) | unique) as $stops
+            | [$key, $own[0].session,
+               (if $stops == ["skipped"] then "skipped" elif $stops == ["filtered"] then "filtered" else "called" end),
+               ($own | map(.cost) | add), ($own | map(.duration_ms) | add / 1000), ($own | map(select(turn)) | length)]),
+          ["total","","",(map(.cost) | add),(map(.duration_ms) | add / 1000),(map(select(turn)) | length)]
+        | @tsv'
+    exit 0
+fi
+results='[]'
+if [ -n "$execution" ]; then
     set -- "$dir/$execution"*.result.json
     if [ -f "$1" ]; then
         results="$(jq -sc -L "$library" --arg execution "$execution" 'include "contract";
