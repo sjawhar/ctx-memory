@@ -1145,50 +1145,40 @@ fn record_steps_ended_as_expected(results: &[(String, bool, String)]) -> Result<
     Ok(())
 }
 
-fn read_record_changes(events: &str) -> Result<Value> {
-    use std::io::Write;
-    let functions = [
-        crate::fixtures::script_function("accepted_changes_def")?,
-        crate::fixtures::script_function("record_changes")?,
-    ]
-    .join("\n");
-    let mut child = Command::new("sh")
-        .args(["-eu", "-c"])
-        .arg(format!("{functions}\nrecord_changes /dev/stdin"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .take()
-        .context("record-change parser input")?
-        .write_all(events.as_bytes())?;
-    let out = child.wait_with_output()?;
-    ensure!(
-        out.status.success(),
-        "record-change parser exited {}",
-        out.status
-    );
-    serde_json::from_slice(&out.stdout).context("decoding record-change evidence")
+/// The writes the runner counts for a window-result line of capture `events`: `saved` of the line
+/// that `window_result_lines` reads from a model message appended to the capture, which lists,
+/// sorted, every path that a write the server took names (`accepted_changes`), each once, whether
+/// or not that write changed the record.
+fn read_saved_writes(events: &str) -> Result<Vec<String>> {
+    let report = r#"{"windows":[]}"#;
+    let message = json!({"type": "message_end", "message": {"role": "assistant",
+        "content": [{"type": "text", "text": format!("window-result {report}")}]}});
+    let lines = read_result_lines(&format!("{events}\n{message}"))?;
+    let line = lines
+        .last()
+        .filter(|line| line["text"] == report)
+        .with_context(|| format!("the appended window-result line was not read: {lines:?}"))?;
+    serde_json::from_value(line["saved"].clone()).context("decoding the line's saved writes")
 }
 
+/// The stored put, both writes of the batch (the one that changed nothing among them) and the
+/// stored removal are the writes the runner counts; the refused, stale and unguarded puts are not.
 fn record_change_evidence_reaches_the_runner(events: &str) -> Result<()> {
-    let changes = read_record_changes(events)?;
     assert_eq!(
-        changes,
-        json!([
-            {"path":"decisions/left.md","changed":true},
-            {"path":"decisions/probe.md","changed":true},
-            {"path":"decisions/right.md","changed":false}
-        ])
+        read_saved_writes(events)?,
+        [
+            "decisions/left.md",
+            "decisions/probe.md",
+            "decisions/right.md"
+        ]
     );
     Ok(())
 }
 
-/// A guarded removal also puts the pages that unlink its record. Those writes must reach the
-/// same review and citation checks as ordinary puts; failed calls count no change.
+/// A guarded removal also puts the pages that unlink its record. The runner counts those writes
+/// as it counts ordinary puts, one that changed nothing among them; a failed call gives none.
 #[test]
-fn a_removals_puts_reach_the_record_change_reducer() -> Result<()> {
+fn a_removals_puts_reach_the_change_evidence() -> Result<()> {
     let events = [
         json!({
             "type": "tool_execution_end", "toolName": "ctx_record_rm", "isError": false,
@@ -1212,13 +1202,13 @@ fn a_removals_puts_reach_the_record_change_reducer() -> Result<()> {
     .collect::<Vec<_>>()
     .join("\n");
     assert_eq!(
-        read_record_changes(&events)?,
-        json!([
-            {"path": "decisions/removed.md", "changed": true},
-            {"path": "projects/page.md", "changed": true},
-            {"path": "projects/put.md", "changed": true},
-            {"path": "projects/unchanged.md", "changed": false}
-        ])
+        read_saved_writes(&events)?,
+        [
+            "decisions/removed.md",
+            "projects/page.md",
+            "projects/put.md",
+            "projects/unchanged.md"
+        ]
     );
     Ok(())
 }
@@ -1407,12 +1397,12 @@ printf '%s\n' '{{"data":{{"commit":"stored","changes":[{{"path":"decisions/remov
         "an extra delete without the primary guard was not refused: {results:?}"
     );
     assert_eq!(
-        read_record_changes(&end.stdout)?,
-        json!([
-            {"path": "decisions/other.md", "changed": true},
-            {"path": "decisions/removed.md", "changed": true},
-            {"path": "projects/page.md", "changed": true}
-        ])
+        read_saved_writes(&end.stdout)?,
+        [
+            "decisions/other.md",
+            "decisions/removed.md",
+            "projects/page.md"
+        ]
     );
     Ok(())
 }
@@ -2549,7 +2539,7 @@ fn a_live_read_of_a_line_over_its_limit_is_marked_truncated() -> Result<()> {
     Ok(())
 }
 
-/// A worker session that reads past omp's compaction threshold compacts and goes on: its later
+/// A session that reads past omp's compaction threshold compacts and goes on: its later
 /// read still arrives whole, and it ends with its final answer. The model is answered by the order
 /// of its requests, since compaction drops tool results from the history it sends. Its control,
 /// the same session with compaction off, does not compact, so the main assertion can fail. No
@@ -2951,70 +2941,4 @@ fn a_live_session_leaves_no_model_or_tool_text_on_disk() -> Result<()> {
         "with --session-dir the search found no transcript, so it proves nothing"
     );
     Ok(())
-}
-
-/// A worker's capture is omp's whole event stream, one JSON event a line, and the runner reads the
-/// worker's verdicts from every line of it: of the two records the live session judged, the one it
-/// updated is not reviewed, and the one it left unchanged is, though the worker's assignment does
-/// not list it. No model is called.
-#[test]
-#[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
-fn a_live_workers_verdicts_decide_what_is_reviewed() -> Result<()> {
-    let omp = pinned_omp()?;
-    let root = scratch("live-review-items")?;
-    let verdict = |record: &str, verdict: &str| json!({"thread":"A","record":record,"verdict":verdict,"reason":"current","evidence":["echo:C0EXAMPLE01/1"]});
-    let answer = format!(
-        "record-review {}\nrecord-review {}\nthread-result {}",
-        verdict("decisions/x.md", "updated"),
-        verdict("decisions/y.md", "unchanged"),
-        json!({"done":[],"notes":[]})
-    );
-    let model = FakeModel::start(vec![
-        json!({"tool": "ctx_rules", "input": {}}),
-        json!({ "text": answer }),
-    ])?;
-    let queued = run_session(&omp, &root, &model, "Run the scripted probe.", &[], &[])
-        .and_then(|end| review_queue(&root, &end.stdout));
-    remove_scratch(&root)?;
-    assert_eq!(
-        queued?,
-        json!([{"record":"decisions/y.md","worker":"worker","threads":["A"],"attempts":0}])
-    );
-    Ok(())
-}
-
-/// What the runner's `review_items` queues for review from a worker named `worker` whose capture
-/// is `events` and whose assignment lists `decisions/x.md` in thread A, every record being open.
-fn review_queue(root: &Path, events: &str) -> Result<Value> {
-    let lines = events
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .count();
-    ensure!(
-        lines > 2 && events.contains("record-review "),
-        "the session's stream is not a capture of many events holding the verdicts: {events}"
-    );
-    std::fs::write(root.join("worker.events.json"), events)?;
-    std::fs::write(
-        root.join("worker.threads.json"),
-        json!({"threads":[{"thread_key":"A","records":["decisions/x.md"]}]}).to_string(),
-    )?;
-    let out = Command::new("sh")
-        .args(["-eu", "-c"])
-        .arg(format!(
-            "{}\nround=1\nnonce=0123456789abcdef0123456789abcdef\n{}\n{}\n{}\nctx() {{ printf '%s\\n' '{{\"data\":{{\"frontmatter\":{{\"type\":\"decision\",\"status\":\"open\"}}}}}}'; }}\nreview_items \"$1/worker\" 0",
-            crate::fixtures::runner_lib_setting(),
-            crate::fixtures::script_function("report_unbalanced_wrappers")?,
-            crate::fixtures::script_function("job_ctx")?,
-            crate::fixtures::script_function("review_items")?
-        ))
-        .arg("sh")
-        .arg(root)
-        .output()?;
-    ensure!(
-        out.status.success(),
-        "review_items failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).context("review_items' answer")
 }

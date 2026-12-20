@@ -1,5 +1,5 @@
 //! A message worked more than once, through the whole runner with the real `ctx`. A window that
-//! holds a message twice, in both of its modes: two copies of the newest message the eligibility
+//! holds a message twice, in windows mode: two copies of the newest message the eligibility
 //! rule keeps, which a fetch before 0.4.4 wrote and listed twice in the window's delta, and two
 //! versions of a bot's comment whose newer one names the person. The runner asks a disposition for
 //! each kept message once, writes one ledger line for each, and moves the marker past the window.
@@ -85,58 +85,43 @@ text="$(printf 'Handled the windows.\n\nwindow-result %s' "$result")"
 jq -nc --arg text "$text" '{type: "message_end", message: {role: "assistant", stopReason: "stop", content: [{type: "text", text: $text}]}}'
 "#;
 
-/// A stand-in worker of the thread mode: it gives each new pointer of each thread it is
-/// assigned the reason `nothing-new`.
-const THREAD_SESSION: &str = r#"#!/bin/sh
-dir=
-while [ "$#" -gt 0 ]; do
-    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
-    shift
-done
-[ -n "$dir" ] || dir="$CTX_DATA_DIR/agent-sessions/$CTX_SESSION"
-result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{reason:"nothing-new",pointers:.new_pointers}]}],notes:[]}' "$dir.threads.json")
-jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
-"#;
-
 #[test]
 fn the_whole_runner_asks_once_for_a_message_the_window_holds_twice() -> Result<()> {
-    for (mode, session) in [("windows", WINDOWS_SESSION), ("threads", THREAD_SESSION)] {
-        let rig = CycleRig::new(&format!("repeats-{mode}"))?;
-        rig.pretend_root()?;
-        ruled_tree(&rig)?;
-        hold_twice(&rig)?;
-        let output = rig.run_through_the_session_with(
-            &std::fs::read_to_string(rig.root.join("real-ctx"))?,
-            session,
-            &[("CTX_INGEST_MODE", mode)],
-        )?;
-        let mut disposed = share_ledger_lines(&rig, RULED_WINDOW)
-            .iter()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter_map(|line| {
-                line.get("pointer")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .collect::<Vec<_>>();
-        disposed.sort();
-        let shown = Command::new("sh")
-            .arg(rig.root.join("real-ctx"))
-            .args(["--json", "marker", "show"])
-            .env("CTX_DATA_DIR", &rig.data)
-            .output()?;
-        let shown: Value = serde_json::from_slice(&shown.stdout)?;
-        rig.remove()?;
-        ensure!(
-            output.status.success()
-                && disposed == KEPT
-                && shown.pointer("/data/marker/window") == Some(&json!(RULED_WINDOW)),
-            "{mode}: the runner did not give each kept message one ledger line and pass the \
-             window ({}, ledger {disposed:?}, marker {shown}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let rig = CycleRig::new("repeats-windows")?;
+    rig.pretend_root()?;
+    ruled_tree(&rig)?;
+    hold_twice(&rig)?;
+    let output = rig.run_through_the_session_with(
+        &std::fs::read_to_string(rig.root.join("real-ctx"))?,
+        WINDOWS_SESSION,
+        &[("CTX_INGEST_MODE", "windows")],
+    )?;
+    let mut disposed = share_ledger_lines(&rig, RULED_WINDOW)
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|line| {
+            line.get("pointer")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect::<Vec<_>>();
+    disposed.sort();
+    let shown = Command::new("sh")
+        .arg(rig.root.join("real-ctx"))
+        .args(["--json", "marker", "show"])
+        .env("CTX_DATA_DIR", &rig.data)
+        .output()?;
+    let shown: Value = serde_json::from_slice(&shown.stdout)?;
+    rig.remove()?;
+    ensure!(
+        output.status.success()
+            && disposed == KEPT
+            && shown.pointer("/data/marker/window") == Some(&json!(RULED_WINDOW)),
+        "the runner did not give each kept message one ledger line and pass the window ({}, \
+         ledger {disposed:?}, marker {shown}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }
 

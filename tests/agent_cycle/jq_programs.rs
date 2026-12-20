@@ -1,15 +1,25 @@
 //! Every jq program the runner's shell code holds, and every jq module of its library, run by the
 //! jq this suite runs. The runner supports jq 1.7 and later, and a construct one supported jq
 //! takes can be one another refuses: jq 1.8.2 aborts at compile time on a module that jq 1.7.1
-//! runs. So a program or module a supported jq cannot compile fails here, under whichever jq the
-//! suite is given, rather than in a cycle.
+//! runs, and jq 1.7.1 refuses a `?` before a field access that jq 1.8 takes. So a program or
+//! module a supported jq cannot compile fails here, under whichever jq the suite is given, rather
+//! than in a cycle; CI runs these tests a second time under jq 1.7.1's release binary, the jq the
+//! agent image installs. The program that takes a thread's coverage from `ctx extract`'s lines is
+//! also run over those lines, under the same jq.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{bail, ensure, Context as _, Result};
+use serde_json::{json, Value};
 
-use super::fixtures::{repo, runner_lib, script_function};
+use super::fixtures::{function_in, repo, runner_lib, script_function};
+use crate::threads::harness::{test_runner_lib, W1};
+
+#[path = "../support/thread_keys.rs"]
+mod thread_keys;
+
+mod coverage;
 
 /// One `jq` command of the runner's shell code: where it is, its flags, the variables it binds
 /// (`--arg`, `--argjson`, `--slurpfile`, `--rawfile`, each with its name), whether it names a
@@ -301,8 +311,9 @@ fn literal(word: &[Piece]) -> Option<String> {
 }
 
 /// The program word as the shell hands it to jq: quoted and plain text as it is, and a
-/// double-quoted `$(<function>)` as that runner function prints it, its final newlines removed.
-fn program_text(word: &[Piece]) -> Result<String> {
+/// double-quoted `$(<function>)` as that function prints it, its final newlines removed: the
+/// function `script`, the file the command is in, defines, else the runner's.
+fn program_text(word: &[Piece], script: &str) -> Result<String> {
     let mut text = String::new();
     for piece in word {
         match piece {
@@ -316,7 +327,10 @@ fn program_text(word: &[Piece]) -> Result<String> {
                         .all(|c| c.is_ascii_lowercase() || c == '_') =>
             {
                 let name = &s[2..s.len() - 1];
-                let function = script_function(name)?;
+                let function = match function_in(script, name)? {
+                    Some(function) => function,
+                    None => script_function(name)?,
+                };
                 let out = Command::new("sh")
                     .arg("-c")
                     .arg(format!("{function}\n{name}"))
@@ -376,7 +390,7 @@ fn invocations(name: &str, text: &str) -> Result<Vec<Invocation>> {
                 }
                 Some(flag) if flag.starts_with('-') => invocation.flags.push(flag.to_owned()),
                 _ => {
-                    program = Some(program_text(&word).with_context(|| at.clone())?);
+                    program = Some(program_text(&word, text).with_context(|| at.clone())?);
                     break;
                 }
             }
@@ -453,7 +467,8 @@ fn jq_takes(
     })
 }
 
-fn jq_version() -> Result<String> {
+/// The version the jq on PATH reports, as `jq --version` prints it.
+pub(crate) fn jq_version() -> Result<String> {
     let out = Command::new("jq").arg("--version").output()?;
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
@@ -595,6 +610,99 @@ fn every_runner_jq_program_and_module_compiles_under_this_jq() -> Result<()> {
         refused.is_empty(),
         "{version} refuses:\n{}",
         refused.join("\n")
+    );
+    Ok(())
+}
+
+/// What definition `definition` of `contract.jq`, as the runner library under test holds it,
+/// answers for each of `values`, in order, under the jq this suite runs.
+fn contract_answers(definition: &str, values: &[Value]) -> Result<Vec<bool>> {
+    let out = Command::new("jq")
+        .arg("-nc")
+        .arg("-L")
+        .arg(test_runner_lib())
+        .args(["--argjson", "values"])
+        .arg(serde_json::to_string(values)?)
+        .arg(format!(
+            r#"include "contract"; $values | map({definition})"#
+        ))
+        .output()
+        .context("running jq")?;
+    ensure!(
+        out.status.success(),
+        "jq failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let answers: Vec<bool> = serde_json::from_slice(&out.stdout)?;
+    ensure!(answers.len() == values.len(), "jq answered {answers:?}");
+    Ok(answers)
+}
+
+/// `contract.jq`'s `thread_key`, as the runner library under test holds it, answers each case of
+/// the one thread-key table ([`thread_keys::thread_key_cases`]) as the table says, under the jq
+/// this suite runs; the extract tests hold `ctx extract` (`thread_key_shaped` in
+/// `src/extract.rs`) to the same answers. So it refuses every white space and control character,
+/// and a trailing newline, which jq's `$` would let through; it takes 2,000 characters after the
+/// `:` but not 2,001, and takes a format character such as U+200B, which is neither.
+#[test]
+fn the_thread_key_shape_is_the_one_ctx_extract_takes() -> Result<()> {
+    let cases = thread_keys::thread_key_cases();
+    let keys: Vec<Value> = cases.iter().map(|(key, _)| json!(key)).collect();
+    let taken = contract_answers("thread_key", &keys)?;
+    let wrong: Vec<String> = cases
+        .iter()
+        .zip(&taken)
+        .filter(|((_, want), got)| want != *got)
+        .map(|((key, want), _)| {
+            let shown: String = key.chars().take(40).collect();
+            format!(
+                "{shown:?} ({} characters): want {want}",
+                key.chars().count()
+            )
+        })
+        .collect();
+    ensure!(
+        wrong.is_empty(),
+        "under {}, thread_key:\n{}",
+        jq_version()?,
+        wrong.join("\n")
+    );
+    Ok(())
+}
+
+/// `contract.jq`'s `minted_window_id`, as the runner library under test holds it, takes a window
+/// id as the server mints one and nothing else. Of the values the coverage test gives an
+/// `extract_end` line (`the_coverage_program_takes_only_the_extract_end_line_of_its_thread`), it
+/// takes the windows and refuses a path, a string the looser `window_id` takes, a string that
+/// holds a window, a number, an object and null; and it refuses a window followed by a newline,
+/// which a pattern anchored with `^` and `$` takes, since jq's `$` also matches before a trailing
+/// newline.
+#[test]
+fn the_minted_window_id_shape_takes_a_window_id_and_nothing_else() -> Result<()> {
+    let cases = [
+        (json!(W1), true),
+        (json!("99991231T235959Z-ffff"), true),
+        (json!("../x"), false),
+        (json!("zzzz"), false),
+        (json!(format!("{W1} extractor")), false),
+        (json!(format!("{W1}\n")), false),
+        (json!(20_261_030), false),
+        (json!({"window": W1}), false),
+        (Value::Null, false),
+    ];
+    let values: Vec<Value> = cases.iter().map(|(value, _)| value.clone()).collect();
+    let taken = contract_answers("minted_window_id", &values)?;
+    let wrong: Vec<String> = cases
+        .iter()
+        .zip(&taken)
+        .filter(|((_, want), got)| want != *got)
+        .map(|((value, want), _)| format!("{value}: want {want}"))
+        .collect();
+    ensure!(
+        wrong.is_empty(),
+        "under {}, minted_window_id:\n{}",
+        jq_version()?,
+        wrong.join("\n")
     );
     Ok(())
 }

@@ -5,8 +5,8 @@
 # capture (its model's answer lines and the writes the server took), sealing its transcript back
 # to root, and passing a termination signal to every session still running. It reads the settings
 # the entrypoint checked (AGENT_USER, agent_group, runner_root, CTX_MODEL, CTX_DATA_DIR, and the
-# run's nonce and thread round for report_unbalanced_wrappers) and keeps the sessions it started
-# in running_sessions, running_summaries and opened_sessions. A check of this file alone cannot see
+# run's nonce for report_unbalanced_wrappers) and keeps the sessions it started in
+# running_sessions, running_summaries and opened_sessions. A check of this file alone cannot see
 # the entrypoint's assignments, so it leaves SC2154 out.
 
 # Gives transcript directory $1 back to root, closed to writes, and moves into it the capture of
@@ -43,18 +43,17 @@ session_is_live() {
 
 # The termination trap, which start_session installs before it starts the first session. It
 # records that the run must stop, also when no session runs, and every later session start checks
-# that record: no thread worker, cross-thread session or fresh session of a cycle or pass starts
-# after the signal, and a thread run starts no further context read or round. It also marks every
-# session still running terminated and then passes it the signal; a session it cannot mark is
-# sent the signal all the same, with a line that says so. A session whose omp has exited
-# already (start_session's $dir.ended) keeps the end it had, and is judged on it. Before the first
-# session no trap is set, and the signal ends the script itself. A signal that comes while it runs
-# changes nothing: it stops every session it lists, and any other was stopped when the run was
-# first told to stop. Given an argument, it stops only the sessions the argument lists, one
-# "<pid> <directory>" a line as running_sessions lists them: start_session gives it a session the
-# trap passed over.
+# that record: no maintenance chunk or fresh session of a cycle or pass starts after the signal,
+# and a cycle starts no further context read. It also marks every session still running
+# terminated and then passes it the signal; a session it cannot mark is sent the signal all the
+# same, with a line that says so. A session whose omp has exited already (start_session's
+# $dir.ended) keeps the end it had, and is judged on it. Before the first session no trap is set,
+# and the signal ends the script itself. A signal that comes while it runs changes nothing: it
+# stops every session it lists, and any other was stopped when the run was first told to stop.
+# Given an argument, it stops only the sessions the argument lists, one "<pid> <directory>" a
+# line as running_sessions lists them: start_session gives it a session the trap passed over.
 terminate_sessions() {
-	# Read by the run's later steps in the entrypoint and threads.sh.
+	# Read by the run's later steps in the entrypoint and passes.sh.
 	# shellcheck disable=SC2034
 	run_terminated=1
 	[ -z "${terminating_sessions-}" ] || return 0
@@ -228,8 +227,7 @@ summarize_events() {
 		# a column, that a middle was elided, where to read the full output, that a line was shown
 		# only in part or exceeds its limit, or that some output was not saved
 		# (packages/tui/src/tools/output-meta.ts at the pinned release). A page notice, "[Showing
-		# lines 1-300 of …]", cuts nothing: it says how to read on. `omp_cut` in
-		# runner/lib/reads.jq recognizes the same notices for the trial read reports.
+		# lines 1-300 of …]", cuts nothing: it says how to read on.
 		def cut: result_text | split("\n")
 			| any(.[]; startswith("[") and endswith("]")
 				and (contains("Some lines truncated to ") or contains(" elided") or contains("for full output")
@@ -536,14 +534,6 @@ session_refused() {
 	grep -qE '"stopDetails":\{.*"type":"refusal"' "$1"
 }
 
-# A deployment's alert counts this line's words; changing them is an alert contract change.
-report_refused_session() {
-	if [ "$2" -ne 0 ] && session_refused "$1.events.json"; then
-		echo "run-cycle: the session was stopped by a model refusal: ${1##*/}"
-	fi
-	return 0
-}
-
 # The last message the model sent in the session whose captured stdout is in $1, as one line of
 # JSON, or `null` when it sent none. omp writes each message to its stdout once it is complete, as
 # a message_end event, and the model's messages are the ones whose role is "assistant"; the
@@ -576,7 +566,7 @@ last_answer_line() {
 }
 
 # The jq definition of the writes the server took, which the window-result reader (ledger.sh's
-# window_result_lines) and thread mode's record_changes put before their programs:
+# window_result_lines) puts before its program:
 # accepted_changes is, for one event of the capture, each change of a ctx_record_put or
 # ctx_record_rm call that is not an error, as runner/ctx-record.ts returns ctx's answer in
 # details.changes: {path, changed}, with a string path and a boolean changed, the shape of the
@@ -596,7 +586,7 @@ accepted_changes_def() {
 # Logs one line for each model message in the capture of session $1 whose source-text wrappers
 # with the run's nonce do not balance (contract.jq's source_wrappers): the result-line readers read
 # every line such a message has outside a closed wrapper, so a session that broke its wrapper shows
-# here, not as a line hidden or read. In thread mode the line names its round.
+# here, not as a line hidden or read.
 report_unbalanced_wrappers() {
 	jq -Rnr -L "$runner_lib" --arg nonce "$nonce" '
 		include "contract";
@@ -604,7 +594,7 @@ report_unbalanced_wrappers() {
 		[.message.content[]? | select(.type=="text") | .text | strings] | join("\n") |
 		source_wrappers($nonce).unmatched | select(. > 0)' "$1.events.json" |
 		while IFS= read -r unbalanced_tags; do
-			echo "run-cycle: ${round:+round $round: }${1##*/}: a message's source-text wrapper tags do not balance ($unbalanced_tags tag(s) unmatched); only a closed wrapper hides its lines" >&2
+			echo "run-cycle: ${1##*/}: a message's source-text wrapper tags do not balance ($unbalanced_tags tag(s) unmatched); only a closed wrapper hides its lines" >&2
 		done
 }
 
@@ -697,28 +687,20 @@ model_error_fields() {
 		echo "errorClass other"
 }
 
-# Writes $1.result.json, the result of session $1 that thread-report.sh reads: its name, kind $2
-# (worker, review, cross or chunk), its start and end times, status $3 (judge_session's), its cost
-# and its model turns, and the fields of JSON object $4, which the mode that ran it builds from its
-# own assignment and result: `threads` and `done` for each kind (threads.sh's thread_session_fields),
-# and `records` for a pass's chunk (passes.sh). A review's result names its verdicts and the worker
-# it reviewed, so it is root's 0600 from creation; root reads every result.
+# Writes $1.result.json, the result of a maintenance pass's chunk session $1 (passes.sh): its name,
+# kind $2 (`chunk`), its start and end times, status $3 (judge_session's), its cost and its model
+# turns, and the fields of JSON object $4, which the pass builds from the chunk's records.
 write_session_result() {
 	result_end="$(cat "$1.ended")"
 	result_start="$(stat -c %Y "$1/.started")"
-	result_mode=0644
-	[ "$2" != review ] || result_mode=0600
-	(
-		[ "$2" != review ] || umask 077
-		{ printf '%s\n' "$4"; cat "$1.events.json"; } | jq -Rnc --arg session "${1##*/}" --arg kind "$2" \
-			--argjson started "$result_start" --argjson ended "$result_end" --argjson status "$3" '
-			(input|fromjson) as $fields
-			| [inputs|fromjson?|select(.type=="message_end" and .message.role=="assistant")|.message] as $turns
-			| {session:$session,kind:$kind} + $fields
-			+ {started:$started,ended:$ended,status:$status,
-				cost:(if ($turns|length)>0 and all($turns[]; (.usage.cost.total|type)=="number")
-					then [$turns[].usage.cost.total]|add else null end),turns:($turns|length)}' >"$1.result.json"
-	)
+	{ printf '%s\n' "$4"; cat "$1.events.json"; } | jq -Rnc --arg session "${1##*/}" --arg kind "$2" \
+		--argjson started "$result_start" --argjson ended "$result_end" --argjson status "$3" '
+		(input|fromjson) as $fields
+		| [inputs|fromjson?|select(.type=="message_end" and .message.role=="assistant")|.message] as $turns
+		| {session:$session,kind:$kind} + $fields
+		+ {started:$started,ended:$ended,status:$status,
+			cost:(if ($turns|length)>0 and all($turns[]; (.usage.cost.total|type)=="number")
+				then [$turns[].usage.cost.total]|add else null end),turns:($turns|length)}' >"$1.result.json"
 	chown 0:0 "$1.result.json"
-	chmod "$result_mode" "$1.result.json"
+	chmod 0644 "$1.result.json"
 }

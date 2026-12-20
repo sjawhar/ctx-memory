@@ -2,16 +2,31 @@
 //! server builds (`ctx thread --unit`), makes one model call whose answer is the input of one
 //! tool, checks the answer, renders every byte it writes, and sends the thread's records in one
 //! change stamped with the thread, so the server writes the thread's ledger entry. A thread
-//! whose ledger entry names its present thread and extractor versions, whose unit covers no
-//! window, or whose every new message a filter rule drops makes no call.
+//! whose ledger entry (written, unchanged, filtered or released) names its present thread and
+//! extractor versions, whose unit covers no window, or whose every new message a filter rule
+//! drops makes no call; a named replay (`--replay`) passes a released entry.
 //!
 //! It runs as a client of the server: its reads go to `/v1/command` and its change to
-//! `/v1/records/change`. It prints one `message_end` line for each call, and a cost-0 one for a
-//! thread that makes none, then one summary line per thread:
-//! `ctx extract: <key> <outcome> calls <n> cost <usd> seconds <s> puts <n> extractor <version>`.
+//! `/v1/records/change`. It prints one `message_end` line for each call as soon as the call
+//! returns, so a thread stopped later keeps the cost line of each call it paid for, and a cost-0
+//! one for a thread that makes none. When a thread ends, whether written, unchanged, filtered,
+//! skipped or held, it prints one `extract_end` line,
+//! `{"type":"extract_end","thread":<key>,"covered_through":<window|null>}`: the window the
+//! thread's ledger entry covers, or null for a thread held or whose unit covers no window. Then
+//! the thread's reason line, if any, and one summary line, for operators:
+//! `ctx extract: <key> <outcome> calls <n> cost <usd> seconds <s> puts <n> extractor <version>
+//! covered_through <window>`, the window `none` where the `extract_end` line has null. On those
+//! lines each control character of the key is a space, so a key starts no line of its own.
+//!
+//! Every key it is given, to extract, replay or release, has the runner's thread-key shape
+//! (`runner/lib/contract.jq`, `thread_key`), which holds no white space and no control
+//! character; any other is refused with exit 2, naming the key as a JSON string, before
+//! anything is read.
+//!
 //! Once a thread's unit is read, no failure of the server or the model ends the run: the thread
 //! is held, its line naming the cause by name, id and path, and the run goes on. A log line
-//! carries no source text and no prose of an error, which may quote it.
+//! carries no source text and no prose of an error, which may quote it, and names a string the
+//! model chose only as a JSON string.
 
 pub mod check;
 pub mod filter_check;
@@ -53,16 +68,60 @@ use crate::unit::Unit;
 /// How many times a change whose only stale pages are linking pages is applied again.
 const LINK_TRIES: usize = 4;
 
+/// The most characters a thread key holds after its scheme's `:`, as the runner's `thread_key`
+/// takes one.
+const KEY_REST: usize = 2000;
+
+/// Whether `key` has the runner's thread-key shape (`runner/lib/contract.jq`, `thread_key`): a
+/// scheme of a lowercase letter, then lowercase letters, digits, `+`, `.` or `-`; `:`; then 1 to
+/// [`KEY_REST`] characters, none of them white space or a control character. The cases
+/// `tests/support/thread_keys.rs` lists hold it and `thread_key` to the same answers.
+fn thread_key_shaped(key: &str) -> bool {
+    let Some((scheme, rest)) = key.split_once(':') else {
+        return false;
+    };
+    let mut scheme = scheme.chars();
+    scheme
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase())
+        && scheme.all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '+' | '.' | '-')
+        })
+        && (1..=KEY_REST).contains(&rest.chars().count())
+        && !rest
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
 /// Runs `ctx extract`.
 ///
 /// # Errors
 ///
-/// Returns an error when no server is configured, the server is too old, the rules or the
-/// model's settings cannot be read, or output fails. A thread that cannot be extracted is held,
-/// not an error: the command goes on to the next and exits 1.
+/// Returns an error, before anything is read, when a key is no thread key; and when no server
+/// is configured, the server is too old, the rules or the model's settings cannot be read, or
+/// output fails. A thread that cannot be extracted is held, not an error: the command goes on
+/// to the next and exits 1.
 pub fn run(arguments: &ExtractArgs, sink: &mut Sink<'_>) -> Result<Outcome> {
     if let Some(ExtractCommand::Filter { check, samples }) = &arguments.command {
         return filter_check::filter_check(check, samples, sink);
+    }
+    let released = match &arguments.command {
+        Some(ExtractCommand::Release { key, .. }) => Some(key),
+        _ => None,
+    };
+    if let Some(key) = arguments
+        .keys
+        .iter()
+        .chain(released)
+        .find(|key| !thread_key_shaped(key))
+    {
+        bail!(
+            "ctx extract: {} is not a thread key: a thread key is a lowercase scheme, `:` and 1 \
+             to {KEY_REST} characters with no white space or control character",
+            line::quoted(key)
+        );
     }
     let user = UserConfig::load()?;
     let Some(base) = remote::server_url(&user) else {
@@ -160,7 +219,8 @@ fn release(
         Stamped::Answered(answered) => {
             writeln!(
                 sink.out,
-                "ctx extract: {key} released covered_through {}: {}",
+                "ctx extract: {} released covered_through {}: {}",
+                crate::redact::flattened(key),
                 answered.ledger.covered_through,
                 crate::redact::one_line(reason)
             )?;
@@ -171,23 +231,27 @@ fn release(
     }
 }
 
-/// A server refusal as a log line names it: each finding's kind and path, never its detail,
-/// which may quote the record.
+/// A server refusal as a log line names it: each finding's kind and path, the path as a JSON
+/// string since a new record's path holds the key the model chose, never its detail, which may
+/// quote the record.
 fn refusal(refused: &Refused) -> String {
     let findings: Vec<String> = refused
         .findings
         .iter()
-        .map(|finding| format!("{} {}", finding.kind, finding.path))
+        .map(|finding| format!("{} {}", finding.kind, line::quoted(&finding.path)))
         .collect();
     format!("the server refused the change: {}", findings.join("; "))
 }
 
-/// How one thread ended.
+/// How one thread ended. Every ending but a held one or a unit that covers no window names the
+/// window the thread's ledger entry covers once it ended: the server's answer for a change it
+/// took, or the entry that made the thread skip.
 enum Ending {
     /// The server wrote the entry this outcome names: `written` or `unchanged`.
-    Stamped(ledger::Outcome),
-    Filtered(String),
-    Skipped(&'static str),
+    Stamped(ledger::Outcome, String),
+    Filtered(String, String),
+    /// Skipped, with why, as its reason line names it.
+    Skipped(String, Option<String>),
     /// Held, with why, as a log line may carry it.
     Held(String),
 }
@@ -260,8 +324,8 @@ impl Thread<'_> {
     }
 }
 
-/// What a change's send came to: an ending, or a record another thread changed, which builds
-/// the unit again.
+/// What a change's send came to: an ending, or records another thread changed, which build the
+/// unit again, named as JSON strings.
 enum Sent {
     Ended(Ending),
     Rebuild(String),
@@ -275,7 +339,7 @@ struct Links {
     index: Page,
 }
 
-/// Why a thread whose unit was built again is held.
+/// Why a thread whose unit was built again is held: `paths` changed, each named as a JSON string.
 fn again(paths: &str) -> String {
     format!("{paths} changed again since the unit was built a second time")
 }
@@ -293,17 +357,20 @@ fn pages(client: &Client, path: &str) -> Result<(Page, Page), String> {
         })
 }
 
-/// Why a thread is held when the record at `path` could not be read, with the cause.
+/// Why a thread is held when the record at `path` could not be read, with the cause; the path
+/// as a JSON string, since a new record's path holds the key the model chose.
 fn unread(path: &str, error: &anyhow::Error) -> String {
     format!(
-        "reading {path} from the server failed: {}",
+        "reading {} from the server failed: {}",
+        line::quoted(path),
         failure::named(error)
     )
 }
 
 impl Extraction<'_> {
-    /// Extracts the thread `key`, the `number`-th of the run, and prints its lines; whether it
-    /// was held.
+    /// Extracts the thread `key`, the `number`-th of the run, and prints its lines once it ends:
+    /// its `extract_end` line, with the window its ledger entry covers, then its reason line, if
+    /// any, and its summary line. Whether it was held.
     fn thread(&self, key: &str, number: usize, sink: &mut Sink<'_>) -> Result<bool> {
         let thread = Thread {
             key,
@@ -312,33 +379,38 @@ impl Extraction<'_> {
         };
         let mut tally = Tally::default();
         let ending = self.extract(&thread, &mut tally, sink)?;
-        let outcome = match &ending {
-            Ending::Stamped(outcome) => outcome.name(),
-            Ending::Filtered(rules) => {
-                writeln!(sink.out, "ctx extract: {key} filtered: {rules}")?;
-                "filtered"
-            }
-            Ending::Skipped(why) => {
-                writeln!(sink.out, "ctx extract: {key} skipped: {why}")?;
-                "skipped"
-            }
-            Ending::Held(why) => {
-                writeln!(
-                    sink.out,
-                    "ctx extract: {key} held: {}",
-                    crate::redact::one_line(why)
-                )?;
-                "held"
-            }
+        let (outcome, covered, reason) = match &ending {
+            Ending::Stamped(outcome, covered) => (outcome.name(), Some(covered.as_str()), None),
+            Ending::Filtered(rules, covered) => (
+                "filtered",
+                Some(covered.as_str()),
+                Some(format!("filtered: {rules}")),
+            ),
+            Ending::Skipped(why, covered) => (
+                "skipped",
+                covered.as_deref(),
+                Some(format!("skipped: {why}")),
+            ),
+            Ending::Held(why) => (
+                "held",
+                None,
+                Some(format!("held: {}", crate::redact::one_line(why))),
+            ),
         };
+        writeln!(sink.out, "{}", line::extract_end(key, covered))?;
+        let shown = crate::redact::flattened(key);
+        if let Some(reason) = reason {
+            writeln!(sink.out, "ctx extract: {shown} {reason}")?;
+        }
         writeln!(
             sink.out,
-            "ctx extract: {key} {outcome} calls {} cost {:.6} seconds {:.1} puts {} extractor {}",
+            "ctx extract: {shown} {outcome} calls {} cost {:.6} seconds {:.1} puts {} extractor {} covered_through {}",
             tally.calls,
             tally.cost,
             thread.started.elapsed().as_secs_f64(),
             tally.puts,
-            self.version
+            self.version,
+            covered.unwrap_or("none")
         )?;
         Ok(matches!(ending, Ending::Held(_)))
     }
@@ -404,7 +476,7 @@ impl Extraction<'_> {
                     Sent::Rebuild(paths) => paths,
                 },
                 Err(Stop::Held(why)) => return Ok(Ending::Held(why)),
-                Err(Stop::Stale(path)) => path,
+                Err(Stop::Stale(path)) => line::quoted(&path),
             };
             if build > 0 {
                 return Ok(Ending::Held(again(&changed)));
@@ -412,14 +484,16 @@ impl Extraction<'_> {
             writeln!(
                 sink.err,
                 "ctx extract: {}: {changed} changed since the unit was built; building it again",
-                thread.key
+                crate::redact::flattened(thread.key)
             )?;
         }
         Ok(Ending::Held("the unit could not be built".to_owned()))
     }
 
     /// What ends a thread before any call: a ledger entry naming its present versions, a unit
-    /// that covers no window, or new messages a filter rule all drops.
+    /// that covers no window, or new messages a filter rule all drops. A `released` entry skips
+    /// as the others do, since the operator passed the thread and nothing has come since, except
+    /// in a named replay, which is an operator asking for the thread.
     fn before_call(
         &self,
         thread: &Thread<'_>,
@@ -427,22 +501,31 @@ impl Extraction<'_> {
         dropped: &[(&str, &str)],
         sink: &mut Sink<'_>,
     ) -> Result<Option<Ending>> {
-        if unit.ledger.as_ref().is_some_and(|entry| {
+        if let Some(entry) = unit.ledger.as_ref().filter(|entry| {
             entry.thread_version == unit.thread_version
                 && entry.extractor_version == self.version
-                && matches!(
-                    entry.outcome,
-                    ledger::Outcome::Written
-                        | ledger::Outcome::Unchanged
-                        | ledger::Outcome::Filtered
-                )
+                && !(self.arguments.replay && entry.outcome == ledger::Outcome::Released)
         }) {
+            let why = match entry.outcome {
+                ledger::Outcome::Released => {
+                    format!("released covered_through {}", entry.covered_through)
+                }
+                ledger::Outcome::Written
+                | ledger::Outcome::Unchanged
+                | ledger::Outcome::Filtered => "unchanged".to_owned(),
+            };
             thread.no_call("skipped", sink)?;
-            return Ok(Some(Ending::Skipped("unchanged")));
+            return Ok(Some(Ending::Skipped(
+                why,
+                Some(entry.covered_through.clone()),
+            )));
         }
         if unit.covered_through.is_none() {
             thread.no_call("skipped", sink)?;
-            return Ok(Some(Ending::Skipped("the unit covers no window")));
+            return Ok(Some(Ending::Skipped(
+                "the unit covers no window".to_owned(),
+                None,
+            )));
         }
         let new = unit.messages.iter().filter(|message| message.new).count();
         if new == 0 || dropped.len() < new {
@@ -462,9 +545,9 @@ impl Extraction<'_> {
             .client
             .stamped_change(Vec::new(), &thread.session, stamped)
         {
-            Ok(Stamped::Answered(_)) => {
+            Ok(Stamped::Answered(answered)) => {
                 thread.no_call("filtered", sink)?;
-                Ending::Filtered(reason)
+                Ending::Filtered(reason, answered.ledger.covered_through)
             }
             Ok(Stamped::Refused(refused)) => Ending::Held(refusal(&refused)),
             Ok(Stamped::Stale(_)) => {
@@ -507,7 +590,10 @@ impl Extraction<'_> {
             match self.client.stamped_change(all, &thread.session, stamped) {
                 Ok(Stamped::Answered(answered)) => {
                     tally.puts = sent;
-                    return Sent::Ended(Ending::Stamped(answered.ledger.outcome));
+                    return Sent::Ended(Ending::Stamped(
+                        answered.ledger.outcome,
+                        answered.ledger.covered_through,
+                    ));
                 }
                 Ok(Stamped::Stale(stale))
                     if stale
@@ -522,7 +608,11 @@ impl Extraction<'_> {
                     links.page = page;
                     links.index = index;
                 }
-                Ok(Stamped::Stale(stale)) => return Sent::Rebuild(stale.paths.join(", ")),
+                Ok(Stamped::Stale(stale)) => {
+                    let paths: Vec<String> =
+                        stale.paths.iter().map(|path| line::quoted(path)).collect();
+                    return Sent::Rebuild(paths.join(", "));
+                }
                 Ok(Stamped::Refused(refused)) => {
                     return Sent::Ended(Ending::Held(refusal(&refused)))
                 }
@@ -605,9 +695,9 @@ impl Extraction<'_> {
         Err(Stop::Held("the answer was refused twice".to_owned()))
     }
 
-    /// One call with `messages`, its `message_end` line printed: the answer's content and its
-    /// `submit_verdicts` call. A refusal, a stop at `max_tokens` or a call that failed past its
-    /// retries holds the thread.
+    /// One call with `messages`, its `message_end` line printed as soon as it returns: the
+    /// answer's content and its `submit_verdicts` call. A refusal, a stop at `max_tokens` or a
+    /// call that failed past its retries holds the thread.
     fn call(
         &self,
         thread: &Thread<'_>,
@@ -754,7 +844,7 @@ impl Extraction<'_> {
             let findings = self.rules.validators.findings(&put.content).map_err(|_| {
                 Stop::Held(format!(
                     "checking {} against its type's schema failed",
-                    put.path
+                    line::quoted(&put.path)
                 ))
             })?;
             reasons.extend(findings.into_iter().map(|finding| {

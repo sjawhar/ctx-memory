@@ -319,10 +319,11 @@ impl Reason {
         }
     }
 
-    /// The rule and what it is about, as a log line names them.
+    /// The rule and what it is about, as a log line names them: what it is about as a JSON
+    /// string, since the model may have chosen it.
     #[must_use]
     pub fn summary(&self) -> String {
-        format!("{} {}", self.kind, self.about)
+        format!("{} {}", self.kind, super::line::quoted(&self.about))
     }
 }
 

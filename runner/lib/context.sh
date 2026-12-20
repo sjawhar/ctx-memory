@@ -1,9 +1,9 @@
 # shellcheck shell=sh
 # The ingest runner's bound on a context file, which run-cycle.sh sources from the directory lib
-# beside it after its checks: a cycle's windows (run-cycle.sh), a maintenance pass's chunk
-# (passes.sh) and a thread round's worker (threads.sh) each get one file of compact JSON whose
-# collection holds an entry for each window, record or thread, `{<identity>, subjects, items,
-# unavailable?}`, and all three hold it under its byte bound the same way, here.
+# beside it after its checks: a cycle's windows (run-cycle.sh) and a maintenance pass's chunk
+# (passes.sh) each get one file of compact JSON whose collection holds an entry for each window or
+# record, `{<identity>, subjects, items, unavailable?}`, and both hold it under its byte bound the
+# same way, here.
 
 # Prints context $1, compact JSON whose entries are the array at key $2, each named by its field
 # $3, held under $4 bytes (what its compact JSON takes; the file adds a newline, so it holds at

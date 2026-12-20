@@ -5,9 +5,10 @@
 # completeness it reads back, and the moves that take the marker past the windows the ledger
 # covers; and job_ctx, which bounds each ctx call the runner makes around its sessions by the
 # job's timeout. Its jq programs include runner_lib's contract.jq for the disposition vocabulary. The
-# settings and state it reads beyond its own (runner_lib, ledger_dir, pending, session_dir, nonce)
-# are the entrypoint's, set before it calls these functions, which a check of this file alone
-# cannot see; so it leaves SC2154 out.
+# settings and state it reads beyond its own (runner_lib, CTX_DATA_DIR, AGENT_USER, pending,
+# session_dir, nonce) are the entrypoint's, set before it calls these functions, and so is
+# ledger_dir for a caller that does not set it with prepare_disposition_ledger; a check of this
+# file alone cannot see them, so it leaves SC2154 out.
 
 # Runs `ctx "$@"`, and when the job has a timeout (CTX_JOB_TIMEOUT_SECONDS, counted from
 # job_started_at) ends it with `timeout --foreground` once the job is 30 seconds from that timeout.
@@ -40,10 +41,10 @@ job_ctx() {
 # marker itself, only past what the disposition ledger covers (pass_listed_windows), and a
 # maintenance pass handles no window at all. A session has no shell and no tool that moves the
 # marker, and this is the check behind that rule: `ctx marker show` prints the marker with the page
-# recorded of the window after it, and is read right before each session or round
-# (read_marker_before) and again once it has ended (check_session_marker for a cycle's session or
-# a thread round). A session that changed either fails the job, and marker_moved keeps it from a
-# fresh session. The wait for the server reads the marker before this, and reads nothing else.
+# recorded of the window after it, and is read right before each session (read_marker_before)
+# and again once it has ended (check_session_marker for a cycle's session). A session that changed
+# either fails the job, and marker_moved keeps it from a fresh session. The wait for the server
+# reads the marker before this, and reads nothing else.
 marker_before=
 read_marker_before() {
 	if marker_before="$(job_ctx marker show --json)"; then
@@ -60,7 +61,7 @@ read_marker_before() {
 	fi
 }
 
-# Reads the marker and its page again once a cycle's session or a thread round has ended ($1 says
+# Reads the marker and its page again once a cycle's session has ended ($1 says
 # when, as read_marker_window takes it), and fails the job if either is not where
 # read_marker_before found it: a session that moved the marker passed messages no ledger line
 # covers. A read that fails stops the job with its own status, and an answer that is not JSON
@@ -225,12 +226,32 @@ first_dispositions() {
 	printf '%s' "$kept_windows" | jq -c '{windows}'
 }
 
+# Sets ledger_dir to the disposition ledger, $CTX_DATA_DIR/dispositions, and makes it ready for
+# write_dispositions. The ledger is root's: the runner writes it after each session, and a session
+# that could write a line in it could pass a window it never read. A line also says what a session
+# made of a message, the record it found it in among them, and the runner, as root, is its only
+# reader: the directory is root's 0700, and an older one an earlier release made 0755 is closed to
+# all but its owner here too. It is made here the first time, as root, and a ledger the session's
+# user can write is refused.
+prepare_disposition_ledger() {
+	ledger_dir="$CTX_DATA_DIR/dispositions"
+	if [ ! -d "$ledger_dir" ] && ! mkdir -m 0700 "$ledger_dir"; then
+		refuse "could not make the disposition ledger $ledger_dir"
+	fi
+	if ! chmod go-rwx "$ledger_dir"; then
+		refuse "could not close the disposition ledger $ledger_dir"
+	fi
+	if as_agent_user /usr/bin/test -w "$ledger_dir"; then
+		refuse "$AGENT_USER can write $ledger_dir, the disposition ledger"
+	fi
+}
+
 # Appends to the ledger the lines of result $3 (window_result's shape, less what
 # drop_missing_records and first_dispositions left out), one for each pointer of each
-# disposition, as session $2 reported them in mode $1, `windows` or `threads`, with each window's
-# lines in one write to its own file. Retried thread workers keep the first complete line for each
-# pointer; an incomplete line does not cover it. Refuses before writing when the session's user
-# can write the directory.
+# disposition, as session $2 reported them in mode $1: `windows` for a cycle's session, `threads`
+# for a windows-mode release (threads.sh), with each window's lines in one write to its own file. A
+# pointer that already has a complete line keeps it and gets no second; an incomplete line does
+# not cover it. Refuses before writing when the session's user can write the directory.
 write_dispositions() {
 	if as_agent_user /usr/bin/test -w "$ledger_dir"; then
 		refuse "$AGENT_USER can write $ledger_dir, the disposition ledger"
@@ -259,8 +280,8 @@ write_dispositions() {
 # How many pointers of JSON list $2 have no complete disposition in window $1's ledger, or those
 # pointers themselves when $3 is "pointers": a complete line is in the shapes window_result keeps
 # (contract.jq's record_path, worker_reasons and window_id), or has a reason the runner writes for
-# a released thread or a declined handoff (ledger_reason). A window id of another shape has no
-# ledger file.
+# a released thread, or wrote for the earlier thread mode's declined handoff (ledger_reason). A
+# window id of another shape has no ledger file.
 undisposed() {
 	ledger_file=/dev/null
 	if jq -en -L "$runner_lib" --arg window "$1" 'include "contract"; $window | window_id' \
@@ -303,11 +324,7 @@ window_gaps() {
 # The windows of pending answer $1 the marker may pass, as a JSON list of ids: each whose listed
 # messages all have a ledger line (window_gaps).
 passable_windows() {
-	printf '%s\n' "$1" "${thread_state:-"{}"}" "${2-null}" | jq -cs '
-		.[1] as $state | .[2] as $completed | .[0] as $pending | $pending.data.windows[] | .window as $window
-		| select(all($state.notes[]?; .ack != null or (.windows | index($window) | not)))
-		| select($completed == null or all($pending.data.threads[]? | select(.windows | index($window)); .thread_key | IN($completed[])))
-		| {window,listed_pointers}' |
+	printf '%s' "$1" | jq -c '.data.windows[] | {window,listed_pointers}' |
 		while IFS= read -r candidate; do
 			candidate_window="$(printf '%s' "$candidate" | jq -r .window)"
 			if ledger_complete "$candidate_window" "$(printf '%s' "$candidate" | jq -c .listed_pointers)"; then

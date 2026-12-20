@@ -4,9 +4,8 @@
 # Scheduler starts once an hour, in an image that installs this runner (docs/deployment.md).
 #
 # The job runs on every schedule and exits when no completed window waits after the marker.
-# Windows mode starts one session over the pending page; thread mode assigns threads to parallel
-# workers and runs a cross-thread settlement step before the runner advances the marker.
-# Sessions read and write the graph through the ctx server at CTX_SERVER.
+# Windows mode starts one session over the pending page; thread mode runs parallel ctx extract
+# workers and advances the marker by the server's thread ledger.
 #
 # That session reads the verbatim text of messages people outside the deployment wrote, so it is
 # started with the narrowest rights that still do the work: it has no shell, since every read of
@@ -146,16 +145,14 @@ refuse() {
 [ -n "${CTX_DATA_DIR:-}" ] || refuse "CTX_DATA_DIR must name the data directory on the share"
 [ -n "${CTX_SERVER:-}" ] || refuse "CTX_SERVER must name the ctx server base URL"
 
-# The run's mode, from its arguments: a cycle, a maintenance pass, the settle pass, or one of
-# thread mode's replay, review and release. The maintenance passes this runner knows, separated by
-# spaces, each have their instructions in the ingest skill's maintenance/<pass>.md.
+# The run's mode: a cycle, maintenance, settle, or thread replay or release.
+# The maintenance passes name their instructions under maintenance/<pass>.md.
 MAINTENANCE_PASSES="waiting-on revisit"
 pass=
 replay_file=
 release_key=
 release_reason=
 replay_mode=false
-review_only=false
 settle_only=false
 case "$#:${1:-}" in
 0:) ;;
@@ -167,9 +164,8 @@ case "$#:${1:-}" in
 	;;
 1:settle) settle_only=true ;;
 2:replay) replay_file="$2"; CTX_INGEST_MODE=threads; replay_mode=true ;;
-1:review) review_only=true; CTX_INGEST_MODE=threads ;;
-3:release) release_key="$2"; release_reason="$3"; CTX_INGEST_MODE=threads ;;
-*) refuse "usage: run-cycle.sh [maintain <pass> | settle | replay <absolute pointers file> | review | release <thread key> <reason>]" ;;
+3:release) release_key="$2"; release_reason="$3" ;;
+*) refuse "usage: run-cycle.sh [maintain <pass> | settle | replay <absolute pointers file> | release <thread key> <reason>]" ;;
 esac
 # The execution's name is CTX_EXECUTION, which the deployment sets, or, where that is unset or
 # empty, CLOUD_RUN_EXECUTION, which Cloud Run sets. This script, as root, makes a directory of
@@ -191,15 +187,9 @@ esac
 # on the share and what it sends apart from every other attempt, in run_name: the first attempt
 # with the execution's name, a later attempt N with "<name>.a<N>", which no execution's name can
 # be, since a name holds no '.'. So no attempt meets an earlier one's transcript, capture, status,
-# end or termination marker, or result at its own sessions' names. Its sessions are run_name
-# (a cycle's), run_name-retry (its fresh session), run_name.r<R>w<K> (a thread worker),
-# run_name.r<R>v<K> (a review), run_name.r<R>x[<K>][r] (a cross-thread session, K numbering the
-# chunks after the first), run_name.r<R>g (a cite gate) and
-# run_name.c<K>[r|a|b] (a maintenance pass's chunk, its fresh session and its two halves), the
-# names contract.jq's session_name takes. A run has at most 99 rounds, a round at most 999 review
-# sessions and 99 cross-thread chunks (threads.sh's LAST_ROUND, MAX_ROUND_REVIEWS and
-# MAX_CROSS_CHUNKS), so the longest, "<name>.a99.r99v999", fits the 128 characters a session id
-# may hold, as "<name>.a99.r99x99r" does.
+# end or termination marker, or result at its own sessions' names. A cycle's session is run_name,
+# its retry run_name-retry, a thread extraction run_name.t<K>, and a maintenance chunk
+# run_name.c<K> with r, a or b for its retry or halves.
 task_attempt="${CLOUD_RUN_TASK_ATTEMPT:-0}"
 case "$task_attempt" in
 [0-9] | [1-9][0-9]) ;;
@@ -222,7 +212,6 @@ case "${CTX_JOB_TIMEOUT_SECONDS-}" in
 esac
 CTX_INGEST_MODE="${CTX_INGEST_MODE:-windows}"
 CTX_INGEST_WORKERS="${CTX_INGEST_WORKERS:-4}"
-CTX_THREADS_PER_SESSION="${CTX_THREADS_PER_SESSION:-8}"
 case "$CTX_INGEST_MODE" in
 windows | threads) ;;
 *) refuse "CTX_INGEST_MODE must be windows or threads: '$CTX_INGEST_MODE'" ;;
@@ -231,19 +220,11 @@ case "$CTX_INGEST_WORKERS" in
 [1-8]) ;;
 *) refuse "CTX_INGEST_WORKERS must be a whole number from 1 to 8: '$CTX_INGEST_WORKERS'" ;;
 esac
-case "$CTX_THREADS_PER_SESSION" in
-[1-9] | [1-4][0-9] | 50) ;;
-*) refuse "CTX_THREADS_PER_SESSION must be a whole number from 1 to 50: '$CTX_THREADS_PER_SESSION'" ;;
-esac
-
-CTX_REVIEW_WORKERS="${CTX_REVIEW_WORKERS:-$((3 * CTX_INGEST_WORKERS))}"
-case "$CTX_REVIEW_WORKERS" in
-[1-9] | 1[0-9] | 2[0-4]) ;;
-*) refuse "CTX_REVIEW_WORKERS must be a whole number from 1 to 24: '$CTX_REVIEW_WORKERS'" ;;
-esac
-if [ "${CTX_REVIEW_CLOSED_PATHS+x}" = x ]; then
-	case "$CTX_REVIEW_CLOSED_PATHS" in
-	"" | [!/]* | *: | *:[!/]*) refuse "CTX_REVIEW_CLOSED_PATHS must name absolute paths: '$CTX_REVIEW_CLOSED_PATHS'" ;;
+CTX_EXTRACT_WORKERS="${CTX_EXTRACT_WORKERS:-4}"
+if [ "$CTX_INGEST_MODE" = threads ]; then
+	case "$CTX_EXTRACT_WORKERS" in
+	[1-9] | [12][0-9] | 3[0-2]) ;;
+	*) refuse "CTX_EXTRACT_WORKERS must be a whole number from 1 to 32: '$CTX_EXTRACT_WORKERS'" ;;
 	esac
 fi
 # The user the session runs as, the file it reads the model key from, and the models.yml it reads
@@ -388,6 +369,19 @@ check_model_settings() {
 }
 [ "$settle_only" = true ] || check_model_settings
 
+# The model key is passed in a file: a windows session reads it through models.yml, and ctx
+# extract through CTX_MODEL_KEY_FILE.
+prepare_model_key() {
+	mkdir -p "$(dirname "$KEY_FILE")"
+	# Replaced, not truncated: the file this writes is read-only, and a second run in one container
+	# would otherwise write into a file it no longer owns.
+	rm -f "$KEY_FILE"
+	(umask 077 && printf '%s' "$ANTHROPIC_API_KEY" >"$KEY_FILE")
+	chown "$AGENT_USER" "$KEY_FILE"
+	chmod 0400 "$KEY_FILE"
+	unset ANTHROPIC_API_KEY
+}
+
 # The session's policy and record tools, which omp loads before the session's first turn, come
 # from the directory CTX_RUNNER_ROOT names, /opt/ctx-memory in the image; one image can then hold
 # two releases' runners, each with its own. They bound what every later session may do, so they
@@ -408,21 +402,14 @@ for runner_file in policy.yml ctx-record.ts; do
 	refuse_unless_closed "$runner_root/$runner_file" CTX_RUNNER_ROOT
 done
 
-# The runner's library: the files RUNNER_LIBRARY names, the shell functions this script sources
-# below (sessions.sh, the session lifecycle; ledger.sh, the disposition ledger and the marker;
-# context.sh, the bound on a cycle's, a pass's or a worker's context file; threads.sh, thread mode;
-# review.sh, the review phase; cross.sh, the cross phase and cite gate; passes.sh, maintenance
-# passes; settle.sh, the settle pass), the files thread-trial.sh sources (trial-reads.sh, the
-# trial's read reports, and
-# trial-reviews.sh, its review reporting) and the jq modules they include (reads.jq is the
-# trial's), in the directory lib beside the
-# path this script was started by (runner/lib in a checkout, /usr/local/bin/lib in the image).
+# The runner's shell library and its jq module, in the directory lib beside the path this script
+# was started by (runner/lib in a checkout, /usr/local/bin/lib in the image).
 # They run as root, write the disposition ledger and move the marker, so they are closed to the
 # session as the policy and the record tools are: the directory is named with no symbolic link,
 # followed or not, and neither a file it holds, the directory nor a directory above them may be
 # ctx-agent's or writable by group or others, so no one but root could have put a file or a link
 # there.
-RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh reads.jq sessions.sh settle.sh threads.sh trial-reads.sh review.sh cross.sh trial-reviews.sh"
+RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh sessions.sh settle.sh threads.sh"
 case "$0" in
 */*) runner_lib="${0%/*}" ;;
 *) runner_lib=. ;;
@@ -447,10 +434,6 @@ done
 . "$runner_lib/context.sh"
 # shellcheck source=lib/threads.sh
 . "$runner_lib/threads.sh"
-# shellcheck source=lib/review.sh
-. "$runner_lib/review.sh"
-# shellcheck source=lib/cross.sh
-. "$runner_lib/cross.sh"
 # shellcheck source=lib/passes.sh
 . "$runner_lib/passes.sh"
 # shellcheck source=lib/settle.sh
@@ -577,19 +560,30 @@ EOF
 	fi
 }
 
+# A thread-mode release passes its thread through the server's thread ledger (threads.sh's
+# release_thread), so it reads no pending page and needs none of a session's setup: it runs here.
+# A windows-mode release runs below, after the checks a cycle's session needs.
+if [ -n "$release_key" ] && [ "$CTX_INGEST_MODE" = threads ]; then
+	release_thread "$release_key" "$release_reason"
+	exit $?
+fi
+
 # A cycle handles the pending windows, and exits 0 when there are none. A maintenance pass handles
 # no window, so it does not ask. The cap is passed here too, so this read is the size the session's
 # own read will be: an uncapped read of a long backlog is what the cap exists to avoid, and it can
-# be too large for the server to answer at all.
+# be too large for the server to answer at all. A windows-mode release reads the thread view, as
+# its release_thread does, and goes on when no window is pending.
 pending=
 windows=0
-if [ -z "$pass" ] && [ -z "$replay_file" ] && [ "$review_only" != true ]; then
+if [ -z "$pass" ] && [ -z "$replay_file" ]; then
 	if [ -n "${CTX_CYCLE_MAX_WINDOWS-}" ]; then
 		set -- --limit "$CTX_CYCLE_MAX_WINDOWS"
 	else
 		set --
 	fi
-	[ "$CTX_INGEST_MODE" != threads ] || set -- "$@" --threads
+	if [ "$CTX_INGEST_MODE" = threads ] || [ -n "$release_key" ]; then
+		set -- "$@" --threads
+	fi
 	# Captured rather than piped: a pipeline's status is its last command's, so `ctx … | jq …`
 	# would read a failed read of the marker as "no pending windows" and the cycle would exit 0.
 	# ctx writes its JSON error envelope to stdout, so that capture also holds the reason a failed
@@ -605,17 +599,22 @@ if [ -z "$pass" ] && [ -z "$replay_file" ] && [ "$review_only" != true ]; then
 		exit "$status"
 	fi
 
-	# A thread-mode cycle with no window still drains the reviews earlier runs left waiting; with
-	# none waiting it has nothing to do either. A state that cannot be read is load_thread_state's
-	# to refuse, so it keeps the cycle going.
 	if [ "$windows" -eq 0 ] && [ -z "$release_key" ]; then
-		idle_state="$CTX_DATA_DIR/agent-sessions/thread-state.json"
-		if [ "$CTX_INGEST_MODE" != threads ] || [ ! -e "$idle_state" ] ||
-			jq -e '(.reviews // []) | length == 0' "$idle_state" >/dev/null 2>&1; then
-			echo "run-cycle: no pending windows; nothing to ingest"
-			exit 0
-		fi
+		echo "run-cycle: no pending windows; nothing to ingest"
+		exit 0
 	fi
+fi
+
+# Thread mode makes no agent sessions. Its workers read and write through ctx; only the runner
+# moves the marker, after checking the server's ledger entries. ctx extract reads the model key
+# from the file CTX_MODEL_KEY_FILE names, the one prepare_model_key writes.
+if [ "$CTX_INGEST_MODE" = threads ] && [ -z "$pass" ]; then
+	prepare_model_key
+	CTX_MODEL_KEY_FILE="$KEY_FILE"
+	export CTX_MODEL_KEY_FILE
+	[ -z "$replay_file" ] || read_replay_threads "$replay_file"
+	run_threads
+	exit $?
 fi
 
 # The session's transcript directory is its own while it runs and root's from the moment this
@@ -623,7 +622,7 @@ fi
 # is the record of what that cycle did, and no later session can rewrite it. A cycle whose session
 # is refused starts a second one in its own directory; that refused attempt is sealed before the
 # retry starts (below), and this trap seals the directory of whichever attempt is current when the
-# script exits. A thread round's and a pass's sessions each have a directory of their own.
+# script exits. A pass's chunk sessions each have a directory of their own.
 session_dir="$CTX_DATA_DIR/agent-sessions/$run_name"
 mkdir -p "$session_dir"
 running_sessions=
@@ -769,8 +768,8 @@ share_writable() {
 
 # What of the fetch's own state the session's user can reach, one path a line: the cursors, the
 # lags and each file of the sources' state, which can name what the deployment excludes and which
-# no session reads (docs/deployment.md). It walks them as `runner/lib/review.sh` walks a review's
-# paths. A file, or a link to a file, that user can read is `readable <path>`. A directory it can
+# no session reads (docs/deployment.md). A file, or a link to a file, that user can read is
+# `readable <path>`. A directory it can
 # enter but not list is `unlisted <path>`, and a link to a directory it can enter is
 # `linked <path>`, since the state's file names are fixed and it could open one there by name. A
 # directory or file of its own (`$agent_uid`, from the passwd database) that it shut is
@@ -843,22 +842,9 @@ if [ -z "$pass" ]; then
 	cycle_checked_through="$marker_window"
 	refuse_unreadable_windows "$marker_window"
 fi
-# The disposition ledger is root's: the runner writes it after each session (write_dispositions),
-# and a session that could write a line in it could pass a window it never read. A line also says
-# what a worker made of a message, the record it found it in among them, which no review may read,
-# and the runner, as root, is its only reader: the directory is root's 0700, and an older one an
-# earlier release made 0755 is closed to all but its owner here too. It is made here the first
-# time, as root, and a ledger the session's user can write starts no session.
-ledger_dir="$CTX_DATA_DIR/dispositions"
-if [ ! -d "$ledger_dir" ] && ! mkdir -m 0700 "$ledger_dir"; then
-	refuse "could not make the disposition ledger $ledger_dir"
-fi
-if ! chmod go-rwx "$ledger_dir"; then
-	refuse "could not close the disposition ledger $ledger_dir"
-fi
-if as_agent_user /usr/bin/test -w "$ledger_dir"; then
-	refuse "$AGENT_USER can write $ledger_dir, the disposition ledger"
-fi
+# The disposition ledger (ledger.sh's prepare_disposition_ledger): made the first time, as root,
+# and closed to the session's user, or no session starts.
+prepare_disposition_ledger
 # The fetch's own state: the cursors, the lags and the sources' state, which can name what the
 # deployment excludes and which no session reads. The fetch writes each for its own user alone
 # and closes one an earlier build left open (src/fetch.rs, close_own_state), so a file of it the
@@ -993,14 +979,7 @@ fi
 # apiKey line of CTX_MODELS_FILE), so no process the session starts inherits it and it is not in
 # the session's own /proc/<pid>/environ. The file is readable only by the user the session runs
 # as.
-mkdir -p "$(dirname "$KEY_FILE")"
-# Replaced, not truncated: the file this writes is read-only, and a second run in one container
-# would otherwise write into a file it no longer owns.
-rm -f "$KEY_FILE"
-(umask 077 && printf '%s' "$ANTHROPIC_API_KEY" >"$KEY_FILE")
-chown "$AGENT_USER" "$KEY_FILE"
-chmod 0400 "$KEY_FILE"
-unset ANTHROPIC_API_KEY
+prepare_model_key
 
 # The session wraps the window text it repeats in a tag whose name carries this nonce. It is
 # drawn after every window was written, so no message can hold it, and a closing tag inside a
@@ -1101,7 +1080,7 @@ to you and never a source to quote or cite; before you change a record because o
 skill://ctx-memory-ingest/references/context.md. "
 }
 context_prompt=
-if [ -z "$pass" ] && [ "$CTX_INGEST_MODE" = windows ]; then
+if [ -z "$pass" ] && [ -z "$release_key" ] && [ "$CTX_INGEST_MODE" = windows ]; then
 	prepare_context "$pending"
 fi
 
@@ -1240,18 +1219,12 @@ if [ -n "$pass" ]; then
 	exit "$status"
 fi
 
-if [ "${CTX_INGEST_MODE:-windows}" = threads ]; then
-	status=0
-	if [ -n "$release_key" ]; then
-		load_thread_state
-		release_thread "$release_key" "$release_reason"
-		exit 0
-	fi
-	[ -z "$replay_file" ] || read_replay_threads "$replay_file"
-	run_threads || status=$?
-	seal_opened_sessions || status=1
-	trap - EXIT
-	exit "$status"
+# A windows-mode release writes its thread's disposition-ledger lines and thread state
+# (threads.sh's release_thread) here, after the checks a cycle's session needs. A thread-mode
+# release ended before them.
+if [ -n "$release_key" ]; then
+	release_thread "$release_key" "$release_reason"
+	exit 0
 fi
 
 # The minutes a session may run: SESSION_MINUTES, or, with the job's timeout set, the whole minutes
@@ -1274,8 +1247,7 @@ session_minutes() {
 	fi
 	echo "$minutes"
 }
-# The fewest minutes the first session starts with: one given fewer cannot finish, as a thread
-# round given fewer than threads.sh's MIN_WORKER_MINUTES cannot.
+# The fewest minutes the first session starts with: one given fewer cannot finish.
 MIN_SESSION_MINUTES=10
 # Says why the fresh session does not start, and answers 0, when the run received a termination
 # signal or no whole minute is left of the job; otherwise sets retry_minutes and answers 1.

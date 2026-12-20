@@ -4,15 +4,6 @@ A read tool returns ctx's answer whole, or refuses an answer over its limit and 
 nothing of it. A refusal is not absence. `ctx_resolve` of one pointer without `thread` is
 the exception: it returns an answer over its limit in parts.
 
-## A thread longer than its answer
-
-Read with `ctx_resolve` every quoted pointer of every listed record, older ones too, and
-each `new_pointers` entry the thread answer did not list, at most 50 pointers a call.
-Count the distinct older messages individually read this way. Before the result line,
-report the numeric unread count: `max(0, omitted_messages - distinct older messages
-individually read)`. Do not count an unread or duplicated pointer as read. These reads
-are not the whole history; do not drain the omitted history automatically.
-
 ## A message read in parts
 
 `ctx_resolve` of one pointer without `thread` returns an answer over its limit in parts.
@@ -32,8 +23,7 @@ name it in your report, as the message case below says.
 `minutes_left` is how many minutes are left before your time limit stops this session,
 read as the part is returned. `stop_at_minutes` is how many a session of your kind needs
 after its last read to write its records and finish. A session stopped at its limit ends
-without its result line: a thread worker's dispositions are then none of them recorded, those
-of the other messages too, and a windows-mode session keeps only the `window-result` lines it
+without its result line: a windows-mode session keeps only the `window-result` lines it
 wrote before the limit (`windows.md`, step 10). Whenever a part, one you read again included,
 says `minutes_left` under `stop_at_minutes`, stop work on that message: give it no disposition
 unless you have read every part of one answer (one sha256) and written all its records, name it
@@ -101,24 +91,20 @@ Each read tool's refusal says what to do next. These are its words:
 
 What a refused record, or a message you could not read every part of, means in each case:
 
-- The cycle log: write no entry this round and name its path in your report.
+- The cycle log: write no entry this cycle and name its path in your report.
 - The page that would link a new record: link the record from another page that
   `ctx_record_show` returns whole, and name the refused page. Another page is a parent page,
-  an index, or a related record this thread cites, never one the thread-citation boundary
-  forbids you to write. When no such page comes back whole, write nothing for that record
-  and give its message no disposition, so the thread stays out of `done` and the runner's
-  report names it. Never write a record no page links: the server refuses an orphan.
-- A record you must judge or write: write nothing to that record, give it no
-  `record-review` line, and name it and the refusal in your report. A worker leaves the
-  thread out of `done`. The cross step reports the note unapplied and omits it from both
-  arrays. Windows mode names that record in no disposition, as for a write it could not
-  land. The runner reports a thread that fails twice, and the operator releases it or
-  splits the record. That report comes from thread mode.
+  an index, or a related record this thread cites.
+  When no such page comes back whole, write nothing for that record
+  and give its message no disposition, so its window waits.
+  Never write a record no page links: the server refuses an orphan.
+- A record you must judge or write: write nothing to that record, and name it and the
+  refusal in your report.
+  Windows mode names that record in no disposition, as for a write it could not
+  land.
 - A message whose parts you could not all read: write nothing for it, give it no
-  disposition, and name it in your report. A worker leaves the thread out of `done`. In
+  disposition, and name it in your report. In
   windows mode its window waits, and the marker does not move. The backlog-age alert is the
   signal, and the operator releases that message's thread with `release <key> <reason>`:
-  `release` runs that thread in thread mode and writes a ledger line for each of its new
+  `release` writes a ledger line for each of that thread's new
   messages, so the next windows cycle passes.
-
-Neither a refused cycle log nor a refused note record is a failed required write.

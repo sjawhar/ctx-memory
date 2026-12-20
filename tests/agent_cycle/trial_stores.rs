@@ -2,17 +2,19 @@
 //! that reads threads over it, keeps its own index of the share's records, the store, in its
 //! state directory: 5.04 GB on 2026-12-05, beside the trial job's 10 GiB disk. So the trial holds
 //! one such store at a time. This runs the trial with the real `ctx` for every server and every
-//! command, over a tree and a share of three windows, and a stand-in for the runner and its
-//! sessions.
+//! command, the reach stage's unit reads and the filter check among them, over a tree and a share
+//! of three windows, and a stand-in for the runner and its `ctx extract` calls.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{ensure, Context as _, Result};
-use serde_json::json;
+use serde_json::{json, Value};
 
-use crate::fixtures::{remove_scratch, repo, scratch, write_executable};
+use crate::fixtures::{
+    remove_scratch, repo, scratch, write_executable, EXAMPLE_MODEL, EXTRACT_STAND_IN, REPLAYS,
+};
 
 fn git(dir: &Path, args: &[&str]) -> Result<()> {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
@@ -77,10 +79,12 @@ status=0
 exit "$status"
 "#;
 
-/// The runner the trial starts, standing in for run-cycle.sh and its sessions. Run W commits a
-/// record to the windows control's tree and moves its marker past the one window it was given;
-/// each replay notes in `replayed` the threads it was given, one `<execution> <key>` a line,
-/// commits both records and writes a session result for every thread it replays.
+/// The runner the trial starts, standing in for run-cycle.sh. Run W commits a record to the
+/// windows control's tree and moves its marker past the one window it was given. A replay notes
+/// in `replayed` each thread it was given, one `<execution> <key>` a line, and runs the shared
+/// stand-in for `ctx extract` on each ([`EXTRACT_STAND_IN`]), whose ledger reads and writes go
+/// to the real server, with [`WRITE_RECORDS`] as its writer. With `record-probe`, run B first
+/// reads `decisions/example.md`'s status through the server into `status-at-B`.
 const RUNNER: &str = r#"#!/bin/sh
 set -eu
 if [ "$CTX_EXECUTION" = trial-W ]; then
@@ -96,7 +100,7 @@ if [ "$CTX_EXECUTION" = trial-W ]; then
     exit 0
 fi
 if [ -f '@ROOT@/window-probe' ]; then
-    if [ "$CTX_EXECUTION" = trial-A ]; then
+    if [ "$CTX_EXECUTION" = trial-subset-B ]; then
         ctx thread --json echo:C0EXAMPLE01/old | jq -r '.data.threads[0].stored_messages' > '@ROOT@/count-before'
         cp -R '@ROOT@/staged-window' '@ROOT@/data/windows/20261127T040000Z-0000'
     fi
@@ -105,8 +109,11 @@ fi
 if [ -f '@ROOT@/marker-probe' ]; then
     ctx marker show --json | jq -cS '.data' > "@ROOT@/observed-$CTX_EXECUTION"
 fi
-if [ "$CTX_EXECUTION" = trial-A ] && [ -f '@ROOT@/marker-probe' ]; then
-    # Exercise the exact runner guard around an in-flight stand-in session.
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f '@ROOT@/record-probe' ]; then
+    ctx record show decisions/example.md --json | jq -r '.data.frontmatter.status' > '@ROOT@/status-at-B'
+fi
+if [ "$CTX_EXECUTION" = trial-subset-B ] && [ -f '@ROOT@/marker-probe' ]; then
+    # Exercise the exact runner guard around the first replay's work.
     . '@LEDGER@'
     status=0 pass=
     read_marker_before
@@ -119,24 +126,39 @@ if [ "$CTX_EXECUTION" = trial-A ] && [ -f '@ROOT@/marker-probe' ]; then
     printf '%s\n' "$status" > '@ROOT@/guard-status'
     [ "$status" -eq 0 ] || exit "$status"
 fi
-clone="@ROOT@/work-$CTX_EXECUTION"
+status=0 n=1
+while IFS= read -r key; do
+    [ -n "$key" ] || continue
+    printf '%s %s\n' "$CTX_EXECUTION" "$key" >> '@ROOT@/replayed'
+    TEST_ROOT='@ROOT@' CTX_MODEL='@MODEL@' '@ROOT@/extract-stand-in' "$CTX_EXECUTION" "$n" "$key" || status=1
+    n=$((n + 1))
+done < "$2"
+exit "$status"
+"#;
+
+/// What a thread writes when the shared stand-in extracts it, as `write-records <run> <key>
+/// <force>`: thread `echo:C0EXAMPLE01` answers every open record of the tree in one change it
+/// sends to the server, as `ctx extract` does, stamped `written` with the thread and the unit's
+/// version and coverage, so the server commits it with its `Ctx-Thread` trailer and its own clone
+/// holds the commit. Every other thread writes nothing.
+const WRITE_RECORDS: &str = r#"#!/bin/sh
+set -eu
+[ "$2" = echo:C0EXAMPLE01 ] || exit 0
+clone="$(mktemp -d '@ROOT@/work.XXXXXX')"
 git clone -q "$(cat '@ROOT@/server-8181')" "$clone"
-git -C "$clone" config user.email example-person@example.org
-git -C "$clone" config user.name 'Example Person'
-for name in example other; do
-    case "$name" in other) source=echo:C0EXAMPLE02/reply ;; *) source=echo:C0EXAMPLE01/reply ;; esac
-    printf '%s\n' --- 'type: question' 'status: answered' "source: $source" --- '# Record' "$CTX_EXECUTION" > "$clone/decisions/$name.md"
+puts='[]'
+for record in "$clone"/decisions/*.md; do
+    grep -qx 'status: open' "$record" || continue
+    sed -i 's/^status: open$/status: answered/' "$record"
+    puts="$(printf '%s' "$puts" | jq -c --arg path "decisions/${record##*/}" --rawfile content "$record" '. + [{path: $path, content: $content}]')"
 done
-git -C "$clone" commit -qam "$CTX_EXECUTION" -m "Session: $CTX_EXECUTION.r1w1"
-git -C "$clone" push -q origin main
-mkdir -p "$CTX_DATA_DIR/agent-sessions"
-while IFS= read -r key; do printf '%s %s\n' "$CTX_EXECUTION" "$key" >> '@ROOT@/replayed'; done < "$2"
-threads="$(jq -Rsc 'split("\n") | map(select(length > 0))' "$2")"
-jq -nc --argjson threads "$threads" --arg session "$CTX_EXECUTION.r1w1" \
-    '{session:$session,kind:"worker",threads:$threads,done:[$threads[]|{thread:.,dispositions:[]}],cost:1,started:100,ended:200,turns:2}' \
-    > "$CTX_DATA_DIR/agent-sessions/$CTX_EXECUTION.r1w1.result.json"
-mkdir -p "$CTX_DATA_DIR/agent-sessions/$CTX_EXECUTION.r1w1"
-jq -nc '{type:"tool_execution_end",toolName:"ctx_record_put",isError:false,result:{details:{changes:[{path:"decisions/example.md",changed:true},{path:"decisions/other.md",changed:true}]}}}' > "$CTX_DATA_DIR/agent-sessions/$CTX_EXECUTION.r1w1/events.jsonl"
+[ "$puts" != '[]' ] || exit 0
+body="$(ctx --json thread --unit "$2" --replay | jq -c --argjson puts "$puts" --arg key "$2" --arg session "trial-$1" \
+    '{deletes: [], puts: $puts, session: $session, thread: {key: $key, version: .data.thread_version,
+      extractor: "stand-in", covered_through: .data.covered_through, outcome: "written"}}')"
+read -r _ port < '@ROOT@/address-8181'
+curl -fsS -X POST -H 'Content-Type: application/json' -H 'X-Ctx-Protocol: 6' --data "$body" \
+    "http://127.0.0.1:$port/v1/records/change" > /dev/null
 "#;
 
 /// The graph tree at `base`: two records that cite the first message of echo thread
@@ -169,6 +191,57 @@ fn write_tree(base: &Path) -> Result<()> {
     git(base, &["config", "user.name", "Example Person"])?;
     git(base, &["add", "."])?;
     git(base, &["commit", "-qm", "base"])
+}
+
+/// The other repository the trial overlays on its base, as a clone of the tree at `base` in
+/// `overlay` whose branch `pr-5`, not `main`, holds the files the overlay names: a schema,
+/// extract.toml with a filter rule, the rule's samples, the ingest notes and rules.md. Returns
+/// that branch's commit.
+fn write_overlay(base: &Path, overlay: &Path) -> Result<String> {
+    let cloned = Command::new("git")
+        .args(["clone", "-q"])
+        .arg(base)
+        .arg(overlay)
+        .status()?;
+    ensure!(cloned.success(), "could not clone the tree for the overlay");
+    git(
+        overlay,
+        &["config", "user.email", "example-person@example.org"],
+    )?;
+    git(overlay, &["config", "user.name", "Example Person"])?;
+    git(overlay, &["checkout", "-q", "-b", "pr-5"])?;
+    std::fs::create_dir_all(overlay.join("schemas"))?;
+    std::fs::create_dir_all(overlay.join("samples"))?;
+    for (path, text) in [
+        ("schemas/meeting.yaml", "type: object\n"),
+        (
+            "extract.toml",
+            "[meetings]\ntranscript_streams = [\"meet\"]\n\n[[filter]]\nname = \"build requests\"\n\
+             channel = \"C0EXAMPLE01\"\npattern = \"^Build request:\"\n",
+        ),
+        (
+            "samples/filter.jsonl",
+            "{\"pointer\":\"echo:C0EXAMPLE01/build\",\"stream\":\"C0EXAMPLE01\",\"text\":\"Build request: the farm\",\"expect\":\"drop\"}\n\
+             {\"pointer\":\"echo:C0EXAMPLE01/reply\",\"stream\":\"C0EXAMPLE01\",\"text\":\"Source message\",\"expect\":\"keep\"}\n",
+        ),
+        (
+            "ingest-notes.md",
+            "---\ntype: note\ntitle: Ingest notes\n---\nRead every thread whole.\n",
+        ),
+        ("rules.md", "---\ntype: rules\n---\n# Rules\n\nThe overlay's rules.\n"),
+    ] {
+        std::fs::write(overlay.join(path), text)?;
+    }
+    git(overlay, &["add", "."])?;
+    git(overlay, &["commit", "-qm", "the extraction's files"])?;
+    let commit = Command::new("git")
+        .arg("-C")
+        .arg(overlay)
+        .args(["rev-parse", "HEAD"])
+        .output()?;
+    ensure!(commit.status.success(), "no overlay commit");
+    git(overlay, &["checkout", "-q", "main"])?;
+    Ok(String::from_utf8(commit.stdout)?.trim().to_owned())
 }
 
 /// The share at `data` for the tree at `base`, as the fetch writes it: three windows (the cited
@@ -240,21 +313,26 @@ fn write_share(data: &Path, base: &Path, state: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The tree and the share of [`write_tree`] and [`write_share`], the trial's inputs, and the
-/// stand-ins.
+/// The tree and the share of [`write_tree`] and [`write_share`], the overlay of
+/// [`write_overlay`], the trial's inputs, and the stand-ins.
 struct Trial {
     root: PathBuf,
+    overlay_commit: String,
 }
 
 impl Trial {
     fn new() -> Result<Self> {
         let root = scratch("thread-trial-stores")?;
-        let trial = Self { root };
-        let root = &trial.root;
         for dir in ["bin", "tmp", "image-state", "s1/bin", "s1/runner"] {
             std::fs::create_dir_all(root.join(dir))?;
         }
         write_tree(&root.join("base"))?;
+        let overlay_commit = write_overlay(&root.join("base"), &root.join("overlay"))?;
+        let trial = Self {
+            root,
+            overlay_commit,
+        };
+        let root = &trial.root;
         // The deltas are computed outside the trial's scratch, so no store is counted for them.
         write_share(
             &root.join("data"),
@@ -274,6 +352,7 @@ impl Trial {
             .replace("@CTX@", env!("CARGO_BIN_EXE_ctx"));
         let runner = RUNNER
             .replace("@ROOT@", &root.display().to_string())
+            .replace("@MODEL@", EXAMPLE_MODEL)
             .replace(
                 "@LEDGER@",
                 &repo().join("runner/lib/ledger.sh").display().to_string(),
@@ -282,6 +361,11 @@ impl Trial {
         write_executable(&root.join("s1/bin/ctx"), &ctx)?;
         write_executable(&root.join("bin/run-cycle.sh"), &runner)?;
         write_executable(&root.join("s1/runner/run-cycle.sh"), &runner)?;
+        write_executable(&root.join("extract-stand-in"), EXTRACT_STAND_IN)?;
+        write_executable(
+            &root.join("write-records"),
+            &WRITE_RECORDS.replace("@ROOT@", &root.display().to_string()),
+        )?;
         Ok(trial)
     }
 
@@ -299,6 +383,7 @@ impl Trial {
             }
         }
         std::fs::write(root.join("settling.txt"), override_map.unwrap_or(&map))?;
+        std::fs::write(root.join("joined.txt"), "")?;
         Command::new("sh")
             .arg(repo().join("runner/thread-trial.sh"))
             .arg("--tree-remote")
@@ -313,6 +398,12 @@ impl Trial {
             .arg(root.join("records.txt"))
             .arg("--c3-settling")
             .arg(root.join("settling.txt"))
+            .arg("--joined-records")
+            .arg(root.join("joined.txt"))
+            .arg("--overlay-remote")
+            .arg(root.join("overlay"))
+            .args(["--overlay-commit", &self.overlay_commit])
+            .args(["--filter-samples", "samples/filter.jsonl"])
             .arg("--windows-root")
             .arg(root.join("s1"))
             .arg("--out")
@@ -347,9 +438,13 @@ impl Trial {
              id = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n\
              agent_logins = [\"*-agent\"]\n",
         )?;
+        // The record cites the commit and, in its body, the echo thread's first message, so the
+        // echo thread's unit holds it.
         std::fs::write(
             base.join("decisions/commit.md"),
-            format!("---\ntype: question\nstatus: open\nsource: {COMMIT}\n---\n# Record\n"),
+            format!(
+                "---\ntype: question\nstatus: open\nsource: {COMMIT}\n---\n# Record\n\nAlso echo:C0EXAMPLE01/old\n"
+            ),
         )?;
         git(&base, &["add", "."])?;
         git(&base, &["commit", "-qm", "cite a commit"])?;
@@ -396,6 +491,23 @@ impl Trial {
         )?;
         Ok(())
     }
+
+    /// Makes `decisions/example.md` also cite `echo:C0EXAMPLE01/older`, a message of its thread
+    /// the share does not hold, and puts the echo source on the trial's PATH, so the windows
+    /// control's inputs resolve that message live through server A, which keeps what it fetched.
+    fn cite_a_message_the_share_lacks(&self) -> Result<()> {
+        let base = self.root.join("base");
+        std::fs::write(
+            base.join("decisions/example.md"),
+            "---\ntype: question\nstatus: open\nsource: echo:C0EXAMPLE01/old\n---\n# Record\n\n\
+             Also asked in echo:C0EXAMPLE01/older\n",
+        )?;
+        git(&base, &["commit", "-qam", "cite an older message"])?;
+        write_executable(
+            &self.root.join("bin/ctx-source-echo"),
+            &std::fs::read_to_string(repo().join("tests/fixtures/ctx-source-echo"))?,
+        )
+    }
 }
 
 impl Drop for Trial {
@@ -407,8 +519,9 @@ impl Drop for Trial {
 /// A commit of example-org/tasks, which the eligibility rule drops.
 const COMMIT: &str = "github:example-org/tasks@d56570d1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7";
 
-/// Each of the trial's servers, A, the windows control's W and B, binds port 0 and announces
-/// the port it got, which the trial's calls then use.
+/// Each of the trial's servers binds port 0 and announces the port it got, which the trial's
+/// calls then use: server A, server B for the C3 subset, the windows control's W, and server B
+/// again, restarted onto the base tree, for run B.
 #[test]
 fn each_trial_server_announces_the_port_it_bound() -> Result<()> {
     let trial = Trial::new()?;
@@ -424,8 +537,68 @@ fn each_trial_server_announces_the_port_it_bound() -> Result<()> {
         .filter_map(|line| line.split_once(' ').map(|(slot, _)| slot))
         .collect();
     ensure!(
-        slots == ["8181", "8182", "8181"],
-        "expected A, W and B: {bound}"
+        slots == ["8181", "8181", "8182", "8181"],
+        "expected A, B, W and B again: {bound}"
+    );
+    Ok(())
+}
+
+/// The C3 subset runs on server B, so it reads the unit run B reads. `decisions/example.md` cites
+/// `echo:C0EXAMPLE01/older`, which the share lacks, so the windows control's inputs resolve that
+/// message live through server A, which keeps what it fetched; yet the unit subset-B reads for
+/// the record's thread cites nothing outside the thread, as run B's does.
+#[test]
+fn the_c3_subset_reads_the_unit_run_b_reads() -> Result<()> {
+    let trial = Trial::new()?;
+    trial.cite_a_message_the_share_lacks()?;
+    std::fs::write(trial.root.join("keep-units"), "")?;
+    let out = trial.run()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for run in ["subset-B", "B"] {
+        let path = trial.root.join(format!("unit-{run}-echo:C0EXAMPLE01.json"));
+        let unit: Value = serde_json::from_slice(
+            &std::fs::read(&path).with_context(|| path.display().to_string())?,
+        )?;
+        ensure!(
+            unit.pointer("/data/thread_key") == Some(&json!("echo:C0EXAMPLE01")),
+            "run {run} read no unit of the thread: {unit}"
+        );
+        ensure!(
+            unit.pointer("/data/cited") == Some(&json!([])),
+            "run {run}'s unit cites a message server A fetched live: {unit}"
+        );
+    }
+    Ok(())
+}
+
+/// Run B starts from the base tree. Run subset-B changes `decisions/example.md` through server B,
+/// and server B, restarted onto the base before run B, serves it as the base has it, `open`, when
+/// run B starts.
+#[test]
+fn run_b_reads_the_base_tree_after_the_subset_wrote() -> Result<()> {
+    let trial = Trial::new()?;
+    std::fs::write(trial.root.join("record-probe"), "")?;
+    let out = trial.run()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let subset = std::fs::read_to_string(trial.root.join("out/subset.tsv"))?;
+    ensure!(
+        subset
+            .lines()
+            .any(|line| line == "decisions/example.md\topen\tanswered\ty\ty"),
+        "run subset-B did not change the record: {subset}"
+    );
+    let status = std::fs::read_to_string(trial.root.join("status-at-B"))?;
+    ensure!(
+        status.trim() == "open",
+        "server B served the record as {status:?} when run B started"
     );
     Ok(())
 }
@@ -449,7 +622,7 @@ fn trial_freezes_the_window_set_for_all_replays() -> Result<()> {
         before.trim() == "2",
         "the original windows were not visible: {before}"
     );
-    for run in ["A", "B", "C"] {
+    for run in REPLAYS {
         let count = std::fs::read_to_string(trial.root.join(format!("count-trial-{run}")))?;
         ensure!(
             count == before,
@@ -545,8 +718,9 @@ fn stage_later_window(trial: &Trial) -> Result<()> {
     std::fs::rename(window, trial.root.join("staged-window"))?;
     Ok(())
 }
-/// The real marker guard surrounds a session in run A. A production marker/page change must not
-/// affect its answer, while a session changing the server's own marker must still fail.
+/// The real marker guard surrounds the first replay's work, in run subset-B. A production
+/// marker/page change must not affect its answer, while a change of the server's own marker must
+/// still fail.
 #[test]
 fn trial_freezes_share_marker_and_page_but_guard_catches_session_changes() -> Result<()> {
     for mode in ["session-marker", "share-page", "share-marker"] {
@@ -596,18 +770,18 @@ fn trial_freezes_share_marker_and_page_but_guard_catches_session_changes() -> Re
                 status.trim() == "0",
                 "a share {mode} change failed the call: {said}"
             );
-            let a = std::fs::read(trial.root.join("observed-trial-A"))?;
-            let initial: serde_json::Value = serde_json::from_slice(&a)?;
+            let first = std::fs::read(trial.root.join("observed-trial-subset-B"))?;
+            let initial: serde_json::Value = serde_json::from_slice(&first)?;
             ensure!(
                 initial.pointer("/marker/window") == Some(&json!("20261127T010000Z-0000"))
                     && initial.pointer("/page/last/pointer")
                         == Some(&json!("echo:C0EXAMPLE01/old")),
                 "the trial did not capture the original marker and page: {initial}"
             );
-            for run in ["B", "C"] {
+            for run in ["subset-C", "B", "C", "Cprime"] {
                 ensure!(
-                    std::fs::read(trial.root.join(format!("observed-trial-{run}")))? == a,
-                    "run {run} did not read the marker and page frozen for run A: {said}"
+                    std::fs::read(trial.root.join(format!("observed-trial-{run}")))? == first,
+                    "run {run} did not read the marker and page frozen for run subset-B: {said}"
                 );
             }
         }
@@ -616,10 +790,10 @@ fn trial_freezes_share_marker_and_page_but_guard_catches_session_changes() -> Re
 }
 
 /// A thread with no message the eligibility rule keeps is replayed by no run: the ingest never
-/// sees it, so it would cost a worker session in each run and count in run A's cost per thread
-/// and run B's throughput for nothing. The trial names it once, `thread-trial: thread <key> has
-/// no eligible messages; not replayed`, and still replays every other thread, of the record that
-/// cites it too.
+/// sees it, so it would cost a call in each run and count in run B's cost per thread and
+/// throughput for nothing. The trial names it once, `thread-trial: thread <key> has no eligible
+/// messages; not replayed`, and still replays every other thread, of the record that cites it
+/// too.
 #[test]
 fn thread_trial_replays_no_thread_without_an_eligible_message() -> Result<()> {
     let trial = Trial::new()?;
@@ -630,7 +804,7 @@ fn thread_trial_replays_no_thread_without_an_eligible_message() -> Result<()> {
     ensure!(out.status.success(), "the trial failed: {stdout}{stderr}");
     let replayed = std::fs::read_to_string(trial.root.join("replayed"))?;
     // The control: the replays ran, and gave the threads that have eligible messages.
-    for run in ["trial-A", "trial-B", "trial-C"] {
+    for run in ["trial-B", "trial-C", "trial-Cprime"] {
         ensure!(
             replayed.contains(&format!("{run} echo:C0EXAMPLE01\n")),
             "{run} did not replay echo:C0EXAMPLE01: {replayed}"
@@ -638,7 +812,7 @@ fn thread_trial_replays_no_thread_without_an_eligible_message() -> Result<()> {
     }
     ensure!(
         !replayed.contains(COMMIT),
-        "a thread with no eligible message reached a worker session:\n{replayed}"
+        "a thread with no eligible message reached a replay:\n{replayed}"
     );
     let line = format!("thread-trial: thread {COMMIT} has no eligible messages; not replayed\n");
     ensure!(
@@ -738,18 +912,13 @@ fn thread_trial_keeps_one_store_of_the_whole_share_at_a_time() -> Result<()> {
     Ok(())
 }
 
+/// A settling commit, which has no eligible message and so no unit of its own, reaches the
+/// record that cites it through the unit of the record's echo thread, which holds the record and
+/// the commit as an excerpt the record cites, as the real server builds the unit.
 #[test]
 fn trial_reports_a_stored_ineligible_commit_through_a_citing_record() -> Result<()> {
     let trial = Trial::new()?;
     trial.cite_a_commit()?;
-    std::fs::write(
-        trial.root.join("base/decisions/commit.md"),
-        format!("---\ntype: question\nstatus: open\nsource: {COMMIT}\n---\n# Record\n\nAlso echo:C0EXAMPLE01/old\n"),
-    )?;
-    git(
-        &trial.root.join("base"),
-        &["commit", "-qam", "cite an eligible message too"],
-    )?;
     let map = format!("decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE01/reply\ndecisions/body.md\techo:C0EXAMPLE01/reply\ndecisions/commit.md\t{COMMIT}\n");
     let out = trial.run_with_settling(Some(&map))?;
     ensure!(
@@ -761,13 +930,15 @@ fn trial_reports_a_stored_ineligible_commit_through_a_citing_record() -> Result<
     assert!(
         rows.lines().any(|line| line
             == format!(
-            "decisions/commit.md\t{COMMIT}\ty\t20261126T000000Z-0000\t{COMMIT}\tn\tn\tcited\tcited"
+            "decisions/commit.md\t{COMMIT}\ty\t20261126T000000Z-0000\t{COMMIT}\tn\tn\tcited\tcited\t-\techo:C0EXAMPLE01"
         )),
         "{rows}"
     );
     Ok(())
 }
 
+/// The same commit does not reach a record that does not cite it, though the echo thread's unit
+/// holds the record and the commit as another record's excerpt: the trial stops before any run.
 #[test]
 fn trial_refuses_a_stored_ineligible_commit_not_cited_by_the_record() -> Result<()> {
     let trial = Trial::new()?;
@@ -781,7 +952,7 @@ fn trial_refuses_a_stored_ineligible_commit_not_cited_by_the_record() -> Result<
         Some(1),
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    assert!(stdout.contains(&format!("decisions/example.md\t{COMMIT}\ty\t20261126T000000Z-0000\t{COMMIT}\tn\tn\t-\tnone:ineligible")), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(stderr.contains(&format!("C3 record decisions/example.md has no settling message a worker reads ({COMMIT} ineligible)")), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains(&format!("decisions/example.md\t{COMMIT}\ty\t20261126T000000Z-0000\t{COMMIT}\tn\tn\tnone:ineligible\tnone\t-\t-")), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stderr.contains(&format!("C3 record decisions/example.md has no settling message its extraction reads ({COMMIT} ineligible)")), "stdout:\n{stdout}\nstderr:\n{stderr}");
     Ok(())
 }

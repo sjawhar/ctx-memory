@@ -530,74 +530,6 @@ fn the_job_log_names_each_part(run: &ScriptedRun, pointer: &str, answers: &Answe
     Ok(())
 }
 
-/// The rows `runner/lib/reads.jq`, the trial's reads program, gives for omp's events `stdout`.
-fn trial_rows(stdout: &str) -> Result<Vec<Value>> {
-    let mut child = Command::new("jq")
-        .args(["-nRc", "-L"])
-        .arg(repo().join("runner/lib"))
-        .args([
-            "--arg",
-            "session",
-            "trial-B.r1w1",
-            "include \"reads\"; reads($session; {})",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .as_mut()
-        .context("jq's standard input")?
-        .write_all(stdout.as_bytes())?;
-    let output = child.wait_with_output()?;
-    ensure!(
-        output.status.success(),
-        "reads.jq failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)?
-        .lines()
-        .map(|line| Ok(serde_json::from_str(line)?))
-        .collect()
-}
-
-/// The trial's reads program credits the message on the call that completes each answer read in
-/// parts, and on the whole answer, and on no other call.
-fn the_trial_reads_the_message_once_each_answer_is_complete(
-    run: &ScriptedRun,
-    pointer: &str,
-) -> Result<()> {
-    let rows: Vec<(Value, Value)> = trial_rows(&run.end.stdout)?
-        .iter()
-        .map(|row| {
-            (
-                field_at(row, "/result").clone(),
-                field_at(row, "/pointers").clone(),
-            )
-        })
-        .collect();
-    let (none, read) = (json!([]), json!([pointer]));
-    let row = |result: &str, pointers: &Value| (json!(result), pointers.clone());
-    assert_eq!(
-        rows,
-        [
-            row("part", &none),
-            row("part", &none),
-            row("ok", &read),
-            row("part", &none),
-            row("error", &none),
-            row("ok", &read),
-            row("error", &none),
-            row("ok", &read),
-            row("error", &none),
-            row("too-long", &none),
-            row("too-long", &none),
-        ]
-    );
-    Ok(())
-}
-
 /// The runner passes both windows that list the message on this session's own events, whose
 /// result line gives it a disposition in each. Control: with a third window that lists it too,
 /// which the events give no disposition, the runner passes the first two and that one waits. The
@@ -650,8 +582,8 @@ fn the_runner_passes_each_window_that_lists_it(run: &ScriptedRun, pointer: &str)
 /// the limit to two pointers, or to a thread, is still refused. The session then gives the message
 /// a disposition in both windows that list it, and the runner, reading this session's own events,
 /// moves the marker past both; a third window listing it, which the events give no disposition,
-/// waits (its control). The job log names each part with its answer's sha256, and the trial's
-/// reads program credits the message on the call that completes each answer. No model is called.
+/// waits (its control). The job log names each part with its answer's sha256. No model is
+/// called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_live_session_reads_a_long_message_in_parts_and_passes_its_window() -> Result<()> {
@@ -664,7 +596,6 @@ fn a_live_session_reads_a_long_message_in_parts_and_passes_its_window() -> Resul
     the_tool_refuses_parts_it_does_not_keep(&run, &answers)?;
     ctx_ran_once_for_each_answer(&run, &pointer)?;
     the_job_log_names_each_part(&run, &pointer, &answers)?;
-    the_trial_reads_the_message_once_each_answer_is_complete(&run, &pointer)?;
     the_runner_passes_each_window_that_lists_it(&run, &pointer)
 }
 
