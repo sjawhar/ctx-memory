@@ -74,7 +74,8 @@ const KEY_REST: usize = 2000;
 
 /// Whether `key` has the runner's thread-key shape (`runner/lib/contract.jq`, `thread_key`): a
 /// scheme of a lowercase letter, then lowercase letters, digits, `+`, `.` or `-`; `:`; then 1 to
-/// [`KEY_REST`] characters, none of them white space or a control character.
+/// [`KEY_REST`] characters, none of them white space or a control character. The cases
+/// `tests/support/thread_keys.rs` lists hold it and `thread_key` to the same answers.
 fn thread_key_shaped(key: &str) -> bool {
     let Some((scheme, rest)) = key.split_once(':') else {
         return false;

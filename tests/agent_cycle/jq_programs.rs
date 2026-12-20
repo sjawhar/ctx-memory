@@ -16,6 +16,9 @@ use serde_json::{json, Value};
 use super::fixtures::{remove_scratch, repo, runner_lib, scratch, script_function};
 use crate::threads::harness::{test_runner_lib, W1};
 
+#[path = "../support/thread_keys.rs"]
+mod thread_keys;
+
 /// One `jq` command of the runner's shell code: where it is, its flags, the variables it binds
 /// (`--arg`, `--argjson`, `--slurpfile`, `--rawfile`, each with its name), whether it names a
 /// library directory (`-L`), and its program as the shell would hand it to jq.
@@ -671,10 +674,11 @@ fn extract_end(thread: &str, covered: &Value) -> String {
 }
 
 /// The coverage program takes a thread's window only from the `covered_through` of the thread's
-/// one `extract_end` line, and only a string with the shape of a window id: a written thread's
-/// and a released thread's skip give their window; null, no `extract_end` line, a field left out,
-/// another thread's line, two lines of the thread, and a value that is no window (a path such as
-/// `../x`, a string `contract.jq`'s looser `window_id` takes, a number, an object) give none. A
+/// one `extract_end` line, and only a string with the shape of a window id as the server mints
+/// one (`contract.jq`'s `minted_window_id`): a written thread's and a released thread's skip give
+/// their window; null, no `extract_end` line, a field left out, another thread's line, two lines
+/// of the thread, and a value that is no window (a path such as `../x`, a string `contract.jq`'s
+/// looser `window_id` takes, a window followed by a newline, a number, an object) give none. A
 /// `message_end` line gives none, even one that names a window. A held thread's refused pointer
 /// gives none, whether it ends the way a summary line names a window or is itself a `message_end`
 /// or an `extract_end` line naming one, printed on a line of its own. A key holding quotes, a
@@ -821,6 +825,12 @@ fn the_coverage_program_takes_only_the_extract_end_line_of_its_thread() -> Resul
             "",
         ),
         (
+            "a window followed by a newline",
+            key,
+            vec![extract_end(key, &json!(format!("{W1}\n")))],
+            "",
+        ),
+        (
             "a number",
             key,
             vec![extract_end(key, &json!(20_261_030))],
@@ -891,48 +901,18 @@ fn the_coverage_program_takes_only_the_extract_end_line_of_its_thread() -> Resul
     Ok(())
 }
 
-/// `contract.jq`'s `thread_key`, as the runner library under test holds it, takes the keys
-/// `ctx extract` takes (`thread_key_shaped` in `src/extract.rs`): a scheme of a lowercase letter,
-/// then lowercase letters, digits, `+`, `.` or `-`; `:`; then 1 to 2,000 characters, none of them
-/// white space or a control character. So it refuses a control character (ESC, DEL, the C1
-/// control U+009B), Unicode white space, and a trailing newline, which jq's `$` would let
-/// through; it takes 2,000 characters after the `:` but not 2,001, and takes a format character
-/// such as U+200B, which is neither white space nor a control character.
-#[test]
-fn the_thread_key_shape_is_the_one_ctx_extract_takes() -> Result<()> {
-    let longest = "a".repeat(2000);
-    let cases = [
-        ("echo:A".to_owned(), true),
-        (format!("slack:{longest}"), true),
-        ("git+ssh.v2-x:example.com/widgets#9".to_owned(), true),
-        ("echo:a:b".to_owned(), true),
-        ("echo:\u{c4}".to_owned(), true),
-        ("echo:B\u{200b}".to_owned(), true),
-        ("echo:B\u{1b}[2J".to_owned(), false),
-        ("echo:B\n".to_owned(), false),
-        ("echo:\nB".to_owned(), false),
-        ("echo:B\u{7f}".to_owned(), false),
-        ("echo:B\u{9b}".to_owned(), false),
-        ("echo:B\t".to_owned(), false),
-        ("echo:B\u{a0}".to_owned(), false),
-        ("echo:B\u{2028}".to_owned(), false),
-        ("echo:B\u{3000}".to_owned(), false),
-        (format!("slack:a{longest}"), false),
-        ("echo:two words".to_owned(), false),
-        ("Echo:A".to_owned(), false),
-        ("1echo:A".to_owned(), false),
-        ("echoA".to_owned(), false),
-        ("echo:".to_owned(), false),
-        (String::new(), false),
-    ];
-    let keys: Vec<&str> = cases.iter().map(|(key, _)| key.as_str()).collect();
+/// What definition `definition` of `contract.jq`, as the runner library under test holds it,
+/// answers for each of `values`, in order, under the jq this suite runs.
+fn contract_answers(definition: &str, values: &[Value]) -> Result<Vec<bool>> {
     let out = Command::new("jq")
         .arg("-nc")
         .arg("-L")
         .arg(test_runner_lib())
-        .args(["--argjson", "keys"])
-        .arg(serde_json::to_string(&keys)?)
-        .arg(r#"include "contract"; $keys | map(thread_key)"#)
+        .args(["--argjson", "values"])
+        .arg(serde_json::to_string(values)?)
+        .arg(format!(
+            r#"include "contract"; $values | map({definition})"#
+        ))
         .output()
         .context("running jq")?;
     ensure!(
@@ -940,8 +920,22 @@ fn the_thread_key_shape_is_the_one_ctx_extract_takes() -> Result<()> {
         "jq failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let taken: Vec<bool> = serde_json::from_slice(&out.stdout)?;
-    ensure!(taken.len() == cases.len(), "jq answered {taken:?}");
+    let answers: Vec<bool> = serde_json::from_slice(&out.stdout)?;
+    ensure!(answers.len() == values.len(), "jq answered {answers:?}");
+    Ok(answers)
+}
+
+/// `contract.jq`'s `thread_key`, as the runner library under test holds it, answers each case of
+/// the one thread-key table ([`thread_keys::thread_key_cases`]) as the table says, under the jq
+/// this suite runs; the extract tests hold `ctx extract` (`thread_key_shaped` in
+/// `src/extract.rs`) to the same answers. So it refuses every white space and control character,
+/// and a trailing newline, which jq's `$` would let through; it takes 2,000 characters after the
+/// `:` but not 2,001, and takes a format character such as U+200B, which is neither.
+#[test]
+fn the_thread_key_shape_is_the_one_ctx_extract_takes() -> Result<()> {
+    let cases = thread_keys::thread_key_cases();
+    let keys: Vec<Value> = cases.iter().map(|(key, _)| json!(key)).collect();
+    let taken = contract_answers("thread_key", &keys)?;
     let wrong: Vec<String> = cases
         .iter()
         .zip(&taken)
@@ -957,6 +951,43 @@ fn the_thread_key_shape_is_the_one_ctx_extract_takes() -> Result<()> {
     ensure!(
         wrong.is_empty(),
         "under {}, thread_key:\n{}",
+        jq_version()?,
+        wrong.join("\n")
+    );
+    Ok(())
+}
+
+/// `contract.jq`'s `minted_window_id`, as the runner library under test holds it, takes a window
+/// id as the server mints one and nothing else. Of the values the coverage test gives an
+/// `extract_end` line (`the_coverage_program_takes_only_the_extract_end_line_of_its_thread`), it
+/// takes the windows and refuses a path, a string the looser `window_id` takes, a string that
+/// holds a window, a number, an object and null; and it refuses a window followed by a newline,
+/// which a pattern anchored with `^` and `$` takes, since jq's `$` also matches before a trailing
+/// newline.
+#[test]
+fn the_minted_window_id_shape_takes_a_window_id_and_nothing_else() -> Result<()> {
+    let cases = [
+        (json!(W1), true),
+        (json!("99991231T235959Z-ffff"), true),
+        (json!("../x"), false),
+        (json!("zzzz"), false),
+        (json!(format!("{W1} extractor")), false),
+        (json!(format!("{W1}\n")), false),
+        (json!(20_261_030), false),
+        (json!({"window": W1}), false),
+        (Value::Null, false),
+    ];
+    let values: Vec<Value> = cases.iter().map(|(value, _)| value.clone()).collect();
+    let taken = contract_answers("minted_window_id", &values)?;
+    let wrong: Vec<String> = cases
+        .iter()
+        .zip(&taken)
+        .filter(|((_, want), got)| want != *got)
+        .map(|((value, want), _)| format!("{value}: want {want}"))
+        .collect();
+    ensure!(
+        wrong.is_empty(),
+        "under {}, minted_window_id:\n{}",
         jq_version()?,
         wrong.join("\n")
     );

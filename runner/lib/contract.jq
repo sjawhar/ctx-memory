@@ -1,12 +1,12 @@
 # The disposition vocabulary of the runner, defined once and included by every program that reads
-# or writes it: what identifies a note, the shapes of a record path, of a window id and of a
-# thread key, the reasons a session may give for a message no record holds, how a ledger line
-# spells the reason of a released thread or of a declined handoff, and the names a run gives its
-# sessions, which the ledger, the thread state, the session results, the job log and the prompts
-# carry. The strings here are the ones on disk, in the disposition ledger and the thread state, so
-# a change here changes what the ledger holds and what counts as a complete line in it: what the
-# runner keeps of a session's result line is never what it then ignores in the ledger as
-# incomplete.
+# or writes it: what identifies a note, the shapes of a record path, of a window id, of a window
+# id as the server mints one and of a thread key, the reasons a session may give for a message no
+# record holds, how a ledger line spells the reason of a released thread or of a declined
+# handoff, and the names a run gives its sessions, which the ledger, the thread state, the session
+# results, the job log and the prompts carry. The strings here are the ones on disk, in the
+# disposition ledger and the thread state, so a change here changes what the ledger holds and
+# what counts as a complete line in it: what the runner keeps of a session's result line is never
+# what it then ignores in the ledger as incomplete.
 
 # Whether the input is the name of a session of execution $execution, in any task attempt of it:
 # the execution's name, then `.a<N>` for a later attempt N from 1 to 99 (run-cycle.sh's run_name),
@@ -60,10 +60,17 @@ def unwrapped_lines($nonce):
 # The shape of a window id, which names the window's ledger file `<window id>.jsonl`.
 def window_id: type == "string" and test("^[0-9A-Za-z-]{1,64}$");
 
+# The shape of a window id as the server mints one: a `%Y%m%dT%H%M%SZ` timestamp, `-` and four
+# hexadecimal digits. Thread mode takes a thread's coverage from `ctx extract` only in this shape.
+# `\A` and `\z` anchor it to the whole string: jq's `$` also matches before a trailing newline.
+def minted_window_id: type == "string" and test("\\A[0-9]{8}T[0-9]{6}Z-[0-9A-Fa-f]{4}\\z");
+
 # The shape of a thread key that thread mode passes to `ctx extract`, one argument a key, and the
 # one `ctx extract` takes: a scheme of a lowercase letter, then lowercase letters, digits, `+`,
 # `.` or `-`; `:`; then 1 to 2,000 characters, none of them white space or a control character.
 # `\A` and `\z` anchor it to the whole string: jq's `$` also matches before a trailing newline.
+# The cases `tests/support/thread_keys.rs` lists hold it and `ctx extract`'s key check to the same
+# answers.
 def thread_key: type == "string" and test("\\A[a-z][a-z0-9+.-]*:[^[:space:]\\p{Cc}]{1,2000}\\z");
 
 # What identifies a note of the earlier thread mode: its origin thread, the record it changes,
