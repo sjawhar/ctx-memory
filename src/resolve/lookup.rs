@@ -293,10 +293,12 @@ fn resolve_local(
     reach: Reach,
     mode: ResolutionMode,
 ) -> Result<Local> {
+    // A message a reply read left out was said on standard error as it was left out.
     let LocalRecords {
         mut records,
         omitted,
         dropped,
+        unreadable: _,
     } = local_records(store, schemes, eligibility, pointer, reach)?;
     if records.is_empty() {
         return Ok(Local {
@@ -342,10 +344,16 @@ pub(super) struct LocalRecords {
     pub(super) omitted: Option<NonZeroUsize>,
     /// The stored messages of a thread the eligibility rule drops, when it keeps none of them.
     pub(super) dropped: Option<NonZeroUsize>,
+    /// The noted messages of the thread a reply read ([`Reach::Replies`]) left out, as none of
+    /// their windows could give them, each as `<pointer>: <why>`.
+    pub(super) unreadable: Vec<String>,
 }
 
 /// The stored records `reach` reads of `pointer`. Only a thread read ([`Reach::Thread`]) is
-/// judged by the eligibility rule.
+/// judged by the eligibility rule. A reply read ([`Reach::Replies`]), which a quote check makes
+/// of the thread around the message it cites, leaves out a noted message of that thread other
+/// than `pointer` that cannot be read, said on standard error and in
+/// [`LocalRecords::unreadable`], so the messages it can read are still searched.
 pub(super) fn local_records(
     store: &Store,
     schemes: &Schemes,
@@ -355,8 +363,9 @@ pub(super) fn local_records(
 ) -> Result<LocalRecords> {
     if let Reach::Thread { newest } = reach {
         let key = crate::thread::key_in_configured(store, schemes, &pointer.to_string())?;
-        let mut records = store.thread_records(&key)?;
-        let stored = records.len();
+        let thread = store.thread_messages(&key)?;
+        let stored = thread.held.len() + thread.dropped;
+        let mut records: Vec<_> = thread.held.into_iter().map(|(_, record)| record).collect();
         records.retain(|record| eligibility.admits(record));
         let dropped = NonZeroUsize::new(stored).filter(|_| records.is_empty());
         let omitted =
@@ -368,6 +377,7 @@ pub(super) fn local_records(
             records,
             omitted,
             dropped,
+            unreadable: Vec::new(),
         });
     }
     let is_gmail_thread = pointer.scheme == "gmail" && pointer.locator.starts_with("thread/");
@@ -376,11 +386,25 @@ pub(super) fn local_records(
             records: record.into_iter().collect(),
             omitted: None,
             dropped: None,
+            unreadable: Vec::new(),
         });
     }
-    let mut records = store.thread(pointer)?;
     let pointer_text = pointer.to_string();
-    let nested_thread = records
+    // Only the quote check's reply read leaves an unreadable message out; a resolve that names
+    // a Gmail thread answers with all of it or fails, as any read that names a message does.
+    let read_thread = |thread: &Pointer| -> Result<crate::store::ThreadRead> {
+        if matches!(reach, Reach::Replies) {
+            store.thread_readable(thread, &pointer_text)
+        } else {
+            Ok(crate::store::ThreadRead {
+                records: store.thread(thread)?,
+                unreadable: Vec::new(),
+            })
+        }
+    };
+    let mut read = read_thread(pointer)?;
+    let nested_thread = read
+        .records
         .iter()
         .find(|record| record.pointer == pointer_text)
         .and_then(|record| record.thread.as_deref())
@@ -389,12 +413,13 @@ pub(super) fn local_records(
         let thread_pointer = schemes.parse(&nested_thread).ok_or_else(|| {
             anyhow!("stored thread pointer {nested_thread} is invalid for its configured scheme")
         })?;
-        records = store.thread(&thread_pointer)?;
+        read = read_thread(&thread_pointer)?;
     }
     Ok(LocalRecords {
-        records,
+        records: read.records,
         omitted: None,
         dropped: None,
+        unreadable: read.unreadable,
     })
 }
 

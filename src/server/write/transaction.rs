@@ -12,6 +12,7 @@ use crate::context::Context;
 use crate::git::{Access, Author, Push, Repo};
 use crate::protocol::{names_a_record_state, sha256_hex, Committed, Finding, RecordChange, ABSENT};
 use crate::redact::one_line;
+use crate::store::{Keep, Store};
 use crate::sweep;
 use crate::tree::record_path;
 
@@ -563,7 +564,13 @@ fn attempt(
     let warned_ingest_notes = warn_ingest_notes(&candidate);
     protect_ingest_notes(&candidate, edits)?;
 
-    let checked = check(&candidate, edits, base_of(base.as_deref()), &added)?;
+    let checked = check(
+        &candidate,
+        edits,
+        base_of(base.as_deref()),
+        &added,
+        &Keep::citing(&candidate, tree)?,
+    )?;
     if !checked.findings.is_empty() {
         repo.reset_to(before)?;
         if !base_unreadable {
@@ -661,7 +668,13 @@ fn attempt(
             warn_ingest_notes(&candidate);
         }
         protect_ingest_notes(&candidate, edits)?;
-        let checked = check(&candidate, edits, base_of(on_upstream.as_deref()), &added)?;
+        let checked = check(
+            &candidate,
+            edits,
+            base_of(on_upstream.as_deref()),
+            &added,
+            &Keep::citing(&candidate, tree)?,
+        )?;
         if !checked.findings.is_empty() {
             // The rebase put this write on a tree it no longer fits. Leave `main` as the
             // remote has it and tell the caller what broke.
@@ -688,10 +701,27 @@ fn attempt(
     // a disk load while the ignore rules outside that commit remain unchanged.
     remember_structure(&shared.findings_cache, &commit, candidate_structure);
     tree.replace(candidate);
+    hold_cited_whole(shared, tree);
     Ok(Applied::Committed(Committed {
         commit,
         changes: record_content_changes(edits, &diff),
     }))
+}
+
+/// Holds whole in this copy's index every message the tree now published cites, as the
+/// write's records can cite a message the index notes; done while the write still holds the
+/// tree, so the next request finds the citations held. The write is published either way, so
+/// a failure is said on standard error and the next command's load tries again.
+fn hold_cited_whole(shared: &Shared, tree: &Context) {
+    let held = (|| -> Result<()> {
+        Store::load(tree.data()?, tree.state()?, &Keep::of(tree)?).map(drop)
+    })();
+    if let Err(error) = held {
+        eprintln!(
+            "holding the published citations whole: {}",
+            one_line(&shared.hide_paths(&format!("{error:#}")))
+        );
+    }
 }
 
 /// The base [`check`] compares a write with: the structural findings of the tree it starts

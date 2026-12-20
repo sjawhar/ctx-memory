@@ -23,7 +23,7 @@ use crate::pointer::Schemes;
 use crate::record::{flatten, Byline, Record};
 use crate::source::slack::Mentions;
 use crate::source::{self, MAX_POINTER_BYTES};
-use crate::store::Store;
+use crate::store::{Keep, Store};
 use crate::tree::{Doc, Tree};
 use crate::windows::{self, SourcedRecord, Window, WindowId};
 
@@ -551,7 +551,7 @@ pub fn answer_store(
     threads: bool,
 ) -> Result<Option<Store>> {
     if marks.is_some_and(Eligibility::tells_authors) || threads {
-        Store::load(context.data()?, context.state()?).map(Some)
+        Store::load(context.data()?, context.state()?, &Keep::of(context)?).map(Some)
     } else {
         Ok(None)
     }

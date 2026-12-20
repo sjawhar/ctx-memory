@@ -12,27 +12,37 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use fs2::FileExt as _;
 use rusqlite::backup::{Backup, StepResult};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::atomic::write_replace;
 use crate::config::{DataDir, StateDir};
+use crate::eligibility::Eligibility;
 use crate::pointer::Pointer;
 use crate::record::Record;
-use crate::windows::{self, Window, WindowId};
+use crate::windows::{self, Window};
+
+mod cited;
+mod dropped;
+mod keep;
+mod write;
+
+#[cfg(test)]
+pub(crate) use dropped::note_probe;
+use dropped::RuleName;
+pub use dropped::{ThreadHeld, ThreadMessages, ThreadRead};
+pub use keep::Keep;
+use write::left_unread;
 
 /// The schema this build reads. A store written by another one is rebuilt from the files.
 /// Schema 6 is schema 5 with each record's thread key (`thread_key` and its index).
 /// Schema 7 keeps schema 6's tables and recomputes every thread key, so a configured GitHub
 /// scheme's records group under their item.
-/// Schema 8 is schema 7 with the window that last delivered each version as a new message
-/// (`window`), which a thread's unit and its ledger entry name ([`crate::unit`],
-/// [`crate::ledger`]), and an index by source and time for the Calendar events join 3 reads.
-const SCHEMA_VERSION: u32 = 8;
+/// Schema 9 combines schema 8's delivery windows with notes of records not held whole.
+const SCHEMA_VERSION: u32 = 11;
 
-/// The condition that keeps, of each pointer, only the newest version a fetch saw: a query
-/// names its table `newest`.
+/// Select the newest version of each pointer in `record`.
 macro_rules! newest_version {
     () => {
         "rowid = (
@@ -67,11 +77,21 @@ const REPLAY_READERS: usize = 4;
 /// stores it, so this bounds what the replay holds however many windows the share has.
 const REPLAY_AHEAD: usize = 8;
 
+/// How long a writer waits for another connection's write lock before it fails: SQLite's own
+/// default, five seconds. It is short on purpose. In `ctx serve` a command that loads the index
+/// holds the server's tree lock while it waits, and every other request waits behind that lock;
+/// failing after five seconds gives the tree lock back, where a longer wait would hold up every
+/// request for as long as another writer kept the index locked.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How many bytes of `records.jsonl` a rebuild holds read at one time, the one it stores
-/// included: 64 MiB, whichever of this and [`REPLAY_AHEAD`] comes first. A backfill writes
-/// windows far larger than a regular fetch's. A window larger than this is read alone. Beside
-/// these bytes the replay holds the one window it stores parsed, which takes several times its
-/// file's bytes.
+/// included: 64 MiB, whichever of this and [`REPLAY_AHEAD`] comes first. A window larger
+/// than this is read alone. The replay also holds one parsed window.
+///
+/// A replay that holds whole a message it had noted reads that message's line out of an older
+/// window, and holds that line ([`windows::MAX_LINE_BYTES`]). [`replay_ahead_bytes`] keeps room
+/// for it inside this limit rather than charging it to each window, so the windows read ahead
+/// still overlap.
 const REPLAY_AHEAD_BYTES: u64 = 64 << 20;
 
 #[cfg(test)]
@@ -82,13 +102,25 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// The byte limit of a rebuild's read-ahead: [`REPLAY_AHEAD_BYTES`], or a test's own.
+/// The byte limit of a rebuild's read-ahead for the windows it reads: the limit
+/// ([`REPLAY_AHEAD_BYTES`], or a test's own) less the room [`windows::MAX_LINE_BYTES`] needs for
+/// the one older line a promotion reads, so the windows and that line together stay inside the
+/// limit. A limit too small to hold both leaves the windows half of it. A line longer than
+/// [`windows::MAX_LINE_BYTES`] is read alone, into a buffer of its own size, and takes the
+/// replay over the limit by the length it adds, as a window larger than the limit already does.
 fn replay_ahead_bytes() -> u64 {
     #[cfg(test)]
     if let Some(bytes) = REPLAY_AHEAD_BYTES_IN_TEST.with(std::cell::Cell::get) {
-        return bytes;
+        return bytes.saturating_sub(promotion_line_bytes(bytes));
     }
-    REPLAY_AHEAD_BYTES
+    REPLAY_AHEAD_BYTES.saturating_sub(promotion_line_bytes(REPLAY_AHEAD_BYTES))
+}
+
+/// The room a `limit` keeps for the one older line a promotion reads whole: the longest line the
+/// scan buffers, or half the limit when the limit is smaller than twice that.
+fn promotion_line_bytes(limit: u64) -> u64 {
+    let line = u64::try_from(windows::MAX_LINE_BYTES).unwrap_or(u64::MAX);
+    line.min(limit / 2)
 }
 
 /// A complete window of the share, with what a rebuild's first pass reads of it.
@@ -319,7 +351,16 @@ pub struct Store {
     conn: Connection,
     sources: PathBuf,
     resolved: PathBuf,
+    /// The data directory's windows, which hold the bodies of the messages the index notes
+    /// without one.
+    windows: PathBuf,
     rebuilt: Option<Rebuilt>,
+    /// The name of the reader's eligibility rule: a thread's notes another rule made are read
+    /// back for this one to judge ([`Store::thread_messages`]).
+    rule: RuleName,
+    /// The messages this load has already said stay noted, so each is said once however many
+    /// steps of the load meet it ([`Store::say_kept_noted`]).
+    said: Mutex<BTreeSet<String>>,
 }
 
 /// What a rebuild did.
@@ -356,7 +397,13 @@ struct Resolved {
 
 impl Store {
     /// Opens the tree's index, rebuilding it from the files when it is missing or stale, and
-    /// reads into it every completed window it has not read yet.
+    /// reads into it every completed window it has not read yet. What it holds whole of each
+    /// window `keep` decides; it notes the rest, which a read reads from its window ([`Keep`]).
+    /// Then it retries each message a window should have held whole but could not
+    /// ([`Store::retry_stuck`]), and holds whole each message `keep` cites that the index still
+    /// notes, as a record written after the index was built can cite one ([`Store::hold_cited`]).
+    /// Those two are bookkeeping: when another process keeps the write lock past SQLite's five
+    /// seconds, each is said on standard error and left for the next load, and the load goes on.
     ///
     /// The fetch writes windows and never a machine's store, so that read is what keeps a store
     /// built before the newest windows answering from them. Each read window is recorded by
@@ -367,33 +414,58 @@ impl Store {
     /// caller. A caller that waited opens what the rebuild published rather than replaying
     /// the share again.
     ///
+    /// A store some of whose messages another eligibility rule than `keep`'s noted, as after an
+    /// edit of the rule, or another release of ctx noted, is not rebuilt for it: a rebuild would
+    /// hold the caller for as long as replaying the share takes. Its thread reads give `keep`'s
+    /// rule every message of a thread that other rule or release noted to judge instead
+    /// ([`Store::thread_messages`]).
+    ///
     /// # Errors
     ///
     /// Returns an error when the store cannot be opened, replayed, or replaced, or a window
     /// cannot be read into it.
-    pub fn load(data: &DataDir, state: &StateDir) -> Result<Self> {
-        let store = if usable(&state.store())? {
-            Self::open(&state.store(), &data.sources(), &state.resolved())?
+    pub fn load(data: &DataDir, state: &StateDir, keep: &Keep<'_>) -> Result<Self> {
+        let mut store = if usable(&state.store())? {
+            Self::open(&state.store(), data, &state.resolved())?
         } else {
             let building = REBUILDING
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let store = if usable(&state.store())? {
-                Self::open(&state.store(), &data.sources(), &state.resolved())
+                Self::open(&state.store(), data, &state.resolved())
             } else {
-                Self::rebuild(data, state)
+                Self::rebuild(data, state, keep)
             };
             drop(building);
             store?
         };
-        store.read_share(data)?;
+        store.rule = RuleName::of(keep.rule_fingerprint());
+        store.read_share(data, keep)?;
+        // Both write on a load that otherwise only reads, and in `ctx serve` the command holds
+        // the tree while they run. So they do not wait for another process's write lock at all:
+        // each tries once, and what it leaves is bookkeeping the next load does again.
+        store.without_waiting("retrying the stuck messages", Self::retry_stuck)?;
+        store.without_waiting("holding the cited messages whole", |store| {
+            store.hold_cited(keep)
+        })?;
         Ok(store)
+    }
+
+    /// Whether [`Store::load`] would rebuild the index in `state` from the share: it is
+    /// missing, or another schema wrote it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index's file cannot be read.
+    pub fn needs_rebuild(state: &StateDir) -> Result<bool> {
+        Ok(!usable(&state.store())?)
     }
 
     /// Opens a store at `path`, creating its parent directory and schema when needed, and
     /// takes the share's verbatim declarations into its cache.
     ///
-    /// `sources` is the file that keeps each source's verbatim declaration beside the windows;
+    /// `data` is the data directory: its `sources.json` keeps each source's verbatim
+    /// declaration, and its windows hold the bodies of the messages the index notes without one.
     /// `resolved` is the local directory holding the records live resolution obtained. An open
     /// store answers with the declarations that file holds now, so a source the fetch job
     /// declared after this machine built its index is not treated as one nothing has declared.
@@ -402,18 +474,21 @@ impl Store {
     /// wants the store at `path` to hold a complete replay builds it elsewhere and links or
     /// copies it in, as [`Store::rebuild`] does.
     /// It does not validate an existing store's version or recompute its keys; use
-    /// [`Store::load`] for a saved cache.
+    /// [`Store::load`] for a saved cache. A store it opens reads as the rule that keeps every
+    /// message would ([`Store::thread_messages`]).
     ///
     /// # Errors
     ///
     /// Returns an error when the parent cannot be created, SQLite cannot open or configure the
     /// database, the schema cannot be created, or the declarations cannot be read or cached.
-    pub fn open(path: &Path, sources: &Path, resolved: &Path) -> Result<Self> {
+    pub fn open(path: &Path, data: &DataDir, resolved: &Path) -> Result<Self> {
         let parent = path
             .parent()
             .ok_or_else(|| anyhow!("{} has no parent directory", path.display()))?;
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .context("setting how long the store waits for another writer")?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .context("enabling SQLite write-ahead logging")?;
         conn.pragma_update(None, "synchronous", "FULL")
@@ -447,15 +522,27 @@ impl Store {
             CREATE TABLE IF NOT EXISTS indexed (
                 window TEXT PRIMARY KEY
             );
-            PRAGMA user_version = {SCHEMA_VERSION};
-            "
+            {}
+            ",
+            dropped::SCHEMA
         ))
         .context("creating record store schema")?;
+        // Written only when it differs, so opening a current store takes no write lock.
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .context("reading the store's schema version")?;
+        if version != SCHEMA_VERSION {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .context("writing the store's schema version")?;
+        }
         let store = Self {
             conn,
-            sources: sources.to_path_buf(),
+            sources: data.sources(),
             resolved: resolved.to_path_buf(),
+            windows: data.windows(),
             rebuilt: None,
+            rule: RuleName::of(Eligibility::off().fingerprint()),
+            said: Mutex::new(BTreeSet::new()),
         };
         store.take_declarations()?;
         Ok(store)
@@ -491,7 +578,7 @@ impl Store {
     ///
     /// Returns an error when a window or resolved file cannot be read, or the replay cannot be
     /// written, linked or copied into place.
-    pub fn rebuild(data: &DataDir, state: &StateDir) -> Result<Self> {
+    pub fn rebuild(data: &DataDir, state: &StateDir, keep: &Keep<'_>) -> Result<Self> {
         let path = state.store();
         // Declared before `staging`, so the lock is let go only after `Staging` removes its file.
         // `None` when the file system refuses locks: the rebuild goes on without one.
@@ -502,7 +589,7 @@ impl Store {
         // fails leaves nothing behind.
         let mut staging = claim_staging(&path, &NEXT_REBUILD)?;
         let linked = {
-            let store = Self::open(staging.path(), &data.sources(), &state.resolved())?;
+            let store = Self::open(staging.path(), data, &state.resolved())?;
             store.replay_unjournaled()?;
             let order = fetch_order(data)?;
             // `read_resolved` holds every resolved record at one time, and this replay keeps
@@ -520,37 +607,56 @@ impl Store {
             let mut resolved = resolved.into_iter().peekable();
             #[cfg(test)]
             store.note_replay_settings(&path, "replaying")?;
+            // A resolved record of a message whose noted versions cannot all be read is left
+            // out, said on standard error, and replayed by the next rebuild.
+            let replay_resolved = |entry: Resolved| -> Result<()> {
+                let record = std::slice::from_ref(&entry.record);
+                if store.promote_rebuild(record, &[true])?.is_empty() {
+                    store.put_all(&entry.source, record, entry.fetched_at)?;
+                }
+                Ok(())
+            };
             crate::read_ahead::in_order_within(
                 &order,
                 REPLAY_READERS,
                 REPLAY_AHEAD,
                 replay_ahead_bytes(),
                 |fetched| fetched.bytes,
-                |fetched| fetched.window.records_file(),
+                |fetched| Ok(fetched.window.records_file()),
                 |fetched, file| {
                     // Parsed here, one window at a time: a window's records parsed take several
-                    // times its file's bytes, which is what the readers hold of the others.
-                    let by_source = fetched.window.records_grouped_from(&file)?;
-                    drop(file);
+                    // times its file's bytes, which is what the readers hold of the others. A
+                    // window that cannot be read or parsed is left out and left unread, for the
+                    // next load to read; the rest of the share is replayed.
+                    let by_source =
+                        match file.and_then(|file| fetched.window.records_grouped_from(&file)) {
+                            Ok(by_source) => by_source,
+                            Err(error) => {
+                                left_unread(&fetched.window.id, &error);
+                                return Ok(());
+                            }
+                        };
                     // A resolved record of an earlier fetch goes in first, as it would have in
                     // a store that read the fetches one at a time.
                     while let Some(entry) = resolved.next_if(|entry| entry.fetched_at < fetched.at)
                     {
-                        store.put_all(&entry.source, &[entry.record], entry.fetched_at)?;
+                        replay_resolved(entry)?;
                     }
                     for (source, records) in by_source {
-                        store.put_delivered(
+                        store.put_rebuild(
                             &source,
                             &records,
                             fetched.at,
-                            Some(&fetched.window.id),
+                            &fetched.window.id,
+                            keep,
                         )?;
                     }
-                    store.mark_indexed(&fetched.window.id)
+                    store.mark_indexed(&fetched.window.id)?;
+                    Ok(())
                 },
             )?;
             for entry in resolved {
-                store.put_all(&entry.source, &[entry.record], entry.fetched_at)?;
+                replay_resolved(entry)?;
             }
             store.replay_journaled()?;
             #[cfg(test)]
@@ -567,7 +673,7 @@ impl Store {
                 false
             }
         };
-        let mut store = Self::open(&path, &data.sources(), &state.resolved())?;
+        let mut store = Self::open(&path, data, &state.resolved())?;
         store.rebuilt = Some(Rebuilt { linked });
         Ok(store)
     }
@@ -576,150 +682,6 @@ impl Store {
     #[must_use]
     pub fn rebuilt(&self) -> Option<Rebuilt> {
         self.rebuilt
-    }
-
-    /// Inserts the versions of `records` the store does not hold yet, and notes that this fetch
-    /// saw the ones it does.
-    ///
-    /// A pointer keeps every version a fetch saw and `get` answers with the version the newest
-    /// fetch returned, so an edit that is undone resolves to the restored text while the
-    /// intermediate one still verifies a quote taken from it. The count returned is the number
-    /// of versions this call added.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a record has no canonical pointer scheme, cannot be serialized, or
-    /// SQLite cannot write the transaction.
-    pub fn put_all(
-        &self,
-        source: &str,
-        records: &[Record],
-        fetched_at: DateTime<Utc>,
-    ) -> Result<usize> {
-        self.put_delivered(source, records, fetched_at, None)
-    }
-
-    /// [`Store::put_all`] for the records of a window: each version notes `window` as the window
-    /// that last delivered it as a new message, as long as no later fetch has seen it. A window
-    /// that carries a version again only as context for a new message (`context`, such as a
-    /// thread's parent beside a new reply) delivers nothing new of it, so the version keeps the
-    /// window it had; a version seen for the first time takes this window either way. A version
-    /// only a live resolution stored, `window` `None`, keeps the window it had.
-    fn put_delivered(
-        &self,
-        source: &str,
-        records: &[Record],
-        fetched_at: DateTime<Utc>,
-        window: Option<&WindowId>,
-    ) -> Result<usize> {
-        let window = window.map(WindowId::as_str);
-        let transaction = self
-            .conn
-            .unchecked_transaction()
-            .context("starting record store transaction")?;
-        let inserted = {
-            let mut insert = transaction
-                .prepare(
-                    "INSERT OR IGNORE INTO record(
-                         pointer, version, scheme, source, stream, thread, thread_key, ts,
-                         fetched_at, last_seen, window, json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11)",
-                )
-                .context("preparing record insertion")?;
-            let mut touch = transaction
-                .prepare(
-                    "UPDATE record SET last_seen = ?3, window = COALESCE(?4, window)
-                     WHERE pointer = ?1 AND version = ?2 AND last_seen < ?3",
-                )
-                .context("preparing record refresh")?;
-            let mut inserted = 0;
-            for record in records {
-                let scheme = record
-                    .pointer
-                    .split_once(':')
-                    .filter(|(scheme, locator)| !scheme.is_empty() && !locator.is_empty())
-                    .map(|(scheme, _)| scheme)
-                    .ok_or_else(|| anyhow!("record pointer {} is not canonical", record.pointer))?;
-                let json = serde_json::to_string(record)
-                    .with_context(|| format!("serializing record {}", record.pointer))?;
-                let version = version(record)?;
-                let added = insert
-                    .execute(params![
-                        record.pointer,
-                        version,
-                        scheme,
-                        source,
-                        record.stream,
-                        record.thread,
-                        record.thread_key(),
-                        record.ts.to_rfc3339(),
-                        fetched_at.to_rfc3339(),
-                        window,
-                        json,
-                    ])
-                    .with_context(|| format!("storing record {}", record.pointer))?;
-                if added == 0 {
-                    touch
-                        .execute(params![
-                            record.pointer,
-                            version,
-                            fetched_at.to_rfc3339(),
-                            (!record.context).then_some(window).flatten()
-                        ])
-                        .with_context(|| {
-                            format!("recording this fetch of record {}", record.pointer)
-                        })?;
-                }
-                inserted += added;
-            }
-            inserted
-        };
-        transaction
-            .commit()
-            .context("committing record store transaction")?;
-        Ok(inserted)
-    }
-
-    /// Reads into the store every completed window it has not read yet, oldest first.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a window cannot be read or SQLite cannot write.
-    fn read_share(&self, data: &DataDir) -> Result<()> {
-        for window in self.unread(data)? {
-            let (fetched_at, by_source) = window.records_by_source()?;
-            for (source, records) in &by_source {
-                self.put_delivered(source, records, fetched_at, Some(&window.id))?;
-            }
-            self.mark_indexed(&window.id)?;
-        }
-        Ok(())
-    }
-
-    /// The completed windows whose identifiers have not been recorded, oldest first.
-    fn unread(&self, data: &DataDir) -> Result<Vec<Window>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT window FROM indexed")
-            .context("preparing the indexed windows lookup")?;
-        let indexed = statement
-            .query_map([], |row| row.get(0))
-            .context("reading the indexed windows")?
-            .collect::<rusqlite::Result<BTreeSet<String>>>()
-            .context("collecting the indexed windows")?;
-        windows::unindexed(&data.windows(), &indexed)
-    }
-
-    /// Notes `window` as read. Two readers can note the same window without losing either
-    /// reader's progress or skipping another window.
-    fn mark_indexed(&self, window: &WindowId) -> Result<()> {
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO indexed(window) VALUES (?1)",
-                params![window.as_str()],
-            )
-            .with_context(|| format!("noting window {window} as indexed"))?;
-        Ok(())
     }
 
     /// Readies a rebuild's staging connection for the replay: no journal, no sync, and a page
@@ -882,14 +844,17 @@ impl Store {
     /// A source the share declares overrides the cache: the fetch job writes that file, and its
     /// declaration is the authority on whether a source's records are its own words. A source
     /// the share does not name keeps the cache, which is what a live resolve on this machine
-    /// learned and wrote to `resolved/`.
+    /// learned and wrote to `resolved/`. Only a declaration the cache does not hold yet is
+    /// written, so opening a store whose cache is current takes no write lock.
     ///
     /// # Errors
     ///
     /// Returns an error when the declarations cannot be read or SQLite cannot cache them.
     fn take_declarations(&self) -> Result<()> {
         for (source, verbatim) in read_sources(&self.sources)? {
-            self.cache_source_verbatim(&source, verbatim)?;
+            if self.source_verbatim(&source)? != Some(verbatim) {
+                self.cache_source_verbatim(&source, verbatim)?;
+            }
         }
         Ok(())
     }
@@ -910,25 +875,18 @@ impl Store {
             .with_context(|| format!("reading metadata for source {source}"))
     }
 
-    /// Looks up the version of one canonical pointer that the newest fetch returned.
+    /// Looks up the version of one canonical pointer that the newest fetch returned. A message
+    /// the index notes without its body is read from its window, and nothing is written
+    /// ([`Keep`]).
     ///
     /// # Errors
     ///
-    /// Returns an error when SQLite cannot read the record or its stored JSON is invalid.
+    /// Returns an error when SQLite cannot read, the stored JSON is invalid, or the windows
+    /// directory or a window cannot be read.
     pub fn get(&self, pointer: &Pointer) -> Result<Option<Record>> {
-        let pointer = pointer.to_string();
-        let json = self
-            .conn
-            .query_row(
-                "SELECT json FROM record WHERE pointer = ?1
-                 ORDER BY last_seen DESC, rowid DESC
-                 LIMIT 1",
-                [pointer],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .context("reading record from store")?;
-        json.map(|record| decode_record(&record)).transpose()
+        Ok(self
+            .get_sourced(&pointer.to_string())?
+            .map(|(_, record)| record))
     }
 
     /// [`Store::get`] by the pointer's text, with the id of the source that first delivered that
@@ -936,21 +894,66 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error when SQLite cannot read the record or its stored JSON is invalid.
+    /// Returns an error when SQLite cannot read, the stored JSON is invalid, or the windows
+    /// directory or a window cannot be read.
     pub fn get_sourced(&self, pointer: &str) -> Result<Option<(String, Record)>> {
         Ok(self
             .stored(pointer)?
             .map(|stored| (stored.source, stored.record)))
     }
 
+    /// Reads multiple tables against the same SQLite snapshot without a write lock.
+    fn reading<T>(&self, read: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.conn.is_autocommit() {
+            return read();
+        }
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)
+            .context("starting a read of the store")?;
+        let value = read()?;
+        transaction
+            .commit()
+            .context("finishing a read of the store")?;
+        Ok(value)
+    }
+
+    /// Runs `step`, a bookkeeping step named `named`, without waiting for another connection's
+    /// write lock: where a read gives SQLite's five seconds ([`BUSY_TIMEOUT`]), this tries once.
+    /// A lock another process holds is said on standard error and left for the next load, since
+    /// the load's own answer needs none of this, and in `ctx serve` the command holds the tree
+    /// while it runs.
+    fn without_waiting(&self, named: &str, step: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
+        self.conn
+            .busy_timeout(Duration::ZERO)
+            .context("setting the bookkeeping step's wait for another writer")?;
+        let done = step(self);
+        self.conn
+            .busy_timeout(BUSY_TIMEOUT)
+            .context("restoring how long the store waits for another writer")?;
+        match done {
+            Err(error) if is_busy(&error) => {
+                eprintln!(
+                    "ctx: {named} waits for the next load, as another process holds the index's \
+                     write lock: {error:#}"
+                );
+                Ok(())
+            }
+            done => done,
+        }
+    }
+
     /// Returns every stored version of one pointer with the fetch time that first saw it,
-    /// oldest first.
+    /// oldest first. A message the index notes without its body is read from its windows, and
+    /// nothing is written.
     ///
     /// # Errors
     ///
-    /// Returns an error when SQLite cannot read the versions or a stored value is invalid.
+    /// Returns an error when SQLite cannot read, a stored value is invalid, or the windows
+    /// directory or a window cannot be read.
     pub fn versions(&self, pointer: &Pointer) -> Result<Vec<(DateTime<Utc>, Record)>> {
-        let pointer = pointer.to_string();
+        self.reading(|| self.versions_of(&pointer.to_string()))
+    }
+
+    fn versions_of(&self, pointer: &str) -> Result<Vec<(DateTime<Utc>, Record)>> {
         let mut statement = self
             .conn
             .prepare(
@@ -962,23 +965,52 @@ impl Store {
             .query_map([pointer], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
-            .context("reading record versions from store")?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .context("collecting record versions")?
-            .into_iter()
+            .context("reading record versions from store")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("collecting record versions")?;
+        if rows.is_empty() {
+            // A noted message's rows, in a whole index's rowid order, which is its order by first
+            // fetch time.
+            return self
+                .noted_rows(&BTreeSet::from([pointer.to_owned()]))?
+                .into_iter()
+                .map(|row| Ok((decode_time(&row.fetched_at)?, row.record)))
+                .collect();
+        }
+        rows.into_iter()
             .map(|(fetched_at, json)| Ok((decode_time(&fetched_at)?, decode_record(&json)?)))
             .collect()
     }
 
     /// Returns the newest version of the parent and replies for a thread, ordered by
-    /// occurrence time.
+    /// occurrence time. The noted messages among them are read from their windows, and nothing
+    /// is written.
     ///
     /// # Errors
     ///
-    /// Returns an error when SQLite cannot read the thread or a stored record JSON value is
-    /// invalid.
+    /// Returns an error when SQLite cannot read, a stored record JSON value is invalid, or the
+    /// windows directory or a window cannot be read.
     pub fn thread(&self, thread: &Pointer) -> Result<Vec<Record>> {
-        let thread = thread.to_string();
+        self.reading(|| Ok(self.thread_of(&thread.to_string(), None)?.records))
+    }
+
+    /// [`Store::thread`] for a quote check, which searches the thread around the message it
+    /// cites: a noted message of the thread other than `named` one of whose versions cannot be
+    /// read, as after an edit of the share by hand, is left out, and returned with why, naming
+    /// its window, so the check can still find a quote in the messages it can read. A read of
+    /// `named` itself fails as any read that names a noted message does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when SQLite cannot read, a stored record JSON value is invalid, the
+    /// windows directory cannot be read, or `named` cannot be read.
+    pub fn thread_readable(&self, thread: &Pointer, named: &str) -> Result<ThreadRead> {
+        self.reading(|| self.thread_of(&thread.to_string(), Some(named)))
+    }
+
+    /// The thread's newest versions, as [`Store::thread`] reads them, or, given `named`, as
+    /// [`Store::thread_readable`] reads them.
+    fn thread_of(&self, thread: &str, named: Option<&str>) -> Result<ThreadRead> {
         let mut statement = self
             .conn
             .prepare(concat!(
@@ -991,34 +1023,66 @@ impl Store {
         let rows = statement
             .query_map([thread], |row| row.get::<_, String>(0))
             .context("reading thread from store")?;
-        let json = rows
+        let mut records = rows
             .collect::<rusqlite::Result<Vec<String>>>()
-            .context("collecting thread records")?;
-        json.into_iter()
-            .map(|record| decode_record(&record))
-            .collect()
+            .context("collecting thread records")?
+            .iter()
+            .map(|record| decode_record(record))
+            .collect::<Result<Vec<_>>>()?;
+        let noted = self.noted_in_thread(thread)?;
+        let (newest, unreadable) = match named {
+            None => (self.newest_noted(&noted)?, BTreeMap::new()),
+            Some(named) => {
+                let (newest, unreadable) = self.newest_noted_readable(&noted)?;
+                if let Some(why) = unreadable.get(named) {
+                    bail!("reading {named}, which the index notes without its body: {why}");
+                }
+                (newest, unreadable)
+            }
+        };
+        records.extend(
+            newest.into_values().map(|row| row.record).filter(|record| {
+                record.pointer == thread || record.thread.as_deref() == Some(thread)
+            }),
+        );
+        records.sort_by(|left, right| (left.ts, &left.pointer).cmp(&(right.ts, &right.pointer)));
+        Ok(ThreadRead {
+            records,
+            unreadable: unreadable
+                .into_iter()
+                .map(|(pointer, why)| format!("{pointer}: {why}"))
+                .collect(),
+        })
     }
 
-    /// The newest version of each message in a thread, in source-time order.
+    /// The newest version of each message in a thread that the reader's eligibility rule is to
+    /// judge, in source-time order: each message the index holds whole, and each another rule
+    /// noted, read from its window without writing, since the reader's rule may keep it.
+    /// [`Store::thread_messages`] also counts the ones the reader's rule drops.
     ///
     /// # Errors
     ///
-    /// Returns an error when SQLite cannot read or a stored record cannot be decoded.
+    /// Returns an error when SQLite cannot read, a stored record cannot be decoded, or the
+    /// windows directory or a window cannot be read.
     pub fn thread_records(&self, key: &str) -> Result<Vec<Record>> {
         Ok(self
-            .thread_stored(key)?
+            .reading(|| self.thread_rows(key))?
             .into_iter()
             .map(|stored| stored.record)
             .collect())
     }
 
-    /// The newest version of each message in a thread, in source-time order, with the source
-    /// that delivered it and the window that last delivered it as a new message.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when SQLite cannot read or a stored record cannot be decoded.
-    pub fn thread_stored(&self, key: &str) -> Result<Vec<Stored>> {
+    /// The messages for eligibility judgment, including notes made by another rule.
+    fn thread_rows(&self, key: &str) -> Result<Vec<Stored>> {
+        let mut rows = self.held_in_thread(key)?;
+        rows.extend(self.judged_in_thread(key)?);
+        rows.sort_by(|left, right| {
+            (left.record.ts, &left.record.pointer).cmp(&(right.record.ts, &right.record.pointer))
+        });
+        Ok(rows)
+    }
+
+    fn held_in_thread(&self, key: &str) -> Result<Vec<Stored>> {
         let mut statement = self
             .conn
             .prepare_cached(concat!(
@@ -1038,17 +1102,22 @@ impl Store {
     ///
     /// Returns an error when SQLite cannot read or the stored record cannot be decoded.
     pub fn stored(&self, pointer: &str) -> Result<Option<Stored>> {
-        self.conn
-            .prepare_cached(
-                "SELECT source, window, json FROM record WHERE pointer = ?1
-                 ORDER BY last_seen DESC, rowid DESC LIMIT 1",
-            )
-            .context("preparing the stored message lookup")?
-            .query_row([pointer], stored_row)
-            .optional()
-            .context("reading a stored message")?
-            .map(decode_stored)
-            .transpose()
+        self.reading(|| {
+            let whole = self
+                .conn
+                .prepare_cached(
+                    "SELECT source, window, json FROM record WHERE pointer = ?1
+                     ORDER BY last_seen DESC, rowid DESC LIMIT 1",
+                )
+                .context("preparing the stored message lookup")?
+                .query_row([pointer], stored_row)
+                .optional()
+                .context("reading a stored message")?;
+            if let Some(whole) = whole {
+                return Ok(Some(decode_stored(whole)?));
+            }
+            Ok(self.newest_one(pointer)?.map(dropped::Row::into_stored))
+        })
     }
 
     /// Who wrote the newest version of one message, where, and when, read from the store's
@@ -1059,39 +1128,51 @@ impl Store {
     ///
     /// Returns an error when SQLite cannot read.
     pub fn authorship(&self, pointer: &str) -> Result<Option<Authorship>> {
-        let found = self
-            .conn
-            .prepare_cached(
-                "SELECT source, stream, thread_key, ts, json_extract(json, '$.author'),
+        self.reading(|| {
+            let found = self
+                .conn
+                .prepare_cached(
+                    "SELECT source, stream, thread_key, ts, json_extract(json, '$.author'),
                         json_extract(json, '$.author_id')
                  FROM record WHERE pointer = ?1
                  ORDER BY last_seen DESC, rowid DESC LIMIT 1",
-            )
-            .context("preparing the authorship lookup")?
-            .query_row([pointer], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                ))
-            })
-            .optional()
-            .context("reading a message's authorship")?;
-        found
-            .map(|(source, stream, thread_key, ts, author, author_id)| {
-                Ok(Authorship {
+                )
+                .context("preparing the authorship lookup")?
+                .query_row([pointer], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                })
+                .optional()
+                .context("reading a message's authorship")?;
+            if let Some((source, stream, thread_key, ts, author, author_id)) = found {
+                return Ok(Some(Authorship {
                     source,
                     stream,
                     thread_key,
                     ts: decode_time(&ts)?,
                     author,
                     author_id,
-                })
-            })
-            .transpose()
+                }));
+            }
+            Ok(self.newest_one(pointer)?.map(|row| {
+                let source = row.source;
+                let record = row.record;
+                Authorship {
+                    source,
+                    thread_key: record.thread_key(),
+                    stream: record.stream,
+                    ts: record.ts,
+                    author: record.author,
+                    author_id: record.author_id,
+                }
+            }))
+        })
     }
 
     /// The newest version of each message `sources` delivered whose time is within `from` and
@@ -1109,39 +1190,67 @@ impl Store {
         if sources.is_empty() {
             return Ok(Vec::new());
         }
-        let in_sources = (0..sources.len())
-            .map(|index| format!("?{}", index + 3))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut statement = self
-            .conn
-            .prepare(&format!(
-                "SELECT source, window, json FROM record AS newest
+        self.reading(|| {
+            let in_sources = (0..sources.len())
+                .map(|index| format!("?{}", index + 3))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut statement = self
+                .conn
+                .prepare(&format!(
+                    "SELECT source, window, json FROM record AS newest
                  WHERE source IN ({in_sources}) AND ts >= ?1 AND ts <= ?2 AND {}
                  ORDER BY ts ASC, pointer ASC",
-                newest_version!()
-            ))
-            .context("preparing the lookup by time")?;
-        // The stored times are RFC 3339 text, which sorts as time only when it is written
-        // alike: a minute either side takes in what a fraction of a second writes after the
-        // seconds, and the decoded times are compared here.
-        let wide_from = (from - chrono::Duration::minutes(1)).to_rfc3339();
-        let wide_to = (to + chrono::Duration::minutes(1)).to_rfc3339();
-        let parameters = [wide_from.as_str(), wide_to.as_str()]
-            .into_iter()
-            .chain(sources.iter().map(String::as_str));
-        let rows = statement.query_map(rusqlite::params_from_iter(parameters), stored_row)?;
-        let mut found = Vec::new();
-        for row in rows {
-            let stored = decode_stored(row?)?;
-            if stored.record.ts >= from && stored.record.ts <= to {
-                found.push(stored);
+                    newest_version!()
+                ))
+                .context("preparing the lookup by time")?;
+            // The stored times are RFC 3339 text, which sorts as time only when it is written
+            // alike: a minute either side takes in what a fraction of a second writes after the
+            // seconds, and the decoded times are compared here.
+            let wide_from = (from - chrono::Duration::minutes(1)).to_rfc3339();
+            let wide_to = (to + chrono::Duration::minutes(1)).to_rfc3339();
+            let parameters: Vec<&str> = [wide_from.as_str(), wide_to.as_str()]
+                .into_iter()
+                .chain(sources.iter().map(String::as_str))
+                .collect();
+            let rows = statement.query_map(rusqlite::params_from_iter(&parameters), stored_row)?;
+            let mut found = Vec::new();
+            for row in rows {
+                let stored = decode_stored(row?)?;
+                if stored.record.ts >= from && stored.record.ts <= to {
+                    found.push(stored);
+                }
             }
-        }
-        Ok(found)
+            let mut notes = self
+                .conn
+                .prepare(&format!(
+                    "SELECT DISTINCT pointer FROM dropped
+             WHERE source IN ({in_sources}) AND ts >= ?1 AND ts <= ?2"
+                ))
+                .context("preparing noted messages by time")?;
+            let pointers = notes
+                .query_map(rusqlite::params_from_iter(&parameters), |row| row.get(0))?
+                .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+            found.extend(
+                self.newest_noted(&pointers)?
+                    .into_values()
+                    .filter(|row| {
+                        sources.contains(&row.source)
+                            && row.record.ts >= from
+                            && row.record.ts <= to
+                    })
+                    .map(dropped::Row::into_stored),
+            );
+            found.sort_by(|left, right| {
+                (left.record.ts, &left.record.pointer)
+                    .cmp(&(right.record.ts, &right.record.pointer))
+            });
+            Ok(found)
+        })
     }
 
-    /// The thread key of the newest stored version of a message.
+    /// The thread key of the newest stored version of a message, whether the index holds it
+    /// whole or notes it.
     ///
     /// A thread view asks this of every message an answer lists and every pointer a record
     /// cites, so the statement is prepared once per connection.
@@ -1150,15 +1259,22 @@ impl Store {
     ///
     /// Returns an error when SQLite cannot read.
     pub fn thread_key_of(&self, pointer: &str) -> Result<Option<String>> {
-        self.conn
-            .prepare_cached(
-                "SELECT thread_key FROM record WHERE pointer = ?1
+        self.reading(|| {
+            let whole = self
+                .conn
+                .prepare_cached(
+                    "SELECT thread_key FROM record WHERE pointer = ?1
                  ORDER BY last_seen DESC, rowid DESC LIMIT 1",
-            )
-            .context("preparing the thread-key lookup")?
-            .query_row([pointer], |row| row.get(0))
-            .optional()
-            .context("reading a message's thread key")
+                )
+                .context("preparing the thread-key lookup")?
+                .query_row([pointer], |row| row.get(0))
+                .optional()
+                .context("reading a message's thread key")?;
+            match whole {
+                Some(key) => Ok(Some(key)),
+                None => self.noted_thread_key(pointer),
+            }
+        })
     }
 
     /// The newest text the records `author_id` wrote, under one of `schemes`, hold at `path`, a
@@ -1166,7 +1282,9 @@ impl Store {
     /// the author's id, which a source writes when it could not learn the name.
     ///
     /// The index on `author_id` answers it from that author's own records, newest first, so it
-    /// reads only the ones the answer passes over, never the whole store.
+    /// reads only the ones the answer passes over, never the whole store. Every caller names
+    /// Slack schemes, and no eligibility rule judges Slack, so the index holds every record of
+    /// them whole and none is a note.
     ///
     /// # Errors
     ///
@@ -1255,6 +1373,20 @@ fn authored_query(schemes: usize, order: &str) -> String {
            AND trim(json_extract(json, ?2)) NOT IN ('', ?1)
          {order}"
     )
+}
+
+/// Whether `error` is SQLite giving up on another connection's lock.
+fn is_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _))
+                if matches!(
+                    failure.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    })
 }
 
 /// Reports whether the store at `path` is one this build can read.
@@ -1589,12 +1721,15 @@ mod tests {
     use chrono::{DateTime, TimeZone as _, Utc};
 
     use super::{
-        authored_query, companion, missing_or_empty, move_into_place, publish, Staging, Store,
+        authored_query, companion, missing_or_empty, move_into_place, publish, Keep, Staging, Store,
     };
     use crate::config::{DataDir, StateDir};
     use crate::pointer::Pointer;
     use crate::record::Record;
     use crate::windows::{Manifest, SourcedRecord, Status};
+
+    mod kept;
+    mod promotion;
 
     static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -1673,8 +1808,8 @@ mod tests {
     /// A complete replay at `staging` that holds one record, closed as a rebuild closes a
     /// replay before it links it.
     #[cfg(unix)]
-    fn closed_replay(staging: &Path, sources: &Path, resolved: &Path) -> Result<()> {
-        let replay = Store::open(staging, sources, resolved)?;
+    fn closed_replay(staging: &Path, data: &DataDir, resolved: &Path) -> Result<()> {
+        let replay = Store::open(staging, data, resolved)?;
         replay.put_all(
             "slack",
             &[record("slack:C0EXAMPLE01/1", "the window text")],
@@ -1762,7 +1897,7 @@ mod tests {
         let root = scratch("thread-records")?;
         let data = DataDir::new(root.join("data"));
         let state = StateDir::new(root.join("state"));
-        let store = Store::load(&data, &state)?;
+        let store = Store::load(&data, &state, &Keep::everything())?;
         let mut parent = record("echo:C0EXAMPLE01/1", "parent");
         parent.ts = at(1);
         let mut reply = record("echo:C0EXAMPLE01/2", "original");
@@ -1841,12 +1976,12 @@ mod tests {
             [at(1).to_rfc3339()],
         )?;
         drop(old);
-        let first = Store::load(&data, &state)?;
+        let first = Store::load(&data, &state, &Keep::everything())?;
         let rebuilt = first.rebuilt().is_some();
         let threaded = first.thread_records("echo:C0EXAMPLE01/1")?.len();
         let old_row = first.get(&pointer("echo:C0EXAMPLE01/old")?)?.is_some();
         drop(first);
-        let second = Store::load(&data, &state)?;
+        let second = Store::load(&data, &state, &Keep::everything())?;
         let reused = second.rebuilt().is_none();
         drop(second);
         remove_scratch(&root)?;
@@ -1879,7 +2014,7 @@ mod tests {
             entry.stream = "github:example-org/tasks".to_owned();
         }
         window(&data, "20261025T120000Z-0000", at(12), &records)?;
-        let old = Store::load(&data, &state)?;
+        let old = Store::load(&data, &state, &Keep::everything())?;
         old.conn.execute_batch(
             "UPDATE record SET thread_key = pointer WHERE scheme = 'gh-alt';
              PRAGMA user_version = 6;",
@@ -1896,11 +2031,11 @@ mod tests {
                 })
                 .collect::<Result<Vec<_>>>()
         };
-        let first = Store::load(&data, &state)?;
+        let first = Store::load(&data, &state, &Keep::everything())?;
         let rebuilt = first.rebuilt().is_some();
         let regrouped = threads(&first)?;
         drop(first);
-        let second = Store::load(&data, &state)?;
+        let second = Store::load(&data, &state, &Keep::everything())?;
         let reused = second.rebuilt().is_none();
         let kept = threads(&second)?;
         drop(second);
@@ -1932,14 +2067,14 @@ mod tests {
         let data = DataDir::new(root.join("data"));
         let state = StateDir::new(root.join("state"));
         let message = "slack:C0EXAMPLE01/1";
-        drop(Store::load(&data, &state)?);
+        drop(Store::load(&data, &state, &Keep::everything())?);
         window(
             &data,
             "20261025T110000Z-0000",
             at(11),
             &[record(message, "A")],
         )?;
-        let loaded = Store::load(&data, &state)?;
+        let loaded = Store::load(&data, &state, &Keep::everything())?;
         let found = loaded.get(&pointer(message)?)?.map(|record| record.text);
         let rebuilt = loaded.rebuilt().is_some();
         drop(loaded);
@@ -1965,7 +2100,7 @@ mod tests {
             at(12),
             &[record(message, "before the backfill")],
         )?;
-        drop(Store::load(&data, &state)?);
+        drop(Store::load(&data, &state, &Keep::everything())?);
         window(
             &data,
             "20261025T110000Z-0000",
@@ -1973,7 +2108,7 @@ mod tests {
             &[record(message, "from the backfill")],
         )?;
 
-        let loaded = Store::load(&data, &state)?;
+        let loaded = Store::load(&data, &state, &Keep::everything())?;
         let found = loaded.get(&pointer(message)?)?.map(|record| record.text);
         assert_eq!(found.as_deref(), Some("from the backfill"));
         drop(loaded);
@@ -1992,7 +2127,7 @@ mod tests {
             at(12),
             &[record("slack:C0EXAMPLE01/1", "stored in the window")],
         )?;
-        let old = Store::load(&data, &state)?;
+        let old = Store::load(&data, &state, &Keep::everything())?;
         old.put_resolved(
             "echo",
             Some(true),
@@ -2013,7 +2148,7 @@ mod tests {
         )?;
         drop(old);
 
-        let loaded = Store::load(&data, &state)?;
+        let loaded = Store::load(&data, &state, &Keep::everything())?;
         assert!(
             loaded.rebuilt().is_some(),
             "the old store was merely relabelled"
@@ -2051,10 +2186,10 @@ mod tests {
             at(12),
             &[record("slack:C0EXAMPLE01/1", "A")],
         )?;
-        drop(Store::load(&data, &state)?);
+        drop(Store::load(&data, &state, &Keep::everything())?);
 
         let before = crate::windows::COMPLETION_CHECKS.with(std::cell::Cell::get);
-        let hot = Store::load(&data, &state)?;
+        let hot = Store::load(&data, &state, &Keep::everything())?;
         let checked = crate::windows::COMPLETION_CHECKS.with(std::cell::Cell::get) - before;
         let hot_rebuilt = hot.rebuilt().is_some();
         drop(hot);
@@ -2070,7 +2205,7 @@ mod tests {
             &[record("slack:C0EXAMPLE01/2", "B")],
         )?;
         let before = crate::windows::COMPLETION_CHECKS.with(std::cell::Cell::get);
-        let loaded = Store::load(&data, &state)?;
+        let loaded = Store::load(&data, &state, &Keep::everything())?;
         let checked = crate::windows::COMPLETION_CHECKS.with(std::cell::Cell::get) - before;
         assert_eq!(
             checked, 3,
@@ -2108,7 +2243,7 @@ mod tests {
                 .begun
         };
         let before = records_read();
-        let store = Store::rebuild(&data, &state)?;
+        let store = Store::rebuild(&data, &state, &Keep::everything())?;
         let read = records_read() - before;
         let newest = store
             .get(&pointer("slack:C0EXAMPLE01/1")?)?
@@ -2126,7 +2261,7 @@ mod tests {
         let root = scratch("versions")?;
         let store = Store::open(
             &root.join("store.sqlite3"),
-            &root.join("sources.json"),
+            &DataDir::new(root.clone()),
             &root.join("resolved"),
         )?;
         let inserted = store.put_all(
@@ -2186,7 +2321,7 @@ mod tests {
         )?;
         let pointer = pointer("slack:C0EXAMPLE01/1")?;
 
-        let incremental = Store::load(&data, &state)?;
+        let incremental = Store::load(&data, &state, &Keep::everything())?;
         incremental.set_source_verbatim("slack", true)?;
         incremental.put_all(
             "slack",
@@ -2206,7 +2341,7 @@ mod tests {
         drop(incremental);
 
         std::fs::remove_file(state.store())?;
-        let rebuilt = Store::load(&data, &state)?;
+        let rebuilt = Store::load(&data, &state, &Keep::everything())?;
         let found = rebuilt
             .versions(&pointer)?
             .into_iter()
@@ -2276,11 +2411,7 @@ mod tests {
         };
 
         // A store that read the two fetches one at a time, in the order they ran.
-        let incremental = Store::open(
-            &root.join("incremental.sqlite3"),
-            &data.sources(),
-            &state.resolved(),
-        )?;
+        let incremental = Store::open(&root.join("incremental.sqlite3"), &data, &state.resolved())?;
         incremental.put_all(
             "slack",
             &[
@@ -2300,7 +2431,7 @@ mod tests {
         let expected = answers(&incremental)?;
         drop(incremental);
 
-        let rebuilt = Store::load(&data, &state)?;
+        let rebuilt = Store::load(&data, &state, &Keep::everything())?;
         let found = answers(&rebuilt)?;
         drop(rebuilt);
         remove_scratch(&root)?;
@@ -2333,7 +2464,7 @@ mod tests {
         let data = DataDir::new(root.join("data"));
         let state = StateDir::new(root.join("state"));
         // This machine builds its index while the share declares nothing.
-        let built = Store::load(&data, &state)?;
+        let built = Store::load(&data, &state, &Keep::everything())?;
         let before = built.source_verbatim("echo")?;
         drop(built);
 
@@ -2344,7 +2475,7 @@ mod tests {
             data.sources(),
             b"{\"version\":1,\"sources\":{\"echo\":{\"verbatim\":true}}}",
         )?;
-        let loaded = Store::load(&data, &state)?;
+        let loaded = Store::load(&data, &state, &Keep::everything())?;
         let after = loaded.source_verbatim("echo")?;
         drop(loaded);
         remove_scratch(&root)?;
@@ -2363,7 +2494,7 @@ mod tests {
         let root = scratch("reverted")?;
         let store = Store::open(
             &root.join("store.sqlite3"),
-            &root.join("sources.json"),
+            &DataDir::new(root.clone()),
             &root.join("resolved"),
         )?;
         let pointer = pointer("slack:C0EXAMPLE01/1")?;
@@ -2412,7 +2543,7 @@ mod tests {
         let data = DataDir::new(root.join("data"));
         let state = StateDir::new(root.join("state"));
         let pointer = pointer("echo:x")?;
-        let store = Store::load(&data, &state)?;
+        let store = Store::load(&data, &state, &Keep::everything())?;
         store.put_resolved(
             "echo",
             Some(true),
@@ -2422,7 +2553,7 @@ mod tests {
         drop(store);
 
         std::fs::remove_file(state.store())?;
-        let rebuilt = Store::load(&data, &state)?;
+        let rebuilt = Store::load(&data, &state, &Keep::everything())?;
         let found = rebuilt.get(&pointer)?;
         let verbatim = rebuilt.source_verbatim("echo")?;
         let shared = data.sources().exists();
@@ -2456,7 +2587,7 @@ mod tests {
         // was never copied into the store. No rebuild holds the rebuild lock now, so the next
         // rebuild removes the file before it starts.
         let staging = state.store().with_extension("rebuilding-0-0");
-        let partial = Store::open(&staging, &data.sources(), &state.resolved())?;
+        let partial = Store::open(&staging, &data, &state.resolved())?;
         partial.put_all(
             "slack",
             &[record("slack:C0EXAMPLE01/2", "a half-replayed record")],
@@ -2464,7 +2595,7 @@ mod tests {
         )?;
         drop(partial);
 
-        let loaded = Store::load(&data, &state)?;
+        let loaded = Store::load(&data, &state, &Keep::everything())?;
         let window_record = loaded.get(&pointer("slack:C0EXAMPLE01/1")?)?;
         let half = loaded.get(&pointer("slack:C0EXAMPLE01/2")?)?;
         let leftover = staging.exists();
@@ -2484,7 +2615,7 @@ mod tests {
         std::fs::write(broken.join("manifest.json"), b"{ not a manifest")?;
         std::fs::write(broken.join("records.jsonl"), b"")?;
         std::fs::write(broken.join("rendered.md"), b"# window\n")?;
-        let failed = Store::rebuild(&data, &state);
+        let failed = Store::rebuild(&data, &state, &Keep::everything());
         let staging_files = staging_files(&state)?;
         drop(other_lock);
         remove_scratch(&root)?;
@@ -2531,15 +2662,15 @@ mod tests {
             at(12),
             &[record("slack:C0EXAMPLE01/1", "the window text")],
         )?;
-        let held = Store::load(&data, &state)?;
+        let held = Store::load(&data, &state, &Keep::everything())?;
 
-        drop(Store::rebuild(&data, &state)?);
+        drop(Store::rebuild(&data, &state, &Keep::everything())?);
         held.put_all(
             "slack",
             &[record("slack:C0EXAMPLE01/2", "written after the rebuild")],
             at(13),
         )?;
-        let reopened = Store::load(&data, &state)?;
+        let reopened = Store::load(&data, &state, &Keep::everything())?;
         let window_record = reopened.get(&pointer("slack:C0EXAMPLE01/1")?)?;
         let late = reopened.get(&pointer("slack:C0EXAMPLE01/2")?)?;
         drop(held);
@@ -2565,7 +2696,7 @@ mod tests {
         let root = scratch("publish-mode")?;
         let replay = Store::open(
             &root.join("replay.sqlite3"),
-            &root.join("sources.json"),
+            &DataDir::new(root.clone()),
             &root.join("resolved"),
         )?;
         replay.put_all(
@@ -2605,7 +2736,7 @@ mod tests {
                 let handles = (0..2)
                     .map(|_| {
                         scope.spawn(|| -> Result<Option<String>> {
-                            let store = Store::load(&data, &state)?;
+                            let store = Store::load(&data, &state, &Keep::everything())?;
                             Ok(store
                                 .get(&pointer("slack:C0EXAMPLE01/1")?)?
                                 .map(|record| record.text))
@@ -2644,7 +2775,7 @@ mod tests {
         let root = scratch("authored")?;
         let store = Store::open(
             &root.join("store.sqlite3"),
-            &root.join("sources.json"),
+            &DataDir::new(root.clone()),
             &root.join("resolved"),
         )?;
         let by = |pointer: &str, hour: u32, author: &str, full: Option<&str>| {
@@ -2715,7 +2846,7 @@ mod tests {
     #[test]
     fn a_missing_store_gets_the_replays_own_file() -> Result<()> {
         let root = scratch("link-replay")?;
-        let sources = root.join("sources.json");
+        let sources = DataDir::new(root.clone());
         let resolved = root.join("resolved");
         let mut staging = Staging::new(root.join("store.rebuilding-0-0"));
         let path = root.join("store.sqlite3");
@@ -2773,7 +2904,7 @@ mod tests {
             &[record("slack:C0EXAMPLE01/1", "the window text")],
         )?;
 
-        let store = Store::rebuild(&data, &state)?;
+        let store = Store::rebuild(&data, &state, &Keep::everything())?;
         let found = store.get(&pointer("slack:C0EXAMPLE01/1")?)?;
         let rebuilt = store.rebuilt();
         let staging_files = staging_files(&state)?;
@@ -2812,14 +2943,10 @@ mod tests {
             at(12),
             &[record("slack:C0EXAMPLE01/1", "the window text")],
         )?;
-        drop(Store::open(
-            &state.store(),
-            &data.sources(),
-            &state.resolved(),
-        )?);
+        drop(Store::open(&state.store(), &data, &state.resolved())?);
         let existing = inode(&state.store())?;
 
-        let store = Store::rebuild(&data, &state)?;
+        let store = Store::rebuild(&data, &state, &Keep::everything())?;
         let found = store.get(&pointer("slack:C0EXAMPLE01/1")?)?;
         let published = store.rebuilt().map(|rebuilt| rebuilt.linked);
         let rebuilt = inode(&state.store())?;
@@ -2851,7 +2978,7 @@ mod tests {
     #[test]
     fn a_store_made_during_the_replay_gets_the_replay_copied_in() -> Result<()> {
         let root = scratch("link-race")?;
-        let sources = root.join("sources.json");
+        let sources = DataDir::new(root.clone());
         let resolved = root.join("resolved");
         let mut staging = Staging::new(root.join("store.rebuilding-0-0"));
         let path = root.join("store.sqlite3");
@@ -2949,7 +3076,7 @@ mod tests {
         std::fs::write(state.store(), b"")?;
         let empty = inode(&state.store())?;
 
-        let store = Store::rebuild(&data, &state)?;
+        let store = Store::rebuild(&data, &state, &Keep::everything())?;
         let found = store.get(&pointer("slack:C0EXAMPLE01/1")?)?;
         let published = store.rebuilt().map(|rebuilt| rebuilt.linked);
         let rebuilt = inode(&state.store())?;
@@ -2993,7 +3120,7 @@ mod tests {
         )?;
         let log = companion(&state.store(), "-wal");
         let kept = root.join("kept-wal");
-        let crashed = Store::open(&state.store(), &data.sources(), &state.resolved())?;
+        let crashed = Store::open(&state.store(), &data, &state.resolved())?;
         crashed.put_all(
             "slack",
             &[record("slack:C0EXAMPLE01/2", "a record of another index")],
@@ -3004,7 +3131,7 @@ mod tests {
         std::fs::remove_file(state.store())?;
         std::fs::rename(&kept, &log)?;
 
-        let store = Store::rebuild(&data, &state)?;
+        let store = Store::rebuild(&data, &state, &Keep::everything())?;
         let window_record = store.get(&pointer("slack:C0EXAMPLE01/1")?)?;
         let stray = store.get(&pointer("slack:C0EXAMPLE01/2")?)?;
         drop(store);

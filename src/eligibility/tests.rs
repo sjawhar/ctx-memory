@@ -149,6 +149,30 @@ pub(super) fn verdict(kept: bool, reason: Reason, author_kind: AuthorKind) -> Ve
     expected
 }
 
+/// The fingerprint is the same in every build, since the record index keeps it on disk with each
+/// message it notes, and every setting that changes verdicts changes it.
+#[test]
+fn the_fingerprint_is_fixed_and_follows_every_setting() -> Result<()> {
+    let of = |text: &str| -> Result<u64> {
+        Ok(Eligibility::configured(&tree_config(text)?)?.fingerprint())
+    };
+    let ruled = of(RULED)?;
+    let other_person = of(&RULED.replace("example-person", "other-person"))?;
+    let other_agents = of(&RULED.replace("[\"*-agent\"]", "[\"*-bot\"]"))?;
+    let more_agents = of(&RULED.replace("[\"*-agent\"]", "[\"*-agent\", \"*-bot\"]"))?;
+    let with_mail = of(RULED_WITH_MAIL)?;
+
+    assert_eq!(
+        ruled, 0xa11c_6508_fc20_6876,
+        "the fingerprint of RULED, which no build may change"
+    );
+    assert_eq!(of(GITHUB_ONLY)?, 0, "the rule that keeps everything");
+    let all = [ruled, other_person, other_agents, more_agents, with_mail];
+    let distinct = all.iter().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(distinct.len(), all.len(), "{all:x?}");
+    Ok(())
+}
+
 #[test]
 fn configured_is_off_without_person_login() -> Result<()> {
     assert!(Eligibility::configured(&tree_config(GITHUB_ONLY)?)?.is_off());

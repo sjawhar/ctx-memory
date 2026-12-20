@@ -16,7 +16,7 @@ use crate::eligibility::Eligibility;
 use crate::output::printable;
 use crate::pointer::{github_item_in_stream, Schemes};
 use crate::record::Record;
-use crate::store::Store;
+use crate::store::{Keep, Store};
 use crate::tree::{Doc, Tree};
 
 /// The title a meeting assistant gives the notes it writes: `<event title> - <YYYY/MM/DD HH:MM
@@ -396,7 +396,8 @@ pub fn cited_keys(document: &Doc, schemes: &Schemes, store: &Store) -> Result<BT
 }
 
 /// The thread's stored messages: how many the eligibility rule keeps, how many it drops, and the
-/// streams of the ones it keeps and those of them that have a title.
+/// streams of the ones it keeps and those of them that have a title. A message the index notes
+/// without its body is one the rule drops ([`Store::thread_messages`]).
 struct Stored {
     kept: usize,
     dropped: usize,
@@ -413,11 +414,12 @@ fn stored(
     eligibility: &Eligibility,
     calendars: Option<&BTreeSet<&str>>,
 ) -> Result<Stored> {
+    let thread = store.thread_messages(key)?;
     let mut kept = 0;
-    let mut dropped = 0;
+    let mut dropped = thread.dropped;
     let mut streams = BTreeSet::new();
     let mut titled = Vec::new();
-    for crate::store::Stored { source, record, .. } in store.thread_stored(key)? {
+    for (source, record) in thread.held {
         if !eligibility.admits(&record) {
             dropped += 1;
             continue;
@@ -522,7 +524,7 @@ pub fn inspect(
     pointers: &[String],
     records: &[String],
 ) -> Result<Vec<ThreadInfo>> {
-    let store = Store::load(context.data()?, context.state()?)?;
+    let store = Store::load(context.data()?, context.state()?, &Keep::of(context)?)?;
     let schemes = crate::source::configured_schemes(&context.config.sources)?;
     let citing = Citing::build(&context.tree, &schemes, &store)?;
     let eligibility = Eligibility::configured(&context.config)?;

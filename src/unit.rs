@@ -36,7 +36,7 @@ use crate::ledger;
 use crate::output::printable;
 use crate::pointer::Schemes;
 use crate::protocol::sha256_hex;
-use crate::store::{Store, Stored};
+use crate::store::{Keep, Store, Stored, ThreadHeld};
 use crate::thread::{key_in_configured, Citing};
 use crate::tree::{Doc, Tree};
 
@@ -303,14 +303,14 @@ pub struct SeriesRecord {
 /// What the store holds of one thread, as a stamp is checked against it.
 #[derive(Debug)]
 pub struct Held {
-    stored: Vec<Stored>,
+    thread: ThreadHeld,
 }
 
 impl Held {
     /// The newest window of the thread's stored messages, `None` when no window delivered one.
     #[must_use]
     pub fn newest_window(&self) -> Option<&str> {
-        newest_window(&self.stored)
+        self.thread.newest_window()
     }
 
     /// The thread's version, as its unit names it. It hashes every eligible message, so it is
@@ -322,7 +322,8 @@ impl Held {
     pub fn version(&self, context: &Context) -> Result<String> {
         let eligibility = Eligibility::configured(&context.config)?;
         let eligible: Vec<&Stored> = self
-            .stored
+            .thread
+            .held
             .iter()
             .filter(|stored| eligibility.admits(&stored.record))
             .collect();
@@ -336,16 +337,8 @@ impl Held {
 ///
 /// Returns an error when the store cannot be read.
 pub fn held(store: &Store, key: &str) -> Result<Option<Held>> {
-    let stored = store.thread_stored(key)?;
-    Ok((!stored.is_empty()).then_some(Held { stored }))
-}
-
-/// The newest window of `stored`, `None` when no window delivered any of them.
-fn newest_window(stored: &[Stored]) -> Option<&str> {
-    stored
-        .iter()
-        .filter_map(|stored| stored.window.as_deref())
-        .max()
+    let thread = store.thread_held(key)?;
+    Ok((!thread.is_empty()).then_some(Held { thread }))
 }
 
 /// What a unit is built from, read once.
@@ -430,17 +423,18 @@ pub fn build(
     access: ContextAccess,
 ) -> Result<Unit> {
     let data = context.data()?;
-    let store = Store::load(data, context.state()?)?;
+    let store = Store::load(data, context.state()?, &Keep::of(context)?)?;
     let schemes = crate::source::configured_schemes(&context.config.sources)?;
     let eligibility = Eligibility::configured(&context.config)?;
     let key = key_in_configured(&store, &schemes, input)?;
-    let stored = store.thread_stored(&key)?;
-    if stored.is_empty() {
+    let thread = store.thread_held(&key)?;
+    if thread.is_empty() {
         bail!("the store holds no message of thread {key}");
     }
     let citing = Citing::build(&context.tree, &schemes, &store)?;
     let sources = Sources::of(context, &store, &schemes, &citing, &eligibility)?;
-    let eligible: Vec<&Stored> = stored
+    let eligible: Vec<&Stored> = thread
+        .held
         .iter()
         .filter(|stored| eligibility.admits(&stored.record))
         .collect();
@@ -519,7 +513,7 @@ pub fn build(
     let bounds = Bounds {
         boundary: boundary.as_deref(),
         floor: floor.as_deref(),
-        newest_stored: newest_window(&stored),
+        newest_stored: thread.newest_window(),
     };
     fit(unit, messages, options, bounds)
 }
@@ -776,9 +770,9 @@ fn cited_excerpts<'p>(
         } else {
             let kept = sources
                 .store
-                .thread_stored(&thread)?
+                .thread_records(&thread)?
                 .iter()
-                .any(|message| eligibility.admits(&message.record));
+                .any(|message| eligibility.admits(message));
             has_unit.insert(thread, kept);
             kept
         };
@@ -958,15 +952,4 @@ pub fn print(unit: &Unit, out: &mut dyn Write) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::ContextAccess;
-
-    /// The first take gives what the caller was granted, and every later one withholds.
-    #[test]
-    fn a_taken_context_access_leaves_withheld_behind() {
-        let mut access = ContextAccess::Read;
-        assert!(matches!(access.take(), ContextAccess::Read));
-        assert!(matches!(access.take(), ContextAccess::Withheld));
-        assert!(matches!(access, ContextAccess::Withheld));
-    }
-}
+mod tests;

@@ -105,6 +105,16 @@ pub(super) fn verify_quotes(
     verification: &mut Verification,
 ) {
     let record_texts: Vec<&str> = evidence.record.texts.iter().map(String::as_str).collect();
+    // Said once for this record's check, however many of its claims name the same source and
+    // however many times a source was read: a reader needs each left-out message once.
+    let left_out: std::collections::BTreeSet<&str> = evidence
+        .quote_sources
+        .iter()
+        .flat_map(|source| source.unreadable.iter().map(String::as_str))
+        .collect();
+    for message in left_out {
+        eprintln!("ctx: left out of a thread this record quotes, as it cannot be read: {message}");
+    }
     // Whether a quote at tier 1 or 2 held in its source, whether one that did not already
     // carries a finding of its own, and whether one held but was too short to count.
     let mut verbatim_held = false;
@@ -143,12 +153,25 @@ pub(super) fn verify_quotes(
                 // does not hold as it was read — YAML wrote it with an escape, or folded it
                 // over several lines — is not found there, and the source's own line stands.
                 let start = declared.unwrap_or(source.start);
-                verification.broken.push(broken(
-                    document,
-                    start,
-                    &source.pointer,
-                    "quote does not appear in the resolved text".to_owned(),
-                ));
+                // A message of the thread the read could not give may hold the quote, so the
+                // finding says which, rather than that the quote is in no message.
+                let unreadable: Vec<&str> = sources
+                    .iter()
+                    .flat_map(|source| source.unreadable.iter().map(String::as_str))
+                    .collect();
+                let why = if unreadable.is_empty() {
+                    "quote does not appear in the resolved text".to_owned()
+                } else {
+                    format!(
+                        "quote does not appear in the messages of the thread that could be read; \
+                         {} could not be read: {}",
+                        unreadable.len(),
+                        unreadable.join("; ")
+                    )
+                };
+                verification
+                    .broken
+                    .push(broken(document, start, &source.pointer, why));
                 verbatim_refused |= verbatim;
             }
             // The pointer pass already named this one as broken.

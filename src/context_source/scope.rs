@@ -15,7 +15,7 @@ use crate::delta::cited_pointers;
 use crate::eligibility::Eligibility;
 use crate::pointer::Schemes;
 use crate::redact::one_line;
-use crate::store::Store;
+use crate::store::{Keep, Store};
 use crate::thread::{self, Citing};
 use crate::tree::Doc;
 use crate::tree::Tree;
@@ -191,7 +191,7 @@ fn newest_cited(
     document: &crate::tree::Doc,
     schemes: &Schemes,
 ) -> Result<Option<super::CitedMessage>> {
-    let store = Store::load(context.data()?, context.state()?)?;
+    let store = Store::load(context.data()?, context.state()?, &Keep::of(context)?)?;
     let mut newest: Option<super::CitedMessage> = None;
     for pointer in crate::delta::cited_pointers(&document.raw, schemes) {
         let Some((_, record)) = store.get_sourced(&pointer)? else {
@@ -260,7 +260,7 @@ impl Cited {
             return Ok(None);
         };
         let schemes = crate::source::configured_schemes(&context.config.sources)?;
-        let store = Store::load(context.data()?, context.state()?)?;
+        let store = Store::load(context.data()?, context.state()?, &Keep::of(context)?)?;
         let eligibility = Eligibility::configured(&context.config)?;
         Ok(Some(Self {
             config,

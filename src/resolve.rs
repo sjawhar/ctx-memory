@@ -19,7 +19,7 @@ use crate::output::printable;
 use crate::pointer::Pointer;
 use crate::source;
 use crate::source::slack::Mentions;
-use crate::store::Store;
+use crate::store::{Keep, Store};
 use crate::tree::{Doc, Tree};
 
 pub(crate) use evidence::{long_enough, quote_holds};
@@ -114,7 +114,7 @@ pub struct Verification {
 /// the local store cannot be opened, updated, or read.
 pub fn resolve(context: &Context, pointers: &[String], reach: Reach) -> Result<Vec<Resolved>> {
     let schemes = source::configured_schemes(&context.config.sources)?;
-    let store = Store::load(context.data()?, context.state()?)?;
+    let store = Store::load(context.data()?, context.state()?, &Keep::of(context)?)?;
     let mentions = Mentions::new(&store, &context.config.sources)?;
     let eligibility = Eligibility::configured(&context.config)?;
     let lookup = Lookup {
@@ -209,8 +209,24 @@ pub fn verify(
 /// Returns an error when the context has no state directory, a requested live source cannot
 /// run, or the local store cannot be opened, updated, or read.
 pub fn verify_documents(context: &Context, documents: &[&Doc], live: bool) -> Result<Verification> {
+    verify_documents_under(context, &Keep::of(context)?, documents, live)
+}
+
+/// [`verify_documents`] with the index loaded under `keep`, which decides what it holds whole,
+/// as a server write's checks load it under the citations of the tree already published.
+///
+/// # Errors
+///
+/// Returns an error when the context has no state directory, a requested live source cannot
+/// run, or the local store cannot be opened, updated, or read.
+pub fn verify_documents_under(
+    context: &Context,
+    keep: &Keep<'_>,
+    documents: &[&Doc],
+    live: bool,
+) -> Result<Verification> {
     let schemes = source::configured_schemes(&context.config.sources)?;
-    let store = Store::load(context.data()?, context.state()?)?;
+    let store = Store::load(context.data()?, context.state()?, keep)?;
     let mentions = Mentions::new(&store, &context.config.sources)?;
     let mut verification = Verification::default();
     let eligibility = Eligibility::off();

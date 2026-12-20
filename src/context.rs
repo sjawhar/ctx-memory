@@ -1,7 +1,8 @@
 //! Loaded command context shared by built-in commands and external plugins.
 
-use std::cell::OnceCell;
-use std::path::PathBuf;
+use std::cell::{OnceCell, RefCell};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -10,6 +11,7 @@ use crate::cli::GlobalArgs;
 use crate::config::{data_dir, locate_tree, state_base, DataDir, StateDir, TreeConfig, UserConfig};
 use crate::embed::{CachedEmbedder, Embedder, Embedding};
 use crate::index::Index;
+use crate::pointer::Schemes;
 use crate::tree::Tree;
 
 pub struct Context {
@@ -21,6 +23,54 @@ pub struct Context {
     data: OnceCell<DataDir>,
     index: OnceCell<Index>,
     embedding: OnceCell<Embedding>,
+    citations: Citations,
+}
+
+/// What the record index needs of this tree's citations, each read once for this tree. A write
+/// or a pull that changes the tree loads a new context, which reads them again.
+struct Citations {
+    /// Each record's citations, by its place among the tree's records.
+    by_record: Vec<OnceCell<BTreeSet<String>>>,
+    /// Every record's citations together.
+    all: OnceCell<BTreeSet<String>>,
+    /// Each record's whole text's SHA-256 digest, by its place among the tree's records.
+    digests: OnceCell<Vec<[u8; 32]>>,
+    /// The indexes, by file, that hold whole every message this tree cites.
+    held: RefCell<BTreeSet<PathBuf>>,
+}
+
+impl Citations {
+    fn of(tree: &Tree) -> Self {
+        Self {
+            by_record: tree.docs.iter().map(|_| OnceCell::new()).collect(),
+            all: OnceCell::new(),
+            digests: OnceCell::new(),
+            held: RefCell::new(BTreeSet::new()),
+        }
+    }
+}
+
+/// Counts the records whose citations a context reads, over every context since the last reset,
+/// so a test sees which loads read citations and which read none.
+#[cfg(test)]
+pub(crate) mod citation_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static READ: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset() {
+        READ.with(|read| read.set(0));
+    }
+
+    pub(crate) fn read() -> usize {
+        READ.with(Cell::get)
+    }
+
+    pub(super) fn count() {
+        READ.with(|read| read.set(read.get() + 1));
+    }
 }
 
 impl Context {
@@ -81,6 +131,7 @@ impl Context {
                 .set(StateDir::new(initial_state_base.join(id)))
                 .map_err(|_| anyhow!("plugin state directory was not retained"))?;
         }
+        let citations = Citations::of(&tree);
         Ok(Self {
             config,
             tree,
@@ -90,6 +141,7 @@ impl Context {
             data: OnceCell::new(),
             index: OnceCell::new(),
             embedding: OnceCell::new(),
+            citations,
         })
     }
 
@@ -111,6 +163,61 @@ impl Context {
         self.index
             .get()
             .ok_or_else(|| anyhow!("index was not retained"))
+    }
+
+    /// Every pointer the record at `place` among this tree's records cites, with the thread each
+    /// names, as `ctx cite verify` finds them in a record's whole text
+    /// ([`crate::delta::cited_pointers`]), read once for this tree. `schemes` are this tree's
+    /// configured schemes, the same on every call.
+    pub(crate) fn cited_by_record(&self, place: usize, schemes: &Schemes) -> &BTreeSet<String> {
+        static NONE: BTreeSet<String> = BTreeSet::new();
+        match (
+            self.citations.by_record.get(place),
+            self.tree.docs.get(place),
+        ) {
+            (Some(cited), Some(document)) => cited.get_or_init(|| {
+                #[cfg(test)]
+                citation_probe::count();
+                crate::delta::cited_pointers(&document.raw, schemes)
+            }),
+            _ => &NONE,
+        }
+    }
+
+    /// Every pointer a record of this tree cites, with the thread each names: what the record
+    /// index holds whole besides what the eligibility rule keeps ([`crate::store::Keep`]).
+    pub(crate) fn cited(&self, schemes: &Schemes) -> &BTreeSet<String> {
+        self.citations.all.get_or_init(|| {
+            (0..self.tree.docs.len())
+                .flat_map(|place| self.cited_by_record(place, schemes).iter().cloned())
+                .collect()
+        })
+    }
+
+    /// The SHA-256 digest of each record's whole text, by its place among this tree's records:
+    /// what tells the record index which records changed since it last held their citations
+    /// whole.
+    pub(crate) fn record_digests(&self) -> &[[u8; 32]] {
+        use sha2::{Digest as _, Sha256};
+        self.citations.digests.get_or_init(|| {
+            self.tree
+                .docs
+                .iter()
+                .map(|document| Sha256::digest(document.raw.as_bytes()).into())
+                .collect()
+        })
+    }
+
+    /// Whether the index whose file is `store` was found holding whole every message this tree
+    /// cites ([`Context::note_citations_held`]).
+    pub(crate) fn citations_held(&self, store: &Path) -> bool {
+        self.citations.held.borrow().contains(store)
+    }
+
+    /// Notes that the index whose file is `store` holds whole every message this tree cites, so
+    /// a later load of it with this tree has nothing to check.
+    pub(crate) fn note_citations_held(&self, store: &Path) {
+        self.citations.held.borrow_mut().insert(store.to_path_buf());
     }
 
     /// Puts `next` in this context's place, with the search index this context built brought to
@@ -299,6 +406,7 @@ mod tests {
         let root = scratch()?;
         let config = TreeConfig::default();
         let tree = Tree::load(&root, &config)?;
+        let citations = super::Citations::of(&tree);
         let context = Context {
             config,
             tree,
@@ -308,6 +416,7 @@ mod tests {
             data: OnceCell::new(),
             index: OnceCell::new(),
             embedding: OnceCell::new(),
+            citations,
         };
 
         let result = context.state();

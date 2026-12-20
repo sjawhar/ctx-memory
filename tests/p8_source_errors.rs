@@ -133,7 +133,7 @@ fn store_only_verify_does_not_assume_external_builtin_named_schemes_are_verbatim
     let timestamp = DateTime::parse_from_rfc3339("2023-11-14T22:13:20Z")?.with_timezone(&Utc);
     let store = Store::open(
         &root.join("state/example/store.sqlite3"),
-        &root.join("state/example/sources.json"),
+        &ctx_memory::config::DataDir::new(root.join("state/example")),
         &root.join("state/example/resolved"),
     )?;
     store.put_all(

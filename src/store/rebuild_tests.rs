@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
 
 use super::tests::{at, pointer, record, remove_scratch, scratch, staging_files, window};
-use super::{claim_staging, companion, publish, Store};
+use super::{claim_staging, companion, publish, Keep, Store};
 use crate::config::{DataDir, StateDir};
 use crate::record::Record;
 use crate::windows::SourcedRecord;
@@ -80,7 +80,7 @@ fn a_released_staging_guard_leaves_a_later_claim_of_its_name_alone() -> Result<(
 #[test]
 fn a_replay_written_with_no_journal_is_a_write_ahead_log_file_once_journaled() -> Result<()> {
     let root = scratch("journaled-replay")?;
-    let sources = root.join("sources.json");
+    let sources = DataDir::new(root.clone());
     let resolved = root.join("resolved");
     let replay = |name: &str| -> Result<(PathBuf, Store)> {
         let path = root.join(name);
@@ -214,7 +214,13 @@ fn index_rows(path: &Path) -> Result<Vec<String>> {
     })? {
         rows.push(entry?);
     }
-    for table in ["record", "indexed", "source_metadata"] {
+    for table in [
+        "record",
+        "dropped",
+        "cited_record",
+        "indexed",
+        "source_metadata",
+    ] {
         let mut statement =
             conn.prepare(&format!("SELECT rowid, * FROM {table} ORDER BY rowid"))?;
         let columns = statement.column_count();
@@ -352,11 +358,7 @@ fn a_rebuild_makes_the_index_that_storing_each_window_in_fetch_order_makes() -> 
     super::write_source_verbatim(&data.sources(), "slack", true)?;
     // A live resolution's record, fetched between the second and the third windows.
     let resolved_at = at(11) + chrono::Duration::minutes(30);
-    let resolver = Store::open(
-        &root.join("resolver.sqlite3"),
-        &data.sources(),
-        &state.resolved(),
-    )?;
+    let resolver = Store::open(&root.join("resolver.sqlite3"), &data, &state.resolved())?;
     resolver.put_resolved(
         "echo",
         Some(true),
@@ -399,7 +401,7 @@ fn a_rebuild_makes_the_index_that_storing_each_window_in_fetch_order_makes() -> 
     swapped_order.swap(2, 3);
     let swapped = stored(&root.join("swapped.sqlite3"), &swapped_order)?;
 
-    drop(Store::rebuild(&data, &state)?);
+    drop(Store::rebuild(&data, &state, &Keep::everything())?);
     let rebuilt = index_rows(&state.store())?;
     remove_scratch(&root)?;
 
@@ -456,7 +458,7 @@ fn stored_in_order(
     ready: impl FnOnce(&Store) -> Result<()>,
     mut before: impl FnMut(&Store, &str) -> Result<()>,
 ) -> Result<Vec<String>> {
-    let store = Store::open(path, &data.sources(), &state.resolved())?;
+    let store = Store::open(path, data, &state.resolved())?;
     ready(&store)?;
     for id in ids {
         before(&store, id)?;
@@ -508,7 +510,7 @@ fn a_cold_replay_with_no_journal_is_synced_and_linked_as_a_write_ahead_log_store
         &[record("slack:C0EXAMPLE01/1", "the window text")],
     )?;
 
-    let store = Store::rebuild(&data, &state)?;
+    let store = Store::rebuild(&data, &state, &Keep::everything())?;
     let linked = store.rebuilt().map(|rebuilt| rebuilt.linked);
     let live = live_settings(&store)?;
     drop(store);
@@ -562,7 +564,7 @@ fn a_warm_replay_with_no_journal_is_copied_into_a_write_ahead_log_store() -> Res
         at(12),
         &[record("slack:C0EXAMPLE01/1", "the window text")],
     )?;
-    drop(Store::rebuild(&data, &state)?);
+    drop(Store::rebuild(&data, &state, &Keep::everything())?);
     window(
         &data,
         "20261025T130000Z-0000",
@@ -570,8 +572,8 @@ fn a_warm_replay_with_no_journal_is_copied_into_a_write_ahead_log_store() -> Res
         &[record("slack:C0EXAMPLE01/2", "a later text")],
     )?;
 
-    let held = Store::open(&state.store(), &data.sources(), &state.resolved())?;
-    let store = Store::rebuild(&data, &state)?;
+    let held = Store::open(&state.store(), &data, &state.resolved())?;
+    let store = Store::rebuild(&data, &state, &Keep::everything())?;
     let linked = store.rebuilt().map(|rebuilt| rebuilt.linked);
     let live = live_settings(&store)?;
     drop(store);
@@ -631,7 +633,7 @@ fn a_rebuild_reads_several_windows_at_a_time_and_each_once() -> Result<()> {
         crate::windows::read_probe::slow_down(dir, std::time::Duration::from_millis(40));
     }
 
-    drop(Store::rebuild(&data, &state)?);
+    drop(Store::rebuild(&data, &state, &Keep::everything())?);
     let passes = [MANIFEST, RECORDS].map(|file| {
         let each = dirs
             .iter()
@@ -699,7 +701,7 @@ fn windows_larger_than_the_byte_limit_rebuild_one_at_a_time() -> Result<()> {
     )?;
 
     super::REPLAY_AHEAD_BYTES_IN_TEST.with(|limit| limit.set(Some(1024)));
-    let rebuilt = Store::rebuild(&data, &state);
+    let rebuilt = Store::rebuild(&data, &state, &Keep::everything());
     super::REPLAY_AHEAD_BYTES_IN_TEST.with(|limit| limit.set(None));
     drop(rebuilt?);
     let found = index_rows(&state.store())?;
@@ -783,7 +785,7 @@ fn backfilled_windows_stay_in_fetch_order_when_reads_finish_out_of_order() -> Re
         |_, _| Ok(()),
     )?;
 
-    let rebuilt = Store::rebuild(&data, &state)?;
+    let rebuilt = Store::rebuild(&data, &state, &Keep::everything())?;
     let versions = rebuilt
         .versions(&pointer("slack:C0EXAMPLE01/edited")?)?
         .into_iter()
@@ -805,11 +807,12 @@ fn backfilled_windows_stay_in_fetch_order_when_reads_finish_out_of_order() -> Re
     Ok(())
 }
 
-/// A window whose records cannot be read stops the rebuild part way, while readers are
-/// reading the windows after it or waiting for room to read ahead (twenty windows, more
-/// than the replay reads ahead): the rebuild fails within a minute with that window's error,
-/// publishes nothing, leaves no staging file, and a store that existed keeps every row it
-/// had.
+/// A record no index can hold, one whose pointer is not canonical, stops the rebuild part way,
+/// while readers are reading the windows after it or waiting for room to read ahead (twenty
+/// windows, more than the replay reads ahead): the rebuild fails within a minute with that
+/// record's error, publishes nothing, leaves no staging file, and a store that existed keeps
+/// every row it had. A window that cannot be read is not such a failure: the rebuild leaves it
+/// unread for the next load ([`Store::rebuild`]).
 #[test]
 fn a_rebuild_that_fails_part_way_publishes_nothing() -> Result<()> {
     let root = scratch("fails-part-way")?;
@@ -830,11 +833,11 @@ fn a_rebuild_that_fails_part_way_publishes_nothing() -> Result<()> {
             );
         }
     }
-    std::fs::write(
-        data.windows()
-            .join("20261025T030000Z-0000")
-            .join("records.jsonl"),
-        b"{ not a record\n",
+    window(
+        &data,
+        "20261025T030000Z-0000",
+        at(3),
+        &[record("no-scheme-here", "text")],
     )?;
     // How the rebuild ended: `None` when it succeeded, else its error.
     let rebuild_within_a_minute = || -> Result<Option<String>> {
@@ -842,7 +845,11 @@ fn a_rebuild_that_fails_part_way_publishes_nothing() -> Result<()> {
         let data_root = root.join("data");
         let state_root = root.join("state");
         std::thread::spawn(move || {
-            let outcome = Store::rebuild(&DataDir::new(data_root), &StateDir::new(state_root));
+            let outcome = Store::rebuild(
+                &DataDir::new(data_root),
+                &StateDir::new(state_root),
+                &Keep::everything(),
+            );
             let _ = sent.send(outcome.err().map(|error| format!("{error:#}")));
         });
         received
@@ -850,16 +857,16 @@ fn a_rebuild_that_fails_part_way_publishes_nothing() -> Result<()> {
             .context("the rebuild did not end within a minute")
     };
     let names_the_window = |error: &Option<String>| {
-        error.as_deref().is_some_and(|text| {
-            text.contains("20261025T030000Z-0000") && text.contains("records.jsonl line 1")
-        })
+        error
+            .as_deref()
+            .is_some_and(|text| text.contains("no-scheme-here") && text.contains("not canonical"))
     };
 
     let cold_error = rebuild_within_a_minute()?;
     let cold_store = state.store().exists();
     let cold_staging = staging_files(&state)?;
 
-    let existing = Store::open(&state.store(), &data.sources(), &state.resolved())?;
+    let existing = Store::open(&state.store(), &data, &state.resolved())?;
     existing.put_all(
         "slack",
         &[record("slack:C0EXAMPLE01/kept", "a kept text")],
@@ -915,7 +922,7 @@ fn a_rebuild_leaves_out_a_window_that_is_not_complete() -> Result<()> {
             .join("rendered.md"),
     )?;
 
-    let store = Store::rebuild(&data, &state)?;
+    let store = Store::rebuild(&data, &state, &Keep::everything())?;
     let kept = store
         .get(&pointer("slack:C0EXAMPLE01/1")?)?
         .map(|found| found.text);
@@ -962,14 +969,14 @@ fn a_rebuild_removes_the_staging_files_no_running_rebuild_holds() -> Result<()> 
     for path in &orphans {
         std::fs::write(path, b"a replay a killed rebuild left")?;
     }
-    drop(Store::rebuild(&data, &state)?);
+    drop(Store::rebuild(&data, &state, &Keep::everything())?);
     let orphans_left = orphans.iter().filter(|path| path.exists()).count();
 
     let running = staging("rebuilding-0-7");
     std::fs::write(&running, b"a running rebuild's replay")?;
     let other_lock = std::fs::File::create(staging("rebuild-lock"))?;
     fs2::FileExt::lock_shared(&other_lock)?;
-    drop(Store::rebuild(&data, &state)?);
+    drop(Store::rebuild(&data, &state, &Keep::everything())?);
     let running_left = running.exists();
     drop(other_lock);
     remove_scratch(&root)?;

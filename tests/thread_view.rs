@@ -507,7 +507,8 @@ fn scheme_stream(key: &str) -> &'static str {
 fn scheme_persisted(f: &Fixture, scheme: &str) -> Result<Value> {
     let data = ctx_memory::config::DataDir::new(f.root.join("data"));
     let state = ctx_memory::config::StateDir::new(f.state.join("example"));
-    let store = ctx_memory::store::Store::load(&data, &state)?;
+    let store =
+        ctx_memory::store::Store::load(&data, &state, &ctx_memory::store::Keep::everything())?;
     let mut members = BTreeMap::new();
     let mut keys = BTreeMap::new();
     for (key, pointers) in scheme_groups(scheme) {

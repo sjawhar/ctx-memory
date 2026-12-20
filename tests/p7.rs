@@ -71,7 +71,7 @@ fn pointer(text: &str) -> Pointer {
 fn tree_store(state_base: &Path) -> Result<Store> {
     Store::open(
         &state_base.join("example/store.sqlite3"),
-        &state_base.join("example/sources.json"),
+        &ctx_memory::config::DataDir::new(state_base.join("example")),
         &state_base.join("example/resolved"),
     )
 }
@@ -119,7 +119,7 @@ fn store_keeps_every_version_and_thread_orders_by_timestamp() -> Result<()> {
     let root = scratch("store")?;
     let store = Store::open(
         &root.join("store.sqlite3"),
-        &root.join("sources.json"),
+        &ctx_memory::config::DataDir::new(root.clone()),
         &root.join("resolved"),
     )?;
     let fetched_at = DateTime::from_timestamp(1_700_000_010, 0).context("fetch time is valid")?;
@@ -161,7 +161,7 @@ fn store_keeps_every_version_and_thread_orders_by_timestamp() -> Result<()> {
 fn concurrent_reader_never_sees_a_partial_write() -> Result<()> {
     let root = scratch("concurrent-store")?;
     let store_path = root.join("store.sqlite3");
-    let sources_path = root.join("sources.json");
+    let sources_path = ctx_memory::config::DataDir::new(root.clone());
     let resolved_path = root.join("resolved");
     let writer_store = Store::open(&store_path, &sources_path, &resolved_path)?;
     let reader_store = Store::open(&store_path, &sources_path, &resolved_path)?;

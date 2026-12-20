@@ -8,7 +8,7 @@ use crate::context::Context;
 use crate::ledger::{self, Entry, Outcome, ENTRY_VERSION};
 use crate::protocol::{Committed, Finding, ThreadStamp};
 use crate::redact::credentials_in;
-use crate::store::Store;
+use crate::store::{Keep, Store};
 use crate::unit::Held;
 use crate::windows::WindowId;
 
@@ -134,7 +134,7 @@ fn no_window(error: &anyhow::Error) -> String {
 /// The thread `key` as the store holds it, or why a stamp naming it names nothing: the store
 /// holds no message of it.
 fn held_thread(context: &Context, key: &str) -> Result<std::result::Result<Held, String>> {
-    let store = Store::load(context.data()?, context.state()?)?;
+    let store = Store::load(context.data()?, context.state()?, &Keep::of(context)?)?;
     Ok(crate::unit::held(&store, key)?.ok_or_else(|| {
         format!("the store holds no message of thread {key}, so its stamp names no thread")
     }))

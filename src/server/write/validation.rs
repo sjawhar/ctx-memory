@@ -10,6 +10,7 @@ use crate::context::Context;
 use crate::protocol::Finding;
 use crate::redact::{credentials_in, redacted};
 use crate::resolve;
+use crate::store::Keep;
 use crate::sweep;
 use crate::tree::{wikilinks, Doc, Resolution, Tree};
 
@@ -160,11 +161,16 @@ impl Base<'_> {
 ///
 /// The tree holds every file of the write, so a link from one record of a batch to another
 /// finds its target, and the sweep runs once for the whole write.
+///
+/// The quote check loads the index under `keep`, which a caller gives the citations of the tree
+/// already published, so a citation only this write makes holds nothing whole while the write
+/// may still be refused.
 pub(super) fn check(
     context: &Context,
     edits: &[Edit<'_>],
     base: Base<'_>,
     added: &[String],
+    keep: &Keep<'_>,
 ) -> Result<Checked> {
     let loaded = |path: &str| {
         context
@@ -206,7 +212,7 @@ pub(super) fn check(
                 .any(|edit| document.rel == Path::new(&edit.path))
         })
         .collect();
-    let verification = resolve::verify_documents(context, &written, false)?;
+    let verification = resolve::verify_documents_under(context, keep, &written, false)?;
     // A record can carry many quotes from one source, so a quote finding names the record's
     // line it is on, and says how a writer finds the words that do hold.
     for broken in verification.broken {

@@ -300,7 +300,7 @@ fn text_at<'v>(value: &'v Value, pointer: &str) -> Result<&'v str> {
 fn open_store(root: &Path) -> Result<Store> {
     Store::open(
         &root.join("state/example/store.sqlite3"),
-        &root.join("data/sources.json"),
+        &ctx_memory::config::DataDir::new(root.join("data")),
         &root.join("state/example/resolved"),
     )
 }

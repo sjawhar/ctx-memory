@@ -222,7 +222,8 @@ fn peak_of_rebuild(label: &str, windows: usize, records: usize) -> Result<usize>
 
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
-    let store = Store::rebuild(&data, &state).context("rebuilding the index")?;
+    let store = Store::rebuild(&data, &state, &ctx_memory::store::Keep::everything())
+        .context("rebuilding the index")?;
     let peak = PEAK.load(Ordering::Relaxed).saturating_sub(before);
     drop(store);
 
@@ -353,7 +354,8 @@ fn a_rebuild_of_large_windows_holds_its_byte_limit_and_one_parsed_window() -> Re
 
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
-    let store = Store::rebuild(&data, &state).context("rebuilding the large share")?;
+    let store = Store::rebuild(&data, &state, &ctx_memory::store::Keep::everything())
+        .context("rebuilding the large share")?;
     let rebuild = PEAK.load(Ordering::Relaxed).saturating_sub(before);
     drop(store);
     remove_scratch(&root)?;
@@ -373,6 +375,161 @@ fn a_rebuild_of_large_windows_holds_its_byte_limit_and_one_parsed_window() -> Re
         "a rebuild of {LARGE_WINDOWS} windows of {LARGE_WINDOW_BYTES} bytes or more held \
          {rebuild} bytes, over the byte limit of {AHEAD_BYTES} bytes and two parsed windows of \
          {one_parsed} bytes each: it holds the windows it reads ahead parsed."
+    );
+    Ok(())
+}
+
+/// Writes one large, unrelated JSONL record without retaining its raw payload in the fixture.
+fn large_unrelated_record(file: &mut impl std::io::Write, pointer: &str) -> Result<()> {
+    write!(
+        file,
+        "{{\"source\":\"slack\",\"record\":{{\"pointer\":\"{pointer}\",\"stream\":\"C0EXAMPLE01\",\"ts\":\"2026-10-25T12:00:00Z\",\"text\":\"unrelated\",\"raw\":{{\"items\":["
+    )?;
+    for number in 0..70_000 {
+        if number != 0 {
+            write!(file, ",")?;
+        }
+        write!(
+            file,
+            "{{\"kind\":\"word\",\"text\":\"payload\",\"nested\":{{\"index\":{number},\"flag\":true}}}}"
+        )?;
+    }
+    writeln!(file, "]}}}}}}")?;
+    Ok(())
+}
+
+/// How many versions of `pointer` the index in `state` holds in `table`, `record` or `dropped`.
+fn versions_in(state: &StateDir, table: &str, pointer: &str) -> Result<i64> {
+    Ok(rusqlite::Connection::open(state.store())?.query_row(
+        &format!("SELECT COUNT(*) FROM {table} WHERE pointer = ?1"),
+        [pointer],
+        |row| row.get(0),
+    )?)
+}
+
+/// The state of an index built under `keep` from a copy of `window` alone, under `root`: the
+/// premise of a promotion test, what that window notes before a later one holds it whole.
+fn built_from_alone(
+    root: &Path,
+    window: &Path,
+    keep: &ctx_memory::store::Keep<'_>,
+) -> Result<StateDir> {
+    let alone = DataDir::new(root.join("alone"));
+    let copy = alone
+        .windows()
+        .join(window.file_name().context("the window's name")?);
+    fs::create_dir_all(&copy)?;
+    for name in ["manifest.json", "records.jsonl", "rendered.md"] {
+        fs::copy(window.join(name), copy.join(name))?;
+    }
+    let state = StateDir::new(root.join("alone-state"));
+    drop(Store::rebuild(&alone, &state, keep)?);
+    Ok(state)
+}
+
+/// A large unrelated record in an older window is not materialized beside the current parsed
+/// window just to promote one small noted message. The two windows themselves are real files.
+#[test]
+fn promotion_does_not_materialize_an_unrelated_large_record() -> Result<()> {
+    use ctx_memory::config::TreeConfig;
+    use ctx_memory::eligibility::Eligibility;
+    use ctx_memory::store::Keep;
+    use std::io::Write as _;
+
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    peak_of_rebuild("promotion-warm-up", 1, 1)?;
+    let root = scratch("promotion-unrelated-large")?;
+    let data = DataDir::new(root.join("data"));
+    let state = StateDir::new(root.join("state"));
+    share(&data, 2, 0)?;
+    let windows = windows::after(&data.windows(), None)?;
+    let first = windows.first().context("first window")?;
+    let second = windows.get(1).context("second window")?;
+    let mut bot = Record {
+        pointer: "github:example-org/tasks#7/comment/13".to_owned(),
+        stream: "github:example-org/tasks".to_owned(),
+        ts: at(0)?,
+        label: Some("comment".to_owned()),
+        author: Some("ci[bot]".to_owned()),
+        author_id: None,
+        thread: None,
+        title: None,
+        url: None,
+        text: "the bot message".to_owned(),
+        aliases: Vec::new(),
+        context: false,
+        raw: serde_json::Value::Null,
+    };
+    for (window, context) in [(first, false), (second, true)] {
+        let path = window.dir.join("records.jsonl");
+        let mut file = std::io::BufWriter::new(fs::File::create(&path)?);
+        large_unrelated_record(&mut file, &format!("slack:C0EXAMPLE01/{context}"))?;
+        bot.context = context;
+        serde_json::to_writer(
+            &mut file,
+            &SourcedRecord {
+                source: "slack".to_owned(),
+                record: bot.clone(),
+            },
+        )?;
+        writeln!(file)?;
+        file.flush()?;
+    }
+
+    let raw_bytes = fs::metadata(first.dir.join("records.jsonl"))?.len()
+        + fs::metadata(second.dir.join("records.jsonl"))?.len();
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let parsed = first.records_by_source()?;
+    let one_parsed = PEAK.load(Ordering::Relaxed).saturating_sub(before);
+    drop(parsed);
+    let config: TreeConfig = toml::from_str(
+        "version = 1\nid = \"example\"\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n",
+    )?;
+    let keep = Keep::with(
+        Eligibility::configured(&config)?,
+        std::collections::BTreeSet::new(),
+    );
+    // The first window alone, built under the same rule, notes the bot's message: the premise
+    // of the promotion the second window's context copy makes.
+    let noted_first = versions_in(
+        &built_from_alone(&root, &first.dir, &keep)?,
+        "dropped",
+        &bot.pointer,
+    )?;
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let rebuilt = Store::rebuild(&data, &state, &keep)?;
+    let peak = PEAK.load(Ordering::Relaxed).saturating_sub(before);
+    drop(rebuilt);
+    let promoted = (
+        versions_in(&state, "dropped", &bot.pointer)?,
+        versions_in(&state, "record", &bot.pointer)? > 0,
+    );
+    remove_scratch(&root)?;
+
+    assert_eq!(
+        noted_first, 1,
+        "control: the first window notes the bot's message"
+    );
+    assert_eq!(
+        promoted,
+        (0, true),
+        "the second window holds the message whole"
+    );
+
+    let raw = usize::try_from(raw_bytes)?;
+    let bound = one_parsed + raw + one_parsed / 2 + (4 << 20);
+    println!("one parsed={one_parsed} bytes, two raw={raw} bytes, promotion peak={peak} bytes, bound={bound} bytes");
+    assert!(
+        one_parsed / 2 > raw + (4 << 20),
+        "control: the slack in the bound, {} bytes, must be smaller than the {one_parsed} bytes \
+         a second parsed copy of the record would add",
+        raw + one_parsed / 2 + (4 << 20)
+    );
+    assert!(
+        peak <= bound,
+        "promotion materialized the unrelated older record"
     );
     Ok(())
 }

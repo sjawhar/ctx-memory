@@ -2587,7 +2587,7 @@ mod replay {
     fn current_text(state: &Path, pointer: &str) -> Result<Option<String>> {
         let store = Store::open(
             &data(state).join("store.sqlite3"),
-            &data(state).join("sources.json"),
+            &ctx_memory::config::DataDir::new(data(state)),
             &data(state).join("resolved"),
         )?;
         let (scheme, locator) = pointer.split_once(':').context("a pointer has a scheme")?;

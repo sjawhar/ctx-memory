@@ -37,7 +37,7 @@ use crate::lease::{self, Lease};
 use crate::output::{Outcome, Sink};
 use crate::protocol;
 use crate::redact::one_line;
-use crate::store::Store;
+use crate::store::{Keep, Store};
 use crate::windows;
 
 pub use identity::{Caller, Via};
@@ -119,8 +119,11 @@ pub struct ServeArgs {
     /// in batches of 200 records that each hold the tree for themselves alone, and prints
     /// `cite audit: <n> quotes, <b> broken`, with a `cite audit: broken <path>: <pointer>` line
     /// before it for each quote that does not hold and each claim nothing could check, counted in
-    /// `<b>` too. Unset, no audit runs. A remote `cite verify`
-    /// must name its records, so this is the one whole-tree check of quotes a server makes.
+    /// `<b>` too. A record it cannot check at all gets one `cite audit: failed <path>: <why>` line
+    /// before the summary, the audit goes on to the next record, and the summary then reads
+    /// `cite audit: <n> quotes, <b> broken, <f> failed`, `<f>` counting those records. Unset, no
+    /// audit runs. A remote `cite verify` must name its records, so this is the one whole-tree
+    /// check of quotes a server makes.
     #[arg(long, value_name = "HOUR", value_parser = clap::value_parser!(u8).range(0..=23))]
     pub cite_audit_hour: Option<u8>,
 }
@@ -1010,8 +1013,9 @@ fn follow(shared: Arc<Shared>, interval: u64) -> tokio::task::JoinHandle<()> {
 /// `/v1/ready` held traffic until now or a request waited out the rest of the build
 /// ([`Shared::open_handover`]).
 ///
-/// Which directories it reads is taken under the tree lock, as a follow pass takes them, and
-/// the lock is given back before the record index's build.
+/// Which directories it reads, and what of the share the index holds whole (the tree's rule and
+/// citations, [`Keep::read_now`]), are taken under the tree lock, as a follow pass takes them,
+/// and the lock is given back before the record index's build.
 fn warm_index(shared: Arc<Shared>, handover: Duration) {
     tokio::spawn(async move {
         let building = Arc::clone(&shared);
@@ -1019,8 +1023,19 @@ fn warm_index(shared: Arc<Shared>, handover: Duration) {
             // The guard goes before the replay: the record index's build holds no tree.
             let windows = building
                 .tree()
-                .and_then(|context| dirs_of(&context))
-                .and_then(|(data, state)| index_windows(&data, &state));
+                .and_then(|context| Ok((dirs_of(&context)?, Keep::read_now(&context)?)))
+                .and_then(|((data, state), keep)| index_windows(&data, &state, &keep));
+            // The digests of the records' citations are written here too, so the first command
+            // after a start does not read every record's citations while it holds the tree.
+            // The context keeps that it found them held, so that command reads nothing more.
+            let citations = windows.and_then(|()| {
+                building.tree().and_then(|context| {
+                    let (data, state) = dirs_of(&context)?;
+                    Store::load(&data, &state, &Keep::of(&context)?)
+                        .map(drop)
+                        .context("noting the tree's citations")
+                })
+            });
             // The search index is built here too, so the first search after a start does not
             // build it while it holds the tree. Later reloads carry it (`Context::replace`).
             let search = building.tree().and_then(|context| {
@@ -1029,7 +1044,7 @@ fn warm_index(shared: Arc<Shared>, handover: Duration) {
                     .map(drop)
                     .context("building the search index")
             });
-            windows.and(search)
+            citations.and(search)
         })
         .await;
         match indexed {
@@ -1115,7 +1130,13 @@ fn warm_open(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
 /// every read waited that out.
 ///
 /// Which directories it indexes is read under that same lock, after the pull: a pull can
-/// bring a `ctx.toml` that names other ones, and the pass must index what a read now reads.
+/// bring a `ctx.toml` that names other ones, and the pass must index what a read now reads. So
+/// is what it keeps whole. A pass that finds no usable index, as after a failed start build or
+/// the restore step after a hand edit of the share, rebuilds it holding whole what the tree
+/// cites, as the start does ([`Keep::read_now`]). Any other pass only reads new windows in,
+/// under the eligibility rule with no citation read ([`Keep::without_citations`]): the windows
+/// a fetch wrote since the last pass hold no message the rule drops, the fetch having left
+/// those out, and a read that names a message noted without its body reads it from its window.
 ///
 /// A failed pull is not the end of the pass: the windows the fetch job wrote are on the
 /// share, not in the clone, so they are still indexed while the remote is unreachable.
@@ -1132,9 +1153,17 @@ fn follow_once(shared: &Shared) -> Result<()> {
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
-        (pulled, dirs_of(&tree))
+        let dirs = dirs_of(&tree).and_then(|(data, state)| {
+            let keep = if Store::needs_rebuild(&state)? {
+                Keep::read_now(&tree)?
+            } else {
+                Keep::without_citations(&tree)
+            };
+            Ok(((data, state), keep))
+        });
+        (pulled, dirs)
     };
-    let indexed = dirs.and_then(|(data, state)| index_windows(&data, &state));
+    let indexed = dirs.and_then(|((data, state), keep)| index_windows(&data, &state, &keep));
     pulled.and(indexed)
 }
 
@@ -1175,12 +1204,13 @@ fn follow_main(repo: Repo, tree: &mut Context, root: &Path, shared: &Shared) -> 
     pulled
 }
 
-/// Reads into this copy's index every completed window it has not read yet, oldest first.
+/// Reads into this copy's index every completed window it has not read yet, oldest first,
+/// holding whole what `keep` keeps.
 ///
 /// [`Store::load`] records each window it reads, so later passes read only missing windows,
 /// including backfills whose identifiers precede windows the index already holds.
-fn index_windows(data: &DataDir, state: &StateDir) -> Result<()> {
-    Store::load(data, state)
+fn index_windows(data: &DataDir, state: &StateDir, keep: &Keep<'_>) -> Result<()> {
+    Store::load(data, state, keep)
         .map(drop)
         .context("bringing this copy's record index up to the share")
 }
@@ -1658,13 +1688,12 @@ mod tests {
         let passed = pass.join();
         // Read as the pass left it: `Store::load` reads the share itself, so it would find the
         // window whether the pass had indexed it or not.
-        let found =
-            Store::open(&index.store(), &share.sources(), &index.resolved()).and_then(|store| {
-                store.get(&Pointer {
-                    scheme: "echo".to_owned(),
-                    locator: "C0EXAMPLE01/record".to_owned(),
-                })
-            });
+        let found = Store::open(&index.store(), &share, &index.resolved()).and_then(|store| {
+            store.get(&Pointer {
+                scheme: "echo".to_owned(),
+                locator: "C0EXAMPLE01/record".to_owned(),
+            })
+        });
         std::fs::remove_dir_all(&root)?;
 
         if let Some(stall) = stalled {
@@ -1717,7 +1746,7 @@ mod tests {
             std::fs::remove_dir_all(&state)?;
         }
         let as_left = |stream: &str| -> Result<Option<String>> {
-            let store = Store::open(&index.store(), &share.sources(), &index.resolved())?;
+            let store = Store::open(&index.store(), &share, &index.resolved())?;
             Ok(store
                 .get(&Pointer {
                     scheme: "echo".to_owned(),
@@ -1770,6 +1799,69 @@ mod tests {
         assert!(
             waited.is_ok(),
             "a build that finished with nobody listening left every later request waiting"
+        );
+        Ok(())
+    }
+
+    /// The start build holds whole, as the replay meets it, each message the tree cites, and
+    /// notes none of them: a cited message noted there would be read back from its window at the
+    /// end of the start, where the replay already had it in hand. Control: the uncited bot
+    /// comment of the same window is noted.
+    #[tokio::test]
+    async fn the_start_build_never_notes_a_cited_message() -> Result<()> {
+        const CITED: &str = "github:example-org/tasks#7/comment/13";
+        const UNCITED: &str = "github:example-org/tasks#7/comment/14";
+        let id = format!("ctx-start-cites-{}", std::process::id());
+        let root = std::env::temp_dir().join(&id);
+        let data = root.join("data");
+        let window = data.join("windows/20260102T000000Z-0000");
+        std::fs::create_dir_all(&window)?;
+        std::fs::create_dir_all(root.join("decisions"))?;
+        std::fs::write(
+            root.join("ctx.toml"),
+            format!(
+                "version = 1\nid = \"{id}\"\ndata_dir = \"{}\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n",
+                data.display()
+            ),
+        )?;
+        std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
+        std::fs::write(
+            root.join("decisions/cites.md"),
+            format!("---\ntype: decision\nstatus: open\n---\nThe bot said so in {CITED}.\n"),
+        )?;
+        std::fs::write(
+            window.join("manifest.json"),
+            "{\"version\":1,\"window\":\"20260102T000000Z-0000\",\"generated_at\":\"2026-01-02T00:00:00Z\",\"window_end\":\"2026-01-02T00:00:00Z\",\"sources\":{},\"warnings\":[],\"exit_status\":\"ok\"}\n",
+        )?;
+        let comment = |pointer: &str| {
+            format!(
+                "{{\"source\":\"github\",\"record\":{{\"pointer\":\"{pointer}\",\"stream\":\"github:example-org/tasks\",\"ts\":\"2026-01-01T23:00:00Z\",\"label\":\"comment\",\"author\":\"ci[bot]\",\"text\":\"lint passed\"}}}}\n"
+            )
+        };
+        std::fs::write(
+            window.join("records.jsonl"),
+            [comment(CITED), comment(UNCITED)].concat(),
+        )?;
+        std::fs::write(window.join("rendered.md"), "# window\n")?;
+        let shared = Arc::new(Shared::new(Context::open_isolated(
+            &root,
+            &root.join("state"),
+        )?)?);
+        super::warm_index(Arc::clone(&shared), std::time::Duration::ZERO);
+        let built =
+            tokio::time::timeout(std::time::Duration::from_secs(120), shared.index_ready()).await;
+        let noted = crate::store::note_probe::noted_under(&root.join("state"));
+        drop(shared);
+        std::fs::remove_dir_all(&root)?;
+
+        assert!(built.is_ok(), "the start build did not end");
+        assert!(
+            noted.contains(UNCITED),
+            "control: the start build notes the uncited comment: {noted:?}"
+        );
+        assert!(
+            !noted.contains(CITED),
+            "the start build noted the cited comment: {noted:?}"
         );
         Ok(())
     }
