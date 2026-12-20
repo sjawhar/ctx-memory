@@ -407,8 +407,8 @@ fn turns_input_per_minute_and_rate_limits_count_only_model_calls() -> Result<()>
 
 /// Run B's join 3 misses are counted by zone from the two texts of the one `ctx thread:` form,
 /// each zone with both counts: one `zone IST not in NOTES_ZONES` line and one `no event for zone
-/// CST` line give IST 1 not in the table and CST 1 with no event. A line of another form, for a
-/// message of its own, counts nothing, so IST stays 1.
+/// CST` line give IST 1 not in the table and CST 1 with no event. A line of another form carrying
+/// either text, each for a message of its own, counts nothing, so IST and CST stay 1.
 #[test]
 fn join_3_misses_are_counted_by_zone_from_the_two_texts_of_the_one_form() -> Result<()> {
     for other_form in [false, true] {
@@ -420,7 +420,8 @@ fn join_3_misses_are_counted_by_zone_from_the_two_texts_of_the_one_form() -> Res
         );
         if other_form {
             errors.push_str(
-                "run-cycle: ctx thread: drive:notes-3 join 3: zone IST not in NOTES_ZONES\n",
+                "run-cycle: ctx thread: drive:notes-3 join 3: zone IST not in NOTES_ZONES\n\
+                 run-cycle: ctx thread: drive:notes-4 join 3: no event for zone CST\n",
             );
         }
         std::fs::write(rig.root.join("errors-B"), &errors)?;
@@ -627,57 +628,74 @@ fn omitted_b_is_read_from_server_b() -> Result<()> {
 }
 
 /// Run C extracts each thread run B held, since B's ledger has no entry for it, and a commit of
-/// such a thread catches up on B's work: with B holding `echo:C0EXAMPLE01`, run C's commit for
-/// it counts in `catch_up_commits`, with its thread, and neither in `second_run_commits` nor in
-/// the C3 mechanical line. Runs C and Cprime still run after B failed.
+/// such a thread catches up on B's work (design §8 step 6 (d)): with B holding
+/// `echo:C0EXAMPLE01`, run C's commit for it, which puts both records, counts in none of run C's
+/// three totals (`second_run_commits`, `runs.C.changed_puts`, `runs.C.commits_unexplained`) nor
+/// in the C3 mechanical line, and is reported apart as `catch_up_commits` 1, with its 2 changed
+/// puts and its thread. Every other run-C commit still counts in all three: a second commit of
+/// run C with no `Ctx-Thread` trailer gives each total 1. Runs C and Cprime still run after B
+/// failed, and the trial fails.
 #[test]
 fn run_cs_commits_for_threads_run_b_held_are_catch_up_commits() -> Result<()> {
-    let rig = Rig::new()?;
-    std::fs::write(rig.root.join("held"), "B echo:C0EXAMPLE01\n")?;
-    let out = rig.run(false, false)?;
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    let summary = rig.json("summary.json")?;
-    assert_eq!(
-        summary.get("second_run_commits"),
-        Some(&json!(0)),
-        "{summary}"
-    );
-    assert_eq!(
-        summary.get("second_run_writes"),
-        Some(&json!([])),
-        "{summary}"
-    );
-    assert_eq!(
-        summary.get("catch_up_commits"),
-        Some(&json!(1)),
-        "{summary}"
-    );
-    assert_eq!(
-        summary.pointer("/catch_up_writes/0/thread"),
-        Some(&json!("echo:C0EXAMPLE01")),
-        "{summary}"
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("second-run commits 0"), "{stdout}");
-    let runs = rig.lines("runs");
-    for run in ["trial-C|", "trial-Cprime|"] {
-        assert!(runs.iter().any(|line| line.starts_with(run)), "{runs:?}");
+    for (untrailered, second_run, puts, unexplained) in [(false, 0, 0, 0), (true, 1, 1, 1)] {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("held"), "B echo:C0EXAMPLE01\n")?;
+        if untrailered {
+            std::fs::write(rig.root.join("c-untrailered"), "")?;
+        }
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        let summary = rig.json("summary.json")?;
+        for (field, want) in [
+            ("/second_run_commits", json!(second_run)),
+            ("/runs/C/changed_puts", json!(puts)),
+            ("/runs/C/commits_unexplained", json!(unexplained)),
+            ("/catch_up_commits", json!(1)),
+            ("/catch_up_changed_puts", json!(2)),
+            ("/catch_up_threads", json!(["echo:C0EXAMPLE01"])),
+            ("/catch_up_writes/0/thread", json!("echo:C0EXAMPLE01")),
+        ] {
+            assert_eq!(
+                summary.pointer(field),
+                Some(&want),
+                "{field}, untrailered {untrailered}: {summary}"
+            );
+        }
+        assert_eq!(
+            summary.pointer("/second_run_writes/0/thread"),
+            untrailered.then(|| json!("")).as_ref(),
+            "{summary}"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(&format!("second-run commits {second_run},")),
+            "{stdout}"
+        );
+        let runs = rig.lines("runs");
+        for run in ["trial-C|", "trial-Cprime|"] {
+            assert!(runs.iter().any(|line| line.starts_with(run)), "{runs:?}");
+        }
     }
     Ok(())
 }
 
-/// A run's done and held threads come from its `extract_end` lines: two threads whose line
-/// carries a window and one whose line carries `null` give done 2 and held 1. The run also prints
-/// the summary line `ctx extract:` gives operators, saying the third thread was written, and the
-/// stand-in writes every thread's ledger entry, so a count read from either says 3.
+/// A run's done and held threads come from its `extract_end` lines, by the runner's coverage rule
+/// (`contract.jq`'s `extract_covered`): two threads whose line carries a window give done 2, and
+/// one whose line carries `null`, one whose line carries `../x`, which is no window, and one that
+/// printed two lines, the first carrying a window, are held. The run also prints the summary line
+/// `ctx extract:` gives operators, saying the third thread was written, and the stand-in writes
+/// every thread's ledger entry, so a count read from either says more.
 #[test]
 fn done_and_held_come_from_the_extract_end_lines_alone() -> Result<()> {
     let rig = Rig::new()?;
     std::fs::write(
         rig.root.join("threads.txt"),
-        "echo:C0EXAMPLE01/reply\necho:C0EXAMPLE02/reply\necho:C0EXAMPLE03/reply\n",
+        "echo:C0EXAMPLE01/reply\necho:C0EXAMPLE02/reply\necho:C0EXAMPLE03/reply\necho:C0EXAMPLE04/reply\necho:C0EXAMPLE05/reply\n",
     )?;
     let held = json!({"type":"extract_end","thread":"echo:C0EXAMPLE03","covered_through":null});
+    let no_window =
+        json!({"type":"extract_end","thread":"echo:C0EXAMPLE04","covered_through":"../x"});
+    let second = json!({"type":"extract_end","thread":"echo:C0EXAMPLE05","covered_through":null});
     write_lines(
         &rig,
         "lines-B",
@@ -709,6 +727,25 @@ fn done_and_held_come_from_the_extract_end_lines_alone() -> Result<()> {
                 30000,
             ),
             held,
+            turn(
+                "trial-B.t4",
+                "echo:C0EXAMPLE04",
+                "toolUse",
+                0.5,
+                [1000, 0, 0],
+                30000,
+            ),
+            no_window,
+            turn(
+                "trial-B.t5",
+                "echo:C0EXAMPLE05",
+                "toolUse",
+                0.5,
+                [1000, 0, 0],
+                30000,
+            ),
+            ended("echo:C0EXAMPLE05"),
+            second,
         ],
     )?;
     std::fs::write(
@@ -724,7 +761,11 @@ fn done_and_held_come_from_the_extract_end_lines_alone() -> Result<()> {
     );
     assert_eq!(
         summary.pointer("/runs/B/held"),
-        Some(&json!(["echo:C0EXAMPLE03"])),
+        Some(&json!([
+            "echo:C0EXAMPLE03",
+            "echo:C0EXAMPLE04",
+            "echo:C0EXAMPLE05"
+        ])),
         "{summary}"
     );
     Ok(())

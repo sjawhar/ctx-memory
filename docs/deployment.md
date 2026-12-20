@@ -239,7 +239,7 @@ The lease renews every 30 seconds in the background; each renewal checks ownersh
 
 With `CTX_INGEST_MODE=threads`, the runner reads `ctx pending --threads --json` and starts at most `CTX_EXTRACT_WORKERS` `ctx extract` calls at once. It schedules threads by their oldest pending window, then by key, and assigns each once per run. `ctx extract` builds its unit, calls the model when needed and writes its records in one stamped change. For each thread it prints to the job log, in this order: one `message_end` line as each model call returns, or a cost-0 one for a thread that makes no call, so a thread stopped before it ends keeps the cost line of each call it paid for; one `extract_end` line once the thread ends, whether written, unchanged, filtered, skipped or held, which a thread stopped first never prints; then the thread's reason line, if it has one, and its summary line ([Extracting threads](../README.md#extracting-threads)). An unchanged thread makes no model call. A model refusal also prints `run-cycle: the session was stopped by a model refusal: <session>`.
 
-Each thread's coverage comes from the `covered_through` field of its `ctx extract` `extract_end` line, `{"type":"extract_end","thread":"<key>","covered_through":"<window>"}` or `"covered_through":null`, read as JSON, and the runner takes it only when it has the shape of a window id: a `%Y%m%dT%H%M%SZ` timestamp, `-` and four hexadecimal digits. `ctx extract` prints that line once the thread ends, after the thread's `message_end` lines and before its reason and summary lines: the window the thread's ledger entry covers, or `null`. The `message_end` lines carry no coverage, and each is printed as soon as its call returns. Only a thread whose `extract_end` line carries `null` (a held thread, or one whose unit covers no window) or no window id, or that printed no `extract_end` line (a `ctx extract` that failed, or was stopped before the thread ended) or more than one, is read again through `ctx thread --unit`, inside its own worker. The line `ctx extract: <key> <outcome> calls <n> cost <usd> seconds <s> puts <n> extractor <version> covered_through <window>` that ends each thread is for operators, and no program parses it: `<outcome>` is `written`, `unchanged`, `filtered`, `skipped` or `held`, and `<window>` is `none` for a held thread or one whose unit covers no window. The reason line before it, `skipped: unchanged`, `skipped: released covered_through <window>`, `skipped: the unit covers no window`, `filtered: <rules>` or `held: <reason>`, names a string the model chose, such as a refused pointer, only as a JSON string. A worker's slot goes to the next thread as soon as the worker ends. `ctx extract` itself skips, with no model call, a thread whose entry names its present thread and extractor versions, a released thread among them unless the call is a replay. The runner advances the marker only over a consecutive prefix of windows for which every listed message belongs to a thread whose `covered_through` reaches that window. A thread with no entry, or whose read failed, holds its windows. Empty windows pass; an unfinished page is recorded rather than passed. A held thread does not stop its peers, and a key that is not a thread key is named on standard error, `run-cycle: thread key "<key>" is not a thread key; its windows wait`, and holds only its own windows. A run in which a `ctx extract` call exits non-zero, a held thread's among them, or a key is not a thread key still moves the marker as far as the entries allow, then exits 1.
+Each thread's coverage comes from the `covered_through` field of its `ctx extract` `extract_end` line, `{"type":"extract_end","thread":"<key>","covered_through":"<window>"}` or `"covered_through":null`, read as JSON, and the runner takes it only when it has the shape of a window id: a `%Y%m%dT%H%M%SZ` timestamp, `-` and four hexadecimal digits. That rule is `extract_covered` in `runner/lib/contract.jq`, which the trial also counts a run's done threads by. `ctx extract` prints that line once the thread ends, after the thread's `message_end` lines and before its reason and summary lines: the window the thread's ledger entry covers, or `null`. The `message_end` lines carry no coverage, and each is printed as soon as its call returns. Only a thread whose `extract_end` line carries `null` (a held thread, or one whose unit covers no window) or no window id, or that printed no `extract_end` line (a `ctx extract` that failed, or was stopped before the thread ended) or more than one, is read again through `ctx thread --unit`, inside its own worker. The line `ctx extract: <key> <outcome> calls <n> cost <usd> seconds <s> puts <n> extractor <version> covered_through <window>` that ends each thread is for operators, and no program parses it: `<outcome>` is `written`, `unchanged`, `filtered`, `skipped` or `held`, and `<window>` is `none` for a held thread or one whose unit covers no window. The reason line before it, `skipped: unchanged`, `skipped: released covered_through <window>`, `skipped: the unit covers no window`, `filtered: <rules>` or `held: <reason>`, names a string the model chose, such as a refused pointer, only as a JSON string. A worker's slot goes to the next thread as soon as the worker ends. `ctx extract` itself skips, with no model call, a thread whose entry names its present thread and extractor versions, a released thread among them unless the call is a replay. The runner advances the marker only over a consecutive prefix of windows for which every listed message belongs to a thread whose `covered_through` reaches that window. A thread with no entry, or whose read failed, holds its windows. Empty windows pass; an unfinished page is recorded rather than passed. A held thread does not stop its peers, and a key that is not a thread key is named on standard error, `run-cycle: thread key "<key>" is not a thread key; its windows wait`, and holds only its own windows. A run in which a `ctx extract` call exits non-zero, a held thread's among them, or a key is not a thread key still moves the marker as far as the entries allow, then exits 1.
 
 `run-cycle.sh replay /absolute/pointers.txt` takes the ingest lease, resolves up to 1,000 pointer-shaped lines to unique threads and calls `ctx extract --replay` for each. It does not move the marker. `run-cycle.sh release <key> <reason>` follows `CTX_INGEST_MODE`: in thread mode it calls `ctx extract release <key> --reason <reason>`, and the server writes the released entry; in windows mode it writes the disposition-ledger lines of the thread's new messages ([A blocked thread](#a-blocked-thread)).
 
@@ -265,8 +265,11 @@ The settling map and the joined records are required: without either, or with an
 trial does not know, it refuses with exit status 2 before anything runs, so the reach stage and
 the C3 subset are never skipped while run B spends. The joined records file names the C3 records
 that only a join reaches, the reach control of the design: with the joins off, the reach stage
-must miss each one. Each must be a record of the settling map; an empty file names none, and the
-job log then says `0 of 0`. The map's record paths must match the C3 file when both are given.
+must miss each one. Each must be a record of the settling map. An empty file names none: the
+control is then not run, the job log says `thread-trial: reach control not run: --joined-records
+names no record`, `summary.json` has `reach_control` `run` false, and the `C3 mechanical` line ends
+`reach control: not run`; the trial's exit does not change, so whoever reads C3 checks
+`reach_control.run` first. The map's record paths must match the C3 file when both are given.
 The optional records file and the settling map add their threads to the replay. No run replays a
 thread with no stored message the eligibility rule keeps (`ctx thread --json`'s
 `stored_messages` is 0). For a thread whose stored messages the rule drops all
@@ -314,21 +317,31 @@ stages that spend:
 5. **The C3 subset**: run `subset-B` over the threads the reach stage named (each record's
    `via_thread`), from the base and an empty thread ledger, then run `subset-C` over them with that
    ledger kept. `subset.tsv` (below) gives each C3 record's status after `subset-B` and whether it
-   is settled for the record's type, by the rule `c3.tsv` judges settlement with. A C3 record
+   is settled for the record's type, by the rule `c3.tsv` judges settlement with (`settled_def` in
+   `runner/thread-trial.sh`: a commitment `completed`, a question `answered`, a decision `decided`,
+   any of them `closed` or `superseded`; a meeting `held`, `cancelled` or `unconfirmed`; a metric
+   `superseded`; another type `closed` or `superseded`). The subset runs on server B, started here
+   with an index of the share of its own after server A's is removed, so it sees only what run B
+   sees: nothing server A fetched live for the windows control's inputs. A C3 record
    `subset-B` left as it was, or left in a status not settled for its type, or a commit of
    `subset-C`, stops the trial before the windows control and the full runs spend: `thread-trial:
    C3 subset: records run subset-B left as they were: <paths>; records it left in a status not
    settled for their type: <path>:<status> …; commits of run subset-C: <n>; stopping before the
    windows control and the full runs spend`.
 6. **Run W**, the windows-mode negative control, over the windows step 4 chose.
-7. **Run B** over every trial thread, from server B, the tree reset to the base and an empty
+7. **Run B** over every trial thread, from server B, restarted onto a fresh clone of the base tree
+   with its index kept, and an empty
    ledger; **run C** over the same with B's ledger kept, as production keeps it from one run to the
    next, so a thread whose versions did not change makes no call; and **run Cprime** with the ledger
    removed and B's and C's writes kept, a second extraction of every thread. Run C also extracts
-   each thread run B held, since B's ledger has no entry for it: such a commit of C is a catch-up
-   commit, reported apart (`catch_up_commits`) and counted neither as a second-run write nor in
-   the C3 mechanical line, and the job log has `thread-trial: run C made <n> commit(s) for threads
-   run B held, reported apart from its second-run writes: <keys>`. A path Cprime's commits add is
+   each thread run B held, since B's ledger has no entry for it. A commit of C whose `Ctx-Thread`
+   trailer names such a thread is a catch-up commit: it counts in none of run C's totals
+   (`second_run_commits`, `runs.C.changed_puts`, `runs.C.commits_unexplained`) nor in the C3
+   mechanical line, and is reported apart (`catch_up_commits`, `catch_up_changed_puts`,
+   `catch_up_threads`); every other commit of C counts in all three, one with no trailer among
+   them. The job log has `thread-trial: run C made <n> commit(s) for threads run B held, reported
+   apart from its second-run writes: <keys>`, and the trial fails, since a thread run B held fails
+   run B. A path Cprime's commits add is
    a new record a second run must not write: the trial prints `thread-trial: run Cprime, with the
    ledger removed, added records a second run must not write: <paths>` and exits nonzero. The paths
    it only changes are its `changed_puts`, the model's disagreement with itself, reported apart.
@@ -380,9 +393,12 @@ starting with no marker, so its runner can advance that marker independently. Th
 
 Every runner's data directory is inside the trial's scratch directory under `TMPDIR`, which the
 trial makes root's and 0755, and it sets umask 022 for the rest. Each server builds its own index
-of the whole share, server B after server A's is removed, so run B starts from the share alone and
-not from what A fetched live; the records' base threads used to select the replay and check the
-cited route come from server A, before any run. The disk under `TMPDIR` holds one index of the
+of the whole share: server B, after server A's is removed, before the C3 subset, so the subset and
+run B start from the share alone and not from what A fetched live. Server B only fast-forwards its
+clone, so before run B it is restarted onto a fresh clone of the base tree; its state directory is
+kept, so the restart reads no window again and builds no second index. The records' base threads
+used to select the replay and check the cited route come from server A, before any run. The disk
+under `TMPDIR` holds one index of the
 share at a time (5.04 GB on 2026-12-05), with the windows control's index of its windows and the
 tree copies. A server binds its port only once its index is built (`ctx serve --index-wait 3600`);
 the trial waits while the server runs. A cold build of the 5.04 GB index took the fetch job 8.9
@@ -420,15 +436,18 @@ The output directory contains:
   `held_B`, `y` when such a thread did not end in run B; and C's status and change flag.
   A record run B changed by a commit whose trailer names a thread of the run is a treatment
   candidate; a reader checks whether it is correct. The `C3 mechanical` line summarizes the
-  control, candidates, C's commits and unreachable records. It is evidence, not a verdict on
-  correctness, and it does not change the trial's exit status.
-- `summary.json`: the base commit and the overlay commit; per run, `exit`, `threads`, `done`
+  control, candidates, C's commits, unreachable records and whether the reach control ran. It is
+  evidence, not a verdict on correctness, and it does not change the trial's exit status.
+- `summary.json`: the base commit and the overlay commit; `reach_control`, whether the reach
+  stage's control ran, how many joined records it was given and how many it found reached with the
+  joins off; per run, `exit`, `threads`, `done`
   (threads whose one `extract_end` line carries a window), `held` (the others: held, or never
   ended), `no_cost_line` (threads with no `message_end` line), `cost` (the sum of its lines' costs;
   null when any line has none), `thread_seconds` (the sum of its lines' `duration_ms`; null when
   any line has none), `wall_seconds`, `complete` (every thread done and every thread with a cost
   line), `changed_puts` (paths its commits changed), `new_records` (paths they added),
-  `commits_unexplained`, and its turns: `model_turns`, its `message_end` lines that are model
+  `commits_unexplained` (run C's three leave out its catch-up commits), and its turns:
+  `model_turns`, its `message_end` lines that are model
   calls, every line but those whose `stopReason` is `skipped` or `filtered`, an `error` line among
   the calls; `rate_limited`, the `error` lines with `errorStatus` 429; and `input_per_minute`, the
   median and highest of each call's `uncached_per_minute` (`input` + `cacheWrite` over its own
@@ -439,8 +458,9 @@ The output directory contains:
   trial prints `thread-trial: run <run> has no cost line for:` and the threads, and exits nonzero;
   a filtered or skipped thread's cost-0 line is its cost line. W's exit, cycles, windows,
   `windows_left` and cost; `second_run_commits` and `second_run_writes`, each run-C commit's thread
-  and paths for a thread run B finished; `catch_up_commits` and `catch_up_writes`, the same for a
-  thread run B held; `cprime_new_records`; and `join3_misses`, which counts each message's miss
+  and paths but a catch-up commit's; `catch_up_commits`, `catch_up_changed_puts` (the paths they
+  changed), `catch_up_threads` (their thread keys) and `catch_up_writes`, each catch-up commit's
+  thread and paths; `cprime_new_records`; and `join3_misses`, which counts each message's miss
   once, though a unit built again after a 409 prints its lines again. The fields read after the
   runs are null in a summary printed before the trial read them, as when a signal stops it: null
   means not read.

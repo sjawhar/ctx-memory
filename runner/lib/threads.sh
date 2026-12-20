@@ -114,13 +114,13 @@ release_window_thread() {
 
 # One extract invocation streams its output to the job log and retains it long enough to print
 # the alert's refused line for each model refusal. It writes to file $3 the window the thread's
-# ledger entry covers once it ended: the `covered_through` of the thread's one `extract_end` line,
-# when that has the shape of a window id as the server mints one (contract.jq's
-# `minted_window_id`), or, when it does not (null for a held thread or a unit that covers no
-# window), or the thread printed no such line (an extract that failed or was stopped first) or
-# more than one, the entry the server holds, which a replay does not read. No other line gives
-# coverage: the `message_end` lines carry none, and the human `ctx extract:` lines carry text the
-# model chose. The directory and FIFO belong to this worker.
+# ledger entry covers once it ended, by contract.jq's `extract_covered`, the one coverage rule
+# the trial also counts done threads by: the `covered_through` of the thread's one `extract_end`
+# line, when it has the shape of a window id as the server mints one. When it gives none (null
+# for a held thread or a unit that covers no window, no such line from an extract that failed or
+# was stopped first, or more than one), it writes the entry the server holds, which a replay does
+# not read. No other line gives coverage: the `message_end` lines carry none, and the human
+# `ctx extract:` lines carry text the model chose. The directory and FIFO belong to this worker.
 extract_thread() (
 	extract_dir="$(mktemp -d "${TMPDIR:-/tmp}/ctx-extract.XXXXXX")" || return 1
 	if ! mkfifo "$extract_dir/out"; then rmdir "$extract_dir"; return 1; fi
@@ -140,8 +140,7 @@ extract_thread() (
 		"$extract_dir/lines" || extract_status=1
 	extract_covered="$(jq -nRr -L "$runner_lib" --arg key "$1" '
 		include "contract";
-		[inputs | fromjson? | objects | select(.type == "extract_end" and .thread == $key)] |
-		select(length == 1) | .[0].covered_through | select(minted_window_id)' "$extract_dir/lines")" || extract_covered=
+		[inputs | fromjson? | objects] | extract_covered($key) // empty' "$extract_dir/lines")" || extract_covered=
 	if [ -z "$extract_covered" ] && [ "${replay_mode:-false}" != true ]; then
 		extract_covered="$(entry_covered "$1")" || extract_covered=
 	fi

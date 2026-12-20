@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{ensure, Context as _, Result};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::fixtures::{
     remove_scratch, repo, scratch, write_executable, EXAMPLE_MODEL, EXTRACT_STAND_IN, REPLAYS,
@@ -83,7 +83,8 @@ exit "$status"
 /// windows control's tree and moves its marker past the one window it was given. A replay notes
 /// in `replayed` each thread it was given, one `<execution> <key>` a line, and runs the shared
 /// stand-in for `ctx extract` on each ([`EXTRACT_STAND_IN`]), whose ledger reads and writes go
-/// to the real server, with [`WRITE_RECORDS`] as its writer.
+/// to the real server, with [`WRITE_RECORDS`] as its writer. With `record-probe`, run B first
+/// reads `decisions/example.md`'s status through the server into `status-at-B`.
 const RUNNER: &str = r#"#!/bin/sh
 set -eu
 if [ "$CTX_EXECUTION" = trial-W ]; then
@@ -107,6 +108,9 @@ if [ -f '@ROOT@/window-probe' ]; then
 fi
 if [ -f '@ROOT@/marker-probe' ]; then
     ctx marker show --json | jq -cS '.data' > "@ROOT@/observed-$CTX_EXECUTION"
+fi
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f '@ROOT@/record-probe' ]; then
+    ctx record show decisions/example.md --json | jq -r '.data.frontmatter.status' > '@ROOT@/status-at-B'
 fi
 if [ "$CTX_EXECUTION" = trial-subset-B ] && [ -f '@ROOT@/marker-probe' ]; then
     # Exercise the exact runner guard around the first replay's work.
@@ -133,20 +137,28 @@ exit "$status"
 "#;
 
 /// What a thread writes when the shared stand-in extracts it, as `write-records <run> <key>
-/// <force>`: thread `echo:C0EXAMPLE01` answers every open record of the tree in one commit with
-/// its `Ctx-Thread` trailer, and every other thread writes nothing.
+/// <force>`: thread `echo:C0EXAMPLE01` answers every open record of the tree in one change it
+/// sends to the server, as `ctx extract` does, stamped `written` with the thread and the unit's
+/// version and coverage, so the server commits it with its `Ctx-Thread` trailer and its own clone
+/// holds the commit. Every other thread writes nothing.
 const WRITE_RECORDS: &str = r#"#!/bin/sh
 set -eu
 [ "$2" = echo:C0EXAMPLE01 ] || exit 0
 clone="$(mktemp -d '@ROOT@/work.XXXXXX')"
 git clone -q "$(cat '@ROOT@/server-8181')" "$clone"
-git -C "$clone" config user.email example-person@example.org
-git -C "$clone" config user.name 'Example Person'
-for record in "$clone"/decisions/*.md; do sed -i 's/^status: open$/status: answered/' "$record"; done
-git -C "$clone" add -A
-git -C "$clone" diff --cached --quiet && exit 0
-git -C "$clone" commit -qm "put records of $2" -m "Ctx-Thread: $2"
-git -C "$clone" push -q origin HEAD:main
+puts='[]'
+for record in "$clone"/decisions/*.md; do
+    grep -qx 'status: open' "$record" || continue
+    sed -i 's/^status: open$/status: answered/' "$record"
+    puts="$(printf '%s' "$puts" | jq -c --arg path "decisions/${record##*/}" --rawfile content "$record" '. + [{path: $path, content: $content}]')"
+done
+[ "$puts" != '[]' ] || exit 0
+body="$(ctx --json thread --unit "$2" --replay | jq -c --argjson puts "$puts" --arg key "$2" --arg session "trial-$1" \
+    '{deletes: [], puts: $puts, session: $session, thread: {key: $key, version: .data.thread_version,
+      extractor: "stand-in", covered_through: .data.covered_through, outcome: "written"}}')"
+read -r _ port < '@ROOT@/address-8181'
+curl -fsS -X POST -H 'Content-Type: application/json' -H 'X-Ctx-Protocol: 6' --data "$body" \
+    "http://127.0.0.1:$port/v1/records/change" > /dev/null
 "#;
 
 /// The graph tree at `base`: two records that cite the first message of echo thread
@@ -479,6 +491,23 @@ impl Trial {
         )?;
         Ok(())
     }
+
+    /// Makes `decisions/example.md` also cite `echo:C0EXAMPLE01/older`, a message of its thread
+    /// the share does not hold, and puts the echo source on the trial's PATH, so the windows
+    /// control's inputs resolve that message live through server A, which keeps what it fetched.
+    fn cite_a_message_the_share_lacks(&self) -> Result<()> {
+        let base = self.root.join("base");
+        std::fs::write(
+            base.join("decisions/example.md"),
+            "---\ntype: question\nstatus: open\nsource: echo:C0EXAMPLE01/old\n---\n# Record\n\n\
+             Also asked in echo:C0EXAMPLE01/older\n",
+        )?;
+        git(&base, &["commit", "-qam", "cite an older message"])?;
+        write_executable(
+            &self.root.join("bin/ctx-source-echo"),
+            &std::fs::read_to_string(repo().join("tests/fixtures/ctx-source-echo"))?,
+        )
+    }
 }
 
 impl Drop for Trial {
@@ -490,8 +519,9 @@ impl Drop for Trial {
 /// A commit of example-org/tasks, which the eligibility rule drops.
 const COMMIT: &str = "github:example-org/tasks@d56570d1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7";
 
-/// Each of the trial's servers, A, the windows control's W and B, binds port 0 and announces
-/// the port it got, which the trial's calls then use.
+/// Each of the trial's servers binds port 0 and announces the port it got, which the trial's
+/// calls then use: server A, server B for the C3 subset, the windows control's W, and server B
+/// again, restarted onto the base tree, for run B.
 #[test]
 fn each_trial_server_announces_the_port_it_bound() -> Result<()> {
     let trial = Trial::new()?;
@@ -507,8 +537,68 @@ fn each_trial_server_announces_the_port_it_bound() -> Result<()> {
         .filter_map(|line| line.split_once(' ').map(|(slot, _)| slot))
         .collect();
     ensure!(
-        slots == ["8181", "8182", "8181"],
-        "expected A, W and B: {bound}"
+        slots == ["8181", "8181", "8182", "8181"],
+        "expected A, B, W and B again: {bound}"
+    );
+    Ok(())
+}
+
+/// The C3 subset runs on server B, so it reads the unit run B reads. `decisions/example.md` cites
+/// `echo:C0EXAMPLE01/older`, which the share lacks, so the windows control's inputs resolve that
+/// message live through server A, which keeps what it fetched; yet the unit subset-B reads for
+/// the record's thread cites nothing outside the thread, as run B's does.
+#[test]
+fn the_c3_subset_reads_the_unit_run_b_reads() -> Result<()> {
+    let trial = Trial::new()?;
+    trial.cite_a_message_the_share_lacks()?;
+    std::fs::write(trial.root.join("keep-units"), "")?;
+    let out = trial.run()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for run in ["subset-B", "B"] {
+        let path = trial.root.join(format!("unit-{run}-echo:C0EXAMPLE01.json"));
+        let unit: Value = serde_json::from_slice(
+            &std::fs::read(&path).with_context(|| path.display().to_string())?,
+        )?;
+        ensure!(
+            unit.pointer("/data/thread_key") == Some(&json!("echo:C0EXAMPLE01")),
+            "run {run} read no unit of the thread: {unit}"
+        );
+        ensure!(
+            unit.pointer("/data/cited") == Some(&json!([])),
+            "run {run}'s unit cites a message server A fetched live: {unit}"
+        );
+    }
+    Ok(())
+}
+
+/// Run B starts from the base tree. Run subset-B changes `decisions/example.md` through server B,
+/// and server B, restarted onto the base before run B, serves it as the base has it, `open`, when
+/// run B starts.
+#[test]
+fn run_b_reads_the_base_tree_after_the_subset_wrote() -> Result<()> {
+    let trial = Trial::new()?;
+    std::fs::write(trial.root.join("record-probe"), "")?;
+    let out = trial.run()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let subset = std::fs::read_to_string(trial.root.join("out/subset.tsv"))?;
+    ensure!(
+        subset
+            .lines()
+            .any(|line| line == "decisions/example.md\topen\tanswered\ty\ty"),
+        "run subset-B did not change the record: {subset}"
+    );
+    let status = std::fs::read_to_string(trial.root.join("status-at-B"))?;
+    ensure!(
+        status.trim() == "open",
+        "server B served the record as {status:?} when run B started"
     );
     Ok(())
 }

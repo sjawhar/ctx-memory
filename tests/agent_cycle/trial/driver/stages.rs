@@ -347,9 +347,9 @@ fn the_c3_subset_stops_the_trial_when_subset_b_leaves_a_record_unsettled() -> Re
 }
 
 /// The reach stage's control: with the joins off, it must miss each record `--joined-records`
-/// names. `decisions/other.md`, which only a join reaches, passes it; `decisions/example.md`,
-/// which its own thread's unit holds, stops the trial before any run, named with the settling
-/// message and the thread that reached it.
+/// names. `decisions/other.md`, which only a join reaches, passes it, and summary.json and the
+/// C3 line say the control ran; `decisions/example.md`, which its own thread's unit holds, stops
+/// the trial before any run, named with the settling message and the thread that reached it.
 #[test]
 fn the_reach_control_stops_the_trial_when_the_joins_off_reach_reaches_a_joined_record() -> Result<()>
 {
@@ -388,8 +388,39 @@ fn the_reach_control_stops_the_trial_when_the_joins_off_reach_reaches_a_joined_r
             assert!(!rig.root.join("runs").exists());
         } else {
             succeeded(&out)?;
+            assert_eq!(
+                rig.json("summary.json")?.get("reach_control"),
+                Some(&json!({"run": true, "named": 1, "reached": 0}))
+            );
+            assert!(stdout.contains(", reach control: run\n"), "{stdout}");
         }
     }
+    Ok(())
+}
+
+/// An empty `--joined-records` file names no record, so the reach control is not run: the trial
+/// says so, goes on with the exit it would have had, and records it in summary.json and on the C3
+/// line, so whoever reads C3 sees the control did not run.
+#[test]
+fn an_empty_joined_records_file_runs_no_reach_control_and_says_so() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::write(rig.root.join("joined.txt"), "")?;
+    let out = rig.run(false, false)?;
+    succeeded(&out)?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        stdout.contains("thread-trial: reach control not run: --joined-records names no record\n"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("joined records reach a settling message"),
+        "{stdout}"
+    );
+    assert_eq!(
+        rig.json("summary.json")?.get("reach_control"),
+        Some(&json!({"run": false, "named": 0, "reached": 0}))
+    );
+    assert!(stdout.contains(", reach control: not run\n"), "{stdout}");
     Ok(())
 }
 

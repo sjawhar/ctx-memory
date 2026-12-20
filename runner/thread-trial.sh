@@ -32,7 +32,8 @@ done
     usage 'required: --tree-remote <url> --data <dir> --threads <file> --c3-settling <map.tsv> --joined-records <file> --out <dir> --overlay-remote <url> --overlay-commit <commit> --filter-samples <path>
   --c3-settling: one "<record path><TAB><pointer>" a line, each C3 record and a message that settles it
   --joined-records: one record path a line, each C3 record that only a join reaches (the reach
-    control of the design): with the joins off, the reach stage must miss each one; an empty file names none'
+    control of the design): with the joins off, the reach stage must miss each one; an empty file
+    names none, and the control is then not run, as summary.json and the last line say'
 case "$overlay_commit" in
 *[!0-9a-f]*) usage "--overlay-commit must be a commit's full hexadecimal name: '$overlay_commit'" ;;
 esac
@@ -115,18 +116,22 @@ print_block() {
 }
 # summary.json from the runs read so far. Each field the trial reads after the runs is null in a
 # summary printed before it was read, as when a signal stops the trial: null means not read, never
-# none. second_run_commits counts run C's commits of threads run B finished, catch_up_commits its
-# commits of threads B held; cprime_new_records lists the paths run Cprime's commits added;
-# join3_misses counts run B's join 3 misses by zone.
+# none. second_run_commits counts run C's commits but its catch-up commits, which are of threads
+# run B held and which catch_up_commits counts, with their changed puts and thread keys;
+# cprime_new_records lists the paths run Cprime's commits added; join3_misses counts run B's
+# join 3 misses by zone; reach_control says whether the reach stage's control ran, how many
+# records it was given and how many it found reached with the joins off.
 write_summary() {
     jq -n --arg base "$base" --arg overlay "$overlay_commit" --argjson runs "$runs" --argjson w "$w_summary" \
         --argjson commits "${c_commits:-null}" --argjson writes "${second_run_writes:-null}" \
-        --argjson catch_up "${catch_up_commits:-null}" --argjson catch_up_writes "${catch_up_writes:-null}" \
+        --argjson catch_up "${catch_up_commits:-null}" --argjson catch_up_puts "${catch_up_changed_puts:-null}" \
+        --argjson catch_up_threads "${catch_up_threads:-null}" --argjson catch_up_writes "${catch_up_writes:-null}" \
         --argjson cprime_new "${cprime_new:-null}" --argjson join3 "${join3_misses:-null}" \
-        '{base:$base,overlay_commit:$overlay,runs:($runs+{W:$w}),
+        --argjson reach_control "${reach_control:-null}" \
+        '{base:$base,overlay_commit:$overlay,reach_control:$reach_control,runs:($runs+{W:$w}),
         second_run_commits:$commits,second_run_writes:$writes,
-        catch_up_commits:$catch_up,catch_up_writes:$catch_up_writes,cprime_new_records:$cprime_new,
-        join3_misses:$join3}' >"$out/summary.json"
+        catch_up_commits:$catch_up,catch_up_changed_puts:$catch_up_puts,catch_up_threads:$catch_up_threads,
+        catch_up_writes:$catch_up_writes,cprime_new_records:$cprime_new,join3_misses:$join3}' >"$out/summary.json"
 }
 # Every runner call runs in the background while the trial waits for it, so a stop signal (the
 # job's task timeout, say, which Cloud Run follows with SIGKILL ten seconds later) runs the trap
@@ -448,21 +453,29 @@ if ! jq -Rn '[inputs | split("\t")] | .[1:] | group_by(.[0]) | all(.[]; any(.[];
 fi
 # The reach stage's control: with the joins off, it must miss every record --joined-records names,
 # the records only a join reaches. Each such record it reaches anyway is named, with the settling
-# message and the thread whose unit holds both, and the trial stops before any run spends.
-jq -Rnr --rawfile joined "$scratch/joined-records" '
-    ([$joined | split("\n")[] | select(length > 0)]) as $joined
-    | [inputs | split("\t")] | .[1:][]
-    | select(.[0] as $record | any($joined[]; . == $record) and .[8] != "none")
-    | [.[0], .[1], .[8], .[10]] | @tsv' <"$out/settling.tsv" >"$scratch/joins-reached"
+# message and the thread whose unit holds both, and the trial stops before any run spends. With
+# no record named the control is not run, and summary.json (reach_control) and the last line say
+# so, so whoever reads C3 sees it.
 joined_count="$(awk 'END {print NR}' "$scratch/joined-records")"
-joined_reached="$(cut -f1 "$scratch/joins-reached" | sort -u | awk 'END {print NR}')"
-printf 'thread-trial: reach control: with the joins off, %s of %s joined records reach a settling message\n' "$joined_reached" "$joined_count"
-if [ -s "$scratch/joins-reached" ]; then
-    while IFS="$tab" read -r record pointer no_joins via; do
-        printf 'thread-trial: reach control: with the joins off, %s reaches its settling message %s through thread %s (%s); only a join may reach it\n' \
-            "$record" "$pointer" "$via" "$no_joins" >&2
-    done <"$scratch/joins-reached"
-    fail 'the reach control failed; stopping before any run spends'
+if [ "$joined_count" -eq 0 ]; then
+    echo 'thread-trial: reach control not run: --joined-records names no record'
+    reach_control='{"run":false,"named":0,"reached":0}'
+else
+    jq -Rnr --rawfile joined "$scratch/joined-records" '
+        ([$joined | split("\n")[] | select(length > 0)]) as $joined
+        | [inputs | split("\t")] | .[1:][]
+        | select(.[0] as $record | any($joined[]; . == $record) and .[8] != "none")
+        | [.[0], .[1], .[8], .[10]] | @tsv' <"$out/settling.tsv" >"$scratch/joins-reached"
+    joined_reached="$(cut -f1 "$scratch/joins-reached" | sort -u | awk 'END {print NR}')"
+    printf 'thread-trial: reach control: with the joins off, %s of %s joined records reach a settling message\n' "$joined_reached" "$joined_count"
+    if [ -s "$scratch/joins-reached" ]; then
+        while IFS="$tab" read -r record pointer no_joins via; do
+            printf 'thread-trial: reach control: with the joins off, %s reaches its settling message %s through thread %s (%s); only a join may reach it\n' \
+                "$record" "$pointer" "$via" "$no_joins" >&2
+        done <"$scratch/joins-reached"
+        fail 'the reach control failed; stopping before any run spends'
+    fi
+    reach_control="$(jq -nc --argjson named "$joined_count" --argjson reached "$joined_reached" '{run:true,named:$named,reached:$reached}')"
 fi
 cut -f2 "$scratch/reach-threads.tsv" | sort -u >"$scratch/subset-threads"
 [ -s "$scratch/threads" ] || fail 'no trial threads were enumerated'
@@ -471,10 +484,10 @@ cut -f2 "$scratch/reach-threads.tsv" | sort -u >"$scratch/subset-threads"
 # $2), by contract.jq's one reading of them, which thread-report.sh shares: its `message_end`
 # lines (extract_lines), each a thread's cost line, a skipped or filtered thread's cost-0 line no
 # turn and an `error` line a call (model_call), one with errorStatus 429 a rate limit; and its
-# `extract_end` lines, a thread done when it ended by the runner's rule (extract_ended) and held,
-# or never ended, otherwise. A call's input a minute is its tokens over its own minutes
-# (duration_ms): uncached is `input` + `cacheWrite`, what the provider counts toward its
-# input-tokens-a-minute limit.
+# `extract_end` lines, a thread done when they give it a window by the runner's coverage rule
+# (extract_covered) and held, or never ended, otherwise. A call's input a minute is its tokens
+# over its own minutes (duration_ms): uncached is `input` + `cacheWrite`, what the provider
+# counts toward its input-tokens-a-minute limit.
 run_stats() {
     jq -Rn -L "$trial_lib" --rawfile keys "$2" --arg execution "trial-$1" \
         --argjson started "$started" --argjson ended "$ended" --argjson exit "$run_exit" 'include "contract";
@@ -485,13 +498,14 @@ run_stats() {
         | [inputs | fromjson? | objects] as $objects
         | ($objects | extract_lines($execution)) as $lines
         | [$objects[] | select(.type == "extract_end")] as $ends
+        | [$threads[] | . as $key | select($ends | extract_covered($key) != null)] as $done
         | [$lines[] | select(model_call)] as $calls
         | [$calls[] | select((.duration_ms | type) == "number" and .duration_ms > 0) | (.duration_ms / 60000) as $minutes
             | {uncached: ((((.usage.input // 0) + (.usage.cacheWrite // 0)) / $minutes) | round),
                cache_read: (((.usage.cacheRead // 0) / $minutes) | round)}] as $rates
         | {exit: $exit, threads: ($threads | length),
-           done: ([$threads[] | . as $key | select($ends | extract_ended($key))] | length),
-           held: [$threads[] | . as $key | select($ends | extract_ended($key) | not)],
+           done: ($done | length),
+           held: [$threads[] | select(IN($done[]) | not)],
            no_cost_line: [$threads[] | . as $thread | select(any($lines[]; .thread == $thread) | not)],
            cost: ($lines | cost_sum),
            thread_seconds: ($lines | seconds_sum),
@@ -556,6 +570,26 @@ trial_status=0
 w_summary='{"exit":null,"cycles":0,"windows":0,"cost":null}'
 w_head="$base"
 cp "$scratch/map-records" "$scratch/c3-table-records"
+# A jq definition: whether $status is a settled status for a record of type $type, one that ends
+# the record's item, so a settling message changed it. Of the statuses the tree's record schemas
+# list for each type, and the ones the extractor's status table writes (src/extract/inventory.rs),
+# these are settled: a commitment `completed`, a question `answered`, a decision `decided`, any of
+# them `closed` or `superseded`; a meeting `held`, `cancelled` or `unconfirmed`; a metric
+# `superseded`. What `ctx open` still lists (`open`, `deferred`; a meeting `open` or `scheduled`),
+# a metric `current` and a question `not_found`, a search that found nothing, are not. The C3
+# subset's stop and the C3 table both judge settlement by it.
+settled_def() {
+    # The text is a jq program, whose $names are jq's, not the shell's.
+    # shellcheck disable=SC2016
+    printf '%s\n' '
+        def settled($type; $status):
+            if $type == "commitment" then $status | IN("completed", "closed", "superseded")
+            elif $type == "question" then $status | IN("answered", "closed", "superseded")
+            elif $type == "decision" then $status | IN("decided", "superseded", "closed")
+            elif $type == "meeting" then $status | IN("held", "cancelled", "unconfirmed")
+            elif $type == "metric" then $status == "superseded"
+            else $status | IN("superseded", "closed") end;'
+}
 resolved_messages() {
     jq -ce '.data.results
         | if type=="array" and length>0 and all(.[];.error==null and (.text|type)=="string"
@@ -638,6 +672,15 @@ if [ -n "$c3" ]; then
     done
     [ "$w_windows" -gt 0 ] || fail 'no windows were enumerated for the windows control'
 fi
+# Server B serves the C3 subset and run B alike, so the subset, the stop meant to predict run B,
+# sees only what run B sees: the tree at the base commit, an empty ledger, and an index of the
+# share of its own, built once here in a state directory server A's index is removed from first.
+# Server A's holds what it fetched live from the sources for the windows control's inputs above,
+# which run B never sees.
+stop_server "$pid_main"; pid_main=
+rm -rf "$share_state" "$ledger"
+start_server ctx "$scratch/tree.git" B 8181 "$data" "$share_state"
+pid_main="$new_pid"
 # The C3 subset, before the windows control and the full runs spend: run subset-B over the threads
 # the reach stage named, from the base tree and an empty ledger, then run subset-C over them with
 # that ledger kept. A C3 record subset-B leaves as it was or leaves in a status that is not
@@ -653,8 +696,8 @@ if [ -s "$scratch/subset-threads" ]; then
         [ -n "$record" ] || continue
         changed=n
         git --git-dir="$scratch/tree.git" diff --quiet "$base" "$subset_b" -- "$record" || changed=y
-        jq -nr -L "$trial_lib" --arg path "$record" --argjson base "$(record_at "$scratch/tree.git" "$base" "$record")" \
-            --argjson after "$(record_at "$scratch/tree.git" "$subset_b" "$record")" --arg changed "$changed" 'include "contract";
+        jq -nr --arg path "$record" --argjson base "$(record_at "$scratch/tree.git" "$base" "$record")" \
+            --argjson after "$(record_at "$scratch/tree.git" "$subset_b" "$record")" --arg changed "$changed" "$(settled_def)"'
             ($after.frontmatter.status // "") as $status
             | [$path, ($base.frontmatter.status // ""), $status, $changed,
                (if settled($base.frontmatter.type // ""; $status) then "y" else "n" end)] | @tsv' >>"$scratch/subset.tsv"
@@ -767,12 +810,13 @@ if [ -n "$c3" ]; then
     [ "$w_exit" -eq 0 ] || trial_status=1
 fi
 
-# Server B serves the tree reset to the base commit, from a clone of its own, and builds its own
-# index of the share: server A's is removed first, because it holds what A fetched live from the
-# sources (for the windows control), and run B starts from the share alone. The ledger the subset
-# wrote goes with it, so run B starts with none. The build ends before B's clock starts.
+# Run B starts from the base tree and an empty ledger. Server B only fast-forwards its clone to
+# the remote, so it would keep serving the subset's commits after `main` is reset: it is restarted
+# onto a fresh clone of the base. Its state directory, which holds its index of the share and
+# nothing a source was asked live, is kept, so the restart reads no window again. The ledger the
+# subset wrote goes, so run B starts with none.
 stop_server "$pid_main"; pid_main=
-rm -rf "$share_state" "$ledger"
+rm -rf "$scratch/served-B" "$ledger"
 git --git-dir="$scratch/tree.git" update-ref refs/heads/main "$base"
 start_server ctx "$scratch/tree.git" B 8181 "$data" "$share_state"
 pid_main="$new_pid"
@@ -799,20 +843,38 @@ git --git-dir="$scratch/tree.git" bundle create "$out/tree-Cprime.bundle" --all
 head_b="$(cat "$scratch/head-B")" head_c="$(cat "$scratch/head-C")" head_cprime="$(cat "$scratch/head-Cprime")"
 # Each path each run's commits changed, with its commit, the thread its Ctx-Thread trailer names
 # and git's change status. A commit is explained when its one Ctx-Thread trailer names a thread
-# of its run; commits_unexplained counts the others.
+# of its run; commits_unexplained counts the others. Run C's catch-up commits, whose trailer names
+# a thread run B held (no `extract_end` of it in B carried a window, so B wrote no ledger entry for
+# it), count in none of run C's totals: run C keeps B's ledger, so it rightly extracts what B did
+# not finish. Every other commit of run C counts, one with no trailer among them.
 printf 'run\tcommit\tthread\tstatus\tpath\n' >"$scratch/commit-log.tsv"
+# The tab-separated lines of standard input whose field $1 names none of the threads in the
+# space-separated list $2; a thread key holds no white space.
+without_threads() {
+    awk -F '\t' -v field="$1" -v threads="$2" '
+        BEGIN {n = split(threads, keys, " "); for (i = 1; i <= n; i++) skip[keys[i]] = 1}
+        !($field in skip)'
+}
 while IFS="$tab" read -r run run_threads; do
     before="$(cat "$scratch/before-$run")" head="$(cat "$scratch/head-$run")"
+    # One git log a run: each path its commits changed goes to the commit log, and each commit,
+    # with the thread its trailer names, to commits-<run>.tsv.
     git --git-dir="$scratch/tree.git" log --reverse --no-renames \
         --format='COMMIT%x09%H%x09%(trailers:key=Ctx-Thread,valueonly,separator=%x2C)' --name-status "$before..$head" |
-        awk -F '\t' -v run="$run" 'BEGIN {OFS="\t"} $1=="COMMIT" {commit=$2; thread=$3; next} NF >= 2 {print run,commit,thread,$1,$NF}' >>"$scratch/commit-log.tsv"
-    commit_list="$(git --git-dir="$scratch/tree.git" log --reverse \
-        --format='%H%x09%(trailers:key=Ctx-Thread,valueonly,separator=%x2C)' "$before..$head")"
+        awk -F '\t' -v run="$run" -v commits="$scratch/commits-$run.tsv" '
+            BEGIN {OFS = "\t"; printf "" > commits}
+            $1 == "COMMIT" {commit = $2; thread = $3; print commit, thread > commits; next}
+            NF >= 2 {print run, commit, thread, $1, $NF}' >>"$scratch/commit-log.tsv"
+    held_by_b=''
+    [ "$run" != C ] || held_by_b="$(printf '%s' "$runs" | jq -r '.B.held // [] | join(" ")')"
+    commit_list="$(without_threads 2 "$held_by_b" <"$scratch/commits-$run.tsv")"
     unexplained="$(printf '%s\n' "$commit_list" | awk -F '\t' 'NR==FNR {thread[$0]=1; next} NF && !($2 in thread) {print $1}' "$run_threads" -)"
     unexplained_count=0
     [ -z "$unexplained" ] || unexplained_count="$(printf '%s\n' "$unexplained" | awk 'END {print NR}')"
-    puts="$(awk -F '\t' -v run="$run" 'NR > 1 && $1 == run {n++} END {print n+0}' "$scratch/commit-log.tsv")"
-    added="$(awk -F '\t' -v run="$run" 'NR > 1 && $1 == run && $4 == "A" {n++} END {print n+0}' "$scratch/commit-log.tsv")"
+    awk -F '\t' -v run="$run" 'NR > 1 && $1 == run' "$scratch/commit-log.tsv" |
+        without_threads 3 "$held_by_b" >"$scratch/counted-$run.tsv"
+    puts="$(awk 'END {print NR}' "$scratch/counted-$run.tsv")"
+    added="$(awk -F '\t' '$4 == "A" {n++} END {print n+0}' "$scratch/counted-$run.tsv")"
     runs="$(printf '%s' "$runs" | jq -c --arg run "$run" --argjson puts "$puts" --argjson added "$added" --argjson unexplained "$unexplained_count" \
         '.[$run] += {changed_puts:$puts,new_records:$added,commits_unexplained:$unexplained}')"
     if [ "$unexplained_count" -ne 0 ]; then
@@ -821,26 +883,27 @@ while IFS="$tab" read -r run run_threads; do
         trial_status=1
     fi
 done <"$scratch/run-names"
-# Run C's commits, each by the thread its Ctx-Thread trailer names. A commit of a thread run B
-# held (no `extract_end` of it in B carried a window) catches up on B's unfinished work, which run
-# C extracts since B wrote no ledger entry for it; every other commit of C is a second-run write.
-git --git-dir="$scratch/tree.git" log --reverse \
-    --format='%H%x09%(trailers:key=Ctx-Thread,valueonly,separator=%x2C)' "$head_b..$head_c" >"$scratch/c-commits.tsv"
+# Run C's commits, as the loop above listed them, each by the thread its Ctx-Thread trailer names:
+# a catch-up commit, of a thread run B held, or a second-run write, every other commit of C, one
+# with no trailer among them. Each kind is listed with its commits' threads and paths; the
+# catch-up commits' changed puts and thread keys are reported apart.
 jq -Rn --argjson runs "$runs" --rawfile log "$scratch/commit-log.tsv" '
-    $runs.B.held as $held
+    ($runs.B.held // []) as $held
     | [$log | split("\n")[] | select(length > 0) | split("\t") | select(.[0] == "C")] as $rows
     | [inputs | split("\t") | {commit: .[0], thread: (.[1] // "")}
         | .paths = [.commit as $commit | $rows[] | select(.[1] == $commit) | .[4]]
         | .catch_up = (.thread as $thread | any($held[]; . == $thread))]
     | {second_run: map(select(.catch_up | not) | del(.catch_up)),
-       catch_up: map(select(.catch_up) | del(.catch_up))}' "$scratch/c-commits.tsv" >"$scratch/c-writes.json"
+       catch_up: map(select(.catch_up) | del(.catch_up))}' "$scratch/commits-C.tsv" >"$scratch/c-writes.json"
 c_commits="$(jq '.second_run | length' "$scratch/c-writes.json")"
 second_run_writes="$(jq -c '.second_run' "$scratch/c-writes.json")"
 catch_up_commits="$(jq '.catch_up | length' "$scratch/c-writes.json")"
+catch_up_changed_puts="$(jq '[.catch_up[].paths | length] | add // 0' "$scratch/c-writes.json")"
+catch_up_threads="$(jq -c '[.catch_up[].thread] | unique' "$scratch/c-writes.json")"
 catch_up_writes="$(jq -c '.catch_up' "$scratch/c-writes.json")"
 if [ "$catch_up_commits" -ne 0 ]; then
     printf 'thread-trial: run C made %s commit(s) for threads run B held, reported apart from its second-run writes: %s\n' \
-        "$catch_up_commits" "$(jq -r '[.catch_up[].thread] | unique | join(", ")' "$scratch/c-writes.json")"
+        "$catch_up_commits" "$(printf '%s' "$catch_up_threads" | jq -r 'join(", ")')"
 fi
 cprime_new="$(jq -Rn '[inputs|split("\t")|select(.[0]=="Cprime" and .[3]=="A")|.[4]]' "$scratch/commit-log.tsv")"
 if [ "$cprime_new" != '[]' ]; then
@@ -958,11 +1021,11 @@ EOF
         omitted_b="$(awk -F '\t' 'NR==FNR {if ($1 == record) via[$2]=1; next} ($1 in via) {print $2}' record="$record" "$scratch/reach-threads.tsv" "$scratch/omitted-B.tsv" |
             jq -Rsr 'split("\n") | map(select(length > 0)) | if length == 0 or any(.[]; . == "-") then "-" else map(tonumber) | max | tostring end')"
     fi
-    jq -nr -L "$trial_lib" --arg path "$record" --argjson base "$original" --argjson w "$after_w" \
+    jq -nr --arg path "$record" --argjson base "$original" --argjson w "$after_w" \
         --argjson b "$after_b" --argjson c "$after_c" --argjson pointers "$pointers" \
         --arg w_run "$w_run" --argjson windows_left "$windows_left" --arg cw "$changed_w" \
         --arg cb "$changed_b" --arg cc "$changed_c" --arg verdict "${verdict:--}" \
-        --arg omitted "$omitted_b" --arg held "$held" --argjson explained "$explained_b" 'include "contract";
+        --arg omitted "$omitted_b" --arg held "$held" --argjson explained "$explained_b" "$(settled_def)"'
         def overlap($left;$right): any($left[]; . as $pointer | ($right|index($pointer))!=null);
         def yn: if . then "y" else "n" end;
         ($base.frontmatter.type // "") as $type
@@ -989,8 +1052,9 @@ c3_unreachable="$(jq -Rn '[inputs|split("\t")] | .[1:] | group_by(.[0]) | [ .[] 
 if [ "$c3_candidates" -ne "$c3_total" ] || [ "$c3_broken" -ne 0 ] || [ "$c_commits" -ne 0 ] || [ "$c3_unreachable" -ne 0 ]; then c3_verdict=FAIL
 elif [ "$c3_total" -eq 0 ] || [ "$c3_unknown" -ne 0 ]; then c3_verdict=UNKNOWN
 else c3_verdict=PASS; fi
-printf 'thread-trial: C3 mechanical %s: control held %s/%s, treatment candidates %s/%s, second-run commits %s, records with no reachable settling message %s\n' \
-    "$c3_verdict" "$c3_held" "$c3_total" "$c3_candidates" "$c3_total" "$c_commits" "$c3_unreachable"
+reach_run="$(printf '%s' "$reach_control" | jq -r 'if .run then "run" else "not run" end')"
+printf 'thread-trial: C3 mechanical %s: control held %s/%s, treatment candidates %s/%s, second-run commits %s, records with no reachable settling message %s, reach control: %s\n' \
+    "$c3_verdict" "$c3_held" "$c3_total" "$c3_candidates" "$c3_total" "$c_commits" "$c3_unreachable" "$reach_run"
 
 # The windows the projection counts: each dated from --project-from up to --project-to, for the
 # daily inflow, and each after the marker, for the backlog. No other window's delta is read.

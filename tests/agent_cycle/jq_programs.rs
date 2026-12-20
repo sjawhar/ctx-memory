@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use anyhow::{bail, ensure, Context as _, Result};
 use serde_json::{json, Value};
 
-use super::fixtures::{remove_scratch, repo, runner_lib, scratch, script_function};
+use super::fixtures::{function_in, remove_scratch, repo, runner_lib, scratch, script_function};
 use crate::threads::harness::{test_runner_lib, W1};
 
 #[path = "../support/thread_keys.rs"]
@@ -309,8 +309,9 @@ fn literal(word: &[Piece]) -> Option<String> {
 }
 
 /// The program word as the shell hands it to jq: quoted and plain text as it is, and a
-/// double-quoted `$(<function>)` as that runner function prints it, its final newlines removed.
-fn program_text(word: &[Piece]) -> Result<String> {
+/// double-quoted `$(<function>)` as that function prints it, its final newlines removed: the
+/// function `script`, the file the command is in, defines, else the runner's.
+fn program_text(word: &[Piece], script: &str) -> Result<String> {
     let mut text = String::new();
     for piece in word {
         match piece {
@@ -324,7 +325,10 @@ fn program_text(word: &[Piece]) -> Result<String> {
                         .all(|c| c.is_ascii_lowercase() || c == '_') =>
             {
                 let name = &s[2..s.len() - 1];
-                let function = script_function(name)?;
+                let function = match function_in(script, name)? {
+                    Some(function) => function,
+                    None => script_function(name)?,
+                };
                 let out = Command::new("sh")
                     .arg("-c")
                     .arg(format!("{function}\n{name}"))
@@ -384,7 +388,7 @@ fn invocations(name: &str, text: &str) -> Result<Vec<Invocation>> {
                 }
                 Some(flag) if flag.starts_with('-') => invocation.flags.push(flag.to_owned()),
                 _ => {
-                    program = Some(program_text(&word).with_context(|| at.clone())?);
+                    program = Some(program_text(&word, text).with_context(|| at.clone())?);
                     break;
                 }
             }
@@ -607,9 +611,10 @@ fn every_runner_jq_program_and_module_compiles_under_this_jq() -> Result<()> {
     Ok(())
 }
 
-/// The jq command of `extract_thread` (`threads.sh`) that reads `extract_end` lines: the program
-/// that takes a thread's coverage from the lines of its `ctx extract`, as the runner library under
-/// test holds it (this checkout's, or the one `CTX_TEST_THREAD_RUNNER_LIB` names).
+/// The jq command of `extract_thread` (`threads.sh`) that takes a thread's coverage from the lines
+/// of its `ctx extract`, by `contract.jq`'s `extract_covered` (or, in an earlier library, by
+/// reading `extract_end` lines itself), as the runner library under test holds it (this
+/// checkout's, or the one `CTX_TEST_THREAD_RUNNER_LIB` names).
 fn coverage_program() -> Result<Invocation> {
     let text = std::fs::read_to_string(test_runner_lib().join("threads.sh"))?;
     let (_, body) = text
@@ -620,11 +625,14 @@ fn coverage_program() -> Result<Invocation> {
         .context("extract_thread has no end")?;
     let mut found: Vec<Invocation> = invocations("threads.sh extract_thread", body)?
         .into_iter()
-        .filter(|invocation| invocation.program.contains("extract_end"))
+        .filter(|invocation| {
+            invocation.program.contains("extract_covered")
+                || invocation.program.contains("extract_end")
+        })
         .collect();
     ensure!(
         found.len() == 1,
-        "extract_thread holds {} jq commands that read extract_end lines: {found:?}",
+        "extract_thread holds {} jq commands that take coverage: {found:?}",
         found.len()
     );
     Ok(found.remove(0))
@@ -677,8 +685,9 @@ fn extract_end(thread: &str, covered: &Value) -> String {
 /// one `extract_end` line, and only a string with the shape of a window id as the server mints
 /// one (`contract.jq`'s `minted_window_id`): a written thread's and a released thread's skip give
 /// their window; null, no `extract_end` line, a field left out, another thread's line, two lines
-/// of the thread, and a value that is no window (a path such as `../x`, a string `contract.jq`'s
-/// looser `window_id` takes, a window followed by a newline, a number, an object) give none. A
+/// of the thread whichever of them carries a window (a thread that printed two is held), and a
+/// value that is no window (a path such as `../x`, a string `contract.jq`'s looser `window_id`
+/// takes, a window followed by a newline, a number, an object) give none. A
 /// `message_end` line gives none, even one that names a window. A held thread's refused pointer
 /// gives none, whether it ends the way a summary line names a window or is itself a `message_end`
 /// or an `extract_end` line naming one, printed on a line of its own. A key holding quotes, a
@@ -775,6 +784,16 @@ fn the_coverage_program_takes_only_the_extract_end_line_of_its_thread() -> Resul
                 held.clone(),
                 extract_end(key, &window),
                 summary("held", "none"),
+            ],
+            "",
+        ),
+        (
+            "two extract_end lines of the thread, only the first carrying a window",
+            key,
+            vec![
+                message_end(key),
+                extract_end(key, &window),
+                extract_end(key, &null),
             ],
             "",
         ),
@@ -988,6 +1007,95 @@ fn the_minted_window_id_shape_takes_a_window_id_and_nothing_else() -> Result<()>
     ensure!(
         wrong.is_empty(),
         "under {}, minted_window_id:\n{}",
+        jq_version()?,
+        wrong.join("\n")
+    );
+    Ok(())
+}
+
+/// What `settled($type; $status)`, as `runner/thread-trial.sh`'s `settled_def` prints it, answers
+/// for each `[type, status]` pair of `values`, in order, under the jq this suite runs.
+fn trial_settled(values: &[Value]) -> Result<Vec<bool>> {
+    let script = std::fs::read_to_string(repo().join("runner/thread-trial.sh"))?;
+    let function =
+        function_in(&script, "settled_def")?.context("thread-trial.sh defines no settled_def")?;
+    let definition = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{function}\nsettled_def"))
+        .output()?;
+    ensure!(definition.status.success(), "settled_def failed");
+    let out = Command::new("jq")
+        .arg("-nc")
+        .args(["--argjson", "values"])
+        .arg(serde_json::to_string(values)?)
+        .arg(format!(
+            "{} $values | map(settled(.[0]; .[1]))",
+            String::from_utf8(definition.stdout)?
+        ))
+        .output()
+        .context("running jq")?;
+    ensure!(
+        out.status.success(),
+        "jq failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let answers: Vec<bool> = serde_json::from_slice(&out.stdout)?;
+    ensure!(answers.len() == values.len(), "jq answered {answers:?}");
+    Ok(answers)
+}
+
+/// The trial's `settled($type; $status)` (`thread-trial.sh`, `settled_def`) takes a
+/// status that ends a record's item and no other, for each record type. The rows are every
+/// status the tree's record schemas (`schemas/<type>.yaml`) list for the type, and the ones the
+/// extractor's status table writes (`src/extract/inventory.rs`). Settled: a commitment
+/// `completed`, a question `answered`, a decision `decided`, any of them `closed` or
+/// `superseded`; a meeting `held`, `cancelled` or `unconfirmed`; a metric `superseded`. Not
+/// settled: what `ctx open` still lists (`open` and `deferred`, and a meeting `open` or
+/// `scheduled`), a metric `current`, and a question `not_found`, which records a search that
+/// found nothing rather than a message that settled it.
+#[test]
+fn settled_takes_the_statuses_that_end_each_types_item_and_no_other() -> Result<()> {
+    let cases = [
+        ("commitment", "open", false),
+        ("commitment", "completed", true),
+        ("commitment", "deferred", false),
+        ("commitment", "superseded", true),
+        ("commitment", "closed", true),
+        ("question", "open", false),
+        ("question", "answered", true),
+        ("question", "deferred", false),
+        ("question", "superseded", true),
+        ("question", "closed", true),
+        ("question", "not_found", false),
+        ("decision", "open", false),
+        ("decision", "decided", true),
+        ("decision", "deferred", false),
+        ("decision", "superseded", true),
+        ("decision", "closed", true),
+        ("meeting", "scheduled", false),
+        ("meeting", "held", true),
+        ("meeting", "cancelled", true),
+        ("meeting", "unconfirmed", true),
+        ("meeting", "open", false),
+        ("metric", "current", false),
+        ("metric", "superseded", true),
+        ("person", "open", false),
+        ("person", "superseded", true),
+    ];
+    let values: Vec<Value> = cases
+        .iter()
+        .map(|(kind, status, _)| json!([kind, status]))
+        .collect();
+    let taken = trial_settled(&values)?;
+    let wrong: Vec<String> = cases
+        .iter()
+        .zip(&taken)
+        .filter(|((_, _, want), got)| want != *got)
+        .map(|((kind, status, want), _)| format!("{kind} {status}: want {want}"))
+        .collect();
+    ensure!(
+        wrong.is_empty(),
+        "under {}, settled:\n{}",
         jq_version()?,
         wrong.join("\n")
     );

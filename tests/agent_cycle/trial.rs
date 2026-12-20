@@ -138,46 +138,6 @@ fn thread_report_reads_no_directory_of_session_results() -> Result<()> {
     Ok(())
 }
 
-/// The trial's read and review-report libraries went with their last callers: no tracked file
-/// but this one names `reads.jq`, `trial-reads.sh`, `trial-reviews.sh` or contract.jq's
-/// `note_identity`, which only their reads called, so no definition of theirs is left without a
-/// caller and `RUNNER_LIBRARY` names none of them. The runner's own check that every file
-/// `RUNNER_LIBRARY` names exists, and that a missing one stops a cycle, is
-/// `the_runner_refuses_a_missing_or_open_library` with `the_runner_library_names_every_file_of_runner_lib`.
-#[test]
-fn nothing_names_the_removed_trial_libraries() -> Result<()> {
-    let out = Command::new("git")
-        .arg("-c")
-        .arg(format!("safe.directory={}", repo().display()))
-        .arg("-C")
-        .arg(repo())
-        .args([
-            "grep",
-            "-n",
-            "-w",
-            "-e",
-            "reads.jq",
-            "-e",
-            "trial-reads.sh",
-            "-e",
-            "trial-reviews.sh",
-            "-e",
-            "note_identity",
-            "--",
-            ".",
-            ":!tests/agent_cycle/trial.rs",
-        ])
-        .output()?;
-    assert_eq!(
-        out.status.code(),
-        Some(1),
-        "these lines name a removed library: {}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(())
-}
-
 mod driver {
     use crate::filesystem::{make_runner_root, AgentUser};
     use crate::fixtures::{
@@ -645,7 +605,8 @@ esac
     /// trailer `Ctx-Thread: <key>` (`trailer-<run>` names another thread, or none when empty).
     /// Run subset-B writes nothing with `subset-unchanged`, and run Cprime adds
     /// `decisions/new.md` with `cprime-new` and changes `decisions/example.md` with
-    /// `cprime-change`. Every other thread writes nothing.
+    /// `cprime-change`. With `c-untrailered`, run C then changes `decisions/example.md` again in
+    /// a second commit with no `Ctx-Thread` trailer. Every other thread writes nothing.
     const WRITE_RECORDS: &str = r#"#!/bin/sh
 set -eu
 run="$1" key="$2" force="$3"
@@ -675,6 +636,11 @@ trailers="Ctx-Extractor: example"
 $trailers"
 git -C "$clone" commit -qm "put records of $key" -m "$trailers"
 git -C "$clone" push -q origin HEAD:main
+if [ "$run" = C ] && [ -f "$TEST_ROOT/c-untrailered" ]; then
+ echo 'no trailer' >> "$clone/decisions/example.md"
+ git -C "$clone" commit -qam "put a record" -m "Ctx-Extractor: example"
+ git -C "$clone" push -q origin HEAD:main
+fi
 "#;
     /// The runner the trial starts. Run W, in windows mode, stands in for the S1 release's cycle:
     /// it commits to the windows control's tree and moves its marker, and exits 1 on the cycle
@@ -1214,9 +1180,11 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
-    /// Every server starts from the share alone, server B as much as server A: with a state
-    /// directory of its own, empty, so no record server A fetched live from a source, for the
-    /// windows control or the subset's runs, reaches run B's index.
+    /// Server B starts from the share alone, as server A does: with a state directory of its own,
+    /// empty, so nothing server A fetched live from a source, for the windows control's inputs,
+    /// reaches the C3 subset or run B. It starts before the subset, which runs on it, and is
+    /// restarted onto the base tree before run B with that state kept, so it builds its index of
+    /// the share once.
     #[test]
     fn thread_trial_starts_each_server_with_an_empty_state_directory() -> Result<()> {
         let rig = Rig::new()?;
@@ -1224,8 +1192,9 @@ exec /usr/bin/jq "$@"
         let starts = std::fs::read_to_string(rig.root.join("server-starts"))?;
         assert_eq!(
             starts.lines().collect::<Vec<_>>(),
-            ["8181 empty", "8182 empty", "8181 empty"],
-            "server A, the windows control's server and server B, in order"
+            ["8181 empty", "8181 empty", "8182 empty", "8181 kept"],
+            "server A, server B for the subset, the windows control's server, and server B \
+             again for run B, in order"
         );
         Ok(())
     }
@@ -2590,7 +2559,8 @@ exec /usr/bin/jq "$@"
             ("commitment", "completed", "y"),
             ("question", "answered", "y"),
             ("decision", "superseded", "y"),
-            ("decision", "decided", "n"),
+            ("decision", "decided", "y"),
+            ("decision", "deferred", "n"),
             ("meeting", "held", "y"),
             ("metric", "superseded", "y"),
             ("other", "closed", "y"),

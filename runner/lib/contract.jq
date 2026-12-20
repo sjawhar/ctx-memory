@@ -79,11 +79,15 @@ def window_id: type == "string" and test("^[0-9A-Za-z-]{1,64}$");
 # `\A` and `\z` anchor it to the whole string: jq's `$` also matches before a trailing newline.
 def minted_window_id: type == "string" and test("\\A[0-9]{8}T[0-9]{6}Z-[0-9A-Fa-f]{4}\\z");
 
-# Whether thread $key ended in an array of a run's `extract_end` lines, by the rule thread mode's
-# runner reads its coverage with (threads.sh, extract_thread): the thread printed one such line,
-# and its `covered_through` is a window id as the server mints one. A held thread's is null.
-def extract_ended($key):
-	[.[] | select(.thread == $key)] | length == 1 and (.[0].covered_through | minted_window_id);
+# The window thread $key's ledger entry covers once its `ctx extract` ended, from an array of
+# that extract's JSON lines: the `covered_through` of the thread's one `extract_end` line, when it
+# is a window id as the server mints one; null when the thread printed no such line or more than
+# one, or one whose `covered_through` has another shape (null for a held thread or a unit that
+# covers no window). Thread mode's runner moves the marker by it (threads.sh, extract_thread), and
+# the trial counts a thread done when it is a window.
+def extract_covered($key):
+	[.[] | select(.type == "extract_end" and .thread == $key)]
+	| if length == 1 and (.[0].covered_through | minted_window_id) then .[0].covered_through else null end;
 
 # The shape of a thread key that thread mode passes to `ctx extract`, one argument a key, and the
 # one `ctx extract` takes: a scheme of a lowercase letter, then lowercase letters, digits, `+`,
@@ -92,17 +96,6 @@ def extract_ended($key):
 # The cases `tests/support/thread_keys.rs` lists hold it and `ctx extract`'s key check to the same
 # answers.
 def thread_key: type == "string" and test("\\A[a-z][a-z0-9+.-]*:[^[:space:]\\p{Cc}]{1,2000}\\z");
-
-# Whether $status is a settled status for a record of type $type: the state in which its
-# question is answered, its commitment done or its meeting over, so a settling message changed
-# it. The trial's C3 subset and its C3 table both judge settlement by this rule.
-def settled($type; $status):
-	if $type == "commitment" then $status | IN("completed", "closed", "superseded")
-	elif $type == "question" then $status | IN("answered", "closed", "superseded")
-	elif $type == "decision" then $status | IN("superseded", "closed")
-	elif $type == "meeting" then $status | IN("held", "cancelled", "unconfirmed")
-	elif $type == "metric" then $status == "superseded"
-	else $status | IN("superseded", "closed") end;
 
 # The reasons a session gives for a message no record holds.
 def worker_reasons: ["nothing-new", "not-a-record", "already-recorded"];
