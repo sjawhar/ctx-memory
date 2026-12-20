@@ -196,6 +196,58 @@ fn a_second_load_reads_no_unchanged_records_citations() -> Result<()> {
     Ok(())
 }
 
+/// A `ctx resolve` whose load finds no usable index rebuilds it holding whole what the tree
+/// cites, as a server's start does, though the take it runs from reads no citation when the
+/// index is usable. It runs as the server runs it: the take, then the run with the tree given
+/// back. Control: the rule is in force, so the person's comment is whole and the commit noted.
+#[test]
+fn a_resolve_that_rebuilds_the_index_holds_whole_what_the_tree_cites() -> Result<()> {
+    use crate::context::Context;
+    use crate::output::Sink;
+    let root = scratch("kept-resolve-rebuild")?;
+    share(&DataDir::new(root.join("data")))?;
+    let tree = tree_citing_the_bot(&root)?;
+    let resolved = (|| -> Result<(String, Vec<String>, Vec<String>)> {
+        let context = Context::open_isolated(&tree, &root.join("state"))?;
+        anyhow::ensure!(
+            Store::needs_rebuild(context.state()?)?,
+            "control: the index is already usable, so this test proves nothing"
+        );
+        let argv = ["--json", "resolve", PERSON].map(str::to_owned);
+        let taken = crate::cli::take(&crate::cli::parse_argv(&argv)?, &context, &[])
+            .context("ctx resolve took nothing of the tree")??;
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        crate::cli::run_taken(
+            taken,
+            &|| false,
+            true,
+            &mut Sink::new(&mut stdout, &mut stderr),
+        )?;
+        let (whole, noted) = tables(&Store::load(
+            context.data()?,
+            context.state()?,
+            &Keep::without_citations(&context),
+        )?)?;
+        Ok((String::from_utf8(stdout)?, whole, noted))
+    })();
+    remove_scratch(&root)?;
+
+    let (stdout, whole, noted) = resolved?;
+    assert!(
+        stdout.contains("looks fine"),
+        "ctx resolve did not answer with the comment: {stdout}"
+    );
+    assert!(
+        whole.contains(&PERSON.to_owned()) && noted.contains(&COMMIT.to_owned()),
+        "control: the rule is not in force: whole {whole:?}, noted {noted:?}"
+    );
+    assert!(
+        whole.contains(&BOT.to_owned()) && !noted.contains(&BOT.to_owned()),
+        "the rebuild noted the message the tree cites: whole {whole:?}, noted {noted:?}"
+    );
+    Ok(())
+}
+
 /// A rebuild never notes a message the tree cites, by its pointer or by its thread: [`Keep`]
 /// holds it whole as the replay meets it, before any later step could. Control: with nothing
 /// cited, the same rebuild notes both.

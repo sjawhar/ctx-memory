@@ -1145,6 +1145,7 @@ fn warm_open(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
 /// under the eligibility rule with no citation read ([`Keep::without_citations`]): the windows
 /// a fetch wrote since the last pass hold no message the rule drops, the fetch having left
 /// those out, and a read that names a message noted without its body reads it from its window.
+/// [`Keep::for_load`] makes that choice, as a `ctx resolve` or a `ctx cite verify --live` does.
 ///
 /// A failed pull is not the end of the pass: the windows the fetch job wrote are on the
 /// share, not in the clone, so they are still indexed while the remote is unreachable.
@@ -1161,14 +1162,7 @@ fn follow_once(shared: &Shared) -> Result<()> {
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
-        let dirs = dirs_of(&tree).and_then(|(data, state)| {
-            let keep = if Store::needs_rebuild(&state)? {
-                Keep::read_now(&tree)?
-            } else {
-                Keep::without_citations(&tree)
-            };
-            Ok(((data, state), keep))
-        });
+        let dirs = dirs_of(&tree).and_then(|dirs| Ok((dirs, Keep::for_load(&tree)?)));
         (pulled, dirs)
     };
     let indexed = dirs.and_then(|((data, state), keep)| index_windows(&data, &state, &keep));

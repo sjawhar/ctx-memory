@@ -1687,7 +1687,13 @@ fn run_eligible(run: &mut Run<'_, '_>, arguments: &EligibleArgs) -> Result<Outco
 
 /// A command that runs with the tree given back, with its arguments and what it took of the
 /// tree while it held it ([`take`]). It reads no record of the tree it was not handed here.
-pub enum Taken {
+///
+/// `keep` is what the record index holds whole. The server's ([`take`]) is chosen while it holds
+/// the tree and reads no record's citations unless the index needs a rebuild
+/// ([`Keep::for_load`]). A local `ctx resolve`'s reads the citations of the records that changed
+/// since the index last held them whole ([`Keep::of`]), so a local command holds whole a message
+/// a record now cites, as every local command does.
+pub enum Taken<'a> {
     /// `ctx eligible`, which reads windows of the share: every window of a range, which over a
     /// whole share takes minutes.
     Eligible {
@@ -1695,20 +1701,19 @@ pub enum Taken {
         inputs: eligible::Inputs,
     },
     /// `ctx resolve`, which asks a source live for a pointer the store lacks, for as long as the
-    /// source's timeout allows, judging threads by `eligibility`. `keep` is what the index holds
-    /// whole, with the tree's citations read while the tree was held.
+    /// source's timeout allows, judging threads by `eligibility`.
     Resolve {
         inputs: resolve::Inputs,
-        keep: Keep<'static>,
+        keep: Keep<'a>,
         eligibility: Eligibility,
         pointers: Vec<String>,
         reach: Reach,
     },
     /// `ctx cite verify --live`, which asks the source of each pointer it checks live, with
-    /// what the index holds whole and copies of the records it checks.
+    /// copies of the records it checks.
     Verify {
         inputs: resolve::Inputs,
-        keep: Keep<'static>,
+        keep: Keep<'a>,
         documents: Vec<Doc>,
     },
 }
@@ -1718,7 +1723,7 @@ pub enum Taken {
 /// are the records a remote caller sent for `cite verify` to check as text. Each is checked in
 /// the order a local run checks it, so a refusal names the same thing.
 #[must_use]
-pub fn take(cli: &Cli, context: &Context, drafts: &[Doc]) -> Option<Result<Taken>> {
+pub fn take(cli: &Cli, context: &Context, drafts: &[Doc]) -> Option<Result<Taken<'static>>> {
     Some(match &cli.command {
         Command::Eligible(arguments @ EligibleArgs { check: false, .. }) => {
             take_eligible(arguments, context)
@@ -1727,13 +1732,15 @@ pub fn take(cli: &Cli, context: &Context, drafts: &[Doc]) -> Option<Result<Taken
             thread,
             newest,
             pointers,
-        } => take_resolve(context, pointers, resolve_reach(*thread, *newest)),
+        } => Keep::for_load(context).and_then(|keep| {
+            take_resolve(context, keep, pointers, resolve_reach(*thread, *newest))
+        }),
         Command::Cite {
             command: CiteCommand::Verify { live: true, files },
         } => resolve::copied_documents(context, files, drafts).and_then(|documents| {
             Ok(Taken::Verify {
                 inputs: resolve::Inputs::of(context)?,
-                keep: Keep::read_now(context)?,
+                keep: Keep::for_load(context)?,
                 documents,
             })
         }),
@@ -1743,7 +1750,7 @@ pub fn take(cli: &Cli, context: &Context, drafts: &[Doc]) -> Option<Result<Taken
 
 /// `ctx eligible` without `--check`: the window or the range `arguments` select, then what it
 /// reads of `context`.
-fn take_eligible(arguments: &EligibleArgs, context: &Context) -> Result<Taken> {
+fn take_eligible(arguments: &EligibleArgs, context: &Context) -> Result<Taken<'static>> {
     let range = eligible_range(arguments)?;
     let selection = match (&arguments.window, range) {
         (Some(id), _) => Selection::Window {
@@ -1760,12 +1767,17 @@ fn take_eligible(arguments: &EligibleArgs, context: &Context) -> Result<Taken> {
     })
 }
 
-/// `ctx resolve` of `pointers`, each as far as `reach` goes: what it reads of `context`, what
-/// the index holds whole, then the rule it judges threads by.
-fn take_resolve(context: &Context, pointers: &[String], reach: Reach) -> Result<Taken> {
+/// `ctx resolve` of `pointers`, each as far as `reach` goes, loading the index under `keep`: what
+/// it reads of `context`, then the rule it judges threads by.
+fn take_resolve<'a>(
+    context: &Context,
+    keep: Keep<'a>,
+    pointers: &[String],
+    reach: Reach,
+) -> Result<Taken<'a>> {
     Ok(Taken::Resolve {
         inputs: resolve::Inputs::of(context)?,
-        keep: Keep::read_now(context)?,
+        keep,
         eligibility: Eligibility::configured(&context.config)?,
         pointers: pointers.to_vec(),
         reach,
@@ -1780,7 +1792,7 @@ fn take_resolve(context: &Context, pointers: &[String], reach: Reach) -> Result<
 ///
 /// Returns an error when the command fails or `gave_up` stopped it.
 pub fn run_taken(
-    taken: Taken,
+    taken: Taken<'_>,
     gave_up: &dyn Fn() -> bool,
     json: bool,
     sink: &mut Sink<'_>,
@@ -1989,7 +2001,7 @@ fn resolve_reach(thread: bool, newest: Option<NonZeroUsize>) -> Reach {
 
 fn run_resolve(run: &mut Run<'_, '_>, pointers: &[String], reach: Reach) -> Result<Outcome> {
     run_taken(
-        take_resolve(run.context, pointers, reach)?,
+        take_resolve(run.context, Keep::of(run.context)?, pointers, reach)?,
         &|| false,
         run.json,
         run.sink,

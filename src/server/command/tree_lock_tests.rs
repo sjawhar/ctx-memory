@@ -654,3 +654,79 @@ fn a_command_whose_deadline_passes_while_it_runs_stops_and_is_answered_504() -> 
     assert_eq!(status, Some(504));
     Ok(())
 }
+
+/// A `ctx resolve` or a `ctx cite verify --live` sent after a write reads no record's citations
+/// while it holds the tree. A write loads the tree anew, so its citations are read again only
+/// when something asks for them, and on a large tree that read took seconds. Each take, what the
+/// server does under the lock, runs on the tree a write just left, as the server runs it.
+/// Control: right after the last take, the same tree's citations are read, and the probe must
+/// count every record once between that take and the read.
+#[test]
+fn a_live_read_after_a_write_reads_no_records_citations_while_it_holds_the_tree() -> Result<()> {
+    use crate::context::citation_probe;
+    let mut share = Share::new("take-after-a-write", 1, &[])?;
+    let address = share.serve()?;
+    let write = |words: &str| {
+        joined(send(
+            address,
+            "/v1/records/put",
+            Some(json!({
+                "content": format!("---\ntype: index\n---\n# Index, {words}\n"),
+                "path": "index.md",
+                "session": "take-after-a-write",
+            })),
+            None,
+        ))
+    };
+    let draft = crate::tree::Doc::from_text(
+        PathBuf::from("decisions/cadence.md"),
+        "---\ntype: decision\nstatus: open\n---\nSee echo:C0EXAMPLE01/0 for the cadence.\n"
+            .to_owned(),
+    );
+    let read_by_take = |argv: &[&str], drafts: &[crate::tree::Doc]| -> Result<usize> {
+        let argv: Vec<String> = argv.iter().map(|&word| word.to_owned()).collect();
+        let parsed = crate::cli::parse_argv(&argv)?;
+        let tree = share.shared.tree()?;
+        citation_probe::reset();
+        let taken = crate::cli::take(&parsed, &tree, drafts)
+            .with_context(|| format!("{argv:?} took nothing of the tree"))?;
+        let read = citation_probe::read();
+        taken.with_context(|| format!("taking {argv:?}"))?;
+        Ok(read)
+    };
+    let written_before_resolve = write("written before ctx resolve")?;
+    let resolve = read_by_take(&["--json", "resolve", "echo:C0EXAMPLE01/0"], &[]);
+    let written_before_verify = write("written before ctx cite verify")?;
+    let verify = read_by_take(
+        &["--json", "cite", "verify", "--live", "decisions/cadence.md"],
+        std::slice::from_ref(&draft),
+    );
+    let (records, read_after) = {
+        let tree = share.shared.tree()?;
+        citation_probe::reset();
+        Keep::read_now(&tree)?;
+        (tree.tree.docs.len(), citation_probe::read())
+    };
+    drop(share);
+    let (resolve, verify) = (resolve?, verify?);
+
+    assert_eq!(
+        (written_before_resolve, written_before_verify),
+        (200, 200),
+        "a write failed, so this test proves nothing"
+    );
+    assert!(
+        records >= 2 && verify + read_after == records,
+        "control: the tree holds {records} records, the take read {verify} records' citations and \
+         the read after it {read_after}, so the probe proves nothing"
+    );
+    assert_eq!(
+        resolve, 0,
+        "ctx resolve read records' citations while it held the tree"
+    );
+    assert_eq!(
+        verify, 0,
+        "ctx cite verify --live read records' citations while it held the tree"
+    );
+    Ok(())
+}
