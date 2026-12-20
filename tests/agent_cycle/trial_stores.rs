@@ -12,7 +12,9 @@ use std::process::{Command, Output};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 
-use crate::fixtures::{remove_scratch, repo, scratch, write_executable};
+use crate::fixtures::{
+    remove_scratch, repo, scratch, write_executable, EXAMPLE_MODEL, EXTRACT_STAND_IN, REPLAYS,
+};
 
 fn git(dir: &Path, args: &[&str]) -> Result<()> {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
@@ -79,11 +81,9 @@ exit "$status"
 
 /// The runner the trial starts, standing in for run-cycle.sh. Run W commits a record to the
 /// windows control's tree and moves its marker past the one window it was given. A replay notes
-/// in `replayed` each thread it was given, one `<execution> <key>` a line, and stands in for
-/// `ctx extract` on each: a thread whose ledger entry exists prints a cost-0 `skipped` line; any
-/// other prints one call's line and writes its entry in the server's ledger, and thread
-/// `echo:C0EXAMPLE01` answers every open record of the tree in one commit with its `Ctx-Thread`
-/// trailer.
+/// in `replayed` each thread it was given, one `<execution> <key>` a line, and runs the shared
+/// stand-in for `ctx extract` on each ([`EXTRACT_STAND_IN`]), whose ledger reads and writes go
+/// to the real server, with [`WRITE_RECORDS`] as its writer.
 const RUNNER: &str = r#"#!/bin/sh
 set -eu
 if [ "$CTX_EXECUTION" = trial-W ]; then
@@ -122,40 +122,31 @@ if [ "$CTX_EXECUTION" = trial-subset-B ] && [ -f '@ROOT@/marker-probe' ]; then
     printf '%s\n' "$status" > '@ROOT@/guard-status'
     [ "$status" -eq 0 ] || exit "$status"
 fi
-data="$(cat '@ROOT@/server-data-8181')"
-n=1
+status=0 n=1
 while IFS= read -r key; do
     [ -n "$key" ] || continue
     printf '%s %s\n' "$CTX_EXECUTION" "$key" >> '@ROOT@/replayed'
-    session="$CTX_EXECUTION.t$n"
+    TEST_ROOT='@ROOT@' CTX_MODEL='@MODEL@' '@ROOT@/extract-stand-in' "$CTX_EXECUTION" "$n" "$key" || status=1
     n=$((n + 1))
-    entry="$data/threads/ledger/$(printf '%s' "$key" | sha256sum | cut -c1-64).json"
-    end() { jq -nc --arg key "$key" '{type:"extract_end",thread:$key,covered_through:"20261127T020000Z-0000"}'; }
-    if [ -f "$entry" ]; then
-        jq -nc --arg session "$session" --arg key "$key" '{type:"message_end",severity:"INFO",session:$session,thread:$key,cost:0,usage:{input:0,cacheRead:0,cacheWrite:0,output:0},message:{role:"assistant",stopReason:"skipped"},tool_calls:0,duration_ms:10}'
-        end
-        continue
-    fi
-    jq -nc --arg session "$session" --arg key "$key" '{type:"message_end",severity:"INFO",session:$session,thread:$key,cost:1,usage:{input:1000,cacheRead:0,cacheWrite:0,output:100},message:{role:"assistant",stopReason:"toolUse"},tool_calls:0,duration_ms:1000}'
-    outcome=unchanged commit=null
-    if [ "$key" = echo:C0EXAMPLE01 ]; then
-        clone="$(mktemp -d '@ROOT@/work.XXXXXX')"
-        git clone -q "$(cat '@ROOT@/server-8181')" "$clone"
-        git -C "$clone" config user.email example-person@example.org
-        git -C "$clone" config user.name 'Example Person'
-        for record in "$clone"/decisions/*.md; do sed -i 's/^status: open$/status: answered/' "$record"; done
-        git -C "$clone" add -A
-        if ! git -C "$clone" diff --cached --quiet; then
-            git -C "$clone" commit -qm "put records of $key" -m "Ctx-Thread: $key"
-            git -C "$clone" push -q origin HEAD:main
-            outcome=written commit="\"$(git -C "$clone" rev-parse HEAD)\""
-        fi
-    fi
-    mkdir -p "${entry%/*}"
-    jq -nc --arg key "$key" --arg outcome "$outcome" --argjson commit "$commit" --arg session "$session" \
-        '{version:1,thread_key:$key,thread_version:"example",extractor_version:"example",covered_through:"20261127T020000Z-0000",outcome:$outcome,commit:$commit,reason:null,by:"thread trial <trial@example.org> (\($session))",at:"2026-12-20T00:00:00Z"}' > "$entry"
-    end
 done < "$2"
+exit "$status"
+"#;
+
+/// What a thread writes when the shared stand-in extracts it, as `write-records <run> <key>
+/// <force>`: thread `echo:C0EXAMPLE01` answers every open record of the tree in one commit with
+/// its `Ctx-Thread` trailer, and every other thread writes nothing.
+const WRITE_RECORDS: &str = r#"#!/bin/sh
+set -eu
+[ "$2" = echo:C0EXAMPLE01 ] || exit 0
+clone="$(mktemp -d '@ROOT@/work.XXXXXX')"
+git clone -q "$(cat '@ROOT@/server-8181')" "$clone"
+git -C "$clone" config user.email example-person@example.org
+git -C "$clone" config user.name 'Example Person'
+for record in "$clone"/decisions/*.md; do sed -i 's/^status: open$/status: answered/' "$record"; done
+git -C "$clone" add -A
+git -C "$clone" diff --cached --quiet && exit 0
+git -C "$clone" commit -qm "put records of $2" -m "Ctx-Thread: $2"
+git -C "$clone" push -q origin HEAD:main
 "#;
 
 /// The graph tree at `base`: two records that cite the first message of echo thread
@@ -349,6 +340,7 @@ impl Trial {
             .replace("@CTX@", env!("CARGO_BIN_EXE_ctx"));
         let runner = RUNNER
             .replace("@ROOT@", &root.display().to_string())
+            .replace("@MODEL@", EXAMPLE_MODEL)
             .replace(
                 "@LEDGER@",
                 &repo().join("runner/lib/ledger.sh").display().to_string(),
@@ -357,6 +349,11 @@ impl Trial {
         write_executable(&root.join("s1/bin/ctx"), &ctx)?;
         write_executable(&root.join("bin/run-cycle.sh"), &runner)?;
         write_executable(&root.join("s1/runner/run-cycle.sh"), &runner)?;
+        write_executable(&root.join("extract-stand-in"), EXTRACT_STAND_IN)?;
+        write_executable(
+            &root.join("write-records"),
+            &WRITE_RECORDS.replace("@ROOT@", &root.display().to_string()),
+        )?;
         Ok(trial)
     }
 
@@ -374,6 +371,7 @@ impl Trial {
             }
         }
         std::fs::write(root.join("settling.txt"), override_map.unwrap_or(&map))?;
+        std::fs::write(root.join("joined.txt"), "")?;
         Command::new("sh")
             .arg(repo().join("runner/thread-trial.sh"))
             .arg("--tree-remote")
@@ -388,6 +386,8 @@ impl Trial {
             .arg(root.join("records.txt"))
             .arg("--c3-settling")
             .arg(root.join("settling.txt"))
+            .arg("--joined-records")
+            .arg(root.join("joined.txt"))
             .arg("--overlay-remote")
             .arg(root.join("overlay"))
             .args(["--overlay-commit", &self.overlay_commit])
@@ -489,10 +489,6 @@ impl Drop for Trial {
 
 /// A commit of example-org/tasks, which the eligibility rule drops.
 const COMMIT: &str = "github:example-org/tasks@d56570d1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7";
-
-/// The trial's runs that replay threads, by the name each gives its execution after `trial-`:
-/// the C3 subset's two, then B, C and Cprime.
-const REPLAYS: [&str; 5] = ["subset-B", "subset-C", "B", "C", "Cprime"];
 
 /// Each of the trial's servers, A, the windows control's W and B, binds port 0 and announces
 /// the port it got, which the trial's calls then use.

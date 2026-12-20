@@ -197,6 +197,57 @@ pub(super) fn session_instructions() -> Result<Vec<(String, String)>> {
 pub(super) const EXAMPLE_MODEL: &str = "anthropic/example-model";
 pub(super) const EXAMPLE_MODEL_ID: &str = "example-model";
 
+/// The thread trial's runs that replay threads, by the name each gives its execution after
+/// `trial-`: the C3 subset's two, then B, C and Cprime.
+pub(super) const REPLAYS: [&str; 5] = ["subset-B", "subset-C", "B", "C", "Cprime"];
+
+/// The thread trial's stand-in for one thread's
+/// `ctx extract --replay --session <execution> --first <K> <key>`, run as
+/// `extract-stand-in <execution> <K> <key>`, with the `ctx` on PATH as the server and the test's
+/// root in `TEST_ROOT`. It reads the thread's ledger entry through the server
+/// (`ctx --json thread --unit`). A thread with an entry prints a cost-0 `skipped` line and its
+/// `extract_end`, and makes no request, unless `force-<run>` exists. Any other notes
+/// `<execution> <key>` in `requests` and prints one call's line, cost 0.5 (null for
+/// `echo:C0EXAMPLE01` with `no-cost`); a thread that `held` names as `<run> <key>` then prints
+/// an `extract_end` with no window and exits 1. Otherwise `write-records <run> <key> <force>`
+/// writes the thread's records, when the root holds that program, and `ctx extract release`
+/// writes the thread's entry through the server, whose window its `extract_end` names. With
+/// `lines-<run>`, the thread's lines in that file take the place of the ones it prints.
+pub(super) const EXTRACT_STAND_IN: &str = r#"#!/bin/sh
+set -eu
+session="$1" first="$2" key="$3"
+run="${session#trial-}"; run="${run%%.a*}"
+turn="$session.t$first"
+fixture="$TEST_ROOT/lines-$run"
+line() {
+    jq -nc --arg session "$turn" --arg key "$key" --arg stop "$1" --argjson cost "$2" --argjson input "$3" \
+        '{type:"message_end",severity:"INFO",session:$session,thread:$key,cost:$cost,usage:{input:$input,cacheRead:0,cacheWrite:0,output:0},message:{role:"assistant",stopReason:$stop},tool_calls:0,duration_ms:30000}'
+}
+end() {
+    if [ -f "$fixture" ]; then return 0; fi
+    jq -nc --arg key "$key" --arg covered "$1" '{type:"extract_end",thread:$key,covered_through:(if $covered == "" then null else $covered end)}'
+}
+covered() { ctx --json thread --unit "$key" --replay | jq -r '.data.ledger.covered_through // ""'; }
+lines() { jq -c --arg key "$key" 'select(.thread == $key)' "$fixture"; }
+force=false; [ ! -e "$TEST_ROOT/force-$run" ] || force=true
+entry="$(covered)"
+if [ -n "$entry" ] && [ "$force" = false ]; then
+    if [ -f "$fixture" ]; then lines; else line skipped 0 0; fi
+    end "$entry"
+    exit 0
+fi
+printf '%s %s\n' "$session" "$key" >> "$TEST_ROOT/requests"
+if [ -f "$fixture" ]; then lines
+else
+    cost=0.5; [ ! -f "$TEST_ROOT/no-cost" ] || [ "$key" != echo:C0EXAMPLE01 ] || cost=null
+    line toolUse "$cost" 1000
+fi
+if grep -qxF "$run $key" "$TEST_ROOT/held" 2>/dev/null; then end ''; exit 1; fi
+[ ! -x "$TEST_ROOT/write-records" ] || "$TEST_ROOT/write-records" "$run" "$key" "$force"
+ctx extract release "$key" --reason 'the stand-in extracted it' > /dev/null
+end "$(covered)"
+"#;
+
 pub(super) fn scratch(label: &str) -> Result<PathBuf> {
     let suffix = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(

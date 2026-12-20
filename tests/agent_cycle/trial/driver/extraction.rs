@@ -1,8 +1,8 @@
-//! The trial's stages on `ctx extract`: the overlay and the filter check, the reach stage and the
-//! C3 subset before any full run, run W's exit from its end state, the ledger reset at run B's
-//! start and kept for run C, run Cprime with the ledger removed, commits attributed to threads by
-//! their `Ctx-Thread` trailer, the cost lines C5 reads, the turns counted from the `message_end`
-//! lines, and the join 3 misses counted by zone.
+//! The trial's runs on `ctx extract` and what it reads from them: run W's exit from its end state
+//! and the windows it is given, the ledger reset at run B's start and kept for run C, run Cprime
+//! with the ledger removed, run C's catch-up commits, commits attributed to threads by their
+//! `Ctx-Thread` trailer, the cost lines C5 reads, the turns and the done and held threads read
+//! from the run's own lines, C3's table, and the join 3 misses counted by zone.
 
 use super::*;
 
@@ -37,10 +37,6 @@ fn write_lines(rig: &Rig, name: &str, lines: &[Value]) -> Result<()> {
             + "\n",
     )?;
     Ok(())
-}
-
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
 /// A run W whose first cycle fails and whose second drains every window exits 0: its exit is the
@@ -82,26 +78,25 @@ fn w_that_leaves_windows_exits_1() -> Result<()> {
     Ok(())
 }
 
-/// C3's table reads run B's extraction from its lines and its ledger: `verdict_B` is each run-B
-/// commit that changed the record, by the thread its trailer names and the status after it;
-/// `omitted_B` the messages the cap left out of the settling thread's unit as run B built it;
-/// `held_B` whether that thread has no ledger entry after run B. Control: a thread run B held,
-/// whose unit left 3 messages out, gives the record no trace, `y` and 3, and the treatment
-/// fails.
+/// C3's table reads run B's extraction from its lines: `verdict_B` is each run-B commit that
+/// changed the record, by the thread its trailer names and the status after it; `omitted_B` the
+/// messages the cap left out of the settling thread's unit as run B built it; `held_B` whether
+/// that thread did not end in run B. Control: a thread run B held, whose unit left 3 messages
+/// out, gives the record no trace, `y` and 3, and the treatment fails.
 #[test]
 fn c3_table_reads_run_bs_verdict_omitted_and_held_from_its_lines() -> Result<()> {
     for held in [false, true] {
         let rig = Rig::new()?;
         if held {
             std::fs::write(rig.root.join("held"), "B echo:C0EXAMPLE01\n")?;
-            std::fs::write(rig.root.join("unit-omitted"), "3")?;
+            std::fs::write(rig.root.join("unit-omitted-B"), "3")?;
         }
         let out = rig.run(false, false)?;
         if held {
             assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
             assert!(
                 stderr(&out).contains(
-                    "thread-trial: run B: 1 thread(s) have no ledger entry, held or never ended: echo:C0EXAMPLE01"
+                    "thread-trial: run B: 1 thread(s) held or never ended: echo:C0EXAMPLE01"
                 ),
                 "{}",
                 stderr(&out)
@@ -140,10 +135,15 @@ fn c3_table_reads_run_bs_verdict_omitted_and_held_from_its_lines() -> Result<()>
 }
 
 /// A commit with no `Ctx-Thread` trailer, or one naming a thread that is not of its run, counts as
-/// unexplained and fails the trial; the same commit with its thread's trailer does not.
+/// unexplained and fails the trial, and its record is no treatment candidate; the same commit with
+/// its thread's trailer is explained, and its record is one.
 #[test]
 fn a_commit_with_no_trailer_counts_as_unexplained_and_one_with_a_trailer_does_not() -> Result<()> {
-    for (trailer, unexplained) in [(None, 0), (Some(""), 1), (Some("echo:C0EXAMPLE99"), 1)] {
+    for (trailer, unexplained, treatment) in [
+        (None, 0, "candidate"),
+        (Some(""), 1, "fail"),
+        (Some("echo:C0EXAMPLE99"), 1, "fail"),
+    ] {
         let rig = Rig::new()?;
         if let Some(thread) = trailer {
             std::fs::write(rig.root.join("trailer-B"), thread)?;
@@ -155,6 +155,8 @@ fn a_commit_with_no_trailer_counts_as_unexplained_and_one_with_a_trailer_does_no
             Some(&json!(unexplained)),
             "{trailer:?}"
         );
+        let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
+        assert_eq!(c3_field(&row, TREATMENT)?, treatment, "{trailer:?}");
         if unexplained == 0 {
             succeeded(&out)?;
         } else {
@@ -198,8 +200,20 @@ fn run_c_with_the_kept_ledger_makes_no_request() -> Result<()> {
     assert_eq!(summary.pointer("/runs/C/complete"), Some(&json!(true)));
     let report = std::fs::read_to_string(rig.root.join("out/report-C.tsv"))?;
     for key in every {
+        let row: Vec<&str> = report
+            .lines()
+            .find(|line| line.starts_with(&format!("{key}\t")))
+            .with_context(|| format!("no row for {key}: {report}"))?
+            .split('\t')
+            .collect();
         assert!(
-            report.contains(&format!("{key}\ttrial-C.t")) && report.contains("\tskipped\t0\t"),
+            row.get(1)
+                .is_some_and(|session| session.starts_with("trial-C.t")),
+            "{report}"
+        );
+        assert_eq!(
+            row.get(2..),
+            Some(&["skipped", "0", "30", "0"][..]),
             "{report}"
         );
     }
@@ -393,8 +407,8 @@ fn turns_input_per_minute_and_rate_limits_count_only_model_calls() -> Result<()>
 
 /// Run B's join 3 misses are counted by zone from the two texts of the one `ctx thread:` form,
 /// each zone with both counts: one `zone IST not in NOTES_ZONES` line and one `no event for zone
-/// CST` line give IST 1 not in the table and CST 1 with no event. A line of another form that
-/// names the same IST miss counts nothing, so IST stays 1.
+/// CST` line give IST 1 not in the table and CST 1 with no event. A line of another form, for a
+/// message of its own, counts nothing, so IST stays 1.
 #[test]
 fn join_3_misses_are_counted_by_zone_from_the_two_texts_of_the_one_form() -> Result<()> {
     for other_form in [false, true] {
@@ -406,7 +420,7 @@ fn join_3_misses_are_counted_by_zone_from_the_two_texts_of_the_one_form() -> Res
         );
         if other_form {
             errors.push_str(
-                "run-cycle: ctx thread: drive:notes-1 join 3: zone IST not in NOTES_ZONES\n",
+                "run-cycle: ctx thread: drive:notes-3 join 3: zone IST not in NOTES_ZONES\n",
             );
         }
         std::fs::write(rig.root.join("errors-B"), &errors)?;
@@ -430,225 +444,6 @@ fn join_3_misses_are_counted_by_zone_from_the_two_texts_of_the_one_form() -> Res
     Ok(())
 }
 
-/// The filter check runs on the overlay's extract.toml and samples before any server starts or
-/// any run spends, and a failing check stops the trial there. Control: a passing check is given
-/// the overlay's own files, and the trial goes on.
-#[test]
-fn a_failing_filter_check_stops_the_trial_before_any_run() -> Result<()> {
-    let rig = Rig::new()?;
-    succeeded(&rig.run(false, false)?)?;
-    let checked = std::fs::read_to_string(rig.root.join("filter-checked"))?;
-    for file in ["extract.toml", "samples/filter.jsonl"] {
-        let text = std::fs::read_to_string(rig.root.join("overlay").join(file))?;
-        assert!(checked.contains(&text), "{file}: {checked}");
-    }
-    let rig = Rig::new()?;
-    std::fs::write(rig.root.join("filter-fails"), "")?;
-    let out = rig.run(false, false)?;
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        stderr(&out).contains(
-            "thread-trial: the filter check failed on the overlay; stopping before any run spends"
-        ),
-        "{}",
-        stderr(&out)
-    );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("1 wrong"));
-    assert!(!rig.root.join("runs").exists());
-    assert!(!rig.root.join("server-8181").exists());
-    Ok(())
-}
-
-/// The overlay puts the other repository's schemas, extract.toml, filter samples, ingest notes
-/// and rules.md, at the commit the trial names, in place of the base tree's, in one commit on
-/// the base, which every run starts from: a schema the base alone holds goes, a file the overlay
-/// does not name stays the base's, and the base's records are untouched.
-#[test]
-fn the_overlay_replaces_the_base_trees_files_in_one_commit_on_the_base() -> Result<()> {
-    let rig = Rig::new()?;
-    let base = rig.root.join("base");
-    std::fs::create_dir_all(base.join("schemas"))?;
-    std::fs::write(base.join("schemas/old.yaml"), "type: object\n")?;
-    std::fs::write(
-        base.join("rules.md"),
-        "---\ntype: rules\n---\nBase rules.\n",
-    )?;
-    std::fs::write(base.join("README.md"), "The base's own.\n")?;
-    git(&base, &["add", "."])?;
-    git(&base, &["commit", "-qm", "base rules and schemas"])?;
-    let original = git_output(&base, &["rev-parse", "HEAD"])?;
-    succeeded(&rig.run(false, false)?)?;
-    let summary = rig.json("summary.json")?;
-    let overlaid = summary
-        .get("base")
-        .and_then(Value::as_str)
-        .context("base")?;
-    assert_eq!(
-        summary.get("overlay_commit"),
-        Some(&json!(rig.overlay_commit))
-    );
-    let tree = rig.root.join("tree-B");
-    let cloned = Command::new("git")
-        .arg("clone")
-        .arg("-q")
-        .arg(rig.root.join("out/tree-B.bundle"))
-        .arg(&tree)
-        .status()?;
-    ensure!(cloned.success(), "could not clone tree-B.bundle");
-    assert_eq!(
-        git_output(&tree, &["rev-parse", &format!("{overlaid}^")])?,
-        original
-    );
-    let show = |path: &str| git_output(&tree, &["show", &format!("{overlaid}:{path}")]);
-    for path in [
-        "rules.md",
-        "extract.toml",
-        "ingest-notes.md",
-        "samples/filter.jsonl",
-        "schemas/meeting.yaml",
-    ] {
-        assert_eq!(
-            show(path)?,
-            std::fs::read_to_string(rig.root.join("overlay").join(path))?.trim_end(),
-            "{path}"
-        );
-    }
-    assert!(
-        show("schemas/old.yaml").is_err(),
-        "the base's own schema stayed"
-    );
-    assert_eq!(show("README.md")?, "The base's own.");
-    assert_eq!(
-        show("decisions/example.md")?,
-        "---\ntype: question\nstatus: open\nsource: echo:C0EXAMPLE01/old\n---\n# Record"
-    );
-    Ok(())
-}
-
-/// An overlay commit the overlay's remote does not hold, and one that lacks a file the overlay
-/// names, stop the trial before any server starts.
-#[test]
-fn the_trial_refuses_an_overlay_commit_it_cannot_read_whole() -> Result<()> {
-    let rig = Rig::new()?;
-    let missing = "0".repeat(40);
-    let out = rig
-        .command(false, false)?
-        .args(["--overlay-commit", &missing])
-        .output()?;
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        stderr(&out).contains(&format!("the overlay remote holds no commit {missing}")),
-        "{}",
-        stderr(&out)
-    );
-    let rig = Rig::new()?;
-    let overlay = rig.root.join("overlay");
-    git(&overlay, &["rm", "-q", "ingest-notes.md"])?;
-    git(&overlay, &["commit", "-qm", "no ingest notes"])?;
-    let lacking = git_output(&overlay, &["rev-parse", "HEAD"])?;
-    let out = rig
-        .command(false, false)?
-        .args(["--overlay-commit", &lacking])
-        .output()?;
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        stderr(&out).contains(&format!("the overlay commit {lacking} lacks one of")),
-        "{}",
-        stderr(&out)
-    );
-    assert!(!rig.root.join("server-8181").exists());
-    Ok(())
-}
-
-/// The reach stage takes a record a join found as reaching its settling message, and says how
-/// many records reach theirs with the joins off. Control: with no join finding the record, it
-/// reaches nothing, and the trial stops before any run spends, naming why.
-#[test]
-fn the_reach_stage_counts_joins_and_stops_on_a_record_no_unit_holds() -> Result<()> {
-    for joined in [true, false] {
-        let rig = Rig::new()?;
-        std::fs::write(
-            rig.root.join("settling.txt"),
-            "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE02/reply\n",
-        )?;
-        if joined {
-            std::fs::write(
-                rig.root.join("candidates"),
-                "echo:C0EXAMPLE02 decisions/other.md\n",
-            )?;
-        }
-        let out = rig.run(false, false)?;
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        if joined {
-            succeeded(&out)?;
-            assert!(
-                stdout.contains("decisions/other.md\techo:C0EXAMPLE02/reply\ty\t20261127T030000Z-0000\techo:C0EXAMPLE02\ty\ty\tcandidate\tnone\t0\techo:C0EXAMPLE02\n"),
-                "{stdout}"
-            );
-            assert!(
-                stdout.contains("thread-trial: reach: 2 of 2 C3 records reach a settling message; with the joins off, 1 of 2\n"),
-                "{stdout}"
-            );
-        } else {
-            assert_eq!(out.status.code(), Some(1));
-            assert!(
-                stderr(&out).contains("thread-trial: C3 record decisions/other.md has no settling message its extraction reads (echo:C0EXAMPLE02/reply not-given); stopping before any run spends"),
-                "{}",
-                stderr(&out)
-            );
-            assert!(!rig.root.join("runs").exists());
-        }
-    }
-    Ok(())
-}
-
-/// The C3 subset runs before the windows control and the full runs, and stops the trial there
-/// when run subset-B leaves a C3 record as it was or run subset-C, with subset-B's ledger kept,
-/// commits. Control: a subset whose records changed and whose second run wrote nothing lets the
-/// trial go on to run W.
-#[test]
-fn the_c3_subset_stops_the_trial_when_a_record_is_unchanged_or_its_second_run_writes() -> Result<()>
-{
-    for (case, stops) in [
-        (None, false),
-        (Some("subset-unchanged"), true),
-        (Some("subset-c-writes"), true),
-    ] {
-        let rig = Rig::new()?;
-        if let Some(file) = case {
-            std::fs::write(rig.root.join(file), "")?;
-        }
-        let out = rig.run(false, false)?;
-        let runs: Vec<String> = rig
-            .lines("runs")
-            .iter()
-            .filter_map(|line| line.split('|').next().map(str::to_owned))
-            .collect();
-        if stops {
-            assert_eq!(out.status.code(), Some(1), "{case:?}");
-            assert!(
-                stderr(&out).contains("thread-trial: C3 subset: ")
-                    && stderr(&out)
-                        .contains("stopping before the windows control and the full runs spend"),
-                "{case:?}: {}",
-                stderr(&out)
-            );
-            assert_eq!(runs, ["trial-subset-B", "trial-subset-C"], "{case:?}");
-            assert!(rig.root.join("out/subset.tsv").exists());
-        } else {
-            succeeded(&out)?;
-            assert!(runs.contains(&"trial-W".to_owned()), "{runs:?}");
-            assert_eq!(
-                std::fs::read_to_string(rig.root.join("out/subset.tsv"))?,
-                "record\tstatus_base\tstatus_subset_B\tchanged_subset_B\n\
-                 decisions/example.md\topen\tanswered\ty\n\
-                 decisions/other.md\topen\tanswered\ty\n"
-            );
-        }
-    }
-    Ok(())
-}
-
 /// The runner gets thread mode, four extraction workers and the first task attempt, and none of
 /// the settings thread mode no longer reads: no threads a session, no review workers and no
 /// closed paths for a review phase.
@@ -666,43 +461,271 @@ fn the_replays_get_thread_modes_settings_and_none_it_ignores() -> Result<()> {
     Ok(())
 }
 
-/// A run is one replay call, which takes at most 1000 threads, so 1001 trial threads stop the
-/// trial before the reach stage and any run. Control: 1000 threads pass the guard, and the trial
-/// goes on to the reach stage, which a settling pointer the share does not hold stops before any
-/// run. The stand-in answers every pointer with one thread answer, built once.
+/// The windows run W reads, by name, each once.
+fn w_windows(rig: &Rig) -> Vec<String> {
+    let mut windows: Vec<String> = rig
+        .lines("w-windows")
+        .iter()
+        .filter_map(|path| path.rsplit('/').next().map(str::to_owned))
+        .collect();
+    windows.sort();
+    windows.dedup();
+    windows
+}
+
+/// Run W picks its windows from the base tree, before the C3 subset writes. The stand-in answers a
+/// record's threads from the citations of the tree it serves as it stands, as the real server
+/// does; subset-B makes `decisions/example.md` cite another thread, `echo:C0EXAMPLE02`, whose
+/// message is in window 03, and W still gets the one window it gets when subset-B cites the
+/// record's own thread.
 #[test]
-fn more_threads_than_one_replay_call_takes_stop_the_trial_before_the_reach_stage() -> Result<()> {
-    for threads in [1001_usize, 1000] {
+fn run_w_picks_its_windows_from_the_base_tree_not_the_subsets_writes() -> Result<()> {
+    let mut seen = Vec::new();
+    for cited in ["echo:C0EXAMPLE01/reply", "echo:C0EXAMPLE02/reply"] {
         let rig = Rig::new()?;
-        let keys = std::iter::once("echo:C0EXAMPLE01".to_owned())
-            .chain((2..=threads).map(|n| format!("echo:C0EXAMPLE{n:04}")));
-        let answer = json!({"data":{"threads":keys
-            .map(|key| json!({"thread_key":key,"records":[],"stored_messages":2}))
-            .collect::<Vec<_>>()}});
-        std::fs::write(rig.root.join("thread-answer"), answer.to_string())?;
+        std::fs::write(rig.root.join("record-keys-from-tree"), "")?;
         std::fs::write(
-            rig.root.join("settling.txt"),
-            "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE07/nowhere\n",
+            rig.root.join("subset-b-example"),
+            c3_text("question", "answered", cited, "# Record"),
         )?;
-        let out = rig.run(false, false)?;
-        assert_eq!(out.status.code(), Some(1), "{threads}: {}", stderr(&out));
-        let guard = "thread-trial: 1001 trial threads are more than the 1000 one replay call takes";
-        if threads > 1000 {
-            assert!(stderr(&out).contains(guard), "{}", stderr(&out));
-            assert!(!rig.root.join("out/settling.tsv").exists());
-        } else {
-            assert!(
-                !stderr(&out).contains("one replay call takes"),
-                "{}",
-                stderr(&out)
-            );
-            assert!(
-                stderr(&out).contains("thread-trial: C3 record decisions/other.md has no settling message its extraction reads (echo:C0EXAMPLE07/nowhere not-stored)"),
-                "{}",
-                stderr(&out)
-            );
-        }
-        assert!(!rig.root.join("runs").exists(), "{threads}");
+        std::fs::write(
+            rig.root.join("subset-b-other"),
+            c3_text("question", "answered", "echo:C0EXAMPLE01/reply", "# Record"),
+        )?;
+        succeeded(&rig.run(false, false)?)?;
+        seen.push(w_windows(&rig));
     }
+    assert_eq!(
+        seen.first(),
+        Some(&vec!["20261127T020000Z-0000".to_owned()]),
+        "{seen:?}"
+    );
+    assert_eq!(seen.first(), seen.get(1), "{seen:?}");
+    Ok(())
+}
+
+/// A unit built twice, as after a 409 on a linking page, prints its join 3 lines twice, and each
+/// distinct message counts once: the same IST `not in NOTES_ZONES` line twice, one IST and one CST
+/// `no event` line, give IST 1 not in the table and 1 with no event, and CST 0 and 1.
+#[test]
+fn join_3_misses_count_each_distinct_message_once() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::write(
+        rig.root.join("errors-B"),
+        "ctx thread: drive:notes-1 join 3: zone IST not in NOTES_ZONES\n\
+         ctx thread: drive:notes-1 join 3: zone IST not in NOTES_ZONES\n\
+         ctx thread: drive:notes-2 join 3: no event for zone IST\n\
+         ctx thread: drive:notes-3 join 3: no event for zone CST\n",
+    )?;
+    succeeded(&rig.run(false, false)?)?;
+    assert_eq!(
+        std::fs::read_to_string(rig.root.join("out/join3-misses.tsv"))?,
+        "zone\tnot_in_notes_zones\tno_event\nCST\t0\t1\nIST\t1\t1\n"
+    );
+    Ok(())
+}
+
+/// The run readings and the per-thread report read the `message_end` lines by one rule: a line
+/// that names no session of the run counts in neither. Run B's lines hold one such line for
+/// `echo:C0EXAMPLE01`, a $1 call of 30 seconds, and summary.json's cost, turns and seconds for run
+/// B are the report's total.
+#[test]
+fn the_run_readings_and_the_report_read_a_line_with_no_session_alike() -> Result<()> {
+    let rig = Rig::new()?;
+    let mut stray = turn(
+        "trial-B.t1",
+        "echo:C0EXAMPLE01",
+        "toolUse",
+        1.0,
+        [1000, 0, 0],
+        30000,
+    );
+    stray.as_object_mut().context("line")?.remove("session");
+    write_lines(
+        &rig,
+        "lines-B",
+        &[
+            turn(
+                "trial-B.t1",
+                "echo:C0EXAMPLE01",
+                "toolUse",
+                0.5,
+                [1000, 0, 0],
+                30000,
+            ),
+            stray,
+            ended("echo:C0EXAMPLE01"),
+            turn(
+                "trial-B.t2",
+                "echo:C0EXAMPLE02",
+                "toolUse",
+                0.25,
+                [1000, 0, 0],
+                30000,
+            ),
+            ended("echo:C0EXAMPLE02"),
+        ],
+    )?;
+    succeeded(&rig.run(false, false)?)?;
+    let summary = rig.json("summary.json")?;
+    let b = summary.pointer("/runs/B").context("run B")?;
+    let report = std::fs::read_to_string(rig.root.join("out/report-B.tsv"))?;
+    let total: Vec<&str> = report
+        .lines()
+        .find(|line| line.starts_with("total\t"))
+        .context("total")?
+        .split('\t')
+        .collect();
+    assert_eq!(
+        [b.get("cost"), b.get("thread_seconds"), b.get("model_turns")],
+        [Some(&json!(0.75)), Some(&json!(60)), Some(&json!(2))],
+        "{b}"
+    );
+    assert_eq!(total.get(3..), Some(&["0.75", "60", "2"][..]), "{report}");
+    Ok(())
+}
+
+/// A run's `done` and `held` come from its own `extract_end` lines, not from the ledger it keeps:
+/// run C, made to extract every thread again, holds `echo:C0EXAMPLE01`, and its readings say so
+/// though run B's entry for that thread is still in the ledger. Run B finished both threads.
+#[test]
+fn a_run_reads_done_and_held_from_its_own_lines_not_the_kept_ledger() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::write(rig.root.join("held"), "C echo:C0EXAMPLE01\n")?;
+    let out = rig.run(true, false)?;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let summary = rig.json("summary.json")?;
+    for (field, expected) in [
+        ("/runs/B/done", json!(2)),
+        ("/runs/B/held", json!([])),
+        ("/runs/C/done", json!(1)),
+        ("/runs/C/held", json!(["echo:C0EXAMPLE01"])),
+        ("/runs/C/complete", json!(false)),
+    ] {
+        assert_eq!(
+            summary.pointer(field),
+            Some(&expected),
+            "{field}: {summary}"
+        );
+    }
+    Ok(())
+}
+
+/// `omitted_B` is read from the unit server B builds, not the one server A built for the reach
+/// stage: the stand-in's units leave 7 messages out on server A and 3 on server B.
+#[test]
+fn omitted_b_is_read_from_server_b() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::write(rig.root.join("unit-omitted-A"), "7")?;
+    std::fs::write(rig.root.join("unit-omitted-B"), "3")?;
+    succeeded(&rig.run(false, false)?)?;
+    let reach = evidence_row(&rig, "settling.tsv", "decisions/example.md\t")?;
+    assert_eq!(reach.get(9).map(String::as_str), Some("7"), "{reach:?}");
+    let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
+    assert_eq!(c3_field(&row, OMITTED_B)?, "3");
+    Ok(())
+}
+
+/// Run C extracts each thread run B held, since B's ledger has no entry for it, and a commit of
+/// such a thread catches up on B's work: with B holding `echo:C0EXAMPLE01`, run C's commit for
+/// it counts in `catch_up_commits`, with its thread, and neither in `second_run_commits` nor in
+/// the C3 mechanical line. Runs C and Cprime still run after B failed.
+#[test]
+fn run_cs_commits_for_threads_run_b_held_are_catch_up_commits() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::write(rig.root.join("held"), "B echo:C0EXAMPLE01\n")?;
+    let out = rig.run(false, false)?;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let summary = rig.json("summary.json")?;
+    assert_eq!(
+        summary.get("second_run_commits"),
+        Some(&json!(0)),
+        "{summary}"
+    );
+    assert_eq!(
+        summary.get("second_run_writes"),
+        Some(&json!([])),
+        "{summary}"
+    );
+    assert_eq!(
+        summary.get("catch_up_commits"),
+        Some(&json!(1)),
+        "{summary}"
+    );
+    assert_eq!(
+        summary.pointer("/catch_up_writes/0/thread"),
+        Some(&json!("echo:C0EXAMPLE01")),
+        "{summary}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("second-run commits 0"), "{stdout}");
+    let runs = rig.lines("runs");
+    for run in ["trial-C|", "trial-Cprime|"] {
+        assert!(runs.iter().any(|line| line.starts_with(run)), "{runs:?}");
+    }
+    Ok(())
+}
+
+/// A run's done and held threads come from its `extract_end` lines: two threads whose line
+/// carries a window and one whose line carries `null` give done 2 and held 1. The run also prints
+/// the summary line `ctx extract:` gives operators, saying the third thread was written, and the
+/// stand-in writes every thread's ledger entry, so a count read from either says 3.
+#[test]
+fn done_and_held_come_from_the_extract_end_lines_alone() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::write(
+        rig.root.join("threads.txt"),
+        "echo:C0EXAMPLE01/reply\necho:C0EXAMPLE02/reply\necho:C0EXAMPLE03/reply\n",
+    )?;
+    let held = json!({"type":"extract_end","thread":"echo:C0EXAMPLE03","covered_through":null});
+    write_lines(
+        &rig,
+        "lines-B",
+        &[
+            turn(
+                "trial-B.t1",
+                "echo:C0EXAMPLE01",
+                "toolUse",
+                0.5,
+                [1000, 0, 0],
+                30000,
+            ),
+            ended("echo:C0EXAMPLE01"),
+            turn(
+                "trial-B.t2",
+                "echo:C0EXAMPLE02",
+                "toolUse",
+                0.5,
+                [1000, 0, 0],
+                30000,
+            ),
+            ended("echo:C0EXAMPLE02"),
+            turn(
+                "trial-B.t3",
+                "echo:C0EXAMPLE03",
+                "toolUse",
+                0.5,
+                [1000, 0, 0],
+                30000,
+            ),
+            held,
+        ],
+    )?;
+    std::fs::write(
+        rig.root.join("stdout-B"),
+        "ctx extract: echo:C0EXAMPLE03 written calls 1 cost 0.5 seconds 30 puts 1 extractor x covered_through 20261127T020000Z-0000\n",
+    )?;
+    let _ = rig.run(false, false)?;
+    let summary = rig.json("summary.json")?;
+    assert_eq!(
+        summary.pointer("/runs/B/done"),
+        Some(&json!(2)),
+        "{summary}"
+    );
+    assert_eq!(
+        summary.pointer("/runs/B/held"),
+        Some(&json!(["echo:C0EXAMPLE03"])),
+        "{summary}"
+    );
     Ok(())
 }

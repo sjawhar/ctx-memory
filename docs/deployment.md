@@ -221,7 +221,7 @@ Sessions of one run may run beside each other, and a maintenance pass may run be
 | `CTX_MODELS_FILE` | The model provider file, by absolute path with no symbolic link: an omp `models.yml` naming the one provider the session may call, as in [`runner/models.example.yml`](../runner/models.example.yml). Past its comment lines, one line names `baseUrl`, `    baseUrl: "@CTX_MODEL_BASE_URL@"`, and one names `apiKey` or the key file, `    apiKey: "!cat /run/ctx-agent/model-key"`, each four spaces in; so no model or second provider names an address of its own, and the key goes nowhere else. `run-cycle.sh` writes the file, with the address in place of the placeholder, to `$HOME/.omp/agent/models.yml` as root before each session. It refuses a file that breaks those rules, and one that `ctx-agent` could change: the file or any directory above it owned by `ctx-agent` or writable by group or others, other than a directory of root's with the sticky bit, such as `/tmp`. Those line checks keep the file from routing a call or the key elsewhere by mistake; what the file may otherwise say is the deployment's to keep, as is the rest of the image. |
 | `CTX_MODEL` | The model the session selects, `<provider>/<model id>` of that file, as omp's `--model` takes it. Thread mode's `ctx extract` calls the same model, and a thread-mode `release` reads it for the extractor version, though it calls no model. |
 | `ANTHROPIC_API_KEY` | The key the model calls carry, as a secret environment variable. `run-cycle.sh` writes it to `/run/ctx-agent/model-key`, readable only by `ctx-agent`, and unsets it before the session starts, or in thread mode before the first `ctx extract` call, which reads that file. |
-| `CTX_EXECUTION` | The execution's name, unique to each run: letters, digits, `_` and `-`, starting with a letter or digit and not ending in `-retry`, at most 116 characters. Unset or empty, the name is `CLOUD_RUN_EXECUTION`, which Cloud Run sets for each execution; with neither, the job is refused. The run's name, `<run>`, is the execution's name in the task's first attempt and `<execution>.a<N>` in a later attempt N, as Cloud Run numbers it in `CLOUD_RUN_TASK_ATTEMPT` (0 or unset for the first; a whole number up to 99, or the job is refused), so an attempt of a retried execution meets no earlier attempt's transcript, status, markers or results. `<run>` names the transcript directory and, as `CTX_SESSION`, the `Session:` trailer of every commit the session makes and the `session` of every request the session sends the server; the runner's own requests carry `<run>` too. The runner keeps `<run>.events.json` and `<run>.context.json` beside the transcript directory and names a retry `<run>-retry`, so a name with a `.` or that ends in `-retry` could be another execution's. A cycle whose session the model stopped, by a refusal or by a model error ([What the exit status means](#what-the-exit-status-means)), runs one fresh session, in `agent-sessions/<run>-retry/`, and that one's records and requests carry `<run>-retry`. Thread mode names each `ctx extract` call's session `<run>.t<K>`, K counting the run's threads from 1; a maintenance pass names its sessions `<run>.c<K>`, `<run>.c<K>r`, `<run>.c<K>a` and `<run>.c<K>b` ([Maintenance passes](#maintenance-passes)). `run-cycle.sh` starts no session whose name is longer than the 128 characters a session id holds. Every name an execution gives a session, in any attempt, matches `^<execution>([.]a[1-9][0-9]?)?(-retry\|[.]t[1-9][0-9]*\|[.]c[1-9][0-9]*[rab]?)?$`, the pattern `session_name` in `runner/lib/contract.jq` holds and `thread-report.sh` reads results and `message_end` lines by. |
+| `CTX_EXECUTION` | The execution's name, unique to each run: letters, digits, `_` and `-`, starting with a letter or digit and not ending in `-retry`, at most 116 characters. Unset or empty, the name is `CLOUD_RUN_EXECUTION`, which Cloud Run sets for each execution; with neither, the job is refused. The run's name, `<run>`, is the execution's name in the task's first attempt and `<execution>.a<N>` in a later attempt N, as Cloud Run numbers it in `CLOUD_RUN_TASK_ATTEMPT` (0 or unset for the first; a whole number up to 99, or the job is refused), so an attempt of a retried execution meets no earlier attempt's transcript, status, markers or results. `<run>` names the transcript directory and, as `CTX_SESSION`, the `Session:` trailer of every commit the session makes and the `session` of every request the session sends the server; the runner's own requests carry `<run>` too. The runner keeps `<run>.events.json` and `<run>.context.json` beside the transcript directory and names a retry `<run>-retry`, so a name with a `.` or that ends in `-retry` could be another execution's. A cycle whose session the model stopped, by a refusal or by a model error ([What the exit status means](#what-the-exit-status-means)), runs one fresh session, in `agent-sessions/<run>-retry/`, and that one's records and requests carry `<run>-retry`. Thread mode names each `ctx extract` call's session `<run>.t<K>`, K counting the run's threads from 1; a maintenance pass names its sessions `<run>.c<K>`, `<run>.c<K>r`, `<run>.c<K>a` and `<run>.c<K>b` ([Maintenance passes](#maintenance-passes)). `run-cycle.sh` starts no session whose name is longer than the 128 characters a session id holds. Every name an execution gives a session, in any attempt, matches `^<execution>([.]a[1-9][0-9]?)?(-retry\|[.]t[1-9][0-9]*\|[.]c[1-9][0-9]*[rab]?)?$`, the pattern `session_name` in `runner/lib/contract.jq` holds and `thread-report.sh` and the thread trial read `message_end` lines by. |
 | `CTX_CYCLE_MAX_WINDOWS` | Optional: the most pending windows one session handles, oldest first. `run-cycle.sh` passes it to `ctx pending` as `--limit`, and names it in the session's prompt, so the session reads only that many and leaves the rest for the next cycle. A retried cycle's second session is capped the same, so a retried execution can touch up to twice this many across its two sessions. Unset, a session handles every pending window. A whole number greater than zero, or the job is refused. Use it to keep one session from reading a whole backlog at once when a source has fallen far behind. It counts windows, not messages: a single window with more messages than one session finishes is worked a page at a time ([below](#a-large-window-a-page-a-cycle)). |
 | `CTX_JOB_TIMEOUT_SECONDS` | Optional: the job's own timeout in seconds, as the deployment gives the job (a Cloud Run job's task timeout). A windows-mode cycle's sessions run in the job, so each gets the whole minutes left of that timeout, less 180 seconds for the job's start and the runner's work after the session (`JOB_RESERVE_SECONDS`: over 839 production executions, a session's exit to the execution's end took a 95th percentile of 31.35 seconds, and the execution's start to the script's first line one of 95.89), when they are fewer than a session's 50; its `minutes_left` and stop threshold are then true. The first session gets fewer when the runner's work before it took long, as when the context reads run their 520 seconds ([Context from a context source](#context-from-a-context-source)), and it needs at least 10 (`MIN_SESSION_MINUTES`): with fewer left, the job starts none. The fresh session after a model refusal or a model error gets what the first left, and the job starts none, and reads no context for it, when no whole minute is left; its context reads end a minute before the reserve. Unset, each gets 50 minutes less the time the cycle's context reads, both sessions' together, took past 65 seconds. In thread mode the runner ends each `ctx` call it makes, `ctx extract` among them, 30 seconds before the timeout ([Rolling a release](#rolling-a-release)). A whole number greater than zero, or the job is refused. |
 | `CTX_INGEST_MODE` | `windows` (default) or `threads`. Maintenance passes keep their own procedure in either mode. |
@@ -253,6 +253,7 @@ the model configuration used by `run-cycle.sh`:
 ```sh
 thread-trial.sh --tree-remote <url> --data <data-dir> --threads <pointers.txt> \
   --records <record-paths.txt> --c3-records <record-paths.txt> --c3-settling <map.tsv> \
+  --joined-records <record-paths.txt> \
   --overlay-remote <url> --overlay-commit <commit> --filter-samples <path> \
   --windows-root /opt/ctx-memory-s1 --out <output-dir> \
   --lease-bucket <trial-lease-bucket> --principal <trial-account-email>
@@ -260,14 +261,20 @@ thread-trial.sh --tree-remote <url> --data <data-dir> --threads <pointers.txt> \
 
 Each input file has one pointer or record path per line, except the settling map, whose lines
 each contain a record path, a tab and a settling pointer. A record may have multiple pointers.
-The map's record paths must match the C3 file when both are given. The optional records file
-and settling map add their threads to the replay. No run replays a thread with no stored message
-the eligibility rule keeps (`ctx thread --json`'s `stored_messages` is 0). For a thread whose stored
-messages the rule drops all (`dropped_messages` is not 0), such as a commit's, the trial prints
-`thread-trial: thread <key> has no eligible messages; not replayed`; for a thread the share holds
-no message of, `thread-trial: thread <key> has no stored message in the share; not replayed`. A
-run is one replay call, and the runner takes at most 1,000 pointers a call, so more trial threads
-than that stop the trial before any run.
+The settling map and the joined records are required: without either, or with any argument the
+trial does not know, it refuses with exit status 2 before anything runs, so the reach stage and
+the C3 subset are never skipped while run B spends. The joined records file names the C3 records
+that only a join reaches, the reach control of the design: with the joins off, the reach stage
+must miss each one. Each must be a record of the settling map; an empty file names none, and the
+job log then says `0 of 0`. The map's record paths must match the C3 file when both are given.
+The optional records file and the settling map add their threads to the replay. No run replays a
+thread with no stored message the eligibility rule keeps (`ctx thread --json`'s
+`stored_messages` is 0). For a thread whose stored messages the rule drops all
+(`dropped_messages` is not 0), such as a commit's, the trial prints `thread-trial: thread <key>
+has no eligible messages; not replayed`; for a thread the share holds no message of,
+`thread-trial: thread <key> has no stored message in the share; not replayed`. A run is one replay
+call, and the runner takes at most 1,000 pointers a call, so more trial threads than that stop the
+trial before any run.
 
 The trial runs its stages in this order, and each stage that can stop it does so before the
 stages that spend:
@@ -282,49 +289,66 @@ stages that spend:
 2. **The filter check.** `ctx extract filter --check` on the overlay's `extract.toml` and samples.
    A failure prints `thread-trial: the filter check failed on the overlay; stopping before any run
    spends` and stops the trial before any server starts.
-3. **The reach stage**, with the settling map: for each settling pointer, `settling.tsv` (below)
-   says whether the extraction of run B reads it beside its record, from `ctx --json thread --unit
-   <key> --replay` on server A. A pointer reaches its record (`record` or `candidate`) when the unit
-   of its thread holds the record, given (it cites the thread) or found by a join, and the pointer
-   among its messages, not cut by the cap; a pointer with no eligible message, such as a commit,
-   reaches its record (`cited`) when the unit of a replayed thread of the record holds the record
-   and the pointer as a cited excerpt the record cites. `reach_no_joins` is the same with the joins
-   off: candidates do not count. The job log has `thread-trial: reach: <n> of <m> C3 records reach
-   a settling message; with the joins off, <k> of <m>`. A record none of whose pointers reaches it
+3. **The reach stage**: for each settling pointer, `settling.tsv` (below) says whether the
+   extraction of run B reads it beside its record, from `ctx --json thread --unit <key> --replay`
+   on server A. A pointer reaches its record (`record` or `candidate`) when the unit of its thread
+   holds the record, given (it cites the thread) or found by a join, and the pointer among its
+   messages, not cut by the cap; a pointer with no eligible message, such as a commit, reaches its
+   record (`cited`) when the unit of a replayed thread of the record holds the record and the
+   pointer as a cited excerpt the record cites. `reach_no_joins` is the same with the joins off:
+   candidates do not count. The job log has `thread-trial: reach: <n> of <m> C3 records reach a
+   settling message; with the joins off, <k> of <m>`. A record none of whose pointers reaches it
    stops the trial before any run spends: `thread-trial: C3 record <path> has no settling message
    its extraction reads (<pointer> <reason>, …)`, the reason `not-stored`, `thread-refused`,
    `ineligible`, `unassigned`, `omitted` (the unit's cap left it out), `not-given` (the unit holds
-   neither the record nor a join to it) or `unit-unread`.
-4. **The C3 subset**: run `subset-B` over the threads the reach stage named (each record's
+   neither the record nor a join to it) or `unit-unread`. Then the reach control: the job log has
+   `thread-trial: reach control: with the joins off, <n> of <m> joined records reach a settling
+   message`, and each joined record the joins-off reach reaches stops the trial before any run
+   spends, named with its settling message and the thread whose unit holds both: `thread-trial:
+   reach control: with the joins off, <record> reaches its settling message <pointer> through
+   thread <key> (<reach>); only a join may reach it`.
+4. **The windows control's inputs**, with the C3 file: each control record's sources and threads,
+   read from the tree server A serves before any run writes it, and the windows they choose for
+   run W (below). A record's threads come from its citations in that tree, so reading them after
+   the C3 subset wrote would add the threads its answers cite.
+5. **The C3 subset**: run `subset-B` over the threads the reach stage named (each record's
    `via_thread`), from the base and an empty thread ledger, then run `subset-C` over them with that
-   ledger kept. A C3 record `subset-B` left as it was, or a commit of `subset-C`, stops the trial
-   before the windows control and the full runs spend: `thread-trial: C3 subset: records run
-   subset-B left as they were: <paths>; commits of run subset-C: <n>; stopping before the windows
-   control and the full runs spend`.
-5. **Run W**, the windows-mode negative control, with the C3 file (below).
-6. **Run B** over every trial thread, from server B, the tree reset to the base and an empty
+   ledger kept. `subset.tsv` (below) gives each C3 record's status after `subset-B` and whether it
+   is settled for the record's type, by the rule `c3.tsv` judges settlement with. A C3 record
+   `subset-B` left as it was, or left in a status not settled for its type, or a commit of
+   `subset-C`, stops the trial before the windows control and the full runs spend: `thread-trial:
+   C3 subset: records run subset-B left as they were: <paths>; records it left in a status not
+   settled for their type: <path>:<status> …; commits of run subset-C: <n>; stopping before the
+   windows control and the full runs spend`.
+6. **Run W**, the windows-mode negative control, over the windows step 4 chose.
+7. **Run B** over every trial thread, from server B, the tree reset to the base and an empty
    ledger; **run C** over the same with B's ledger kept, as production keeps it from one run to the
    next, so a thread whose versions did not change makes no call; and **run Cprime** with the ledger
-   removed and B's and C's writes kept, a second extraction of every thread. A path Cprime's commits
-   add is a new record a second run must not write: the trial prints `thread-trial: run Cprime, with
-   the ledger removed, added records a second run must not write: <paths>` and exits nonzero. The
-   paths it only changes are its `changed_puts`, the model's disagreement with itself, reported
-   apart.
+   removed and B's and C's writes kept, a second extraction of every thread. Run C also extracts
+   each thread run B held, since B's ledger has no entry for it: such a commit of C is a catch-up
+   commit, reported apart (`catch_up_commits`) and counted neither as a second-run write nor in
+   the C3 mechanical line, and the job log has `thread-trial: run C made <n> commit(s) for threads
+   run B held, reported apart from its second-run writes: <keys>`. A path Cprime's commits add is
+   a new record a second run must not write: the trial prints `thread-trial: run Cprime, with the
+   ledger removed, added records a second run must not write: <paths>` and exits nonzero. The paths
+   it only changes are its `changed_puts`, the model's disagreement with itself, reported apart.
 
 The thread ledger is the servers' `threads/ledger` in the trial's data root, one file a thread;
-the trial removes it before `subset-B`, before B and before Cprime, and keeps it for `subset-C`
-and C. Each replay run calls `run-cycle.sh replay <threads>` once, with `CTX_INGEST_MODE=threads`,
-`CTX_EXTRACT_WORKERS=4`, `CLOUD_RUN_TASK_ATTEMPT=0` and `CTX_EXECUTION=trial-<run>`, and the runner
-extracts every thread with `ctx extract --replay`, each named `trial-<run>.t<K>`. The runner's
-standard output and error reach the job log as they come, and the trial keeps a copy of each: the
-run's readings come from the `message_end` and `extract_end` lines, the ledger as the run ended
-and the run's commits.
+the trial removes it before `subset-B`, before B and before Cprime, keeps it for `subset-C` and C,
+and reads nothing from it. Each replay run calls `run-cycle.sh replay <threads>` once, with
+`CTX_INGEST_MODE=threads`, `CTX_EXTRACT_WORKERS=4`, `CLOUD_RUN_TASK_ATTEMPT=0` and
+`CTX_EXECUTION=trial-<run>`, and the runner extracts every thread with `ctx extract --replay`,
+each named `trial-<run>.t<K>`. The runner's standard output and error reach the job log as they
+come, and the trial keeps a copy of each: the run's readings come from its own `message_end` and
+`extract_end` lines and its commits. A thread whose one `extract_end` line carries a window is
+done, and one whose `extract_end` carries `null`, or that printed none, is held, by the rule the
+runner reads coverage with; the summary lines `ctx extract:` prints for operators count nothing.
 
 The optional C3 file selects the records for the windows-mode negative control. The S1 release
 must have `bin/ctx`, `runner/` and `skills/` under `--windows-root` (default `/opt/ctx-memory-s1`)
 and its root-owned omp configuration under `/home/ctx-agent-s1`. A control record's citations are
 the pointers ctx reads anywhere in its text (`ctx record show --json`'s `data.cites`). Each one is
-read from the share through server A before the control starts (`ctx resolve <pointer>` must return
+read from the share through server A before any run spends (`ctx resolve <pointer>` must return
 its stored text), and every one the share does not hold stops the trial there, each named. Each
 thread the record cites is read as the eligibility rule keeps it (`ctx resolve --thread`): a thread
 whose stored messages the rule drops all, as it drops every commit, answers with none of them and
@@ -369,8 +393,8 @@ The output directory contains:
 - `settling.tsv`: each map pointer's frozen window, thread, eligibility, assignment, `reach`,
   `reach_no_joins`, the number of messages the unit's cap left out (`omitted`) and the thread
   whose unit holds both (`via_thread`), as the reach stage read them.
-- `subset.tsv`: each C3 record's base status, its status after run `subset-B` and whether that
-  run changed it.
+- `subset.tsv`: each C3 record's base status, its status after run `subset-B`, whether that run
+  changed it, and whether that status is settled for the record's type (`settled_subset_B`).
 - `report-<run>.tsv` for `subset-B`, `subset-C`, B, C and Cprime: `thread-report.sh` over the run's
   `message_end` lines (below).
 - `commits.tsv`: Git commit counts for each replay run.
@@ -393,28 +417,33 @@ The output directory contains:
   changed it the thread its trailer names and the record's status after it (`<thread>:<status>`
   joined by `;`, `-` for none); `omitted_B`, the most messages the cap left out of the unit of a
   thread the record reaches its settling message through, read on server B before run B;
-  `held_B`, `y` when such a thread has no ledger entry after run B; and C's status and change flag.
+  `held_B`, `y` when such a thread did not end in run B; and C's status and change flag.
   A record run B changed by a commit whose trailer names a thread of the run is a treatment
   candidate; a reader checks whether it is correct. The `C3 mechanical` line summarizes the
   control, candidates, C's commits and unreachable records. It is evidence, not a verdict on
   correctness, and it does not change the trial's exit status.
 - `summary.json`: the base commit and the overlay commit; per run, `exit`, `threads`, `done`
-  (threads with a ledger entry when the run ended), `held` (those without one: held, or never
+  (threads whose one `extract_end` line carries a window), `held` (the others: held, or never
   ended), `no_cost_line` (threads with no `message_end` line), `cost` (the sum of its lines' costs;
-  null when any line has none), `thread_seconds` (the sum of its lines' `duration_ms`), `wall_seconds`,
-  `complete` (every thread done and every thread with a cost line), `changed_puts` (paths its
-  commits changed), `new_records` (paths they added), `commits_unexplained`, and its turns:
-  `model_turns`, its `message_end` lines that are model calls, every line but those whose
-  `stopReason` is `skipped` or `filtered`, an `error` line among the calls; `rate_limited`, the
-  `error` lines with `errorStatus` 429; and `input_per_minute`, the median and highest of each
-  call's `uncached_per_minute` (`input` + `cacheWrite` over its own `duration_ms` in minutes, what
-  the provider counts toward its input-tokens-a-minute limit) and, apart, its
-  `cache_read_per_minute`. A thread of a run with no `message_end` line fails C5's control: the
+  null when any line has none), `thread_seconds` (the sum of its lines' `duration_ms`; null when
+  any line has none), `wall_seconds`, `complete` (every thread done and every thread with a cost
+  line), `changed_puts` (paths its commits changed), `new_records` (paths they added),
+  `commits_unexplained`, and its turns: `model_turns`, its `message_end` lines that are model
+  calls, every line but those whose `stopReason` is `skipped` or `filtered`, an `error` line among
+  the calls; `rate_limited`, the `error` lines with `errorStatus` 429; and `input_per_minute`, the
+  median and highest of each call's `uncached_per_minute` (`input` + `cacheWrite` over its own
+  `duration_ms` in minutes, what the provider counts toward its input-tokens-a-minute limit) and,
+  apart, its `cache_read_per_minute`. A run's readings take a `message_end` line only when it names
+  a session of the run, by the same definitions `thread-report.sh` reads with
+  (`runner/lib/contract.jq`). A thread of a run with no `message_end` line fails C5's control: the
   trial prints `thread-trial: run <run> has no cost line for:` and the threads, and exits nonzero;
   a filtered or skipped thread's cost-0 line is its cost line. W's exit, cycles, windows,
   `windows_left` and cost; `second_run_commits` and `second_run_writes`, each run-C commit's thread
-  and paths; `cprime_new_records`; and `join3_misses`. The fields read after the runs are null in
-  a summary printed before the trial read them, as when a signal stops it: null means not read.
+  and paths for a thread run B finished; `catch_up_commits` and `catch_up_writes`, the same for a
+  thread run B held; `cprime_new_records`; and `join3_misses`, which counts each message's miss
+  once, though a unit built again after a 409 prints its lines again. The fields read after the
+  runs are null in a summary printed before the trial read them, as when a signal stops it: null
+  means not read.
 - `projection.json`: `snapshot_at`, the UTC time the trial began capturing its data snapshot;
   per-day eligible-message and thread counts, backlog thread appearances at that snapshot in pages
   of at most 500 messages, run B's cost per thread (`cost_per_thread`) and model seconds per thread
@@ -433,15 +462,14 @@ The output directory contains:
   to standard error and keeps W's state. On success the job log reports the archived session names,
   event counts and sizes, and the space freed by removal.
 
-`thread-report.sh <log> [<execution>]` reports the threads of a job log by itself: each thread of
+`thread-report.sh <log> <execution>` reports the threads of a job log by itself: each thread of
 the execution's sessions (`<execution>.t<K>`, in any task attempt), the sums of its `message_end`
 lines' `cost` and `duration_ms`, its turns as above, and its outcome, `skipped` or `filtered` when
-every line of it says so and `called` otherwise. It leaves out every other line, and every
-`message_end` line that names no thread, as a windows or a maintenance pass session's turns do; a
-line with no cost fails the report and names the thread, and a log with no thread's line is not
-reported as zero cost. Given a directory, `thread-report.sh <sessions-dir> [<execution>]` reports
-the session results there, as windows mode and the earlier thread mode left them: each session's
-cost, wall time and turns divided evenly among its threads.
+every line of it says so and `called` otherwise. It leaves out every other line, every
+`message_end` line that names no thread, as a windows or a maintenance pass session's turns do,
+and every line that names no session of the execution; a line with no cost or no `duration_ms`
+fails the report and names the thread, and a log with no thread's line is not reported as zero
+cost. It reads no directory of session results.
 
 The job log prints each file between `thread-trial: begin <file>` and `thread-trial: end
 <file>` as soon as it is complete: `settling.tsv` after the reach stage; after each run, a
@@ -454,10 +482,7 @@ and every file not printed yet, and exits 1. `records.tsv`, `commit-log.tsv` and
 `join3-misses.tsv` are written in the scratch and moved to the output directory only once whole,
 so a stop before then prints none of them. Scratch directories and owned servers are removed on
 exit. A failed windows control, a failed replay, a thread with no cost line, an incomplete cost
-report, an unexplained commit or a new record of Cprime makes the trial exit nonzero. The trial
-reads no session of its replays, since thread mode starts none: `runner/lib/reads.jq`,
-`runner/lib/trial-reads.sh` and `runner/lib/trial-reviews.sh`, which read the earlier thread
-mode's sessions, are unused.
+report, an unexplained commit or a new record of Cprime makes the trial exit nonzero.
 
 ### A blocked thread
 
@@ -509,7 +534,7 @@ Each stamp is written only after its pass exits 0, so the next run tries a pass 
 
 `run-cycle.sh maintain <pass>` runs one maintenance pass instead of a cycle: a job over every open record, whose instructions are the ingest skill's `maintenance/<pass>.md`, with the same image, environment, checks and policy as a cycle. It handles no window and moves no marker, so it runs whether or not a window is pending. The passes are the ones `MAINTENANCE_PASSES` in `run-cycle.sh` names; any other argument is refused before anything else. On Cloud Run, run one with the job's own image and environment and the arguments overridden, for example `gcloud run jobs execute <job> --args=maintain,waiting-on`.
 
-The runner reads `ctx open --json --threads` (a read that fails ends the job with its status and starts no session) and splits the open records into chunks of at most 25 (`PASS_RECORDS_PER_SESSION` in `runner/lib/passes.sh`). Records that cite a common thread are one group, also through other records (A and B share a thread, B and C another: all three are one group); a record that cites none is a group of its own. Each group lists its records in key-then-path order, a record's key being the smallest thread key it cites, and the groups are taken in the order of their smallest key; consecutive groups fill a chunk up to 25, and a group of 26 to 50 is a chunk of its own. A group of more than 50 is split into chunks of 25 after it is turned to start at its record number `<day> mod <its size>`, `<day>` being the UTC day number, and the job log says `run-cycle: <pass>: <n> records that share threads were split into <k> chunks` on standard error: records fewer than 25 places apart in key-then-path order share a chunk on some days, and records farther apart in a split group are never compared that way (duplicates of one item usually sit close together, since they cite the same threads). Each chunk then lists its records starting at its record number `<day> mod <its length>`, so a session that runs out of time stops at different records on different days. More than 999 chunks (`MAX_CHUNKS`) is refused. The job log says `run-cycle: <pass>: <n> open record(s) in <k> chunk(s)`. Up to `CTX_INGEST_WORKERS` chunk sessions run at once, each with a cycle's 50-minute limit, named `<run>.c<K>`. Each reads its root-owned `<run>.c<K>.records.json`, `{"pass":"<pass>","records":[{"path","sha256"}]}`, beside the transcript directories, and handles those records and no other. A pass that reads context (`PASS_CONTEXT`, `revisit`) also gets `<run>.c<K>.context.json`, `{"records":[{"path","subjects","items","unavailable"?}]}`, from one `ctx context --record <path>` per record before the chunk starts, at most 20 seconds a record and 300 seconds a chunk; a record whose read fails or runs past the budget is `unavailable`, and the chunk goes on without it. The file holds at most 196,608 bytes (`PASS_CONTEXT_BYTES`; `bound_context` in `runner/lib/context.sh`). Past that, the entry whose items take the most bytes loses them and is marked `unavailable`, then the next, one at a time until the file fits, so the other entries keep their items; if every entry has lost its items and the file still does not fit, every entry loses its subjects; then each is only its path and `unavailable`; and when even that is too large the file is `{"records":[],"unavailable":"the context is larger than the pass allows"}`. The job log names each stage taken on standard error, `run-cycle: <pass>: chunk <K> context over its bound: <stage>`. The revisit pass reads an `unavailable` entry, or no entry, as no context. Each session ends with its report and the line `<pass> pass complete`; it leaves a root-owned `<run>.c<K>.result.json`, of kind `chunk`, with its record paths, times, status, cost and turns, which `thread-report.sh` leaves out of its thread report; and its end is one line, `run-cycle: <pass>: chunk <K> complete` or `… failed`, right after the line that says why it failed, if there is one. Each chunk is judged, and its transcript sealed, once it has ended and every chunk started before it has been judged; the marker check and fresh sessions follow at the end of the round. A chunk whose session the model refuses, or a model error ends, gets one fresh session, `<run>.c<K>r`, in a later round, with the same files, as a cycle does: a pass moves no marker and writes a record only to change it, so running a chunk again is safe. A chunk of two records or more that its time limit stopped runs its records again once, in a later round, as two chunks of half its records each, `<run>.c<K>a` with the first half of its listed order and `<run>.c<K>b` with the rest, each with a records file of its own and the chunk's context file, and the job log says `run-cycle: <pass>: chunk <K> ran out of time; its <n> records run again as two chunks`; the chunk is complete when both halves are. A half is not run again: one its time limit stops is not split again, and one the model refuses, or a model error ends, gets no fresh session, so the pass exits 1 then. A chunk of one record its time limit stopped fails. The job exits 0 only when every chunk completed.
+The runner reads `ctx open --json --threads` (a read that fails ends the job with its status and starts no session) and splits the open records into chunks of at most 25 (`PASS_RECORDS_PER_SESSION` in `runner/lib/passes.sh`). Records that cite a common thread are one group, also through other records (A and B share a thread, B and C another: all three are one group); a record that cites none is a group of its own. Each group lists its records in key-then-path order, a record's key being the smallest thread key it cites, and the groups are taken in the order of their smallest key; consecutive groups fill a chunk up to 25, and a group of 26 to 50 is a chunk of its own. A group of more than 50 is split into chunks of 25 after it is turned to start at its record number `<day> mod <its size>`, `<day>` being the UTC day number, and the job log says `run-cycle: <pass>: <n> records that share threads were split into <k> chunks` on standard error: records fewer than 25 places apart in key-then-path order share a chunk on some days, and records farther apart in a split group are never compared that way (duplicates of one item usually sit close together, since they cite the same threads). Each chunk then lists its records starting at its record number `<day> mod <its length>`, so a session that runs out of time stops at different records on different days. More than 999 chunks (`MAX_CHUNKS`) is refused. The job log says `run-cycle: <pass>: <n> open record(s) in <k> chunk(s)`. Up to `CTX_INGEST_WORKERS` chunk sessions run at once, each with a cycle's 50-minute limit, named `<run>.c<K>`. Each reads its root-owned `<run>.c<K>.records.json`, `{"pass":"<pass>","records":[{"path","sha256"}]}`, beside the transcript directories, and handles those records and no other. A pass that reads context (`PASS_CONTEXT`, `revisit`) also gets `<run>.c<K>.context.json`, `{"records":[{"path","subjects","items","unavailable"?}]}`, from one `ctx context --record <path>` per record before the chunk starts, at most 20 seconds a record and 300 seconds a chunk; a record whose read fails or runs past the budget is `unavailable`, and the chunk goes on without it. The file holds at most 196,608 bytes (`PASS_CONTEXT_BYTES`; `bound_context` in `runner/lib/context.sh`). Past that, the entry whose items take the most bytes loses them and is marked `unavailable`, then the next, one at a time until the file fits, so the other entries keep their items; if every entry has lost its items and the file still does not fit, every entry loses its subjects; then each is only its path and `unavailable`; and when even that is too large the file is `{"records":[],"unavailable":"the context is larger than the pass allows"}`. The job log names each stage taken on standard error, `run-cycle: <pass>: chunk <K> context over its bound: <stage>`. The revisit pass reads an `unavailable` entry, or no entry, as no context. Each session ends with its report and the line `<pass> pass complete`; it leaves a root-owned `<run>.c<K>.result.json`, of kind `chunk`, with its record paths, times, status, cost and turns; and its end is one line, `run-cycle: <pass>: chunk <K> complete` or `… failed`, right after the line that says why it failed, if there is one. Each chunk is judged, and its transcript sealed, once it has ended and every chunk started before it has been judged; the marker check and fresh sessions follow at the end of the round. A chunk whose session the model refuses, or a model error ends, gets one fresh session, `<run>.c<K>r`, in a later round, with the same files, as a cycle does: a pass moves no marker and writes a record only to change it, so running a chunk again is safe. A chunk of two records or more that its time limit stopped runs its records again once, in a later round, as two chunks of half its records each, `<run>.c<K>a` with the first half of its listed order and `<run>.c<K>b` with the rest, each with a records file of its own and the chunk's context file, and the job log says `run-cycle: <pass>: chunk <K> ran out of time; its <n> records run again as two chunks`; the chunk is complete when both halves are. A half is not run again: one its time limit stops is not split again, and one the model refuses, or a model error ends, gets no fresh session, so the pass exits 1 then. A chunk of one record its time limit stopped fails. The job exits 0 only when every chunk completed.
 
 After each round the runner reads the marker and its page again. The ingest runs beside a pass, under its own lease, and its runner moves the marker past what its sessions wrote, so a change is judged by the server's stamp on it, `by`, `<caller> (<session>)`: of the marker when it changed, else of the page. Only the newest stamp is there to read. A change stamped with a session of the pass's own execution (`<run>`, `<run>.c<K>`, `<run>.c<K>r`, `<run>.c<K>a` or `<run>.c<K>b`, in any attempt) fails the pass and starts no further chunk; so does a change with no stamp, or a stamp that names no session, which cannot be told from one of the pass's own. A change stamped with another session is logged, `run-cycle: <pass>: the marker moved by another run (<by>); continuing`, and the next round is checked against the marker as it is then. A session has no shell and no tool that moves the marker; this check is the one behind that.
 

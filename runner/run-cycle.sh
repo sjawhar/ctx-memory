@@ -402,15 +402,14 @@ for runner_file in policy.yml ctx-record.ts; do
 	refuse_unless_closed "$runner_root/$runner_file" CTX_RUNNER_ROOT
 done
 
-# The runner's shell library, the trial's read reports and their jq modules, in the directory
-# lib beside this script.
-# path this script was started by (runner/lib in a checkout, /usr/local/bin/lib in the image).
+# The runner's shell library and its jq module, in the directory lib beside the path this script
+# was started by (runner/lib in a checkout, /usr/local/bin/lib in the image).
 # They run as root, write the disposition ledger and move the marker, so they are closed to the
 # session as the policy and the record tools are: the directory is named with no symbolic link,
 # followed or not, and neither a file it holds, the directory nor a directory above them may be
 # ctx-agent's or writable by group or others, so no one but root could have put a file or a link
 # there.
-RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh reads.jq sessions.sh settle.sh threads.sh trial-reads.sh trial-reviews.sh"
+RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh sessions.sh settle.sh threads.sh"
 case "$0" in
 */*) runner_lib="${0%/*}" ;;
 *) runner_lib=. ;;
