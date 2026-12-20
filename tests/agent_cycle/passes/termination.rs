@@ -11,7 +11,7 @@ use std::process::{Child, Command, Output, Stdio};
 use anyhow::{bail, ensure, Context as _, Result};
 use serde_json::json;
 
-use crate::fixtures::{script_function, write_executable};
+use crate::fixtures::{script_function, write_executable, SETPRIV};
 use crate::pass_fixtures::{separate_records, PassRig, EXECUTION};
 
 /// The pass these tests run, one that reads no context.
@@ -27,9 +27,6 @@ const SESSION_FUNCTIONS: &[&str] = &[
     "seal_opened_sessions",
     "summarize_events",
 ];
-
-/// `setpriv` runs the command it is handed as it is.
-const SETPRIV: &str = "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n";
 
 /// The omp of chunk session `<run>.<key>`: it writes its process id to `<session>.live` and runs
 /// until `release-<key>` is in the rig's root, then ends with the pass's report as its final

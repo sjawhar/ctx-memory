@@ -1,5 +1,8 @@
 //! The thread runner's thread mode against a real server and this build's `ctx extract`: its
-//! release, its extraction, and the marker it moves from each thread's `extract_end` line.
+//! release, its extraction, the marker it moves from each thread's `extract_end` line, and the
+//! cost line a `ctx extract` killed after its model call keeps, run alone and by the runner.
+
+use std::os::unix::process::ExitStatusExt as _;
 
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
@@ -190,6 +193,41 @@ fn the_runner_asks_no_model_for_a_thread_already_extracted_and_moves_the_marker(
     );
     assert_eq!(marker_window(&world)?.as_deref(), Some(W1));
     read_no_ledger_entry(&world, ROOT_Q)
+}
+
+/// A thread killed after its model call returns and before its change is answered keeps that
+/// call's `message_end` line, with the call's cost, on standard output, and prints no
+/// `extract_end` line: a stand-in for the server passes every request on to it and kills
+/// `ctx extract` with `SIGKILL` when its change arrives, so no change is answered and no entry is
+/// written. Control: a build that holds the `message_end` line until the change is answered loses
+/// the line.
+#[test]
+fn a_thread_killed_after_its_call_keeps_the_calls_cost_line() -> Result<()> {
+    let mut world = World::new("extract-killed")?;
+    question_thread(&world)?;
+    world.start()?;
+    world.model.answer(&answered())?;
+    let pid_file = world.root.join("extract.pid");
+    let proxy = world.killing_proxy(&pid_file)?;
+    let output = world.extract_killable(&proxy, &["--session", "test-run", ROOT_Q], &pid_file)?;
+    assert_eq!(output.status.signal(), Some(9), "{output:?}");
+    assert_eq!(world.model.calls()?, 1, "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines = typed_lines(&stdout, "message_end");
+    let [line] = lines.as_slice() else {
+        anyhow::bail!("one message_end line, not {lines:?}: {output:?}");
+    };
+    assert_eq!(line.get("thread"), Some(&json!(ROOT_Q)), "{line}");
+    assert_eq!(
+        line.pointer("/message/stopReason"),
+        Some(&json!("toolUse")),
+        "{line}"
+    );
+    let cost = number(line.get("cost")).context("the line has a cost")?;
+    assert!((cost - FIXTURE_COST).abs() < 1e-9, "{line}");
+    assert!(typed_lines(&stdout, "extract_end").is_empty(), "{output:?}");
+    assert_eq!(world.entry(ROOT_Q)?, None);
+    Ok(())
 }
 
 /// A thread whose `ctx extract` is killed after its model call returns and before its change is

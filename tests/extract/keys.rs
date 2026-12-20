@@ -1,14 +1,23 @@
 //! The keys `ctx extract` takes: each has the runner's thread-key shape (`runner/lib/contract.jq`,
-//! `thread_key`), or the command refuses, with exit 2, before it reads anything.
+//! `thread_key`), or the command refuses, with exit 2, before it reads anything. And how its
+//! lines print a key, or a pointer the model chose.
 
+use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use super::support::fake_http::{self, Response};
-use super::{World, ROOT_Q};
+use super::{
+    citing, covered, crafted_pointers, extract_lines, outcome, question_thread, summary_field,
+    World, ROOT_Q,
+};
+
+#[path = "../support/thread_keys.rs"]
+mod thread_keys;
 
 /// A stand-in server that counts the requests it is sent and answers each as a server of
 /// protocol 0, which `ctx extract` refuses at once. Its origin, and the count.
@@ -103,6 +112,58 @@ fn a_key_of_the_thread_key_shape_reaches_the_server() -> Result<()> {
     Ok(())
 }
 
+/// Each case of the one thread-key table ([`thread_keys::thread_key_cases`]) gets the same answer
+/// from this build's `ctx extract` as from `contract.jq`'s `thread_key`, as this checkout's
+/// runner library holds it, and both are the table's: a key jq takes reaches the server, and a
+/// key jq refuses is refused as no thread key, with no request sent. Control: a build whose check
+/// refuses only a space, a newline, a carriage return and an escape takes the tab, U+00A0,
+/// U+2028, U+3000, DEL and U+009B that jq refuses.
+#[test]
+fn ctx_extract_takes_the_keys_the_runners_thread_key_takes() -> Result<()> {
+    let world = World::new("extract-key-cases")?;
+    let (origin, count) = counting()?;
+    let cases = thread_keys::thread_key_cases();
+    let keys: Vec<&str> = cases.iter().map(|(key, _)| key.as_str()).collect();
+    let jq = Command::new("jq")
+        .arg("-nc")
+        .arg("-L")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("runner/lib"))
+        .args(["--argjson", "keys"])
+        .arg(serde_json::to_string(&keys)?)
+        .arg(r#"include "contract"; $keys | map(thread_key)"#)
+        .output()
+        .context("running jq")?;
+    ensure!(
+        jq.status.success(),
+        "jq failed: {}",
+        String::from_utf8_lossy(&jq.stderr)
+    );
+    let by_jq: Vec<bool> = serde_json::from_slice(&jq.stdout)?;
+    ensure!(by_jq.len() == cases.len(), "jq answered {by_jq:?}");
+    let mut wrong = Vec::new();
+    for ((key, want), jq_takes) in cases.iter().zip(by_jq) {
+        let before = count.load(Ordering::SeqCst);
+        let output = world.extract_at(&origin, &["--session", "test-run", key], &[])?;
+        let sent = count.load(Ordering::SeqCst) > before;
+        let refused = output.exit_code == 2 && output.stderr.contains("is not a thread key");
+        let shown: String = key.chars().take(40).collect();
+        if sent == refused {
+            wrong.push(format!(
+                "{shown:?}: ctx extract sent a request: {sent}; refused the key: {refused}; \
+                 {output:?}"
+            ));
+        } else if sent != jq_takes || sent != *want {
+            wrong.push(format!(
+                "{shown:?} ({} characters): ctx extract takes it: {sent}; contract.jq's \
+                 thread_key: {jq_takes}; the table: {want}",
+                key.chars().count()
+            ));
+        }
+    }
+    ensure!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// A key of the thread-key shape can still hold a credential, since a credential has no white
 /// space: the lines that name a key take the credential out of it. The `extract_end` line keeps
 /// the key as it came, since the runner matches that field against the key it sent. Control: a
@@ -125,5 +186,70 @@ fn a_credential_in_a_key_is_taken_out_of_the_lines_that_name_it() -> Result<()> 
             .contains("ctx extract: github:example.com/widgets#[redacted] held: "),
         "{output:?}"
     );
+    Ok(())
+}
+
+/// A pointer the model chose is printed on the held line only inside a JSON string, so no
+/// crafted pointer ([`crafted_pointers`]) can read as coverage or as a line of its own: the held
+/// line ends with the string's closing quote and is no JSON, the only JSON lines are the thread's
+/// two `message_end` lines and its `extract_end` line, whose `covered_through` is null, and the
+/// summary line ends `held … covered_through none`. The words sent back to the model name the
+/// pointer as it was given. Control: a build that prints a reason's pointer bare ends the held
+/// line with the crafted window, or prints the crafted JSON line whole.
+#[test]
+fn a_held_line_quotes_a_pointer_the_model_chose() -> Result<()> {
+    let mut world = World::new("extract-held-pointer")?;
+    question_thread(&world)?;
+    world.start()?;
+    let window_tail = regex::Regex::new(r" covered_through [0-9A-Za-z-]{1,64}$")?;
+    for (run, crafted) in crafted_pointers().iter().enumerate() {
+        world.model.answer(&citing(crafted))?;
+        world.model.answer(&citing(crafted))?;
+        let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+        assert_eq!(output.exit_code, 1, "{output:?}");
+        assert_eq!(world.model.calls()?, 2 * run + 2, "{output:?}");
+        let requests = world.model.requests()?;
+        let resent = requests
+            .get(2 * run + 1)
+            .and_then(|(_, body)| body.pointer("/messages/2/content/0/content"))
+            .and_then(Value::as_str)
+            .context("the second request sends the refusal back")?;
+        assert!(
+            resent.contains(&format!(
+                "{crafted} is no message or cited excerpt of the unit"
+            )),
+            "{resent}"
+        );
+        let held = extract_lines(&output, ROOT_Q)
+            .into_iter()
+            .find(|line| line.starts_with(&format!("ctx extract: {ROOT_Q} held: ")))
+            .context("a held line")?;
+        assert!(
+            held.contains(&format!("pointer {}", json!(crafted))),
+            "{held}"
+        );
+        assert!(held.ends_with('"'), "{held}");
+        assert!(!window_tail.is_match(held), "{held}");
+        let kinds: Vec<Value> = output
+            .stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|line| line.get("type").cloned().unwrap_or(Value::Null))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                json!("message_end"),
+                json!("message_end"),
+                json!("extract_end")
+            ],
+            "{output:?}"
+        );
+        assert_eq!(outcome(&output, ROOT_Q)?, "held");
+        assert_eq!(summary_field(&output, ROOT_Q, "calls")?, "2");
+        assert_eq!(summary_field(&output, ROOT_Q, "covered_through")?, "none");
+        assert_eq!(covered(&output, ROOT_Q)?, Value::Null, "{output:?}");
+        assert_eq!(world.entry(ROOT_Q)?, None);
+    }
     Ok(())
 }

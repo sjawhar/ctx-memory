@@ -1,17 +1,15 @@
 //! One thread through `ctx extract`: the call and its `message_end` line, the change and its
 //! stamp, the `extract_end` line that ends each thread, and every way a thread ends without a
-//! write: sent back and held, stopped, refused, killed, skipped by the ledger, covering no window,
-//! or filtered.
-
-use std::os::unix::process::ExitStatusExt as _;
+//! write: sent back and held, stopped, refused, skipped by the ledger, covering no window, or
+//! filtered.
 
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
 use super::{
-    answered, citing, covered, crafted_pointers, extract_lines, message_ends, number, outcome,
-    question_thread, slack, summary_field, tool_answer, typed_lines, with, World, ANSWER_QUOTE,
-    FIXTURE_COST, QUESTION, QUESTION_TEXT, REPLY_Q, ROOT_Q, W1,
+    answered, covered, extract_lines, message_ends, number, outcome, question_thread, slack,
+    summary_field, tool_answer, with, World, ANSWER_QUOTE, FIXTURE_COST, QUESTION, QUESTION_TEXT,
+    REPLY_Q, ROOT_Q, W1,
 };
 
 /// A settled question is written in one change: the record's status, its new quote with the
@@ -331,41 +329,6 @@ fn a_call_that_fails_past_its_retries_prints_an_error_line_and_holds_the_thread(
     assert_eq!(covered(&output, ROOT_Q)?, Value::Null, "{output:?}");
     assert_eq!(world.entry(ROOT_Q)?, None);
     assert_eq!(world.read(QUESTION)?, QUESTION_TEXT);
-    Ok(())
-}
-
-/// A thread killed after its model call returns and before its change is answered keeps that
-/// call's `message_end` line, with the call's cost, on standard output, and prints no
-/// `extract_end` line: a stand-in for the server passes every request on to it and kills
-/// `ctx extract` with `SIGKILL` when its change arrives, so no change is answered and no entry is
-/// written. Control: a build that holds the `message_end` line until the change is answered loses
-/// the line.
-#[test]
-fn a_thread_killed_after_its_call_keeps_the_calls_cost_line() -> Result<()> {
-    let mut world = World::new("extract-killed")?;
-    question_thread(&world)?;
-    world.start()?;
-    world.model.answer(&answered())?;
-    let pid_file = world.root.join("extract.pid");
-    let proxy = world.killing_proxy(&pid_file)?;
-    let output = world.extract_killable(&proxy, &["--session", "test-run", ROOT_Q], &pid_file)?;
-    assert_eq!(output.status.signal(), Some(9), "{output:?}");
-    assert_eq!(world.model.calls()?, 1, "{output:?}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines = typed_lines(&stdout, "message_end");
-    let [line] = lines.as_slice() else {
-        anyhow::bail!("one message_end line, not {lines:?}: {output:?}");
-    };
-    assert_eq!(line.get("thread"), Some(&json!(ROOT_Q)), "{line}");
-    assert_eq!(
-        line.pointer("/message/stopReason"),
-        Some(&json!("toolUse")),
-        "{line}"
-    );
-    let cost = number(line.get("cost")).context("the line has a cost")?;
-    assert!((cost - FIXTURE_COST).abs() < 1e-9, "{line}");
-    assert!(typed_lines(&stdout, "extract_end").is_empty(), "{output:?}");
-    assert_eq!(world.entry(ROOT_Q)?, None);
     Ok(())
 }
 
@@ -1099,71 +1062,6 @@ fn a_held_line_names_reason_kinds_and_ids_but_no_quote() -> Result<()> {
     assert!(held.contains("quote") && held.contains(REPLY_Q), "{held}");
     assert!(!output.stdout.contains(misquote), "{output:?}");
     assert!(!output.stderr.contains(misquote), "{output:?}");
-    Ok(())
-}
-
-/// A pointer the model chose is printed on the held line only inside a JSON string, so no
-/// crafted pointer ([`crafted_pointers`]) can read as coverage or as a line of its own: the held
-/// line ends with the string's closing quote and is no JSON, the only JSON lines are the thread's
-/// two `message_end` lines and its `extract_end` line, whose `covered_through` is null, and the
-/// summary line ends `held … covered_through none`. The words sent back to the model name the
-/// pointer as it was given. Control: a build that prints a reason's pointer bare ends the held
-/// line with the crafted window, or prints the crafted JSON line whole.
-#[test]
-fn a_held_line_quotes_a_pointer_the_model_chose() -> Result<()> {
-    let mut world = World::new("extract-held-pointer")?;
-    question_thread(&world)?;
-    world.start()?;
-    let window_tail = regex::Regex::new(r" covered_through [0-9A-Za-z-]{1,64}$")?;
-    for (run, crafted) in crafted_pointers().iter().enumerate() {
-        world.model.answer(&citing(crafted))?;
-        world.model.answer(&citing(crafted))?;
-        let output = world.extract(&["--session", "test-run", ROOT_Q])?;
-        assert_eq!(output.exit_code, 1, "{output:?}");
-        assert_eq!(world.model.calls()?, 2 * run + 2, "{output:?}");
-        let requests = world.model.requests()?;
-        let resent = requests
-            .get(2 * run + 1)
-            .and_then(|(_, body)| body.pointer("/messages/2/content/0/content"))
-            .and_then(Value::as_str)
-            .context("the second request sends the refusal back")?;
-        assert!(
-            resent.contains(&format!(
-                "{crafted} is no message or cited excerpt of the unit"
-            )),
-            "{resent}"
-        );
-        let held = extract_lines(&output, ROOT_Q)
-            .into_iter()
-            .find(|line| line.starts_with(&format!("ctx extract: {ROOT_Q} held: ")))
-            .context("a held line")?;
-        assert!(
-            held.contains(&format!("pointer {}", json!(crafted))),
-            "{held}"
-        );
-        assert!(held.ends_with('"'), "{held}");
-        assert!(!window_tail.is_match(held), "{held}");
-        let kinds: Vec<Value> = output
-            .stdout
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .map(|line| line.get("type").cloned().unwrap_or(Value::Null))
-            .collect();
-        assert_eq!(
-            kinds,
-            [
-                json!("message_end"),
-                json!("message_end"),
-                json!("extract_end")
-            ],
-            "{output:?}"
-        );
-        assert_eq!(outcome(&output, ROOT_Q)?, "held");
-        assert_eq!(summary_field(&output, ROOT_Q, "calls")?, "2");
-        assert_eq!(summary_field(&output, ROOT_Q, "covered_through")?, "none");
-        assert_eq!(covered(&output, ROOT_Q)?, Value::Null, "{output:?}");
-        assert_eq!(world.entry(ROOT_Q)?, None);
-    }
     Ok(())
 }
 
