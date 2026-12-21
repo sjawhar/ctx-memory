@@ -267,12 +267,12 @@ fn a_child_that_exits_leaving_its_pipes_held_is_stopped_with_its_group() -> Resu
     let pidfile_arg = pidfile
         .to_str()
         .ok_or_else(|| anyhow!("the pid file path is not UTF-8"))?;
-    // The stopped process is reaped by whoever adopted it, which can take a moment.
-    let gone = |pid| {
-        // Signal 0 only asks whether the process exists.
-        let asked = unsafe { libc::kill(pid, 0) };
-        asked == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    };
+    // A live control: this test's own process reads as running, so a check that sees nothing is
+    // not read as the background process gone.
+    assert!(
+        process_runs(std::process::id())?,
+        "this test's own process does not read as running, so this test checks nothing"
+    );
     let mut timeout = Duration::from_secs(1);
     for _ in 0..STDERR_TRIES {
         let ran = run(
@@ -295,11 +295,16 @@ fn a_child_that_exits_leaving_its_pipes_held_is_stopped_with_its_group() -> Resu
         };
         std::fs::remove_dir_all(&dir)?;
         let pid = text.trim().parse::<libc::pid_t>()?;
+        // The stopped process can take a moment to take its signal; once it has, it is gone or
+        // a zombie its adopter has not reaped yet, and neither runs.
         let waited = Instant::now();
-        while !gone(pid) && waited.elapsed() < Duration::from_secs(10) {
+        while process_runs(pid)? && waited.elapsed() < Duration::from_secs(10) {
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(gone(pid), "the process group's sleep {pid} still runs");
+        assert!(
+            !process_runs(pid)?,
+            "the process group's sleep {pid} still runs"
+        );
         return Ok(());
     }
     std::fs::remove_dir_all(&dir)?;
@@ -308,6 +313,45 @@ fn a_child_that_exits_leaving_its_pipes_held_is_stopped_with_its_group() -> Resu
              background process's id, so this test checks nothing",
         timeout / 2
     ))
+}
+
+/// Whether process `pid` still runs: `/proc/<pid>/stat` exists and its state is not a zombie
+/// (`Z`) or dead (`X`). A process that was killed stays listed, as a zombie, until whoever adopted
+/// it reaps it, and `kill(pid, 0)` still finds it then. `/proc` is read directly, not through `ps`,
+/// which reads every process on the machine and took minutes under a CPU quota.
+fn process_runs(pid: impl std::fmt::Display) -> Result<bool> {
+    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(anyhow!("reading /proc/{pid}/stat: {error}")),
+    };
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|field| field.chars().next())
+        .ok_or_else(|| anyhow!("/proc/{pid}/stat has no state: {stat}"))?;
+    Ok(!matches!(state, 'Z' | 'X'))
+}
+
+/// The control for a run that looks late ([`a_finished_child_whose_readers_look_after_the_deadline_is_answered`]):
+/// a child still running when the run looks on time is stopped at the deadline and answered
+/// [`TimedOut`], not waited for. The child would end, writing its output, 20 s past a 1 s
+/// deadline. A run that first looked more than 20 s late would find it ended and answer its
+/// output, as a run that looks late does; the failure then says how late.
+#[test]
+fn a_child_still_running_at_the_deadline_is_a_timeout() -> Result<()> {
+    let started = Instant::now();
+    let ran = run("sh", &["-c", "sleep 21; echo done"], Duration::from_secs(1));
+    let elapsed = started.elapsed();
+    let error = ran.err().ok_or_else(|| {
+        anyhow!("a child that ends 20 s past its deadline was answered after {elapsed:?}")
+    })?;
+    assert!(error.is::<TimedOut>(), "not a timeout: {error:#}");
+    assert!(
+        elapsed < Duration::from_secs(21),
+        "the run waited for the child: {elapsed:?}"
+    );
+    Ok(())
 }
 
 /// A standard error past its limit is no failure: the run keeps its last `stderr_limit`
