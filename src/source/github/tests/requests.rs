@@ -155,6 +155,7 @@ pub(super) fn owner_pull(number: u64) -> Value {
 pub(super) fn fact_head(approved_on: &str, status: &str, conclusion: Option<&str>) -> Value {
     json!({
         "headRefOid": HEAD,
+        "mergeStateStatus": "BLOCKED",
         "latestOpinionatedReviews": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
             "state": "APPROVED",
             "submittedAt": "2026-10-25T10:30:00Z",
@@ -1222,7 +1223,7 @@ fn unprotected() -> Value {
 /// answers for a branch without classic protection whose ruleset requires no approving
 /// review. `rules` are the branch's ruleset rules; `reviews` the latest opinionated reviews
 /// of its head, whose one required check passed; and `merge_state` the head's
-/// `mergeStateStatus`, absent from the answer when `None`.
+/// `mergeStateStatus`, null when `None`.
 fn ruleset_only(
     base_ref: Value,
     merge_state: Option<&str>,
@@ -1280,12 +1281,7 @@ fn ruleset_only_with(
         )?;
         head = changed(head, "/headRefOid", json!(reads.oid))?;
         head = changed(head, "/commits/nodes/0/commit/oid", json!(reads.oid))?;
-        if let Some(state) = state {
-            head.as_object_mut()
-                .context("the head fixture is an object")?
-                .insert("mergeStateStatus".to_owned(), json!(state));
-        }
-        Ok(head)
+        changed(head, "/mergeStateStatus", json!(state))
     };
     knows(&fake, 58, item, Some(with_state(reads.first)?));
     if let Some(later) = reads.later {
@@ -1557,6 +1553,39 @@ fn merge_state_queries(fake: &FakeGithub) -> usize {
 }
 
 #[test]
+fn a_review_decision_cannot_make_a_conflicting_change_ready() -> Result<()> {
+    for (state, expected, reads) in [
+        (Some("DIRTY"), "merge-conflict", 1),
+        (Some("BLOCKED"), "ready", 1),
+        (Some("UNKNOWN"), "incomplete-facts", 2),
+        (None, "incomplete-facts", 1),
+    ] {
+        let fake = fake();
+        feed(&fake, vec![rest_pull(58)]);
+        let head = changed(
+            fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+            "/mergeStateStatus",
+            json!(state),
+        )?;
+        knows(&fake, 58, owner_pull(58), Some(head));
+        let outcome = run(&fake, &first_request()?, &ruled(60))?;
+        assert_eq!(
+            whys(&fake)?,
+            vec![(
+                "github:example-org/tasks#58".to_owned(),
+                expected.to_owned()
+            )],
+        );
+        assert_eq!(
+            labelled(&outcome, "review-request").len(),
+            usize::from(expected == "ready")
+        );
+        assert_eq!(merge_state_queries(&fake), reads, "{state:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn only_an_item_whose_readiness_turns_on_the_merge_state_costs_a_merge() -> Result<()> {
     // The derived item's head read asks GitHub for its merge state.
     let (derived, _) = ruleset_only(
@@ -1574,26 +1603,6 @@ fn only_an_item_whose_readiness_turns_on_the_merge_state_costs_a_merge() -> Resu
         &[head_review("APPROVED", "example-reviewer", HEAD)],
     )?;
     assert_eq!(merge_state_queries(&undecided), 0);
-    // An item GitHub gives a review decision gets a head read for its checks and reviews,
-    // which asks for no merge state, nor asks again where GitHub would answer UNKNOWN, so the
-    // run never pauses for it.
-    let classic = fake();
-    feed(&classic, vec![rest_pull(58)]);
-    let mut head = fact_head(HEAD, "COMPLETED", Some("SUCCESS"));
-    head.as_object_mut()
-        .context("the head fixture is an object")?
-        .insert("mergeStateStatus".to_owned(), json!("UNKNOWN"));
-    knows(&classic, 58, owner_pull(58), Some(head));
-    run(&classic, &first_request()?, &ruled(60))?;
-    assert_eq!(
-        whys(&classic)?,
-        vec![("github:example-org/tasks#58".to_owned(), "ready".to_owned())]
-    );
-    assert_eq!(
-        (merge_state_queries(&classic), classic.fact_queries()),
-        (0, 2)
-    );
-    assert_eq!(*classic.slept.borrow(), NO_WAIT, "the run paused");
     Ok(())
 }
 

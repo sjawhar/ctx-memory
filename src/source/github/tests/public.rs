@@ -7,7 +7,9 @@
 use super::super::public::{open_requests_with_api, OpenRequests};
 use super::super::seed_watch;
 use super::fixtures::*;
-use super::requests::{tasks, watch_file, PERSON};
+use super::requests::{
+    fact_head, feed, knows, labelled, owner_pull, rest_pull, tasks, watch_file, HEAD, PERSON,
+};
 
 const UPSTREAM: &str = "example-upstream/tasks";
 const HIDDEN: &str = "example-upstream/hidden";
@@ -146,6 +148,78 @@ fn a_repository_both_listed_and_installed_is_read_once() -> Result<()> {
         "a name an installation lists needs no read"
     );
     assert_eq!(outcome.records.len(), pointers(&outcome).len());
+    Ok(())
+}
+
+#[test]
+fn a_public_backlog_cannot_spend_the_installed_repositorys_rest_budget() -> Result<()> {
+    let fake = fake_with(&[(UPSTREAM, public(UPSTREAM, 2002))]);
+    feed(&fake, vec![rest_pull(58)]);
+    knows(
+        &fake,
+        58,
+        owner_pull(58),
+        Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+    );
+
+    let base = api_base();
+    let busy = upstream();
+    let first = issues_url(&base, &busy, SINCE);
+    let mut url = first.clone();
+    for number in 1..=600 {
+        let updated = at(SINCE)? + chrono::TimeDelta::seconds(i64::try_from(number)?);
+        let mut answer = page(vec![issue(number, &updated.to_rfc3339())]);
+        let next = format!("{first}&after={number}");
+        answer.next = Some(next.clone());
+        fake.page(&url, answer);
+        fake.page(&issue_comments_url(&base, &busy, number), page(Vec::new()));
+        url = next;
+    }
+    fake.page(&url, page(Vec::new()));
+
+    let request = both()?;
+    let public_stream = stream_id(&busy);
+    let installed_stream = stream_id(&installed());
+    // A previous run can leave the public repository first in the rotation.
+    std::fs::write(
+        request.state_dir.join(STATE_FILE),
+        serde_json::to_vec(&json!({"first": public_stream}))?,
+    )?;
+    let outcome = run(&fake, &request, &listing(&[UPSTREAM], true)?)?;
+
+    assert_eq!(fake.get_log.borrow().first(), Some(&first));
+    assert_eq!(
+        cursor_of(&outcome, &installed_stream)?.as_deref(),
+        Some(WINDOW_END),
+        "the public backlog held the installed repository: {:?}",
+        naming(&outcome, &installed_stream)
+    );
+    assert!(!stopped_of(&outcome, &installed_stream)?);
+    assert_eq!(labelled(&outcome, "review-request").len(), 1);
+    assert!(stopped_of(&outcome, &public_stream)?);
+    let cursor = cursor_of(&outcome, &public_stream)?.context("public stream cursor")?;
+    assert!(
+        cursor.starts_with("feed=") && cursor.ends_with(CURSOR),
+        "{cursor}"
+    );
+    let paid = fake
+        .get_log
+        .borrow()
+        .iter()
+        .filter(|url| url.contains(UPSTREAM))
+        .count();
+    assert!(
+        (1..=200).contains(&paid),
+        "public repository spent {paid} REST requests"
+    );
+    assert!(logged_lines(&fake).iter().any(|line| {
+        line.contains("facts-unread")
+            && line.contains(&public_stream)
+            && line.contains("rest-budget")
+    }));
+    assert!(!logged_lines(&fake)
+        .iter()
+        .any(|line| { line.contains("facts-unread") && line.contains(&installed_stream) }));
     Ok(())
 }
 

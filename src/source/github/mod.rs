@@ -13,14 +13,11 @@
 //!
 //! The run guards the App's rate limit, which other clients of the App share, three ways. A
 //! GraphQL pre-pass asks, for 50 repositories a query, when each last changed, so a repository
-//! with nothing new since its stream's stored time costs no REST request. A per-run request
-//! budget and a floor under GitHub's reported remaining rate limit bound the REST reads: when
-//! either runs low, the run stops the stream with a warning. It reads each issue's follow-ups
-//! before the next issue's,
-//! so a stopped stream has finished a prefix of its feed, and its cursor names where the feed
-//! resumes and the time it is stored through (`<resume>@<stored>`); a repository too large for
-//! one run's budget therefore advances across runs, and the next run starts at the repository
-//! the last one stopped at.
+//! with nothing new since its stream's stored time costs no REST request. Request budgets
+//! bound the REST reads for the run and for each repository. A floor under GitHub's reported
+//! remaining rate limit bounds the reads for each installation. A stopped stream keeps where
+//! its feed resumes and the time it is stored through (`<resume>@<stored>`). The next run
+//! starts where the whole-run budget stopped, not where a repository used its own budget.
 
 mod activity;
 mod collect;
@@ -75,6 +72,8 @@ const INSTALLATIONS_ENV: &str = "CTX_GITHUB_INSTALLATIONS";
 pub(super) const EXCLUDE_REPOSITORY_IDS_ENV: &str = "CTX_GITHUB_EXCLUDE_REPOSITORY_IDS";
 /// How many paid requests one run may spend before it holds every unfinished cursor.
 const DEFAULT_REQUEST_BUDGET: u32 = 600;
+/// How many paid requests a fetch may spend on one repository's stream in a run.
+const DEFAULT_REPOSITORY_REQUEST_BUDGET: u32 = 200;
 /// A run stops reading an installation once GitHub reports its `core` rate limit under this.
 const DEFAULT_RATE_FLOOR: u32 = 2000;
 /// How many GraphQL fact queries one run may send under the eligibility rule.
@@ -198,6 +197,12 @@ struct GithubConfig {
     /// Paid requests one run may spend.
     #[serde(default = "default_budget")]
     request_budget: u32,
+    /// Paid requests each repository's stream may spend in a fetch.
+    #[serde(
+        default = "default_repository_budget",
+        rename = "repository_request_budget"
+    )]
+    repo_budget: u32,
     /// A run stops reading an installation once GitHub reports its `core` rate limit under
     /// this.
     #[serde(default = "default_floor")]
@@ -251,6 +256,10 @@ const fn default_budget() -> u32 {
     DEFAULT_REQUEST_BUDGET
 }
 
+const fn default_repository_budget() -> u32 {
+    DEFAULT_REPOSITORY_REQUEST_BUDGET
+}
+
 const fn default_floor() -> u32 {
     DEFAULT_RATE_FLOOR
 }
@@ -264,6 +273,7 @@ fn parse_config(value: &Value) -> Result<GithubConfig> {
         return Ok(GithubConfig {
             installations: Vec::new(),
             request_budget: DEFAULT_REQUEST_BUDGET,
+            repo_budget: DEFAULT_REPOSITORY_REQUEST_BUDGET,
             rate_limit_floor: DEFAULT_RATE_FLOOR,
             exclude_repository_ids: Vec::new(),
             person_login: None,
@@ -503,7 +513,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     for (installation, repo) in repos.iter().cycle().skip(start).take(repos.len()) {
         let stream = stream_id(repo);
         let kept = state.skip(&stream, request.cursors.get(&stream).map(String::as_str));
-        let mut reader = Reader::new(api, *installation, governor);
+        let mut reader = Reader::for_repository(api, *installation, governor, config.repo_budget);
         if let Some(reason) = reader.stop_reason() {
             state.unsettle(&stream);
             let stopped = held_after_limit(&hold, repo, kept, reason, None)

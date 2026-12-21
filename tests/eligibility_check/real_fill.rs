@@ -48,6 +48,7 @@ pub(super) fn fill_head(oid: &str, check: &str, at: &str) -> Value {
     let page = json!({"hasNextPage": false, "hasPreviousPage": false});
     json!({
         "headRefOid": oid,
+        "mergeStateStatus": "BLOCKED",
         "latestOpinionatedReviews": {"pageInfo": page, "nodes": []},
         "commits": {"nodes": [{"commit": {"oid": oid, "statusCheckRollup": {"contexts": {
             "pageInfo": {"hasNextPage": false, "hasPreviousPage": false, "endCursor": null},

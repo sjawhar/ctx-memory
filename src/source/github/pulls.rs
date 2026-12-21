@@ -340,22 +340,13 @@ pub(super) fn items_query(repo: &Repo, numbers: &[u64]) -> Value {
     })
 }
 
-/// The query for the heads of the pull requests `numbers` in `repo`: their reviewers' latest
-/// opinions and the head commit's check runs, each with whether it is required. For those in
-/// `asks_merge` alone it asks too whether GitHub would merge the change now
-/// (`mergeStateStatus`), which GitHub works out a merge to answer.
-pub(super) fn heads_query(repo: &Repo, numbers: &[u64], asks_merge: &BTreeSet<u64>) -> Value {
+/// The heads of pull requests whose readiness needs a head read: the merge state, reviewers'
+/// latest opinions, and the head commit's check runs with whether each is required. GitHub
+/// works out a merge to answer `mergeStateStatus`, so the item query does not ask for it.
+pub(super) fn heads_query(repo: &Repo, numbers: &[u64]) -> Value {
     aliased_query(repo, numbers, |index| {
-        let merge = if numbers
-            .get(index)
-            .is_some_and(|number| asks_merge.contains(number))
-        {
-            " mergeStateStatus"
-        } else {
-            ""
-        };
         format!(
-            "i{index}: pullRequest(number: $i{index}) {{ headRefOid{merge} \
+            "i{index}: pullRequest(number: $i{index}) {{ headRefOid mergeStateStatus \
              latestOpinionatedReviews(first: 100) {{ pageInfo {{ hasNextPage hasPreviousPage }} nodes {{ state submittedAt author {{ __typename login }} commit {{ oid }} }} }} \
              commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ {} }} }} }} }} }} }}",
             CHECK_FIELDS.replace("$i0", &format!("$i{index}"))
@@ -861,6 +852,10 @@ enum Review {
 /// Until the head is read the state is `REVIEW_REQUIRED`, so [`needs_head`] picks the item
 /// and the run reads its head, which costs GitHub the trial merge for that item alone.
 fn review_state(item: &ItemFacts, head: Option<&HeadFacts>, person: &str) -> Review {
+    let head = head.filter(|head| item.head.as_deref() == Some(head.head.as_str()));
+    if head.is_some_and(|head| head.merge_state == Some(MergeState::Conflicting)) {
+        return Review::Waiting(Wait::MergeConflict);
+    }
     if let Some(decision) = &item.review_decision {
         return Review::State(decision.clone());
     }
@@ -878,15 +873,14 @@ fn review_state(item: &ItemFacts, head: Option<&HeadFacts>, person: &str) -> Rev
     {
         return Review::Unknown;
     }
-    let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
+    let Some(head) = head else {
         return Review::State(ReviewDecision::ReviewRequired);
     };
     match head.merge_state {
         Some(MergeState::Mergeable) => return Review::State(ReviewDecision::Approved),
-        Some(MergeState::Conflicting) => return Review::Waiting(Wait::MergeConflict),
         Some(MergeState::Behind) => return Review::Waiting(Wait::BehindBase),
         Some(MergeState::Blocked) => {}
-        Some(MergeState::NotComputed | MergeState::Other) | None => return Review::Unknown,
+        _ => return Review::Unknown,
     }
     let changes_requested = head.reviews.iter().any(|review| {
         review.state == ReviewState::ChangesRequested
@@ -1002,6 +996,12 @@ fn code_owner_kind(
     let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
         return waiting(Wait::NoHeadFacts);
     };
+    if matches!(
+        head.merge_state,
+        None | Some(MergeState::NotComputed | MergeState::Other)
+    ) {
+        return waiting(Wait::IncompleteFacts);
+    }
     // A head GitHub reports no check on is complete when the branch's rules, all of them read,
     // require none: classic protection GitHub would not show could require one still missing.
     let rules_read = item.classic_protection != ClassicProtection::Unreadable;
