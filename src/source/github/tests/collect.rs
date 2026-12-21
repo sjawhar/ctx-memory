@@ -15,6 +15,12 @@ fn the_eligibility_keys_parse() -> Result<()> {
 }
 
 #[test]
+fn a_repository_budget_cannot_disable_all_repository_reads() {
+    let result = parse_config(&json!({"repository_request_budget": 0}));
+    assert!(result.is_err_and(|error| error.to_string().contains("repository_request_budget")));
+}
+
+#[test]
 fn fetches_issues_prs_comments_reviews_and_default_branch_commits() -> Result<()> {
     let base = api_base();
     let subject = repo("example-org", "example-repo");
@@ -906,6 +912,48 @@ fn a_page_refused_with_401_is_not_sent_again_past_the_budget() -> Result<()> {
         "{:?}",
         failed.error
     );
+    Ok(())
+}
+
+#[test]
+fn a_retryable_error_at_the_repository_cap_keeps_the_finished_prefix() -> Result<()> {
+    for unauthorized in [false, true] {
+        let base = api_base();
+        let subject = repo("example-org", "example-repo");
+        let fake = FakeGithub {
+            repos: BTreeMap::from([(1, vec![subject.clone()])]),
+            ..FakeGithub::default()
+        };
+        fake.page(
+            &issues_url(&base, &subject, SINCE),
+            page(vec![
+                issue(1, "2026-10-25T10:00:00Z"),
+                issue(2, "2026-10-25T11:00:00Z"),
+            ]),
+        );
+        fake.page(
+            &issue_comments_url(&base, &subject, 1),
+            page(vec![comment(11, "2026-10-25T10:00:00Z")]),
+        );
+        let failing = issue_comments_since_url(&base, &subject, 2, "2026-09-30T23:59:59Z");
+        if unauthorized {
+            fake.unauthorized.borrow_mut().insert(failing, 1);
+        } else {
+            fake.no_answer.borrow_mut().insert(failing, 1);
+        }
+        let stream = stream_id(&subject);
+        let request = request(BTreeMap::from([(stream.clone(), CURSOR.to_owned())]))?;
+        let mut configured = config(vec![1], 10, 2000);
+        configured.repo_budget = 3;
+        let outcome = run(&fake, &request, &configured)?;
+        assert!(stopped_of(&outcome, &stream)?);
+        assert_eq!(
+            cursor_of(&outcome, &stream)?.as_deref(),
+            Some("feed=2026-10-25T10:00:00Z,issue=1@2026-10-01T00:00:00Z")
+        );
+        assert!(pointers(&outcome).contains("github:example-org/example-repo#1/comment/11"));
+        assert_eq!(fake.get_log.borrow().len(), 3);
+    }
     Ok(())
 }
 

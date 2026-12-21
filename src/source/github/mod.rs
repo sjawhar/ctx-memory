@@ -282,7 +282,12 @@ fn parse_config(value: &Value) -> Result<GithubConfig> {
             public_repositories: Vec::new(),
         });
     }
-    serde_json::from_value(value.clone()).context("parsing GitHub source configuration")
+    let config: GithubConfig =
+        serde_json::from_value(value.clone()).context("parsing GitHub source configuration")?;
+    if config.repo_budget == 0 {
+        bail!("repository_request_budget must be at least 1");
+    }
+    Ok(config)
 }
 
 /// Checks that `stream` has the shape of a repository's stream, `github:<owner>/<name>`

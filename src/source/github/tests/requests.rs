@@ -650,6 +650,44 @@ fn branch_rule_reads_do_not_exceed_the_paid_rest_budget() -> Result<()> {
 }
 
 #[test]
+fn a_busy_repository_reads_watched_readiness_even_while_its_backlog_continues() -> Result<()> {
+    let fake = fake();
+    for since in [SINCE, UPDATED] {
+        feed_since(&fake, since, (58..=65).map(rest_pull).collect());
+    }
+    knows(
+        &fake,
+        58,
+        owner_pull(58),
+        Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+    );
+    let mut request = first_request()?;
+    let stream = stream_id(&tasks());
+    seed_watch(
+        &request.state_dir,
+        &BTreeMap::from([(stream.clone(), BTreeSet::from([58]))]),
+    )?;
+    let mut configured = ruled(60);
+    configured.repo_budget = 10;
+    for _ in 0..2 {
+        fake.get_log.borrow_mut().clear();
+        let outcome = run(&fake, &request, &configured)?;
+        assert!(stopped_of(&outcome, &stream)?);
+        assert_eq!(
+            labelled(&outcome, "review-request").len(),
+            1,
+            "{:?}",
+            outcome.warnings
+        );
+        assert!(fake.get_log.borrow().len() <= 10);
+        let next = cursor_of(&outcome, &stream)?.context("busy repository cursor")?;
+        let previous = request.cursors.insert(stream.clone(), next.clone());
+        assert_ne!(previous.as_deref(), Some(next.as_str()));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_failed_ruleset_read_leaves_the_request_waiting() -> Result<()> {
     let url = format!(
         "{}/repos/example-org/tasks/rules/branches/main?per_page=100",

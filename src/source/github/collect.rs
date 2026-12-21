@@ -9,6 +9,7 @@ use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use crate::api::client::NoAnswer;
 use crate::api::github::{
     api_base, retry_after, Listing, Page, PageKind, Repo, RepositoryRead, Throttled, Unauthorized,
 };
@@ -18,7 +19,7 @@ use crate::source::Warning;
 
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
 use super::events::{RequestLine, Unread, UnreadReason};
-use super::facts::{follow_items, merge_facts, Facts, FactsBudget};
+use super::facts::{follow_items, merge_facts, Facts, FactsBudget, Followed};
 use super::pulls::Wait;
 use super::records::{
     comment_built, comment_time, commit_built, commit_time, commits_url, compare_url, head_url,
@@ -116,7 +117,13 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     // it by key (see `issues_url`), so following its next link skips nothing that changes
     // meanwhile; an issue that does is listed again, and the reserve and the issues the run
     // finishes both take it once, at its newest copy (`open_issues`).
-    let reserve = |items: &[Value]| feed_reserve(items, position);
+    // A watched request needs a REST rules read even when the issue feed is still busy.
+    // Keep one slot when the repository cap, not the whole-run budget, limits this feed.
+    let watching = facts
+        .run()
+        .is_some_and(|facts| facts.watch.items(&stream).next().is_some());
+    let watch_reserve = u32::from(watching && reader.repository_limited());
+    let reserve = |items: &[Value]| feed_reserve(items, position).max(watch_reserve);
     let (listed, feed_stop) =
         if exclusion.covers(&format!("{scheme}:{}/{}#", repo.owner, repo.name)) {
             (Vec::new(), None)
@@ -131,6 +138,15 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     for item in &issues {
         push_built(&mut collected, issue_built(item, repo, scheme, window_end));
     }
+
+    let facts_first = reader.repository_limited()
+        && (watching
+            || reader
+                .repository_budget
+                .is_some_and(|left| follow_up_cost(&issues) >= left));
+    let mut read_facts =
+        |reader: &mut Reader<'_, C>| read_listed_facts(repo, request, &issues, facts, reader);
+    let early = facts_first.then(|| read_facts(reader)).flatten();
 
     // Phase two: each issue's comments, reviews and review comments, one issue after another
     // in the order `finishable` gives, so a run that stops has finished a prefix of it. They
@@ -161,12 +177,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     );
     // Under the eligibility rule, the facts of each issue listed, and of each the watch list
     // holds, become review-request and assigned records.
-    if let Facts::Read(facts) = facts {
-        let numbers: Vec<u64> = issues
-            .iter()
-            .filter_map(|item| item.get("number").and_then(Value::as_u64))
-            .collect();
-        let followed = follow_items(repo, scheme, &numbers, facts, window_end, reader);
+    if let Some(followed) = early.or_else(|| read_facts(reader)) {
         merge_facts(&mut collected.records, repo, scheme, &followed.facts);
         collected.records.extend(followed.records);
         collected.warnings.extend(followed.warnings);
@@ -209,6 +220,28 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         window_end,
     );
     Ok(collected.finish(held, ruled, &stream))
+}
+
+fn read_listed_facts<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    request: &FetchRequest,
+    issues: &[Value],
+    facts: &mut Facts<'_>,
+    reader: &mut Reader<'_, C>,
+) -> Option<Followed> {
+    let facts = facts.run()?;
+    let numbers: Vec<_> = issues
+        .iter()
+        .filter_map(|item| item.get("number").and_then(Value::as_u64))
+        .collect();
+    Some(follow_items(
+        repo,
+        &request.source.scheme,
+        &numbers,
+        facts,
+        request.window_end,
+        reader,
+    ))
 }
 
 /// What a run needs to hold a stream it stopped reading ([`held_after_limit`]): its request, the
@@ -1046,6 +1079,11 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         }
     }
 
+    fn repository_limited(&self) -> bool {
+        self.repository_budget
+            .is_some_and(|left| left < self.governor.budget)
+    }
+
     fn rest_blocked(&self) -> Option<Stop> {
         self.governor
             .blocked(self.installation)
@@ -1318,11 +1356,10 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     /// `404`, and a comparison whose diff GitHub cannot generate, is an error unless
     /// `missing_ok`, when the caller gets that page.
     ///
-    /// Each try is charged to the budget before it is sent, answered or not, since GitHub may
-    /// have counted it. A try that got no answer is sent again ([`retry_after`]) while the
-    /// budget has a request left; when it has none, the read fails with that try's error. A try
-    /// GitHub refused with a token from the token secret ([`Unauthorized`]) is sent once more,
-    /// after the secret is read again, on the same terms.
+    /// Each attempt counts against the budget before it is sent. A request that got no answer
+    /// can be sent again under [`retry_after`]. A first token-secret [`Unauthorized`] can be
+    /// retried after reloading. If only the repository cap prevents a retry, the stream keeps
+    /// its finished prefix and defers the request.
     pub(super) fn page(
         &mut self,
         url: &str,
@@ -1346,7 +1383,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         let page = loop {
             self.governor.charge();
             if let Some(left) = &mut self.repository_budget {
-                *left -= 1;
+                *left = left.saturating_sub(1);
             }
             let refusal = match self.api.get(self.installation, url) {
                 Ok(page) => {
@@ -1368,8 +1405,15 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                         .observe_rate(self.installation, REST_RESOURCE, refusal.remaining);
                     refusal
                 }
-                Err(error) if self.governor.budget == 0 || self.repository_budget == Some(0) => {
+                Err(error) if self.governor.budget == 0 => {
                     return Err(error);
+                }
+                Err(error)
+                    if self.repository_budget == Some(0)
+                        && (error.is::<NoAnswer>()
+                            || (!read_again && error.is::<Unauthorized>())) =>
+                {
+                    return Ok(Err(Stop::RepositoryBudget));
                 }
                 Err(error) if !read_again && error.downcast_ref::<Unauthorized>().is_some() => {
                     self.api
@@ -1390,9 +1434,14 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
 
             if refusal.remaining != Some(0) {
                 if let Some(stop) = self.rest_blocked() {
+                    if matches!(stop, Stop::RepositoryBudget) {
+                        let waited =
+                            self.governor
+                                .pause(&refusal, retried, UnreadReason::RestThrottled);
+                        return Ok(Err(if waited { stop } else { Stop::Throttled }));
+                    }
                     let why = match stop {
                         Stop::RateLimit => "GitHub's remaining rate limit is low",
-                        Stop::RepositoryBudget => "the repository has no budget to retry",
                         _ => "the run has no budget to retry",
                     };
                     self.governor
@@ -1872,7 +1921,7 @@ impl Governor {
             if let Some(wait) = wait {
                 let until = chrono::Utc::now()
                     + chrono::TimeDelta::seconds(i64::try_from(wait.as_secs()).unwrap_or(60));
-                eprintln!("github: GitHub limited the request rate ({}, retry-after {}); the source waits until {}Z and sends the request once more", refusal.status, retry, until.format("%H:%M:%S"));
+                eprintln!("github: GitHub limited the request rate ({}, retry-after {}); the source waits until {}Z before sending another request", refusal.status, retry, until.format("%H:%M:%S"));
                 self.set_limit(Limited::Paused);
                 (self.sleep)(wait);
                 return true;
