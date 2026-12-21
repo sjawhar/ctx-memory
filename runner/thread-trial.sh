@@ -10,7 +10,7 @@ umask 022
 fail() { printf 'thread-trial: %s\n' "$*" >&2; exit 1; }
 usage() { printf 'thread-trial: %s\n' "$*" >&2; exit 2; }
 remote='' data='' threads='' records='' c3='' settling='' joined='' out='' bucket='' principal=''
-overlay_remote='' overlay_commit='' samples=''
+overlay_remote='' overlay_commit='' samples='' c3_expected=''
 windows_root=/opt/ctx-memory-s1
 project_from=2026-11-27 project_to=2026-12-04
 while [ "$#" -gt 0 ]; do
@@ -18,7 +18,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
     --tree-remote) remote="$2" ;; --data) data="$2" ;; --threads) threads="$2" ;;
     --records) records="$2" ;; --c3-records) c3="$2" ;; --out) out="$2" ;;
-    --c3-settling) settling="$2" ;; --joined-records) joined="$2" ;;
+    --c3-settling) settling="$2" ;; --joined-records) joined="$2" ;; --c3-expected) c3_expected="$2" ;;
     --overlay-remote) overlay_remote="$2" ;; --overlay-commit) overlay_commit="$2" ;;
     --filter-samples) samples="$2" ;;
     --windows-root) windows_root="$2" ;; --lease-bucket) bucket="$2" ;; --principal) principal="$2" ;;
@@ -28,15 +28,22 @@ while [ "$#" -gt 0 ]; do
     shift 2
 done
 [ -n "$remote" ] && [ -n "$data" ] && [ -n "$threads" ] && [ -n "$out" ] && [ -n "$settling" ] &&
-    [ -n "$joined" ] && [ -n "$overlay_remote" ] && [ -n "$overlay_commit" ] && [ -n "$samples" ] ||
-    usage 'required: --tree-remote <url> --data <dir> --threads <file> --c3-settling <map.tsv> --joined-records <file> --out <dir> --overlay-remote <url> --overlay-commit <commit> --filter-samples <path>
+    [ -n "$joined" ] && [ -n "$c3_expected" ] && [ -n "$overlay_remote" ] && [ -n "$overlay_commit" ] &&
+    [ -n "$samples" ] ||
+    usage 'required: --tree-remote <url> --data <dir> --threads <file> --c3-settling <map.tsv> --joined-records <file> --c3-expected <n> --out <dir> --overlay-remote <url> --overlay-commit <commit> --filter-samples <path>
   --c3-settling: one "<record path><TAB><pointer>" a line, each C3 record and a message that settles it
   --joined-records: one record path a line, each C3 record that only a join reaches (the reach
-    control of the design): with the joins off, the reach stage must miss each one; an empty file
-    names none, and the control is then not run, as summary.json and the last line say
+    control of the design): with the joins off, the reach stage must miss each one; with none
+    named here or marked in trial/c3-private.txt, the control is not run, as summary.json and the
+    last line say
+  --c3-expected: how many C3 records the settling map must hold once trial/c3-private.txt is merged
   The overlay commit must hold trial/c3-private.txt: more lines of the settling map, for the C3
     records no public list may name, each with an optional third field "joined" that adds its
     record to the reach control; the trial merges its records into --c3-records and --records'
+# 0 is a count: an empty population, which C3 reads as UNKNOWN, never as a pass.
+case "$c3_expected" in
+'' | *[!0-9]* | 0?*) usage "--c3-expected must be a whole number with no leading zero: '$c3_expected'" ;;
+esac
 case "$overlay_commit" in
 *[!0-9a-f]*) usage "--overlay-commit must be a commit's full hexadecimal name: '$overlay_commit'" ;;
 esac
@@ -82,16 +89,17 @@ stop_server() {
 }
 cleanup() { stop_server "$pid_main"; stop_server "$pid_w"; rm -rf "$scratch"; }
 trap 'cleanup' EXIT
+# Whether $1 is a line of the settling map; with $2 true, it may carry a third field `joined`
+# (contract.jq's settling_line, the one definition of the format).
+map_line() {
+    printf '%s\n' "$1" | jq -Rer -L "$trial_lib" --argjson joined "$2" 'include "contract"; settling_line($joined)' >/dev/null
+}
 line_no=0
 : >"$scratch/map"
 while IFS= read -r line || [ -n "$line" ]; do
     line_no=$((line_no+1))
     [ -n "$line" ] || continue
-    if ! printf '%s\n' "$line" | jq -Rer -L "$trial_lib" 'include "contract";
-        split("\t") | length == 2 and (.[0] | record_path)
-        and (.[1] | test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$"))' >/dev/null; then
-        fail "c3-settling line $line_no is not \"<record path><TAB><pointer>\""
-    fi
+    map_line "$line" false || fail "c3-settling line $line_no is not \"<record path><TAB><pointer>\""
     printf '%s\n' "$line" >>"$scratch/map"
 done <"$settling"
 cut -f1 "$scratch/map" | sort -u >"$scratch/map-records"
@@ -227,8 +235,10 @@ printf 'thread-trial: base %s, with %s and %s of %s\n' "$base" "$overlay_paths" 
 # with # is a comment). Its records join the C3 records and the records list, and its lines the
 # settling map, before the reach stage. A record a line marks with a third field, `joined`, is
 # one only a join reaches, and joins the reach control beside the records --joined-records names.
-# A commit without the file, or with a line of another form, stops the trial here, before any
-# server starts.
+# A commit without the file, a line of another form, a line on a record the base tree does not
+# hold, or a record the public settling map already names stops the trial here, before any
+# server starts, and so does a merged settling map that does not hold exactly the --c3-expected C3
+# records: a file that exists but leaves a row out would otherwise let the trial judge fewer.
 git -C "$scratch/overlay" show "$overlay_commit:trial/c3-private.txt" >"$scratch/c3-private" 2>/dev/null ||
     fail "the overlay commit $overlay_commit has no trial/c3-private.txt"
 line_no=0
@@ -237,16 +247,20 @@ line_no=0
 while IFS= read -r line || [ -n "$line" ]; do
     line_no=$((line_no+1))
     case "$line" in '' | '#'*) continue ;; esac
-    if ! printf '%s\n' "$line" | jq -Rer -L "$trial_lib" 'include "contract";
-        split("\t") | (length == 2 or (length == 3 and .[2] == "joined")) and (.[0] | record_path)
-        and (.[1] | test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$"))' >/dev/null; then
+    map_line "$line" true ||
         fail "trial/c3-private.txt line $line_no is not \"<record path><TAB><pointer>\" with an optional \"<TAB>joined\""
-    fi
+    git --git-dir="$scratch/tree.git" cat-file -e "$base:${line%%"$tab"*}" 2>/dev/null ||
+        fail "trial/c3-private.txt line $line_no names a record the base tree does not hold"
     printf '%s\n' "$line" | cut -f1,2 >>"$scratch/private-map"
     case "$line" in *"${tab}joined") printf '%s\n' "${line%%"$tab"*}" >>"$scratch/private-joined" ;; esac
 done <"$scratch/c3-private"
 cut -f1 "$scratch/private-map" | sort -u >"$scratch/private-records"
 sort -u -o "$scratch/private-joined" "$scratch/private-joined"
+# Each private record must be one no public list names: the settling map, the C3 records and the
+# records list, all still the public ones here. The stop gives the count, not the records.
+shared="$({ cat "$scratch/map-records"; [ -z "$c3" ] || cat "$scratch/c3-records"; [ -z "$records" ] || grep -v '^$' "$records"; } |
+    sort -u | comm -12 "$scratch/private-records" - | awk 'END {print NR}')"
+[ "$shared" -eq 0 ] || fail "trial/c3-private.txt names $shared record(s) a public list names too"
 cat "$scratch/private-map" >>"$scratch/map"
 cut -f1 "$scratch/map" | sort -u >"$scratch/map-records"
 sort -u -o "$scratch/joined-records" "$scratch/joined-records" "$scratch/private-joined"
@@ -263,6 +277,9 @@ fi
 printf 'thread-trial: trial/c3-private.txt of %s: %s C3 records, %s settling pointers, %s joined\n' "$overlay_commit" \
     "$(awk 'END {print NR}' "$scratch/private-records")" "$(awk 'END {print NR}' "$scratch/private-map")" \
     "$(awk 'END {print NR}' "$scratch/private-joined")"
+held="$(awk 'END {print NR}' "$scratch/map-records")"
+[ "$held" -eq "$c3_expected" ] ||
+    fail "the settling map holds $held C3 records with trial/c3-private.txt's, not the $c3_expected --c3-expected names; stopping before any server starts"
 # The filter stage, on the overlay's extract.toml and samples, before any server starts or any
 # run spends. ctx's own rules answer for the overlaid tree gives its extract.toml as TOML: a file
 # that is not TOML stops the trial. A file with no [[filter]] rule has nothing for the check to
@@ -377,7 +394,9 @@ done <"$scratch/map"
 if [ -n "$records" ]; then
     while IFS= read -r record || [ -n "$record" ]; do
         [ -n "$record" ] || continue
-        ctx thread --json --record "$record" >"$scratch/record-threads.json"
+        # `ctx thread --record` puts its error on standard output, so the stop prints that answer.
+        ctx thread --json --record "$record" >"$scratch/record-threads.json" ||
+            fail "ctx refused the threads of record $record: $(cat "$scratch/record-threads.json")"
         classify_threads "$scratch/record-threads.json" >>"$scratch/thread-answers"
         jq -c --arg record "$record" '{record:$record,answer:.}' "$scratch/record-threads.json" >>"$scratch/record-threads.jsonl"
     done <"$records"

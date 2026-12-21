@@ -242,6 +242,10 @@ mod driver {
     struct Rig {
         root: PathBuf,
         overlay_commit: String,
+        /// The `--c3-expected` the trial is given: how many C3 records its settling map holds
+        /// with the overlay's private rows merged in, 2 unless a test says otherwise; none
+        /// leaves the flag out.
+        c3_expected: Option<usize>,
     }
     impl Rig {
         fn new() -> Result<Self> {
@@ -278,6 +282,10 @@ mod driver {
             )?;
             std::fs::write(
                 root.join("records.txt"),
+                "decisions/example.md\ndecisions/other.md\n",
+            )?;
+            std::fs::write(
+                root.join("c3.txt"),
                 "decisions/example.md\ndecisions/other.md\n",
             )?;
             std::fs::write(
@@ -332,6 +340,7 @@ mod driver {
             Ok(Self {
                 root,
                 overlay_commit,
+                c3_expected: Some(2),
             })
         }
         /// The trial over this rig: `commit_c` makes run C extract every thread again, so it
@@ -410,7 +419,10 @@ mod driver {
                 cmd.arg("--c3-settling").arg(map);
             }
             if control {
-                cmd.arg("--c3-records").arg(self.root.join("records.txt"));
+                cmd.arg("--c3-records").arg(self.root.join("c3.txt"));
+            }
+            if let Some(expected) = self.c3_expected {
+                cmd.args(["--c3-expected", &expected.to_string()]);
             }
             if lease {
                 cmd.args([
@@ -471,7 +483,8 @@ mod driver {
     /// every pointer. `thread --record` answers `echo:C0EXAMPLE01` and the keys `record-keys`
     /// gives the record; with `record-keys-from-tree`, also the thread of each echo pointer the
     /// record cites in the served tree as it stands, as the real server reads citations from its
-    /// live tree.
+    /// live tree. A record the served tree does not hold is refused as the real `ctx` refuses it:
+    /// its error on standard output, exit 2.
     ///
     /// `thread --unit <key>` answers the unit the server's tree and data give: the thread's
     /// messages in the data's windows, less those `omitted` names (counted in `omitted`, plus the
@@ -556,6 +569,10 @@ thread)
  *--record*)
   # A test names more thread keys of a record in record-keys, one "<record> <key>" a line.
   eval "last=\${$#}"
+  if ! git --git-dir="$(cat "$TEST_ROOT/server-${CTX_SERVER##*:}")" cat-file -e "main:$last" 2>/dev/null; then
+   jq -nc --arg record "$last" '{version:1,command:"thread",error:{message:"\($record) names no record of this tree"}}'
+   exit 2
+  fi
   keys='["echo:C0EXAMPLE01"]'
   if [ -f "$TEST_ROOT/record-keys" ]; then
    keys=$(jq -Rnc --arg record "$last" '["echo:C0EXAMPLE01"] + [inputs|split(" ")|select(.[0]==$record)|.[1]]' < "$TEST_ROOT/record-keys")
@@ -968,6 +985,7 @@ exec /usr/bin/jq "$@"
             ],
         )?;
         rig.overlay_private(Some("decisions/private-c.md\techo:C0EXAMPLE01/reply\n"))?;
+        rig.c3_expected = Some(3);
         let out = rig.run(false, false)?;
         let stderr = String::from_utf8_lossy(&out.stderr);
         ensure!(!out.status.success(), "the trial passed: {stderr}");
@@ -2508,9 +2526,11 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    /// An empty settling map, which `--c3-expected 0` admits, gives C3 UNKNOWN, never a pass.
     #[test]
     fn c3_table_empty_population_is_unknown() -> Result<()> {
-        let rig = Rig::new()?;
+        let mut rig = Rig::new()?;
+        rig.c3_expected = Some(0);
         std::fs::write(rig.root.join("settling.txt"), "")?;
         let out = rig.command_with_control(false, false, false)?.output()?;
         succeeded(&out)?;
@@ -2523,7 +2543,8 @@ exec /usr/bin/jq "$@"
 
     #[test]
     fn c3_table_empty_population_does_not_hide_second_run_commits() -> Result<()> {
-        let rig = Rig::new()?;
+        let mut rig = Rig::new()?;
+        rig.c3_expected = Some(0);
         std::fs::write(rig.root.join("settling.txt"), "")?;
         let out = rig.command_with_control(true, false, false)?.output()?;
         succeeded(&out)?;

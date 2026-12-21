@@ -378,10 +378,12 @@ impl Trial {
     fn run_with_settling(&self, override_map: Option<&str>) -> Result<Output> {
         let root = &self.root;
         let mut map = String::new();
+        let mut c3_expected = 0_usize;
         for line in std::fs::read_to_string(root.join("records.txt"))?.lines() {
             if !line.is_empty() {
                 map.push_str(line);
                 map.push_str("\techo:C0EXAMPLE01/reply\n");
+                c3_expected += 1;
             }
         }
         std::fs::write(root.join("settling.txt"), override_map.unwrap_or(&map))?;
@@ -402,6 +404,8 @@ impl Trial {
             .arg(root.join("settling.txt"))
             .arg("--joined-records")
             .arg(root.join("joined.txt"))
+            // The C3 records are the records list, which `--c3-records` names too.
+            .args(["--c3-expected", &c3_expected.to_string()])
             .arg("--overlay-remote")
             .arg(root.join("overlay"))
             .args(["--overlay-commit", &self.overlay_commit])
