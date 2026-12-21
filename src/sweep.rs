@@ -10,11 +10,12 @@ use chrono::NaiveDate;
 use owo_colors::OwoColorize as _;
 use regex::Regex;
 use serde::Serialize;
+use unicode_normalization::UnicodeNormalization as _;
 
 use crate::config::RULES_FILE;
 use crate::output::printable;
 use crate::records_schema::{self, SchemaViolation};
-use crate::schema::{today_utc, NEEDS_QUOTE, NEEDS_TIER, OPEN_KINDS, OPEN_STATES};
+use crate::schema::{today_utc, NEEDS_QUOTE, NEEDS_TIER};
 use crate::tree::{wikilinks, Doc, Resolution, Tree};
 
 #[derive(Debug, Serialize)]
@@ -49,6 +50,32 @@ pub struct InvalidFront {
     pub error: String,
 }
 
+/// A record whose body says nothing: it is empty, or it holds only words that stand in for
+/// content, such as `PLACEHOLDER` or `TODO`. A put states a record whole, so such a record is
+/// one whose content a write replaced with nothing. The server refuses a write that empties a
+/// body or adds a record with none; the sweep lists the ones a tree holds as a warning, which
+/// does not fail it.
+#[derive(Debug, Serialize)]
+pub struct EmptyBody {
+    /// The finding kind, for callers that read the JSON envelope.
+    pub kind: &'static str,
+    pub path: String,
+    /// What the body holds, trimmed and cut to one short line; empty when it holds nothing.
+    pub body: String,
+}
+
+impl EmptyBody {
+    /// What the body holds, as one phrase of report text.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        if self.body.is_empty() {
+            "the body is empty".to_owned()
+        } else {
+            format!("the body is only \"{}\"", self.body)
+        }
+    }
+}
+
 /// A universal negative a record states without naming the source it checked, at the line
 /// that states it.
 ///
@@ -73,6 +100,7 @@ impl Negative {
 }
 
 pub const FRONTMATTER_INVALID: &str = "frontmatter-invalid";
+pub const EMPTY_BODY: &str = "empty-body";
 
 #[derive(Debug, Default, Serialize)]
 pub struct Findings {
@@ -88,13 +116,18 @@ pub struct Findings {
     pub rules_wrong_type: bool,
     pub rules_oversize: Option<usize>,
     pub ingest_notes_invalid: Option<String>,
+    /// Why the tree's `extract.toml` cannot be read: it is not TOML, its
+    /// `[meetings] transcript_streams` is not a list of strings, or its `[meetings] zone` is no
+    /// IANA time zone name.
+    pub extract_invalid: Option<String>,
     pub schema_violations: Vec<SchemaViolation>,
     pub frontmatter_invalid: Vec<InvalidFront>,
+    pub empty_bodies: Vec<EmptyBody>,
 }
 
 impl Findings {
-    /// Structural findings are defects in the graph. Stale records remain visible without
-    /// making the command fail.
+    /// Structural findings are defects in the graph. Stale records and empty bodies remain
+    /// visible without making the command fail.
     #[must_use]
     pub const fn structural_clean(&self) -> bool {
         self.gaps.is_empty()
@@ -107,14 +140,15 @@ impl Findings {
             && !self.rules_wrong_type
             && self.rules_oversize.is_none()
             && self.ingest_notes_invalid.is_none()
+            && self.extract_invalid.is_none()
             && self.schema_violations.is_empty()
             && self.frontmatter_invalid.is_empty()
     }
 
-    /// Nothing to report at all: structure is clean and no record is stale.
+    /// Nothing to report at all: structure is clean, no record is stale and no body is empty.
     #[must_use]
     pub const fn clean(&self) -> bool {
-        self.structural_clean() && self.stale.is_empty()
+        self.structural_clean() && self.stale.is_empty() && self.empty_bodies.is_empty()
     }
 }
 
@@ -166,18 +200,6 @@ fn describe_deadline(
         }
         Some(_) => None,
     }
-}
-
-fn is_closeable(doc: &Doc) -> bool {
-    doc.front
-        .kind
-        .as_deref()
-        .is_some_and(|kind| OPEN_KINDS.contains(&kind))
-        && doc
-            .front
-            .status
-            .as_deref()
-            .is_some_and(|status| OPEN_STATES.contains(&status))
 }
 
 /// Scan a document for universal negatives that do not name a direct source.
@@ -305,6 +327,196 @@ fn snippet(text: &str, start: usize) -> Result<String> {
         .collect())
 }
 
+/// Words that mark a body as a stand-in for content: alone or beside the other stand-in words,
+/// they say nothing. `PLACEHOLDER`, `[TODO]`, `TBD.`, `<existing content>`, `[rest of record
+/// unchanged]`, the lorem ipsum filler.
+const MARKER_WORDS: &[&str] = &[
+    "content",
+    "contents",
+    "fixme",
+    "ipsum",
+    "lorem",
+    "placeholder",
+    "platzhalter",
+    "stub",
+    "tba",
+    "tbc",
+    "tbd",
+    "tk",
+    "todo",
+    "unchanged",
+    "wip",
+    "xxx",
+];
+
+/// Short words that say nothing on their own either: a body of nothing else, `None.`,
+/// `Pending.`, `Coming soon.`, `To be written.`, `# Draft`, `(empty)`, is no record.
+const FILLER_WORDS: &[&str] = &[
+    "a",
+    "added",
+    "be",
+    "body",
+    "coming",
+    "determined",
+    "draft",
+    "empty",
+    "fill",
+    "filled",
+    "follow",
+    "goes",
+    "here",
+    "holder",
+    "in",
+    "it",
+    "later",
+    "me",
+    "n",
+    "na",
+    "nil",
+    "none",
+    "null",
+    "pending",
+    "place",
+    "record",
+    "soon",
+    "text",
+    "this",
+    "to",
+    "written",
+];
+
+/// Words a stand-in uses beside a marker, which say something without one: `TODO: write
+/// this.`, `Placeholder; will be rewritten.`, `## Summary` over `TBD`, the rest of the lorem
+/// ipsum filler are stand-ins, and `Write the draft.`, `Will do.`, `# Summary` are not.
+const MARKED_WORDS: &[&str] = &[
+    "ad",
+    "add",
+    "adipiscing",
+    "aliqua",
+    "aliquip",
+    "amet",
+    "as",
+    "before",
+    "commodo",
+    "consectetur",
+    "consequat",
+    "do",
+    "dolor",
+    "dolore",
+    "ea",
+    "eiusmod",
+    "elit",
+    "enim",
+    "et",
+    "ex",
+    "exercitation",
+    "existing",
+    "incididunt",
+    "insert",
+    "labore",
+    "laboris",
+    "magna",
+    "minim",
+    "nisi",
+    "nostrud",
+    "of",
+    "quis",
+    "rest",
+    "rewritten",
+    "same",
+    "sed",
+    "sit",
+    "summary",
+    "tempor",
+    "the",
+    "ullamco",
+    "ut",
+    "veniam",
+    "will",
+    "write",
+];
+
+/// Runs of words that mark a body as a stand-in as a marker word does: `To do.`, `(same as
+/// before)`, `The body goes here.`
+const MARKER_PHRASES: &[&[&str]] = &[&["to", "do"], &["same", "as", "before"], &["goes", "here"]];
+
+/// Which kind of stand-in a word is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StandIn {
+    Marker,
+    Filler,
+    Marked,
+}
+
+/// The kind of stand-in `word` is, if it is one, in any letter case and in any width: a word
+/// that is not ASCII is compared in its compatibility form (NFKC), so full-width
+/// `ＰＬＡＣＥＨＯＬＤＥＲ` is `PLACEHOLDER`.
+fn stand_in(word: &str) -> Option<StandIn> {
+    let kind = |word: &str| {
+        let listed = |list: &[&str]| list.iter().any(|listed| word.eq_ignore_ascii_case(listed));
+        if listed(MARKER_WORDS) {
+            Some(StandIn::Marker)
+        } else if listed(FILLER_WORDS) {
+            Some(StandIn::Filler)
+        } else if listed(MARKED_WORDS) {
+            Some(StandIn::Marked)
+        } else {
+            None
+        }
+    };
+    if word.is_ascii() {
+        kind(word)
+    } else {
+        kind(&word.nfkc().collect::<String>())
+    }
+}
+
+/// Whether `body` says nothing: every word in it is a stand-in, and a [`MARKED_WORDS`] word
+/// counts as one only when a marker word or a [`MARKER_PHRASES`] run is in the body too. The
+/// first word that is no stand-in ends the check, so a body that says something costs one word.
+fn says_nothing(body: &str) -> bool {
+    let words = || {
+        body.split(|character: char| !character.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+    };
+    let mut has_marker = false;
+    let mut needs_marker = false;
+    for word in words() {
+        match stand_in(word) {
+            None => return false,
+            Some(StandIn::Marker) => has_marker = true,
+            Some(StandIn::Marked) => needs_marker = true,
+            Some(StandIn::Filler) => {}
+        }
+    }
+    if !needs_marker || has_marker {
+        return true;
+    }
+    let words: Vec<&str> = words().collect();
+    MARKER_PHRASES.iter().any(|phrase| {
+        words.windows(phrase.len()).any(|run| {
+            run.iter()
+                .zip(phrase.iter())
+                .all(|(word, listed)| word.eq_ignore_ascii_case(listed))
+        })
+    })
+}
+
+/// The finding for `doc` when its body says nothing ([`says_nothing`]): the body is the whole
+/// file when there is no frontmatter, and a body that links a record says something, as an
+/// index page does.
+fn empty_body(doc: &Doc) -> Result<Option<EmptyBody>> {
+    let body = doc.body().trim();
+    if !says_nothing(body) || !wikilinks(body).is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(EmptyBody {
+        kind: EMPTY_BODY,
+        path: doc.rel.to_string_lossy().into_owned(),
+        body: snippet(body, 0)?,
+    }))
+}
+
 struct Links {
     linked: HashSet<usize>,
     gaps: Vec<Gap>,
@@ -404,7 +616,7 @@ pub fn run(tree: &Tree) -> Result<Findings> {
     let mut unquoted = Vec::new();
     for doc in &tree.docs {
         let path = doc.rel.to_string_lossy().into_owned();
-        if is_closeable(doc) {
+        if crate::open::is_listed(doc, None) {
             if let Some((why, overdue_days)) = describe_deadline(doc.front.deadline(), today) {
                 stale.push(Stale {
                     path: path.clone(),
@@ -444,6 +656,10 @@ pub fn run(tree: &Tree) -> Result<Findings> {
             })
         })
         .collect();
+    let mut empty_bodies = Vec::new();
+    for doc in &tree.docs {
+        empty_bodies.extend(empty_body(doc)?);
+    }
 
     Ok(Findings {
         files: tree.docs.len(),
@@ -461,8 +677,13 @@ pub fn run(tree: &Tree) -> Result<Findings> {
             .ingest_notes()
             .and_then(Result::err)
             .map(|error| format!("{error:#}")),
+        extract_invalid: crate::extract_toml::transcript_streams(&tree.root)
+            .and_then(|_| crate::extract_toml::meetings_zone(&tree.root))
+            .err()
+            .map(|error| format!("{error:#}")),
         schema_violations,
         frontmatter_invalid,
+        empty_bodies,
     })
 }
 
@@ -559,19 +780,41 @@ pub fn print(findings: &Findings, out: &mut dyn Write) -> std::io::Result<()> {
     }
 
     print_rules_findings(findings, out)?;
+    print_extract_finding(findings, out)?;
 
     if findings.clean() {
         writeln!(out, "{}", "no findings".green())?;
     } else if findings.structural_clean() {
+        let empty = match findings.empty_bodies.len() {
+            0 => String::new(),
+            count => format!(", {count} empty body warning(s)"),
+        };
         writeln!(
             out,
             "{}",
             format!(
-                "structure clean — {} stale item(s) need review",
+                "structure clean — {} stale item(s) need review{empty}",
                 findings.stale.len()
             )
             .green()
         )?;
+    }
+    Ok(())
+}
+
+fn print_extract_finding(findings: &Findings, out: &mut dyn Write) -> std::io::Result<()> {
+    if let Some(why) = &findings.extract_invalid {
+        writeln!(
+            out,
+            "{}",
+            format!(
+                "EXTRACT — invalid {}: {}",
+                crate::extract_toml::EXTRACT_FILE,
+                printable(why)
+            )
+            .bold()
+        )?;
+        writeln!(out)?;
     }
     Ok(())
 }
@@ -643,6 +886,27 @@ fn print_rules_findings(findings: &Findings, out: &mut dyn Write) -> std::io::Re
         }
         writeln!(out)?;
     }
+    if !findings.empty_bodies.is_empty() {
+        writeln!(
+            out,
+            "{}",
+            format!(
+                "EMPTY — records whose body is empty or a placeholder ({}); a warning, which \
+                 does not fail the sweep, and the server refuses a write that empties a body",
+                findings.empty_bodies.len()
+            )
+            .bold()
+        )?;
+        for empty in &findings.empty_bodies {
+            writeln!(
+                out,
+                "  {} — {}",
+                printable(&empty.path).yellow(),
+                printable(&empty.describe())
+            )?;
+        }
+        writeln!(out)?;
+    }
     Ok(())
 }
 
@@ -707,6 +971,22 @@ mod tests {
         assert!(!findings.clean());
     }
 
+    /// An empty body is a warning in the sweep: listed, and so not clean, but it does not fail
+    /// the structural gate. The server refuses a write that empties a body.
+    #[test]
+    fn empty_bodies_pass_the_structural_gate_but_are_not_clean() {
+        let findings = Findings {
+            files: 1,
+            empty_bodies: vec![EmptyBody {
+                kind: EMPTY_BODY,
+                path: "decisions/example.md".to_owned(),
+                body: "PLACEHOLDER".to_owned(),
+            }],
+            ..Findings::default()
+        };
+        assert!(findings.structural_clean());
+        assert!(!findings.clean());
+    }
     #[test]
     fn stale_items_do_not_mask_structural_findings() {
         let findings = Findings {

@@ -9,8 +9,8 @@ use serde_json::Value;
 
 use crate::record::Record;
 use crate::source::{
-    slice_cursor, slice_end, token_cursor, window_start, FetchRequest, Message, Op, ResolveRequest,
-    SliceCursor, TokenCursor, MAX_SLICE_DAYS, PROTOCOL_VERSION,
+    emit_stream_with_stop, slice_cursor, slice_end, token_cursor, window_start, FetchRequest,
+    Message, ResolveRequest, SliceCursor, TokenCursor, Warning, MAX_SLICE_DAYS, PROTOCOL_VERSION,
 };
 
 use super::super::content_net::{self, Hit};
@@ -35,7 +35,7 @@ fn shared_stream(drive: &str) -> String {
     format!("shared-drive:{drive}")
 }
 
-fn fetch_streams(config: &DriveConfig) -> Vec<String> {
+pub(super) fn fetch_streams(config: &DriveConfig) -> Vec<String> {
     let mut streams = Vec::new();
     if config.changes {
         streams.push(STREAM_CHANGES.to_owned());
@@ -60,9 +60,10 @@ pub(super) fn emit_fetch_hello(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch],
+        ops: super::OPS.to_vec(),
         verbatim: true,
         streams: fetch_streams(config),
+        unlisted: false,
     })
 }
 
@@ -73,9 +74,10 @@ pub(super) fn emit_resolve_hello(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch],
+        ops: super::OPS.to_vec(),
         verbatim: false,
         streams: Vec::new(),
+        unlisted: false,
     })
 }
 
@@ -84,8 +86,12 @@ pub(super) fn emit_resolve_hello(
 struct Collected {
     records: Vec<Record>,
     withheld_revisions: BTreeSet<(String, String)>,
-    warnings: Vec<String>,
+    warnings: Vec<Warning>,
     cursor: String,
+    /// Whether the read stopped before the window end: the changes feed at
+    /// `MAX_CHANGED_FILES`, a listing whose slice ends before the window does, or a Meet stream
+    /// that found no folder to read.
+    stopped: bool,
     /// The addresses holding a permission on each shared drive this stream asked about, or
     /// `None` when Drive refused to list them: each drive is asked once a stream.
     drive_members: BTreeMap<String, Option<Vec<String>>>,
@@ -114,12 +120,14 @@ impl Collected {
     /// Reads `file` into a record of `stream` and keeps it, with the warnings reading it raised,
     /// unless the content net (`config.net`) withholds it: then neither is kept, so the window
     /// holds nothing of the file, not even a warning naming it, and the drop is logged by its
-    /// pointer ([`content_net::withheld`]). Before anything is exported, a file is withheld when
-    /// its metadata (its name, its description or any other field the listing gives) names a key
-    /// or term, or an excluded address takes part in it ([`Collected::address_hit`]); after, when
-    /// its export, read up to Drive's own export limit though the record keeps
-    /// `max_export_bytes` of it, or its record names one. A file that is not a Google document,
-    /// or whose export Drive refuses, is stored as its metadata alone, which the net checks.
+    /// pointer ([`content_net::withheld`]). Before anything is exported or downloaded, a file is
+    /// withheld when its metadata (its name, its description or any other field the listing
+    /// gives) names a key or term, or an excluded address takes part in it
+    /// ([`Collected::address_hit`]); after, when its export, read up to Drive's own export limit
+    /// though the record keeps `max_export_bytes` of it, its downloaded text, or its record names
+    /// one. A file that is neither a Google document nor a text file of at most
+    /// `max_export_bytes`, or whose export or download Drive refuses, is stored as its metadata
+    /// alone, which the net checks.
     fn read<C: DriveApi + ?Sized>(
         &mut self,
         file: &Value,
@@ -311,27 +319,30 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
             .filter_map(|collected| collected.as_mut().ok()),
     );
     if let Some(collected) = user {
-        super::emit_stream(
-            STREAM_CHANGES,
-            collected.map(|c| (c.warnings, c.records, c.cursor)),
-            sink,
-        )?;
+        emit(STREAM_CHANGES, collected, sink)?;
     }
     if let Some(collected) = meet {
-        super::emit_stream(
-            STREAM_MEET,
-            collected.map(|c| (c.warnings, c.records, c.cursor)),
-            sink,
-        )?;
+        emit(STREAM_MEET, collected, sink)?;
     }
     for (feed, collected) in shared {
-        super::emit_stream(
-            &feed.stream,
-            collected.map(|c| (c.warnings, c.records, c.cursor)),
-            sink,
-        )?;
+        emit(&feed.stream, collected, sink)?;
     }
     Ok(())
+}
+
+/// Emits one stream, marked `stopped` when its read stopped before the window end.
+fn emit(
+    stream: &str,
+    collected: Result<Collected>,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+) -> Result<()> {
+    let stopped = collected.as_ref().is_ok_and(|read| read.stopped);
+    emit_stream_with_stop(
+        stream,
+        collected.map(|read| (read.warnings, read.records, read.cursor)),
+        stopped,
+        sink,
+    )
 }
 
 fn keep_in_window_then_newest_revisions<'a>(collections: impl Iterator<Item = &'a mut Collected>) {
@@ -434,16 +445,16 @@ fn collect_changes<C: DriveApi + ?Sized>(
     // step over everything older than it.
     let Some(stored_through) = stored_through else {
         bail!(
-            "Drive refused changes token {token}, and the cursor names no time through which Drive is stored; set the cursor to the RFC 3339 time to list from"
+            "Drive refused changes token {token}, and the cursor names no time through which Drive is stored; give the stream a time to list from with an [[ingest.rewind]] entry in ctx.toml, no later than the end of the window that set its cursor (ctx cursor show)"
         );
     };
     let mut collected = list_changes(request, config, api, covered, feed, stored_through, None)?;
     collected.warnings.insert(
         0,
-        format!(
+        Warning::new(format!(
             "Drive refused changes token {token}; listing from {} again under a new token",
             stored_through.to_rfc3339_opts(SecondsFormat::Secs, true)
-        ),
+        )),
     );
     Ok(collected)
 }
@@ -499,9 +510,9 @@ fn follow_changes<C: DriveApi + ?Sized>(
             read += 1;
         }
         if held > 0 {
-            collected.warnings.push(format!(
+            collected.warnings.push(Warning::new(format!(
                 "{held} Drive file(s) changed after the window ended; the cursor is held at their page for the next fetch"
-            ));
+            )));
             collected.cursor = resume_at(&page_token);
             return Ok(Some(collected));
         }
@@ -514,10 +525,11 @@ fn follow_changes<C: DriveApi + ?Sized>(
         }
         page_token = page.next_page_token;
         if read >= MAX_CHANGED_FILES {
-            collected.warnings.push(format!(
+            collected.warnings.push(Warning::new(format!(
                 "more than {MAX_CHANGED_FILES} Drive files changed since the last fetch; the next fetch reads on from where this one stopped"
-            ));
+            )));
             collected.cursor = resume_at(&page_token);
+            collected.stopped = true;
             return Ok(Some(collected));
         }
     }
@@ -554,12 +566,13 @@ fn list_changes<C: DriveApi + ?Sized>(
     };
     let mut collected = Collected::default();
     let files = if end < request.window_end {
-        collected.warnings.push(format!(
+        collected.warnings.push(Warning::new(format!(
             "Drive is stored through {}, more than {MAX_SLICE_DAYS} days before the window end; this fetch lists it through {} and the next lists on from there",
             start.to_rfc3339_opts(SecondsFormat::Secs, true),
             end.to_rfc3339_opts(SecondsFormat::Secs, true)
-        ));
+        )));
         collected.cursor = slice_cursor(None, end, &token);
+        collected.stopped = true;
         api.files(feed.corpus, &window_query(start, end))?
     } else {
         collected.cursor = token_cursor(&token, request.window_end);
@@ -582,9 +595,9 @@ fn list_changes<C: DriveApi + ?Sized>(
         collected.read(file, &feed.stream, request, api, config, bounds)?;
     }
     if after_window > 0 {
-        collected.warnings.push(format!(
+        collected.warnings.push(Warning::new(format!(
             "{after_window} Drive file(s) changed after the window ended; the cursor names the window end, carrying the changes token, and the next fetch lists from there"
-        ));
+        )));
         collected.cursor = slice_cursor(None, request.window_end, &token);
     }
     Ok(collected)
@@ -625,10 +638,18 @@ fn collect_meet<C: DriveApi + ?Sized>(
             .get(STREAM_MEET)
             .cloned()
             .unwrap_or_else(|| start.to_rfc3339_opts(SecondsFormat::Secs, true));
-        collected.warnings.push(format!(
-            "no Drive folder named {:?}; no Meet transcripts or notes were fetched, and the cursor is held for the next fetch",
-            config.meet_folder
-        ));
+        collected.stopped = true;
+        // The folder's name is a configured value, which can name what the deployment
+        // excludes, so only the job log carries it.
+        collected.warnings.push(
+            Warning::new(
+                "no Drive folder has the name meet_folder sets; no Meet transcripts or notes were fetched, and the cursor is held for the next fetch",
+            )
+            .with_detail(format!(
+                "no Drive folder named {:?}; no Meet transcripts or notes were fetched, and the cursor is held for the next fetch",
+                config.meet_folder
+            )),
+        );
         return Ok(collected);
     }
     for folder in &folders {
@@ -651,11 +672,12 @@ fn collect_meet<C: DriveApi + ?Sized>(
         }
     }
     if end < request.window_end {
-        collected.warnings.push(format!(
+        collected.stopped = true;
+        collected.warnings.push(Warning::new(format!(
             "the Meet folder is stored through {}, more than {MAX_SLICE_DAYS} days before the window end; this fetch lists it through {} and the next lists on from there",
             start.to_rfc3339_opts(SecondsFormat::Secs, true),
             collected.cursor
-        ));
+        )));
     }
     Ok(collected)
 }

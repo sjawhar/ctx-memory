@@ -485,7 +485,7 @@ pub fn check(
     let Some(people) = eligibility.person() else {
         bail!("ctx eligible --check needs exactly one github source with person_login");
     };
-    let selected = range.windows(context)?;
+    let selected = range.windows(context.data()?)?;
     if selected.is_empty() {
         return Ok(CheckReport::unknown(
             "no window at or after --from".to_owned(),

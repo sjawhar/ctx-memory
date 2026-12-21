@@ -20,16 +20,17 @@
 mod addresses;
 mod fetch;
 mod lists;
+mod relay;
 mod render;
 
-use anyhow::{Context as _, Result};
+use anyhow::{bail, Context as _, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::SourceConfig;
 
 use super::content_net::{ContentNet, NetLists};
-use super::{Message, Request, Source};
+use super::{Message, Op, Request, Source};
 use fetch::{
     emit_fetch_hello, emit_resolve_hello, fetch_with_api, resolve_with_api, GoogleGmailApi,
     Withheld,
@@ -37,7 +38,42 @@ use fetch::{
 use lists::ExcludedLists;
 pub(super) use lists::EXCLUDE_LIST_IDS_ENV;
 
+pub(crate) use relay::relay;
+pub use relay::Relay;
 pub use render::record_from_message;
+
+/// The single mailbox an address header names, or none when it names several or cannot be read.
+pub(crate) fn single_mailbox(header: &str) -> Option<String> {
+    let mut addresses = addresses::mailboxes(header).addresses.into_iter();
+    let address = addresses.next()?;
+    addresses.next().is_none().then_some(address)
+}
+
+/// The first value of a Gmail header ([`headers`]).
+pub(crate) fn header<'a>(raw: &'a Value, name: &str) -> Option<&'a str> {
+    headers(raw, name).next()
+}
+
+/// Every value of a Gmail header, in order, with its field name compared without regard to ASCII
+/// case.
+pub(crate) fn headers<'a: 'n, 'n>(
+    raw: &'a Value,
+    name: &'n str,
+) -> impl Iterator<Item = &'a str> + 'n {
+    raw.pointer("/payload/headers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(move |header| {
+            let key = header.get("name")?.as_str()?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| header.get("value").and_then(Value::as_str))
+                .flatten()
+        })
+}
+
+/// The operations this source's hello declares, for a fetch and a resolve alike.
+pub(super) const OPS: &[Op] = &[Op::Fetch, Op::Resolve];
 
 /// The mailbox is one stream; Gmail has no per-label cursors.
 const STREAM: &str = "me";
@@ -143,6 +179,15 @@ fn default_query() -> String {
 
 fn parse_config(value: &Value) -> Result<GmailConfig> {
     serde_json::from_value(value.clone()).context("parsing Gmail source configuration")
+}
+
+/// Checks that `stream` is the mailbox's one stream, whose cursor reads a bare RFC 3339 time as
+/// the time to list from (`collect` in `fetch.rs`, `TokenCursor::Time`).
+pub(super) fn check_rewind_stream(stream: &str) -> Result<()> {
+    if stream == STREAM {
+        return Ok(());
+    }
+    bail!("a gmail source reads one stream, {STREAM}, not {stream}")
 }
 
 /// The notification rule a Gmail source's configuration names, read as the source reads it

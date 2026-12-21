@@ -13,15 +13,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Result};
 use serde::Serialize;
 
+use crate::config::{DataDir, SourceConfig, StateDir};
 use crate::context::Context;
 use crate::eligibility::Eligibility;
 use crate::output::printable;
 use crate::pointer::Pointer;
 use crate::source;
 use crate::source::slack::Mentions;
-use crate::store::Store;
+use crate::store::{Keep, Store};
 use crate::tree::{Doc, Tree};
 
+pub(crate) use evidence::{long_enough, quote_holds};
 pub use lookup::Reach;
 use lookup::{resolve_with_live, Lookup, ResolutionMode};
 use provenance::verify_pointers;
@@ -39,6 +41,15 @@ pub struct Resolved {
     /// The older messages of the thread `--newest` leaves out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub omitted_messages: Option<NonZeroUsize>,
+    /// The stored messages of the thread the eligibility rule drops, when it keeps none of them.
+    /// Such a thread is answered from the store when its source cannot resolve live; a source
+    /// that can is asked live first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dropped_messages: Option<NonZeroUsize>,
+    /// Why that live read failed. The answer is still the stored thread's, so it is no error of
+    /// the answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_error: Option<String>,
     #[serde(skip)]
     pub source_error: bool,
     #[serde(skip)]
@@ -89,59 +100,112 @@ pub struct Verification {
     pub unchecked: Vec<Broken>,
     #[serde(skip)]
     pub source_errors: bool,
+    /// Every quote claim read, checked or not: the server's nightly audit reports it. Not part
+    /// of `cite verify --json`, whose answer stays as it was.
+    #[serde(skip)]
+    pub quotes: usize,
 }
 
-/// Resolves `pointers` from the local store, then through each owning source's `resolve`
-/// operation, each as far as `reach` goes.
+/// What resolution reads of a tree, copied: its configured sources, its data directory and
+/// this copy's state directory, which hold the record index. No record of the tree is among
+/// them, so a server takes them while it holds the tree and asks the sources, each for as long
+/// as its timeout allows, with the tree given back.
+pub struct Inputs {
+    sources: Vec<SourceConfig>,
+    data: DataDir,
+    state: StateDir,
+}
+
+impl Inputs {
+    /// What resolution reads of `context`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the data or the state directory cannot be resolved.
+    pub fn of(context: &Context) -> Result<Self> {
+        Ok(Self {
+            sources: context.config.sources.clone(),
+            data: context.data()?.clone(),
+            state: context.state()?.clone(),
+        })
+    }
+}
+
+/// Resolves `pointers` from the local store, loaded under `keep`, then through each owning
+/// source's `resolve` operation, each as far as `reach` goes, judging threads by `eligibility`.
+/// Before each pointer it asks `gave_up` whether its caller stopped waiting, and stops if so:
+/// each can wait on its source for as long as the source's timeout allows.
 ///
 /// # Errors
 ///
-/// Returns an error when the context has no state directory, a configured source cannot run, or
-/// the local store cannot be opened, updated, or read.
-pub fn resolve(context: &Context, pointers: &[String], reach: Reach) -> Result<Vec<Resolved>> {
-    let schemes = source::configured_schemes(&context.config.sources)?;
-    let store = Store::load(context.data()?, context.state()?)?;
-    let mentions = Mentions::new(&store, &context.config.sources)?;
-    let eligibility = Eligibility::configured(&context.config)?;
+/// Returns an error when a configured source cannot run, the local store cannot be opened,
+/// updated, or read, or `gave_up` says the caller stopped waiting.
+pub fn resolve(
+    inputs: &Inputs,
+    keep: &Keep<'_>,
+    eligibility: &Eligibility,
+    pointers: &[String],
+    reach: Reach,
+    gave_up: &dyn Fn() -> bool,
+) -> Result<Vec<Resolved>> {
+    let Inputs {
+        sources,
+        data,
+        state,
+    } = inputs;
+    let schemes = source::configured_schemes(sources)?;
+    let store = Store::load(data, state, keep)?;
+    let mentions = Mentions::new(&store, sources)?;
     let lookup = Lookup {
-        context,
+        sources,
+        state,
         store: &store,
         schemes: &schemes,
         mentions: &mentions,
-        eligibility: &eligibility,
+        eligibility,
     };
     pointers
         .iter()
-        .map(|input| match schemes.parse(input) {
-            Some(pointer) => {
-                let resolved = resolve_with_live(lookup, &pointer, reach, ResolutionMode::Resolve)?;
-                let source_error = resolved.source_error;
-                let missing = matches!(reach, Reach::One)
-                    && resolved.text.is_none()
-                    && resolved.records.is_empty()
-                    && source_error.is_none();
-                let source_failed = source_error.is_some();
-                Ok(Resolved {
-                    input: input.clone(),
-                    pointer: Some(pointer.to_string()),
-                    text: resolved.text,
-                    records: resolved.records,
-                    error: source_error.or_else(|| missing.then(|| "not found".to_owned())),
-                    omitted_messages: resolved.omitted_messages,
-                    source_error: source_failed,
-                    missing,
-                })
+        .map(|input| {
+            if gave_up() {
+                bail!("the caller stopped waiting for this answer");
             }
-            None => Ok(Resolved {
-                input: input.clone(),
-                pointer: None,
-                text: None,
-                records: Vec::new(),
-                error: Some("invalid or unregistered pointer".to_owned()),
-                source_error: false,
-                missing: false,
-                omitted_messages: None,
-            }),
+            Ok(match schemes.parse(input) {
+                Some(pointer) => {
+                    let resolved =
+                        resolve_with_live(lookup, &pointer, reach, ResolutionMode::Resolve)?;
+                    let source_error = resolved.source_error;
+                    let missing = matches!(reach, Reach::One)
+                        && resolved.text.is_none()
+                        && resolved.records.is_empty()
+                        && source_error.is_none();
+                    let source_failed = source_error.is_some();
+                    Resolved {
+                        input: input.clone(),
+                        pointer: Some(pointer.to_string()),
+                        text: resolved.text,
+                        records: resolved.records,
+                        error: source_error.or_else(|| missing.then(|| "not found".to_owned())),
+                        omitted_messages: resolved.omitted_messages,
+                        dropped_messages: resolved.dropped_messages,
+                        live_error: resolved.live_error,
+                        source_error: source_failed,
+                        missing,
+                    }
+                }
+                None => Resolved {
+                    input: input.clone(),
+                    pointer: None,
+                    text: None,
+                    records: Vec::new(),
+                    error: Some("invalid or unregistered pointer".to_owned()),
+                    source_error: false,
+                    missing: false,
+                    omitted_messages: None,
+                    dropped_messages: None,
+                    live_error: None,
+                },
+            })
         })
         .collect()
 }
@@ -165,6 +229,29 @@ pub fn verify(
     drafts: &[Doc],
     live: bool,
 ) -> Result<Verification> {
+    verify_documents(context, &named_documents(context, files, drafts)?, live)
+}
+
+/// The documents [`verify`] checks for `files`, each copied, so a check of them can run with the
+/// tree given back.
+///
+/// # Errors
+///
+/// Returns an error when a named file is no record of the tree.
+pub fn copied_documents(context: &Context, files: &[PathBuf], drafts: &[Doc]) -> Result<Vec<Doc>> {
+    Ok(named_documents(context, files, drafts)?
+        .into_iter()
+        .map(|document| Doc::from_text(document.rel.clone(), document.raw.clone()))
+        .collect())
+}
+
+/// The documents a check of `files` reads, in the order they are named, each once: a draft the
+/// caller sent for a file stands for it, and no file names every document of the tree.
+fn named_documents<'a>(
+    context: &'a Context,
+    files: &[PathBuf],
+    drafts: &'a [Doc],
+) -> Result<Vec<&'a Doc>> {
     let mut documents: Vec<&Doc> = Vec::new();
     if files.is_empty() {
         documents.extend(&context.tree.docs);
@@ -181,7 +268,7 @@ pub fn verify(
             documents.push(document);
         }
     }
-    verify_documents(context, &documents, live)
+    Ok(documents)
 }
 
 /// Verifies source resolution and quote containment in `documents`.
@@ -191,19 +278,62 @@ pub fn verify(
 /// Returns an error when the context has no state directory, a requested live source cannot
 /// run, or the local store cannot be opened, updated, or read.
 pub fn verify_documents(context: &Context, documents: &[&Doc], live: bool) -> Result<Verification> {
-    let schemes = source::configured_schemes(&context.config.sources)?;
-    let store = Store::load(context.data()?, context.state()?)?;
-    let mentions = Mentions::new(&store, &context.config.sources)?;
+    verify_documents_under(context, &Keep::of(context)?, documents, live)
+}
+
+/// [`verify_documents`] with the index loaded under `keep`, which decides what it holds whole,
+/// as a server write's checks load it under the citations of the tree already published.
+///
+/// # Errors
+///
+/// Returns an error when the context has no state directory, a requested live source cannot
+/// run, or the local store cannot be opened, updated, or read.
+pub fn verify_documents_under(
+    context: &Context,
+    keep: &Keep<'_>,
+    documents: &[&Doc],
+    live: bool,
+) -> Result<Verification> {
+    verify_with(&Inputs::of(context)?, keep, documents, live, &|| false)
+}
+
+/// [`verify_documents_under`] from what it reads of a tree. Before each document it asks
+/// `gave_up` whether its caller stopped waiting, and stops if so: with `live`, each can wait on
+/// its sources for as long as their timeouts allow.
+///
+/// # Errors
+///
+/// Returns an error when a requested live source cannot run, the local store cannot be opened,
+/// updated, or read, or `gave_up` says the caller stopped waiting.
+pub fn verify_with(
+    inputs: &Inputs,
+    keep: &Keep<'_>,
+    documents: &[&Doc],
+    live: bool,
+    gave_up: &dyn Fn() -> bool,
+) -> Result<Verification> {
+    let Inputs {
+        sources,
+        data,
+        state,
+    } = inputs;
+    let schemes = source::configured_schemes(sources)?;
+    let store = Store::load(data, state, keep)?;
+    let mentions = Mentions::new(&store, sources)?;
     let mut verification = Verification::default();
     let eligibility = Eligibility::off();
     let lookup = Lookup {
-        context,
+        sources,
+        state,
         store: &store,
         schemes: &schemes,
         mentions: &mentions,
         eligibility: &eligibility,
     };
     for document in documents {
+        if gave_up() {
+            bail!("the caller stopped waiting for this check");
+        }
         verify_document(lookup, document, live, &mut verification)?;
     }
     Ok(verification)
@@ -305,6 +435,18 @@ pub fn print_resolved(results: &[Resolved], out: &mut dyn Write) -> std::io::Res
             writeln!(out, "  error: {}", printable(error))?;
         } else if let Some(text) = result.text.as_deref() {
             writeln!(out, "{}", printable(text))?;
+        } else if let Some(dropped) = result.dropped_messages {
+            writeln!(
+                out,
+                "  (stored messages of this thread: {dropped}, all of which the eligibility rule drops)"
+            )?;
+            if let Some(live_error) = result.live_error.as_deref() {
+                writeln!(
+                    out,
+                    "  (asking the source live failed: {})",
+                    printable(live_error)
+                )?;
+            }
         } else {
             writeln!(out, "  not found")?;
         }

@@ -436,7 +436,7 @@ fn scoped_fixture_with_scheme(
     let data = ctx_memory::config::DataDir::new(root.join("data"));
     let state = ctx_memory::config::StateDir::new(root.join("state/server-write"));
     // Loading the store reads every window of the share into it.
-    ctx_memory::store::Store::load(&data, &state)?;
+    ctx_memory::store::Store::load(&data, &state, &ctx_memory::store::Keep::everything())?;
     git(&tree, &["push", "--quiet", "origin", "main"])?;
     Ok((tree, request))
 }
@@ -1074,5 +1074,43 @@ fn configured_github_scheme_context_uses_item_links_and_admission_rules() -> Res
             "context subjects differ: default/custom parity"
         );
     }
+    Ok(())
+}
+
+/// `thread --unit` through `/v1/command` carries the context source's answer for a caller
+/// `context_source.callers` names, and for any other caller `context: null` with
+/// `context_withheld`, so the answer reaches no caller `/v1/context` would refuse.
+#[test]
+fn a_thread_unit_carries_the_context_answer_only_for_a_named_caller() -> Result<()> {
+    let (tree, _, _) = tree_with_source(
+        "context-unit",
+        r#"printf '%s' '{"items":[{"ref":"OPS-7","title":"Cadence owner","status":"done"}]}'"#,
+        "",
+    )?;
+    let server = Server::start(&tree, &[])?;
+    let address = server.tailnet_address()?;
+    let unit = |caller: &str| -> Result<Value> {
+        let reply = server.post(
+            address,
+            "/v1/command",
+            &serde_json::json!({ "argv": ["--json", "thread", "--unit", "echo:C0EXAMPLE01/record"] }),
+            &[("Tailscale-User-Login", caller), ("X-Ctx-Protocol", "6")],
+        )?;
+        let printed: Value = serde_json::from_str(reply.text("stdout")?)
+            .with_context(|| format!("thread --unit printed no JSON: {}", reply.body))?;
+        printed.get("data").cloned().context("no data")
+    };
+    let named = unit(CYCLE)?;
+    let other = unit("ada@example.com")?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(
+        named.pointer("/context/items/0/ref"),
+        Some(&Value::from("OPS-7")),
+        "{named}"
+    );
+    assert_eq!(named.get("context_withheld"), Some(&Value::from(false)));
+    assert_eq!(other.get("context"), Some(&Value::Null), "{other}");
+    assert_eq!(other.get("context_withheld"), Some(&Value::from(true)));
     Ok(())
 }

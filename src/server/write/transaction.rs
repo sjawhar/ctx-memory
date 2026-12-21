@@ -12,15 +12,17 @@ use crate::context::Context;
 use crate::git::{Access, Author, Push, Repo};
 use crate::protocol::{names_a_record_state, sha256_hex, Committed, Finding, RecordChange, ABSENT};
 use crate::redact::one_line;
+use crate::store::{Keep, Store};
 use crate::sweep;
-use crate::tree::{record_path, Tree};
+use crate::tree::record_path;
 
-use super::super::{identity::Caller, unpoisoned, OrphanCache};
+use super::super::{identity::Caller, unpoisoned, Deadline, FindingsCache};
 use super::validation::{
-    check, credential_findings, in_the_way, ingest_notes_path, inside_the_tree, instruction_file,
-    is_rules_page, too_long, unloaded, OrphanBase,
+    check, credential_findings, in_the_way, ingest_notes_path, inside_the_tree, is_rules_page,
+    structure, too_long, unloaded, Base, Structure,
 };
-use super::{Applied, Change, Edit, Shared, Unheld};
+use super::{Applied, Change, Edit, Named, Shared, Unheld};
+use crate::tree::instruction_file;
 
 /// Why one write did not happen.
 ///
@@ -65,14 +67,14 @@ const PUSH_PAUSE: Duration = Duration::from_secs(2);
 /// The client gives up on a request after 120 seconds, and a write its caller gave up on runs
 /// on: a retry that landed after that would publish a record whose caller was told the request
 /// timed out. Each push, and the fetch after a failed one, may take up to
-/// `git::NETWORK_TIMEOUT` (25 s), and the lease check before each push reads Cloud Storage, so
-/// a retry is not bounded by its own count. Instead a push is made again only when the request
-/// has been in the server less than this, the identification of its caller and its waits for
-/// the index and the tree included, checked right before the push, after the pause and the
-/// lease check. A retry's push and its fetch then end within 30 + 25 + 25 = 80 seconds of the
-/// request reaching the server, inside the client's 120. A remote that fails fast, as the one
-/// that refused with `(failure)` did, is retried; a write that got there slowly is deferred to
-/// the client at once.
+/// `git::NETWORK_TIMEOUT` (25 s) and then a second while git is asked to stop, and the lease
+/// check before each push reads Cloud Storage, so a retry is not bounded by its own count.
+/// Instead a push is made again only when the request has been in the server less than this,
+/// the identification of its caller and its waits for the index and the tree included, checked
+/// right before the push, after the pause and the lease check. A retry's push and its fetch
+/// then end within 30 + 26 + 26 = 82 seconds of the request reaching the server, inside the
+/// client's 120. A remote that fails fast, as the one that refused with `(failure)` did, is
+/// retried; a write that got there slowly is deferred to the client at once.
 const RETRY_DEADLINE: Duration = Duration::from_secs(30);
 
 /// What one write may still spend on pushes made again: when its request reached the
@@ -95,13 +97,17 @@ impl From<anyhow::Error> for ApplyError {
 /// has moved, every later write and every follow pass fails on a clone that cannot
 /// fast-forward. So the body of the write runs inside [`attempt`], and anything it leaves
 /// behind is thrown away here before the caller is answered. `started` is when the request
-/// reached the server, which bounds the write's retries ([`RETRY_DEADLINE`]).
+/// reached the server, which bounds the write's retries ([`RETRY_DEADLINE`]). A write whose
+/// `deadline` passed while it waited for the tree is [`Applied::Expired`]: its caller has given
+/// up on it, so it does nothing.
 pub(super) fn apply(
     shared: &Shared,
     caller: &Caller,
+    by: &str,
     change: &Change,
     session: &str,
     started: Instant,
+    deadline: Option<Deadline>,
 ) -> Result<Applied, ApplyError> {
     // A write that carries a credential is refused before anything is written, so the
     // credential never reaches the clone's disk, let alone the graph repository. It is refused
@@ -115,7 +121,11 @@ pub(super) fn apply(
         return Ok(Applied::Refused(refused));
     }
     let mut tree = shared.tree()?;
+    if deadline.is_some_and(Deadline::passed) {
+        return Ok(Applied::Expired);
+    }
     protect_ingest_notes(&tree, &edits)?;
+    stamp_agrees(&tree, change)?;
     // The lease is checked once the tree is this write's, and before the clone is touched: a
     // check made before the wait for the tree could be stale by the time the write starts, and
     // a copy that may not write leaves the tree and the remote exactly as it found them.
@@ -136,7 +146,7 @@ pub(super) fn apply(
         let tainted = shared.tainted();
         shared.untaint();
         if discarded || tainted {
-            *tree = Context::open(&root)?;
+            tree.reload()?;
         }
     } else {
         // In a tree somebody works in, what the remote does not have is theirs. A failed write
@@ -155,10 +165,12 @@ pub(super) fn apply(
         // What a failed rollback left is gone with the rest, so the tree may be read again.
         if shared.tainted() {
             shared.untaint();
-            *tree = Context::open(&root)?;
+            tree.reload()?;
         }
     }
-    // Nothing has been written yet, so a failed pull needs no undoing.
+    // Nothing has been written yet, so a failed pull needs no undoing: a fetch stopped at its
+    // limit is asked to stop first and removes its locks, and the fast-forward after it is never
+    // stopped part way (`Repo::pull_ff_only`).
     repo.pull_ff_only()?;
     // Where the clone stands before this write touches it. Every way out of `attempt` that is
     // not a published commit comes back here, which removes exactly what this write added.
@@ -185,7 +197,7 @@ pub(super) fn apply(
         // published and may have been refused, and reading it back would serve it. The mark
         // keeps the follow loop and panic recovery from reading it back too.
         match repo.reset_to(&before) {
-            Ok(()) => *tree = Context::open(&root)?,
+            Ok(()) => tree.reload()?,
             Err(error) => {
                 shared.taint();
                 eprintln!(
@@ -195,7 +207,51 @@ pub(super) fn apply(
             }
         }
     }
-    outcome
+    // A stamped change's thread entry is written once its commit is published, still under the
+    // tree, and once this copy has checked again that it holds the lease. If the entry cannot be
+    // written, the commit stands: the caller is told, and the same change sent again finds its
+    // records written and writes the entry then.
+    let Some(stamped) = change.stamp() else {
+        return outcome;
+    };
+    let (committed, resent) = match outcome {
+        Ok(Applied::Committed(committed)) => (committed, false),
+        Ok(Applied::Resent(committed)) => (committed, true),
+        outcome => return outcome,
+    };
+    let unwritten = |why: &str| {
+        format!(
+            "the change was committed as {}, but its thread's ledger entry was not written: \
+             {why}",
+            committed.commit
+        )
+    };
+    if let Err(error) = shared.hold_lease() {
+        return Err(ApplyError::Unheld(anyhow!(unwritten(&format!(
+            "{error:#}"
+        )))));
+    }
+    match super::stamp::write_committed(&tree, stamped, &committed, resent, by) {
+        Ok(entry) => Ok(Applied::Stamped(committed, entry)),
+        Err(error) => Err(ApplyError::Server(anyhow!(unwritten(&format!(
+            "{error:#}"
+        ))))),
+    }
+}
+
+/// Checks a stamped change's thread against the store before anything is committed, as a stamp
+/// with no puts is checked: a thread the store holds no message of, or a window after its
+/// newest stored one, is the caller's mistake, and an entry of it would tell the marker that
+/// messages nobody read are covered.
+fn stamp_agrees(tree: &Context, change: &Change) -> Result<(), ApplyError> {
+    let Some(stamped) = change.stamp() else {
+        return Ok(());
+    };
+    match super::stamp::agrees(tree, &stamped.stamp.key, &stamped.covered_through) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(why)) => Err(ApplyError::Caller(anyhow!(why))),
+        Err(error) => Err(ApplyError::Server(error)),
+    }
 }
 
 fn protect_ingest_notes(context: &Context, edits: &[Edit<'_>]) -> Result<(), ApplyError> {
@@ -229,7 +285,8 @@ fn warn_ingest_notes(context: &Context) -> bool {
 
 /// The files `change` writes, each path made a record path, and the findings that refuse a
 /// path no file can have. A path this server never writes, a batch that names one path twice,
-/// a batch that names none and an expected hash that is no hash are the caller's error.
+/// a batch that names none, an expected hash that is no hash and a delete that expects
+/// [`ABSENT`] are the caller's error.
 fn edits(change: &Change) -> Result<(Vec<Edit<'_>>, Vec<Finding>), ApplyError> {
     let named = change.files();
     if named.is_empty() {
@@ -239,7 +296,12 @@ fn edits(change: &Change) -> Result<(Vec<Edit<'_>>, Vec<Finding>), ApplyError> {
     }
     let mut edits: Vec<Edit<'_>> = Vec::with_capacity(named.len());
     let mut refused = Vec::new();
-    for (named, content, expect) in named {
+    for Named {
+        path: named,
+        content,
+        expect,
+    } in named
+    {
         let path = record_path(named).map_err(ApplyError::Caller)?;
         // The rules page binds every cycle, so a write that rewrote it would steer every later
         // one. It changes only through a reviewed pull request on GitHub, which the follow loop
@@ -281,6 +343,15 @@ fn edits(change: &Change) -> Result<(Vec<Edit<'_>>, Vec<Finding>), ApplyError> {
                  `{ABSENT}` when there was none"
             )));
         }
+        // A delete removes a record, so the text its writer read is never `absent`: a change
+        // that names it would delete nothing, or be answered as written for a file that was
+        // never there.
+        if content.is_none() && expect == Some(ABSENT) {
+            return Err(ApplyError::Caller(anyhow!(
+                "the expect_sha256 of {path} is `{ABSENT}`, but a delete removes a record: name \
+                 the sha256 `ctx record show --json` gave for the record it removes"
+            )));
+        }
         edits.push(Edit {
             path,
             content: content.map(std::borrow::Cow::Borrowed),
@@ -294,19 +365,12 @@ fn edits(change: &Change) -> Result<(Vec<Edit<'_>>, Vec<Finding>), ApplyError> {
 /// The paths of `edits` whose record is no longer what its writer read, as `held` has it:
 /// a file whose [`sha256_hex`] is not the one expected, a file where
 /// [`ABSENT`] was expected, or no file where a hash was. A request each of whose files already
-/// holds the text it writes is not stale: it is the same write sent again after it landed, and
-/// has nothing left to change. A request that would change any file is checked against every
-/// expectation it names, so a batch that holds one record another writer already wrote is
-/// still refused whole.
+/// holds the text it writes, and of whose deletes no file is left, is not stale: it is the same
+/// write sent again after it landed ([`sent_again`]), and has nothing left to change. A request
+/// that would change any file is checked against every expectation it names, so a batch that
+/// holds one record another writer already wrote is still refused whole.
 fn stale_paths(edits: &[Edit<'_>], held: &[Option<Vec<u8>>]) -> Vec<String> {
-    if edits.iter().all(|edit| edit.expect.is_none()) {
-        return Vec::new();
-    }
-    let sent_again = edits
-        .iter()
-        .zip(held)
-        .all(|(edit, held)| held.as_deref() == edit.content.as_deref().map(str::as_bytes));
-    if sent_again {
+    if edits.iter().all(|edit| edit.expect.is_none()) || sent_again(edits, held) {
         return Vec::new();
     }
     edits
@@ -323,6 +387,15 @@ fn stale_paths(edits: &[Edit<'_>], held: &[Option<Vec<u8>>]) -> Vec<String> {
         .collect()
 }
 
+/// Whether every file of `edits` already is what the write leaves, as `held` has it: each put's
+/// file holds its text, and no file is left where a delete removes one.
+fn sent_again(edits: &[Edit<'_>], held: &[Option<Vec<u8>>]) -> bool {
+    edits
+        .iter()
+        .zip(held)
+        .all(|(edit, held)| held.as_deref() == edit.content.as_deref().map(str::as_bytes))
+}
+
 /// [`Applied::Stale`] for each record of `edits` whose writer named the text it read and that
 /// a commit between `before` and `upstream`, the remote's `main` as the last fetch found it,
 /// changed, or `None` when there is none. The writer never read what that commit wrote, so its
@@ -331,7 +404,6 @@ fn stale_paths(edits: &[Edit<'_>], held: &[Option<Vec<u8>>]) -> Vec<String> {
 fn stale_upstream(
     repo: &Repo,
     tree: &mut Context,
-    root: &Path,
     before: &str,
     upstream: &str,
     edits: &[Edit<'_>],
@@ -346,7 +418,7 @@ fn stale_upstream(
         return Ok(None);
     }
     repo.reset_to(upstream)?;
-    *tree = Context::open(root)?;
+    tree.reload()?;
     Ok(Some(Applied::Stale(changed)))
 }
 
@@ -454,7 +526,7 @@ fn attempt(
     // is written.
     let refused = refused_before_writing(repo, root, edits, &paths)?;
     if !refused.is_empty() {
-        *tree = Context::open(root)?;
+        tree.reload()?;
         return Ok(Applied::Refused(refused));
     }
     let held = read_held(&absolutes)?;
@@ -464,53 +536,64 @@ fn attempt(
     // than this one is stale. The tree served is read again, so the writer reads it anew.
     let stale = stale_paths(edits, &held);
     if !stale.is_empty() {
-        *tree = Context::open(root)?;
+        tree.reload()?;
         return Ok(Applied::Stale(stale));
     }
     let report_base_error = |error: &anyhow::Error| {
         eprintln!(
-            "orphan base could not load: {}",
+            "write check base could not load: {}",
             one_line(&shared.hide_paths(&format!("{error:#}")))
         );
     };
-    let orphaned_before = if matches!(change, Change::Put(_)) {
-        cached_orphans(&shared.orphan_cache, root, before, &report_base_error)?
-    } else {
-        None
-    };
+    let base = cached_structure(&shared.findings_cache, root, before, &report_base_error)?;
     // A refused repair restores an unreadable base; keep the last readable served snapshot.
-    let base_unreadable = matches!(change, Change::Put(_)) && orphaned_before.is_none();
+    let base_unreadable = base.is_none();
     let added = added_paths(edits, &absolutes);
+    // A change sent again after it landed finds each file as it leaves it: a guarded delete
+    // whose file is already gone has nothing left to remove. An unguarded delete of no file is
+    // still refused by `apply_to_disk`, as it was.
+    let landed = sent_again(edits, &held);
     for (edit, absolute) in edits.iter().zip(&absolutes) {
+        if landed && edit.content.is_none() && edit.expect.is_some() {
+            continue;
+        }
         apply_to_disk(absolute, edit)?;
     }
-    let mut candidate = Context::open(root)?;
+    let mut candidate = tree.reopen()?;
     let warned_ingest_notes = warn_ingest_notes(&candidate);
     protect_ingest_notes(&candidate, edits)?;
 
-    let baseline = matches!(change, Change::Put(_)).then(|| {
-        orphaned_before
-            .as_deref()
-            .map_or(OrphanBase::Unreadable, OrphanBase::Known)
-    });
-    let checked = check(&candidate, edits, baseline, &added)?;
+    let checked = check(
+        &candidate,
+        edits,
+        base_of(base.as_deref()),
+        &added,
+        &Keep::citing(&candidate, tree)?,
+    )?;
     if !checked.findings.is_empty() {
         repo.reset_to(before)?;
         if !base_unreadable {
-            *tree = Context::open(root)?;
+            tree.reload()?;
         }
         return Ok(Applied::Refused(checked.findings));
     }
-    let mut candidate_orphans = checked.orphans;
+    let mut candidate_structure = checked.structure;
     // A put that leaves each file as `main` has it — the retry of a write whose answer was
     // lost, or was "unknown" — has nothing to commit: its records are already published, in
     // the commit the clone is on.
     if repo.uncommitted()?.is_empty() {
-        *tree = candidate;
-        return Ok(Applied::Committed(Committed {
+        tree.replace(candidate);
+        let committed = Committed {
             commit: before.to_owned(),
-            changes: record_content_changes(edits, ""),
-        }));
+            changes: sent_again_changes(edits, &held),
+        };
+        // In a change that commits nothing, a record reads `changed` only when this very
+        // write, sent before, already wrote it: the change is a resend.
+        return Ok(if committed.changes.iter().any(|change| change.changed) {
+            Applied::Resent(committed)
+        } else {
+            Applied::Committed(committed)
+        });
     }
 
     let author = Author {
@@ -529,12 +612,12 @@ fn attempt(
         // The remote's `main` the rebase replays this write onto, named while `HEAD` is still
         // on the branch: a rebase that stops part-way leaves it detached.
         let upstream = repo.remote_branch()?;
-        let guard = |tree: &mut Context| stale_upstream(repo, tree, root, before, &upstream, edits);
+        let guard = |tree: &mut Context| stale_upstream(repo, tree, before, &upstream, edits);
         if let Err(error) = repo.pull_rebase(&author) {
             if !repo.rebase_in_progress() {
-                // No rebase started: the pull never reached the remote, or failed before it
-                // replayed anything. That is the server's trouble, not a race the caller lost,
-                // and `apply` puts the clone back.
+                // No rebase started: the fetch never reached the remote, or the rebase failed
+                // before it replayed anything. That is the server's trouble, not a race the
+                // caller lost, and `apply` puts the clone back.
                 return Err(ApplyError::Server(
                     error.context("rebasing the write onto the newer main"),
                 ));
@@ -544,55 +627,63 @@ fn attempt(
             if let Some(stale) = guard(tree)? {
                 return Ok(stale);
             }
-            // A record a person edited on GitHub and this write touch the same lines. git
-            // stopped part-way through the rebase and is waiting for a person, which no
-            // caller of this server can be: the clone goes back to where this write found
-            // it, and the caller is told it lost the race rather than that the server broke.
+            // git stopped part-way through the rebase. When it names files it could not join,
+            // a record a person edited on GitHub and this write touch the same lines, and git
+            // is waiting for a person, which no caller of this server can be: the clone goes
+            // back to where this write found it, and the caller is told it lost the race. A
+            // rebase that stopped with no such file stopped for another reason, such as a
+            // repository git cannot write to, which is the server's trouble. No time limit stops
+            // a rebase part-way (`Repo::pull_rebase`), so neither is ever a slow disk's.
+            let unmerged = repo.unmerged().map_err(ApplyError::Server)?;
+            if unmerged.is_empty() {
+                return Err(ApplyError::Server(error.context(
+                    "rebasing the write onto the newer main stopped with no conflicting file",
+                )));
+            }
             let why = format!(
                 "the write was rebased onto a newer main and conflicted ({why}): {error:#}"
             );
             repo.reset_to(before)?;
-            *tree = Context::open(root)?;
+            tree.reload()?;
             return Ok(Applied::Conflict(why));
         }
         if let Some(stale) = guard(tree)? {
             return Ok(stale);
         }
         let rebased = repo.head()?;
-        let on_upstream = if matches!(change, Change::Put(_)) {
-            let base = repo.run(&["rev-parse", &upstream])?;
-            cached_orphans_at(
-                &shared.orphan_cache,
-                repo,
-                root,
-                &base,
-                &rebased,
-                &report_base_error,
-            )?
-        } else {
-            None
-        };
-        candidate = Context::open(root)?;
+        // The base is the tree the rebase put this write on, so a finding the newer main
+        // brought is not this write's.
+        let base = repo.run(&["rev-parse", &upstream])?;
+        let on_upstream = cached_structure_at(
+            &shared.findings_cache,
+            repo,
+            root,
+            &base,
+            &rebased,
+            &report_base_error,
+        )?;
+        candidate = tree.reopen()?;
         if !warned_ingest_notes {
             warn_ingest_notes(&candidate);
         }
         protect_ingest_notes(&candidate, edits)?;
-        let baseline = matches!(change, Change::Put(_)).then(|| {
-            on_upstream
-                .as_deref()
-                .map_or(OrphanBase::Unreadable, OrphanBase::Known)
-        });
-        let checked = check(&candidate, edits, baseline, &added)?;
+        let checked = check(
+            &candidate,
+            edits,
+            base_of(on_upstream.as_deref()),
+            &added,
+            &Keep::citing(&candidate, tree)?,
+        )?;
         if !checked.findings.is_empty() {
             // The rebase put this write on a tree it no longer fits. Leave `main` as the
             // remote has it and tell the caller what broke.
             repo.reset_to(before)?;
             if !base_unreadable {
-                *tree = Context::open(root)?;
+                tree.reload()?;
             }
             return Ok(Applied::Refused(checked.findings));
         }
-        candidate_orphans = checked.orphans;
+        candidate_structure = checked.structure;
         commit = repo.head()?;
         diff = record_diff(repo, "refs/remotes/origin/main")?;
         if let Some(why) = publish(shared, repo, retries)? {
@@ -600,23 +691,42 @@ fn attempt(
                 return Ok(stale);
             }
             repo.reset_to(before)?;
-            *tree = Context::open(root)?;
+            tree.reload()?;
             return Ok(Applied::Conflict(why));
         }
     }
     // The candidate is the published commit's tree, including ctx.toml: the write changed only
-    // the files it names, and the clone held nothing else the remote lacks. Its orphan set matches
+    // the files it names, and the clone held nothing else the remote lacks. Its findings match
     // a disk load while the ignore rules outside that commit remain unchanged.
-    remember_orphans(&shared.orphan_cache, &commit, candidate_orphans);
-    *tree = candidate;
+    remember_structure(&shared.findings_cache, &commit, candidate_structure);
+    tree.replace(candidate);
+    hold_cited_whole(shared, tree);
     Ok(Applied::Committed(Committed {
         commit,
         changes: record_content_changes(edits, &diff),
     }))
 }
 
-fn orphan_set(tree: &Tree) -> Result<HashSet<String>> {
-    Ok(sweep::orphans(tree)?.into_iter().collect())
+/// Holds whole in this copy's index every message the tree now published cites, as the
+/// write's records can cite a message the index notes; done while the write still holds the
+/// tree, so the next request finds the citations held. The write is published either way, so
+/// a failure is said on standard error and the next command's load tries again.
+fn hold_cited_whole(shared: &Shared, tree: &Context) {
+    let held = (|| -> Result<()> {
+        Store::load(tree.data()?, tree.state()?, &Keep::of(tree)?).map(drop)
+    })();
+    if let Err(error) = held {
+        eprintln!(
+            "holding the published citations whole: {}",
+            one_line(&shared.hide_paths(&format!("{error:#}")))
+        );
+    }
+}
+
+/// The base [`check`] compares a write with: the structural findings of the tree it starts
+/// from, or [`Base::Unreadable`] when that tree did not load.
+fn base_of(structure: Option<&Structure>) -> Base<'_> {
+    structure.map_or(Base::Unreadable, Base::Known)
 }
 
 #[cfg(test)]
@@ -624,16 +734,19 @@ thread_local! {
     static BASE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn cached_orphans(
-    cache: &OrphanCache,
+/// The structural findings of the tree at `commit`, which the clone at `root` holds: from the
+/// cache when it holds that commit's, and otherwise loaded from disk and cached. `None`, after
+/// `report_error`, when the tree does not load.
+fn cached_structure(
+    cache: &FindingsCache,
     root: &Path,
     commit: &str,
     report_error: &impl Fn(&anyhow::Error),
-) -> Result<Option<Arc<HashSet<String>>>> {
+) -> Result<Option<Arc<Structure>>> {
     let mut cached = unpoisoned(cache);
-    if let Some((key, orphans)) = cached.as_ref() {
+    if let Some((key, found)) = cached.as_ref() {
         if key == commit {
-            return Ok(Some(Arc::clone(orphans)));
+            return Ok(Some(Arc::clone(found)));
         }
     }
     let context = match Context::open(root) {
@@ -643,15 +756,16 @@ fn cached_orphans(
             return Ok(None);
         }
     };
-    let orphans = Arc::new(orphan_set(&context.tree)?);
+    let found = Arc::new(structure(&sweep::run(&context.tree)?));
     #[cfg(test)]
     BASE_LOADS.with(|loads| loads.set(loads.get() + 1));
-    *cached = Some((commit.to_owned(), Arc::clone(&orphans)));
-    Ok(Some(orphans))
+    *cached = Some((commit.to_owned(), Arc::clone(&found)));
+    Ok(Some(found))
 }
 
-fn remember_orphans(cache: &OrphanCache, commit: &str, orphans: Vec<String>) {
-    *unpoisoned(cache) = Some((commit.to_owned(), Arc::new(orphans.into_iter().collect())));
+/// Keeps `found`, the structural findings of the tree at `commit`, as the next write's base.
+fn remember_structure(cache: &FindingsCache, commit: &str, found: Structure) {
+    *unpoisoned(cache) = Some((commit.to_owned(), Arc::new(found)));
 }
 
 fn added_paths(edits: &[Edit<'_>], absolutes: &[PathBuf]) -> Vec<String> {
@@ -665,22 +779,24 @@ fn added_paths(edits: &[Edit<'_>], absolutes: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-fn cached_orphans_at(
-    cache: &OrphanCache,
+/// [`cached_structure`] for `base`, a commit the clone is not on: the clone goes to it to load
+/// it when the cache does not hold it, and back to `back_to` after.
+fn cached_structure_at(
+    cache: &FindingsCache,
     repo: &Repo,
     root: &Path,
     base: &str,
     back_to: &str,
     report_error: &impl Fn(&anyhow::Error),
-) -> Result<Option<Arc<HashSet<String>>>, ApplyError> {
-    if let Some(orphans) = unpoisoned(cache)
+) -> Result<Option<Arc<Structure>>, ApplyError> {
+    if let Some(found) = unpoisoned(cache)
         .as_ref()
-        .and_then(|(key, orphans)| (key == base).then(|| Arc::clone(orphans)))
+        .and_then(|(key, found)| (key == base).then(|| Arc::clone(found)))
     {
-        return Ok(Some(orphans));
+        return Ok(Some(found));
     }
     repo.reset_to(base)?;
-    let result = cached_orphans(cache, root, base, report_error);
+    let result = cached_structure(cache, root, base, report_error);
     repo.reset_to(back_to)?;
     Ok(result?)
 }
@@ -719,14 +835,43 @@ fn record_content_changes(edits: &[Edit<'_>], diff: &str) -> Vec<RecordChange> {
         .collect()
 }
 
+/// The change evidence of a write that committed nothing because each file already is what it
+/// leaves. A record whose writer read a text other than the one it now holds was changed by
+/// this very write, sent before and answered too late: it reads `changed`, marked
+/// `sent-again`, as the first answer would have, since the runner counts the records a session
+/// changed from this evidence. A record that already held the text its writer read and writes
+/// was not changed, and says so.
+fn sent_again_changes(edits: &[Edit<'_>], held: &[Option<Vec<u8>>]) -> Vec<RecordChange> {
+    let mut changes = record_content_changes(edits, "");
+    for ((change, edit), held) in changes.iter_mut().zip(edits).zip(held) {
+        let read_another = edit.expect.is_some_and(|expect| {
+            held.as_deref()
+                .map_or_else(|| ABSENT.to_owned(), sha256_hex)
+                != expect
+        });
+        if read_another {
+            change.changed = true;
+            change.kept.push(SENT_AGAIN.to_owned());
+        }
+    }
+    changes
+}
+
+/// What a record's change evidence names in `kept` when a resend found it already written.
+const SENT_AGAIN: &str = "sent-again";
+
 /// The message of the commit that publishes a write. Its subject names the one record it
 /// changes, or how many records a batch puts, which the body lists; the session is the last
-/// paragraph, a trailer.
+/// paragraph, a trailer, and a stamped change's thread and extractor are trailers after it.
 fn commit_message(change: &Change, paths: &[String], session: &str) -> String {
+    let trailers = change
+        .stamp()
+        .map(|stamped| super::stamp::trailers(&stamped.stamp))
+        .unwrap_or_default();
     match paths {
-        [path] => format!("{} {path}\n\nSession: {session}", change.verb()),
+        [path] => format!("{} {path}\n\nSession: {session}{trailers}", change.verb()),
         _ => format!(
-            "{} {} records\n\n{}\n\nSession: {session}",
+            "{} {} records\n\n{}\n\nSession: {session}{trailers}",
             change.verb(),
             paths.len(),
             paths.join("\n")
@@ -812,180 +957,4 @@ fn apply_to_disk(absolute: &Path, edit: &Edit<'_>) -> Result<(), ApplyError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
-
-    use anyhow::{Context as _, Result};
-
-    use super::cached_orphans;
-
-    #[test]
-    fn orphan_cache_reuses_only_the_matching_commit() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("ctx-orphan-cache-{}", std::process::id()));
-        std::fs::create_dir(&root)?;
-        std::fs::write(root.join("ctx.toml"), "version = 1\nid = \"cache-test\"\n")?;
-        std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
-        std::fs::write(root.join("orphan.md"), "# Orphan\n")?;
-        let cache = Mutex::new(None);
-        let ignore_error = |_: &anyhow::Error| {};
-        let initial =
-            cached_orphans(&cache, &root, "first", &ignore_error)?.context("initial base")?;
-        std::fs::remove_dir_all(&root)?;
-        let same = cached_orphans(&cache, &root, "first", &ignore_error)?.context("cached base")?;
-        let changed = cached_orphans(&cache, &root, "second", &ignore_error)?;
-
-        assert!(initial.contains("orphan.md"));
-        assert!(std::sync::Arc::ptr_eq(&initial, &same));
-        assert!(
-            changed.is_none(),
-            "a different commit must reload from disk"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn two_consecutive_puts_load_the_base_only_once() -> Result<()> {
-        const CHILD: &str = "CTX_CACHE_TEST_CHILD";
-        if let Some(root) = std::env::var_os(CHILD) {
-            return two_puts_in(std::path::Path::new(&root));
-        }
-        let root = std::env::temp_dir().join(format!("ctx-cache-puts-{}", std::process::id()));
-        std::fs::create_dir(&root)?;
-        let output = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "server::write::transaction::tests::two_consecutive_puts_load_the_base_only_once",
-                "--nocapture",
-            ])
-            .env(CHILD, &root)
-            .env("CTX_STATE_DIR", root.join("state"))
-            .env("CTX_DATA_DIR", root.join("data"))
-            .env_remove("CTX_LEASE_BUCKET")
-            .env_remove("K_SERVICE")
-            .output()?;
-        std::fs::remove_dir_all(&root)?;
-        anyhow::ensure!(
-            output.status.success(),
-            "child failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
-    }
-
-    fn two_puts_in(root: &std::path::Path) -> Result<()> {
-        use super::{apply, Applied, Change, Shared, BASE_LOADS};
-        use crate::protocol::RecordFile;
-        use crate::server::identity::{Caller, Via};
-
-        let git = |directory: &std::path::Path, args: &[&str]| -> Result<()> {
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(directory)
-                .args(args)
-                .output()?;
-            anyhow::ensure!(
-                output.status.success(),
-                "git failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            Ok(())
-        };
-        git(
-            root,
-            &["init", "--bare", "--initial-branch=main", "remote.git"],
-        )?;
-        git(root, &["clone", "--quiet", "remote.git", "tree"])?;
-        let tree = root.join("tree");
-        std::fs::write(tree.join("ctx.toml"), "version = 1\nid = \"cache-test\"\n")?;
-        std::fs::write(
-            tree.join("rules.md"),
-            "---\ntype: rules\n---\n# Rules\n\n[[index]]\n",
-        )?;
-        std::fs::write(
-            tree.join("index.md"),
-            "---\ntype: index\n---\n# Index\n\n[[first]]\n[[second]]\n",
-        )?;
-        git(&tree, &["add", "."])?;
-        git(
-            &tree,
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.com",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--quiet",
-                "-m",
-                "seed",
-            ],
-        )?;
-        git(&tree, &["push", "--quiet", "-u", "origin", "main"])?;
-        let shared = Shared::new(crate::context::Context::open(&tree)?)?;
-        let caller = Caller {
-            name: "Ada".to_owned(),
-            email: "ada@example.com".to_owned(),
-            via: Via::Local,
-        };
-        BASE_LOADS.with(|loads| loads.set(0));
-        for path in ["first.md", "second.md"] {
-            let change = Change::Put(vec![RecordFile {
-                path: path.to_owned(),
-                content: "---\ntype: index\n---\n# Record\n".to_owned(),
-                expect_sha256: None,
-            }]);
-            let result = apply(
-                &shared,
-                &caller,
-                &change,
-                "cache-test",
-                std::time::Instant::now(),
-            );
-            anyhow::ensure!(
-                matches!(result, Ok(Applied::Committed(_))),
-                "put did not commit"
-            );
-        }
-        let loads = BASE_LOADS.with(std::cell::Cell::get);
-        assert_eq!(loads, 1, "two consecutive puts must load their base once");
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires a production-size tree named by CTX_TIMING_TREE"]
-    fn orphan_cache_warm_and_cold_load_time() -> Result<()> {
-        let root = std::env::var_os("CTX_TIMING_TREE")
-            .context("CTX_TIMING_TREE must name the tree to measure")?;
-        let root = std::path::Path::new(&root);
-        let records = crate::context::Context::open(root)?.tree.docs.len();
-        assert!(records > 0, "the timing tree loaded no records");
-        let cache = Mutex::new(None);
-        let ignore_error = |_: &anyhow::Error| {};
-        let mut cold = Vec::new();
-        let mut warm = Vec::new();
-        for iteration in 0..5 {
-            let commit = format!("commit-{iteration}");
-            let start = std::time::Instant::now();
-            let loaded =
-                cached_orphans(&cache, root, &commit, &ignore_error)?.context("cold base")?;
-            cold.push(start.elapsed());
-            let start = std::time::Instant::now();
-            let reused =
-                cached_orphans(&cache, root, &commit, &ignore_error)?.context("warm base")?;
-            warm.push(start.elapsed());
-            assert!(std::sync::Arc::ptr_eq(&loaded, &reused));
-        }
-        cold.sort_unstable();
-        warm.sort_unstable();
-        let cold = cold.get(2).context("cold timing median")?;
-        let warm = warm.get(2).context("warm timing median")?;
-        println!(
-            "{records} records; cold base median {:.6} ms; warm base median {:.6} ms",
-            cold.as_secs_f64() * 1000.0,
-            warm.as_secs_f64() * 1000.0
-        );
-        Ok(())
-    }
-}
+mod tests;

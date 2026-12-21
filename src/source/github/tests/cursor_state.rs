@@ -1,6 +1,8 @@
 //! GitHub cursor and persisted-state tests.
 
+use super::super::cursor_state::{Skip, State};
 use super::fixtures::*;
+
 #[test]
 fn a_stream_the_budget_stopped_is_read_in_full_by_the_next_run_whatever_graphql_says() -> Result<()>
 {
@@ -559,8 +561,9 @@ fn the_pre_pass_asks_fifty_repositories_a_query() -> Result<()> {
 }
 
 /// Runs a settled pair of quiet repositories once more, after `break_answer` spoils the
-/// GraphQL API's answer, and returns the REST requests that run sent and its warnings.
-fn a_spoiled_pre_pass(break_answer: impl Fn(&FakeGithub)) -> Result<(Vec<String>, String)> {
+/// GraphQL API's answer, and returns the REST requests that run sent, its warnings' own words,
+/// and its warnings whole, as the job log carries them.
+fn a_spoiled_pre_pass(break_answer: impl Fn(&FakeGithub)) -> Result<(Vec<String>, String, String)> {
     let one = repo("example-org", "one");
     let two = repo("example-org", "two");
     let fake = FakeGithub {
@@ -585,19 +588,27 @@ fn a_spoiled_pre_pass(break_answer: impl Fn(&FakeGithub)) -> Result<(Vec<String>
         &next_request(&first_request, &first)?,
         &config(vec![1], 600, 2000),
     )?;
-    let warnings = second
-        .warnings
-        .iter()
-        .map(|warning| warning.message.clone())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let said = |whole: bool| {
+        second
+            .warnings
+            .iter()
+            .map(|warning| {
+                if whole {
+                    warning.whole().to_owned()
+                } else {
+                    warning.message.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let read = fake.get_log.borrow().clone();
-    Ok((read, warnings))
+    Ok((read, said(false), said(true)))
 }
 
 #[test]
 fn a_graphql_answer_with_errors_reads_its_whole_batch_through_rest() -> Result<()> {
-    let (read, warnings) = a_spoiled_pre_pass(|fake| {
+    let (read, warnings, whole) = a_spoiled_pre_pass(|fake| {
         *fake.graphql_errors.borrow_mut() = Some(json!([
             {"type": "NOT_FOUND", "path": ["r1"], "message": "Could not resolve to a Repository"}
         ]));
@@ -609,13 +620,16 @@ fn a_graphql_answer_with_errors_reads_its_whole_batch_through_rest() -> Result<(
         assert!(read.contains(&url), "{name} is read: {read:?}");
     }
     assert!(warnings.contains("GraphQL"), "{warnings}");
+    // GitHub's own errors reach only the job log.
+    assert!(!warnings.contains("Could not resolve"), "{warnings}");
+    assert!(whole.contains("Could not resolve"), "{whole}");
     Ok(())
 }
 
 #[test]
 fn a_graphql_answer_that_leaves_a_repository_out_reads_its_whole_batch_through_rest() -> Result<()>
 {
-    let (read, warnings) = a_spoiled_pre_pass(|fake| {
+    let (read, warnings, whole) = a_spoiled_pre_pass(|fake| {
         fake.activity.borrow_mut().remove("example-org/two");
     })?;
 
@@ -624,7 +638,8 @@ fn a_graphql_answer_that_leaves_a_repository_out_reads_its_whole_batch_through_r
         let url = issues_url(&base, &repo("example-org", name), WINDOW_END);
         assert!(read.contains(&url), "{name} is read: {read:?}");
     }
-    assert!(warnings.contains("example-org/two"), "{warnings}");
+    assert!(!warnings.contains("example-org/two"), "{warnings}");
+    assert!(whole.contains("example-org/two"), "{whole}");
     Ok(())
 }
 
@@ -687,6 +702,8 @@ fn a_review_held_past_the_window_is_stored_by_the_next_run_whatever_graphql_says
         cursor_of(&first, &stream_id(&subject))?.as_deref(),
         Some(WINDOW_END)
     );
+    // A review held past the window end is no stop: the stream read to the window's end.
+    assert!(!stopped_of(&first, &stream_id(&subject))?);
 
     let second = run(
         &fake,
@@ -770,13 +787,19 @@ fn a_state_file_this_build_cannot_read_costs_a_rest_read_of_every_repository() -
         "{:?}",
         fake.get_log.borrow()
     );
+    let warning = outcome
+        .warnings
+        .iter()
+        .find(|warning| warning.message.contains(STATE_FILE))
+        .with_context(|| format!("no warning names {STATE_FILE}: {:?}", outcome.warnings))?;
+    // The decoder's words, which can quote the file's repositories, only the job log carries.
+    assert!(!warning.message.contains("line 1"), "{warning:?}");
     assert!(
-        outcome
-            .warnings
-            .iter()
-            .any(|warning| warning.message.contains(STATE_FILE)),
-        "{:?}",
-        outcome.warnings
+        warning
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("line 1")),
+        "{warning:?}"
     );
     assert_eq!(cursor_of(&outcome, &stream)?.as_deref(), Some(LATER_END));
     // The run rewrote it in the form this build reads.
@@ -795,9 +818,11 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
         Position {
             resume: at(CURSOR)?,
             after: None,
+            past: 0,
             stored: at(CURSOR)?,
             head: None,
             reading: None,
+            rewound: false,
         }
     );
     // `<resume>@<stored>`, which a stopped stream wrote: the feed resumes at that time, a
@@ -807,9 +832,11 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
         Position {
             resume: at("2026-10-25T09:59:59Z")?,
             after: None,
+            past: 0,
             stored: at(CURSOR)?,
             head: None,
             reading: None,
+            rewound: false,
         }
     );
     let stopped = "feed=2026-10-25T10:00:00Z,issue=7,head=abc1234@2026-10-01T00:00:00Z";
@@ -819,9 +846,11 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
         Position {
             resume: at("2026-10-25T10:00:00Z")?,
             after: Some(7),
+            past: 0,
             stored: at(CURSOR)?,
             head: Some("abc1234".to_owned()),
             reading: None,
+            rewound: false,
         }
     );
     assert_eq!(position.cursor(), stopped);
@@ -829,6 +858,11 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
     assert!(!position.open((at("2026-10-25T10:00:00Z")?, 7)));
     assert!(position.open((at("2026-10-25T10:00:00Z")?, 8)));
     assert!(position.open((at("2026-10-25T10:00:01Z")?, 1)));
+    // A run that passed issues a pattern names, after the one it names, counts them.
+    let passed = "feed=2026-10-25T10:00:00Z,issue=7,past=2@2026-10-01T00:00:00Z";
+    let position = read(passed)?;
+    assert_eq!((position.after, position.past), (Some(7), 2));
+    assert_eq!(position.cursor(), passed);
     // A run that stopped in a commit listing names the commit and the pages it read.
     let reading = "feed=2026-10-25T10:00:00Z,reading=def5678:12@2026-10-01T00:00:00Z";
     let position = read(reading)?;
@@ -853,6 +887,16 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
         })
     );
     assert_eq!(position.cursor(), comparing);
+    // A rewound stream names the head it held, which it compares from once its history since
+    // the stored time is read.
+    let rewound = "feed=2026-10-24T00:00:00Z,head=abc1234,rewound@2026-10-24T00:00:00Z";
+    let position = read(rewound)?;
+    assert!(position.rewound);
+    assert_eq!(position.head.as_deref(), Some("abc1234"));
+    assert_eq!(position.cursor(), rewound);
+    let still_reading =
+        "feed=2026-10-27T00:00:00Z,head=abc1234,rewound,reading=def5678:2@2026-10-24T00:00:00Z";
+    assert_eq!(read(still_reading)?.cursor(), still_reading);
     for bad in [
         "feed=2026-10-25T10:00:00Z,colour=blue@2026-10-01T00:00:00Z",
         "feed=2026-10-25T10:00:00Z,head=../../x@2026-10-01T00:00:00Z",
@@ -864,4 +908,62 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
         assert!(read(bad).is_err(), "{bad} is refused");
     }
     Ok(())
+}
+
+/// A stream with an issue kept beside cursor `cursor`.
+fn skipping(stream: &str, cursor: &str, after: u64) -> State {
+    State {
+        skips: BTreeMap::from([(
+            stream.to_owned(),
+            Skip {
+                cursor: cursor.to_owned(),
+                after,
+            },
+        )]),
+        ..State::default()
+    }
+}
+
+/// The issue a state keeps beside a cursor applies to a run given exactly that cursor, and to
+/// no other: a run given the cursor before it, as after a window that was not published, reads
+/// on from what that cursor says. Control: given the very cursor, the run resumes after the issue.
+#[test]
+fn an_issue_kept_beside_one_cursor_applies_to_no_other() {
+    let stream = "github:example-org/example-repo";
+    let older = "feed=2026-10-25T10:00:00Z,issue=1@2026-10-01T00:00:00Z";
+    let kept = "feed=2026-10-25T10:00:00Z,issue=1,past=1@2026-10-01T00:00:00Z";
+    let state = skipping(stream, kept, 2);
+    assert_eq!(state.skip(stream, Some(kept)), Some(2));
+    assert_eq!(state.skip(stream, Some(older)), None);
+    assert_eq!(state.skip(stream, None), None);
+    assert_eq!(state.skip("github:example-org/other", Some(kept)), None);
+}
+
+/// A stream that holds its cursor keeps the issue beside it; one that moves to another cursor
+/// with no issue to keep forgets it, and a stream no run plans leaves the state with its issue.
+/// Control: a stream that keeps a new issue keeps it beside its new cursor.
+#[test]
+fn the_state_forgets_an_issue_kept_beside_a_cursor_that_moved() {
+    let stream = "github:example-org/example-repo";
+    let kept = "feed=2026-10-25T10:00:00Z,past=1@2026-10-01T00:00:00Z";
+    let moved = "2026-10-27T00:00:00Z";
+
+    let mut held = skipping(stream, kept, 2);
+    held.note_skip(stream, kept, None);
+    assert_eq!(held.skip(stream, Some(kept)), Some(2));
+
+    let mut forgotten = skipping(stream, kept, 2);
+    forgotten.note_skip(stream, moved, None);
+    assert!(forgotten.skips.is_empty(), "{:?}", forgotten.skips);
+
+    let mut replaced = skipping(stream, kept, 2);
+    replaced.note_skip(stream, moved, Some(5));
+    assert_eq!(replaced.skip(stream, Some(moved)), Some(5));
+
+    let mut unplanned = skipping(stream, kept, 2);
+    unplanned.retain(&["github:example-org/other".to_owned()]);
+    assert!(unplanned.skips.is_empty(), "{:?}", unplanned.skips);
+    let mut planned = skipping(stream, kept, 2);
+    planned.retain(&[stream.to_owned()]);
+    assert_eq!(planned.skip(stream, Some(kept)), Some(2));
 }

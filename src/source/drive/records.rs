@@ -1,4 +1,4 @@
-//! Drive file record rendering and exports.
+//! Drive file record rendering, exports and text downloads.
 
 use anyhow::{anyhow, Context as _, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::api::google::Text;
 use crate::record::Record;
-use crate::source::{latest_believable, CLOCK_SKEW_MARGIN};
+use crate::source::{latest_believable, Warning, CLOCK_SKEW_MARGIN};
 
 use super::super::content_net::{ContentNet, Hit};
 use super::api::DriveApi;
@@ -23,6 +23,14 @@ const EXPORTS: [(&str, &str); 3] = [
 /// export is read this far, so the net checks all of it, and the record keeps the first
 /// `max_export_bytes`.
 const DRIVE_EXPORT_CEILING: usize = 10 * 1024 * 1024;
+
+/// Uploaded file kinds stored as their own text, downloaded whole when they are at most
+/// `max_export_bytes`. Drive names a Markdown file either Markdown type.
+const TEXT_MIMES: [&str; 3] = ["text/plain", "text/markdown", "text/x-markdown"];
+/// The kind Drive names a file whose kind it was not told. Such a file is text when its name ends
+/// in one of [`TEXT_EXTENSIONS`].
+const GENERIC_MIME: &str = "application/octet-stream";
+const TEXT_EXTENSIONS: [&str; 2] = ["txt", "md"];
 
 /// Where a file's modified time puts it against the window, as of the moment a run read the
 /// listing or page that names it.
@@ -94,14 +102,19 @@ fn stored_raw(file: &Value, strip_addresses: bool) -> Value {
     raw
 }
 
-/// Builds one record: a Google document's exported text, or metadata with a warning when the
-/// file is not a Google document or Drive will not export this file. The record stores what
-/// [`stored_raw`] keeps of the file. [`Read::Withheld`] when the export, all of it Drive gives,
-/// names a key or term of `net`: the file is not stored, and no warning names it.
+/// Builds one record: a Google document's exported text, a text file's downloaded text
+/// ([`downloaded_text`]), or metadata with a warning when the file is neither, or Drive will not
+/// export or download this file. The record stores what [`stored_raw`] keeps of the file.
+/// [`Read::Withheld`] when the export, all of it Drive gives, or the downloaded text names a key
+/// or term of `net`: the file is not stored, and no warning names it.
 ///
 /// A file changed after the window ends is a context record: the window must not carry a
 /// record after its end, and the file is still searchable and citable. A file dated later than
 /// any clock has reached is stored at the window end, with a warning that names its date.
+///
+/// Each warning names the file by pointer and title ([`Warning::about`]), so a fetch that drops
+/// the file by an exclusion pattern drops its warnings from the window too; what Drive answered
+/// to a refused export or download goes to the job log alone.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_from_file<C: DriveApi + ?Sized>(
     file: &Value,
@@ -111,75 +124,85 @@ pub(super) fn record_from_file<C: DriveApi + ?Sized>(
     limit: usize,
     net: &ContentNet,
     bounds: Bounds,
-    warnings: &mut Vec<String>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<Read> {
     let modified = file_timestamp(file, "modifiedTime")?;
     let id = required_file_string(file, "id")?;
     let name = file.get("name").and_then(Value::as_str);
-    let mime = file
-        .get("mimeType")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let mime = mime_of(file);
     let named = name.unwrap_or("(unnamed)");
-    let read = if net.has_text_net() {
-        limit.max(DRIVE_EXPORT_CEILING)
-    } else {
-        limit
-    };
-    let exported = export_mime(mime)
-        .map(|export| api.export(id, export, read))
-        .transpose()
-        .with_context(|| format!("exporting {scheme}:{id} {named}"))?;
-    let text = match exported {
-        Some(Text::Body {
-            mut text,
-            mut truncated,
-        }) => {
-            if let Some(hit) = net.hit_in(&text) {
-                return Ok(Read::Withheld(hit));
-            }
-            // Read past the cap for the net alone: the record keeps what the cap allows.
-            if read > limit && text.len() > limit {
-                let mut end = limit;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
+    let pointer = format!("{scheme}:{id}");
+    let text = if let Some(export) = export_mime(mime) {
+        let read = if net.has_text_net() {
+            limit.max(DRIVE_EXPORT_CEILING)
+        } else {
+            limit
+        };
+        match api
+            .export(id, export, read)
+            .with_context(|| format!("exporting {pointer} {named}"))?
+        {
+            Text::Body {
+                mut text,
+                mut truncated,
+            } => {
+                if let Some(hit) = net.hit_in(&text) {
+                    return Ok(Read::Withheld(hit));
                 }
-                text.truncate(end);
-                truncated = true;
+                // Read past the cap for the net alone: the record keeps what the cap allows.
+                if read > limit && text.len() > limit {
+                    let mut end = limit;
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text.truncate(end);
+                    truncated = true;
+                }
+                if truncated {
+                    warnings.push(Warning::about(
+                        pointer.clone(),
+                        format!("{pointer} {named} is longer than {limit} bytes; its export stops there"),
+                    ));
+                }
+                text
             }
-            if truncated {
-                warnings.push(format!(
-                    "{scheme}:{id} {named} is longer than {limit} bytes; its export stops there"
-                ));
+            // Drive will not export this file (download restricted, too large, of a kind Drive
+            // does not export, not readable by the user) or no longer has it. Waiting for it would
+            // stop the stream on every run, so its name is stored.
+            Text::Refused { status, message } => {
+                warnings.push(refused(&pointer, named, "exported", status, &message));
+                metadata_text(named, mime)
             }
-            text
         }
-        // Drive will not export this file (download restricted, too large, of a kind Drive does
-        // not export, not readable by the user) or no longer has it. Waiting for it would stop
-        // the stream on every run, so its name is stored.
-        Some(Text::Refused { status, message }) => {
-            warnings.push(format!(
-                "{scheme}:{id} {named} could not be exported (Drive answered {status}: {message}); stored as metadata only"
-            ));
-            format!("{named} ({mime})")
+    } else if is_text(mime, name) {
+        match downloaded_text(file, &pointer, api, limit, warnings)? {
+            Some(text) => {
+                if let Some(hit) = net.hit_in(&text) {
+                    return Ok(Read::Withheld(hit));
+                }
+                text
+            }
+            None => metadata_text(named, mime),
         }
-        None => {
-            warnings.push(format!(
-                "{scheme}:{id} {named} is {mime}, not a Google document; stored as metadata only"
-            ));
-            format!("{named} ({mime})")
-        }
+    } else {
+        warnings.push(Warning::about(
+            pointer.clone(),
+            format!(
+                "{pointer} {named} is {mime}, neither a Google Docs, Sheets or Slides file nor text; stored as metadata only"
+            ),
+        ));
+        metadata_text(named, mime)
     };
     let (ts, context) = match bounds.place(modified) {
         Place::Inside => (modified, false),
         Place::After => (modified, true),
         Place::Skewed => {
-            warnings.push(format!(
+            warnings.push(Warning::about(format!("{scheme}:{id}"), format!(
                 "{scheme}:{id} {named} is dated {}, more than {} minutes after both the window end and the time this fetch read it; the date is taken for a wrong clock, so this window stores the file at its end ({}) and its raw data keeps the date Drive gave",
                 modified.to_rfc3339_opts(SecondsFormat::Secs, true),
                 CLOCK_SKEW_MARGIN.num_minutes(),
                 bounds.window_end.to_rfc3339_opts(SecondsFormat::Secs, true)
-            ));
+            )));
             (bounds.window_end, false)
         }
     };
@@ -212,6 +235,156 @@ fn export_mime(mime: &str) -> Option<&'static str> {
         .iter()
         .find(|(kind, _)| *kind == mime)
         .map(|(_, export)| *export)
+}
+
+/// The kind Drive names `file`, or nothing.
+fn mime_of(file: &Value) -> &str {
+    file.get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// Whether a file of `mime` named `name`, which is not a Google document, is stored as its
+/// text: Drive names it one of [`TEXT_MIMES`], or names only [`GENERIC_MIME`] and the name ends
+/// in `.txt` or `.md`, in any case.
+fn is_text(mime: &str, name: Option<&str>) -> bool {
+    TEXT_MIMES.contains(&mime)
+        || (mime == GENERIC_MIME
+            && name
+                .and_then(|name| name.rsplit_once('.'))
+                .is_some_and(|(_, extension)| {
+                    TEXT_EXTENSIONS
+                        .iter()
+                        .any(|text| extension.eq_ignore_ascii_case(text))
+                }))
+}
+
+/// The whole text of `file`, a text file, downloaded when both it and its decoded text are at
+/// most `limit` bytes (`max_export_bytes`); `None`, with one warning, when the file is stored as
+/// its metadata instead. A file longer than `limit` is told by the size Drive names, before any
+/// of it is downloaded; by a download `limit` cut short, when Drive names no size or too small a
+/// one; or by its decoded text, which can be longer than its bytes. It is not cut to `limit`,
+/// since a part of a transcript reads as the whole of it. A file the listing says the caller may
+/// not download (`capabilities.canDownload` false) is not asked for, a file Drive will not let
+/// the caller download for a reason that is the file itself is stored the same way, so one such
+/// file cannot stop the stream on every run, and so is a file whose content is not text
+/// ([`is_binary`]).
+///
+/// # Errors
+///
+/// Returns an error when the download fails for any other reason, such as a spent limit, so the
+/// stream ends before the file and its cursor stays.
+fn downloaded_text<C: DriveApi + ?Sized>(
+    file: &Value,
+    pointer: &str,
+    api: &C,
+    limit: usize,
+    warnings: &mut Vec<Warning>,
+) -> Result<Option<String>> {
+    let id = required_file_string(file, "id")?;
+    let named = file
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("(unnamed)");
+    let mime = mime_of(file);
+    let metadata_only = |why: String| {
+        Warning::about(
+            pointer.to_owned(),
+            format!("{pointer} {named} is {mime}{why}; stored as metadata only"),
+        )
+    };
+    if file
+        .pointer("/capabilities/canDownload")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        warnings.push(metadata_only(
+            " that Drive does not let this account download (capabilities.canDownload is false)"
+                .to_owned(),
+        ));
+        return Ok(None);
+    }
+    // Drive names the size of an uploaded file as a decimal string.
+    let size = file
+        .get("size")
+        .and_then(Value::as_str)
+        .and_then(|size| size.parse::<u64>().ok());
+    // Names `size` only when it is the size Drive gave and that size passes the cap.
+    let longer = |size: Option<u64>| {
+        let of = size.map_or_else(String::new, |size| format!(" of {size} bytes"));
+        metadata_only(format!(
+            "{of}, longer than max_export_bytes ({limit} bytes)"
+        ))
+    };
+    if size.is_some_and(|size| size > u64::try_from(limit).unwrap_or(u64::MAX)) {
+        warnings.push(longer(size));
+        return Ok(None);
+    }
+    match api
+        .download(id, limit)
+        .with_context(|| format!("downloading {pointer} {named}"))?
+    {
+        Text::Body {
+            text,
+            truncated: false,
+        } => {
+            if is_binary(&text) {
+                warnings.push(metadata_only(
+                    ", but its content is not text (more than 1% of it is NUL or not valid in its encoding)"
+                        .to_owned(),
+                ));
+                Ok(None)
+            } else if text.len() > limit {
+                warnings.push(longer(None));
+                Ok(None)
+            } else {
+                Ok(Some(text))
+            }
+        }
+        Text::Body {
+            truncated: true, ..
+        } => {
+            warnings.push(longer(None));
+            Ok(None)
+        }
+        Text::Refused { status, message } => {
+            warnings.push(refused(pointer, named, "downloaded", status, &message));
+            Ok(None)
+        }
+    }
+}
+
+/// Whether `text`, a downloaded file's, is not text a reader can read: more than 1% of its
+/// characters are NUL or U+FFFD, the mark of a byte that was not valid in its encoding, as in a
+/// binary file named `.txt` or UTF-16 with no byte-order mark read as UTF-8.
+fn is_binary(text: &str) -> bool {
+    let (characters, unreadable) = text.chars().fold((0_usize, 0_usize), |(all, bad), c| {
+        (
+            all + 1,
+            bad + usize::from(matches!(c, '\0' | char::REPLACEMENT_CHARACTER)),
+        )
+    });
+    unreadable * 100 > characters
+}
+
+/// The warning that Drive refused to export or download (`verb`) the file `pointer` names, for a
+/// reason that is the file itself. Drive's own words, which can name anything, go to the job log
+/// alone.
+fn refused(pointer: &str, named: &str, verb: &str, status: u16, message: &str) -> Warning {
+    Warning::about(
+        pointer.to_owned(),
+        format!(
+            "{pointer} {named} could not be {verb} (Drive answered {status}); stored as metadata only"
+        ),
+    )
+    .with_detail(format!(
+        "{pointer} {named} could not be {verb} (Drive answered {status}: {message}); stored as metadata only"
+    ))
+}
+
+/// The text of a record that stores a file as its metadata alone: its name and kind.
+fn metadata_text(named: &str, mime: &str) -> String {
+    format!("{named} ({mime})")
 }
 
 pub(super) fn required_file_string<'a>(file: &'a Value, field: &str) -> Result<&'a str> {

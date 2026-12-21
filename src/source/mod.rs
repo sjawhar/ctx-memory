@@ -8,6 +8,7 @@ pub mod github;
 pub mod gmail;
 mod matrix;
 pub mod slack;
+mod warning;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ pub use github::GithubSource;
 pub use gmail::GmailSource;
 pub use matrix::MatrixSource;
 pub use slack::SlackSource;
+pub use warning::{SourceWarning, Warning};
 
 /// The version of the JSONL source protocol understood by this crate.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -129,14 +131,31 @@ pub enum Message {
         verbatim: bool,
         #[serde(default)]
         streams: Vec<String>,
+        /// Whether the source could list none of its streams this run, as when GitHub refuses
+        /// every repository listing and no listing recorded an id: `streams` is then empty for
+        /// want of an answer, not because the source has none. Absent means `streams` is the
+        /// source's own list, so a source that always lists its streams leaves it out.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unlisted: bool,
     },
     /// Delivers one normalized record.
     Record(Box<Record>),
-    /// Reports a non-fatal source warning.
+    /// Reports a non-fatal source warning. A built-in source says beside its words what keeps
+    /// them from the window ([`Warning`]); those fields are never on the wire, so an external
+    /// source's warning is its words alone, which the fetch writes only to the job log.
     Warning {
         #[serde(default)]
         stream: Option<String>,
         message: String,
+        /// [`Warning::about`].
+        #[serde(skip)]
+        about: Option<String>,
+        /// [`Warning::excluded`].
+        #[serde(skip)]
+        excluded: bool,
+        /// [`Warning::detail`].
+        #[serde(skip)]
+        detail: Option<String>,
     },
     /// Marks one fetch stream as complete or failed.
     StreamEnd {
@@ -146,6 +165,12 @@ pub enum Message {
         cursor: Option<String>,
         #[serde(default)]
         error: Option<String>,
+        /// Whether a successful stream stopped before it read to the window end, as a stream
+        /// whose request budget ran out does. Absent means it read to its end, so a source
+        /// that never stops short leaves it out, and a stream that read to its end is written
+        /// without it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopped: bool,
     },
 }
 
@@ -228,6 +253,21 @@ pub fn open(spec: &SourceConfig, scheme: &str) -> Result<Box<dyn Source>> {
     .with_context(|| format!("opening source {} for scheme {scheme}", spec.id))
 }
 
+/// The operations a built-in source declares in its hello, by kind: the same declaration its
+/// fetch and its resolve send. `None` for any other kind, whose source declares its own.
+#[must_use]
+pub(crate) fn builtin_ops(kind: &str) -> Option<&'static [Op]> {
+    match kind {
+        "slack" => Some(slack::OPS),
+        "gmail" => Some(gmail::OPS),
+        "drive" => Some(drive::OPS),
+        "calendar" => Some(calendar::OPS),
+        "github" => Some(github::OPS),
+        "matrix" => Some(matrix::OPS),
+        _ => None,
+    }
+}
+
 /// Resolves the pointer scheme assigned to a configured source.
 ///
 /// # Errors
@@ -247,17 +287,26 @@ pub fn scheme(spec: &SourceConfig) -> Result<String> {
 ///
 /// Returns an error when a configured source has no assigned scheme.
 pub fn configured_schemes(sources: &[SourceConfig]) -> Result<Schemes> {
-    let mut schemes = Vec::new();
-    let mut github = Vec::new();
-    for source in sources {
-        let configured = scheme(source)?;
-        if source.kind == "github" {
-            github.push(configured);
-        } else {
-            schemes.push(configured);
-        }
-    }
-    Ok(Schemes::new(schemes).with_github_grammar(github))
+    let schemes = sources
+        .iter()
+        .filter(|source| source.kind != "github")
+        .map(scheme)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Schemes::new(schemes).with_github_grammar(github_schemes(sources)?))
+}
+
+/// The pointer scheme of each configured GitHub source, whatever it is called: the schemes whose
+/// pointers name a repository GitHub names in any case ([`crate::exclude::Exclusion`]).
+///
+/// # Errors
+///
+/// Returns an error when a GitHub source has no assigned scheme.
+pub fn github_schemes(sources: &[SourceConfig]) -> Result<Vec<String>> {
+    sources
+        .iter()
+        .filter(|source| source.kind == "github")
+        .map(scheme)
+        .collect()
 }
 
 /// Serializes source-specific settings for the wire request.
@@ -268,6 +317,111 @@ pub fn configured_schemes(sources: &[SourceConfig]) -> Result<Schemes> {
 pub fn config_json(spec: &SourceConfig) -> Result<serde_json::Value> {
     serde_json::to_value(&spec.settings)
         .with_context(|| format!("serializing source {} configuration", spec.id))
+}
+
+/// Why a Matrix source's streams cannot be rewound ([`check_rewind_stream`]).
+const MATRIX_REWIND_REFUSED: &str = "a Matrix room's timeline order and its message dates disagree when a bridge delivers messages late, so a rewind could not promise to lose nothing, and Matrix rooms are not rewound";
+
+/// Checks that `stream` is a stream a source of `spec`'s kind can have and whose cursor a bare
+/// RFC 3339 time can name, so that `[[ingest.rewind]]` may hand it one ([`crate::rewind`]): a
+/// Drive, Gmail or Calendar stream as [`TokenCursor::Time`] or, with the token it keeps,
+/// [`SliceCursor`], a GitHub stream with the head it keeps, and a Slack channel and the Drive
+/// Meet folder as [`window_start`] reads every cursor. This checks the stream's shape alone:
+/// whether the source's configuration reads it is [`check_rewind_stream_read`]'s, which the
+/// fetch asks, so an edit that takes a stream out of a source never stops the tree from loading.
+///
+/// # Errors
+///
+/// Returns an error when `stream` is not the shape of a stream of its kind; when the source is a
+/// Matrix source, whose rooms are not rewound ([`MATRIX_REWIND_REFUSED`]); or when the source
+/// is external: its cursors are its own, which `ctx` cannot read.
+pub fn check_rewind_stream(spec: &SourceConfig, stream: &str) -> Result<()> {
+    match spec.kind.as_str() {
+        "drive" => drive::check_rewind_stream(stream),
+        "gmail" => gmail::check_rewind_stream(stream),
+        "calendar" => calendar::check_rewind_stream(stream),
+        "slack" => slack::check_rewind_stream(&config_json(spec)?, stream),
+        "github" => github::check_rewind_stream(stream),
+        "matrix" => bail!("source {} is a Matrix source: {MATRIX_REWIND_REFUSED}", spec.id),
+        kind => bail!(
+            "source {} is of kind {kind}, an external source whose cursors are its own and which ctx cannot read, so none of its streams can be rewound",
+            spec.id
+        ),
+    }
+}
+
+/// Checks that the configured source `spec` reads `stream`, where its configuration names the
+/// streams it reads: a Drive source's changes feed, Meet folder and shared drives, and a
+/// Calendar source's calendars. A source that finds its streams as it fetches passes. A Matrix
+/// source is refused here too, as loading the tree refuses it, so a fetch never rewinds one.
+///
+/// # Errors
+///
+/// Returns an error, saying which streams it reads, when the configuration does not read it,
+/// and the reason a Matrix source is not rewound.
+pub fn check_rewind_stream_read(spec: &SourceConfig, stream: &str) -> Result<()> {
+    match spec.kind.as_str() {
+        "drive" => drive::check_rewind_stream_read(&config_json(spec)?, stream),
+        "calendar" => calendar::check_rewind_stream_read(&config_json(spec)?, stream),
+        "matrix" => bail!(
+            "source {} is a Matrix source: {MATRIX_REWIND_REFUSED}",
+            spec.id
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// The cursor a rewind ([`crate::rewind`]) hands a stream of a source of `kind`, whose stored
+/// cursor is `stored`, so it reads from `from`.
+///
+/// A Drive, Gmail or Calendar stream keeps the token its stored cursor carries, written as a
+/// [`SliceCursor`] that reaches `from` and began at `from`, or at the start of the catch-up the
+/// stream was in when that is earlier. The source lists by time from `from` under that token and
+/// follows it once its listing reaches the window end, so what changed since the last fetch that
+/// no listing by time names — a file shared with an old modified time, mail imported with an old
+/// date, an event moved out of the span — is read too; a token that expires lists again from
+/// where the slices began. A GitHub stream keeps the head it held and compares from it once its
+/// history since `from` is read ([`github::rewind_cursor`]). Any other stream — a Slack channel
+/// or the Drive Meet folder, whose cursor is a time — and one whose cursor carries no token, is
+/// handed the bare time.
+#[must_use]
+pub fn rewind_cursor(kind: &str, stored: Option<&str>, from: DateTime<Utc>) -> String {
+    if kind == "github" {
+        return github::rewind_cursor(stored, from);
+    }
+    let kept = stored.filter(|_| matches!(kind, "drive" | "gmail" | "calendar"));
+    let Some(token) = kept.and_then(cursor_token) else {
+        return from.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+    };
+    let began = kept
+        .and_then(SliceCursor::parse)
+        .and_then(|slice| slice.began)
+        .map_or(from, |began| began.min(from));
+    slice_cursor(Some(began), from, token)
+}
+
+/// The token a stored cursor carries, when it carries one.
+fn cursor_token(cursor: &str) -> Option<&str> {
+    if let Some(slice) = SliceCursor::parse(cursor) {
+        return Some(slice.token);
+    }
+    match TokenCursor::parse(cursor) {
+        TokenCursor::Token { token, .. } => Some(token),
+        TokenCursor::Time(_) => None,
+    }
+}
+
+/// The time a stored cursor says its stream is read through, when it names one: where a sliced
+/// listing's slices reach, a bare time, or the time beside a token.
+#[must_use]
+pub fn cursor_time(cursor: &str) -> Option<DateTime<Utc>> {
+    if let Some(slice) = SliceCursor::parse(cursor) {
+        return Some(slice.through);
+    }
+    match TokenCursor::parse(cursor) {
+        TokenCursor::Time(time) => Some(time),
+        TokenCursor::Token { stored_through, .. } => stored_through,
+    }
 }
 
 /// The value of the environment variable `name`, or `None` when it is not set.
@@ -510,7 +664,8 @@ fn timestamp(value: &str) -> Option<DateTime<Utc>> {
         .map(|timestamp| timestamp.with_timezone(&Utc))
 }
 
-/// Emits a fetch stream's warnings, then its records, then its terminal `StreamEnd`.
+/// Emits a fetch stream's warnings, then its records, then its terminal `StreamEnd`, for a
+/// stream that reads to the window end whenever it succeeds.
 ///
 /// On success the stream ends `Ok` at `cursor`; on failure it ends `Error` with the cause and
 /// no cursor, so a failing stream does not advance its position.
@@ -518,18 +673,30 @@ fn timestamp(value: &str) -> Option<DateTime<Utc>> {
 /// # Errors
 ///
 /// Returns an error when the sink cannot accept a message.
-pub fn emit_stream(
+pub fn emit_stream<W: Into<Warning>>(
     stream: &str,
-    collected: Result<(Vec<String>, Vec<Record>, String)>,
+    collected: Result<(Vec<W>, Vec<Record>, String)>,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+) -> Result<()> {
+    emit_stream_with_stop(stream, collected, false, sink)
+}
+
+/// Emits a fetch stream as [`emit_stream`] does, and marks its successful end `stopped` when
+/// the stream stopped before it read to the window end.
+///
+/// # Errors
+///
+/// Returns an error when the sink cannot accept a message.
+pub fn emit_stream_with_stop<W: Into<Warning>>(
+    stream: &str,
+    collected: Result<(Vec<W>, Vec<Record>, String)>,
+    stopped: bool,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     match collected {
         Ok((warnings, records, cursor)) => {
             for warning in warnings {
-                sink(Message::Warning {
-                    stream: Some(stream.to_owned()),
-                    message: warning,
-                })?;
+                sink(warning.into().into_message(Some(stream.to_owned())))?;
             }
             for record in records {
                 sink(Message::Record(Box::new(record)))?;
@@ -539,6 +706,7 @@ pub fn emit_stream(
                 status: StreamStatus::Ok,
                 cursor: Some(cursor),
                 error: None,
+                stopped,
             })
         }
         Err(error) => sink(Message::StreamEnd {
@@ -546,6 +714,7 @@ pub fn emit_stream(
             status: StreamStatus::Error,
             cursor: None,
             error: Some(format!("{error:#}")),
+            stopped: false,
         }),
     }
 }
@@ -559,19 +728,15 @@ pub enum Accepted {
     StreamEnd,
 }
 
-/// A warning retained from a source protocol stream.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct SourceWarning {
-    pub stream: Option<String>,
-    pub message: String,
-}
-
 /// A source's terminal result for one fetch stream.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct StreamResult {
     pub status: StreamStatus,
     pub cursor: Option<String>,
     pub error: Option<String>,
+    /// Whether the stream ended `Ok` but stopped before it read to the window end.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 /// The validated records, stream results, and warnings from one source execution.
@@ -582,6 +747,14 @@ pub struct SourceOutcome {
     pub warnings: Vec<SourceWarning>,
     pub verbatim: Option<bool>,
     pub error: Option<String>,
+    /// Whether the source's hello said it could list none of its streams this run: the fetch
+    /// keeps counting their lag ([`crate::lag`]). It fails nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted: bool,
+    /// Whether the source sent its hello. A run without one vouches for no stream list, whatever
+    /// streams the session marked failed for it ([`crate::lag`]).
+    #[serde(skip)]
+    pub hello: bool,
 }
 
 impl SourceOutcome {
@@ -604,6 +777,7 @@ pub struct Session<'a> {
     planned: BTreeSet<String>,
     hello: bool,
     verbatim: Option<bool>,
+    unlisted: bool,
     records: Vec<Record>,
     streams: BTreeMap<String, StreamResult>,
     warnings: Vec<SourceWarning>,
@@ -620,6 +794,7 @@ impl<'a> Session<'a> {
             planned: candidate_streams(request),
             hello: false,
             verbatim: None,
+            unlisted: false,
             records: Vec::new(),
             streams: BTreeMap::new(),
             warnings: Vec::new(),
@@ -638,8 +813,20 @@ impl<'a> Session<'a> {
         match message {
             Message::Hello { .. } => bail!("source emitted hello more than once"),
             Message::Record(record) => self.accept_record(*record),
-            Message::Warning { stream, message } => {
-                self.warnings.push(SourceWarning { stream, message });
+            Message::Warning {
+                stream,
+                message,
+                about,
+                excluded,
+                detail,
+            } => {
+                self.warnings.push(SourceWarning {
+                    stream,
+                    message,
+                    about,
+                    excluded,
+                    detail,
+                });
                 Ok(Accepted::Warning)
             }
             Message::StreamEnd {
@@ -647,7 +834,8 @@ impl<'a> Session<'a> {
                 status,
                 cursor,
                 error,
-            } => self.accept_stream_end(stream, status, cursor, error),
+                stopped,
+            } => self.accept_stream_end(stream, status, cursor, error, stopped),
         }
     }
 
@@ -664,6 +852,8 @@ impl<'a> Session<'a> {
                 warnings: self.warnings,
                 verbatim: None,
                 error: Some(error),
+                unlisted: false,
+                hello: false,
             };
         }
         if let Some(error) = run_error.as_deref() {
@@ -677,6 +867,8 @@ impl<'a> Session<'a> {
             warnings: self.warnings,
             verbatim: self.verbatim,
             error: run_error,
+            unlisted: self.unlisted,
+            hello: true,
         }
     }
 
@@ -687,6 +879,7 @@ impl<'a> Session<'a> {
             ops,
             verbatim,
             streams,
+            unlisted,
         } = message
         else {
             bail!("source must emit hello before other messages");
@@ -708,6 +901,7 @@ impl<'a> Session<'a> {
         }
         self.hello = true;
         self.verbatim = Some(verbatim);
+        self.unlisted = unlisted;
         Ok(Accepted::Hello)
     }
 
@@ -744,6 +938,7 @@ impl<'a> Session<'a> {
                         status: StreamStatus::Error,
                         cursor: None,
                         error: Some("record emitted after stream_end".to_owned()),
+                        stopped: false,
                     },
                 );
                 bail!(
@@ -769,6 +964,7 @@ impl<'a> Session<'a> {
         status: StreamStatus,
         cursor: Option<String>,
         error: Option<String>,
+        stopped: bool,
     ) -> Result<Accepted> {
         if !matches!(self.request, Request::Fetch(_)) {
             bail!("resolve sources must not emit stream_end");
@@ -784,6 +980,7 @@ impl<'a> Session<'a> {
                     status: StreamStatus::Error,
                     cursor: None,
                     error: Some(error.clone()),
+                    stopped: false,
                 },
             );
             bail!("{error}");
@@ -801,6 +998,7 @@ impl<'a> Session<'a> {
                 status,
                 cursor,
                 error,
+                stopped: stopped && status == StreamStatus::Ok,
             },
         );
         Ok(Accepted::StreamEnd)
@@ -818,6 +1016,7 @@ impl<'a> Session<'a> {
                         status: StreamStatus::Error,
                         cursor: None,
                         error: Some(error.to_owned()),
+                        stopped: false,
                     },
                 );
             }
@@ -848,136 +1047,4 @@ fn candidate_streams(request: &Request) -> BTreeSet<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use anyhow::{Context as _, Result};
-    use chrono::{TimeZone as _, Utc};
-
-    use super::{
-        FetchRequest, Message, Op, Request, Session, SourceRef, StreamStatus, PROTOCOL_VERSION,
-    };
-    use crate::pointer::Schemes;
-    use crate::record::Record;
-
-    fn request() -> Result<Request> {
-        let window_end = Utc
-            .timestamp_opt(1_700_000_000, 0)
-            .single()
-            .context("constructing test timestamp")?;
-        Ok(Request::Fetch(FetchRequest {
-            protocol: PROTOCOL_VERSION,
-            source: SourceRef {
-                id: "echo".to_owned(),
-                kind: "echo".to_owned(),
-                scheme: "echo".to_owned(),
-            },
-            config: serde_json::json!({ "streams": ["C0EXAMPLE01"] }),
-            window_end,
-            backfill_hours: 24,
-            cursors: std::collections::BTreeMap::default(),
-            discovered: Vec::new(),
-            state_dir: std::env::temp_dir(),
-            exclude: Vec::new(),
-        }))
-    }
-
-    fn hello() -> Message {
-        Message::Hello {
-            protocol: PROTOCOL_VERSION,
-            scheme: "echo".to_owned(),
-            ops: vec![Op::Fetch],
-            verbatim: true,
-            streams: vec!["C0EXAMPLE01".to_owned()],
-        }
-    }
-
-    fn record() -> Result<Record> {
-        let ts = Utc
-            .timestamp_opt(1_699_999_999, 0)
-            .single()
-            .context("constructing record timestamp")?;
-        Ok(Record {
-            pointer: "echo:C0EXAMPLE01/record".to_owned(),
-            stream: "C0EXAMPLE01".to_owned(),
-            ts,
-            label: None,
-            author: None,
-            author_id: None,
-            thread: None,
-            title: None,
-            url: None,
-            text: "record".to_owned(),
-            aliases: Vec::new(),
-            context: false,
-            raw: serde_json::Value::Null,
-        })
-    }
-
-    #[test]
-    fn errored_stream_end_cannot_propose_a_cursor() -> Result<()> {
-        let request = request()?;
-        let schemes = Schemes::new(["echo".to_owned()]);
-        let mut session = Session::new(&request, &schemes);
-        session.accept(hello())?;
-        let rejected = session.accept(Message::StreamEnd {
-            stream: "C0EXAMPLE01".to_owned(),
-            status: StreamStatus::Error,
-            cursor: Some("unexpected".to_owned()),
-            error: Some("failed".to_owned()),
-        });
-        let error = rejected.err().context("errored stream accepted a cursor")?;
-        let outcome = session.finish(Err(error));
-
-        let stream = outcome
-            .streams
-            .get("C0EXAMPLE01")
-            .context("failed stream is recorded")?;
-        assert_eq!(stream.status, StreamStatus::Error);
-        assert_eq!(stream.cursor, None);
-        Ok(())
-    }
-
-    #[test]
-    fn records_after_stream_end_fail_the_stream() -> Result<()> {
-        let request = request()?;
-        let schemes = Schemes::new(["echo".to_owned()]);
-        let mut session = Session::new(&request, &schemes);
-        session.accept(hello())?;
-        session.accept(Message::StreamEnd {
-            stream: "C0EXAMPLE01".to_owned(),
-            status: StreamStatus::Ok,
-            cursor: Some("cursor".to_owned()),
-            error: None,
-        })?;
-        let rejected = session.accept(Message::Record(Box::new(record()?)));
-        let error = rejected
-            .err()
-            .context("record after stream end was accepted")?;
-        let outcome = session.finish(Err(error));
-
-        let stream = outcome
-            .streams
-            .get("C0EXAMPLE01")
-            .context("failed stream is recorded")?;
-        assert_eq!(stream.status, StreamStatus::Error);
-        assert_eq!(stream.cursor, None);
-        Ok(())
-    }
-
-    /// Every answer quotes a record's pointer whole, so a source may not name one, or a
-    /// thread, longer than `MAX_POINTER_BYTES`.
-    #[test]
-    fn a_pointer_longer_than_the_bound_is_refused() -> Result<()> {
-        let request = request()?;
-        let schemes = Schemes::new(["echo".to_owned()]);
-        let mut session = Session::new(&request, &schemes);
-        session.accept(hello())?;
-        let mut long = record()?;
-        long.pointer = format!("echo:C0EXAMPLE01/{}", "x".repeat(super::MAX_POINTER_BYTES));
-        let mut threaded = record()?;
-        threaded.thread = Some(long.pointer.clone());
-        assert!(session.accept(Message::Record(Box::new(long))).is_err());
-        assert!(session.accept(Message::Record(Box::new(threaded))).is_err());
-        assert!(session.accept(Message::Record(Box::new(record()?))).is_ok());
-        Ok(())
-    }
-}
+mod tests;

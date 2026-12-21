@@ -1,6 +1,6 @@
 # Not a record
 
-Read this before you mint a record in either ingest procedure. Check each new record
+Read this before you mint a record in the ingest procedure. Check each new record
 against these rules; each says where a fact worth keeping goes instead.
 
 - One step of a thread: a step, one review point, a checklist or action row, and an agent's
@@ -18,8 +18,8 @@ against these rules; each says where a fact worth keeping goes instead.
   that metric once.
 - Fetch and cycle bookkeeping (what a window delivered, a failed or starved stream, a held
   cursor, what the cycle did): no record of any type, `gap` included, since it is about the
-  pipeline, not anyone's work. Report stream trouble in prose before the result line of
-  either procedure; evidence a record lacks goes in that record's body.
+  pipeline, not anyone's work, and the fetch reports its own streams. Evidence a record lacks
+  goes in that record's body.
 - A record of one change: no project or ops record whose sources are one change in a
   repository (its pull request, issue, commits or release), whoever made it, a person's own
   commit as much as a bot's, since the repository holds it. Record what the change carries

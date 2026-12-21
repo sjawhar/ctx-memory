@@ -631,3 +631,48 @@ fn a_refused_export_is_stored_as_metadata_alone() -> Result<()> {
     }
     Ok(())
 }
+
+/// A text file's downloaded text is checked by the net, as a document's export is: a key in it
+/// withholds the file, and no warning names it. Control: under a net that names another key, the
+/// file is stored as its text.
+#[test]
+fn a_text_files_download_is_checked_by_the_net() -> Result<()> {
+    let text = "the follow-up is tracked in SYNTH-12";
+    for (keys, withheld) in [(json!(["SYNTH"]), true), (json!(["OTHER"]), false)] {
+        let mut api = listing_of(
+            vec![uploaded(
+                KEPT,
+                "Weekly sync 2026-10-25_original.txt",
+                "text/plain",
+                Some(text.len()),
+            )],
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
+        api.downloads = BTreeMap::from([(KEPT.to_owned(), (text.to_owned(), false))]);
+        let config = listing_config(json!({"exclude_keys": keys}));
+        let messages = run_fetch(&api, &request(config, None)?)?;
+        let stored = records(&messages);
+        assert!(
+            api.calls.borrow().contains(&format!("download {KEPT}")),
+            "{keys}: {:?}",
+            api.calls.borrow()
+        );
+        if withheld {
+            assert!(stored.is_empty(), "{stored:?}");
+            assert!(
+                !warnings(&messages)
+                    .iter()
+                    .any(|warning| warning.contains(KEPT)),
+                "{:?}",
+                warnings(&messages)
+            );
+        } else {
+            let [record] = stored.as_slice() else {
+                bail!("want one record, got {stored:?}");
+            };
+            assert_eq!(record.text, text);
+        }
+    }
+    Ok(())
+}

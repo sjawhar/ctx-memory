@@ -218,7 +218,31 @@ fn a_fetch_logs_its_calls_and_rate_limits_per_method() -> Result<()> {
 
     assert_eq!(
         logged_by_fetch(&server)?,
-        ["ctx fetch: source slack: calls conversations.history 2, 429s 1; conversations.info 1, 429s 0; conversations.list 1, 429s 0; threads with a reply newer than latest_reply 0"]
+        ["ctx fetch: source slack: calls conversations.history 2, 429s 1; conversations.info 1, 429s 0; conversations.list 1, 429s 0; threads with a reply newer than latest_reply 0; history pages C0EXAMPLE01 1"]
+    );
+    Ok(())
+}
+
+/// Each run reads every message since a channel's thread horizon, so a channel's history pages
+/// grow with how busy it is. The calls line names each channel's pages, so a channel that grows
+/// toward the fetch's time limit shows before it reaches it.
+#[test]
+fn a_fetch_logs_each_channels_history_pages() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json(
+        "/conversations.history",
+        200,
+        r#"{"ok":true,"messages":[],"response_metadata":{"next_cursor":"page-two"}}"#,
+    )?;
+    server.then_json(
+        "/conversations.history",
+        200,
+        r#"{"ok":true,"messages":[]}"#,
+    )?;
+
+    assert_eq!(
+        logged_by_fetch(&server)?,
+        ["ctx fetch: source slack: calls conversations.history 2, 429s 0; conversations.info 1, 429s 0; conversations.list 1, 429s 0; threads with a reply newer than latest_reply 0; history pages C0EXAMPLE01 2"]
     );
     Ok(())
 }
@@ -262,7 +286,7 @@ fn a_fetch_counts_the_threads_whose_newest_reply_is_newer_than_latest_reply() ->
     let end = at("2026-10-25T18:00:00Z")?;
     assert_eq!(
         calls_line_with_a_reply_at(end - Duration::minutes(2))?,
-        ["ctx fetch: source slack: calls conversations.history 1, 429s 0; conversations.info 1, 429s 0; conversations.list 1, 429s 0; conversations.replies 1, 429s 0; threads with a reply newer than latest_reply 1"]
+        ["ctx fetch: source slack: calls conversations.history 1, 429s 0; conversations.info 1, 429s 0; conversations.list 1, 429s 0; conversations.replies 1, 429s 0; threads with a reply newer than latest_reply 1; history pages C0EXAMPLE01 1"]
     );
     Ok(())
 }
@@ -275,7 +299,7 @@ fn a_reply_after_the_window_end_is_not_counted_against_latest_reply() -> Result<
     let end = at("2026-10-25T18:00:00Z")?;
     assert_eq!(
         calls_line_with_a_reply_at(end + Duration::minutes(1))?,
-        ["ctx fetch: source slack: calls conversations.history 1, 429s 0; conversations.info 1, 429s 0; conversations.list 1, 429s 0; conversations.replies 1, 429s 0; threads with a reply newer than latest_reply 0"]
+        ["ctx fetch: source slack: calls conversations.history 1, 429s 0; conversations.info 1, 429s 0; conversations.list 1, 429s 0; conversations.replies 1, 429s 0; threads with a reply newer than latest_reply 0; history pages C0EXAMPLE01 1"]
     );
     Ok(())
 }
@@ -303,7 +327,7 @@ fn a_ratelimited_body_under_200_is_waited_out_and_counted() -> Result<()> {
     );
     assert_eq!(
         logged,
-        ["ctx fetch: source slack: calls conversations.history 2, 429s 1; conversations.info 1, 429s 0; conversations.list 1, 429s 0; threads with a reply newer than latest_reply 0"]
+        ["ctx fetch: source slack: calls conversations.history 2, 429s 1; conversations.info 1, 429s 0; conversations.list 1, 429s 0; threads with a reply newer than latest_reply 0; history pages C0EXAMPLE01 1"]
     );
     Ok(())
 }

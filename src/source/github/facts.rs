@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::api::github::{api_base, PageKind, Repo};
 use crate::eligibility::raw::{self, PullFactsRaw};
 use crate::record::Record;
+use crate::source::Warning;
 
 use super::collect::{FactBudgetExhausted, Reader};
 use super::events::{Gates, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
@@ -94,9 +95,12 @@ impl FactsBudget {
 pub(super) struct Followed {
     pub(super) records: Vec<Record>,
     pub(super) facts: BTreeMap<u64, ItemFacts>,
-    pub(super) warnings: Vec<String>,
+    pub(super) warnings: Vec<Warning>,
     pub(super) unread: Vec<Unread>,
     pub(super) requests: Vec<RequestLine>,
+    /// Whether the fact budget, or a fact query GitHub did not answer, left an item's facts
+    /// unread: it waits on the watch list for a later run, so its stream stopped short.
+    pub(super) held: bool,
 }
 
 /// Reads the facts of `numbers`, then of each item the watch list holds for the repository
@@ -195,7 +199,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
                 facts.watch.forget(&stream, *number);
                 continue;
             };
-            warn_hidden_reviewers(&mut followed, &stream, &item);
+            warn_hidden_reviewers(&mut followed, &stream, scheme, repo, &item);
             item.read_head = heads.remove(number);
             read_head_statuses(repo, &mut item, reader);
             let found = kind(&item, item.read_head.as_ref(), people);
@@ -214,6 +218,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             followed.facts.insert(*number, item);
         }
     }
+    followed.held = unread > 0 || unanswered > 0;
     fact_warnings(&mut followed, &stream, gaps, unread, unanswered);
     followed
 }
@@ -338,24 +343,33 @@ fn fact_warnings(
             _ => "",
         };
         let gap = Unread::new(Some(stream), reason, Some(count));
-        followed.warnings.push(gap.warning(detail));
+        followed.warnings.push(Warning::new(gap.warning(detail)));
         followed.unread.push(gap);
     }
 }
 
-fn warn_hidden_reviewers(followed: &mut Followed, stream: &str, item: &ItemFacts) {
+fn warn_hidden_reviewers(
+    followed: &mut Followed,
+    stream: &str,
+    scheme: &str,
+    repo: &Repo,
+    item: &ItemFacts,
+) {
     let hidden = item
         .requests
         .iter()
         .filter(|request| request.reviewer == Reviewer::Hidden)
         .count();
     if hidden > 0 {
-        followed.warnings.push(format!(
-            concat!(
-                "{}#{}: GitHub returned {} pending review request(s) with a hidden ",
-                "reviewer"
+        followed.warnings.push(Warning::about(
+            format!("{scheme}:{}/{}#{}", repo.owner, repo.name, item.number),
+            format!(
+                concat!(
+                    "{}#{}: GitHub returned {} pending review request(s) with a hidden ",
+                    "reviewer"
+                ),
+                stream, item.number, hidden
             ),
-            stream, item.number, hidden
         ));
     }
 }
@@ -414,16 +428,22 @@ fn read_branch_rules<C: GithubApi + ?Sized>(
 
 /// Warns that `base`'s ruleset holds `gates`, rule types the source does not read, so no
 /// request on it can be judged ready; the facts-unread line beside it makes the check report
-/// the branch unknown.
+/// the branch unknown. The branch and its rules are GitHub's names, which can name what the
+/// deployment excludes, so only the job log carries them.
 fn warn_unread_gates(followed: &mut Followed, stream: &str, base: &str, gates: &BTreeSet<String>) {
     if gates.is_empty() {
         return;
     }
     let gap = Unread::new(Some(stream), UnreadReason::UnreadGate, None);
-    followed.warnings.push(gap.warning(&format!(
-        "; branch {base} has ruleset rule(s) the source does not read: {}",
-        gates.iter().map(String::as_str).collect::<Vec<_>>().join(",")
-    )));
+    followed.warnings.push(
+        Warning::new(gap.warning(
+            "; a base branch has ruleset rule(s) the source does not read, which the job log names",
+        ))
+        .with_detail(gap.warning(&format!(
+            "; branch {base} has ruleset rule(s) the source does not read: {}",
+            gates.iter().map(String::as_str).collect::<Vec<_>>().join(",")
+        ))),
+    );
     followed.unread.push(gap);
 }
 

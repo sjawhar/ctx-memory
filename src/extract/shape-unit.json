@@ -1,0 +1,104 @@
+{
+  "thread_key": "slack:C0EXAMPLE01/1793000000.000100",
+  "thread_version": "shape",
+  "stored_messages": 2,
+  "replay": false,
+  "covered_through": "20261030T120000Z-0000",
+  "messages": [
+    {
+      "pointer": "slack:C0EXAMPLE01/1793000000.000100",
+      "window": "20261030T120000Z-0000",
+      "ts": "2026-10-30T10:00:00Z",
+      "stream": "C0EXAMPLE01",
+      "kind": "slack",
+      "author": "Ana Ortiz",
+      "author_id": "U0ANA",
+      "author_kind": "person",
+      "text": "Could someone confirm the launch date?",
+      "new": true,
+      "cited": true
+    },
+    {
+      "pointer": "slack:C0EXAMPLE01/1793003600.000100",
+      "window": "20261030T120000Z-0000",
+      "ts": "2026-10-30T11:00:00Z",
+      "stream": "C0EXAMPLE01",
+      "kind": "slack",
+      "author": "Kim Lee",
+      "author_id": "U0KIM",
+      "author_kind": "person",
+      "text": "It launches on November 12.",
+      "new": true,
+      "cited": false
+    }
+  ],
+  "omitted": 1,
+  "omitted_from": "2026-10-29T10:00:00Z",
+  "omitted_to": "2026-10-29T11:00:00Z",
+  "records": [
+    {
+      "path": "questions/launch-date.md",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "type": "question",
+      "status": "open",
+      "owner": "Kim Lee",
+      "question": "When does it launch?",
+      "first_source": {"pointer": "slack:C0EXAMPLE01/1793000000.000100", "quote": "confirm the launch date"},
+      "quotes": [{"pointer": "slack:C0EXAMPLE01/1793000000.000100", "quote": "confirm the launch date"}],
+      "other_quotes": ["github:example-org/widgets#7", "gmail:0000000000000001"]
+    }
+  ],
+  "cited": [
+    {
+      "pointer": "github:example-org/widgets#7",
+      "cited_by": ["questions/launch-date.md"],
+      "ts": "2026-10-28T09:00:00Z",
+      "stream": "github:example-org/widgets",
+      "kind": "github",
+      "author": "octocat",
+      "author_kind": "person",
+      "excerpt": "The launch waits on the build.",
+      "eligible": true
+    },
+    {
+      "pointer": "gmail:0000000000000001",
+      "cited_by": ["questions/launch-date.md"],
+      "ts": "2026-10-29T09:00:00Z",
+      "stream": "me",
+      "kind": "gmail",
+      "gmail_relay": {"original": "writer@outside.example"},
+      "author": "List <updates@example.com>",
+      "author_kind": "person",
+      "excerpt": "The build is ready.",
+      "eligible": true
+    }
+  ],
+  "cited_omitted": 0,
+  "candidates": [
+    {
+      "path": "commitments/build.md",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "type": "commitment",
+      "status": "open",
+      "owner": "Kim Lee",
+      "what": "Fix the build.",
+      "first_source": {"pointer": "slack:C0EXAMPLE01/1792900000.000100", "quote": "I will fix the build"},
+      "quotes": [],
+      "other_quotes": ["slack:C0EXAMPLE01/1792900000.000100"],
+      "found_by": [{"join": "author", "message": "slack:C0EXAMPLE01/1793003600.000100"}]
+    }
+  ],
+  "series": [
+    {
+      "name": "daily spend",
+      "as_of": "2026-10-29",
+      "value": 120,
+      "unit": "USD",
+      "current": [{"path": "metrics/daily-spend.md", "sha256": "2222222222222222222222222222222222222222222222222222222222222222", "as_of": "2026-10-29"}]
+    }
+  ],
+  "context": null,
+  "context_withheld": false,
+  "zone_misses": [],
+  "ledger": null
+}

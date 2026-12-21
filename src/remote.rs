@@ -19,13 +19,16 @@ use crate::credentials;
 use crate::marker;
 use crate::output::{self, Outcome, Sink};
 use crate::protocol::{
-    self, Captured, CommandRequest, Committed, DeleteRequest, Draft, MarkerRequest, MarkerResponse,
-    PageRequest, PageResponse, PutBatchRequest, PutRequest, RecordFile, Refused, Stale, ABSENT,
-    COMMAND_ROUTE, DELETE_ROUTE, MARKER_ROUTE, PAGE_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE,
-    STALE_RECORD,
+    self, Captured, ChangeRequest, CommandRequest, Committed, DeleteFile, DeleteRequest, Draft,
+    MarkerRequest, MarkerResponse, PageRequest, PageResponse, PutBatchRequest, PutRequest,
+    RecordFile, Refused, Stale, ABSENT, CHANGE_ROUTE, COMMAND_ROUTE, DELETE_ROUTE, MARKER_ROUTE,
+    PAGE_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, STALE_RECORD,
 };
 use crate::redact;
 use crate::session_id;
+
+pub mod failure;
+pub use self::failure::{Cause, Failure, Status};
 
 /// The default endpoint of Google's IAM credentials API.
 const IAM_CREDENTIALS: &str = "https://iamcredentials.googleapis.com";
@@ -72,6 +75,152 @@ pub struct Client {
     http: reqwest::blocking::Client,
     token: Option<String>,
     session: Option<String>,
+    /// How long the client waits for each answer: its request timeout ([`request_timeout`]).
+    timeout: Duration,
+    /// How it sends again a request that is safe to send again.
+    retry: Retry,
+}
+
+/// How long, from when a client is built, it goes on sending again a request that is safe to
+/// send again, in a release build. A server copy that starts answers no request until its record
+/// index is built, which took 7 to 13 minutes in production, and a restart leaves no other copy to
+/// answer meanwhile.
+const RETRY_BUDGET: Duration = Duration::from_mins(15);
+
+/// The pause before a request is first sent again after no answer or a gateway's, in a release
+/// build. It doubles at each send, to at most [`LONGEST_PAUSE`] times itself.
+const FIRST_PAUSE: Duration = Duration::from_secs(5);
+
+/// [`protocol::REQUEST_TIMEOUT`], how long a client waits for one answer before it gives up in a
+/// release build, or in a debug build `CTX_TEST_REQUEST_TIMEOUT_MS` ([`test_setting`]).
+fn request_timeout() -> Duration {
+    test_setting("CTX_TEST_REQUEST_TIMEOUT_MS", protocol::REQUEST_TIMEOUT)
+}
+
+/// `standard`, or in a debug build, which only the tests run, the milliseconds `variable`
+/// names, so a test of a timeout or of the resend budget takes seconds rather than minutes; a
+/// release build reads no such setting.
+fn test_setting(variable: &str, standard: Duration) -> Duration {
+    if !cfg!(debug_assertions) {
+        return standard;
+    }
+    std::env::var(variable)
+        .ok()
+        .and_then(|milliseconds| milliseconds.trim().parse().ok())
+        .map_or(standard, Duration::from_millis)
+}
+
+/// [`RETRY_BUDGET`], or in a debug build `CTX_TEST_RETRY_BUDGET_MS` ([`test_setting`]).
+fn retry_budget() -> Duration {
+    test_setting("CTX_TEST_RETRY_BUDGET_MS", RETRY_BUDGET)
+}
+
+/// [`FIRST_PAUSE`], or in a debug build `CTX_TEST_RETRY_PAUSE_MS` ([`test_setting`]).
+fn first_pause() -> Duration {
+    test_setting("CTX_TEST_RETRY_PAUSE_MS", FIRST_PAUSE)
+}
+
+/// How many times the first pause the longest pause is: 60 s after a first pause of 5 s.
+const LONGEST_PAUSE: u32 = 12;
+
+/// How a client sends again a request that is safe to send again ([`Resend::Again`]): after
+/// each pause, while the send would start inside `budget` of `since`, when the client was
+/// built. One command's protocol ask and its request share that budget. A send started inside
+/// it still waits its own request timeout.
+#[derive(Clone, Copy)]
+struct Retry {
+    since: Instant,
+    budget: Duration,
+    first: Duration,
+}
+
+impl Retry {
+    /// The pauses before each send again of one request.
+    fn pauses(self) -> Pauses {
+        Pauses {
+            next: self.first,
+            longest: self.first.saturating_mul(LONGEST_PAUSE),
+        }
+    }
+}
+
+/// The pauses before each send again of one request after no answer or a gateway's: the first
+/// pause, doubled at each send to at most the longest.
+struct Pauses {
+    next: Duration,
+    longest: Duration,
+}
+
+impl Pauses {
+    /// The pause before the next send again: the one this call returns, doubled for the call
+    /// after it, to at most the longest.
+    fn next(&mut self) -> Duration {
+        let pause = self.next;
+        self.next = self.next.saturating_mul(2).min(self.longest);
+        pause
+    }
+}
+
+/// Whether an answer, its `status` and its body `text`, is one a gateway in front of the server
+/// gives in its place while no server copy answers: a `502`, `503` or `504`, which Cloud Run's
+/// front end answers while no copy is up, and a `429` or a `500` whose body is not JSON, which it
+/// answers when it has no instance free to take the request. The server answers `503` and `504`
+/// too, for a request it did nothing with or one whose outcome it cannot tell, after which a
+/// request safe to send again may be sent again as well; it answers every `500` of its own in
+/// JSON, for a request it could not carry out, and that one ends the request.
+fn gateway(status: reqwest::StatusCode, text: &str) -> bool {
+    match status.as_u16() {
+        429 | 502..=504 => true,
+        500 => serde_json::from_str::<Value>(text).is_err(),
+        _ => false,
+    }
+}
+
+/// What the client does when a request gets no answer, or a gateway's ([`gateway`]).
+#[derive(Clone, Copy)]
+enum Resend<'a> {
+    /// It sends the identical request again after a pause, each pause doubled, until the next
+    /// send would start past its budget ([`Retry`]): the request means the same however often
+    /// it arrives. A read changes nothing; a fully guarded put or change whose files already hold
+    /// what it writes is answered as written, and one whose files a later write left with other
+    /// text is refused as stale (a later write that put back the exact text this one read is not
+    /// told apart, docs/deployment.md "Rolling a release"); an advance to a window named by its
+    /// id moves the marker there or nowhere. A deferral counts against the same budget.
+    Again,
+    /// It never sends it again, and says the write may still be applied and to read with
+    /// `read_with` before sending it again: an unguarded put or delete can replace a later
+    /// write, a page record could pass a page, and `marker advance newest` is resolved when
+    /// the server runs it. A gateway's answer fails it at once too. Only the deferral of a record
+    /// write or a page record, which says the write did nothing, is sent again
+    /// ([`Client::answer_write`]).
+    Never { read_with: &'a str },
+}
+
+/// How the client asks the server's protocol ([`Client::protocol`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// Once, whatever it gets: `ctx protocol`, a probe.
+    Once,
+    /// As a request safe to send again is sent ([`Resend::Again`]): the ask before a request
+    /// that needs a protocol, within that request's budget.
+    WithinBudget,
+}
+
+/// What came of one send.
+enum Sent {
+    /// An answer arrived whole: its status, the pause a deferral asks for ([`deferral_pause`]),
+    /// and its body.
+    Answer {
+        status: reqwest::StatusCode,
+        pause: Option<Duration>,
+        text: String,
+    },
+    /// No answer arrived: the request timed out, its connection failed ([`unanswered`]), or the
+    /// connection ended before the answer was read, a body cut off after its status included.
+    Lost(reqwest::Error),
+    /// The request failed in some other way: a redirect the client refused, or a request it
+    /// could not build.
+    Failed(reqwest::Error),
 }
 
 impl Client {
@@ -102,8 +251,9 @@ impl Client {
             protocol::VERSION_HEADER,
             reqwest::header::HeaderValue::from(protocol::VERSION),
         );
+        let timeout = request_timeout();
         let mut builder = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(120))
+            .timeout(timeout)
             .default_headers(speaks)
             .redirect(same_origin_redirects(origin.clone()));
         if origin.starts_with("http://") {
@@ -119,6 +269,12 @@ impl Client {
             session: session
                 .filter(|session| session_id::fits(session))
                 .map(str::to_owned),
+            timeout,
+            retry: Retry {
+                since: Instant::now(),
+                budget: retry_budget(),
+                first: first_pause(),
+            },
         })
     }
 
@@ -134,13 +290,22 @@ impl Client {
     /// route other than a `404` or at `/healthz`, is not taken for such a server: a proxy or a
     /// load balancer answers like that in the server's place.
     ///
+    /// The ask is made once: `ctx protocol` is a probe, which a script repeats until a starting
+    /// server answers and checks between two asks that the server still runs. The ask a request
+    /// makes before it is sent is part of that request instead ([`Client::too_old_for`]).
+    ///
     /// # Errors
     ///
     /// Returns an error when the server cannot be reached, names a version that is not a whole
     /// number, or answers with neither a version nor a success.
     pub fn protocol(&self) -> Result<u32> {
+        self.asked_protocol(Ask::Once)
+    }
+
+    /// [`Client::protocol`], asked as `ask` says.
+    fn asked_protocol(&self, ask: Ask) -> Result<u32> {
         let route = protocol::PROTOCOL_ROUTE;
-        let (status, named) = self.named_protocol(route)?;
+        let (status, named) = self.named_protocol(route, ask)?;
         if let Some(version) = named {
             return Ok(version);
         }
@@ -151,7 +316,7 @@ impl Client {
             );
         }
         let health = protocol::HEALTH_ROUTE;
-        match self.named_protocol(health)? {
+        match self.named_protocol(health, ask)? {
             (_, Some(version)) => Ok(version),
             (probed, None) if probed.is_success() => Ok(0),
             (probed, None) => bail!(
@@ -162,43 +327,82 @@ impl Client {
     }
 
     /// A `GET` of `path`: its status, and the protocol version its answer names in
-    /// [`protocol::VERSION_HEADER`], if any.
-    fn named_protocol(&self, path: &str) -> Result<(reqwest::StatusCode, Option<u32>)> {
-        let response = self
-            .get(path)
-            .send()
-            .with_context(|| format!("asking {}{path}", self.base))?;
-        let status = response.status();
-        let named = response
-            .headers()
-            .get(protocol::VERSION_HEADER)
-            .map(|value| {
-                value
-                    .to_str()
-                    .ok()
-                    .and_then(|text| text.trim().parse().ok())
-                    .with_context(|| {
-                        format!(
-                            "the server's {} header ({status}) at {path} is not a protocol \
-                             version",
-                            protocol::VERSION_HEADER
-                        )
-                    })
-            })
-            .transpose()?;
-        Ok((status, named))
+    /// [`protocol::VERSION_HEADER`], if any. Asked [`Ask::WithinBudget`], a send that gets no
+    /// answer, or a gateway's answer ([`gateway`]) that names no version, is sent again
+    /// ([`Client::pause_before_resend`]).
+    fn named_protocol(&self, path: &str, ask: Ask) -> Result<(reqwest::StatusCode, Option<u32>)> {
+        let url = format!("{}{path}", self.base);
+        let mut pauses = self.retry.pauses();
+        loop {
+            let (why, cause) = match self.carrying(self.http.get(url.as_str())).send() {
+                Ok(response) => {
+                    let status = response.status();
+                    let named = response
+                        .headers()
+                        .get(protocol::VERSION_HEADER)
+                        .map(|value| {
+                            value
+                                .to_str()
+                                .ok()
+                                .and_then(|text| text.trim().parse().ok())
+                                .with_context(|| {
+                                    format!(
+                                        "the server's {} header ({status}) at {path} is not a \
+                                         protocol version",
+                                        protocol::VERSION_HEADER
+                                    )
+                                })
+                        })
+                        .transpose()?;
+                    if named.is_some() || ask == Ask::Once {
+                        return Ok((status, named));
+                    }
+                    // The body tells Cloud Run's `500` from the server's own; one that cannot be
+                    // read is not JSON either.
+                    let text = response.text().unwrap_or_default();
+                    if !gateway(status, &text) {
+                        return Ok((status, None));
+                    }
+                    (
+                        format!("the server answered {status}, naming no protocol version"),
+                        (Cause::Unavailable, Some(Status::Http(status.as_u16()))),
+                    )
+                }
+                Err(failure) if unanswered(&failure) && ask == Ask::WithinBudget => {
+                    let cause = lost(&failure);
+                    (format!("{:#}", anyhow::Error::new(failure)), (cause, None))
+                }
+                Err(failure) => return Err(unreached(&url, failure)),
+            };
+            self.pause_before_resend(&url, path, &why, pauses.next(), false, cause)?;
+        }
     }
 
-    /// A `GET` of `path` on the server, carrying the caller's identity token and session.
+    /// A `GET` of `path` on the server, carrying the caller's identity token, session and
+    /// deadline ([`Client::carrying`]).
     fn get(&self, path: &str) -> reqwest::blocking::RequestBuilder {
-        let mut request = self.http.get(format!("{}{path}", self.base));
+        self.carrying(self.http.get(format!("{}{path}", self.base)))
+    }
+
+    /// `request` with the caller's identity token and session, and its deadline in
+    /// [`protocol::DEADLINE_HEADER`]: the milliseconds this client will wait for the answer, its
+    /// request timeout, which the server counts from when the request reaches it and drops the
+    /// request if it has not started it by then. No clock of the client's goes into it, and each
+    /// request names the whole timeout, a request sent again too.
+    fn carrying(
+        &self,
+        mut request: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
         if let Some(session) = &self.session {
             request = request.header(session_id::HEADER, session);
         }
-        request
+        request.header(
+            protocol::DEADLINE_HEADER,
+            self.timeout.as_millis().to_string(),
+        )
     }
 
     /// Runs one command on the server and returns what it printed. `drafts` are the files on
@@ -208,14 +412,18 @@ impl Client {
     ///
     /// Returns an error when the server cannot be reached or refuses the command.
     pub fn command(&self, argv: &[String], drafts: &[Draft]) -> Result<Captured> {
-        let value = self.post(
+        let (status, value) = self.post(
             COMMAND_ROUTE,
             &CommandRequest {
                 argv: argv.to_vec(),
                 drafts: drafts.to_vec(),
             },
         )?;
-        serde_json::from_value(value).context("decoding the server's answer")
+        Failure::decode(
+            value,
+            Some(Status::Http(status.as_u16())),
+            "the server's answer",
+        )
     }
 
     /// Writes one record through the server. With `expect_sha256`, the hash of the record the
@@ -234,10 +442,19 @@ impl Client {
         session: &str,
     ) -> Result<Written> {
         if expect_sha256.is_some() {
-            if let Some(server) = self.too_old_for_the_guard()? {
+            if let Some(server) = self.too_old_for(protocol::GUARDED_SINCE)? {
                 return Ok(Written::ServerTooOld(server));
             }
         }
+        let read_with;
+        let resend = if expect_sha256.is_some() {
+            Resend::Again
+        } else {
+            read_with = format!("ctx record show {path}");
+            Resend::Never {
+                read_with: &read_with,
+            }
+        };
         self.write(
             PUT_ROUTE,
             &PutRequest {
@@ -246,6 +463,7 @@ impl Client {
                 expect_sha256: expect_sha256.map(str::to_owned),
                 session: Some(session.to_owned()),
             },
+            resend,
         )
     }
 
@@ -258,28 +476,41 @@ impl Client {
     /// other than a check finding or a stale record.
     pub fn put_batch(&self, records: Vec<RecordFile>, session: &str) -> Result<Written> {
         if records.iter().any(|record| record.expect_sha256.is_some()) {
-            if let Some(server) = self.too_old_for_the_guard()? {
+            if let Some(server) = self.too_old_for(protocol::GUARDED_SINCE)? {
                 return Ok(Written::ServerTooOld(server));
             }
         }
+        let read_with;
+        let resend = if records.iter().all(|record| record.expect_sha256.is_some()) {
+            Resend::Again
+        } else {
+            read_with = reads_of(records.iter().map(|record| record.path.as_str()));
+            Resend::Never {
+                read_with: &read_with,
+            }
+        };
         self.write(
             PUT_BATCH_ROUTE,
             &PutBatchRequest {
                 records,
                 session: Some(session.to_owned()),
             },
+            resend,
         )
     }
 
-    /// The protocol the server speaks when it is older than [`protocol::GUARDED_SINCE`], and so
-    /// would take `expect_sha256` for a field it does not know and write the record unchecked;
-    /// `None` when it checks it.
-    fn too_old_for_the_guard(&self) -> Result<Option<u32>> {
-        let server = self.protocol()?;
-        Ok((server < protocol::GUARDED_SINCE).then_some(server))
+    /// The protocol the server speaks when it is older than `since`, one of the `*_SINCE`
+    /// constants of [`protocol`], and so would misread or not have what the request needs.
+    /// `None` when the server is new enough. The ask changes nothing and is part of the request
+    /// it comes before, so it is sent again within the client's budget, as a request safe to send
+    /// again is: a guarded write whose ask failed at once would never reach its own resends.
+    fn too_old_for(&self, since: u32) -> Result<Option<u32>> {
+        let server = self.asked_protocol(Ask::WithinBudget)?;
+        Ok((server < since).then_some(server))
     }
 
-    /// Removes one record through the server.
+    /// Removes one record through the server. A delete names no hash of what it removes, so
+    /// one that gets no answer is never sent again ([`Resend::Never`]).
     ///
     /// # Errors
     ///
@@ -292,14 +523,114 @@ impl Client {
                 path: path.to_owned(),
                 session: Some(session.to_owned()),
             },
+            Resend::Never {
+                read_with: &format!("ctx record show {path}"),
+            },
         )
+    }
+
+    /// Removes records and writes records through the server in one commit, or none of it,
+    /// checked as one change: a record a page links goes together with the page's put that takes
+    /// the link out. Each delete names the hash of the record its writer read. The change is
+    /// sent again after no answer or a gateway's answer only when each put names its expected
+    /// hash too ([`Resend::Again`]); it is sent only to a server that takes it
+    /// ([`protocol::CHANGED_SINCE`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the server cannot be reached or the write fails for a reason
+    /// other than a check finding or a stale record.
+    pub fn change(
+        &self,
+        deletes: Vec<DeleteFile>,
+        puts: Vec<RecordFile>,
+        session: &str,
+    ) -> Result<Written> {
+        if let Some(server) = self.too_old_for(protocol::CHANGED_SINCE)? {
+            return Ok(Written::TooOldForChange(server));
+        }
+        let read_with;
+        let resend = if puts.iter().all(|record| record.expect_sha256.is_some()) {
+            Resend::Again
+        } else {
+            read_with = reads_of(
+                deletes
+                    .iter()
+                    .map(|delete| delete.path.as_str())
+                    .chain(puts.iter().map(|record| record.path.as_str())),
+            );
+            Resend::Never {
+                read_with: &read_with,
+            }
+        };
+        self.write(
+            CHANGE_ROUTE,
+            &ChangeRequest {
+                deletes,
+                puts,
+                session: Some(session.to_owned()),
+                thread: None,
+            },
+            resend,
+        )
+    }
+
+    /// Sends one change stamped with the thread whose extraction made it, so the server writes
+    /// the thread's ledger entry; a change with no puts writes only the entry. Every put names
+    /// its expected hash, so the change is safe to send again ([`Resend::Again`]): after no
+    /// answer, a gateway's answer or a deferral, within the client's budget. A `written` stamp
+    /// sent again after its commit landed keeps the entry its first send wrote. It is sent only
+    /// to a server that takes the stamp ([`protocol::LEDGER_SINCE`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the server is older than the stamp, cannot be reached, or refuses
+    /// the change for a reason other than a check finding or a stale record, such as a stamp
+    /// the store contradicts.
+    pub fn stamped_change(
+        &self,
+        puts: Vec<RecordFile>,
+        session: &str,
+        stamp: protocol::ThreadStamp,
+    ) -> Result<Stamped> {
+        if let Some(server) = self.too_old_for(protocol::LEDGER_SINCE)? {
+            bail!(
+                "server too old for the thread ledger: it speaks protocol {server}, a stamped \
+                 change needs {}; nothing was written",
+                protocol::LEDGER_SINCE
+            );
+        }
+        let request = ChangeRequest {
+            deletes: Vec::new(),
+            puts,
+            session: Some(session.to_owned()),
+            thread: Some(stamp),
+        };
+        let (status, value, sent_again) = self.answer_again(CHANGE_ROUTE, &request)?;
+        match classify(CHANGE_ROUTE, status, &value, sent_again)? {
+            Some(Written::Refused(refused)) => return Ok(Stamped::Refused(refused)),
+            Some(Written::Stale(stale)) => return Ok(Stamped::Stale(stale)),
+            Some(_) | None => {}
+        }
+        if !status.is_success() {
+            return Err(Failure::answered(status, error_text(status, &value)));
+        }
+        let answered: protocol::StampedChange = serde_json::from_value(value).map_err(|error| {
+            Failure::error(
+                Cause::Malformed,
+                Some(Status::Http(status.as_u16())),
+                format!("the server answered a stamped change without its ledger entry: {error}"),
+            )
+        })?;
+        Ok(Stamped::Answered(answered))
     }
 
     /// Moves the agent marker through the server.
     ///
     /// An advance to a window named by its id is sent again while the server defers it, as a
-    /// record write is. An advance to `newest` is not: `newest` is resolved when the server
-    /// moves the marker, and a window completed during the pause would be passed over unread.
+    /// record write is, and after no answer or a gateway's ([`Resend::Again`]). An advance to
+    /// `newest` is not: `newest` is resolved when the server moves the marker, and a window
+    /// completed during the pause would be passed over unread.
     ///
     /// # Errors
     ///
@@ -310,15 +641,20 @@ impl Client {
             session: Some(session.to_owned()),
         };
         let (status, value) = if window == "newest" {
-            self.answer(MARKER_ROUTE, &request)?
+            let (status, _, value) = self.answer_once(MARKER_ROUTE, &request, "ctx marker show")?;
+            (status, value)
         } else {
-            self.answer_write(MARKER_ROUTE, &request)?
+            let (status, value, _) = self.answer_again(MARKER_ROUTE, &request)?;
+            (status, value)
         };
         if !status.is_success() {
-            bail!("{}", error_text(status, &value));
+            return Err(Failure::answered(status, error_text(status, &value)));
         }
-        let answer: MarkerResponse = serde_json::from_value(value)
-            .context("decoding the marker the server answered with")?;
+        let answer: MarkerResponse = Failure::decode(
+            value,
+            Some(Status::Http(status.as_u16())),
+            "the marker the server answered with",
+        )?;
         Ok(answer.marker)
     }
 
@@ -326,6 +662,7 @@ impl Client {
     ///
     /// It is sent again while the server defers it, as a record write is: it names its window
     /// and the message its page ends with, and the same page recorded twice is recorded once.
+    /// One that gets no answer is not sent again ([`Resend::Never`]).
     ///
     /// # Errors
     ///
@@ -336,12 +673,15 @@ impl Client {
             session: Some(session.to_owned()),
             window: window.to_owned(),
         };
-        let (status, value) = self.answer_write(PAGE_ROUTE, &request)?;
+        let (status, value) = self.answer_write(PAGE_ROUTE, &request, "ctx marker show")?;
         if !status.is_success() {
-            bail!("{}", error_text(status, &value));
+            return Err(Failure::answered(status, error_text(status, &value)));
         }
-        let answer: PageResponse = serde_json::from_value(value)
-            .context("decoding the page record the server answered with")?;
+        let answer: PageResponse = Failure::decode(
+            value,
+            Some(Status::Http(status.as_u16())),
+            "the page record the server answered with",
+        )?;
         Ok(answer.page)
     }
 
@@ -368,6 +708,10 @@ impl Client {
                 protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
                 Some(("record", record)),
             ),
+            Scope::Tracked(record) => (
+                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
+                Some(("tracked", record)),
+            ),
         };
         let mut request = self.get(&path).query(&[
             ("max_subjects", limits.max_subjects.to_string()),
@@ -383,63 +727,56 @@ impl Client {
         let text = response
             .text()
             .with_context(|| format!("reading the answer to {path} ({status})"))?;
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
-            let start: String = text.trim().chars().take(200).collect();
-            bail!("the server answered {status} to {path}, not in JSON: {start}");
-        };
+        let value = answer_body(&path, status, &text)?;
         if !status.is_success() {
-            bail!("{}", error_text(status, &value));
+            return Err(Failure::answered(status, error_text(status, &value)));
         }
-        serde_json::from_value(value).context("decoding the context the server answered with")
+        Failure::decode(
+            value,
+            Some(Status::Http(status.as_u16())),
+            "the context the server answered with",
+        )
     }
 
-    fn write(&self, path: &str, body: &impl Serialize) -> Result<Written> {
-        let (status, value) = self.answer_write(path, body)?;
-        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
-            // A refusal carries the findings that refused the write. Without them the caller
-            // has nothing to act on, and the answer is not a refusal this client knows.
-            let refused = Refused::deserialize(&value).with_context(|| {
-                format!(
-                    "the server answered {status} to {path} without the findings that refused it: {value}"
-                )
-            })?;
-            return Ok(Written::Refused(refused));
-        }
-        if status == reqwest::StatusCode::CONFLICT
-            && value.get("code").and_then(Value::as_str) == Some(STALE_RECORD)
-        {
-            let stale = Stale::deserialize(&value).with_context(|| {
-                format!("the server answered {status} {STALE_RECORD} to {path} without its paths: {value}")
-            })?;
-            return Ok(Written::Stale(stale));
+    /// Sends one write and reads its answer as a write's: a commit, a refusal, or a stale record.
+    /// One safe to send again is sent again after no answer, a gateway's answer or a deferral
+    /// ([`Client::answer_again`]); any other only after a deferral ([`Client::answer_write`]). A
+    /// stale record after such a write was sent again adds [`EARLIER_SEND`] to its reason.
+    fn write(&self, path: &str, body: &impl Serialize, resend: Resend<'_>) -> Result<Written> {
+        let (status, value, sent_again) = match resend {
+            Resend::Again => self.answer_again(path, body)?,
+            Resend::Never { read_with } => {
+                let (status, value) = self.answer_write(path, body, read_with)?;
+                (status, value, false)
+            }
+        };
+        if let Some(written) = classify(path, status, &value, sent_again)? {
+            return Ok(written);
         }
         if !status.is_success() {
-            bail!("{}", error_text(status, &value));
+            return Err(Failure::answered(status, error_text(status, &value)));
         }
-        let committed: Committed = serde_json::from_value(value)
-            .map_err(|_| anyhow!("the server answered without a commit"))?;
+        let committed: Committed = serde_json::from_value(value).map_err(|_| {
+            Failure::error(
+                Cause::Malformed,
+                Some(Status::Http(status.as_u16())),
+                "the server answered without a commit".to_owned(),
+            )
+        })?;
         Ok(Written::Committed(committed))
     }
 
-    fn post(&self, path: &str, body: &impl Serialize) -> Result<Value> {
-        let (status, value) = self.answer(path, body)?;
+    fn post(&self, path: &str, body: &impl Serialize) -> Result<(reqwest::StatusCode, Value)> {
+        // `/v1/command` carries reads only, so one sent twice changes nothing.
+        let (status, value, _) = self.answer_again(path, body)?;
         if !status.is_success() {
-            bail!("{}", error_text(status, &value));
+            return Err(Failure::answered(status, error_text(status, &value)));
         }
-        Ok(value)
+        Ok((status, value))
     }
 
-    /// Sends one request and reads the answer: its status, and its body as JSON.
-    ///
-    /// The status is read first. Cloud Run, a load balancer or a proxy can answer in place of
-    /// the server, in text or HTML, and the status is the part of such an answer a caller can
-    /// act on: it is reported with the start of the body.
-    fn answer(&self, path: &str, body: &impl Serialize) -> Result<(reqwest::StatusCode, Value)> {
-        let response = self.send(path, body)?;
-        read_answer(path, response)
-    }
-
-    /// Sends one write and reads the answer, sending it again while the server defers it.
+    /// Sends a write that is not safe to send again ([`Resend::Never`]) and reads the answer,
+    /// sending it again only while the server defers it.
     ///
     /// A server copy that a rollout just started answers a write `503` with `Retry-After` until
     /// it takes the write lease over from the copy it replaces, and any copy answers so when the
@@ -447,70 +784,332 @@ impl Client {
     /// write that published nothing: from the lease check it makes before the write has changed
     /// anything, or once it has put its clone back and seen that the remote does not hold the
     /// commit. So the write is sent again after that pause and is applied once at most. The
-    /// pauses a write waits add up to at most [`DEFERRAL_BOUND`]: a pause that would take it past
-    /// that is not waited, and the write fails, saying why. Each try still has the client's own
-    /// request timeout.
+    /// pauses add up to at most [`DEFERRAL_BOUND`]: a pause that would take it past that is not
+    /// waited, and the write fails, saying why. Each try still has the client's own request
+    /// timeout.
     fn answer_write(
         &self,
         path: &str,
         body: &impl Serialize,
+        read_with: &str,
     ) -> Result<(reqwest::StatusCode, Value)> {
         let started = Instant::now();
         loop {
-            let response = self.send(path, body)?;
-            let pause = deferral_pause(&response);
-            let (status, value) = read_answer(path, response)?;
+            let (status, pause, value) = self.answer_once(path, body, read_with)?;
             let Some(pause) = pause else {
                 return Ok((status, value));
             };
             let waited = started.elapsed();
             if waited.saturating_add(pause) > DEFERRAL_BOUND {
-                bail!(
-                    "{}; it asked for the write again in {} s, which would take it past the {} s \
-                     a write waits for a server handing its write lease over ({} s waited), so \
-                     nothing was written",
-                    error_text(status, &value),
-                    pause.as_secs(),
-                    DEFERRAL_BOUND.as_secs(),
-                    waited.as_secs()
-                );
+                return Err(Failure::error(
+                    Cause::Unavailable,
+                    Some(Status::Http(status.as_u16())),
+                    format!(
+                        "{}; it asked for the write again in {} s, which would take it past the \
+                         {} s a write waits for a server handing its write lease over ({} s \
+                         waited), so nothing was written",
+                        error_text(status, &value),
+                        pause.as_secs(),
+                        DEFERRAL_BOUND.as_secs(),
+                        waited.as_secs()
+                    ),
+                ));
             }
-            // A closed standard error must not stop the write, which `eprintln!` would do.
-            let _ = writeln!(
-                std::io::stderr(),
-                "{}",
-                redact::one_line(&format!(
-                    "ctx: {path}: {}; sending it again in {} s",
-                    error_text(status, &value),
-                    pause.as_secs()
-                ))
-            );
+            say(&format!(
+                "ctx: {path}: {}; sending it again in {} s",
+                error_text(status, &value),
+                pause.as_secs()
+            ));
             std::thread::sleep(pause);
         }
     }
 
-    fn send(&self, path: &str, body: &impl Serialize) -> Result<reqwest::blocking::Response> {
-        let mut request = self.http.post(format!("{}{path}", self.base)).json(body);
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
+    /// Sends a request that is safe to send again ([`Resend::Again`]) and reads the answer,
+    /// sending the identical request again while it gets no answer — a timeout, a connection
+    /// error, a body the connection cut off after the status — or a gateway's answer
+    /// ([`gateway`]), each time after the next of its pauses, and while the server defers it,
+    /// after the pause the server asks for. Every pause counts against the client's budget
+    /// ([`Client::pause_before_resend`]). Each line it writes names reqwest's whole cause chain,
+    /// `operation timed out` included, which the job log reads, and so does the error once the
+    /// budget is spent. Answers the status, the body as JSON, and whether the request was sent
+    /// again after no answer or a gateway's answer, after which an earlier send may have been
+    /// carried out; a deferral says it was not, so it does not count.
+    fn answer_again(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<(reqwest::StatusCode, Value, bool)> {
+        let url = format!("{}{path}", self.base);
+        let mut pauses = self.retry.pauses();
+        let mut resent = false;
+        loop {
+            let (why, pause, deferred, cause) = match self.send(&url, body) {
+                Sent::Answer {
+                    status,
+                    pause: Some(pause),
+                    text,
+                } => (
+                    answer_text(status, &text),
+                    pause,
+                    true,
+                    (Cause::Unavailable, Some(Status::Http(status.as_u16()))),
+                ),
+                Sent::Answer { status, text, .. } if gateway(status, &text) => (
+                    answer_text(status, &text),
+                    pauses.next(),
+                    false,
+                    (Cause::Unavailable, Some(Status::Http(status.as_u16()))),
+                ),
+                Sent::Answer { status, text, .. } => {
+                    return Ok((status, answer_body(path, status, &text)?, resent));
+                }
+                // reqwest's own `Display` names only the request; its cause, such as `operation
+                // timed out`, is in the chain.
+                Sent::Lost(failure) => {
+                    let cause = lost(&failure);
+                    (
+                        format!("{:#}", anyhow::Error::new(failure)),
+                        pauses.next(),
+                        false,
+                        (cause, None),
+                    )
+                }
+                Sent::Failed(failure) => return Err(unreached(&url, failure)),
+            };
+            self.pause_before_resend(&url, path, &why, pause, deferred, cause)?;
+            resent |= !deferred;
         }
-        if let Some(session) = &self.session {
-            request = request.header(session_id::HEADER, session);
+    }
+
+    /// Waits `pause` before a request safe to send again is sent again after `why`, with one line
+    /// on standard error: `sending it again in` after a deferral, as any deferred write's line
+    /// says, and `sending the same request again in` after no answer or a gateway's. Fails
+    /// instead, naming `why` and the budget, when the send after the pause would start past the
+    /// client's budget ([`Retry`]), with `cause`, the cause and status of the last try.
+    fn pause_before_resend(
+        &self,
+        url: &str,
+        path: &str,
+        why: &str,
+        pause: Duration,
+        deferred: bool,
+        (cause, status): (Cause, Option<Status>),
+    ) -> Result<()> {
+        let spent = self.retry.since.elapsed();
+        let budget = self.retry.budget;
+        if spent.saturating_add(pause) > budget {
+            return Err(Failure::error(
+                cause,
+                status,
+                format!(
+                    "asking {url}: {why}; ctx gave up on it: after a pause of {}, the next send \
+                     would start past the {} budget for sending a request again ({} spent)",
+                    seconds(pause),
+                    seconds(budget),
+                    seconds(spent)
+                ),
+            ));
         }
-        request
-            .send()
-            .with_context(|| format!("asking {}{path}", self.base))
+        let again = if deferred {
+            "sending it again in"
+        } else {
+            "sending the same request again in"
+        };
+        say(&format!(
+            "ctx: {path}: {why}; {again} {} ({} of the {} budget spent)",
+            seconds(pause),
+            seconds(spent),
+            seconds(budget)
+        ));
+        std::thread::sleep(pause);
+        Ok(())
+    }
+
+    /// Sends a request that is not safe to send again ([`Resend::Never`]) once, and reads its
+    /// answer: its status, the pause a deferral asks for ([`deferral_pause`]) and its body as
+    /// JSON. One that gets no answer, other than a connection that failed before it was sent, or
+    /// a gateway's answer that is no deferral ([`gateway`]), neither of which says whether the
+    /// server ran it, fails with an error that says the write may still be applied and to read
+    /// with `read_with` before sending it again. After no answer the error names reqwest's whole
+    /// cause chain, `operation timed out` included, which the job log reads.
+    fn answer_once(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+        read_with: &str,
+    ) -> Result<(reqwest::StatusCode, Option<Duration>, Value)> {
+        let url = format!("{}{path}", self.base);
+        let (what, detail, (cause, status)) = match self.send(&url, body) {
+            Sent::Answer {
+                status,
+                pause: None,
+                text,
+            } if gateway(status, &text) => (
+                format!(
+                    "{}; that answer does not say whether the write landed",
+                    answer_text(status, &text)
+                ),
+                String::new(),
+                (Cause::Unavailable, Some(Status::Http(status.as_u16()))),
+            ),
+            Sent::Answer {
+                status,
+                pause,
+                text,
+            } => return Ok((status, pause, answer_body(path, status, &text)?)),
+            Sent::Lost(failure) if !failure.is_connect() => {
+                let what = if failure.is_timeout() {
+                    format!(
+                        "the server did not answer within {} s",
+                        self.timeout.as_secs()
+                    )
+                } else {
+                    "the connection ended before the server's answer was read".to_owned()
+                };
+                let cause = lost(&failure);
+                (
+                    what,
+                    format!(" ({:#})", anyhow::Error::new(failure)),
+                    (cause, None),
+                )
+            }
+            Sent::Lost(failure) | Sent::Failed(failure) => return Err(unreached(&url, failure)),
+        };
+        Err(Failure::error(
+            cause,
+            status,
+            format!(
+                "asking {url}: {what}, so this write may still be applied: read with \
+                 `{read_with}` before sending it again{detail}"
+            ),
+        ))
+    }
+
+    /// Sends one `POST` of `body` to `url` and reads what came of it.
+    fn send(&self, url: &str, body: &impl Serialize) -> Sent {
+        match self.carrying(self.http.post(url).json(body)).send() {
+            Ok(response) => {
+                let status = response.status();
+                let pause = deferral_pause(&response);
+                match response.text() {
+                    Ok(text) => Sent::Answer {
+                        status,
+                        pause,
+                        text,
+                    },
+                    // A failure while reading a body whose status had arrived lost the answer,
+                    // whatever kind of error reqwest names for it.
+                    Err(failure) => Sent::Lost(failure),
+                }
+            }
+            Err(failure) if unanswered(&failure) => Sent::Lost(failure),
+            Err(failure) => Sent::Failed(failure),
+        }
     }
 }
 
-/// The longest a write waits in all for a server copy that defers it while it takes the write
-/// lease over: more than the 120 seconds a takeover can take, with room for the old copy to stop.
+/// Writes one line on standard error, with control characters shown as spaces. A closed
+/// standard error must not stop the request, which `eprintln!` would do.
+fn say(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{}", redact::one_line(line));
+}
+
+/// `duration` as a line says it: whole seconds, `5 s`, or tenths when it is not a whole number
+/// of them, as a test's shortened pause is, `0.1 s`.
+fn seconds(duration: Duration) -> String {
+    if duration.subsec_millis() == 0 {
+        format!("{} s", duration.as_secs())
+    } else {
+        format!("{:.1} s", duration.as_secs_f64())
+    }
+}
+
+/// What an answer says, as a line or an error names it: the server's own message when the body
+/// is JSON that carries one, else the status and the start of the body, which a gateway that
+/// answers in the server's place writes in text or HTML.
+fn answer_text(status: reqwest::StatusCode, text: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        return error_text(status, &value);
+    }
+    let start = body_start(text);
+    if start.is_empty() {
+        format!("the server answered {status}")
+    } else {
+        format!("the server answered {status}, not in JSON: {start}")
+    }
+}
+
+/// A write's answer to `path` as a refusal by its checks or a stale record, when it is one. A
+/// stale record after the write was sent again (`sent_again`) adds [`EARLIER_SEND`] to its
+/// reason.
+fn classify(
+    path: &str,
+    status: reqwest::StatusCode,
+    value: &Value,
+    sent_again: bool,
+) -> Result<Option<Written>> {
+    if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        let refused = Refused::deserialize(value).with_context(|| {
+            format!(
+                "the server answered {status} to {path} without the findings that refused it: {value}"
+            )
+        })?;
+        return Ok(Some(Written::Refused(refused)));
+    }
+    if status == reqwest::StatusCode::CONFLICT
+        && value.get("code").and_then(Value::as_str) == Some(STALE_RECORD)
+    {
+        let mut stale = Stale::deserialize(value).with_context(|| {
+            format!(
+                "the server answered {status} {STALE_RECORD} to {path} without its paths: {value}"
+            )
+        })?;
+        if sent_again {
+            stale.error.push_str(EARLIER_SEND);
+        }
+        return Ok(Some(Written::Stale(stale)));
+    }
+    Ok(None)
+}
+
+/// Whether a request got no answer: it timed out, or its connection failed or ended before the
+/// answer was read. A redirect the client refused is no such failure, nor is a request it could
+/// not build.
+fn unanswered(failure: &reqwest::Error) -> bool {
+    !failure.is_redirect()
+        && (failure.is_timeout()
+            || failure.is_connect()
+            || failure.is_request()
+            || failure.is_body())
+}
+
+/// The reads that show whether a write of `paths` landed, one `ctx record show <path>` for each,
+/// as a never-resent write's error names them: separated so that each sits in its own backticks
+/// there.
+fn reads_of<'a>(paths: impl Iterator<Item = &'a str>) -> String {
+    paths
+        .map(|path| format!("ctx record show {path}"))
+        .collect::<Vec<_>>()
+        .join("`, `")
+}
+
+/// The longest a write that is not safe to send again ([`Resend::Never`]) waits in all for a
+/// server copy that defers it while it takes the write lease over: more than the 120 seconds a
+/// takeover can take, with room for the old copy to stop. A write safe to send again waits
+/// within its budget instead ([`Retry`]).
 const DEFERRAL_BOUND: Duration = Duration::from_secs(180);
+
+/// What a stale-record refusal adds to its reason when its write was sent again after no answer
+/// or a gateway's answer: an earlier send may have been carried out, and be the change the
+/// refusal names. It goes after the server's reason, so the reason still starts `stale_record: `,
+/// which a session's record tool reads.
+const EARLIER_SEND: &str = "; an earlier send of this write got no answer or a gateway's answer \
+                            and may be the write that changed it: read it before writing again";
 
 /// The pause a server asks for when it defers a write: `503` with `Retry-After` in whole
 /// seconds, at least 1 so the client never sends again at once. Any other answer is not a
 /// deferral, a `503` with no `Retry-After` among them: that one may be an outcome the server
-/// cannot tell, which a second send could write twice.
+/// cannot tell, which a second send of a write not safe to send again could write twice.
 fn deferral_pause(response: &reqwest::blocking::Response) -> Option<Duration> {
     if response.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE {
         return None;
@@ -526,20 +1125,49 @@ fn deferral_pause(response: &reqwest::blocking::Response) -> Option<Duration> {
     Some(Duration::from_secs(seconds.max(1)))
 }
 
-/// Reads an answer: its status, and its body as JSON, or why it is not JSON.
-fn read_answer(
-    path: &str,
-    response: reqwest::blocking::Response,
-) -> Result<(reqwest::StatusCode, Value)> {
-    let status = response.status();
-    let text = response
-        .text()
-        .with_context(|| format!("reading the answer to {path} ({status})"))?;
-    if let Ok(value) = serde_json::from_str(&text) {
-        return Ok((status, value));
+/// The body of an answer as JSON, or why it is not JSON. The status is read first: Cloud Run, a
+/// load balancer or a proxy can answer in place of the server, in text or HTML, and the status
+/// is the part of such an answer a caller can act on, so it is reported with the start of the
+/// body. An error answer in text, such as a body over the server's limit refused in axum's own
+/// words, is refused or unavailable by its status; only a success that is no JSON is malformed.
+fn answer_body(path: &str, status: reqwest::StatusCode, text: &str) -> Result<Value> {
+    if let Ok(value) = serde_json::from_str(text) {
+        return Ok(value);
     }
-    let start: String = text.trim().chars().take(200).collect();
-    bail!("the server answered {status} to {path}, not in JSON: {start}")
+    let message = format!(
+        "the server answered {status} to {path}, not in JSON: {}",
+        body_start(text)
+    );
+    Err(if status.is_success() {
+        Failure::error(
+            Cause::Malformed,
+            Some(Status::Http(status.as_u16())),
+            message,
+        )
+    } else {
+        Failure::answered(status, message)
+    })
+}
+
+/// The error of a request that never reached the server, such as one whose connection failed
+/// before it was sent: unavailable, with reqwest's cause chain under `asking <url>`.
+fn unreached(url: &str, failure: reqwest::Error) -> anyhow::Error {
+    anyhow::Error::new(failure).context(Failure::unreached(url))
+}
+
+/// The cause of a request that got no answer: a timeout, or a connection that failed or ended.
+fn lost(failure: &reqwest::Error) -> Cause {
+    if failure.is_timeout() {
+        Cause::Timeout
+    } else {
+        Cause::Unavailable
+    }
+}
+
+/// The start of an answer's body as an error or a line quotes it: its first 200 characters,
+/// trimmed.
+fn body_start(text: &str) -> String {
+    text.trim().chars().take(200).collect()
 }
 
 /// What a write did, as the client reports it.
@@ -552,6 +1180,19 @@ pub enum Written {
     /// The write guards a record and the server speaks this protocol, older than
     /// [`protocol::GUARDED_SINCE`], so it was not sent.
     ServerTooOld(u32),
+    /// The write is one change and the server speaks this protocol, older than
+    /// [`protocol::CHANGED_SINCE`], so it was not sent.
+    TooOldForChange(u32),
+}
+
+/// What a stamped change did.
+#[derive(Debug)]
+pub enum Stamped {
+    /// The server wrote the thread's ledger entry, after the commit for a change that wrote.
+    Answered(protocol::StampedChange),
+    Refused(Refused),
+    /// A record the change guards changed since its writer read it, so nothing was written.
+    Stale(Stale),
 }
 
 /// Why a guarded write was not sent to a server of protocol `server`.
@@ -563,8 +1204,25 @@ fn too_old(server: u32) -> String {
     )
 }
 
-/// Prints why a guarded write was not made and fails the command: the JSON error envelope, or
-/// the reason alone as text, on standard output, where a refusal is printed too.
+/// Why a change was not sent to a server of protocol `server`.
+fn too_old_for_change(server: u32) -> String {
+    format!(
+        "server too old for one change: it speaks protocol {server}, one change needs {}; \
+         nothing was written",
+        protocol::CHANGED_SINCE
+    )
+}
+
+/// Why `<command> <flag>` was not sent to a server of protocol `server`, older than `since`.
+fn too_old_for_flag(command: &str, flag: &str, since: u32, server: u32) -> String {
+    format!(
+        "server too old for {command} {flag}: it speaks protocol {server}, {flag} needs {since}; \
+         nothing was asked"
+    )
+}
+
+/// Prints why a request was not sent and fails the command: the JSON error envelope, or the
+/// reason alone as text, on standard output, where a refusal is printed too.
 fn report_unwritten(
     reason: String,
     json: bool,
@@ -614,7 +1272,11 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
         // configured.
         if matches!(
             route,
-            Remote::Put { .. } | Remote::PutBatch { .. } | Remote::Rm { .. }
+            Remote::Put { .. }
+                | Remote::PutBatch { .. }
+                | Remote::Rm { .. }
+                | Remote::Change { .. }
+                | Remote::Settle(_)
         ) {
             bail!("no ctx server is configured; set CTX_SERVER or server in the user config");
         }
@@ -667,11 +1329,21 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
             let records = batch_records(source)?;
             let paths: Vec<String> = records.iter().map(|record| record.path.clone()).collect();
             let written = client()?.put_batch(records, &session)?;
-            report_batch(written, cli.json, &paths, sink).map(Some)
+            report_batch(written, cli.json, "record put", &paths, sink).map(Some)
         }
         Remote::Rm { path } => {
             let written = client()?.delete(path, &session)?;
             report_write(written, cli.json, "record rm", path, sink).map(Some)
+        }
+        Remote::Change {
+            path,
+            expect_sha256,
+            also_rm,
+            puts,
+        } => {
+            let (paths, written) =
+                change_through(&client()?, path, expect_sha256, also_rm, puts, &session)?;
+            report_batch(written, cli.json, "record rm", &paths, sink).map(Some)
         }
         Remote::MarkerAdvance { window } => {
             let marker = client()?.marker_advance(window, &session)?;
@@ -693,21 +1365,74 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
             Ok(Some(Outcome::Pass))
         }
         Remote::Protocol => report_protocol(sink, cli.json, Some(client()?.protocol()?)).map(Some),
-        Remote::Forward => {
-            let argv = forwarded_argv()?;
-            let drafts = local_drafts(&cli.command)?;
-            let captured = client()?.command(&argv, &drafts)?;
-            // The server prints source text without control characters and escapes them in
-            // JSON; text from a server that does not is cleaned here too.
-            if cli.json {
-                write!(sink.out, "{}", captured.stdout)?;
-            } else {
-                write!(sink.out, "{}", output::printable(&captured.stdout))?;
-            }
-            write!(sink.err, "{}", output::printable(&captured.stderr))?;
-            Ok(Some(Outcome::Code(captured.exit_code)))
+        Remote::Forward => forward(cli, &client()?, sink).map(Some),
+        Remote::Settle(arguments) => {
+            crate::settle::run(&client()?, &session, arguments, cli.json, sink).map(Some)
         }
     }
+}
+
+/// The flag of a read command that a server takes only from a newer protocol than the command
+/// itself: the command's name, the flag, and the oldest protocol that takes it.
+fn later_flag(command: &Command) -> Option<(&'static str, &'static str, u32)> {
+    match command {
+        Command::Dossier { named: true, .. } => Some(("dossier", "--named", protocol::NAMED_SINCE)),
+        Command::Open { kind: Some(_), .. } => Some(("open", "--kind", protocol::OPEN_KIND_SINCE)),
+        Command::Thread { unit: Some(_), .. } => Some(("thread", "--unit", protocol::LEDGER_SINCE)),
+        _ => None,
+    }
+}
+
+/// Runs a read command on the server and prints its answer. A command whose flag only a later
+/// protocol takes ([`later_flag`]: `dossier --named`, `open --kind`, `thread --unit`) goes only
+/// to a server of that protocol or later, and an older one is asked nothing.
+fn forward(cli: &Cli, client: &Client, sink: &mut Sink<'_>) -> Result<Outcome> {
+    if let Some((command, flag, since)) = later_flag(&cli.command) {
+        if let Some(server) = client.too_old_for(since)? {
+            let reason = too_old_for_flag(command, flag, since, server);
+            return report_unwritten(reason, cli.json, command, sink);
+        }
+    }
+    let argv = forwarded_argv()?;
+    let drafts = local_drafts(&cli.command)?;
+    let captured = client.command(&argv, &drafts)?;
+    report_forwarded(&captured, cli.json, sink)
+}
+
+/// Prints what a forwarded command printed, on this process's standard output and error, and
+/// answers its exit code. The server prints source text without control characters and escapes
+/// them in JSON; text from a server that does not is cleaned here too.
+fn report_forwarded(captured: &Captured, json: bool, sink: &mut Sink<'_>) -> Result<Outcome> {
+    if json {
+        write!(sink.out, "{}", captured.stdout)?;
+    } else {
+        write!(sink.out, "{}", output::printable(&captured.stdout))?;
+    }
+    write!(sink.err, "{}", output::printable(&captured.stderr))?;
+    Ok(Outcome::Code(captured.exit_code))
+}
+
+/// Sends `ctx record rm --expect-sha256`'s one change through `client`: the removal of `path`,
+/// with the hash `expect`, and of each `[path, hash]` of `also_rm`, with the put of each `[path,
+/// file, hash]` of `puts` ([`change_deletes`], [`change_puts`]). Answers the paths the change
+/// names, deletes first, and what the server did.
+fn change_through(
+    client: &Client,
+    path: &str,
+    expect: &str,
+    also_rm: &[String],
+    puts: &[String],
+    session: &str,
+) -> Result<(Vec<String>, Written)> {
+    let deletes = change_deletes(path, expect, also_rm)?;
+    let puts = change_puts(puts)?;
+    let paths = deletes
+        .iter()
+        .map(|delete| delete.path.clone())
+        .chain(puts.iter().map(|record| record.path.clone()))
+        .collect();
+    let written = client.change(deletes, puts, session)?;
+    Ok((paths, written))
 }
 
 /// Prints what a marker move the server made answers: the shape a local advance answers with,
@@ -903,6 +1628,71 @@ fn batch_records(source: &str) -> Result<Vec<RecordFile>> {
     Ok(records)
 }
 
+/// The records `ctx record rm --expect-sha256` removes in its change: `path` with the hash
+/// `expect`, then each `[path, hash]` of `also_rm` in turn. A record that is removed names the
+/// hash of the text it holds, so each hash is 64 lowercase hexadecimal digits, refused here
+/// otherwise, before anything is sent.
+fn change_deletes(path: &str, expect: &str, also_rm: &[String]) -> Result<Vec<DeleteFile>> {
+    let mut deletes = vec![(path, expect)];
+    for pair in also_rm.chunks(2) {
+        let [path, hash] = pair else {
+            bail!("--rm takes a path and a hash, two values");
+        };
+        deletes.push((path.as_str(), hash.as_str()));
+    }
+    deletes
+        .into_iter()
+        .map(|(path, hash)| {
+            // A removed record holds text, so its hash is never `absent`.
+            if hash == ABSENT || !protocol::names_a_record_state(hash) {
+                bail!(
+                    "the hash of {} is not 64 lowercase hexadecimal digits: name the sha256 `ctx \
+                     record show --json` gave for the record it removes",
+                    redact::redacted(path)?
+                );
+            }
+            Ok(DeleteFile {
+                expect_sha256: hash.to_owned(),
+                path: path.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// The records `ctx record rm --put` writes in its change: each `[path, file, hash]` of `puts`
+/// in turn, its text read from the file (`-` is standard input, once) and its hash, a sha256 or
+/// `absent`, refused here as the server would refuse it, before anything is sent.
+fn change_puts(puts: &[String]) -> Result<Vec<RecordFile>> {
+    let mut records = Vec::with_capacity(puts.len() / 3);
+    let mut read_standard_input = false;
+    for triple in puts.chunks(3) {
+        let [path, file, expect] = triple else {
+            bail!("--put takes a path, a file and a hash, three values");
+        };
+        if file == "-" {
+            if read_standard_input {
+                bail!("only one --put may read its record from standard input (`-`)");
+            }
+            read_standard_input = true;
+        }
+        // The caller's value is not quoted: it is no hash, so it may be anything at all.
+        if !protocol::names_a_record_state(expect) {
+            bail!(
+                "the hash of {} in --put is neither 64 lowercase hexadecimal digits nor \
+                 `{ABSENT}`: name the sha256 `ctx record show --json` gave for the record, or \
+                 `{ABSENT}` when there was none",
+                redact::redacted(path)?
+            );
+        }
+        records.push(RecordFile {
+            content: record_content(file)?,
+            expect_sha256: Some(expect.clone()),
+            path: path.clone(),
+        });
+    }
+    Ok(records)
+}
+
 /// Prints what a write did, and fails the command when the server refused it or did not
 /// write it.
 fn report_write(
@@ -948,14 +1738,19 @@ fn report_write(
         }
         Written::Stale(stale) => report_unwritten(stale.error, json, command, sink),
         Written::ServerTooOld(server) => report_unwritten(too_old(server), json, command, sink),
+        Written::TooOldForChange(server) => {
+            report_unwritten(too_old_for_change(server), json, command, sink)
+        }
     }
 }
 
-/// Prints what a batch write did, and fails the command when the server refused it or did not
-/// write it. Each finding names the record it is about, since a batch has several.
+/// Prints what a write of several records did, a batch's or a change's, under `command`, and
+/// fails the command when the server refused it or did not write it. Each finding names the
+/// record it is about, since such a write has several.
 fn report_batch(
     written: Written,
     json: bool,
+    command: &str,
     paths: &[String],
     sink: &mut Sink<'_>,
 ) -> Result<Outcome> {
@@ -963,7 +1758,7 @@ fn report_batch(
         Written::Committed(committed) => {
             let payload =
                 json!({ "paths": paths, "commit": committed.commit, "changes": committed.changes });
-            output::emit(sink, json, "record put", &payload, |_, out| {
+            output::emit(sink, json, command, &payload, |_, out| {
                 let commit = output::printable(&committed.commit);
                 for path in paths {
                     let path = output::printable(path);
@@ -982,7 +1777,7 @@ fn report_batch(
                 .collect::<Result<Vec<String>>>()?;
             let payload = json!({ "paths": paths, "findings": refused.findings });
             // A finding can quote the record, and the record quotes its sources.
-            output::emit(sink, json, "record put", &payload, |_, out| {
+            output::emit(sink, json, command, &payload, |_, out| {
                 writeln!(out, "refused {} records; none was written", paths.len())?;
                 for finding in &refused.findings {
                     writeln!(
@@ -997,9 +1792,10 @@ fn report_batch(
             })?;
             Ok(Outcome::StructuralDefects)
         }
-        Written::Stale(stale) => report_unwritten(stale.error, json, "record put", sink),
-        Written::ServerTooOld(server) => {
-            report_unwritten(too_old(server), json, "record put", sink)
+        Written::Stale(stale) => report_unwritten(stale.error, json, command, sink),
+        Written::ServerTooOld(server) => report_unwritten(too_old(server), json, command, sink),
+        Written::TooOldForChange(server) => {
+            report_unwritten(too_old_for_change(server), json, command, sink)
         }
     }
 }
@@ -1143,8 +1939,75 @@ fn iam_credentials_base() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{error_text, forwarded_order, origin, server_url};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        answer_text, error_text, forwarded_order, gateway, origin, seconds, server_url, Retry,
+        FIRST_PAUSE, RETRY_BUDGET,
+    };
     use crate::config::UserConfig;
+
+    /// A release build waits 120 s for each answer, sends a request again first after 5 s,
+    /// doubles the pause to at most 60 s, and stops once a send would start 15 minutes after the
+    /// first request.
+    #[test]
+    fn pauses_double_from_5_s_to_60_s_within_a_15_minute_budget() {
+        assert_eq!(crate::protocol::REQUEST_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(FIRST_PAUSE, Duration::from_secs(5));
+        assert_eq!(RETRY_BUDGET, Duration::from_mins(15));
+        let retry = Retry {
+            since: Instant::now(),
+            budget: RETRY_BUDGET,
+            first: FIRST_PAUSE,
+        };
+        let mut pauses = retry.pauses();
+        let taken: Vec<u64> = (0..7).map(|_| pauses.next().as_secs()).collect();
+        assert_eq!(taken, [5, 10, 20, 40, 60, 60, 60]);
+    }
+
+    /// A gateway's answer, after which a request safe to send again is sent again, is a `502`,
+    /// `503` or `504`, a `429`, or a `500` whose body is not JSON. Any other answer is the
+    /// server's own and ends the request, a `500` in JSON among them.
+    #[test]
+    fn a_gateway_answers_429_502_503_504_or_a_500_not_in_json() {
+        let statuses = |text: &str| -> Vec<u16> {
+            (400..=599_u16)
+                .filter_map(|status| reqwest::StatusCode::from_u16(status).ok())
+                .filter(|status| gateway(*status, text))
+                .map(|status| status.as_u16())
+                .collect()
+        };
+        assert_eq!(
+            statuses("<html><body>no instance was available</body></html>"),
+            [429, 500, 502, 503, 504]
+        );
+        assert_eq!(
+            statuses(r#"{"error": "the write could not be committed"}"#),
+            [429, 502, 503, 504]
+        );
+    }
+
+    /// A line names a pause in whole seconds, and a shortened one in tenths; an answer that is
+    /// not JSON is named by its status and the start of its body, as a gateway writes it.
+    #[test]
+    fn a_resend_line_names_its_pause_and_the_answer() {
+        assert_eq!(seconds(Duration::from_mins(15)), "900 s");
+        assert_eq!(seconds(Duration::from_millis(100)), "0.1 s");
+        assert_eq!(
+            answer_text(
+                reqwest::StatusCode::GATEWAY_TIMEOUT,
+                "upstream request timeout"
+            ),
+            "the server answered 504 Gateway Timeout, not in JSON: upstream request timeout"
+        );
+        assert_eq!(
+            answer_text(
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error": "no copy is ready"}"#
+            ),
+            "the server answered 503 Service Unavailable: no copy is ready"
+        );
+    }
 
     /// The flags that travel are re-applied after the command name, where clap takes them; but
     /// after a `--` clap reads a flag as a positional, and a read tool puts `--` before each free

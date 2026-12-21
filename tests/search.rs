@@ -190,6 +190,184 @@ fn exact_entity_match_wins_over_substring_candidates() -> Result<()> {
     Ok(())
 }
 
+/// The exact pass compares names as `ctx open --owner` does: in any case by lowercase, letters
+/// outside ASCII included, and however the words are spaced. A substring pass would find the
+/// decision too and name no page.
+#[test]
+fn dossier_exact_match_ignores_case_beyond_ascii_and_spacing() -> Result<()> {
+    let root = test_root("exact-unicode")?;
+    write_config(&root, "")?;
+    write(
+        &root,
+        "people/emilie.md",
+        "---\ntype: person\nname: Émilie du Châtelet\naliases: [Augusta Ada King]\n---\n# Profile\n",
+    )?;
+    write(
+        &root,
+        "decisions/lens.md",
+        "---\ntitle: Émilie du Châtelet lens choice\n---\n# Decision\n",
+    )?;
+
+    let upper = ctx(&root, &["dossier", "ÉMILIE DU CHÂTELET"]);
+    let spaced = ctx(&root, &["dossier", "Augusta  Ada King"]);
+    remove_test_root(&root)?;
+
+    for response in [upper?, spaced?] {
+        assert_eq!(
+            response
+                .get("data")
+                .and_then(|data| data.get("page"))
+                .and_then(|page| page.get("path")),
+            Some(&json!("people/emilie.md")),
+            "{response}"
+        );
+    }
+    Ok(())
+}
+
+/// The exact pass compares a record's path, file name and title by the same rule, each in
+/// another case beyond ASCII here. Each query matches its page through one of them alone; the
+/// substring pass would find two records for each and name no page.
+#[test]
+fn dossier_exact_match_compares_path_file_name_and_title_by_the_name_rule() -> Result<()> {
+    let root = test_root("exact-path-title")?;
+    write_config(&root, "")?;
+    write(
+        &root,
+        "people/émilie.md",
+        "---\ntype: person\nname: Gabrielle Example\n---\n# Profile\n",
+    )?;
+    write(&root, "people/émilie-archive.md", "# Archive\n")?;
+    write(
+        &root,
+        "decisions/lens.md",
+        "---\ntitle: Château lens choice\n---\n# Decision\n",
+    )?;
+    write(
+        &root,
+        "decisions/lens-revisited.md",
+        "---\ntitle: Château lens choice revisited\n---\n# Decision\n",
+    )?;
+
+    let file_name = ctx(&root, &["dossier", "ÉMILIE"]);
+    let path = ctx(&root, &["dossier", "PEOPLE/ÉMILIE"]);
+    let title = ctx(&root, &["dossier", "CHÂTEAU LENS CHOICE"]);
+    remove_test_root(&root)?;
+
+    for (response, page) in [
+        (file_name?, "people/émilie.md"),
+        (path?, "people/émilie.md"),
+        (title?, "decisions/lens.md"),
+    ] {
+        assert_eq!(
+            response.pointer("/data/page/path"),
+            Some(&json!(page)),
+            "{response}"
+        );
+    }
+    Ok(())
+}
+
+/// `dossier --named` lists only the records whose `name` or one of whose `aliases` is the
+/// entity, compared as the exact pass compares them, with each one's path, type, name and
+/// aliases, and none of the records that only mention it.
+#[test]
+fn dossier_named_lists_only_the_records_a_name_or_alias_names() -> Result<()> {
+    let root = test_root("named")?;
+    write_config(&root, "")?;
+    write(
+        &root,
+        "people/ada.md",
+        "---\ntype: person\nname: Ada Lovelace\naliases: [Addy]\n---\n# Profile\n",
+    )?;
+    write(
+        &root,
+        "people/adaline.md",
+        "---\ntype: person\nname: Adaline Stone\n---\n# Profile\n",
+    )?;
+    write(
+        &root,
+        "decisions/engine.md",
+        "---\ntitle: Ada Lovelace\n---\nAda Lovelace and Addy chose the engine.\n",
+    )?;
+
+    let full = ctx(&root, &["dossier", "--named", "ada lovelace"]);
+    let alias = ctx(&root, &["dossier", "--named", "ADDY"]);
+    let part = ctx(&root, &["dossier", "--named", "Ada"]);
+    remove_test_root(&root)?;
+
+    let ada = json!({
+        "entity": "ada lovelace",
+        "named": [{
+            "path": "people/ada.md",
+            "type": "person",
+            "name": "Ada Lovelace",
+            "aliases": ["Addy"]
+        }]
+    });
+    assert_eq!(full?.get("data"), Some(&ada));
+    let alias = alias?;
+    assert_eq!(
+        alias.pointer("/data/named/0/path"),
+        Some(&json!("people/ada.md"))
+    );
+    assert_eq!(
+        alias
+            .pointer("/data/named")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        part?.get("data"),
+        Some(&json!({"entity": "Ada", "named": []}))
+    );
+    Ok(())
+}
+
+/// A person record that lists its addresses in `emails` carries them in the `--named` answer,
+/// so an ingest can tell whether an attendee address is that person; a record that lists none
+/// carries no `emails` field.
+#[test]
+fn dossier_named_carries_the_addresses_a_record_lists() -> Result<()> {
+    let root = test_root("named-emails")?;
+    write_config(&root, "")?;
+    write(
+        &root,
+        "people/ada.md",
+        "---\ntype: person\nname: Ada Lovelace\naliases: [Ada]\n\
+         emails: [ada@example.org, Ada.Lovelace@example.org]\n---\n# Profile\n",
+    )?;
+    write(
+        &root,
+        "people/ada-byron.md",
+        "---\ntype: person\nname: Ada Byron\naliases: [Ada]\n---\n# Profile\n",
+    )?;
+
+    let response = ctx(&root, &["dossier", "--named", "Ada"]);
+    remove_test_root(&root)?;
+
+    assert_eq!(
+        response?.pointer("/data/named"),
+        Some(&json!([
+            {
+                "path": "people/ada-byron.md",
+                "type": "person",
+                "name": "Ada Byron",
+                "aliases": ["Ada"]
+            },
+            {
+                "path": "people/ada.md",
+                "type": "person",
+                "name": "Ada Lovelace",
+                "aliases": ["Ada"],
+                "emails": ["ada@example.org", "Ada.Lovelace@example.org"]
+            }
+        ]))
+    );
+    Ok(())
+}
+
 #[test]
 fn empty_dossier_is_an_error() -> Result<()> {
     let root = test_root("empty")?;

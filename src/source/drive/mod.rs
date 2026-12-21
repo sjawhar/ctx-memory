@@ -17,12 +17,19 @@
 //! leaves to the `meet` stream a file it stored for the window, and the `drive` stream leaves
 //! such a file to whichever of them stored it.
 //!
-//! A Doc, Sheet or Slides file is stored as its exported text, capped at `max_export_bytes`; any
-//! other file is stored as metadata with a warning, so one large recording cannot stall a fetch.
-//! So is a document Drive will not export for a reason that is the file itself — download
-//! restricted, too large to export, of a kind Drive does not export, not readable by the user,
-//! or gone — so one such file cannot stop the stream on every run. Any other refusal, such as a
-//! spent daily limit, ends the stream with an error, so its cursor stays before the file.
+//! A Doc, Sheet or Slides file is stored as its exported text, capped at `max_export_bytes`. A
+//! text file (`text/plain`, `text/markdown` or `text/x-markdown`, or `application/octet-stream`
+//! named `*.txt` or `*.md`) is stored as its downloaded text when both the file and its decoded
+//! text are at most `max_export_bytes`, and as metadata with a warning when either is longer,
+//! when its content is not text, or when the listing says the caller may not download it
+//! (`capabilities.canDownload` false). Any other file is stored as metadata with a warning, so
+//! one large recording cannot stall a fetch. So is a file Drive will not export or download for
+//! a reason that is the file itself — download restricted (`cannotExportFile`,
+//! `cannotDownloadFile`), too large to export, of a kind Drive does not export, flagged as
+//! malware or spam, not readable by the user, or gone — so one such file cannot stop the stream
+//! on every run. Any other refusal, such as a spent daily limit, ends the stream with an error,
+//! so its cursor stays before the file. The changes feed reads at most `MAX_CHANGED_FILES` files
+//! a run; a listing reads every file of its slice.
 //!
 //! A file whose metadata or text names a key of the content net ([`super::content_net`]) is
 //! never stored, on every stream: the changes feed, the listing by time and the Meet folder.
@@ -38,13 +45,17 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::content_net::{ContentNet, NetLists};
-use super::{emit_stream, Message, Request, Source};
+use super::{Message, Op, Request, Source};
 use api::GoogleDriveApi;
 use fetch::{emit_fetch_hello, emit_resolve_hello, fetch_with_api};
 
+/// The operations this source's hello declares, for a fetch and a resolve alike: it fetches,
+/// and resolves nothing live.
+pub(super) const OPS: &[Op] = &[Op::Fetch];
+
 /// Where Meet files a folder per meeting, holding that meeting's notes and transcript.
 const DEFAULT_MEET_FOLDER: &str = "Google Meet";
-/// An export stops at this many bytes of text.
+/// An export stops at this many bytes of text, and a longer text file is stored as metadata.
 const DEFAULT_EXPORT_BYTES: usize = 5 * 1024 * 1024;
 
 /// Built-in source for Google Drive files.
@@ -150,17 +161,49 @@ fn parse_config(value: &Value) -> Result<DriveConfig> {
         bail!("Drive source max_export_bytes must be greater than zero");
     }
     for drive in &config.shared_drives {
-        let well_formed = !drive.is_empty()
-            && drive
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
-        if !well_formed {
+        if !is_drive_id(drive) {
             bail!(
                 "Drive source shared_drives holds {drive:?}, which is not a shared drive's id: an id is letters, digits, underscores and dashes, such as 0AExampleSharedDrive"
             );
         }
     }
     Ok(config)
+}
+
+/// Whether `drive` has the shape of a shared drive's id: letters, digits, underscores and dashes.
+fn is_drive_id(drive: &str) -> bool {
+    !drive.is_empty()
+        && drive
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+/// Checks that `stream` is a Drive stream: the changes feed, the Meet folder or a shared drive.
+/// Each reads a bare RFC 3339 time as its cursor, and the changes feed and each shared drive a
+/// sliced cursor that carries a token (`collect_changes` in `fetch.rs`); the Meet folder reads
+/// its time.
+pub(super) fn check_rewind_stream(stream: &str) -> Result<()> {
+    let well_formed = stream == fetch::STREAM_CHANGES
+        || stream == fetch::STREAM_MEET
+        || stream
+            .strip_prefix("shared-drive:")
+            .is_some_and(is_drive_id);
+    if well_formed {
+        return Ok(());
+    }
+    bail!("a drive source's streams are drive, meet and shared-drive:<id>, not {stream}")
+}
+
+/// Checks that a Drive source with this configuration reads `stream`.
+pub(super) fn check_rewind_stream_read(config: &Value, stream: &str) -> Result<()> {
+    let streams = fetch::fetch_streams(&parse_config(config)?);
+    if streams.iter().any(|read| read == stream) {
+        return Ok(());
+    }
+    bail!(
+        "a drive source with this configuration reads the streams {}, not {stream}",
+        streams.join(", ")
+    )
 }
 
 #[cfg(test)]

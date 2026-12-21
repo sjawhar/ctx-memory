@@ -66,6 +66,35 @@ fn output(directory: &Path, arguments: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// Runs git in a directory with `input` on its standard input, and returns its trimmed standard
+/// output.
+fn stdin_output(directory: &Path, arguments: &[&str], input: &str) -> Result<String> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(arguments)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    std::io::Write::write_all(
+        &mut child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("git has no standard input"))?,
+        input.as_bytes(),
+    )?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "git {} failed: {}",
+            arguments.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
 /// Writes an executable script, from a child process.
 ///
 /// Tests run on many threads, and a child another thread forks holds a copy of every file this
@@ -406,5 +435,389 @@ fn an_upstream_git_cannot_resolve_is_not_read_as_none() -> Result<()> {
         !matches!(&work, Ok(work) if work.is_empty()),
         "an upstream git could not resolve was read as none: {work:?}"
     );
+    Ok(())
+}
+
+/// A clone whose own commit `record.md` the remote lacks, while someone else's commit
+/// `other.md` has landed on the remote's `main`: the state a write is in when its push was
+/// refused because `main` moved on.
+fn behind_a_newer_main(label: &str) -> Result<(PathBuf, PathBuf)> {
+    let (root, tree) = published(label)?;
+    let remote = root.join("remote.git");
+    let remote = remote.to_str().context("remote path is not UTF-8")?;
+    git(&root, &["clone", "--quiet", remote, "other"])?;
+    let other = root.join("other");
+    commit_one(&other, "other.md")?;
+    git(&other, &["push", "--quiet", "origin", "main"])?;
+    commit_one(&tree, "record.md")?;
+    Ok((root, tree))
+}
+
+fn rebaser() -> Author {
+    Author {
+        name: "Ada".to_owned(),
+        email: "ada@example.com".to_owned(),
+    }
+}
+
+/// A bound for tests whose fetch must succeed: far past what a local fetch takes under load, so
+/// only the hook's wait, which is longer, can go past it.
+const ROOMY_BOUND: Duration = Duration::from_secs(10);
+
+/// A rebase is local work, and a time limit that stopped it part way would leave a rebase in
+/// progress, which the server reads as a conflict although no change met another. So the
+/// network bound does not stop it: a rebase slower than the bound — under a loaded disk, here a
+/// hook that waits past the bound in the first transaction that moves `HEAD` or a branch, which
+/// the fetch never does and the rebase always does — completes, with no rebase left in
+/// progress.
+#[test]
+fn a_rebase_slower_than_the_network_bound_completes() -> Result<()> {
+    let (root, tree) = behind_a_newer_main("rebase-slow")?;
+    let (slowed, calls) =
+        slow_the_first_branch_move(&root, &tree, ROOMY_BOUND + Duration::from_secs(2))?;
+    let mut repo = Repo::open(&tree)?;
+    repo.network_timeout = Some(ROOMY_BOUND);
+    let rebased = repo.pull_rebase(&rebaser());
+    let in_progress = repo.rebase_in_progress();
+    let waited = slowed.exists();
+    let called = std::fs::read_to_string(&calls).unwrap_or_default();
+    let files = output(&tree, &["ls-files"])?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert!(rebased.is_ok(), "{rebased:?}");
+    assert!(
+        waited,
+        "the hook never waited in the rebase, so this test checks nothing: {called}"
+    );
+    assert!(!in_progress, "a rebase was left in progress");
+    for name in ["other.md", "record.md"] {
+        assert!(files.lines().any(|file| file == name), "{name}: {files}");
+    }
+    Ok(())
+}
+
+/// Makes the first ref transaction in `tree` that moves `HEAD` or a branch wait `wait`, as a
+/// loaded disk would: a rebase or a fast-forward always makes one, a fetch never does. Returns
+/// the file that says it waited, and the log of every hook call, for a test to show when it
+/// did not.
+fn slow_the_first_branch_move(
+    root: &Path,
+    tree: &Path,
+    wait: Duration,
+) -> Result<(PathBuf, PathBuf)> {
+    let slowed = root.join("slowed");
+    let calls = root.join("calls.log");
+    executable(
+        &tree.join(".git/hooks/reference-transaction"),
+        &format!(
+            "#!/bin/sh\nrefs=$(cat)\necho \"$1: $refs\" >> '{calls}'\n[ \"$1\" = prepared ] || exit 0\ncase \"$refs\" in\n  *' HEAD'*|*' refs/heads/'*) ;;\n  *) exit 0 ;;\nesac\n[ -e '{marker}' ] && exit 0\n: > '{marker}'\nsleep {seconds}\n",
+            calls = calls.display(),
+            marker = slowed.display(),
+            seconds = wait.as_secs(),
+        ),
+    )?;
+    Ok((slowed, calls))
+}
+
+/// A fast-forward is local work too, so the network bound does not stop it: one slower than
+/// the bound completes, leaves no lock and a clean tree, and the branch stands where the
+/// remote's does.
+#[test]
+fn a_fast_forward_slower_than_the_network_bound_completes() -> Result<()> {
+    let (root, tree) = published("ff-slow")?;
+    let remote = root.join("remote.git");
+    let remote_text = remote.to_str().context("remote path is not UTF-8")?;
+    git(&root, &["clone", "--quiet", remote_text, "other"])?;
+    let other = root.join("other");
+    commit_one(&other, "other.md")?;
+    git(&other, &["push", "--quiet", "origin", "main"])?;
+    let (slowed, calls) =
+        slow_the_first_branch_move(&root, &tree, ROOMY_BOUND + Duration::from_secs(2))?;
+    let mut repo = Repo::open(&tree)?;
+    repo.network_timeout = Some(ROOMY_BOUND);
+    let pulled = repo.pull_ff_only();
+    let waited = slowed.exists();
+    let called = std::fs::read_to_string(&calls).unwrap_or_default();
+    let locks = locks_in(&tree.join(".git"))?;
+    let status = output(&tree, &["status", "--porcelain"])?;
+    let head = repo.head()?;
+    let remote_head = output(&remote, &["rev-parse", "main"])?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert!(pulled.is_ok(), "{pulled:?}");
+    assert!(
+        waited,
+        "the hook never waited in the fast-forward, so this test checks nothing: {called}"
+    );
+    assert_eq!(locks, Vec::<PathBuf>::new(), "locks left");
+    assert_eq!(status, "", "the tree is not clean");
+    assert_eq!(head, remote_head);
+    Ok(())
+}
+
+/// Every lock file git left under `git_dir`.
+fn locks_in(git_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut locks = Vec::new();
+    let mut pending = vec![git_dir.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "lock")
+            {
+                locks.push(path.strip_prefix(git_dir)?.to_path_buf());
+            }
+        }
+    }
+    locks.sort();
+    Ok(locks)
+}
+
+/// A branch with no upstream is refused, as `git pull` refuses it: [`Repo::unpublished`] sees
+/// a commit the remote lacks only through the upstream, so a fast-forward onto the remote's
+/// branch here would let a write publish this commit, which is a person's own.
+#[test]
+fn a_branch_with_no_upstream_is_refused_a_fast_forward() -> Result<()> {
+    let (root, tree) = published("ff-no-upstream")?;
+    git(&tree, &["branch", "--quiet", "--unset-upstream"])?;
+    commit_one(&tree, "own.md")?;
+    let repo = Repo::open(&tree)?;
+    let pulled = repo.pull_ff_only();
+    let unpublished = repo.unpublished();
+    std::fs::remove_dir_all(&root)?;
+
+    let error = pulled
+        .err()
+        .context("a branch with no upstream was fast-forwarded")?;
+    assert!(format!("{error:#}").contains("upstream"), "{error:#}");
+    assert!(
+        matches!(&unpublished, Ok(work) if work.is_empty()),
+        "control: unpublished() sees nothing without an upstream: {unpublished:?}"
+    );
+    Ok(())
+}
+
+/// A fetch stopped at the bound while git holds a ref lock is asked to stop first, and git
+/// removes its lock, so the next fetch works. Killed outright, it would leave
+/// `refs/remotes/origin/main.lock`, and every later fetch would fail.
+///
+/// The bound is 2 s from the fetch's start, and a loaded machine can spend that before git
+/// reaches the ref update. Such a try stops nothing that holds a lock, so it tests nothing: the
+/// test tries again until a try's ref update is held when the bound strikes (the hook's `held`
+/// file), for up to [`FETCH_TRIES`] tries. The hook holds only while the test arms it, so the
+/// next fetch is never held.
+#[test]
+fn a_fetch_stopped_at_the_bound_leaves_no_lock() -> Result<()> {
+    let (root, tree) = behind_a_newer_main("fetch-stopped-lock")?;
+    let held = root.join("held");
+    let armed = root.join("armed");
+    std::fs::write(&armed, "")?;
+    executable(
+        &tree.join(".git/hooks/reference-transaction"),
+        &format!(
+            "#!/bin/sh\nrefs=$(cat)\n[ \"$1\" = prepared ] || exit 0\ncase \"$refs\" in *' refs/remotes/'*) ;; *) exit 0 ;; esac\n[ -e '{armed}' ] || exit 0\n[ -e '{held}' ] && exit 0\n: > '{held}'\nsleep 300\n",
+            armed = armed.display(),
+            held = held.display()
+        ),
+    )?;
+    let mut stopped = Repo::open(&tree)?;
+    stopped.network_timeout = Some(Duration::from_secs(2));
+    let mut tries = 0;
+    let fetched = loop {
+        tries += 1;
+        let fetched = stopped.fetch();
+        if held.exists() || tries == FETCH_TRIES {
+            break fetched;
+        }
+    };
+    let waited = held.exists();
+    std::fs::remove_file(&armed)?;
+    let locks = locks_in(&tree.join(".git"))?;
+    let again = Repo::open(&tree)?.fetch();
+    std::fs::remove_dir_all(&root)?;
+
+    assert!(
+        waited,
+        "in {tries} tries the bound always stopped the fetch before git reached the ref update, so this test checks nothing"
+    );
+    let error = fetched
+        .err()
+        .context("a fetch held past the bound succeeded")?;
+    assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+    assert_eq!(locks, Vec::<PathBuf>::new(), "locks left");
+    assert!(again.is_ok(), "the next fetch failed: {again:?}");
+    Ok(())
+}
+
+/// How many fetches [`a_fetch_stopped_at_the_bound_leaves_no_lock`] tries before it decides
+/// git never reaches the ref update within the bound.
+const FETCH_TRIES: u32 = 30;
+
+/// A clone whose checkout does not finish is still marked as `ctx`'s own, because the mark is
+/// written before the checkout: the next start then puts it back the way the remote has it,
+/// where an unmarked one would read as a person's tree. Here the checkout fails on a file name
+/// the disk cannot hold; a person then takes the file out of the remote.
+#[test]
+fn a_clone_whose_checkout_does_not_finish_is_repaired_on_the_next_start() -> Result<()> {
+    let (root, seed) = published("clone-checkout-unfinished")?;
+    let long = format!("{}.md", "x".repeat(300));
+    let blob = output(&seed, &["hash-object", "-w", "rules.md"])?;
+    let rules = output(&seed, &["rev-parse", "HEAD:rules.md"])?;
+    let tree_text = format!("100644 blob {rules}\trules.md\n100644 blob {blob}\t{long}\n");
+    let bad_tree = stdin_output(&seed, &["mktree"], &tree_text)?;
+    let bad = output(
+        &seed,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "commit-tree",
+            &bad_tree,
+            "-p",
+            "HEAD",
+            "-m",
+            "a name too long for the disk",
+        ],
+    )?;
+    git(
+        &seed,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("{bad}:refs/heads/main"),
+        ],
+    )?;
+    let remote = root.join("remote.git");
+    let remote_text = remote.to_str().context("remote path is not UTF-8")?;
+    let clone = root.join("clone");
+    let cloned = clone_into(remote_text, &clone, None, Duration::from_secs(120));
+    let marked = Repo::open(&clone).map(|repo| repo.cloned_by_ctx());
+    // A person takes the file out of the remote again.
+    git(
+        &seed,
+        &[
+            "push",
+            "--quiet",
+            "--force",
+            "origin",
+            "HEAD:refs/heads/main",
+        ],
+    )?;
+    let repaired = Repo::open(&clone).and_then(|repo| repo.reset_to_remote());
+    let status = output(&clone, &["status", "--porcelain"]);
+    std::fs::remove_dir_all(&root)?;
+
+    assert!(
+        cloned.is_err(),
+        "the checkout of a name too long succeeded, so this test checks nothing"
+    );
+    assert!(
+        matches!(marked, Ok(true)),
+        "the unfinished clone is not marked: {marked:?}"
+    );
+    assert!(repaired.is_ok(), "{repaired:?}");
+    assert_eq!(status?, "", "the repaired clone is not clean");
+    Ok(())
+}
+
+/// Control: a clone whose checkout finishes is marked, clean, and its branch tracks the
+/// remote's.
+#[test]
+fn an_untouched_clone_ends_clean_tracking_its_branch() -> Result<()> {
+    let (root, _seed) = published("clone-clean")?;
+    let remote = root.join("remote.git");
+    let remote_text = remote.to_str().context("remote path is not UTF-8")?;
+    let clone = root.join("clone");
+    clone_into(remote_text, &clone, None, Duration::from_secs(120))?;
+    let marked = Repo::open(&clone)?.cloned_by_ctx();
+    let status = output(&clone, &["status", "--porcelain"])?;
+    let files = output(&clone, &["ls-files"])?;
+    let upstream = output(&clone, &["rev-parse", "--abbrev-ref", "@{upstream}"])?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert!(marked, "the clone is not marked as ctx's own");
+    assert_eq!(status, "", "the clone is not clean");
+    assert_eq!(files, "rules.md");
+    assert_eq!(upstream, "origin/main");
+    Ok(())
+}
+
+/// The fetch a rebase starts with talks to the remote, and stays bounded: a remote that stops
+/// answering it ends the call at the bound, before any rebase starts.
+#[test]
+fn a_rebase_whose_fetch_stops_answering_is_stopped_at_the_bound() -> Result<()> {
+    let (root, tree) = behind_a_newer_main("rebase-fetch-held")?;
+    let held = Duration::from_secs(300);
+    stand_in(
+        &root,
+        &tree,
+        "remote.origin.uploadpack",
+        &format!("#!/bin/sh\nsleep {}\n", held.as_secs()),
+    )?;
+    let timeout = Duration::from_secs(2);
+    let mut repo = Repo::open(&tree)?;
+    repo.network_timeout = Some(timeout);
+    let started = Instant::now();
+    let rebased = repo.pull_rebase(&rebaser());
+    let elapsed = started.elapsed();
+    let in_progress = repo.rebase_in_progress();
+    std::fs::remove_dir_all(&root)?;
+
+    let error = rebased
+        .err()
+        .context("a rebase whose fetch the remote held open succeeded")?;
+    assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+    assert!(
+        !in_progress,
+        "a rebase started though its fetch was stopped"
+    );
+    assert!(
+        elapsed < timeout + held / 5,
+        "the remote held the fetch open past its {timeout:?} bound, to {elapsed:?}"
+    );
+    Ok(())
+}
+
+/// A git stopped by a signal says which, rather than "failed:" with nothing after it.
+#[test]
+fn a_git_stopped_by_a_signal_says_so() -> Result<()> {
+    let (root, tree) = published("git-signalled")?;
+    executable(
+        &tree.join(".git/hooks/reference-transaction"),
+        "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nkill -TERM \"$PPID\"\nsleep 2\n",
+    )?;
+    let ran = Repo::open(&tree)?.run(&["update-ref", "refs/heads/probe", "HEAD"]);
+    std::fs::remove_dir_all(&root)?;
+
+    let error = ran.err().context("a git its hook stopped succeeded")?;
+    assert!(format!("{error:#}").contains("signal: 15"), "{error:#}");
+    Ok(())
+}
+
+/// A lock file a stopped git left wedges a clone `ctx` made: the next git call that takes it
+/// fails. In a tree somebody keeps the lock may be their own running git's, so it does not.
+#[test]
+fn a_lock_file_wedges_only_a_clone_ctx_made() -> Result<()> {
+    let (root, tree) = published("wedged-lock")?;
+    let lock = tree.join(".git/refs/heads/main.lock");
+    std::fs::write(&lock, "")?;
+    let theirs = Repo::open(&tree)?.wedged();
+    std::fs::write(tree.join(".git").join(super::CLONE_MARK), "remote")?;
+    let ours = Repo::open(&tree)?.wedged();
+    std::fs::remove_file(&lock)?;
+    let unlocked = Repo::open(&tree)?.wedged();
+    std::fs::remove_dir_all(&root)?;
+
+    assert!(matches!(theirs, Ok(None)), "{theirs:?}");
+    assert!(
+        matches!(&ours, Ok(Some(why)) if why.contains("lock")),
+        "{ours:?}"
+    );
+    assert!(matches!(unlocked, Ok(None)), "control: {unlocked:?}");
     Ok(())
 }

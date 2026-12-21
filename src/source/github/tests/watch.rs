@@ -229,10 +229,15 @@ fn an_item_listed_while_the_watch_file_is_unreadable_is_read_once_it_is_readable
         Some(CURSOR),
         "the stream holds its cursor"
     );
+    assert!(
+        stopped_of(&unread, &stream_id(&tasks()))?,
+        "a stream that holds its cursor while facts cannot be read did not read to its end"
+    );
 
     std::fs::remove_file(&path)?;
     let readable = run(&fake, &next_request(&first, &unread)?, &ruled(60))?;
     let requests = labelled(&readable, "review-request");
+    assert!(!stopped_of(&readable, &stream_id(&tasks()))?);
     assert_eq!(requests.len(), 1, "{:?}", readable.warnings);
     assert!(
         requests
@@ -275,15 +280,24 @@ fn an_unreadable_watch_file_is_preserved_and_disables_fact_reads() -> Result<()>
         fake.get_log.borrow()
     );
     assert!(labelled(&outcome, "review-request").is_empty());
-    assert!(
-        outcome.warnings.iter().any(|warning| {
+    let warning = outcome
+        .warnings
+        .iter()
+        .find(|warning| {
             warning
                 .message
                 .contains("GitHub facts unread: item count unknown; reason=unread-watch-list")
                 && warning.message.contains("could not be read")
-        }),
-        "{:?}",
-        outcome.warnings
+        })
+        .with_context(|| format!("no unread-watch-list warning: {:?}", outcome.warnings))?;
+    // The reader's words, which can quote the file's repositories, only the job log carries.
+    assert!(!warning.message.contains("line 1"), "{warning:?}");
+    assert!(
+        warning
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("line 1")),
+        "{warning:?}"
     );
     Ok(())
 }

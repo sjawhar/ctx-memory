@@ -9,13 +9,13 @@
 # approval it can get, because a headless session cannot answer a prompt and a call that needs one
 # fails instead of running.
 tools:
-  # read and write tier calls run unattended; the exec tier — bash, and anything else that
-  # executes code — prompts, which ends the call. The bash rules below lower the ctx
-  # subcommands the cycle runs at the shell to the write tier, so they are the only programs the
-  # session can start.
+  # read and write tier calls run unattended; the exec tier — anything that executes code —
+  # prompts, which ends the call. The session has no shell: every read of the graph runs through
+  # a tool below, and the server checks every write against the whole tree, so no ctx command is
+  # left for one, and run-cycle.sh leaves bash out of --tools.
   approvalMode: write
-  # omp cuts each line of a bash or read result at this many columns, 768 by default. 0 cuts no
-  # line: a record shown as JSON is one line, and a cut one cannot be written back whole.
+  # omp cuts each line of a read result at this many columns, 768 by default. 0 cuts no line: a
+  # record shown as JSON is one line, and a cut one cannot be written back whole.
   outputMaxColumns: 0
   # omp spills a tool result over this many KB to an artifact and shows the model only a cut view
   # of it. 320 KB is above the read tools' 262,144-byte limit (runner/ctx-record.ts) whether a KB
@@ -44,7 +44,8 @@ tools:
     rewind: deny
     github: deny
     # The cycle's only writes: the two tools runner/ctx-record.ts adds, which hand records
-    # to `ctx record put` on standard input, or a path to `ctx record rm`, with no shell.
+    # to `ctx record put` on standard input, or a path and the records that unlink it to
+    # `ctx record rm`, with no shell.
     ctx_record_put: allow
     ctx_record_rm: allow
     # The cycle's only reads of the graph: the seven tools runner/ctx-record.ts adds, which run
@@ -78,11 +79,11 @@ mcp:
 # A command that outlives omp's threshold becomes a background job, and the model may then end
 # its turn waiting for a result that never comes: print mode cancels every background job as it
 # exits, and omp exits 0. One cycle was lost that way on 2026-11-01, when the server a restart
-# had just replaced took 163 s to answer the session's first two reads. The session runs no
-# command it should wait minutes for, so it gets no background jobs at all: a slow command holds
-# its turn and ends at the bash tool's own deadline, which the model reads as the error it is
-# (bash.autoBackground.enabled, async.enabled; exec/settings.ts, tools/bash.ts at the pinned
-# release).
+# had just replaced took 163 s to answer the session's first two reads. The session has no shell
+# now, and these switches stay off, so a later change that offers bash again starts from them,
+# not from omp's defaults: a slow command holds its turn and ends at the bash tool's own
+# deadline, which the model reads as the error it is (bash.autoBackground.enabled,
+# async.enabled; exec/settings.ts, tools/bash.ts at the pinned release).
 async:
   enabled: false
 bash:
@@ -91,23 +92,11 @@ bash:
   # direnv would load an .envrc the session can write in its working directory into every
   # shell (exec/direnv.ts). The image has no direnv, and this keeps it so if one is added.
   direnv: "off"
-  patterns:
-    # `ctx <name>` runs any `ctx-<name>` program it finds, so a rule naming only `ctx` would
-    # admit every program a name can spell. Each rule here names one built-in subcommand the
-    # server answers, and a wildcard stands only for that subcommand's arguments. An allow lowers
-    # a simple call to the write tier, which the mode above approves. Compound commands are not
-    # evaluated per segment (bash.allowCompoundCommands stays off), so `ctx sweep && curl …` keeps
-    # the exec tier and is refused with everything else. The shell runs no read of the graph:
-    # the bash tool keeps at most 50 KB of an answer, whatever the settings say, and a guarded
-    # write built on a cut read would drop what the read lost, so every read runs through its
-    # tool above. `ctx record put` and `ctx record rm` have no rule: the session writes only
-    # through the record tools above, and at the shell `ctx record put <path> <file>` would read
-    # any file the session's user can read into a record. `ctx marker advance` and `ctx marker
-    # page` have none either: the runner moves the marker after the session, past what the
-    # disposition ledger covers, and a session that moved it fails the cycle.
-    - match: "ctx cite verify"
-      approval: allow
-    - match: "ctx cite verify *"
-      approval: allow
-    - match: "ctx sweep"
-      approval: allow
+# omp outlines a `read` with no selector of any non-prose file of 100 lines or more, not `.md` or
+# `.txt`, folding nested blocks to `{ … }` (read-summary.ts, and read.summarize.enabled, default
+# true, at settings.ts:192-195 at the pinned release). A window's manifest.json folded that way
+# hid each source's and each stream's status and error. Off, such a read returns a page of its
+# lines and says how to read on, as any long file's read does.
+read:
+  summarize:
+    enabled: false

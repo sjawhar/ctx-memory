@@ -7,6 +7,9 @@ mod support;
 #[path = "eligibility_check/driver.rs"]
 mod driver;
 
+#[path = "eligibility_check/index_kept.rs"]
+mod index_kept;
+
 #[path = "eligibility_check/mail.rs"]
 mod mail;
 

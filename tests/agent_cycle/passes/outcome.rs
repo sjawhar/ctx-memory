@@ -7,7 +7,7 @@ use std::process::Command;
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 
-use crate::fixtures::{remove_scratch, scratch};
+use crate::fixtures::{remove_scratch, scratch, script_function};
 use crate::job_log::field_at as at;
 use crate::outcome::{
     ended_on_a_model_error, finished, refused, stopped_after_a_tool_call, FRESH_SESSION,
@@ -18,6 +18,24 @@ use crate::pass_fixtures::{
     separate_records, PassRig, PassVerdict, EXECUTION,
 };
 use crate::policy::pass_complete_line;
+
+/// Each chunk session of a maintenance pass is given the windows-mode stop threshold,
+/// `SESSION_STOP_MINUTES`, 25 minutes, under which `ctx_resolve`'s parts are refused. Its control:
+/// a chunk given another, or none, fails the check.
+#[test]
+fn each_pass_chunk_is_given_its_stop_threshold() -> Result<()> {
+    let rig = PassRig::new("pass-stop-threshold", "waiting-on", &separate_records(2))?;
+    let verdict = rig.run("waiting-on", Some(1))?;
+    ensure_succeeded(&verdict, "every chunk ended with its report")?;
+    let stops = rig.text("stops");
+    let mut given: Vec<&str> = stops.lines().collect();
+    given.sort_unstable();
+    ensure!(
+        given == [format!("{EXECUTION}.c1 25"), format!("{EXECUTION}.c2 25")],
+        "the pass's chunks were not each given 25 minutes as their stop threshold: {given:?}"
+    );
+    Ok(())
+}
 
 /// A pass runs every chunk, as many at once as `CTX_INGEST_WORKERS` allows, logs how many open
 /// records it has in how many chunks and how each chunk ended, leaves each chunk's records file
@@ -460,51 +478,65 @@ fn a_maintenance_pass_that_ended_on_a_model_error_gets_one_fresh_session() -> Re
     Ok(())
 }
 
-/// A pass's chunk results lie beside the thread workers' on the share, and `thread-report.sh`
-/// read over the whole directory reports threads: a chunk's result, which names records, adds no
-/// row and no cost to its total, and one with no cost does not fail it.
+/// A chunk's result keeps the fields its pass gives it and has a cost only when every model turn
+/// of its session reports one: their sum, 0 among them; one turn without usage leaves it null.
 #[test]
-fn the_thread_report_leaves_out_a_passs_chunk_results() -> Result<()> {
-    let dir = scratch("thread-report-chunks")?;
-    let write = |name: &str, result: &Value| -> Result<()> {
-        std::fs::write(dir.join(format!("{name}.result.json")), result.to_string())?;
-        Ok(())
-    };
-    let outcome = (|| -> Result<std::process::Output> {
-        write(
-            "trial-A.r1w1",
-            &json!({"session": "trial-A.r1w1", "threads": ["A"], "done": [], "cost": 0.42, "started": 100, "ended": 160, "turns": 2}),
-        )?;
-        write(
-            "pass-1.c1",
-            &json!({"session": "pass-1.c1", "kind": "chunk", "threads": [], "records": ["questions/q1.md"], "done": [], "cost": 2.0, "started": 100, "ended": 400, "turns": 9}),
-        )?;
-        write(
-            "pass-1.c2",
-            &json!({"session": "pass-1.c2", "kind": "chunk", "threads": [], "records": ["questions/q2.md"], "done": [], "cost": null, "started": 100, "ended": 400, "turns": 0}),
-        )?;
-        Ok(Command::new("sh")
-            .arg(crate::fixtures::repo().join("runner/thread-report.sh"))
-            .arg(&dir)
-            .output()?)
-    })();
-    remove_scratch(&dir)?;
-    let out = outcome?;
-    ensure!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let rows = String::from_utf8(out.stdout)?;
-    ensure!(
-        rows.lines().collect::<Vec<_>>()
-            == vec![
-                "thread_key\tsession\toutcome\tcost_usd\twall_seconds\tturns",
-                "A\ttrial-A.r1w1\tnot-done\t0.42\t60\t2",
-                "total\t\t\t0.42\t60\t2",
-            ],
-        "the report counted a chunk's result: {rows}"
-    );
+fn a_chunk_result_has_a_cost_only_when_every_turn_reports_one() -> Result<()> {
+    let write_session_result = script_function("write_session_result")?;
+    for (costs, expected) in [
+        (vec![Some(1.25), Some(2.5)], Some(3.75)),
+        (vec![Some(1.25), None], None),
+        (vec![None, None], None),
+        (vec![Some(0.0), Some(0.0)], Some(0.0)),
+    ] {
+        let root = scratch("chunk-result-cost")?;
+        let outcome = (|| -> Result<Value> {
+            std::fs::create_dir(root.join("pass-1.c1"))?;
+            std::fs::write(root.join("pass-1.c1/.started"), "true")?;
+            std::fs::write(root.join("pass-1.c1.ended"), "123")?;
+            let events = costs
+                .iter()
+                .map(|cost| {
+                    let message = json!({"role":"assistant","content":[],
+                        "usage":cost.map(|cost|json!({"cost":{"total":cost}}))});
+                    json!({"type":"message_end","message":message}).to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(root.join("pass-1.c1.events.json"), format!("{events}\n"))?;
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "set -eu\nchown() {{ :; }}\n{write_session_result}\n\
+                     write_session_result \"$1/pass-1.c1\" chunk 0 '{{\"records\":[\"questions/q1.md\"]}}'"
+                ))
+                .arg("sh")
+                .arg(&root)
+                .output()?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(serde_json::from_slice(&std::fs::read(
+                root.join("pass-1.c1.result.json"),
+            )?)?)
+        })();
+        remove_scratch(&root)?;
+        let result = outcome?;
+        let cost = result.get("cost");
+        let cost_matches = match expected {
+            Some(sum) => cost.and_then(Value::as_f64) == Some(sum),
+            None => cost.is_some_and(Value::is_null),
+        };
+        ensure!(
+            cost_matches
+                && result.get("kind") == Some(&json!("chunk"))
+                && result.get("records") == Some(&json!(["questions/q1.md"]))
+                && result.get("turns") == Some(&json!(costs.len())),
+            "costs {costs:?}: {result}"
+        );
+    }
     Ok(())
 }
 

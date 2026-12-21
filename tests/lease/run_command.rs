@@ -9,7 +9,7 @@ use anyhow::{bail, Context as _, Result};
 use chrono::{Duration, Utc};
 use ctx_memory::lease::Lease;
 
-use crate::fixtures::{frozen, Cloud, BUCKET};
+use crate::fixtures::{frozen, process_state, remove, running, wait_for, Cloud, BUCKET};
 use crate::support::{binary, scratch};
 
 /// `ctx lease run <arguments…>` started in `dir` with `environment` added, its streams captured.
@@ -32,20 +32,6 @@ fn stderr_of(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-fn process_state(pid: &str) -> Result<Option<char>> {
-    let stat = match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
-        Ok(stat) => stat,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("reading the test process state"),
-    };
-    let state = stat
-        .rsplit_once(')')
-        .and_then(|(_, rest)| rest.split_whitespace().next())
-        .and_then(|field| field.chars().next())
-        .context("the test process stat has no state")?;
-    Ok(Some(state))
-}
-
 fn cpu_ticks(pid: &str) -> Result<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let mut fields = stat
@@ -62,18 +48,6 @@ fn cpu_ticks(pid: &str) -> Result<u64> {
         .context("the test process stat has no system CPU time")?
         .parse()?;
     Ok(user + system)
-}
-
-/// Waits until `path` exists, for at most `seconds`.
-fn wait_for(path: &Path, seconds: u64) -> Result<()> {
-    let deadline = Instant::now() + Wait::from_secs(seconds);
-    while !path.exists() {
-        if Instant::now() > deadline {
-            bail!("{} did not appear within {seconds} s", path.display());
-        }
-        std::thread::sleep(Wait::from_millis(50));
-    }
-    Ok(())
 }
 
 /// Waits for `child` to exit, for at most `seconds`. One that does not is killed, with the
@@ -100,10 +74,6 @@ fn finish(mut child: Child, seconds: u64, dir: &Path) -> Result<Output> {
         std::thread::sleep(Wait::from_millis(100));
     }
     child.wait_with_output().context("reading ctx lease run")
-}
-
-fn remove(dir: &Path) -> Result<()> {
-    std::fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))
 }
 
 #[test]
@@ -289,7 +259,7 @@ fn lease_run_stops_descendants_before_releasing_a_signalled_programs_lease() -> 
     wait_for(&dir.join("pid"), 30)?;
     let descendant = std::fs::read_to_string(dir.join("descendant"))?;
     assert!(
-        process_state(&descendant)?.is_some_and(|state| state != 'Z'),
+        running(&descendant)?,
         "control: the program never started its descendant"
     );
     let signalled = Command::new("kill")
@@ -298,9 +268,9 @@ fn lease_run_stops_descendants_before_releasing_a_signalled_programs_lease() -> 
     let output = finish(child, 30, &dir)?;
     let deadline = Instant::now() + Wait::from_secs(2);
     let still_running = loop {
-        let running = process_state(&descendant)?.is_some_and(|state| state != 'Z');
-        if !running || Instant::now() >= deadline {
-            break running;
+        let alive = running(&descendant)?;
+        if !alive || Instant::now() >= deadline {
+            break alive;
         }
         std::thread::sleep(Wait::from_millis(20));
     };
@@ -510,7 +480,7 @@ fn a_taken_over_lease_kills_the_program_before_its_term_trap_writes() -> Result<
         dir.join("moves").exists(),
     );
     let pid = std::fs::read_to_string(dir.join("pid")).unwrap_or_default();
-    let running = process_state(&pid)?.is_some_and(|state| state != 'Z');
+    let alive = running(&pid)?;
     remove(&dir)?;
     let takeover = taken?;
     let output = finished?;
@@ -525,7 +495,7 @@ fn a_taken_over_lease_kills_the_program_before_its_term_trap_writes() -> Result<
         wrote == (false, false),
         "the program wrote after another copy took its lease (ledger, moves): {wrote:?}"
     );
-    assert!(!running, "the program outlived the lease it ran under");
+    assert!(!alive, "the program outlived the lease it ran under");
     Ok(())
 }
 
@@ -603,107 +573,6 @@ fn slow_ownership_reads_do_not_postpone_the_local_stop_deadline() -> Result<()> 
         reads.load(Ordering::SeqCst),
         2,
         "the supervisor waited on ownership reads instead of its local renewal deadline"
-    );
-    Ok(())
-}
-
-/// A lease that goes unrenewed for 88 seconds gets its program SIGTERM and the shutdown grace;
-/// a program that ignores the SIGTERM is killed with its descendant once the grace ends. The
-/// supervisor runs in this process with a clock the test moves: 88 seconds on, so the lease is
-/// lost by age, and once the program has seen SIGTERM, to 3 seconds before takeover, so the grace
-/// ends within a second instead of 30. Renewals come every 30 seconds, after this test is over,
-/// so another copy's takeover meanwhile never refuses one. A refused write gets no grace at all
-/// ([`a_taken_over_lease_kills_the_program_before_its_term_trap_writes`]).
-#[test]
-fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result<()> {
-    use std::ffi::OsString;
-    use std::sync::atomic::{AtomicI64, Ordering};
-    use std::sync::{mpsc, Arc};
-
-    use ctx_memory::lease::{run_with, Clock};
-
-    if !crate::support::test_environment::isolate()? {
-        return Ok(());
-    }
-
-    let _cloud = Cloud::start()?;
-    let dir = scratch("lease-run-force-kill")?;
-    let skew = Arc::new(AtomicI64::new(0));
-    let skewed = Arc::clone(&skew);
-    let clock =
-        Clock::from_fn(move || Utc::now() + Duration::seconds(skewed.load(Ordering::SeqCst)));
-    let program: Vec<OsString> = [
-        "sh".to_owned(),
-        "-c".to_owned(),
-        format!(
-            "cd '{}' && trap 'echo term > term' TERM; sh -c 'trap \"\" TERM; echo $$ > descendant; while :; do echo alive >> activity; sleep 0.05; done' & echo $$ > pid; while :; do wait; sleep 0.1; done",
-            dir.display()
-        ),
-    ]
-    .map(OsString::from)
-    .to_vec();
-    let (send, receive) = mpsc::channel();
-    let supervisor = std::thread::spawn(move || {
-        let ended = run_with(Some(BUCKET), "ingest", 3, &program, &clock);
-        let _ = send.send(ended.map_err(|error| format!("{error:#}")));
-    });
-    wait_for(&dir.join("descendant"), 30)?;
-    wait_for(&dir.join("activity"), 30)?;
-    let pid = std::fs::read_to_string(dir.join("pid"))?;
-    let descendant = std::fs::read_to_string(dir.join("descendant"))?;
-    let activity = std::fs::metadata(dir.join("activity"))?.len();
-    std::thread::sleep(Wait::from_millis(200));
-    assert!(
-        std::fs::metadata(dir.join("activity"))?.len() > activity,
-        "the descendant control never did observable work"
-    );
-    let takeover = Lease::acquire_with(
-        BUCKET,
-        "ingest",
-        "ingest@takeover",
-        frozen(Utc::now() + Duration::seconds(121)),
-    )?;
-    skew.store(88, Ordering::SeqCst);
-    let terminated = wait_for(&dir.join("term"), 30);
-    let started = Instant::now();
-    skew.store(117, Ordering::SeqCst);
-    let ended = receive.recv_timeout(if terminated.is_ok() {
-        Wait::from_secs(32)
-    } else {
-        Wait::ZERO
-    });
-    if ended.is_err() {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", pid.trim())])
-            .status();
-    }
-    supervisor
-        .join()
-        .map_err(|_| anyhow::anyhow!("the supervisor panicked"))?;
-    terminated?;
-    let elapsed = started.elapsed();
-    std::thread::sleep(Wait::from_millis(100));
-    let parent_running = process_state(&pid)?.is_some_and(|state| state != 'Z');
-    let descendant_running = process_state(&descendant)?.is_some_and(|state| state != 'Z');
-    let activity = std::fs::metadata(dir.join("activity"))?.len();
-    std::thread::sleep(Wait::from_millis(200));
-    let stopped_activity = std::fs::metadata(dir.join("activity"))?.len();
-    takeover.check()?;
-    if parent_running || descendant_running {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", pid.trim())])
-            .status();
-    }
-    remove(&dir)?;
-    assert_eq!(ended, Ok(Ok(1)), "the run did not end as a lost lease");
-    assert!(
-        elapsed < Wait::from_secs(32),
-        "the program outlived its shutdown grace: {elapsed:?}"
-    );
-    assert!(!parent_running && !descendant_running, "forced shutdown left processes running: parent {parent_running}, descendant {descendant_running}");
-    assert_eq!(
-        activity, stopped_activity,
-        "the descendant kept working after forced shutdown"
     );
     Ok(())
 }

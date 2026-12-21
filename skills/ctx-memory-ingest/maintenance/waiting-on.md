@@ -22,10 +22,11 @@ The pass reads no window, mints no record and never moves the marker.
       `ctx_resolve`, `thread: true` and `newest: 200`, so you read the replies after it;
       when that answer is refused as too long, ask again with a smaller `newest`, as the
       refusal says. Replies it leaves out are unread.
-   3. When any source the record cites does not resolve, or is refused as too long even
-      alone, whether a pointer `ctx_resolve`
-      cannot answer, a web address or free text, change nothing for this record and list
-      it in your report with the sources you could not read. A source you could not read is
+   3. A source too long to return whole comes back in parts when you resolve its pointer
+      alone: read every part before you decide from it. When any source the record cites does
+      not resolve, whether a pointer `ctx_resolve` cannot answer, a web address or free text,
+      or you could not read every part of it, change nothing for this record and list it in
+      your report with the sources you could not read. A source you could not read is
       not a source that names nobody.
    4. Decide `waiting_on` by that rule: the people a cited source puts the question, the
       decision or the request to by name, less each one a later cited message shows has
@@ -39,9 +40,7 @@ The pass reads no window, mints no record and never moves the marker.
       quotes, the body or `tracked_by`. When the list is the same, write nothing. A write
       that fails with `stale_record` changed nothing: the record changed since you read it,
       so check it again from step 2.1.
-3. Run `ctx sweep` once every write is done. Fix a finding one of your writes caused with
-   another write; report any other.
-4. Report how many open records you checked and how many you changed, and for each change
+3. Report how many open records you checked and how many you changed, and for each change
    its path, the old and the new `waiting_on`, and the pointer that settled it. End the report
    with the completion line your prompt names: the runner fails a pass whose last message does
    not end with it. Then stop: a pass never moves the marker or records a page.

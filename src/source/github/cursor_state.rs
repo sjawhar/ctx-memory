@@ -9,9 +9,9 @@ use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::write_replace;
+use crate::atomic::write_private;
 
-use super::super::{token_cursor, window_start, TokenCursor};
+use super::super::{token_cursor, window_start, TokenCursor, Warning};
 
 /// What one run leaves the next: where to start, and which streams the pre-pass may skip.
 pub(super) const STATE_FILE: &str = "state.json";
@@ -20,7 +20,8 @@ pub(super) const STATE_FILE: &str = "state.json";
 /// answered `304` on a later run. The file is deleted on sight.
 pub(super) const OLD_ETAGS_FILE: &str = "etags.json";
 
-/// What one run leaves the next, in [`STATE_FILE`].
+/// What one run leaves the next, in [`STATE_FILE`]. A field this build does not know is
+/// ignored, so an earlier build reads a file a later one wrote.
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct State {
     /// The stream the last run stopped at, which the next run reads first.
@@ -33,31 +34,57 @@ pub(super) struct State {
     /// stopped, or failed is read through REST, so nothing it listed waits on a later change.
     #[serde(default)]
     pub(super) settled: BTreeMap<String, String>,
+    /// Each repository stream's GitHub id, as the last listing that named it gave it. While a
+    /// listing is refused, a run tells by it which of the streams its cursors name the
+    /// deployment excludes by id ([`super::unreached_streams`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) ids: BTreeMap<String, u64>,
+    /// Each stream whose cursor resumes inside a second after an issue a pattern names: the
+    /// window carries the cursor, so the cursor does not name that issue, and this does
+    /// ([`Skip`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) skips: BTreeMap<String, Skip>,
+}
+
+/// Where in its cursor's second a stream resumes, past what the cursor says: after `after`, the
+/// issue the run that wrote `cursor` finished last, which a pattern names. A run given exactly
+/// `cursor` resumes after it, so a second whose issues outlast one run's budget is still
+/// finished across runs when one of them is excluded.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct Skip {
+    pub(super) cursor: String,
+    pub(super) after: u64,
 }
 
 impl State {
     /// Reads what the last run left, and deletes an earlier build's `ETag` file.
     ///
     /// Content this build cannot read is dropped rather than failing the run: losing it costs
-    /// a REST read of every repository and no record. The reasons come back as warnings.
-    pub(super) fn load(dir: &Path) -> Result<(Self, Vec<String>)> {
+    /// a REST read of every repository and no record. The reasons come back as warnings; a
+    /// decoder's words, which can quote the file's repositories, only the job log carries.
+    pub(super) fn load(dir: &Path) -> Result<(Self, Vec<Warning>)> {
         let mut warnings = Vec::new();
         let old = dir.join(OLD_ETAGS_FILE);
         match fs::remove_file(&old) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => warnings.push(format!(
+            Err(error) => warnings.push(Warning::new(format!(
                 "{} is no longer used and could not be deleted: {error}",
                 old.display()
-            )),
+            ))),
         }
         let path = dir.join(STATE_FILE);
         let state = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                warnings.push(format!(
-                    "{} is not what this build reads ({error}); every repository is read through its REST listings this run",
-                    path.display()
-                ));
+                let unread = |why: &str| {
+                    format!(
+                        "{} is not what this build reads{why}; every repository is read through its REST listings this run",
+                        path.display()
+                    )
+                };
+                warnings.push(
+                    Warning::new(unread("")).with_detail(unread(&format!(" ({error})"))),
+                );
                 Self::default()
             }),
             Err(error) if error.kind() == ErrorKind::NotFound => Self::default(),
@@ -82,12 +109,47 @@ impl State {
     pub(super) fn retain(&mut self, streams: &[String]) {
         let planned: BTreeSet<&str> = streams.iter().map(String::as_str).collect();
         self.settled.retain(|stream, _| planned.contains(&**stream));
+        self.ids.retain(|stream, _| planned.contains(&**stream));
+        self.skips.retain(|stream, _| planned.contains(&**stream));
+    }
+
+    /// The issue a run given `cursor` for `stream` resumes after, when this state keeps one
+    /// beside that very cursor ([`Skip`]).
+    pub(super) fn skip(&self, stream: &str, cursor: Option<&str>) -> Option<u64> {
+        let kept = self.skips.get(stream)?;
+        (cursor == Some(kept.cursor.as_str())).then_some(kept.after)
+    }
+
+    /// Keeps beside `cursor`, the one `stream` ends this run with, the issue it resumes after
+    /// unnamed (`after`). With none, it forgets an issue kept beside another cursor: a stream
+    /// that holds its cursor keeps the issue beside it.
+    pub(super) fn note_skip(&mut self, stream: &str, cursor: &str, after: Option<u64>) {
+        match after {
+            Some(after) => {
+                self.skips.insert(
+                    stream.to_owned(),
+                    Skip {
+                        cursor: cursor.to_owned(),
+                        after,
+                    },
+                );
+            }
+            None => {
+                if self
+                    .skips
+                    .get(stream)
+                    .is_some_and(|kept| kept.cursor != cursor)
+                {
+                    self.skips.remove(stream);
+                }
+            }
+        }
     }
 
     pub(super) fn save(&self, dir: &Path) -> Result<()> {
         let path = dir.join(STATE_FILE);
         let bytes = serde_json::to_vec_pretty(self).context("serializing the GitHub state")?;
-        write_replace(&path, &bytes)
+        write_private(&path, &bytes)
     }
 }
 
@@ -99,9 +161,11 @@ pub(super) type FeedKey = (DateTime<Utc>, u64);
 /// A run that finishes names `feed=<window end>,head=<sha>@<window end>`, or the window end
 /// alone when the default branch has no commit. A run that stops names where the issues feed
 /// resumes and the time the stream is stored through:
-/// `feed=<time>,issue=<number>[,head=<sha>]@<stored>` when it finished issues, or
-/// `feed=<window end>[,head=<sha>][,reading=<sha>:<pages>]@<stored>` when it finished every
-/// issue but not the commits. Cursors an earlier build wrote still parse: a bare time, and
+/// `feed=<time>,issue=<number>[,past=<count>][,head=<sha>]@<stored>` when it finished issues,
+/// or `feed=<window end>[,head=<sha>][,reading=<sha>:<pages>]@<stored>` when it finished every
+/// issue but not the commits. `past` counts the issues of that second after `issue`, or from
+/// its start, that the stream passed and that a pattern names, which the cursor names no other
+/// way ([`Skip`]). Cursors an earlier build wrote still parse: a bare time, and
 /// `<resume>@<stored>`.
 ///
 /// The feed's position cannot stall. Issues are finished in the order of `(updated_at,
@@ -125,6 +189,10 @@ pub(super) struct Position {
     /// …except, among those changed in that very second, the ones numbered up to this one,
     /// which an earlier run finished.
     pub(super) after: Option<u64>,
+    /// How many issues of that second after `after`, or from its start, the stream passed that a
+    /// pattern names: the cursor names none of them, and this count tells it from the cursor it
+    /// was moved on from, so an issue the state keeps beside it ([`Skip`]) applies to it alone.
+    pub(super) past: u64,
     /// The follow-ups changed since this time are listed again, and so are the commits since
     /// it when no head is known: a comment on an issue a run did not finish can be anywhere
     /// after it.
@@ -133,6 +201,10 @@ pub(super) struct Position {
     pub(super) head: Option<String>,
     /// A commit listing an earlier run stopped part way through.
     pub(super) reading: Option<Reading>,
+    /// A stream a rewind handed this position ([`rewind_cursor`]): its commits are read as the
+    /// branch head's history since `stored`, and once that listing ends, as the comparison of
+    /// `head`, the head the stream held, with that branch head.
+    pub(super) rewound: bool,
 }
 
 /// A commit listing that a run stopped in, of which pages 1 to `pages` are read: the history of
@@ -176,18 +248,22 @@ impl Position {
             return Ok(Self {
                 resume: start,
                 after: None,
+                past: 0,
                 stored: start,
                 head: None,
                 reading: None,
+                rewound: false,
             });
         };
         match TokenCursor::parse(cursor) {
             TokenCursor::Time(time) => Ok(Self {
                 resume: time,
                 after: None,
+                past: 0,
                 stored: time,
                 head: None,
                 reading: None,
+                rewound: false,
             }),
             TokenCursor::Token {
                 token,
@@ -199,9 +275,11 @@ impl Position {
                     resume: parse_time(token)
                         .with_context(|| format!("parsing source cursor {cursor}"))?,
                     after: None,
+                    past: 0,
                     stored,
                     head: None,
                     reading: None,
+                    rewound: false,
                 }),
             },
             TokenCursor::Token {
@@ -215,22 +293,31 @@ impl Position {
         }
     }
 
-    /// Reads `<time>[,issue=<number>][,head=<sha>][,reading=<sha>:<pages>|,comparing=<sha>:<pages>]`.
+    /// Reads `<time>[,issue=<number>][,past=<count>][,head=<sha>][,rewound][,reading=<sha>:<pages>|,comparing=<sha>:<pages>]`.
     fn fields(fields: &str, stored: DateTime<Utc>) -> Result<Self> {
         let mut parts = fields.split(',');
         let resume = parse_time(parts.next().unwrap_or_default())?;
         let mut position = Self {
             resume,
             after: None,
+            past: 0,
             stored,
             head: None,
             reading: None,
+            rewound: false,
         };
         for part in parts {
+            if part == "rewound" {
+                position.rewound = true;
+                continue;
+            }
             match part.split_once('=') {
                 Some(("issue", number)) => {
                     position.after =
                         Some(number.parse().with_context(|| format!("issue {number}"))?);
+                }
+                Some(("past", count)) => {
+                    position.past = count.parse().with_context(|| format!("past {count}"))?;
                 }
                 Some(("head", sha)) if is_sha(sha) => position.head = Some(sha.to_owned()),
                 Some(("reading", reading)) => {
@@ -247,7 +334,12 @@ impl Position {
 
     /// The cursor that names this position.
     pub(super) fn cursor(&self) -> String {
-        if self.after.is_none() && self.head.is_none() && self.reading.is_none() {
+        if self.after.is_none()
+            && self.past == 0
+            && self.head.is_none()
+            && self.reading.is_none()
+            && !self.rewound
+        {
             return if self.resume == self.stored {
                 rfc3339(self.stored)
             } else {
@@ -258,8 +350,14 @@ impl Position {
         if let Some(number) = self.after {
             fields.push(format!("issue={number}"));
         }
+        if self.past > 0 {
+            fields.push(format!("past={}", self.past));
+        }
         if let Some(head) = &self.head {
             fields.push(format!("head={head}"));
+        }
+        if self.rewound {
+            fields.push("rewound".to_owned());
         }
         if let Some(reading) = &self.reading {
             let field = if reading.comparison {
@@ -284,7 +382,7 @@ impl Position {
             || format!("the issues changed since {time}"),
             |number| format!("the issues after #{number}, changed {time}"),
         );
-        match &self.reading {
+        let described = match &self.reading {
             Some(reading) if reading.comparison => format!(
                 "{feed}, and the comparison with {} from page {}",
                 reading.target,
@@ -296,8 +394,34 @@ impl Position {
                 reading.pages + 1
             ),
             None => feed,
+        };
+        match self.head.as_deref().filter(|_| self.rewound) {
+            Some(head) => format!("{described}, then the comparison from {head}"),
+            None => described,
         }
     }
+}
+
+/// The cursor a rewind ([`crate::rewind`]) hands a stream whose cursor is `stored`, so it reads
+/// from `from`: the issues feed and every follow-up since `from`, the branch head's commits
+/// since `from`, and then the commits that head has which the head the stream held lacks
+/// ([`Position::rewound`]), so a commit of a branch merged since the last fetch and dated before
+/// `from` is read too. A stream that held no head, or whose cursor this build cannot read, is
+/// handed the bare time.
+pub(crate) fn rewind_cursor(stored: Option<&str>, from: DateTime<Utc>) -> String {
+    let head = stored
+        .and_then(|cursor| Position::read(Some(cursor), from, 0).ok())
+        .and_then(|position| position.head);
+    Position {
+        resume: from,
+        after: None,
+        past: 0,
+        stored: from,
+        rewound: head.is_some(),
+        head,
+        reading: None,
+    }
+    .cursor()
 }
 
 fn parse_time(raw: &str) -> Result<DateTime<Utc>> {

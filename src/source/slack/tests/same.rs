@@ -16,10 +16,10 @@ fn with_a_one_day_thread_poll_the_first_replies_are_counted_one_day_from_the_cur
 }
 
 /// S is followed, and its parent is old enough that only a thread horizon counted from the cursor
-/// still reaches it. The read-back from cursor C toward S shows Q again once Q's first reply has
-/// come; a fetch that counts its horizons from the window end never shows Q again.
+/// still reaches it. Q, posted ten days before cursor C, gets its first reply after C: the history
+/// read back to the thread horizon shows Q again with it.
 #[test]
-fn with_no_hold_a_read_back_toward_a_followed_thread_shows_an_old_message_again() -> Result<()> {
+fn with_no_hold_a_message_ten_days_old_is_shown_again_with_its_first_reply() -> Result<()> {
     let c = at("2026-10-01T00:00:00Z")?;
     let s = c - Duration::days(30) + Duration::minutes(5);
     let s_reply = c - Duration::days(2);
@@ -92,7 +92,8 @@ fn no_hold(thread_poll_days: u32) -> Result<()> {
     let w = c + Duration::minutes(15);
     let w2 = c + Duration::minutes(30);
     let poll = Duration::days(i64::from(thread_poll_days));
-    let h = Duration::hours(48).min(poll);
+    // The history is read back the whole thread horizon.
+    let h = poll;
     let channel = "C0EXAMPLE01";
     let other = "C0EXAMPLE02";
     let root = scratch(&format!("no-hold-{thread_poll_days}"))?;
@@ -160,11 +161,22 @@ fn no_hold(thread_poll_days: u32) -> Result<()> {
     let expected_warning =
         format!("1 tracked thread(s) idle over {thread_poll_days} days not polled");
     // The index keeps a thread for `thread_poll_days` or 30 days, whichever is longer, after its
-    // last reply. With `thread_poll_days` 30, the first fetch's save drops S2, so only that
-    // fetch warns of it; with 1, the index keeps S2 and each fetch warns.
-    let s2_kept = c - poll - Duration::hours(2) >= c - poll.max(Duration::days(30));
-    for (number, fetch) in (1_u32..).zip(&fetches) {
-        let expected: Vec<&str> = if number == 1 || s2_kept {
+    // last reply, counted back from the channel's cursor, or from the backfill start, 24 hours
+    // before the window end, for a channel with no cursor. Each fetch warns of S2 while the index
+    // still holds it. The first fetch has no cursor, so with `thread_poll_days` 30 its save keeps
+    // S2, last answered 30 days and 2 hours before C, and the second fetch warns too; that
+    // fetch, from cursor C, drops it. With 1, every save keeps S2 and each fetch warns.
+    let s2_last = c - poll - Duration::hours(2);
+    let retention = poll.max(Duration::days(30));
+    // Where the saves before each fetch counted back from: the first fetch's backfill start, then
+    // the second fetch's cursor.
+    let save_bases = [c - Duration::hours(24), c];
+    for (number, fetch) in (1_usize..).zip(&fetches) {
+        let held = save_bases
+            .iter()
+            .take(number - 1)
+            .all(|base| s2_last >= *base - retention);
+        let expected: Vec<&str> = if held {
             vec![expected_warning.as_str()]
         } else {
             Vec::new()
@@ -239,7 +251,7 @@ fn history_differences(api: &Timeline, c: DateTime<Utc>, h: Duration) -> Vec<Str
     let mut reports = Vec::new();
     let calls = api.history_calls.borrow();
     for (name, channel, end, expected) in [
-        ("fetch 2", "C0EXAMPLE02", w, w - Duration::hours(24).max(h)),
+        ("fetch 2", "C0EXAMPLE02", w, w - Duration::hours(24) - h),
         ("fetch 2", "C0EXAMPLE01", w, c - h),
         ("fetch 3", "C0EXAMPLE01", w2, w - h),
     ] {

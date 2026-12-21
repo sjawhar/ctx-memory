@@ -26,6 +26,11 @@ properties:
     $ref: "#/$defs/tier"
   quotes:
     $ref: "#/$defs/quotes"
+  emails:
+    type: array
+    items:
+      type: string
+      minLength: 1
 additionalProperties: true
 $defs:
   tier:

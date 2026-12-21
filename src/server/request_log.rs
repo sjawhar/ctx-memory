@@ -33,7 +33,8 @@ use serde::Serialize;
 
 use super::identity::Caller;
 use crate::protocol::{
-    DELETE_ROUTE, MARKER_ROUTE, PAGE_ROUTE, PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, READY_ROUTE,
+    CHANGE_ROUTE, DELETE_ROUTE, MARKER_ROUTE, PAGE_ROUTE, PROTOCOL_ROUTE, PUT_BATCH_ROUTE,
+    PUT_ROUTE, READY_ROUTE,
 };
 use crate::redact::one_line;
 use crate::session_id;
@@ -264,7 +265,8 @@ fn route_command(path: &str) -> Option<&'static str> {
         PROTOCOL_ROUTE => Some("protocol"),
         READY_ROUTE => Some("ready"),
         PUT_ROUTE | PUT_BATCH_ROUTE => Some("record put"),
-        DELETE_ROUTE => Some("record rm"),
+        // A change is what `ctx record rm --put` sends: a delete with the puts that unlink it.
+        DELETE_ROUTE | CHANGE_ROUTE => Some("record rm"),
         MARKER_ROUTE => Some("marker advance"),
         PAGE_ROUTE => Some("marker page"),
         _ => None,
@@ -311,9 +313,12 @@ fn line<'facts>(
 }
 
 /// The severity Cloud Logging files a line under: a server error is an error, a request the
-/// server refused is a warning.
+/// server refused is a warning, and so is one it dropped because its caller's deadline passed
+/// (`504`): that caller had given up, and the server is not at fault.
 fn severity(status: StatusCode) -> &'static str {
-    if status.is_server_error() {
+    if status == StatusCode::GATEWAY_TIMEOUT {
+        "WARNING"
+    } else if status.is_server_error() {
         "ERROR"
     } else if status.is_client_error() {
         "WARNING"
@@ -341,6 +346,7 @@ fn result(status: StatusCode, exit_code: Option<u8>) -> String {
         StatusCode::UNPROCESSABLE_ENTITY => "refused",
         StatusCode::INTERNAL_SERVER_ERROR => "server-error",
         StatusCode::SERVICE_UNAVAILABLE => "unavailable",
+        StatusCode::GATEWAY_TIMEOUT => "expired",
         _ => return format!("http-{}", status.as_u16()),
     };
     class.to_owned()
@@ -630,8 +636,14 @@ mod tests {
             (StatusCode::UNPROCESSABLE_ENTITY, None, "refused"),
             (StatusCode::INTERNAL_SERVER_ERROR, None, "server-error"),
             (StatusCode::SERVICE_UNAVAILABLE, None, "unavailable"),
+            (StatusCode::GATEWAY_TIMEOUT, None, "expired"),
             (StatusCode::IM_A_TEAPOT, None, "http-418"),
         ];
+        assert_eq!(
+            severity(StatusCode::GATEWAY_TIMEOUT),
+            "WARNING",
+            "a request dropped for its passed deadline is no server error"
+        );
         for (status, exit_code, expected) in cases {
             assert_eq!(result(status, exit_code), expected, "{status}");
         }

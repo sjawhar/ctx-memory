@@ -9,9 +9,9 @@ use serde_json::Value;
 use crate::api::client;
 use crate::api::google::{self, Google};
 use crate::source::{
-    latest_believable, slice_cursor, slice_end, token_cursor, window_start, FetchRequest, Message,
-    Op, ResolveRequest, SliceCursor, StreamStatus, TokenCursor, CLOCK_SKEW_MARGIN, MAX_SLICE_DAYS,
-    PROTOCOL_VERSION,
+    emit_stream_with_stop, latest_believable, slice_cursor, slice_end, token_cursor, window_start,
+    FetchRequest, Message, ResolveRequest, SliceCursor, TokenCursor, Warning, CLOCK_SKEW_MARGIN,
+    MAX_SLICE_DAYS, PROTOCOL_VERSION,
 };
 
 use super::super::content_net::{self, ContentNet, Hit};
@@ -241,9 +241,10 @@ pub(super) fn emit_fetch_hello(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch, Op::Resolve],
+        ops: super::OPS.to_vec(),
         verbatim: true,
         streams: vec![STREAM.to_owned()],
+        unlisted: false,
     })
 }
 
@@ -254,9 +255,10 @@ pub(super) fn emit_resolve_hello(
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch, Op::Resolve],
+        ops: super::OPS.to_vec(),
         verbatim: true,
         streams: Vec::new(),
+        unlisted: false,
     })
 }
 
@@ -266,6 +268,9 @@ struct Collected {
     cursor: String,
     /// Messages dated later than any clock has reached, which this window stores at its end.
     skewed: BTreeSet<String>,
+    /// Whether the read stopped before the window end: a history walk that reached
+    /// `MAX_HISTORY_MESSAGES`, or a listing whose slice ends before the window does.
+    stopped: bool,
 }
 
 pub(super) fn fetch_with_api<C: GmailApi + ?Sized>(
@@ -291,33 +296,14 @@ pub(super) fn fetch_with_api<C: GmailApi + ?Sized>(
                 Ok(record)
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok((records, collected.cursor))
+        Ok((records, collected.cursor, collected.stopped))
     });
     for warning in warnings {
-        sink(Message::Warning {
-            stream: Some(STREAM.to_owned()),
-            message: warning,
-        })?;
+        sink(warning.into_message(Some(STREAM.to_owned())))?;
     }
-    match result {
-        Ok((records, cursor)) => {
-            for record in records {
-                sink(Message::Record(Box::new(record)))?;
-            }
-            sink(Message::StreamEnd {
-                stream: STREAM.to_owned(),
-                status: StreamStatus::Ok,
-                cursor: Some(cursor),
-                error: None,
-            })
-        }
-        Err(error) => sink(Message::StreamEnd {
-            stream: STREAM.to_owned(),
-            status: StreamStatus::Error,
-            cursor: None,
-            error: Some(format!("{error:#}")),
-        }),
-    }
+    let stopped = result.as_ref().is_ok_and(|(_, _, stopped)| *stopped);
+    let collected = result.map(|(records, cursor, _)| (Vec::<Warning>::new(), records, cursor));
+    emit_stream_with_stop(STREAM, collected, stopped, sink)
 }
 
 /// Collects the messages of one fetch: by history when the cursor names a history ID, else by
@@ -327,7 +313,7 @@ fn collect<C: GmailApi + ?Sized>(
     config: &GmailConfig,
     withheld: &Withheld,
     request: &FetchRequest,
-    warnings: &mut Vec<String>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<Collected> {
     let excluded = Excluded {
         labels: excluded_labels(&config.query),
@@ -362,13 +348,13 @@ fn collect<C: GmailApi + ?Sized>(
             // the backfill window would step over everything older than it.
             let Some(stored_through) = stored_through else {
                 bail!(
-                    "Gmail history {token} is no longer available, and the cursor names no time through which this mailbox is stored; set the cursor to the RFC 3339 time to list from"
+                    "Gmail history {token} is no longer available, and the cursor names no time through which this mailbox is stored; give it a time to list from with an [[ingest.rewind]] entry in ctx.toml, no later than the end of the window that set its cursor (ctx cursor show)"
                 );
             };
-            warnings.push(format!(
+            warnings.push(Warning::new(format!(
                 "Gmail history {token} is no longer available; listing from {} instead",
                 stored_through.to_rfc3339_opts(SecondsFormat::Secs, true)
-            ));
+            )));
             stored_through
         }
         // A bare time, which an earlier build wrote, carries no history ID yet.
@@ -416,7 +402,7 @@ fn collect_from_history<C: GmailApi + ?Sized>(
     start: HistoryStart<'_>,
     excluded: &Excluded<'_>,
     window_end: DateTime<Utc>,
-    warnings: &mut Vec<String>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<Collected> {
     // The caller read the history just now; every message it names had arrived by then.
     let believable = latest_believable(window_end);
@@ -428,14 +414,15 @@ fn collect_from_history<C: GmailApi + ?Sized>(
     let mut last_complete: Option<&str> = None;
     for entry in &history.entries {
         if fetched >= MAX_HISTORY_MESSAGES {
-            warnings.push(format!(
+            warnings.push(Warning::new(format!(
                 "the Gmail history names more than {MAX_HISTORY_MESSAGES} messages since the last fetch; the next fetch reads on from where this one stopped"
-            ));
+            )));
             warn_gone(warnings, gone);
             return Ok(Collected {
                 messages,
                 cursor: start.resume_at(last_complete),
                 skewed,
+                stopped: true,
             });
         }
         let mut batch = Vec::new();
@@ -468,11 +455,12 @@ fn collect_from_history<C: GmailApi + ?Sized>(
                 messages,
                 cursor: start.resume_at(last_complete),
                 skewed,
+                stopped: false,
             });
         }
         messages.extend(batch);
         for (id, arrived) in batch_skewed {
-            warnings.push(skewed_warning(&id, arrived, window_end));
+            warnings.push(skewed_warning(excluded.scheme, &id, arrived, window_end));
             skewed.insert(id);
         }
         last_complete = Some(&entry.id);
@@ -484,20 +472,27 @@ fn collect_from_history<C: GmailApi + ?Sized>(
         messages,
         cursor: token_cursor(history.latest.as_deref().unwrap_or(start.id), window_end),
         skewed,
+        stopped: false,
     })
 }
 
 /// The warning for a message dated later than [`latest_believable`]. No clock has
 /// reached that date, so the message did not arrive after the window: its date is wrong.
 /// Holding the cursor for it would hold every later message until the clock passed the date, so
-/// the window stores it at its end, and the record's raw data keeps the date Gmail gave.
-fn skewed_warning(id: &str, arrived: DateTime<Utc>, window_end: DateTime<Utc>) -> String {
-    format!(
+/// the window stores it at its end, and the record's raw data keeps the date Gmail gave. It
+/// names the message, so a fetch that drops the message by a pattern drops it too.
+fn skewed_warning(
+    scheme: &str,
+    id: &str,
+    arrived: DateTime<Utc>,
+    window_end: DateTime<Utc>,
+) -> Warning {
+    Warning::about(format!("{scheme}:{id}"), format!(
         "Gmail message {id} is dated {}, more than {} minutes after both the window end and the time this fetch read it; the date is taken for a wrong clock, so this window stores the message at its end ({}) and its raw data keeps the date Gmail gave",
         arrived.to_rfc3339_opts(SecondsFormat::Secs, true),
         CLOCK_SKEW_MARGIN.num_minutes(),
         window_end.to_rfc3339_opts(SecondsFormat::Secs, true)
-    )
+    ))
 }
 
 impl HistoryStart<'_> {
@@ -511,11 +506,11 @@ impl HistoryStart<'_> {
     }
 }
 
-fn warn_gone(warnings: &mut Vec<String>, gone: usize) {
+fn warn_gone(warnings: &mut Vec<Warning>, gone: usize) {
     if gone > 0 {
-        warnings.push(format!(
+        warnings.push(Warning::new(format!(
             "{gone} message(s) named by the Gmail history are gone from the mailbox; they were skipped"
-        ));
+        )));
     }
 }
 
@@ -535,7 +530,7 @@ fn collect_from_listing<C: GmailApi + ?Sized>(
     listing: Listing<'_>,
     request: &FetchRequest,
     excluded: &Excluded<'_>,
-    warnings: &mut Vec<String>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<Collected> {
     let (began, start, next) = match listing {
         Listing::Begin(start) => (start, start, api.latest_history_id()?),
@@ -545,10 +540,10 @@ fn collect_from_listing<C: GmailApi + ?Sized>(
                 (began, slice.through, slice.token.to_owned())
             } else {
                 let began_at = began.to_rfc3339_opts(SecondsFormat::Secs, true);
-                warnings.push(format!(
-                    "Gmail history {}, read when this listing began at {began_at}, is no longer available; listing again from {began_at} under a new history ID",
+                warnings.push(Warning::new(format!(
+                    "Gmail history {}, read before this listing began at {began_at} or before the rewind that started it, is no longer available; listing again from {began_at} under a new history ID",
                     slice.token
-                ));
+                )));
                 (began, began, api.latest_history_id()?)
             }
         }
@@ -563,15 +558,16 @@ fn collect_from_listing<C: GmailApi + ?Sized>(
             excluded,
             warnings,
         )?;
-        warnings.push(format!(
+        warnings.push(Warning::new(format!(
             "the mailbox is stored through {}, more than {MAX_SLICE_DAYS} days before the window end; this fetch lists it through {} and the next lists on from there",
             start.to_rfc3339_opts(SecondsFormat::Secs, true),
             end.to_rfc3339_opts(SecondsFormat::Secs, true)
-        ));
+        )));
         return Ok(Collected {
             messages: listed.messages,
             cursor: slice_cursor(Some(began), end, &next),
             skewed: listed.skewed,
+            stopped: true,
         });
     }
     let listed = fetch_messages(
@@ -595,6 +591,7 @@ fn collect_from_listing<C: GmailApi + ?Sized>(
         messages: listed.messages,
         cursor,
         skewed: listed.skewed,
+        stopped: false,
     })
 }
 
@@ -754,12 +751,13 @@ impl Excluded<'_> {
     /// # Errors
     ///
     /// Returns an error when the message could not be checked, after a warning that names its
-    /// pointer and the cause, and nothing of its content.
+    /// pointer, and nothing of its content: what Gmail answered, which can name a part of it,
+    /// only the job log carries.
     fn message<C: GmailApi + ?Sized>(
         &self,
         message: &Value,
         api: &C,
-        warnings: &mut Vec<String>,
+        warnings: &mut Vec<Warning>,
     ) -> Result<bool> {
         if has_label(message, &self.labels) {
             return Ok(true);
@@ -776,9 +774,17 @@ impl Excluded<'_> {
             }
             Ok(None) => Ok(false),
             Err(error) => {
-                warnings.push(format!(
-                    "{error:#}; the stream stops before this message, and the next fetch reads it again"
-                ));
+                warnings.push(
+                    Warning::about(
+                        pointer.clone(),
+                        format!(
+                            "{pointer} could not be checked against the deployment's exclusions; the stream stops before this message, and the next fetch reads it again"
+                        ),
+                    )
+                    .with_detail(format!(
+                        "{error:#}; the stream stops before this message, and the next fetch reads it again"
+                    )),
+                );
                 Err(error)
             }
         }
@@ -822,7 +828,7 @@ pub(super) fn fetch_messages<C: GmailApi + ?Sized>(
     reach: Reach,
     extra_query: &str,
     excluded: &Excluded<'_>,
-    warnings: &mut Vec<String>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<Listed> {
     let day_floor = (start - Duration::days(1)).format("%Y/%m/%d");
     let mut query = match reach {
@@ -862,7 +868,7 @@ pub(super) fn fetch_messages<C: GmailApi + ?Sized>(
         }
         let arrived = message_timestamp(&message)?;
         if believable.is_some_and(|believable| arrived > believable) {
-            warnings.push(skewed_warning(id, arrived, end));
+            warnings.push(skewed_warning(excluded.scheme, id, arrived, end));
             listed.skewed.insert(id.to_owned());
         } else if arrived > end {
             listed.after_window = true;
@@ -873,9 +879,9 @@ pub(super) fn fetch_messages<C: GmailApi + ?Sized>(
         }
     }
     if gone > 0 {
-        warnings.push(format!(
+        warnings.push(Warning::new(format!(
             "{gone} message(s) the Gmail listing named are gone from the mailbox; they were skipped"
-        ));
+        )));
     }
     Ok(listed)
 }

@@ -34,6 +34,10 @@ pub struct TreeConfig {
     /// Where a credential comes from on a machine without Secret Manager.
     #[serde(default)]
     pub credentials: crate::credentials::Config,
+    /// How `ctx settle` closes an open record by the state of the items it tracks, and marks a
+    /// meeting whose date passed ([`crate::settle`]); with none, it changes nothing.
+    #[serde(default)]
+    pub settle: Option<SettleConfig>,
 }
 
 impl Default for TreeConfig {
@@ -48,6 +52,7 @@ impl Default for TreeConfig {
             sources: Vec::new(),
             context_source: None,
             credentials: crate::credentials::Config::new(),
+            settle: None,
         }
     }
 }
@@ -72,6 +77,9 @@ pub struct IngestConfig {
     /// `ctx marker page` ([`crate::marker`]). [`DEFAULT_PAGE_MESSAGES`] unless the tree sets it.
     #[serde(default = "default_page_messages")]
     pub page_messages: usize,
+    /// Streams the next fetch reads again from an earlier time, once ([`crate::rewind`]).
+    #[serde(default)]
+    pub rewind: Vec<crate::rewind::Rewind>,
 }
 
 /// The page size of a tree that sets none: what an ingest cycle has been seen to finish well
@@ -85,6 +93,7 @@ impl Default for IngestConfig {
             backfill_hours: default_backfill_hours(),
             exclude: Vec::new(),
             page_messages: default_page_messages(),
+            rewind: Vec::new(),
         }
     }
 }
@@ -123,7 +132,55 @@ pub struct ContextSourceConfig {
     pub timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+/// `[settle]` in `ctx.toml`: the rules by which `ctx settle` changes a record's status, with no
+/// model call ([`crate::settle`]). A type it names no rule for is never changed.
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettleConfig {
+    /// The people whose records the hourly pass reads: the open records each owns or waits on,
+    /// matched as `ctx open --owner` and `--waiting-on` match a name.
+    #[serde(default)]
+    pub people: Vec<String>,
+    /// The item statuses, as the context source answers them, that mean an item is still open:
+    /// a record with such an item stays open and is counted left, with no line. A status neither
+    /// listed here nor mapped for the record's type is unreadable. `["open"]` when unset; a
+    /// status listed here keeps the record open even when a map names it.
+    #[serde(default = "default_open")]
+    pub open: Vec<String>,
+    /// Regular expressions for the subjects that are links to a thing with no state of its own,
+    /// such as a file, a tree or a commit. A record is judged on its other subjects, and one with
+    /// none left is left alone. Each is searched for in the subject, so anchor it to match a whole
+    /// path segment. A page under an item, such as a comment, is that item: list none.
+    #[serde(default)]
+    pub not_items: Vec<String>,
+    /// An item status, as the context source answers it, to the status an open commitment
+    /// takes once every item it tracks has a status this maps; when its items map to more than
+    /// one status, one other than `closed` wins over `closed`.
+    #[serde(default)]
+    pub commitment: std::collections::BTreeMap<String, String>,
+    /// The same for an open question.
+    #[serde(default)]
+    pub question: std::collections::BTreeMap<String, String>,
+    /// The status a meeting still `open` or `scheduled` takes once its date has passed with no
+    /// notes or transcript stored for it. It needs `[meetings] transcript_streams` of the tree's
+    /// `extract.toml`.
+    #[serde(default)]
+    pub meeting: Option<MeetingSettle>,
+}
+
+fn default_open() -> Vec<String> {
+    vec!["open".to_owned()]
+}
+
+/// `meeting` in `[settle]`.
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeetingSettle {
+    /// The status a meeting whose date passed takes, such as `unconfirmed`.
+    pub date_passed: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct SourceConfig {
     pub id: String,
     pub kind: String,
@@ -212,6 +269,7 @@ impl TreeConfig {
         if self.ingest.page_messages == 0 {
             bail!("ingest.page_messages must be at least 1");
         }
+        crate::rewind::validate(&self.ingest.rewind, &self.sources)?;
         if let Some(source) = &self.context_source {
             crate::context_source::validate(source).context("context_source")?;
         }
@@ -254,7 +312,7 @@ fn validate_source_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserConfig {
     pub memory: Option<String>,
@@ -381,7 +439,7 @@ pub fn state_base_from(environment: &[(&str, &str)], user: &UserConfig) -> Resul
     )
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct StateDir {
     root: PathBuf,
 }
@@ -442,7 +500,7 @@ pub fn data_dir_from(environment: Option<PathBuf>, config: &TreeConfig) -> Optio
 }
 
 /// The directory holding fetch windows, cursors, and the other files shared between machines.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DataDir {
     root: PathBuf,
 }
@@ -475,6 +533,19 @@ impl DataDir {
         self.root.join("backfill.json")
     }
 
+    /// The rewinds fetches applied, each with the window that applied it ([`crate::rewind`]).
+    #[must_use]
+    pub fn rewinds(&self) -> PathBuf {
+        self.root.join("rewinds.json")
+    }
+
+    /// The end of the newest window in which each source's streams read to their end
+    /// ([`crate::lag`]).
+    #[must_use]
+    pub fn lag(&self) -> PathBuf {
+        self.root.join("lag.json")
+    }
+
     /// The origin windows `ctx fetch --replay` has replayed of the cohort file named `cohort`
     /// ([`crate::replay`]).
     #[must_use]
@@ -492,6 +563,12 @@ impl DataDir {
     #[must_use]
     pub fn marker_page(&self) -> PathBuf {
         self.root.join("marker-page.json")
+    }
+
+    /// The thread ledger: one entry per thread, beside the marker ([`crate::ledger`]).
+    #[must_use]
+    pub fn thread_ledger(&self) -> PathBuf {
+        self.root.join("threads").join("ledger")
     }
 
     /// The fetch index a fetch keeps between runs ([`crate::fetch_index`]).
@@ -516,7 +593,13 @@ impl DataDir {
     /// it travels with the windows instead of staying on the machine that fetched last.
     #[must_use]
     pub fn source_state(&self, source_id: &str) -> PathBuf {
-        self.root.join("sources").join(source_id)
+        self.source_states().join(source_id)
+    }
+
+    /// `<data_dir>/sources`, beneath which each source keeps its state ([`Self::source_state`]).
+    #[must_use]
+    pub fn source_states(&self) -> PathBuf {
+        self.root.join("sources")
     }
 }
 
@@ -601,6 +684,66 @@ mod tests {
         remove_scratch(&root)?;
 
         assert!(result.is_err());
+        Ok(())
+    }
+
+    /// `[settle]` is a table of its own: a tree that sets it as the settle pass reads it loads,
+    /// and a key inside it the table does not know is an error that names the key, as an
+    /// unknown key of the file is, so a misspelt rule is never read as no rule.
+    #[test]
+    fn settle_is_a_table_whose_unknown_keys_are_errors() -> Result<()> {
+        let root = scratch()?;
+        std::fs::write(
+            root.join("ctx.toml"),
+            "version = 1\n\n[settle]\npeople = [\"Ada Lovelace\"]\n\
+             commitment = { merged = \"completed\", done = \"completed\", closed = \"closed\" }\n\
+             question = { answered = \"answered\", resolved = \"closed\" }\n\
+             meeting = { date_passed = \"unconfirmed\" }\n",
+        )?;
+        let set = TreeConfig::load(&root);
+        std::fs::write(
+            root.join("ctx.toml"),
+            "version = 1\n\n[settle]\npeople = [\"Ada Lovelace\"]\ndecision = { done = \"closed\" }\n",
+        )?;
+        let unknown = TreeConfig::load(&root);
+        std::fs::write(
+            root.join("ctx.toml"),
+            "version = 1\n\n[settle]\nmeeting = { date_passed = \"unconfirmed\", held = \"closed\" }\n",
+        )?;
+        let unknown_in_meeting = TreeConfig::load(&root);
+        remove_scratch(&root)?;
+
+        set?;
+        let error = unknown.err().context("an unknown [settle] key loaded")?;
+        assert!(format!("{error:#}").contains("decision"), "{error:#}");
+        let error = unknown_in_meeting
+            .err()
+            .context("an unknown key of the meeting rule loaded")?;
+        assert!(format!("{error:#}").contains("held"), "{error:#}");
+        Ok(())
+    }
+
+    /// `open` in `[settle]` lists the item statuses that mean an item is still open; a table that
+    /// sets none counts only `open` as open.
+    #[test]
+    fn settle_lists_the_open_statuses_and_defaults_to_open() -> Result<()> {
+        let root = scratch()?;
+        std::fs::write(
+            root.join("ctx.toml"),
+            "version = 1\n\n[settle]\nopen = [\"open\", \"draft\", \"todo\", \"in_progress\"]\n",
+        )?;
+        let listed = TreeConfig::load(&root);
+        std::fs::write(
+            root.join("ctx.toml"),
+            "version = 1\n\n[settle]\npeople = [\"Ada Lovelace\"]\n",
+        )?;
+        let unlisted = TreeConfig::load(&root);
+        remove_scratch(&root)?;
+
+        let listed = listed?.settle.context("no [settle] table")?;
+        assert_eq!(listed.open, ["open", "draft", "todo", "in_progress"]);
+        let unlisted = unlisted?.settle.context("no [settle] table")?;
+        assert_eq!(unlisted.open, ["open"]);
         Ok(())
     }
 

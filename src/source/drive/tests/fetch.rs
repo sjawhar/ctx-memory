@@ -109,9 +109,26 @@ fn drive_holds_the_meet_cursor_when_the_folder_is_missing() -> Result<()> {
         stream_cursor(&messages, STREAM_MEET),
         Some("2026-10-24T09:00:00Z".to_owned())
     );
-    let warnings = warnings(&messages);
-    let warning = warnings.first().context("the missing folder warns")?;
-    assert!(warning.contains("Google Meet"), "{warning}");
+    // Nothing of the window was read: the stream did not read to its end.
+    assert_eq!(stream_stopped(&messages, STREAM_MEET), Some(true));
+    // The folder's name is a configured value, which can name what the deployment excludes:
+    // the warning's own words leave it out, and only its detail, for the job log, names it.
+    let (message, detail) = messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Warning {
+                message, detail, ..
+            } => Some((message.clone(), detail.clone())),
+            _ => None,
+        })
+        .context("the missing folder warns")?;
+    assert!(!message.contains("Google Meet"), "{message}");
+    assert!(
+        detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("Google Meet")),
+        "{detail:?}"
+    );
     Ok(())
 }
 
@@ -230,6 +247,16 @@ fn drive_without_a_cursor_takes_a_start_page_token_before_listing() -> Result<()
         stream_cursor(&messages, STREAM_CHANGES),
         Some("token-1@2026-10-25T18:00:00Z".to_owned())
     );
+    // The listing reached the window end.
+    assert_eq!(stream_stopped(&messages, STREAM_CHANGES), Some(false));
+    // Control: a stream that read to the window end is 0 s behind.
+    let six_hours_before =
+        DateTime::parse_from_rfc3339("2026-10-25T12:00:00Z")?.with_timezone(&Utc);
+    assert_eq!(
+        crate::lag::testing::lag_after(&request, &messages, six_hours_before)?
+            .map(|lag| lag.seconds),
+        Some(0)
+    );
     Ok(())
 }
 
@@ -256,6 +283,9 @@ fn drive_holds_the_cursor_for_a_file_newer_than_the_window() -> Result<()> {
         stream_cursor(&messages, STREAM_CHANGES),
         Some("token-1".to_owned())
     );
+    // A file after the window end belongs to the next window; the stream read to this one's
+    // end.
+    assert_eq!(stream_stopped(&messages, STREAM_CHANGES), Some(false));
     Ok(())
 }
 
@@ -530,6 +560,15 @@ fn a_long_changes_feed_is_read_a_bounded_number_of_files_at_a_time() -> Result<(
         stream_cursor(&messages, STREAM_CHANGES),
         Some(format!("page-{}", MAX_CHANGED_FILES / 100))
     );
+    assert_eq!(stream_stopped(&messages, STREAM_CHANGES), Some(true));
+    // So the fetch counts its lag on from the last window it read to its end.
+    let six_hours_before =
+        DateTime::parse_from_rfc3339("2026-10-25T12:00:00Z")?.with_timezone(&Utc);
+    assert_eq!(
+        crate::lag::testing::lag_after(&request, &messages, six_hours_before)?
+            .map(|lag| lag.seconds),
+        Some(21_600)
+    );
     assert!(!api
         .calls
         .borrow()
@@ -602,6 +641,7 @@ fn a_first_fetch_with_a_long_backfill_lists_one_slice_at_a_time() -> Result<()> 
         stream_cursor(&messages, STREAM_CHANGES),
         Some("2026-10-02T18:00:00Z#token-1".to_owned())
     );
+    assert_eq!(stream_stopped(&messages, STREAM_CHANGES), Some(true));
     let calls = api.calls.borrow();
     assert_eq!(
         calls.first().map(String::as_str),
@@ -783,6 +823,7 @@ fn a_long_gap_in_the_meet_folder_is_read_one_slice_at_a_time() -> Result<()> {
         stream_cursor(&messages, STREAM_MEET),
         Some("2026-10-12T18:00:00Z".to_owned())
     );
+    assert_eq!(stream_stopped(&messages, STREAM_MEET), Some(true));
     assert!(
             api.calls.borrow().iter().any(|call| call.ends_with(
                 "modifiedTime > '2026-10-05T18:00:00Z' and modifiedTime <= '2026-10-12T18:00:00Z' and trashed = false"
@@ -910,5 +951,73 @@ fn a_withheld_meet_transcript_is_exported_and_logged_once() -> Result<()> {
             assert!(logged.is_empty(), "control: {logged:?}");
         }
     }
+    Ok(())
+}
+
+/// A rewind ([`crate::rewind`]) of the changes feed keeps the token it replaces: the run lists by
+/// time from the rewind's start under that token, takes no new one, and names it once its listing
+/// reaches the window end. So the next run reads the feed from the stored token, which names a
+/// file shared in the gap with an old modified time that no listing by time finds. Control: the
+/// cursor a rewind hands over for a stream with no token is the bare time.
+#[test]
+fn a_rewind_keeps_the_changes_token_it_replaces() -> Result<()> {
+    let from = DateTime::parse_from_rfc3339("2026-10-20T00:00:00Z")?.with_timezone(&Utc);
+    let handed = crate::source::rewind_cursor("drive", Some("token-9@2026-10-25T17:45:00Z"), from);
+    assert_eq!(handed, "2026-10-20T00:00:00Z/2026-10-20T00:00:00Z#token-9");
+    assert_eq!(
+        crate::source::rewind_cursor("drive", Some("2026-10-24T00:00:00Z"), from),
+        "2026-10-20T00:00:00Z"
+    );
+
+    let rewound = FakeDriveApi {
+        start_page_token: "token-10".to_owned(),
+        ..FakeDriveApi::default()
+    };
+    let messages = run_fetch(
+        &rewound,
+        &request(json!({"meet": false}), Some((STREAM_CHANGES, &handed)))?,
+    )?;
+    assert_eq!(
+        *rewound.calls.borrow(),
+        ["files modifiedTime > '2026-10-20T00:00:00Z' and trashed = false"]
+    );
+    let next = stream_cursor(&messages, STREAM_CHANGES).context("the rewound run moved on")?;
+    assert_eq!(next, "token-9@2026-10-25T18:00:00Z");
+
+    let shared_in_the_gap = document_at(
+        "1OldPlanSharedInTheGap000000",
+        "Old plan",
+        "2026-09-01T00:00:00Z",
+    );
+    let after = FakeDriveApi {
+        pages: BTreeMap::from([(
+            "token-9".to_owned(),
+            Changes {
+                files: vec![shared_in_the_gap],
+                next_page_token: "token-11".to_owned(),
+                ..Changes::default()
+            },
+        )]),
+        exports: BTreeMap::from([(
+            "1OldPlanSharedInTheGap000000".to_owned(),
+            ("Shared after the last fetch.".to_owned(), false),
+        )]),
+        ..FakeDriveApi::default()
+    };
+    let messages = run_fetch(
+        &after,
+        &request(json!({"meet": false}), Some((STREAM_CHANGES, &next)))?,
+    )?;
+    assert_eq!(
+        after.calls.borrow().first().map(String::as_str),
+        Some("changes token-9")
+    );
+    assert_eq!(
+        records(&messages)
+            .iter()
+            .map(|record| record.pointer.as_str())
+            .collect::<Vec<_>>(),
+        ["drive:1OldPlanSharedInTheGap000000"]
+    );
     Ok(())
 }

@@ -169,6 +169,7 @@ jobs:
           done
           # The image names no model provider, so the runner refuses to start a session until the
           # deployment names its own; every other variable it needs is set, and no network is.
+          # The runner can log startup messages before it refuses; match the refusal line only.
           set +e
           out="$(docker run --rm --network none \
             -e CTX_DATA_DIR=/tmp/data -e CTX_SERVER=https://ctx.invalid \
@@ -178,7 +179,7 @@ jobs:
           set -e
           printf '%s\n' "$out"
           expected='run-cycle: refusing to start the session: CTX_MODELS_FILE must name the model provider file the session reads'
-          if [ "$status" -ne 1 ] || [ "$out" != "$expected" ]; then
+          if [ "$status" -ne 1 ] || ! grep -Fxq -- "$expected" <<< "$out"; then
             echo "run-cycle.sh without CTX_MODELS_FILE exited $status, not 1 with the refusal: $expected" >&2
             exit 1
           fi

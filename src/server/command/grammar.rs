@@ -73,7 +73,9 @@ const SAMPLE_VALUES: &[&str] = &[
 ///   argument, and with each two of them, with what the allowlist check answers for it: `runs`,
 ///   or `refused` and the [`cli::Command::remote`] class of clap's parse. A probe for which no
 ///   argv of up to two added arguments parses says `no argv parses`, which is how a conflict
-///   between two arguments, a global one among them, shows.
+///   between two arguments, a global one among them, shows. It shows too where the two run
+///   together but no one value of the probe's set fits both, since every argument of a probe is
+///   given the same value: `open --kind` takes only `meeting`, and `--linked` only `FIELD=VALUE`.
 /// - `values`: which of a fixed set of sample values each argument that takes one accepts, a
 ///   global one in each command, so a new value parser shows where it takes another set of them.
 fn remote_grammar() -> String {
@@ -656,10 +658,12 @@ fn remote_class(remote: Remote<'_>) -> &'static str {
         Remote::Put { .. } => "put",
         Remote::PutBatch { .. } => "put-batch",
         Remote::Rm { .. } => "rm",
+        Remote::Change { .. } => "change",
         Remote::MarkerAdvance { .. } => "marker-advance",
         Remote::MarkerPage { .. } => "marker-page",
         Remote::Context { .. } => "context",
         Remote::Protocol => "protocol",
+        Remote::Settle(_) => "settle",
     }
 }
 
@@ -734,12 +738,60 @@ fn the_rendering_names_what_the_server_runs_and_refuses() {
         "pair search --json --verbatim: search --json --verbatim x -> runs",
         "pair delta --threads --write: no argv parses",
         "values search --limit: \"0\" \"1\" \"1000000\"",
+        "probe open --kind: open --kind meeting -> runs",
+        "values open --kind: \"meeting\"",
     ] {
         assert!(
             rendered.lines().any(|rendered| rendered == line),
             "the rendering has no line {line:?}:\n{rendered}"
         );
     }
+}
+
+/// A server of protocol 3 refuses `open --kind`: the grammar it speaks, which
+/// `tests/protocol/grammar-v3.txt` keeps, gives `open` no such argument, so its clap answers the
+/// argv with a usage error, exit 2, and runs nothing. A server of this protocol runs it. The v3
+/// file's own `open` lines are the control that the file was read and holds the command.
+#[test]
+fn a_protocol_3_server_refuses_open_kind_and_this_one_runs_it() -> Result<()> {
+    let path = grammar_file(3);
+    let v3 =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let open: Vec<&str> = v3
+        .lines()
+        .skip_while(|line| *line != "command open")
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+        .collect();
+    assert!(
+        open.contains(&"  arg --overdue: flag"),
+        "{} names no `open` argument: {open:?}",
+        path.display()
+    );
+    assert!(
+        open.iter().all(|line| !line.starts_with("  arg --kind")),
+        "{open:?}"
+    );
+    assert!(
+        v3.lines()
+            .any(|line| line == "probe open --overdue: open --overdue -> runs"),
+        "{} has no `open` probe",
+        path.display()
+    );
+    assert!(
+        v3.lines()
+            .all(|line| !line.starts_with("probe open --kind")),
+        "{v3}"
+    );
+
+    let rendered = remote_grammar();
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line == "probe open --kind: open --kind meeting -> runs"),
+        "this server does not run open --kind meeting:\n{rendered}"
+    );
+    Ok(())
 }
 
 /// The snapshot holds with `CTX_MEMORY` set empty, which clap reads as a `--memory` the server
@@ -753,6 +805,7 @@ fn the_snapshot_holds_with_an_empty_ctx_memory() -> Result<()> {
     let child = crate::test_environment::run_child(
         "server::command::grammar::the_remote_grammar_is_the_one_its_protocol_version_names",
         &[("CTX_MEMORY", "")],
+        &[],
     );
     match child {
         Err(error)

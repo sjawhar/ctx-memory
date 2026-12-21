@@ -387,6 +387,7 @@ pub(super) fn fetch_messages<C: SlackApi + ?Sized>(
         ops: vec![Op::Fetch, Op::Resolve],
         verbatim: true,
         streams: streams.clone(),
+        unlisted: false,
     }];
     fetch_with_api(
         request,
@@ -450,6 +451,16 @@ pub(super) fn warnings(messages: &[Message]) -> Vec<&str> {
 pub(super) fn stream_cursor(messages: &[Message], channel: &str) -> Option<String> {
     messages.iter().find_map(|message| match message {
         Message::StreamEnd { stream, cursor, .. } if stream == channel => cursor.clone(),
+        _ => None,
+    })
+}
+
+/// Whether `channel`'s end says it stopped before it read to the window end.
+pub(super) fn stream_stopped(messages: &[Message], channel: &str) -> Option<bool> {
+    messages.iter().find_map(|message| match message {
+        Message::StreamEnd {
+            stream, stopped, ..
+        } if stream == channel => Some(*stopped),
         _ => None,
     })
 }
@@ -600,6 +611,7 @@ pub(super) fn assert_successful_window(messages: &[Message], stream: &str) -> Re
         status,
         cursor,
         error,
+        stopped,
         ..
     }] = ends.as_slice()
     else {
@@ -608,5 +620,7 @@ pub(super) fn assert_successful_window(messages: &[Message], stream: &str) -> Re
     assert_eq!(*status, StreamStatus::Ok, "{messages:?}");
     assert_eq!(cursor.as_deref(), Some("2026-10-25T18:00:00Z"));
     assert!(error.is_none(), "{messages:?}");
+    // The window was read to its end.
+    assert!(!stopped, "{messages:?}");
     Ok(())
 }

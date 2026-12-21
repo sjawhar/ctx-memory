@@ -9,7 +9,8 @@ use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::write_replace;
+use crate::atomic::write_private;
+use crate::source::Warning;
 
 use super::SyncMode;
 
@@ -48,16 +49,23 @@ pub(super) struct State {
 impl State {
     /// Reads what the last run left. Content this build cannot read is dropped rather than
     /// failing the run: losing it costs a read of every changed room and no record. The reason
-    /// comes back as a warning.
-    pub(super) fn load(dir: &Path) -> Result<(Self, Vec<String>)> {
+    /// comes back as a warning, whose decoder's words, which can quote the file's rooms, only
+    /// the job log carries.
+    pub(super) fn load(dir: &Path) -> Result<(Self, Vec<Warning>)> {
         let path = dir.join(STATE_FILE);
         let mut warnings = Vec::new();
         let state = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                warnings.push(format!(
-                    "{} is not what this build reads ({error}); every room is looked at afresh this run",
-                    path.display()
-                ));
+                warnings.push(
+                    Warning::new(format!(
+                        "{} is not what this build reads; every room is looked at afresh this run",
+                        path.display()
+                    ))
+                    .with_detail(format!(
+                        "{} is not what this build reads ({error}); every room is looked at afresh this run",
+                        path.display()
+                    )),
+                );
                 Self::default()
             }),
             Err(error) if error.kind() == ErrorKind::NotFound => Self::default(),
@@ -119,6 +127,6 @@ impl State {
     pub(super) fn save(&self, dir: &Path) -> Result<()> {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let bytes = serde_json::to_vec_pretty(self).context("serializing the Matrix state")?;
-        write_replace(&dir.join(STATE_FILE), &bytes)
+        write_private(&dir.join(STATE_FILE), &bytes)
     }
 }

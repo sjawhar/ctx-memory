@@ -771,23 +771,57 @@ fn literal_metadata_values_are_not_attachment_field_mrkdwn() -> Result<()> {
     )
 }
 
+/// Deciding a separator-heavy address span takes time in proportion to its length. The test
+/// measures this thread's CPU time, which a loaded machine does not stretch as it stretches wall
+/// time, and compares two sizes ten times apart: a linear decision takes about ten times as
+/// long on the longer span, a quadratic one about a hundred times, and the bound is 25 times.
+/// Each size takes the least of five decisions, so one interruption cannot decide the test.
 #[test]
 fn a_separator_heavy_address_span_is_decided_in_linear_time() -> Result<()> {
     let net =
         ContentNet::default().with_addresses(&["partner@outside.example".to_owned()], None)?;
-    let text = format!("{}aa@x", "a/".repeat(19_998));
-    assert_eq!(text.len(), 40_000);
+    let short = format!("{}aa@x", "a/".repeat(1_998));
+    let long = format!("{}aa@x", "a/".repeat(19_998));
+    assert_eq!((short.len(), long.len()), (4_000, 40_000));
     let hit = super::super::content::text_hit;
     assert!(hit(&net, "PARTNER@outside.example").is_some());
-    assert!(hit(&ContentNet::default(), &text).is_none());
-    let started = std::time::Instant::now();
-    assert!(hit(&net, &text).is_none());
-    let elapsed = started.elapsed();
+    assert!(hit(&ContentNet::default(), &long).is_none());
+    let least = |text: &str| -> std::time::Duration {
+        (0..5)
+            .map(|_| {
+                let started = thread_cpu_time();
+                assert!(hit(&net, text).is_none());
+                thread_cpu_time().saturating_sub(started)
+            })
+            .min()
+            .unwrap_or_default()
+    };
+    let (short_time, long_time) = (least(&short), least(&long));
     assert!(
-        elapsed < std::time::Duration::from_millis(250),
-        "40,000-character address span took {elapsed:?}"
+        !short_time.is_zero(),
+        "the 4,000-character span took no CPU time this thread could measure"
+    );
+    let ratio = long_time.as_secs_f64() / short_time.as_secs_f64();
+    assert!(
+        ratio < 25.0,
+        "the 40,000-character span took {long_time:?} of CPU time, {ratio:.1} times the 4,000-character span's {short_time:?}"
     );
     Ok(())
+}
+
+/// This thread's CPU time so far.
+fn thread_cpu_time() -> std::time::Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // `now` is a valid timespec for the call to fill.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
+    assert_eq!(status, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+    std::time::Duration::new(
+        u64::try_from(now.tv_sec).unwrap_or_default(),
+        u32::try_from(now.tv_nsec).unwrap_or_default(),
+    )
 }
 
 #[test]

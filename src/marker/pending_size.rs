@@ -9,11 +9,13 @@ use anyhow::{Context as _, Result};
 use chrono::{DateTime, TimeZone as _, Utc};
 
 use super::{Pending, Serving};
-use crate::config::DataDir;
-use crate::delta::{Delta, NewMessage, OpenFlag, ReplyRef};
-use crate::eligibility::Eligibility;
+use crate::config::{DataDir, StateDir, TreeConfig};
+use crate::delta::{self, Delta, NewMessage, OpenFlag, ReplyRef, Served};
+use crate::eligibility::{AuthorKind, Eligibility};
 use crate::exclude::Exclusion;
-use crate::windows::{Manifest, Status};
+use crate::record::Record;
+use crate::store::Store;
+use crate::windows::{Manifest, SourcedRecord, Status};
 
 static OFF: Eligibility = Eligibility::off();
 
@@ -25,7 +27,7 @@ fn serving(exclusion: &Exclusion, budget: usize) -> Serving<'_> {
         eligibility: &OFF,
         budget,
         page_messages: usize::MAX,
-        mentions: None,
+        served: None,
     }
 }
 
@@ -79,6 +81,7 @@ fn message(pointer: &str, minute: u32) -> Result<NewMessage> {
         label: None,
         ts: time(minute)?,
         author: None,
+        author_kind: AuthorKind::Unknown,
         is_reply: false,
         thread: None,
         excerpt: "an excerpt as long as a real one, which a delta cuts at 160 characters"
@@ -400,6 +403,7 @@ fn flagged_messages_page_through_and_every_page_moves_on() -> Result<()> {
                 pointer: message.pointer.clone(),
                 ts: message.ts,
                 author: None,
+                author_kind: AuthorKind::Unknown,
                 how: "pointer".to_owned(),
                 excerpt: message.excerpt.clone(),
             }],
@@ -499,6 +503,7 @@ fn one_message_with_more_flags_than_an_answer_holds_stays_within_it() -> Result<
                 pointer: only.pointer.clone(),
                 ts: only.ts,
                 author: None,
+                author_kind: AuthorKind::Unknown,
                 how: "pointer".to_owned(),
                 excerpt: only.excerpt.clone(),
             }],
@@ -574,5 +579,98 @@ fn a_persisted_pointer_past_the_bound_is_held_to_it_when_read() -> Result<()> {
         .context("a message past the bound is refused")?
         .to_string();
     assert!(error.contains("--write"), "{error}");
+    Ok(())
+}
+
+/// The kinds an answer names count against its size: a page of bot messages that fits the
+/// answer's size unnamed is cut short once their kinds are named, and the named answer still
+/// fits. Naming the kinds after the answer is sized would list the whole page past its size.
+#[test]
+fn the_kinds_an_answer_names_count_against_its_size() -> Result<()> {
+    let root = scratch()?;
+    let data = DataDir::new(root.join("data"));
+    let config: TreeConfig = toml::from_str(
+        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"slack\"\nkind = \"slack\"\n",
+    )?;
+    let rule = Eligibility::configured(&config)?;
+    let count = 200;
+    let mut bots = Vec::new();
+    let mut records = Vec::new();
+    for n in 0..count {
+        let ts = format!("{}.000100", 1_792_951_800 + n);
+        let mut listed = message(&format!("slack:C0EXAMPLE01/{ts}"), n % 60)?;
+        listed.author = Some("example-reports".to_owned());
+        records.push(SourcedRecord {
+            source: "slack".to_owned(),
+            record: Record {
+                pointer: listed.pointer.clone(),
+                stream: "C0EXAMPLE01".to_owned(),
+                ts: listed.ts,
+                label: Some("#general".to_owned()),
+                author: listed.author.clone(),
+                author_id: Some("U0EXAMPLEB".to_owned()),
+                thread: None,
+                title: None,
+                url: None,
+                text: listed.excerpt.clone(),
+                aliases: Vec::new(),
+                context: false,
+                raw: serde_json::json!({"ts": ts, "user": "U0EXAMPLEB", "bot_id": "B0EXAMPLE1"}),
+            },
+        });
+        bots.push(listed);
+    }
+    let dir = window(&data, "20261030T020000Z-0000", bots)?;
+    let mut jsonl = Vec::new();
+    for record in &records {
+        serde_json::to_writer(&mut jsonl, record)?;
+        jsonl.push(b'\n');
+    }
+    std::fs::write(dir.join("records.jsonl"), jsonl)?;
+    let store = Store::load(
+        &data,
+        &StateDir::new(root.join("state")),
+        &crate::store::Keep::everything(),
+    )?;
+    let served = Served::new(&store, &config.sources)?;
+    let answer = |served: Option<&Served<'_>>, budget: usize| {
+        super::pending_in(
+            &data,
+            None,
+            &Serving {
+                exclusion: &Exclusion::default(),
+                eligibility: &rule,
+                budget,
+                page_messages: usize::MAX,
+                served,
+            },
+        )
+    };
+    let budget = delta::answer_len_of(&answer(None, usize::MAX)?);
+    let unnamed = answer(None, budget);
+    let named = answer(Some(&served), budget);
+    remove(&root)?;
+
+    let unnamed = unnamed?;
+    let listed = unnamed
+        .delta
+        .as_ref()
+        .map_or(0, |delta| delta.new_messages.len());
+    assert_eq!(listed, 200, "the page fits its size unnamed");
+    let named = named?;
+    let delta = named.delta.as_ref().context("a delta")?;
+    assert!(
+        delta.new_messages.len() < 200,
+        "the kinds took no room: {} of 200 listed",
+        delta.new_messages.len()
+    );
+    assert!(delta
+        .new_messages
+        .iter()
+        .all(|message| message.author_kind == AuthorKind::Bot));
+    assert!(
+        delta::answer_len_of(&named) <= budget,
+        "the named answer is past its size"
+    );
     Ok(())
 }

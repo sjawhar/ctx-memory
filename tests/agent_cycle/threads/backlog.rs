@@ -3,13 +3,21 @@
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use crate::thread_fixtures::Harness;
-
 fn report(pending: &Value, clock: i64) -> Result<String> {
-    let h = Harness::new("backlog")?;
-    h.put("clock", &json!(clock))?;
-    h.put("backlog", pending)?;
-    let out = h.run("report_backlog \"$(cat \"$TEST_ROOT/backlog\")\"")?;
+    let out = std::process::Command::new("sh")
+        .arg("-eu")
+        .arg("-c")
+        .arg(
+            r#"
+            . "$RUNNER_LIB/ledger.sh"
+            date() { printf '%s\n' "$TEST_CLOCK"; }
+            report_backlog "$PENDING"
+        "#,
+        )
+        .env("RUNNER_LIB", crate::fixtures::runner_lib())
+        .env("TEST_CLOCK", clock.to_string())
+        .env("PENDING", pending.to_string())
+        .output()?;
     assert!(
         out.status.success(),
         "{}",

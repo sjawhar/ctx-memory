@@ -14,6 +14,7 @@ use crate::api::github::{
 };
 use crate::exclude::Exclusion;
 use crate::record::Record;
+use crate::source::Warning;
 
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
 use super::events::{RequestLine, Unread, UnreadReason};
@@ -30,13 +31,19 @@ use super::{FetchRequest, GithubApi};
 /// One stream's records, warnings, and the cursor that follows them.
 pub(super) struct Collected {
     pub(super) records: Vec<Record>,
-    pub(super) warnings: Vec<String>,
+    pub(super) warnings: Vec<Warning>,
     /// The facts the stream's reads left unread, each one a warning too.
     pub(super) unread: Vec<Unread>,
     /// What became of each pending review request the stream's fact reads found.
     pub(super) requests: Vec<RequestLine>,
     pub(super) held: usize,
+    /// Whether the fact budget, or a fact query GitHub did not answer, left a watched item's
+    /// facts for a later run ([`super::facts::Followed::held`]).
+    pub(super) facts_left: bool,
     pub(super) cursor: String,
+    /// The issue `cursor` resumes after in its second, which a pattern names, so the cursor does
+    /// not: the source's state keeps it beside the cursor ([`super::cursor_state::Skip`]).
+    pub(super) skip: Option<u64>,
     /// Why the stream stopped before it read everything it planned, when it did.
     pub(super) stop: Option<Stop>,
 }
@@ -50,17 +57,20 @@ impl Collected {
             unread: Vec::new(),
             requests: Vec::new(),
             held: 0,
+            facts_left: false,
             cursor,
+            skip: None,
             stop: None,
         }
     }
 
-    /// Ends the read of `stream`: while its item facts cannot be read, it holds `held_cursor`,
-    /// the cursor it was given; under the rule (`ruled`), a stream that stopped leaves unread
-    /// the facts of every item it did not list, however many those are.
-    fn finish(mut self, held_cursor: Option<&str>, ruled: bool, stream: &str) -> Self {
-        if let Some(cursor) = held_cursor {
-            cursor.clone_into(&mut self.cursor);
+    /// Ends the read of `stream`: while its item facts cannot be read, it holds the cursor it
+    /// was given (`held`); under the rule (`ruled`), a stream that stopped leaves unread the
+    /// facts of every item it did not list, however many those are.
+    fn finish(mut self, held: Option<&Given>, ruled: bool, stream: &str) -> Self {
+        if let Some(given) = held {
+            given.cursor.clone_into(&mut self.cursor);
+            self.skip = given.skip;
         }
         if let Some(reason) = self
             .stop
@@ -84,18 +94,21 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     repo: &Repo,
     request: &FetchRequest,
     exclusion: &Exclusion,
+    kept: Option<u64>,
     facts: &mut Facts<'_>,
     reader: &mut Reader<'_, C>,
 ) -> Result<Collected> {
     let stream = stream_id(repo);
     let scheme = request.source.scheme.as_str();
     let window_end = request.window_end;
-    let input_cursor = request.cursors.get(&stream).map(String::as_str);
-    let position = Position::read(input_cursor, window_end, request.backfill_hours)?;
+    let repository = format!("{}/{}", repo.owner, repo.name);
+    let names_excluded = |number| excludes_issue(exclusion, scheme, &repository, number);
+    let given = Given::read(request, &stream, kept, names_excluded)?;
+    let position = &given.position;
     let base = api_base();
     let mut collected = Collected::new(rfc3339(window_end));
     let ruled = !matches!(facts, Facts::Off);
-    let held_cursor = matches!(facts, Facts::Held).then(|| given_cursor(input_cursor, &position));
+    let held = matches!(facts, Facts::Held).then_some(&given);
 
     // Phase one: the issues feed carries both issues and pull requests, the oldest change first.
     // It stops early when the budget is no more than its open issues' own follow-ups will cost,
@@ -103,7 +116,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     // it by key (see `issues_url`), so following its next link skips nothing that changes
     // meanwhile; an issue that does is listed again, and the reserve and the issues the run
     // finishes both take it once, at its newest copy (`open_issues`).
-    let reserve = |items: &[Value]| feed_reserve(items, &position);
+    let reserve = |items: &[Value]| feed_reserve(items, position);
     let (listed, feed_stop) =
         if exclusion.covers(&format!("{scheme}:{}/{}#", repo.owner, repo.name)) {
             (Vec::new(), None)
@@ -114,7 +127,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
                 Paging::Forward,
             )?
         };
-    let (issues, relisted) = finishable(listed, &position, feed_stop.is_some());
+    let (issues, relisted) = finishable(listed, position, feed_stop.is_some());
     for item in &issues {
         push_built(&mut collected, issue_built(item, repo, scheme, window_end));
     }
@@ -143,10 +156,9 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             finished += 1;
         }
     }
-    collected.warnings.extend(relisted_warning(
-        issues.get(..finished).unwrap_or_default(),
-        &relisted,
-    ));
+    collected.warnings.extend(
+        relisted_warning(issues.get(..finished).unwrap_or_default(), &relisted).map(Warning::new),
+    );
     // Under the eligibility rule, the facts of each issue listed, and of each the watch list
     // holds, become review-request and assigned records.
     if let Facts::Read(facts) = facts {
@@ -160,26 +172,22 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         collected.warnings.extend(followed.warnings);
         collected.unread.extend(followed.unread);
         collected.requests.extend(followed.requests);
+        collected.facts_left = followed.held;
     }
     if let Some(stop) = stop {
         // The feed resumes after the last issue the run finished. An issue changed after the
         // window end is not in this window, so the position never passes one.
-        let resume = issues
-            .iter()
-            .take(finished)
-            .filter_map(feed_key)
-            .rfind(|(time, _)| *time <= window_end)
-            .map(|(time, number)| (time, Some(number)));
+        let finished = issues.get(..finished).unwrap_or_default();
+        let resume = Resume::after(finished, window_end, names_excluded);
         let collected = stopped(
             collected,
-            &position,
+            &given,
             resume,
             position.reading.clone(),
-            input_cursor,
             stop,
             &stream,
         );
-        return Ok(collected.finish(held_cursor.as_deref(), ruled, &stream));
+        return Ok(collected.finish(held, ruled, &stream));
     }
 
     // Phase three: the default branch's commits, once every issue is stored.
@@ -187,40 +195,52 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     let commits = if exclusion.covers(&format!("{scheme}:{}/{}@", repo.owner, repo.name)) {
         Commits::default()
     } else {
-        read_commits(&base, repo, &position, window_end, reader)?
+        read_commits(&base, repo, position, window_end, reader)?
     };
     for item in &commits.items {
         push_built(&mut collected, commit_built(item, repo, scheme, window_end));
     }
     let collected = after_commits(
         collected,
-        &position,
+        &given,
         commits,
         held_before_commits,
-        input_cursor,
         &stream,
         window_end,
     );
-    Ok(collected.finish(held_cursor.as_deref(), ruled, &stream))
+    Ok(collected.finish(held, ruled, &stream))
+}
+
+/// What a run needs to hold a stream it stopped reading ([`held_after_limit`]): its request, the
+/// patterns that name what it excludes, and whether the eligibility rule is on.
+pub(super) struct Hold<'a> {
+    pub(super) request: &'a FetchRequest,
+    pub(super) exclusion: &'a Exclusion,
+    pub(super) ruled: bool,
 }
 
 /// Holds an unfinished stream after the run has stopped all GitHub reads. No partial records
-/// escape: in particular an item whose facts were not read must not be stored without them.
+/// escape: in particular an item whose facts were not read must not be stored without them. The
+/// cursor it holds is the one it was given as a run holds it ([`Given::read`]), with `kept`.
 pub(super) fn held_after_limit(
+    hold: &Hold<'_>,
     repo: &Repo,
-    request: &FetchRequest,
-    ruled: bool,
+    kept: Option<u64>,
     reason: UnreadReason,
     previous: Option<Collected>,
 ) -> Result<Collected> {
     let stream = stream_id(repo);
-    let cursor = request.cursors.get(&stream).map(String::as_str);
-    let position = Position::read(cursor, request.window_end, request.backfill_hours)?;
-    let mut collected = Collected::new(given_cursor(cursor, &position));
+    let repository = format!("{}/{}", repo.owner, repo.name);
+    let scheme = hold.request.source.scheme.as_str();
+    let given = Given::read(hold.request, &stream, kept, |number| {
+        excludes_issue(hold.exclusion, scheme, &repository, number)
+    })?;
+    let mut collected = Collected::new(given.cursor);
+    collected.skip = given.skip;
     if let Some(previous) = previous {
         collected.unread = previous.unread;
     }
-    if ruled {
+    if hold.ruled {
         let unread = Unread::new(Some(&stream), reason, None);
         if !collected.unread.contains(&unread) {
             collected.unread.push(unread);
@@ -229,35 +249,32 @@ pub(super) fn held_after_limit(
     collected.stop = Some(Stop::Throttled);
     collected
         .warnings
-        .push(Stop::Throttled.warning(&stream, None));
+        .push(Stop::Throttled.warning(&stream, None).into());
     Ok(collected)
 }
 
 /// Ends a stream once its commits are read, or the run stopped in them.
 fn after_commits(
     mut collected: Collected,
-    position: &Position,
+    given: &Given,
     commits: Commits,
     held_before_commits: usize,
-    input_cursor: Option<&str>,
     stream: &str,
     window_end: DateTime<Utc>,
 ) -> Collected {
-    collected.warnings.extend(commits.warning);
+    let position = &given.position;
+    collected.warnings.extend(commits.warning.map(Warning::new));
     if let Some(stop) = commits.stop {
         // Every issue changed by the window end is stored, so the feed resumes there. The
         // commits go on from the page `reading` names, or are read again from the head the
         // stream holds when the run read no page of them.
-        let resume = Some((window_end, None));
-        return stopped(
-            collected,
-            position,
-            resume,
-            commits.reading,
-            input_cursor,
-            stop,
-            stream,
-        );
+        let resume = Some(Resume {
+            time: window_end,
+            after: None,
+            named: None,
+            passed: 0,
+        });
+        return stopped(collected, given, resume, commits.reading, stop, stream);
     }
     // A commit dated after the window end is held, and its head is not taken as stored, so the
     // next run compares from the head before it and reads it again.
@@ -267,17 +284,19 @@ fn after_commits(
         commits.head
     };
     if collected.held > 0 {
-        collected.warnings.push(format!(
+        collected.warnings.push(Warning::new(format!(
             "{} item(s) in {stream} changed after the window ended; the next fetch carries them",
             collected.held
-        ));
+        )));
     }
     collected.cursor = Position {
         resume: window_end,
         after: None,
+        past: 0,
         stored: window_end,
         head,
         reading: None,
+        rewound: false,
     }
     .cursor();
     collected
@@ -381,39 +400,196 @@ fn relisted_warning(finished: &[Value], relisted: &BTreeSet<u64>) -> Option<Stri
     })
 }
 
+/// The cursor a stream was given, as a run reads it: the position the run starts from, the
+/// cursor it holds when it moves the stream on in nothing, the issue that cursor names in its
+/// position's second (`named`) and how many it passed past it (`past`), and the one it resumes
+/// after unnamed ([`Collected::skip`]). A cursor reaches the window, so the one a run holds names
+/// no issue a pattern excludes.
+pub(super) struct Given {
+    position: Position,
+    pub(super) cursor: String,
+    named: Option<u64>,
+    past: u64,
+    pub(super) skip: Option<u64>,
+}
+
+impl Given {
+    /// The cursor `request` gives `stream`, with `kept`, the issue the source's state keeps
+    /// beside that cursor ([`super::cursor_state::State::skip`]): the run resumes after it. A
+    /// cursor written before a pattern named the issue it resumes after is held without that
+    /// issue (`names_excluded`), which is then kept beside it instead ([`unnamed`]).
+    pub(super) fn read(
+        request: &FetchRequest,
+        stream: &str,
+        kept: Option<u64>,
+        names_excluded: impl Fn(u64) -> bool,
+    ) -> Result<Self> {
+        let cursor = request.cursors.get(stream).map(String::as_str);
+        let mut position = Position::read(cursor, request.window_end, request.backfill_hours)?;
+        let mut given = given_cursor(cursor, &position);
+        let mut named = position.after;
+        let mut past = position.past;
+        let mut skip = kept.filter(|kept| position.after.is_none_or(|after| *kept > after));
+        if let Some(held) = unnamed(&position, names_excluded) {
+            given = held.cursor();
+            named = None;
+            past = held.past;
+            skip = skip.max(position.after);
+        }
+        if skip.is_some() {
+            position.after = skip;
+        }
+        Ok(Self {
+            position,
+            cursor: given,
+            named,
+            past,
+            skip,
+        })
+    }
+}
+
+/// `position` as a cursor may name it, when the issue it resumes after is one a pattern names
+/// (`names_excluded`): from that issue's second, the issue counted among those it passed.
+fn unnamed(position: &Position, names_excluded: impl Fn(u64) -> bool) -> Option<Position> {
+    position.after.filter(|after| names_excluded(*after))?;
+    Some(Position {
+        after: None,
+        past: position.past + 1,
+        ..position.clone()
+    })
+}
+
+/// `cursor`, as a window may hold it: without the issue it resumes after when a pattern names
+/// that issue (`names_excluded`), as a run holds it ([`Given::read`]); any other cursor this
+/// build reads as it is. A cursor this build cannot read is held by no window: what it names
+/// cannot be told, and it can name an issue a pattern names.
+pub(super) fn cursor_in_window(
+    cursor: &str,
+    names_excluded: impl Fn(u64) -> bool,
+) -> Option<String> {
+    let position = Position::read(Some(cursor), Utc::now(), 0).ok()?;
+    Some(unnamed(&position, names_excluded).map_or_else(|| cursor.to_owned(), |held| held.cursor()))
+}
+
+/// Where a stopped stream's feed resumes: after issue `after`, which changed at `time`, or at
+/// `time` when `after` is none. Its cursor says `named`: `after`, or when a pattern names that
+/// issue, the last issue the run finished in that second that no pattern names, if any; `passed`
+/// counts the issues of that second the run finished after `named`, or from the second's start,
+/// each of which a pattern names.
+#[derive(Clone, Copy)]
+struct Resume {
+    time: DateTime<Utc>,
+    after: Option<u64>,
+    named: Option<u64>,
+    passed: u64,
+}
+
+impl Resume {
+    /// Where the feed resumes after `finished`, the issues the run finished in order, of which
+    /// it passes none changed after `window_end`: such an issue is not in this window.
+    fn after(
+        finished: &[Value],
+        window_end: DateTime<Utc>,
+        names_excluded: impl Fn(u64) -> bool,
+    ) -> Option<Self> {
+        let mut keys = finished
+            .iter()
+            .filter_map(feed_key)
+            .filter(|(time, _)| *time <= window_end);
+        let (time, after) = keys.next_back()?;
+        let mut named = None;
+        let mut passed = 0;
+        for (at, number) in std::iter::once((time, after)).chain(keys.rev()) {
+            if at != time {
+                break;
+            }
+            if !names_excluded(number) {
+                named = Some(number);
+                break;
+            }
+            passed += 1;
+        }
+        Some(Self {
+            time,
+            after: Some(after),
+            named,
+            passed,
+        })
+    }
+}
+
+/// Whether a pattern of `exclusion` names issue or pull request `number` of `repository`,
+/// `owner/name`, under the source's `scheme`.
+pub(super) fn excludes_issue(
+    exclusion: &Exclusion,
+    scheme: &str,
+    repository: &str,
+    number: u64,
+) -> bool {
+    exclusion.matches(&format!("{scheme}:{repository}#{number}"))
+}
+
 /// Ends a stream that stopped. It keeps what it fetched, and its cursor names where the feed
 /// resumes, with the time the stream is stored through, the head it holds and the commit
 /// listing it is part way through, when that moves the stream on; otherwise it holds the
-/// cursor the run was given.
+/// cursor the run was given. A cursor reaches the window, so one that resumes after an issue a
+/// pattern names says the last issue of that second it may name ([`Resume`]), and leaves the
+/// rest to the source's state ([`Collected::skip`]).
 fn stopped(
     mut collected: Collected,
-    position: &Position,
-    resume: Option<(DateTime<Utc>, Option<u64>)>,
+    given: &Given,
+    resume: Option<Resume>,
     reading: Option<Reading>,
-    input_cursor: Option<&str>,
     stop: Stop,
     stream: &str,
 ) -> Collected {
+    let position = &given.position;
+    // A rewound stream stays rewound until its history listing ends: once a run is in the
+    // comparison, that listing is over.
+    let rewound = position.rewound && reading.as_ref().is_none_or(|reading| !reading.comparison);
     let next = resume
-        .map(|(time, after)| Position {
-            resume: time,
-            after,
-            stored: position.stored,
-            head: position.head.clone(),
-            reading,
+        .map(|resume| {
+            let next = Position {
+                resume: resume.time,
+                after: resume.after,
+                past: 0,
+                stored: position.stored,
+                head: position.head.clone(),
+                reading,
+                rewound,
+            };
+            (resume, next)
         })
-        .filter(|next| {
+        .filter(|(_, next)| {
             (next.resume, next.after) > (position.resume, position.after)
                 || next.reading != position.reading
         });
-    if let Some(next) = next {
-        collected.cursor = next.cursor();
+    if let Some((resume, next)) = next {
+        // A run that finished no issue of that second it may name keeps the one its cursor named
+        // there, if any, and counts the issues it passed past it on top of those the cursor
+        // counted, so the cursor it writes is never the one it was given.
+        let (named, past) = match resume.named {
+            Some(named) => (Some(named), resume.passed),
+            None if resume.after.is_some() && position.resume == resume.time => {
+                (given.named, given.past + resume.passed)
+            }
+            None => (None, resume.passed),
+        };
+        let named = Position {
+            after: named,
+            past,
+            ..next
+        };
+        collected.cursor = named.cursor();
+        collected.skip = resume.after.filter(|_| past > 0);
         collected
             .warnings
-            .push(stop.warning(stream, Some(&next.describe())));
+            .push(stop.warning(stream, Some(&named.describe())).into());
     } else {
-        collected.cursor = given_cursor(input_cursor, position);
-        collected.warnings.push(stop.warning(stream, None));
+        given.cursor.clone_into(&mut collected.cursor);
+        collected.skip = given.skip;
+        collected.warnings.push(stop.warning(stream, None).into());
     }
     collected.stop = Some(stop);
     collected
@@ -462,6 +638,11 @@ struct Commits {
 /// head's history since the stored time (`read_history`). A comparison whose diff GitHub cannot
 /// generate (`422`) is read the same way, with a warning (see `read_without_comparison`).
 ///
+/// A rewound stream ([`Position::rewound`]) lists the head's history since the stored time, the
+/// rewind's, whatever head it holds, and then the comparison from the head it held
+/// (`and_compare`), so neither the gap the rewind reads again nor a merged branch's older
+/// commits is left out.
+///
 /// A listing longer than the run's budget goes on in the next run. The cursor names the
 /// listing and how many pages of it the run read (`reading`), and the next run reads the same
 /// listing over the same commits from the page after, rather than the new head's from its top:
@@ -482,6 +663,9 @@ fn read_commits<C: GithubApi + ?Sized>(
             read_history(base, repo, position, reading, window_end, reader)?
         };
         if let Some(commits) = resumed {
+            if position.rewound && !reading.comparison {
+                return and_compare(base, repo, position, commits, window_end, reader);
+            }
             return Ok(commits);
         }
     }
@@ -507,20 +691,23 @@ fn read_commits<C: GithubApi + ?Sized>(
     if !is_sha(&head) {
         bail!("GitHub named {head} as the head of {}", repo.default_branch);
     }
-    if position.head.as_deref() == Some(head.as_str()) {
-        return Ok(Commits {
-            head: Some(head),
-            ..Commits::default()
-        });
-    }
-    if position.head.is_some() {
-        let from = Reading {
-            target: head.clone(),
-            pages: 0,
-            comparison: true,
-        };
-        if let Some(commits) = read_comparison(base, repo, position, &from, window_end, reader)? {
-            return Ok(commits);
+    if !position.rewound {
+        if position.head.as_deref() == Some(head.as_str()) {
+            return Ok(Commits {
+                head: Some(head),
+                ..Commits::default()
+            });
+        }
+        if position.head.is_some() {
+            let from = Reading {
+                target: head.clone(),
+                pages: 0,
+                comparison: true,
+            };
+            if let Some(commits) = read_comparison(base, repo, position, &from, window_end, reader)?
+            {
+                return Ok(commits);
+            }
         }
     }
     let from = Reading {
@@ -528,11 +715,64 @@ fn read_commits<C: GithubApi + ?Sized>(
         pages: 0,
         comparison: false,
     };
-    read_history(base, repo, position, &from, window_end, reader)?.with_context(|| {
-        format!(
-            "GitHub has no history for {}, which it just named as the head of {}",
-            from.target, repo.default_branch
-        )
+    let history =
+        read_history(base, repo, position, &from, window_end, reader)?.with_context(|| {
+            format!(
+                "GitHub has no history for {}, which it just named as the head of {}",
+                from.target, repo.default_branch
+            )
+        })?;
+    if position.rewound {
+        return and_compare(base, repo, position, history, window_end, reader);
+    }
+    Ok(history)
+}
+
+/// Ends a rewound stream's history listing ([`Position::rewound`]): once it has read to its end,
+/// with the comparison of the head the stream held with the listing's target, so a commit the
+/// target has that the held head lacks is read whatever its date, such as one of a branch merged
+/// since the last fetch and dated before the rewind's time. A commit both listings name is read
+/// once. A comparison GitHub cannot make (`404`) leaves the history alone, as it does a stream
+/// that was not rewound; one the budget stops goes on in the next run from the page `reading`
+/// names, comparing from the held head.
+fn and_compare<C: GithubApi + ?Sized>(
+    base: &str,
+    repo: &Repo,
+    position: &Position,
+    history: Commits,
+    window_end: DateTime<Utc>,
+    reader: &mut Reader<'_, C>,
+) -> Result<Commits> {
+    if history.stop.is_some() {
+        return Ok(history);
+    }
+    let Some(target) = history.head.clone() else {
+        return Ok(history);
+    };
+    if position.head.as_deref().is_none_or(|held| held == target) {
+        return Ok(history);
+    }
+    let from = Reading {
+        target,
+        pages: 0,
+        comparison: true,
+    };
+    let Some(compared) = read_comparison(base, repo, position, &from, window_end, reader)? else {
+        return Ok(history);
+    };
+    let sha = |item: &Value| item.get("sha").and_then(Value::as_str).map(str::to_owned);
+    let mut seen: BTreeSet<String> = history.items.iter().filter_map(sha).collect();
+    let mut items = history.items;
+    items.extend(
+        compared
+            .items
+            .into_iter()
+            .filter(|item| sha(item).is_none_or(|sha| seen.insert(sha))),
+    );
+    Ok(Commits {
+        items,
+        warning: compared.warning.or(history.warning),
+        ..compared
     })
 }
 

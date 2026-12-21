@@ -1245,9 +1245,9 @@ fn configured_thread_answer(scheme: &str) -> Value {
             {"pointer": second, "ts": "2026-10-25T00:00:03.000000000Z"},
         ],
         "text": format!(
-            "[2026-10-25T00:00:00+00:00] example-person [top-level]\n{first}\n\
+            "[2026-10-25T00:00:00+00:00] (person) example-person [top-level]\n{first}\n\
              a different message with no settling words\n\n\
-             [2026-10-25T00:00:03+00:00] example-person [top-level]\n{second}\n\
+             [2026-10-25T00:00:03+00:00] (person) example-person [top-level]\n{second}\n\
              a second admitted message"
         ),
         "error": null, "omitted": null,
@@ -1264,7 +1264,8 @@ fn configured_github_scheme_resolves_a_thread_without_a_stored_root() -> Result<
         let comment = format!("{item}/comment/1");
         let data = ctx_memory::config::DataDir::new(root.join("data"));
         let state = ctx_memory::config::StateDir::new(root.join("state/example"));
-        let store = ctx_memory::store::Store::load(&data, &state)?;
+        let store =
+            ctx_memory::store::Store::load(&data, &state, &ctx_memory::store::Keep::everything())?;
         assert!(
             store.get_sourced(&item)?.is_none()
                 && ctx_memory::thread::key_in(&store, &item, None)? == item

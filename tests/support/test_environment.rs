@@ -9,13 +9,20 @@ use anyhow::{bail, Context as _, Result};
 const ISOLATED_TEST: &str = "CTX_TEST_ISOLATED_NAME";
 
 pub fn isolate() -> Result<bool> {
-    let thread = std::thread::current();
-    let name = thread.name().context("test thread has no name")?;
-    if std::env::var_os(ISOLATED_TEST).is_some_and(|value| value == name) {
+    if isolated()? {
         return Ok(true);
     }
-    run_child(name, &[])?;
+    let thread = std::thread::current();
+    run_child(thread.name().context("test thread has no name")?, &[], &[])?;
     Ok(false)
+}
+
+/// Whether this process is the child [`run_child`] started for the test running on this
+/// thread.
+pub fn isolated() -> Result<bool> {
+    let thread = std::thread::current();
+    let name = thread.name().context("test thread has no name")?;
+    Ok(std::env::var_os(ISOLATED_TEST).is_some_and(|value| value == name))
 }
 
 // Unlinked files retain child output without waiting for a descendant to close a pipe.
@@ -51,13 +58,20 @@ fn captured(file: &File) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-pub(crate) fn run_child(name: &str, variables: &[(&str, &str)]) -> Result<()> {
+/// Runs the test `name` in a child process of this test binary, with `variables` set and the
+/// variables `removed` names unset, and fails when the child fails or runs no test.
+pub(crate) fn run_child(name: &str, variables: &[(&str, &str)], removed: &[&str]) -> Result<()> {
     let stdout = output_file()?;
     let stderr = output_file()?;
-    let status = std::process::Command::new(std::env::current_exe()?)
+    let mut child = std::process::Command::new(std::env::current_exe()?);
+    child
         .args(["--exact", "--include-ignored", "--nocapture", name])
         .env(ISOLATED_TEST, name)
-        .envs(variables.iter().copied())
+        .envs(variables.iter().copied());
+    for variable in removed {
+        child.env_remove(variable);
+    }
+    let status = child
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
         .status()
@@ -107,7 +121,7 @@ mod tests {
         }
         let thread = std::thread::current();
         let name = thread.name().context("test thread has no name")?;
-        let error = run_child(name, &[("CTX_TEST_ISOLATION_FAILURE", "1")])
+        let error = run_child(name, &[("CTX_TEST_ISOLATION_FAILURE", "1")], &[])
             .err()
             .context("a failing child was accepted")?;
         assert!(format!("{error:#}").contains("deliberate child failure"));
@@ -116,10 +130,26 @@ mod tests {
 
     #[test]
     fn a_missing_child_test_is_not_a_pass() -> Result<()> {
-        let error = run_child("no::such::test", &[])
+        let error = run_child("no::such::test", &[], &[])
             .err()
             .context("a child that ran no tests was accepted")?;
         assert!(format!("{error:#}").contains("no tests"));
         Ok(())
+    }
+
+    /// A variable the parent asks to remove is unset in the child, though the parent has it.
+    #[test]
+    fn a_variable_the_parent_removes_is_unset_in_the_child() -> Result<()> {
+        if super::isolated()? {
+            anyhow::ensure!(std::env::var_os("HOME").is_none(), "HOME reached the child");
+            return Ok(());
+        }
+        anyhow::ensure!(
+            std::env::var_os("HOME").is_some(),
+            "HOME is unset here, so this test proves nothing"
+        );
+        let thread = std::thread::current();
+        let name = thread.name().context("test thread has no name")?;
+        run_child(name, &[], &["HOME"])
     }
 }

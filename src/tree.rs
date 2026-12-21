@@ -247,6 +247,12 @@ impl Front {
     pub fn extra_str(&self, key: &str) -> Option<&str> {
         self.extra.get(key).and_then(serde_json::Value::as_str)
     }
+
+    /// Whether the record is a meeting.
+    #[must_use]
+    pub fn is_meeting(&self) -> bool {
+        self.kind.as_deref() == Some("meeting")
+    }
 }
 
 #[derive(Debug)]
@@ -379,6 +385,33 @@ impl Doc {
             .map_or_else(|| self.rel.to_string_lossy().into_owned(), str::to_owned)
     }
 
+    /// Whether `name` is this record's path without `.md` ([`Self::stem`]) or its file name
+    /// without `.md`, compared by [`same_name`].
+    #[must_use]
+    pub fn is_path_named(&self, name: &str) -> bool {
+        same_name(&self.stem(), name)
+            || self
+                .rel
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| same_name(stem, name))
+    }
+
+    /// Whether `name` is this record's `name` or one of its `aliases`, compared by
+    /// [`same_name`].
+    #[must_use]
+    pub fn is_named(&self, name: &str) -> bool {
+        self.front
+            .name
+            .as_deref()
+            .is_some_and(|own| same_name(own, name))
+            || self
+                .front
+                .aliases
+                .iter()
+                .any(|alias| same_name(alias, name))
+    }
+
     /// Quotes are provenance anchors: frontmatter `quote:`, a `quotes:` entry, or a
     /// markdown blockquote.
     #[must_use]
@@ -389,6 +422,31 @@ impl Doc {
                 .lines()
                 .any(|line| line.trim_start().starts_with("> "))
     }
+}
+
+/// Whether `a` and `b` are one name: the same words in the same order, however they are
+/// spaced, each word compared by [`same_word`].
+#[must_use]
+pub fn same_name(a: &str, b: &str) -> bool {
+    let mut a_words = a.split_whitespace();
+    let mut b_words = b.split_whitespace();
+    loop {
+        match (a_words.next(), b_words.next()) {
+            (None, None) => return true,
+            (Some(a_word), Some(b_word)) if same_word(a_word, b_word) => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Whether `a` and `b` are one word once each character is lowercased, letters outside ASCII
+/// included. Nothing is case-folded or normalized beyond that, so `ß` is not `ss` and a
+/// composed `é` is not `e` followed by a combining accent.
+#[must_use]
+pub fn same_word(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
 }
 
 /// A parsed Obsidian-style wikilink.
@@ -662,39 +720,36 @@ impl LinkIndex {
     }
 }
 
+/// A file's frontmatter as written, between its `---` lines, and its body after them; `None`
+/// when it opens on no frontmatter or never closes it. A byte-order mark before the opening line
+/// is not part of either, and a closing line may end in `\r\n`.
+pub(crate) fn front_and_body(text: &str) -> Option<(&str, &str)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let front = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))?;
+    let mut offset = 0;
+    for line in front.split_inclusive('\n') {
+        let bare = line.strip_suffix('\n').unwrap_or(line);
+        if bare.strip_suffix('\r').unwrap_or(bare) == "---" {
+            return Some((front.get(..offset)?, front.get(offset + line.len()..)?));
+        }
+        offset += line.len();
+    }
+    None
+}
+
 /// Split a file into normalized YAML frontmatter and the byte offset of its Markdown body.
 fn split_front(text: &str) -> (Option<Cow<'_, str>>, usize) {
-    let without_bom = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let bom_len = text.len().saturating_sub(without_bom.len());
-    let (frontmatter, opening_len) = if let Some(rest) = without_bom.strip_prefix("---\r\n") {
-        (rest, "---\r\n".len())
-    } else if let Some(rest) = without_bom.strip_prefix("---\n") {
-        (rest, "---\n".len())
-    } else {
+    let Some((front, body)) = front_and_body(text) else {
         return (None, 0);
     };
-
-    let mut frontmatter_len = 0;
-    for line in frontmatter.split_inclusive('\n') {
-        let line_without_newline = line.strip_suffix('\n').unwrap_or(line);
-        let closing_candidate = line_without_newline
-            .strip_suffix('\r')
-            .unwrap_or(line_without_newline);
-        if closing_candidate == "---" {
-            let (front, _) = frontmatter.split_at(frontmatter_len);
-            let front = if front.contains("\r\n") {
-                Cow::Owned(front.replace("\r\n", "\n"))
-            } else {
-                Cow::Borrowed(front)
-            };
-            return (
-                Some(front),
-                bom_len + opening_len + frontmatter_len + line.len(),
-            );
-        }
-        frontmatter_len += line.len();
-    }
-    (None, 0)
+    let front = if front.contains("\r\n") {
+        Cow::Owned(front.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(front)
+    };
+    (Some(front), text.len() - body.len())
 }
 
 pub(crate) fn yaml_options() -> Options {
@@ -706,7 +761,34 @@ pub(crate) fn yaml_options() -> Options {
 /// Parses typed frontmatter fields. The error describes the offending value; the caller
 /// names the document.
 pub(crate) fn parse_front(raw: &str) -> Result<Front> {
+    parse_yaml(raw)
+}
+
+/// YAML text read as ctx reads a record's frontmatter, into any type that deserializes.
+///
+/// # Errors
+///
+/// Returns an error when the text is not YAML of that type's shape.
+pub fn parse_yaml<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     serde_saphyr::from_str_with_options(raw, yaml_options()).map_err(Into::into)
+}
+
+/// What `record` says of a path the tree loaded no record at, after the path.
+pub const NO_RECORD: &str = "names no record of this tree";
+
+/// The file names an agent reads as its instructions, from anywhere in the tree it runs in.
+const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", "GEMINI.md", "SKILL.md"];
+
+/// Which of [`INSTRUCTION_FILES`] the path's file name is, compared without regard to case:
+/// a case-insensitive file system, and an agent that looks up its file by any spelling, both
+/// take `Agents.md` for `AGENTS.md`.
+#[must_use]
+pub fn instruction_file(path: &str) -> Option<&'static str> {
+    let name = Path::new(path).file_name()?.to_str()?;
+    INSTRUCTION_FILES
+        .iter()
+        .copied()
+        .find(|instructions| instructions.eq_ignore_ascii_case(name))
 }
 
 fn strip_markdown_suffix(target: &str) -> &str {
@@ -834,7 +916,7 @@ impl Tree {
         self.docs
             .iter()
             .find(|doc| doc.rel == Path::new(&normalised))
-            .ok_or_else(|| anyhow!("{path} names no record of this tree"))
+            .ok_or_else(|| anyhow!("{path} {NO_RECORD}"))
     }
 
     /// The ingest notes named by the rules page, or the setting's resolution error.
@@ -950,7 +1032,7 @@ mod tests {
         std::fs::remove_dir_all(root).with_context(|| format!("removing {}", root.display()))
     }
 
-    fn front_and_body(text: &str) -> (Option<String>, &str) {
+    fn split_text(text: &str) -> (Option<String>, &str) {
         let (front, body_start) = split_front(text);
         (
             front.map(std::borrow::Cow::into_owned),
@@ -1109,20 +1191,19 @@ mod tests {
 
     #[test]
     fn crlf_frontmatter_is_parsed() {
-        let (front, body) =
-            front_and_body("---\r\ntype: decision\r\nstatus: open\r\n---\r\nbody\r\n");
+        let (front, body) = split_text("---\r\ntype: decision\r\nstatus: open\r\n---\r\nbody\r\n");
         assert_eq!(front, Some("type: decision\nstatus: open\n".to_owned()));
         assert_eq!(body.trim(), "body");
     }
 
     #[test]
     fn four_dashes_do_not_close_frontmatter() {
-        assert_eq!(front_and_body("---\ntype: decision\n----\nbody\n").0, None);
+        assert_eq!(split_text("---\ntype: decision\n----\nbody\n").0, None);
     }
 
     #[test]
     fn bom_does_not_hide_frontmatter() {
-        assert!(front_and_body("\u{feff}---\ntype: decision\n---\nx\n")
+        assert!(split_text("\u{feff}---\ntype: decision\n---\nx\n")
             .0
             .is_some());
     }

@@ -548,30 +548,94 @@ mod tests {
         Ok(())
     }
 
+    /// The program of a lease test, once it has printed `ready` ([`ready_child`]).
+    struct ReadyChild {
+        child: std::process::Child,
+        pid: libc::pid_t,
+        /// Each line of its standard output, as it comes.
+        observations: std::sync::mpsc::Receiver<std::io::Result<String>>,
+        /// The thread that reads them, which ends when the output closes.
+        reader: std::thread::JoinHandle<()>,
+    }
+
+    /// Starts `sh -c script` with `environment`, leading a process group of its own, and waits
+    /// for it to print `ready`. A child that is not ready within 60 s is killed, and the test
+    /// fails.
+    fn ready_child(script: &str, environment: &[(&str, &std::path::Path)]) -> Result<ReadyChild> {
+        use std::io::{BufRead as _, BufReader};
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        use anyhow::Context as _;
+
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .envs(environment.iter().copied())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let pid = super::child_pid(&child);
+        let stdout = child
+            .stdout
+            .take()
+            .context("the child's stdout is absent")?;
+        let (observed, observations) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let _ = observed.send(line);
+            }
+        });
+        let ready = observations.recv_timeout(std::time::Duration::from_secs(60));
+        if !matches!(&ready, Ok(Ok(line)) if line == "ready") {
+            super::kill_group(pid);
+            let _ = child.wait();
+            let _ = reader.join();
+            anyhow::bail!("the child was not ready: {ready:?}");
+        }
+        Ok(ReadyChild {
+            child,
+            pid,
+            observations,
+            reader,
+        })
+    }
+
+    /// A lease last renewed 88 s ago leaves the program its 30 s grace and two polling intervals
+    /// inside the 120 s takeover, so supervision stops it at once, with SIGTERM: the program's TERM
+    /// handler says so and exits. The lease's clock stands still, so the renewal age is 88 s
+    /// however long a loaded machine takes to start the supervisor, and a supervisor that would
+    /// wait for a later age never stops it. A supervisor that sent no SIGTERM would kill the
+    /// program only when its grace ran out, and the handler would never speak. The 60 s waits only
+    /// keep a broken supervisor from hanging the test.
     #[test]
     fn the_local_stop_deadline_fits_the_grace_inside_takeover() -> Result<()> {
-        use std::os::unix::process::CommandExt as _;
         use std::sync::{mpsc, Arc};
         use std::time::{Duration, Instant};
 
         use crate::lease::{Clock, Held, Lease, State};
 
+        let now = chrono::Utc::now();
         let held = Arc::new(Held::new(
             "test-leases",
             "ingest",
             "holder",
-            Clock::system(),
+            Clock::from_fn(move || now),
         )?);
         held.set(State {
             generation: 1,
-            renewed_at: chrono::Utc::now() - chrono::Duration::seconds(88),
+            renewed_at: now - chrono::Duration::seconds(88),
             lost: None,
             released: false,
         })?;
-        let mut child = std::process::Command::new("sleep");
-        child.arg("300").process_group(0);
-        let child = child.spawn()?;
-        let pid = super::child_pid(&child);
+        let ReadyChild {
+            child,
+            pid,
+            observations,
+            reader,
+        } = ready_child(
+            "trap 'printf \"term\\n\"; exit 0' TERM; printf 'ready\\n'; while :; do sleep 0.1; done",
+            &[],
+        )?;
         let (send, receive) = mpsc::channel();
         let started = Instant::now();
         let supervisor = std::thread::spawn(move || -> Result<()> {
@@ -585,13 +649,22 @@ mod tests {
             send.send(matches!(ended, super::Ended::Lost(_)))?;
             Ok(())
         });
-        let ended = receive.recv_timeout(Duration::from_secs(2));
+        let terminated = observations.recv_timeout(Duration::from_secs(60));
+        let ended = receive.recv_timeout(Duration::from_secs(60));
         if ended.is_err() {
             super::kill_group(pid);
         }
         supervisor
             .join()
             .map_err(|_| anyhow::anyhow!("the supervisor panicked"))??;
+        reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("the child observer panicked"))?;
+        assert!(
+            matches!(&terminated, Ok(Ok(line)) if line == "term"),
+            "the program was not sent SIGTERM at renewal age 88 s: {terminated:?} after {:?}",
+            started.elapsed()
+        );
         assert!(
             ended == Ok(true),
             "the program was not stopped at renewal age 88 s, leaving its 30 s grace and two polling intervals inside the 120 s takeover: {ended:?} after {:?}",
@@ -600,16 +673,21 @@ mod tests {
         Ok(())
     }
 
+    /// A poll that finds the renewal age past the stop deadline sends SIGTERM to a program that
+    /// ignores it, and a later poll that finds one second left before takeover ends the grace at
+    /// once and kills it. The lease's clock is the test's own, an age it sets. Each wait for an
+    /// event (the child ready, the first poll, the SIGTERM) only keeps a broken supervisor from
+    /// hanging the test. The one bound that decides the test is the 10 s for the kill after the
+    /// age reaches 119 s. The SIGTERM comes at age 89 s, past the stop deadline (88 s), so a
+    /// grace that is not shortened by the later age still has at least the 29 s that age 89 s
+    /// left it (31 s to takeover, less two polls), and the full 30 s if it is never shortened.
     #[test]
     fn a_slow_poll_shortens_the_stop_grace_before_takeover() -> Result<()> {
-        use std::io::{BufRead as _, BufReader};
-        use std::os::unix::process::CommandExt as _;
-        use std::process::{Command, Stdio};
         use std::sync::atomic::{AtomicI64, Ordering};
         use std::sync::{mpsc, Arc};
         use std::time::Duration;
 
-        use anyhow::{ensure, Context as _};
+        use anyhow::ensure;
 
         use crate::lease::{Clock, Held, Lease, State};
 
@@ -629,32 +707,15 @@ mod tests {
             let _ = sampled.send(age);
             now + chrono::Duration::seconds(age)
         });
-        let mut child = Command::new("sh")
-            .args([
-                "-c",
-                "trap 'printf \"term\\n\"' TERM; printf 'ready\\n'; while :; do sleep 0.1; done",
-            ])
-            .stdout(Stdio::piped())
-            .process_group(0)
-            .spawn()?;
-        let pid = super::child_pid(&child);
-        let stdout = child
-            .stdout
-            .take()
-            .context("the child's stdout is absent")?;
-        let (observed, observations) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().take(2) {
-                let _ = observed.send(line);
-            }
-        });
-        let ready = observations.recv_timeout(Duration::from_secs(2));
-        if !matches!(&ready, Ok(Ok(line)) if line == "ready") {
-            super::kill_group(pid);
-            let _ = child.wait();
-            let _ = reader.join();
-            anyhow::bail!("the TERM-resistant child was not ready: {ready:?}");
-        }
+        let ReadyChild {
+            child,
+            pid,
+            observations,
+            reader,
+        } = ready_child(
+            "trap 'printf \"term\\n\"' TERM; printf 'ready\\n'; while :; do sleep 0.1; done",
+            &[],
+        )?;
         let (send, receive) = mpsc::channel();
         let supervisor = std::thread::spawn(move || -> Result<()> {
             let signals = Signals::block()?;
@@ -667,11 +728,11 @@ mod tests {
             send.send(matches!(ended, super::Ended::Lost(_)))?;
             Ok(())
         });
-        let first = readings.recv_timeout(Duration::from_secs(2));
-        age.store(105, Ordering::SeqCst);
-        let terminated = observations.recv_timeout(Duration::from_secs(3));
+        let first = readings.recv_timeout(Duration::from_secs(60));
+        age.store(89, Ordering::SeqCst);
+        let terminated = observations.recv_timeout(Duration::from_secs(60));
         age.store(119, Ordering::SeqCst);
-        let ended = receive.recv_timeout(Duration::from_secs(2));
+        let ended = receive.recv_timeout(Duration::from_secs(10));
         if ended.is_err() {
             super::kill_group(pid);
         }
@@ -701,52 +762,48 @@ mod tests {
     /// that another copy's takeover refuses during that grace means the role is already the other
     /// copy's, so the grace ends and the program is killed before its handler writes. Control:
     /// with the lease still this copy's, the handler finishes its write.
+    ///
+    /// The lease's clock stands still at renewal age 88 s, and the handler writes only once the
+    /// test lets it (a `go` file), so no wall-time race decides either case: held, the test lets
+    /// it and waits for its write; taken over, the test never lets it, and the program's output
+    /// must close within 15 s of the takeover, where a grace that ran its course would last 30 s.
+    /// The other waits only keep a broken supervisor from hanging the test.
     #[test]
     fn a_takeover_found_during_the_grace_ends_it() -> Result<()> {
-        use std::io::{BufRead as _, BufReader};
-        use std::os::unix::process::CommandExt as _;
-        use std::process::{Command, Stdio};
         use std::sync::{mpsc, Arc};
         use std::time::Duration;
 
-        use anyhow::Context as _;
-
         use crate::lease::{Clock, Held, Lease, State};
 
-        let mut wrote = Vec::new();
+        let mut outcomes = Vec::new();
         for taken_over in [false, true] {
+            let now = chrono::Utc::now();
             let held = Arc::new(Held::new(
                 "test-leases",
                 "ingest",
                 "holder",
-                Clock::system(),
+                Clock::from_fn(move || now),
             )?);
             held.set(State {
                 generation: 1,
-                renewed_at: chrono::Utc::now() - chrono::Duration::seconds(88),
+                renewed_at: now - chrono::Duration::seconds(88),
                 lost: None,
                 released: false,
             })?;
-            let mut child = Command::new("sh")
-                .args([
-                    "-c",
-                    "trap 'echo term; sleep 2; echo ledger-write; exit 0' TERM; echo ready; while :; do sleep 0.1; done",
-                ])
-                .stdout(Stdio::piped())
-                .process_group(0)
-                .spawn()?;
-            let pid = super::child_pid(&child);
-            let stdout = child
-                .stdout
-                .take()
-                .context("the child's stdout is absent")?;
-            let (observed, observations) = mpsc::channel();
-            let reader = std::thread::spawn(move || {
-                for line in BufReader::new(stdout).lines() {
-                    let _ = observed.send(line);
-                }
-            });
-            let ready = observations.recv_timeout(Duration::from_secs(2));
+            let go = std::env::temp_dir().join(format!(
+                "ctx-takeover-go-{}-{taken_over}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&go);
+            let ReadyChild {
+                child,
+                pid,
+                observations,
+                reader,
+            } = ready_child(
+                "trap 'echo term; while [ ! -e \"$GO\" ]; do sleep 0.1; done; echo ledger-write; exit 0' TERM; echo ready; while :; do sleep 0.1; done",
+                &[("GO", go.as_path())],
+            )?;
             let supervised = Arc::clone(&held);
             let supervisor = std::thread::spawn(move || -> Result<()> {
                 let signals = Signals::block()?;
@@ -758,14 +815,20 @@ mod tests {
                 lease.forsake();
                 Ok(())
             });
-            let terminated = observations.recv_timeout(Duration::from_secs(3));
-            if taken_over {
+            let terminated = observations.recv_timeout(Duration::from_secs(60));
+            let outcome = if taken_over {
                 held.state()?.lost = Some("it was taken over (test)".to_owned());
-            }
-            let written = matches!(
-                observations.recv_timeout(Duration::from_secs(4)),
-                Ok(Ok(line)) if line == "ledger-write"
-            );
+                match observations.recv_timeout(Duration::from_secs(15)) {
+                    Err(mpsc::RecvTimeoutError::Disconnected) => "killed".to_owned(),
+                    other => format!("not killed within 15 s: {other:?}"),
+                }
+            } else {
+                std::fs::write(&go, "")?;
+                match observations.recv_timeout(Duration::from_secs(60)) {
+                    Ok(Ok(line)) if line == "ledger-write" => "wrote".to_owned(),
+                    other => format!("no write: {other:?}"),
+                }
+            };
             super::kill_group(pid);
             supervisor
                 .join()
@@ -773,19 +836,16 @@ mod tests {
             reader
                 .join()
                 .map_err(|_| anyhow::anyhow!("the child observer panicked"))?;
-            anyhow::ensure!(
-                matches!(&ready, Ok(Ok(line)) if line == "ready"),
-                "the child was not ready: {ready:?}"
-            );
+            let _ = std::fs::remove_file(&go);
             anyhow::ensure!(
                 matches!(&terminated, Ok(Ok(line)) if line == "term"),
                 "the child was not sent SIGTERM at renewal age 88 s: {terminated:?}"
             );
-            wrote.push(written);
+            outcomes.push(outcome);
         }
         anyhow::ensure!(
-            wrote == [true, false],
-            "(held, taken over during the grace): the TERM handler's write {wrote:?}, not [true, false]"
+            outcomes == ["wrote", "killed"],
+            "(held, taken over during the grace): {outcomes:?}, not [\"wrote\", \"killed\"]"
         );
         Ok(())
     }

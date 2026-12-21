@@ -1,12 +1,16 @@
-//! The ledger when a read is refused: a session that could not read the rules page ends without
-//! its result line, and a message no session can read keeps its window waiting until the operator
-//! releases its thread (`skill://ctx-memory-ingest/references/long-reads.md`).
+//! The ledger when a read is refused or returned in parts: a session that could not read the rules
+//! page ends without its result line; a message whose answer is over the read limit comes back in
+//! parts, and gets its disposition once the session has read every part; a message whose parts a
+//! session could not all read keeps its window waiting until the operator releases its thread
+//! (`skill://ctx-memory-ingest/references/long-reads.md`).
 
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use super::{after_one_session, reported, waiting_line, W1};
+use crate::fixtures::resolve_parts;
 use crate::outcome::{answer, events, listed_pointer, pending_answer, prompt, Around};
+use crate::threads::harness::Harness;
 
 /// A session that ends on a final answer that holds no `window-result` line, as a session whose
 /// `ctx_rules` read was refused as too long ends
@@ -55,24 +59,110 @@ fn a_session_that_read_no_rules_ends_without_its_result_line_and_passes_no_windo
     Ok(())
 }
 
-/// A message a session cannot read at all gets no disposition, so in windows mode its window
-/// waits and the marker does not move. The operator's route out is the release: `release <key>
-/// <reason>` runs that thread in thread mode and writes a ledger line for each of its new
-/// messages, and the next windows cycle then passes the window. Its control, in the same test:
-/// without those lines the second cycle leaves the marker where it was.
+/// The events of a session that read the message `pointer` names in parts, as `ctx_resolve`
+/// returns an answer over its read limit (`runner/ctx-record.ts`): ctx's answer cut into 2 parts,
+/// of which it read the first `read`, each a model turn that asks for it, omp's tool events and
+/// the result, then ended on a final answer whose last line is `window-result <result>`.
+fn read_in_parts(pointer: &str, read: usize, result: &Value) -> String {
+    let answer_text = json!({"version": 1, "command": "resolve", "data": {"results": [{
+        "input": pointer, "pointer": pointer, "text": "FIXTURE a long document",
+        "records": [{"pointer": pointer, "ts": "2026-11-01T00:30:00.000000000Z"}], "error": null
+    }]}})
+    .to_string();
+    let mut messages = vec![prompt()];
+    for (index, call) in resolve_parts(pointer, &answer_text, 2)
+        .into_iter()
+        .take(read)
+        .enumerate()
+    {
+        let id = format!("toolu_{index}");
+        let content = json!([{"type": "text", "text": call.text}]);
+        messages.extend([
+            json!({
+                "role": "assistant", "stopReason": "toolUse",
+                "content": [{"type": "toolCall", "id": id, "name": "ctx_resolve",
+                    "arguments": call.args}]
+            }),
+            json!({"type": "tool_execution_start", "toolCallId": id, "toolName": "ctx_resolve",
+                "args": call.args}),
+            json!({"type": "tool_execution_end", "toolCallId": id, "toolName": "ctx_resolve",
+                "result": {"content": content, "details": call.details}, "isError": false}),
+            json!({"role": "toolResult", "toolCallId": id, "toolName": "ctx_resolve",
+                "content": content, "isError": false}),
+        ]);
+    }
+    messages.push(answer(&format!(
+        "Handled the windows.\n\nwindow-result {result}"
+    )));
+    events(&messages)
+}
+
+/// A message whose answer is over the read limit comes back in parts, and the session gives it
+/// its disposition once it has read every part, so the window passes like any other. Its control,
+/// in the same test: the same session, ending with a result line that gives that message no
+/// disposition, leaves the window waiting, so the check above can see a message left out.
+///
+/// This pins only the runner's behaviour: the runner reads the session's result line, not its
+/// reads, so this passes with the read tool's old refusal too. That the tool returns the parts is
+/// `live_session::long_message`'s test. No test in this repository checks that a session follows
+/// the skill, which only a real model can show.
 #[test]
-fn a_refused_message_keeps_its_window_waiting_until_its_thread_is_released() -> Result<()> {
+fn a_message_read_in_parts_gets_its_disposition_and_passes_its_window() -> Result<()> {
     let pending = pending_answer(&[(W1, 2)]);
-    // The session read one of the two messages; `ctx_resolve` refused the other as too long.
+    let pendings = [pending.as_str()];
+    let records = ["decisions/a.md"];
+    let around = Around {
+        pending: &pendings,
+        records: &records,
+        ..Around::default()
+    };
+    let long = listed_pointer(W1, 2);
+    let both = json!({"windows": [{"window": W1, "dispositions": [
+        {"record": "decisions/a.md", "pointers": [listed_pointer(W1, 1)]},
+        {"reason": "not-a-record", "pointers": [&long]}
+    ]}]});
+    let passed = after_one_session(&read_in_parts(&long, 2, &both), &around)?;
+    ensure!(
+        passed.status.success() && passed.moves == [format!("marker advance {W1} (ledger 2)")],
+        "the window whose message the session read in parts was not passed: {:?} {}",
+        passed.moves,
+        passed.stderr
+    );
+
+    let one = json!({"windows": [{"window": W1, "dispositions": [
+        {"record": "decisions/a.md", "pointers": [listed_pointer(W1, 1)]}
+    ]}]});
+    let left_out = after_one_session(&read_in_parts(&long, 2, &one), &around)?;
+    ensure!(
+        left_out.moves.is_empty() && left_out.stderr.contains(&waiting_line(W1, 1, 2)),
+        "control: a window with a message given no disposition was passed: {:?} {}",
+        left_out.moves,
+        left_out.stderr
+    );
+    Ok(())
+}
+
+/// A message whose parts a session could not all read gets no disposition, so in windows mode
+/// its window waits and the marker does not move. The operator's route out is the release:
+/// `release <key> <reason>` in windows mode writes a ledger line for each of the thread's new
+/// messages, and the next windows cycle then passes the window. Its control, in the same
+/// test: without those lines the second cycle leaves the marker where it was. Like the test above,
+/// this pins only the runner's behaviour.
+#[test]
+fn a_message_not_read_in_every_part_keeps_its_window_waiting_until_its_thread_is_released(
+) -> Result<()> {
+    let pending = pending_answer(&[(W1, 2)]);
+    // The session read one of the two messages, and only the first of the other's two parts.
     let result = json!({"windows": [
         {"window": W1, "dispositions": [
             {"record": "decisions/a.md", "pointers": [listed_pointer(W1, 1)]}
         ]}
     ]});
+    let session = read_in_parts(&listed_pointer(W1, 2), 1, &result);
     let pendings = [pending.as_str()];
     let records = ["decisions/a.md"];
     let waiting = after_one_session(
-        &reported(&result),
+        &session,
         &Around {
             pending: &pendings,
             records: &records,
@@ -81,12 +171,11 @@ fn a_refused_message_keeps_its_window_waiting_until_its_thread_is_released() -> 
     )?;
     ensure!(
         waiting.moves.is_empty() && waiting.stderr.contains(&waiting_line(W1, 1, 2)),
-        "the window with a message the session could not read did not wait: {:?} {}",
+        "the window with a message the session could not read whole did not wait: {:?} {}",
         waiting.moves,
         waiting.stderr
     );
-
-    // The operator releases the refused message's thread. The release runs in thread mode.
+    // The operator releases the thread of the message not read whole in windows mode.
     let released = release_thread_of_window()?;
     ensure!(
         released
@@ -146,25 +235,35 @@ fn a_refused_message_keeps_its_window_waiting_until_its_thread_is_released() -> 
     Ok(())
 }
 
-/// The operator's `release echo:C0EXAMPLE01 nothing-new` for the thread of [`W1`]'s two messages,
-/// run as `run-cycle.sh release` runs it, in thread mode. Answers what it printed and the ledger
-/// file it wrote for `W1`.
+/// Runs the runner's windows-mode release over W1's two messages and reads its disposition ledger.
 fn release_thread_of_window() -> Result<(String, String)> {
-    let h = crate::thread_fixtures::Harness::new("ledger-release")?;
-    let thread = json!({
-        "thread_key": "echo:C0EXAMPLE01",
-        "new_pointers": [listed_pointer(W1, 1), listed_pointer(W1, 2)],
-        "windows": [W1], "records": [], "stored_messages": 2, "streams": ["example"]
-    });
-    h.put(
-        "pending",
-        &crate::thread_fixtures::answer(&[(W1, None)], &[thread]),
-    )?;
-    let out = h.run("release_thread echo:C0EXAMPLE01 nothing-new")?;
+    let h = Harness::new("ledger-release", &[], &json!({}))?;
+    std::fs::create_dir_all(h.root.join("data/agent-sessions"))?;
+    let mut pending: Value = serde_json::from_str(&pending_answer(&[(W1, 2)]))?;
+    pending
+        .pointer_mut("/data")
+        .and_then(Value::as_object_mut)
+        .context("the pending answer has data")?
+        .insert(
+            "threads".to_owned(),
+            json!([{
+                "thread_key": "echo:C0EXAMPLE01",
+                "new_pointers": [listed_pointer(W1, 1), listed_pointer(W1, 2)],
+                "windows": [W1], "records": [], "stored_messages": 2, "streams": ["example"]
+            }]),
+        );
+    h.pending(&pending)?;
+    let out = h.run("CTX_INGEST_MODE=windows\nrelease_thread echo:C0EXAMPLE01 nothing-new")?;
     ensure!(
         out.status.success(),
         "the release failed: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    ensure!(
+        h.lines("calls").is_empty() && h.lines("releases").is_empty(),
+        "the windows-mode release ran ctx extract: {:?} {:?}",
+        h.lines("calls"),
+        h.lines("releases")
     );
     let ledger = std::fs::read_to_string(h.root.join(format!("data/dispositions/{W1}.jsonl")))
         .context("the release wrote no ledger file")?;

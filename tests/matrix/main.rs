@@ -11,4 +11,5 @@ mod fetch;
 mod fixtures;
 mod resolve;
 mod server_behaviour;
+mod stopped;
 mod untrusted;

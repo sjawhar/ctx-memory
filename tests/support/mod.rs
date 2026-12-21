@@ -16,6 +16,7 @@ pub mod supervisor;
 pub mod supervisor;
 pub use self::supervisor::ServerChild;
 pub mod test_environment;
+pub mod windows;
 
 use std::io::{BufRead as _, BufReader, Read};
 use std::net::SocketAddr;
@@ -26,7 +27,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context as _, Result};
+use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -425,10 +426,21 @@ pub fn write_source_tree(tree: &Path) -> Result<()> {
 
 /// Runs git in a directory and returns its trimmed standard output.
 pub fn git(directory: &Path, arguments: &[&str]) -> Result<String> {
+    git_with_env(directory, &[], arguments)
+}
+
+/// Runs git in a directory with extra environment, such as `GIT_INDEX_FILE`, and returns its
+/// trimmed standard output.
+pub fn git_with_env(
+    directory: &Path,
+    environment: &[(&str, &std::ffi::OsStr)],
+    arguments: &[&str],
+) -> Result<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(directory)
         .args(arguments)
+        .envs(environment.iter().copied())
         .output()
         .with_context(|| format!("running git {}", arguments.join(" ")))?;
     if !output.status.success() {
@@ -448,8 +460,18 @@ pub fn git(directory: &Path, arguments: &[&str]) -> Result<String> {
 /// key — which is both a false assertion and, through the signing program, the slowest step of
 /// these tests.
 pub fn commit(directory: &Path, message: &str) -> Result<String> {
-    git(
+    commit_with_env(directory, &[], message)
+}
+
+/// [`commit`] with extra environment, such as `GIT_INDEX_FILE`.
+pub fn commit_with_env(
+    directory: &Path,
+    environment: &[(&str, &std::ffi::OsStr)],
+    message: &str,
+) -> Result<String> {
+    git_with_env(
         directory,
+        environment,
         &[
             "-c",
             "user.name=Fixture",
@@ -510,7 +532,17 @@ pub fn binary() -> Command {
     command
 }
 
+/// Removes from `command` every variable a Google credential is read from, so a Gmail source it
+/// runs finds none and never reaches Google.
+pub fn without_google_credential(command: &mut Command) -> &mut Command {
+    command
+        .env_remove("CTX_SECRET_GOOGLE")
+        .env_remove("CTX_CREDENTIAL_GOOGLE")
+        .env_remove("CTX_CREDENTIAL_GOOGLE_FILE")
+}
+
 /// What one local `ctx` run produced.
+#[derive(Debug)]
 pub struct Local {
     pub stdout: String,
     pub stderr: String,
@@ -532,6 +564,29 @@ pub fn ctx_local(tree: &Path, arguments: &[&str]) -> Result<Local> {
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         exit_code: output.status.code().unwrap_or(-1),
     })
+}
+
+/// Empties the state directory of `tree`'s server, as a container starts with one empty, so the
+/// server rebuilds its record index from the share, and returns the path of that index's store.
+pub fn empty_state(tree: &Path) -> Result<PathBuf> {
+    let paths = ctx_local(tree, &["--json", "state", "path"])?;
+    ensure!(
+        paths.exit_code == 0,
+        "ctx state path failed: {}",
+        paths.stderr
+    );
+    let paths: Value = serde_json::from_str(&paths.stdout)?;
+    let state = paths
+        .pointer("/data/state_dir")
+        .and_then(Value::as_str)
+        .context("ctx state path named no state_dir")?;
+    let store = paths
+        .pointer("/data/store")
+        .and_then(Value::as_str)
+        .context("ctx state path named no store")?;
+    std::fs::remove_dir_all(state)?;
+    std::fs::create_dir_all(state)?;
+    Ok(PathBuf::from(store))
 }
 
 /// Runs `ctx` as a remote client: no tree, a working directory that holds none, the
@@ -801,6 +856,11 @@ impl Server {
             .ok_or_else(|| anyhow!("this server has no local listener"))
     }
 
+    /// The `ctx serve` process's id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Stops the server the way Cloud Run does, and waits for it to finish.
     pub fn terminate(&mut self) -> Result<()> {
         if self
@@ -841,6 +901,35 @@ impl Server {
             .get_mut()
             .map_err(|_| anyhow!("a thread reading the server's output panicked"))?;
         Ok(stdout.iter().collect())
+    }
+
+    /// Waits up to `within` for the server to log a request whose line holds every field of
+    /// `fields`, and answers that line; `None` when it logged none in that time. The lines it
+    /// reads on the way are gone: [`Server::stop_and_read_stdout`] no longer returns them.
+    pub fn wait_for_log(&self, fields: &Value, within: Duration) -> Result<Option<Value>> {
+        let wanted = fields
+            .as_object()
+            .context("the fields to wait for are not an object")?;
+        let stdout = self
+            .stdout
+            .lock()
+            .map_err(|_| anyhow!("a thread reading the server's output panicked"))?;
+        let until = std::time::Instant::now() + within;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let Ok(line) = stdout.recv_timeout(left) else {
+                return Ok(None);
+            };
+            let Ok(logged) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if wanted
+                .iter()
+                .all(|(name, value)| logged.get(name) == Some(value))
+            {
+                return Ok(Some(logged));
+            }
+        }
     }
 }
 

@@ -31,6 +31,17 @@ fn gmail_uses_history_id_cursor() -> Result<()> {
             Some("1000@2026-10-25T18:00:00Z".to_owned())
         ))
     );
+    // The walk read every change Gmail named: the stream read to the window end.
+    assert_eq!(stopped(&messages), Some(false));
+    // Control: a stream that read to the window end is 0 s behind, however long ago it last
+    // did.
+    let six_hours_before =
+        DateTime::parse_from_rfc3339("2026-10-25T12:00:00Z")?.with_timezone(&Utc);
+    assert_eq!(
+        crate::lag::testing::lag_after(&request, &messages, six_hours_before)?
+            .map(|lag| lag.seconds),
+        Some(0)
+    );
     assert_eq!(
         api.calls.into_inner(),
         vec!["history 850", "messages get aaaaaaaaaaaaaaaa"]
@@ -130,6 +141,9 @@ fn gmail_holds_the_cursor_for_a_message_newer_than_the_window() -> Result<()> {
         stream_end(&messages),
         Some((StreamStatus::Ok, Some("850".to_owned())))
     );
+    // A message after the window end belongs to the next window; the stream read to this
+    // window's end.
+    assert_eq!(stopped(&messages), Some(false));
     Ok(())
 }
 
@@ -463,6 +477,16 @@ fn gmail_lists_a_long_gap_one_slice_at_a_time() -> Result<()> {
             Some("2026-10-01T00:00:00Z/2026-10-08T00:00:00Z#4242".to_owned())
         ))
     );
+    // The slice ends before the window end, so the stream stopped short of it.
+    assert_eq!(stopped(&messages), Some(true));
+    // So the fetch counts its lag on from the last window it read to its end.
+    let six_hours_before =
+        DateTime::parse_from_rfc3339("2026-10-25T12:00:00Z")?.with_timezone(&Utc);
+    assert_eq!(
+        crate::lag::testing::lag_after(&request, &messages, six_hours_before)?
+            .map(|lag| lag.seconds),
+        Some(21_600)
+    );
     let calls = api.calls.into_inner();
     assert_eq!(calls.first().map(String::as_str), Some("profile"));
     assert!(
@@ -660,6 +684,45 @@ fn an_expired_history_id_mid_catch_up_lists_again_from_the_start_and_loses_no_ma
     Ok(())
 }
 
+/// A rewind ([`crate::rewind`]) of a mailbox in the middle of a catch-up keeps the catch-up's
+/// start when its `from` is later, so a kept history ID that Gmail no longer holds lists again
+/// from that start and loses nothing the catch-up had not reached. The warning says the ID was
+/// read before the listing or before the rewind, not when the rewound listing began.
+#[test]
+fn a_rewound_mailbox_whose_kept_history_expired_lists_again_from_the_earlier_start() -> Result<()> {
+    let from = DateTime::parse_from_rfc3339("2026-10-10T00:00:00Z")?.with_timezone(&Utc);
+    let cursor = crate::source::rewind_cursor(
+        "gmail",
+        Some("2026-10-05T18:00:00Z/2026-10-12T18:00:00Z#4242"),
+        from,
+    );
+    assert_eq!(cursor, "2026-10-05T18:00:00Z/2026-10-10T00:00:00Z#4242");
+    let api = FakeGmailApi {
+        expired: BTreeSet::from(["4242".to_owned()]),
+        latest_history_id: "4400".to_owned(),
+        ..FakeGmailApi::default()
+    };
+    let mut request = fetch_request(Some(&cursor))?;
+    request.window_end = DateTime::parse_from_rfc3339("2026-10-25T19:00:00Z")?.with_timezone(&Utc);
+    request.backfill_hours = 20 * 24;
+    let messages = run_fetch(&api, &request)?;
+    assert_eq!(
+        stream_end(&messages),
+        Some((
+            StreamStatus::Ok,
+            Some("2026-10-05T18:00:00Z/2026-10-12T18:00:00Z#4400".to_owned())
+        ))
+    );
+    assert!(
+        warnings(&messages).iter().any(|warning| warning.contains(
+            "Gmail history 4242, read before this listing began at 2026-10-05T18:00:00Z or before the rewind that started it, is no longer available"
+        )),
+        "{:?}",
+        warnings(&messages)
+    );
+    Ok(())
+}
+
 #[test]
 fn gmail_walks_a_long_history_a_bounded_number_of_messages_at_a_time() -> Result<()> {
     let count = MAX_HISTORY_MESSAGES + 1;
@@ -698,6 +761,7 @@ fn gmail_walks_a_long_history_a_bounded_number_of_messages_at_a_time() -> Result
             ))
         ))
     );
+    assert_eq!(stopped(&messages), Some(true));
     let last = ids.last().context("the history names messages")?;
     assert!(!api.calls.borrow().contains(&format!("messages get {last}")));
     Ok(())
@@ -837,5 +901,20 @@ fn a_failure_part_way_through_the_history_leaves_the_cursor_alone() -> Result<()
     // stands: the next fetch reads that history again from where it was.
     assert_eq!(pointers(&messages), [] as [String; 0]);
     assert_eq!(stream_end(&messages), Some((StreamStatus::Error, None)));
+    Ok(())
+}
+
+#[test]
+fn gmail_author_header_names_are_case_insensitive() -> Result<()> {
+    let message = with_header(
+        message("aaaaaaaaaaaaaaaa", "1792944000000", "dGV4dA"),
+        "fRoM",
+        "Person <person@example.com>",
+    );
+    let record = record_from_message(&message)?;
+    assert_eq!(
+        record.author.as_deref(),
+        Some("Person <person@example.com>")
+    );
     Ok(())
 }

@@ -99,19 +99,24 @@ fn threads_past_the_horizon_are_counted_in_a_warning() -> Result<()> {
 /// index lets it go: a busy channel adds about 1,200 threads a day, and an index that kept every
 /// one would grow without end and be read and written whole on every run. An idle thread of a
 /// channel this run did not read goes too. A followed thread stays, one whose parent is older
-/// than 30 days included: idle is counted from the last reply, not the parent.
+/// than 30 days included: idle is counted from the last reply, not the parent. These channels
+/// have no cursor, so the 30 days count back from the 24-hour backfill start: a thread last
+/// answered 31 days before the window end is past the thread horizon, and not read, but stays in
+/// the index, and one last answered 32 days before goes.
 #[test]
 fn a_thread_idle_past_the_horizon_leaves_the_index() -> Result<()> {
     let root = scratch("thread-prune")?;
     let end = at("2026-10-25T18:00:00Z")?;
     let idle = slack_ts(end - Duration::days(40));
+    let kept_idle = slack_ts(end - Duration::days(39));
     let followed = slack_ts(end - Duration::days(10));
     let long_lived = slack_ts(end - Duration::days(40) - Duration::hours(1));
     let mut index = ThreadIndex::new();
     index.insert(
         "C0EXAMPLE01".to_owned(),
         BTreeMap::from([
-            (idle.clone(), slack_ts(end - Duration::days(31))),
+            (idle.clone(), slack_ts(end - Duration::days(32))),
+            (kept_idle.clone(), slack_ts(end - Duration::days(31))),
             (followed.clone(), slack_ts(end - Duration::days(2))),
             (long_lived.clone(), slack_ts(end - Duration::days(2))),
         ]),
@@ -129,13 +134,14 @@ fn a_thread_idle_past_the_horizon_leaves_the_index() -> Result<()> {
 
     assert_eq!(
         warnings(&messages),
-        vec!["1 tracked thread(s) idle over 30 days not polled"]
+        vec!["2 tracked thread(s) idle over 30 days not polled"]
     );
     assert_eq!(
         kept,
         ThreadIndex::from([(
             "C0EXAMPLE01".to_owned(),
             BTreeMap::from([
+                (kept_idle, slack_ts(end - Duration::days(31))),
                 (followed, slack_ts(end - Duration::days(2))),
                 (long_lived, slack_ts(end - Duration::days(2))),
             ]),
@@ -271,10 +277,12 @@ fn discovers_public_channels_and_listed_private_only() -> Result<()> {
     // names is not read while direct messages are off.
     assert!(warnings
         .iter()
-        .any(|warning| warning.contains("G0GROUPDM01") && warning.contains("skipping")));
+        .any(|warning| warning.message.contains("G0GROUPDM01")
+            && warning.message.contains("skipping")));
     assert!(warnings
         .iter()
-        .any(|warning| warning.contains("D0DIRECT001") && warning.contains("direct_messages")));
+        .any(|warning| warning.message.contains("D0DIRECT001")
+            && warning.message.contains("direct_messages")));
     Ok(())
 }
 
@@ -946,7 +954,7 @@ fn a_first_reply_to_a_message_read_without_replies_is_fetched_next_run() -> Resu
 
 #[test]
 fn a_first_reply_is_looked_for_only_within_the_thread_poll_horizon() -> Result<()> {
-    // The horizon bounds the read-back: a message older than `thread_poll_days` is neither
+    // The horizon bounds the history read: a message older than `thread_poll_days` is neither
     // read again nor polled, so the fetch never polls every message forever.
     let root = scratch("first-reply-horizon")?;
     let end = at("2026-10-25T18:00:00Z")?;
@@ -1028,12 +1036,13 @@ fn a_message_just_before_a_fractional_window_end_is_read_once() -> Result<()> {
 }
 
 /// What a fetch of a channel with a message answered a day after it was posted, one answered
-/// three days after, and, when `followed`, a thread the index follows whose parent is 20 days
-/// old, read and stored: its history calls, the pointers it stored, and the threads it read.
-type ReadBack = (Vec<HistoryCall>, Vec<String>, Vec<(String, String)>);
+/// three days after, and one 20 days old answered again, which the index follows when
+/// `followed`, read and stored: its history calls, the pointers it stored, and the threads it
+/// read.
+type HorizonRead = (Vec<HistoryCall>, BTreeSet<String>, Vec<(String, String)>);
 
-fn read_back_with(followed: bool) -> Result<ReadBack> {
-    let root = scratch("first-reply-48h")?;
+fn read_to_the_horizon(followed: bool) -> Result<HorizonRead> {
+    let root = scratch("history-horizon")?;
     let end = at("2026-10-25T18:00:00Z")?;
     let channel = "C0EXAMPLE01".to_owned();
     let recent = slack_ts(end - Duration::days(1));
@@ -1086,65 +1095,35 @@ fn read_back_with(followed: bool) -> Result<ReadBack> {
 }
 
 #[test]
-fn history_is_read_back_48_hours_for_first_replies() -> Result<()> {
-    // The history is read back 48 hours before the cursor, an hour before the window end here,
-    // so a message nobody had answered is shown again with its first reply.
+fn history_is_read_back_to_the_thread_horizon_in_one_call() -> Result<()> {
+    // The history is read back `thread_poll_days` before the cursor, an hour before the window
+    // end here, so a message nobody had answered when an earlier run read it is shown again
+    // with its first reply, however late it came, and whether or not the index follows it.
     let end = at("2026-10-25T18:00:00Z")?;
-    let (history, stored, read) = read_back_with(false)?;
+    let cursor = end - Duration::hours(1);
+    // Each parent as context, and each reply.
+    let expected: BTreeSet<String> = [
+        Duration::days(1),
+        Duration::days(3),
+        Duration::days(20),
+        Duration::minutes(10),
+        Duration::minutes(20),
+        Duration::minutes(30),
+    ]
+    .into_iter()
+    .map(|before| format!("slack:C0EXAMPLE01/{}", slack_ts(end - before)))
+    .collect();
+    for followed in [false, true] {
+        let (history, stored, read) = read_to_the_horizon(followed)?;
 
-    assert_eq!(
-        history,
-        vec![("C0EXAMPLE01".to_owned(), end - Duration::hours(49), end)]
-    );
-    assert_eq!(
-        stored,
-        vec![
-            format!("slack:C0EXAMPLE01/{}", slack_ts(end - Duration::days(1))),
-            format!(
-                "slack:C0EXAMPLE01/{}",
-                slack_ts(end - Duration::minutes(20))
-            ),
-        ]
-    );
-    // The cost: a message posted more than 48 hours before the cursor is not shown again, so
-    // its first reply is not read, in a channel whose history is read no further back.
-    assert_eq!(
-        read,
-        vec![("C0EXAMPLE01".to_owned(), slack_ts(end - Duration::days(1)))]
-    );
-    Ok(())
-}
-
-#[test]
-fn history_is_read_back_to_a_followed_threads_parent() -> Result<()> {
-    // A thread with replies is followed for `thread_poll_days` after its last reply, counted
-    // from the cursor, and the history is read back to its parent to see whether it has a new
-    // one. That read also shows the `latest_reply` of every message on the way, so a message
-    // posted more than 48 hours before the cursor has its first reply read there too.
-    let end = at("2026-10-25T18:00:00Z")?;
-    let (history, stored, read) = read_back_with(true)?;
-
-    assert_eq!(
-        history,
-        vec![
-            ("C0EXAMPLE01".to_owned(), end - Duration::hours(49), end),
-            (
-                "C0EXAMPLE01".to_owned(),
-                end - Duration::days(20),
-                end - Duration::hours(49) - Duration::microseconds(1)
-            ),
-        ]
-    );
-    let reply = |minutes| {
-        format!(
-            "slack:C0EXAMPLE01/{}",
-            slack_ts(end - Duration::minutes(minutes))
-        )
-    };
-    for minutes in [10, 20, 30] {
-        assert!(stored.contains(&reply(minutes)), "{stored:?}");
+        assert_eq!(
+            history,
+            vec![("C0EXAMPLE01".to_owned(), cursor - Duration::days(30), end)],
+            "followed: {followed}"
+        );
+        assert_eq!(stored, expected, "followed: {followed}");
+        assert_eq!(read.len(), 3, "followed: {followed}: {read:?}");
     }
-    assert_eq!(read.len(), 3, "{read:?}");
     Ok(())
 }
 
@@ -1183,9 +1162,50 @@ fn a_long_gap_in_a_channel_is_read_one_slice_at_a_time() -> Result<()> {
         stream_cursor(&messages, &channel),
         Some(slice_end.to_rfc3339_opts(SecondsFormat::Secs, true))
     );
+    // The slice ends before the window end, so the channel stopped short of it.
+    assert_eq!(stream_stopped(&messages, &channel), Some(true));
+    // So the fetch counts its lag on from the last window it read to its end.
+    assert_eq!(
+        crate::lag::testing::lag_after(&request, &messages, end - Duration::hours(6))?
+            .map(|lag| lag.seconds),
+        Some(21_600)
+    );
     assert_eq!(
         *api.history_calls.borrow(),
-        vec![(channel.clone(), start - Duration::hours(48), slice_end)]
+        vec![(channel.clone(), start - Duration::days(30), slice_end)]
+    );
+    Ok(())
+}
+
+/// Control for the slice above: a channel read through the window end is 0 s behind, however
+/// long ago it last was.
+#[test]
+fn a_channel_read_through_the_window_end_is_not_behind() -> Result<()> {
+    let root = scratch("slack-not-behind")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let channel = "C0EXAMPLE01".to_owned();
+    let recent = slack_ts(end - Duration::hours(1));
+    let mut api = FakeSlackApi::default();
+    api.histories.insert(
+        channel.clone(),
+        vec![json!({"ts": recent, "text": "recent", "user": "U0EXAMPLE9"})],
+    );
+    let mut request = fetch_request(&root, end, vec![channel.clone()], Vec::new());
+    request.cursors.insert(
+        channel.clone(),
+        (end - Duration::hours(2)).to_rfc3339_opts(SecondsFormat::Secs, true),
+    );
+    let messages = fetch_messages(&request, &api)?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert!(records(&messages)
+        .iter()
+        .any(|record| record.pointer.ends_with(&recent)));
+    assert_eq!(stream_stopped(&messages, &channel), Some(false));
+    assert_eq!(
+        crate::lag::testing::lag_after(&request, &messages, end - Duration::hours(6))?
+            .map(|lag| lag.seconds),
+        Some(0)
     );
     Ok(())
 }
@@ -1377,7 +1397,8 @@ fn a_configured_group_message_is_read_only_with_direct_messages_whatever_slack_l
     assert!(
         warnings
             .iter()
-            .any(|warning| warning.contains("G0GROUPDM01") && warning.contains("direct_messages")),
+            .any(|warning| warning.message.contains("G0GROUPDM01")
+                && warning.message.contains("direct_messages")),
         "{warnings:?}"
     );
     let (result, messages) =
@@ -1563,13 +1584,135 @@ fn a_mention_whose_lookup_fails_keeps_its_id_and_is_warned() -> Result<()> {
         stream_cursor(&messages, "C0EXAMPLE01").is_some(),
         "the channel's stream still ends Ok"
     );
+    // The warning's own words name the id; what Slack answered only its detail, for the job
+    // log, carries.
+    let (warning, detail) = messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Warning {
+                message, detail, ..
+            } if message.contains("U0FLAKY01") => Some((message.clone(), detail.clone())),
+            _ => None,
+        })
+        .with_context(|| format!("no warning names U0FLAKY01: {:?}", warnings(&messages)))?;
+    assert!(!warning.contains("ratelimited"), "{warning}");
     assert!(
-        warnings(&messages)
-            .iter()
-            .any(|warning| warning.contains("U0FLAKY01") && warning.contains("ratelimited")),
-        "{:?}",
-        warnings(&messages)
+        detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("U0FLAKY01") && detail.contains("ratelimited")),
+        "{detail:?}"
     );
+    Ok(())
+}
+
+/// A message a pattern of the deployment names is dropped by the fetch, so nothing it says
+/// reaches the window: not a person it mentions whose lookup failed, in the warning of the
+/// mentions Slack could not name. Nor does a kept message's mention of a channel a pattern
+/// names whole. Control: with no pattern, the warning names both ids.
+#[test]
+fn a_mention_an_exclusion_hides_is_not_warned_of() -> Result<()> {
+    for patterned in [false, true] {
+        let root = scratch(&format!("mention-excluded-{patterned}"))?;
+        let end = at("2026-10-25T18:00:00Z")?;
+        let dropped = slack_ts(end - Duration::hours(2));
+        let mut api = FakeSlackApi::default();
+        api.histories.insert(
+            "C0EXAMPLE01".to_owned(),
+            vec![
+                json!({"ts": dropped, "user": "U0AUTHOR01", "text": "<@U0WITNESS1> saw it"}),
+                json!({
+                    "ts": slack_ts(end - Duration::hours(1)),
+                    "user": "U0AUTHOR01",
+                    "text": "moved to <#C0SECRET01>",
+                }),
+            ],
+        );
+        api.users
+            .insert("U0AUTHOR01".to_owned(), Some(json!({"real_name": "Kim"})));
+        api.user_errors
+            .insert("U0WITNESS1".to_owned(), "ratelimited".to_owned());
+        api.channel_errors
+            .insert("C0SECRET01".to_owned(), "ratelimited".to_owned());
+        let mut request = fetch_request(&root, end, vec!["C0EXAMPLE01".to_owned()], Vec::new());
+        if patterned {
+            request.exclude = vec![
+                format!("slack:C0EXAMPLE01/{dropped}"),
+                "slack:C0SECRET01/*".to_owned(),
+            ];
+        }
+
+        let messages = fetch_messages(&request, &api)?;
+        std::fs::remove_dir_all(&root)?;
+
+        let said = warnings(&messages).join("\n");
+        for id in ["U0WITNESS1", "C0SECRET01"] {
+            assert_eq!(
+                said.contains(id),
+                !patterned,
+                "patterned {patterned}, {id}: {said}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A channel whose every pointer a pattern of the deployment names is neither planned nor read,
+/// as a calendar or a room is: no hello names it and no stream ends for it, so the window names
+/// it nowhere. Control: with no pattern, it is planned and read.
+#[test]
+fn a_channel_a_pattern_excludes_whole_is_neither_planned_nor_read() -> Result<()> {
+    for patterned in [false, true] {
+        let root = scratch(&format!("channel-excluded-{patterned}"))?;
+        let end = at("2026-10-25T18:00:00Z")?;
+        let mut api = FakeSlackApi {
+            conversations: vec![
+                json!({"id": "C0EXAMPLE01", "is_private": false, "is_member": true}),
+                json!({"id": "C0SECRET01", "is_private": false, "is_member": true}),
+            ],
+            ..Default::default()
+        };
+        for channel in ["C0EXAMPLE01", "C0SECRET01"] {
+            api.histories.insert(
+                channel.to_owned(),
+                vec![json!({
+                    "ts": slack_ts(end - Duration::hours(1)),
+                    "user": "U0AUTHOR01",
+                    "text": "hello",
+                })],
+            );
+        }
+        api.users
+            .insert("U0AUTHOR01".to_owned(), Some(json!({"real_name": "Kim"})));
+        let mut request = fetch_request(&root, end, Vec::new(), Vec::new());
+        if patterned {
+            request.exclude = vec!["slack:C0SECRET01/*".to_owned()];
+        }
+
+        let messages = fetch_discovered(&request, &api)?;
+        std::fs::remove_dir_all(&root)?;
+
+        let naming = messages
+            .iter()
+            .filter(|message| format!("{message:?}").contains("C0SECRET01"))
+            .count();
+        assert_eq!(
+            naming == 0,
+            patterned,
+            "patterned {patterned}: {messages:?}"
+        );
+        assert!(
+            hello_streams(&messages).contains(&"C0EXAMPLE01".to_owned()),
+            "patterned {patterned}: {messages:?}"
+        );
+        assert_eq!(
+            api.history_calls
+                .borrow()
+                .iter()
+                .any(|(channel, _, _)| channel == "C0SECRET01"),
+            !patterned,
+            "patterned {patterned}"
+        );
+    }
     Ok(())
 }
 
@@ -1846,6 +1989,7 @@ fn an_unlisted_configured_group_message_explains_how_to_enable_direct_messages()
             let [warning] = warnings.as_slice() else {
                 bail!("expected one warning: {warnings:?}");
             };
+            let warning = &warning.message;
             assert!(warning.contains("G0GROUPDM01"), "{warning}");
             assert!(warning.contains("group direct message"), "{warning}");
             assert!(warning.contains("direct_messages = true"), "{warning}");

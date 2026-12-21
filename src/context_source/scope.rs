@@ -15,7 +15,7 @@ use crate::delta::cited_pointers;
 use crate::eligibility::Eligibility;
 use crate::pointer::Schemes;
 use crate::redact::one_line;
-use crate::store::Store;
+use crate::store::{Keep, Store};
 use crate::thread::{self, Citing};
 use crate::tree::Doc;
 use crate::tree::Tree;
@@ -25,7 +25,8 @@ use crate::windows::{self, Window, WindowId};
 /// itself runs without it. At most `limits.max_subjects` subjects are kept. A window names the
 /// subjects of the messages an answer lists and of every open record's `tracked_by`; a thread,
 /// those of its stored messages the eligibility rule keeps and of the records that cite it; a
-/// record, its own and those of the threads it cites.
+/// record, its own and those of the threads it cites; a record read for what it tracks, only
+/// those its own text names outside its provenance fields.
 ///
 /// # Errors
 ///
@@ -41,6 +42,7 @@ pub fn prepare(
         Scope::Window(window) => prepare_window(context, window, limits),
         Scope::Thread(pointer) => prepare_thread(context, pointer, limits),
         Scope::Record(path) => prepare_record(context, path, limits),
+        Scope::Tracked(path) => prepare_tracked(context, path, limits),
     }
 }
 
@@ -70,7 +72,9 @@ fn prepare_window(
         seconds: seconds(&config, limits),
         config,
         subjects,
+        subjects_dropped: 0,
         schemes,
+        newest_cited: None,
     }))
 }
 
@@ -89,7 +93,10 @@ fn prepare_thread(
     let key = thread::key_in_configured(&cited.store, &cited.schemes, &parsed.to_string())?;
     let mut found = Found::default();
     cited.thread(&mut found, &key)?;
-    for path in cited.citing.records(&key) {
+    // The records that cite the thread are found through every record of the tree, which only a
+    // thread's context needs.
+    let citing = Citing::build(&context.tree, &cited.schemes, &cited.store)?;
+    for path in citing.records(&key) {
         if let Some(document) = context
             .tree
             .docs
@@ -116,10 +123,119 @@ fn prepare_record(
         .map_err(|_| Refused::Missing(format!("record {path} does not exist")))?;
     let mut found = Found::default();
     cited.document(&mut found, document);
-    for key in cited.citing.keys_of(&document.rel.to_string_lossy()) {
-        cited.thread(&mut found, key)?;
+    // The threads this record cites, from its own citations alone, as the citation index finds
+    // them: no other record is read.
+    for key in thread::cited_keys(document, &cited.schemes, &cited.store)? {
+        cited.thread(&mut found, &key)?;
     }
     Ok(Some(cited.prepared(Scope::Record(path), found, limits)))
+}
+
+/// The frontmatter fields that say where a record's claim comes from, not what it tracks.
+pub const PROVENANCE: [&str; 4] = ["source", "sources", "quote", "quotes"];
+
+/// A record's own subjects: what the key pattern matches and the web addresses under a link
+/// prefix in its body and in every frontmatter field but its provenance ([`PROVENANCE`]). It reads
+/// no other record and turns no pointer into a subject, so a thread the record cites and the item
+/// it was raised on are not among them. It also reads, from the store, the newest message the
+/// record cites anywhere, its provenance included, which `ctx settle` weighs against its items.
+fn prepare_tracked(
+    context: &crate::context::Context,
+    path: &str,
+    limits: Limits,
+) -> Result<Option<Prepared>> {
+    let Some((config, pattern)) = source(context)? else {
+        return Ok(None);
+    };
+    let document = context
+        .tree
+        .record(path)
+        .map_err(|_| Refused::Missing(format!("record {path} does not exist")))?;
+    let mut frontmatter = document
+        .frontmatter_json()
+        .with_context(|| format!("reading the frontmatter of {path}"))?;
+    if let Some(fields) = frontmatter.as_object_mut() {
+        for field in PROVENANCE {
+            fields.remove(field);
+        }
+    }
+    let mut found = Found::default();
+    let mut texts = Vec::new();
+    strings(&frontmatter, &mut texts);
+    texts.push(document.body());
+    for text in texts {
+        found.scan(text, pattern.as_ref(), &config.link_prefixes);
+    }
+    let (subjects, subjects_dropped) = found.kept(limits.max_subjects);
+    let schemes = crate::source::configured_schemes(&context.config.sources)?;
+    // A record with no subject has no item to weigh a message against, so its store goes unread.
+    let newest_cited = if subjects.is_empty() {
+        None
+    } else {
+        newest_cited(context, document, &schemes)?
+    };
+    Ok(Some(Prepared {
+        window: Scope::Tracked(path).label(),
+        seconds: seconds(&config, limits),
+        subjects,
+        subjects_dropped,
+        schemes,
+        config,
+        newest_cited,
+    }))
+}
+
+/// The newest stored message `document` cites anywhere in its text, its provenance included.
+fn newest_cited(
+    context: &crate::context::Context,
+    document: &crate::tree::Doc,
+    schemes: &Schemes,
+) -> Result<Option<super::CitedMessage>> {
+    let store = Store::load(context.data()?, context.state()?, &Keep::of(context)?)?;
+    let mut newest: Option<super::CitedMessage> = None;
+    for pointer in crate::delta::cited_pointers(&document.raw, schemes) {
+        let Some((_, record)) = store.get_sourced(&pointer)? else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|known| record.ts > known.ts) {
+            newest = Some(super::CitedMessage {
+                pointer,
+                ts: record.ts,
+            });
+        }
+    }
+    Ok(newest)
+}
+
+/// The tree's context source and its compiled key pattern; `None` when it names none.
+fn source(
+    context: &crate::context::Context,
+) -> Result<Option<(ContextSourceConfig, Option<Regex>)>> {
+    let Some(config) = context.config.context_source.clone() else {
+        return Ok(None);
+    };
+    let pattern = compiled(&config)?;
+    Ok(Some((config, pattern)))
+}
+
+/// The source's key pattern, compiled.
+fn compiled(config: &ContextSourceConfig) -> Result<Option<Regex>> {
+    config
+        .key_pattern
+        .as_deref()
+        .map(Regex::new)
+        .transpose()
+        .context("key_pattern")
+}
+
+/// Every string in `value`, in order.
+fn strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::String(text) => out.push(text),
+        serde_json::Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+        serde_json::Value::Object(fields) => fields.values().for_each(|field| strings(field, out)),
+        _ => {}
+    }
 }
 
 fn seconds(config: &ContextSourceConfig, limits: Limits) -> u64 {
@@ -136,31 +252,22 @@ struct Cited {
     schemes: Schemes,
     store: Store,
     eligibility: Eligibility,
-    citing: Citing,
 }
 
 impl Cited {
     fn load(context: &crate::context::Context) -> Result<Option<Self>> {
-        let Some(config) = context.config.context_source.clone() else {
+        let Some((config, pattern)) = source(context)? else {
             return Ok(None);
         };
-        let pattern = config
-            .key_pattern
-            .as_deref()
-            .map(Regex::new)
-            .transpose()
-            .context("key_pattern")?;
         let schemes = crate::source::configured_schemes(&context.config.sources)?;
-        let store = Store::load(context.data()?, context.state()?)?;
+        let store = Store::load(context.data()?, context.state()?, &Keep::of(context)?)?;
         let eligibility = Eligibility::configured(&context.config)?;
-        let citing = Citing::build(&context.tree, &schemes, &store)?;
         Ok(Some(Self {
             config,
             pattern,
             schemes,
             store,
             eligibility,
-            citing,
         }))
     }
 
@@ -185,7 +292,7 @@ impl Cited {
     fn document(&self, found: &mut Found, document: &Doc) {
         let prefixes = &self.config.link_prefixes;
         found.scan(&document.raw, self.pattern.as_ref(), prefixes);
-        for pointer in cited_pointers(document, &self.schemes) {
+        for pointer in cited_pointers(&document.raw, &self.schemes) {
             if let Some(link) = github_link_configured(&pointer, &self.schemes) {
                 if prefixes.iter().any(|prefix| link.starts_with(prefix)) {
                     found.add(&link);
@@ -194,14 +301,16 @@ impl Cited {
         }
     }
 
-    fn prepared(self, scope: Scope<&str>, mut found: Found, limits: Limits) -> Prepared {
-        found.subjects.truncate(limits.max_subjects);
+    fn prepared(self, scope: Scope<&str>, found: Found, limits: Limits) -> Prepared {
+        let (subjects, subjects_dropped) = found.kept(limits.max_subjects);
         Prepared {
             window: scope.label(),
             seconds: seconds(&self.config, limits),
             config: self.config,
-            subjects: found.subjects,
+            subjects,
+            subjects_dropped,
             schemes: self.schemes,
+            newest_cited: None,
         }
     }
 }
@@ -252,12 +361,7 @@ pub fn subjects(
     tree: &Tree,
     listed: &[String],
 ) -> Result<Vec<String>> {
-    let pattern = config
-        .key_pattern
-        .as_deref()
-        .map(Regex::new)
-        .transpose()
-        .context("key_pattern")?;
+    let pattern = compiled(config)?;
     let records = window.records()?;
     let standing = windows::standing(&records);
     let mut found = Found::default();
@@ -291,44 +395,80 @@ struct Found {
     subjects: Vec<String>,
     seen: HashSet<String>,
     bytes: usize,
+    /// Subjects left out past the cap of subjects or of bytes, each counted once.
+    dropped: usize,
 }
 
 impl Found {
+    /// Takes the subjects of `text`: each word under a link prefix, then each match of the key
+    /// pattern that does not sit inside such a word, since the word names its item, as an ask's
+    /// page names the ask and not its issue.
     fn scan(&mut self, text: &str, pattern: Option<&Regex>, prefixes: &[String]) {
+        let mut links: Vec<std::ops::Range<usize>> = Vec::new();
         if !prefixes.is_empty() {
-            for word in text.split(|c: char| {
+            let is_break = |c: char| {
                 c.is_whitespace()
                     || matches!(c, '<' | '>' | '|' | '(' | ')' | '[' | ']' | '"' | '\'')
-            }) {
-                let word = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            };
+            let mut start = 0;
+            for (index, c) in text
+                .char_indices()
+                .chain(std::iter::once((text.len(), ' ')))
+            {
+                if !is_break(c) {
+                    continue;
+                }
+                let word = text
+                    .get(start..index)
+                    .unwrap_or_default()
+                    .trim_end_matches(['.', ',', ';', ':', '!', '?']);
                 if prefixes
                     .iter()
                     .any(|prefix| word.starts_with(prefix.as_str()))
                 {
+                    links.push(start..start + word.len());
                     self.add(word);
                 }
+                start = index + c.len_utf8();
             }
         }
         if let Some(pattern) = pattern {
             for found in pattern.find_iter(text) {
-                self.add(found.as_str());
+                if !links
+                    .iter()
+                    .any(|link| link.start <= found.start() && found.end() <= link.end)
+                {
+                    self.add(found.as_str());
+                }
             }
         }
     }
 
+    /// Keeps `subject` when it is new and within the limits; a new subject past them is counted
+    /// in `dropped`, once.
     fn add(&mut self, subject: &str) {
+        if subject.is_empty() || self.seen.contains(subject) {
+            return;
+        }
+        self.seen.insert(subject.to_owned());
         if self.subjects.len() >= MAX_SUBJECTS
-            || subject.is_empty()
             || subject.chars().count() > FIELD_CHARS.max(LINK_CHARS)
             || subject.chars().any(char::is_control)
             || self.bytes.saturating_add(subject.len()) > SUBJECT_BYTES
         {
+            self.dropped += 1;
             return;
         }
-        if self.seen.insert(subject.to_owned()) {
-            self.bytes += subject.len();
-            self.subjects.push(subject.to_owned());
-        }
+        self.bytes += subject.len();
+        self.subjects.push(subject.to_owned());
+    }
+
+    /// The subjects kept, at most `limit` of them, and how many were left out, those past the
+    /// limit among them.
+    fn kept(mut self, limit: usize) -> (Vec<String>, usize) {
+        let past = self.subjects.len().saturating_sub(limit);
+        self.subjects.truncate(limit);
+        (self.subjects, self.dropped + past)
     }
 }
 
@@ -390,6 +530,102 @@ mod tests {
         let bytes: usize = subjects.iter().map(String::len).sum();
         assert!(bytes <= SUBJECT_BYTES, "{bytes} bytes");
         assert!(subjects.len() < MAX_SUBJECTS);
+        Ok(())
+    }
+
+    /// A key inside an address taken as a subject is no subject of its own: the address names the
+    /// item, such as an ask on an issue, which the bare key would name in its place. A key inside
+    /// an address under no prefix, and a key on its own, still are.
+    #[test]
+    fn a_key_inside_a_link_subject_is_no_subject_of_its_own() -> Result<()> {
+        let config = config(
+            Some(r"\b[A-Z][A-Z0-9]+-[0-9]+\b"),
+            &["https://tracker.example/"],
+        );
+        let subjects = scanned(
+            &config,
+            &["Asked at https://tracker.example/issues/OPS-4/asks/1, \
+               https://elsewhere.example/OPS-77 and OPS-5."],
+        )?;
+        assert_eq!(
+            subjects,
+            [
+                "https://tracker.example/issues/OPS-4/asks/1",
+                "OPS-77",
+                "OPS-5"
+            ]
+        );
+        Ok(())
+    }
+
+    /// Each subject left out, past the cap of subjects or of bytes, is counted, so a reader that
+    /// must see every subject knows when it did not; a subject seen twice is not.
+    #[test]
+    fn subjects_left_out_are_counted() -> Result<()> {
+        let config = config(Some(r"K-[0-9]+"), &[]);
+        let pattern = config.key_pattern.as_deref().map(Regex::new).transpose()?;
+        let mut found = Found::default();
+        let text: Vec<String> = (0..100).map(|n| format!("K-{n}")).collect();
+        found.scan(&text.join(" K-0 "), pattern.as_ref(), &config.link_prefixes);
+        assert_eq!(found.subjects.len(), MAX_SUBJECTS);
+        assert_eq!(found.dropped, 100 - MAX_SUBJECTS);
+        Ok(())
+    }
+
+    /// A record's context reads only that record and the threads it cites: it builds no index of
+    /// which records cite which threads, which costs a read of every record of the tree while the
+    /// tree is held, and which only a thread's context needs. Control: a thread's context builds
+    /// one.
+    #[test]
+    fn a_record_scope_builds_no_index_of_the_trees_citations() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "ctx-memory-scope-record-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(root.join("decisions"))?;
+        std::fs::write(
+            root.join("ctx.toml"),
+            format!(
+                "version = 1\nid = \"scope\"\ndata_dir = \"{}\"\n\n[[sources]]\nid = \"echo\"\n\
+                 kind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n\n\
+                 [context_source]\ncommand = [\"true\"]\ncallers = [\"ada@example.org\"]\n\
+                 key_pattern = 'ACME-[0-9]+'\n",
+                root.join("data").display()
+            ),
+        )?;
+        std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
+        std::fs::write(
+            root.join("decisions/a.md"),
+            "---\ntype: decision\nstatus: open\n---\nACME-1, as echo:C0EXAMPLE01/1 says.\n",
+        )?;
+        let result = (|| -> Result<_> {
+            let context = crate::context::Context::open_isolated(&root, &root.join("state"))?;
+            let builds = || crate::thread::CITING_BUILDS.with(std::cell::Cell::get);
+            let before = builds();
+            let record = prepare(&context, Scope::Record("decisions/a.md"), Limits::default())?;
+            let after_record = builds();
+            let thread = prepare(
+                &context,
+                Scope::Thread("echo:C0EXAMPLE01/1"),
+                Limits::default(),
+            )?;
+            Ok((
+                record.map(|prepared| prepared.subjects),
+                after_record - before,
+                thread.is_some(),
+                builds() - after_record,
+            ))
+        })();
+        std::fs::remove_dir_all(&root)?;
+        let (subjects, record_builds, thread_read, thread_builds) = result?;
+        assert_eq!(subjects, Some(vec!["ACME-1".to_owned()]));
+        assert_eq!(
+            record_builds, 0,
+            "a record's context built the citation index"
+        );
+        assert!(thread_read);
+        assert_eq!(thread_builds, 1);
         Ok(())
     }
 }

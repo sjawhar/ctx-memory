@@ -1,6 +1,8 @@
 #!/bin/sh
 # Checks a remote server's read surface and, with --write, its guarded write round trip.
 # scripts/remote-smoke.sh --help prints its usage.
+# --write needs a protocol 3 server, so run it against production only from a checkout of the tag
+# production runs.
 set -eu
 
 usage() {
@@ -11,9 +13,9 @@ Checks a remote server's read surface: ctx protocol, /healthz, ctx rules, ctx se
 (default: renewal) and ctx pending.
 
   --write     also check the guarded write round trip: a put of a record no page links to
-              must be refused as orphan, then a linked pair is written, rewritten, read and
-              removed. Between the two removals one commit holds an orphan, so do not pass
-              --write during a sweep measurement window.
+              must be refused as orphan, then a linked pair is written, rewritten, read, and
+              removed: the removal of one record alone must be refused, and the pair, which
+              links only itself, goes in one change.
   -h, --help  print this usage and exit
 
 CTX_SERVER is required, for example http://ctx-memory.<tailnet>.ts.net: the script names no
@@ -158,11 +160,25 @@ record "Rewritten under the hash ctx record show gave, and linked to [[${pair%.m
 echo "--- ctx record show $path"
 "$ctx" record show "$path"
 
-echo "--- ctx record rm $path"
-"$ctx" record rm "$path"
+echo "--- ctx record rm $path alone: refused, since $pair links it"
+status=0
+alone=$("$ctx" record rm "$path") || status=$?
+echo "$alone"
+case "$status:$alone" in
+1:*"gap — "*) ;;
+*)
+    echo "remote-smoke: removing $path alone, which $pair links, was not refused with a gap (exit $status)" >&2
+    exit 1
+    ;;
+esac
 
-# Between these removals the pair is an orphan. Do not run --write in a sweep measurement window.
-echo "--- ctx record rm $pair"
-"$ctx" record rm "$pair"
+echo "--- ctx record rm $path --rm $pair: the pair in one change"
+path_sha=$("$ctx" --json record show "$path" | sed -n 's/.*"sha256":"\([0-9a-f]\{64\}\)".*/\1/p')
+pair_sha=$("$ctx" --json record show "$pair" | sed -n 's/.*"sha256":"\([0-9a-f]\{64\}\)".*/\1/p')
+if [ -z "$path_sha" ] || [ -z "$pair_sha" ]; then
+    echo "remote-smoke: ctx record show --json gave no sha256 for the pair" >&2
+    exit 1
+fi
+"$ctx" record rm "$path" --expect-sha256 "$path_sha" --rm "$pair" "$pair_sha"
 
 echo "write round trip finished"

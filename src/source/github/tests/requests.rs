@@ -461,6 +461,8 @@ fn a_closed_pull_request_leaves_the_watch_list() -> Result<()> {
     assert!(labelled(&outcome, "review-request").is_empty());
     assert_eq!(fake.fact_queries(), 1);
     assert_eq!(watched_numbers(&first)?, Vec::<u64>::new());
+    // Control: every watched item's facts were read, so the stream read to its end.
+    assert!(!stopped_of(&outcome, &stream_id(&tasks()))?);
     Ok(())
 }
 
@@ -484,6 +486,8 @@ fn a_spent_facts_budget_leaves_the_rest_in_the_watch_list() -> Result<()> {
         ),
         "{warned:?}"
     );
+    // Items 11 and 12 wait on the watch list for a later run: the stream stopped short.
+    assert!(stopped_of(&outcome, &stream_id(&tasks()))?);
     Ok(())
 }
 
@@ -505,6 +509,7 @@ fn an_unanswered_fact_query_keeps_its_items_in_the_watch_list() -> Result<()> {
         ),
         "{warned:?}"
     );
+    assert!(stopped_of(&outcome, &stream_id(&tasks()))?);
     Ok(())
 }
 
@@ -1168,11 +1173,24 @@ fn an_unknown_ruleset_gate_keeps_requests_waiting_and_is_logged_once_per_branch(
             "reason": "unread-gate", "count": null, "retryable": false,
         })]
     );
+    // GitHub's names of the branch and its rules reach only the job log.
+    let warnings = outcome
+        .warnings
+        .iter()
+        .filter(|warning| warning.stream.as_deref() == Some("github:example-org/tasks"))
+        .filter(|warning| warning.message.contains("reason=unread-gate"))
+        .collect::<Vec<_>>();
+    let [warning] = warnings.as_slice() else {
+        anyhow::bail!("want one unread-gate warning: {:?}", outcome.warnings);
+    };
+    for name in ["main", "some_new_gate", "code_scanning"] {
+        assert!(!warning.message.contains(name), "{warning:?}");
+    }
     assert!(
-        stream_warnings(&outcome).iter().any(|warning| warning
-            .contains("GitHub facts unread: item count unknown; reason=unread-gate; branch main")),
-        "{:?}",
-        outcome.warnings
+        warning.detail.as_deref().is_some_and(|detail| detail
+            .contains("GitHub facts unread: item count unknown; reason=unread-gate; branch main")
+            && detail.contains("code_scanning,some_new_gate")),
+        "{warning:?}"
     );
     Ok(())
 }

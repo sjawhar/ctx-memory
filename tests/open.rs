@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result};
-use chrono::{Days, NaiveDate};
+use chrono::{Days, NaiveDate, Utc};
 use ctx_memory::{
     config::TreeConfig,
     open::{open_items_with_filters, OpenFilter},
@@ -134,8 +134,9 @@ fn waiting_tree() -> Result<PathBuf> {
 }
 
 /// `--waiting-on` keeps the open items that list one of the names, compared as `--owner`
-/// compares an owner: the whole name, in any case. A record that waits on nobody, a closed
-/// one, a part of a name and a person no record lists match nothing.
+/// compares an owner: the whole name, in any case, also as the `name` of a person record an
+/// entry links. A record that waits on nobody, a closed one, a part of a name and a person no
+/// record lists match nothing.
 #[test]
 fn waiting_on_filter_matches_a_listed_person_by_whole_name() -> Result<()> {
     let root = waiting_tree()?;
@@ -146,14 +147,21 @@ fn waiting_on_filter_matches_a_listed_person_by_whole_name() -> Result<()> {
     let unknown = ctx(&root, &["--waiting-on", "Alan Turing"]);
     remove_test_root(&root)?;
 
-    assert_eq!(paths(&ada?)?, ["questions/budget.md"]);
+    assert_eq!(
+        paths(&ada?)?,
+        ["questions/budget.md", "questions/linked.md"]
+    );
     assert_eq!(
         paths(&grace?)?,
         ["questions/budget.md", "questions/venue.md"]
     );
     assert_eq!(
         paths(&either?)?,
-        ["questions/budget.md", "questions/venue.md"]
+        [
+            "questions/budget.md",
+            "questions/venue.md",
+            "questions/linked.md"
+        ]
     );
     assert_eq!(paths(&part?)?, Vec::<String>::new());
     assert_eq!(paths(&unknown?)?, Vec::<String>::new());
@@ -532,6 +540,249 @@ fn owner_linked_matches_the_filtered_target() -> Result<()> {
     Ok(())
 }
 
+/// A tree of open questions whose owners are one person, several people joined by `and` or
+/// commas, a near-name of a listed person, or one name that holds the word `and`.
+fn shared_owner_tree() -> Result<PathBuf> {
+    let root = test_root("shared-owner")?;
+    write(&root, "ctx.toml", "version = 1\n")?;
+    for (path, revisit_by, owner, waiting_on) in [
+        (
+            "questions/shared.md",
+            "2999-01-01",
+            "Ada Lovelace and Alan Turing",
+            "[]",
+        ),
+        (
+            "questions/near.md",
+            "2999-01-02",
+            "Adaline Lovelace and Grace Hopper",
+            "[]",
+        ),
+        ("questions/solo.md", "2999-01-03", "Grace Hopper", "[]"),
+        (
+            "questions/listed.md",
+            "2999-01-04",
+            "Katherine Johnson, Grace Hopper, and Alan Turing",
+            "[]",
+        ),
+        (
+            "questions/team.md",
+            "2999-01-05",
+            "Research and Development",
+            "[]",
+        ),
+        (
+            "questions/waiting.md",
+            "2999-01-06",
+            "unassigned",
+            "[Dorothy Vaughan AND Mary Jackson]",
+        ),
+        (
+            "questions/andrew.md",
+            "2999-01-07",
+            "Andrew Wiles and Dorothy Vaughan",
+            "[]",
+        ),
+    ] {
+        write(
+            &root,
+            path,
+            &format!(
+                "---\ntype: question\nstatus: open\nrevisit_by: {revisit_by}\nowner: {owner}\n\
+                 waiting_on: {waiting_on}\n---\nWho answers?\n"
+            ),
+        )?;
+    }
+    Ok(root)
+}
+
+/// An owner field that joins several people with `and` or commas lists its record for each of
+/// them, by whole name in any case, and a one-person owner is matched as before.
+#[test]
+fn owner_filter_lists_a_shared_record_for_each_owner() -> Result<()> {
+    let root = shared_owner_tree()?;
+    let ada = ctx(&root, &["--owner", "ada lovelace"]);
+    let alan = ctx(&root, &["--owner", "Alan Turing"]);
+    let katherine = ctx(&root, &["--owner", "KATHERINE JOHNSON"]);
+    let andrew = ctx(&root, &["--owner", "Andrew Wiles"]);
+    let grace = ctx(&root, &["--owner", "Grace Hopper"]);
+    let mary = ctx(&root, &["--waiting-on", "mary jackson"]);
+    remove_test_root(&root)?;
+
+    assert_eq!(paths(&ada?)?, ["questions/shared.md"]);
+    assert_eq!(
+        paths(&alan?)?,
+        ["questions/shared.md", "questions/listed.md"]
+    );
+    assert_eq!(paths(&katherine?)?, ["questions/listed.md"]);
+    assert_eq!(paths(&andrew?)?, ["questions/andrew.md"]);
+    assert_eq!(
+        paths(&grace?)?,
+        [
+            "questions/near.md",
+            "questions/solo.md",
+            "questions/listed.md"
+        ]
+    );
+    assert_eq!(paths(&mary?)?, ["questions/waiting.md"]);
+    Ok(())
+}
+
+/// A shared owner is split into whole names only: a near-name, a part of a name, words that
+/// span a join, or the joining word itself matches no record.
+#[test]
+fn owner_filter_matches_no_near_name_or_part_of_a_shared_owner() -> Result<()> {
+    let root = shared_owner_tree()?;
+    let mut responses = Vec::new();
+    for name in [
+        "Ada",
+        "Adaline",
+        "Lovelace",
+        "Ada Love",
+        "Alan",
+        "Katherine",
+        "Hopper and Alan",
+        "rew Wiles",
+        "and",
+    ] {
+        responses.push((name, ctx(&root, &["--owner", name])));
+    }
+    remove_test_root(&root)?;
+
+    for (name, response) in responses {
+        assert_eq!(paths(&response?)?, Vec::<String>::new(), "--owner {name}");
+    }
+    Ok(())
+}
+
+/// The whole owner field still matches, also when the one name it holds has `and` in it.
+/// Such a name also reads as the names `and` joins, so `Research` finds it too.
+#[test]
+fn owner_filter_matches_the_whole_owner_field() -> Result<()> {
+    let root = shared_owner_tree()?;
+    let team = ctx(&root, &["--owner", "research and development"]);
+    let pair = ctx(&root, &["--owner", "Ada Lovelace and Alan Turing"]);
+    let part = ctx(&root, &["--owner", "Research"]);
+    remove_test_root(&root)?;
+
+    assert_eq!(paths(&team?)?, ["questions/team.md"]);
+    assert_eq!(paths(&pair?)?, ["questions/shared.md"]);
+    assert_eq!(paths(&part?)?, ["questions/team.md"]);
+    Ok(())
+}
+
+/// An owner that links a person record, alone or beside other names, matches that person's
+/// `name` and each of their `aliases`, compared whole and word for word, however the words are
+/// spaced; a part of either matches nothing.
+#[test]
+fn owner_filter_matches_a_linked_persons_name_or_alias() -> Result<()> {
+    let root = test_root("linked-name")?;
+    write(&root, "ctx.toml", "version = 1\n")?;
+    write(
+        &root,
+        "people/ada.md",
+        "---\nname: Ada Lovelace\naliases: [Augusta Ada King]\n---\n# Profile\n",
+    )?;
+    write(
+        &root,
+        "questions/engine.md",
+        "---\ntype: question\nstatus: open\nowner: \"[[people/ada]] and Alan Turing\"\n---\n\
+         Which engine?\n",
+    )?;
+    let name = ctx(&root, &["--owner", "ada lovelace"]);
+    let alias = ctx(&root, &["--owner", "Augusta Ada King"]);
+    let spaced = ctx(&root, &["--owner", "Ada  Lovelace"]);
+    let other = ctx(&root, &["--owner", "Alan Turing"]);
+    let part = ctx(&root, &["--owner", "Augusta"]);
+    remove_test_root(&root)?;
+
+    assert_eq!(paths(&name?)?, ["questions/engine.md"]);
+    assert_eq!(paths(&alias?)?, ["questions/engine.md"]);
+    assert_eq!(paths(&spaced?)?, ["questions/engine.md"]);
+    assert_eq!(paths(&other?)?, ["questions/engine.md"]);
+    assert_eq!(paths(&part?)?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A linked owner's path, file name and link target each compare as a name does: in any case by
+/// lowercase, letters outside ASCII included. Each query below matches one record through one
+/// of the three alone: `PEOPLE/ÉMILIE` reaches `[[émilie]]` by its path, `ÉMILIE` reaches
+/// `[[people/émilie]]` by its file name, and `TEAMS/ZOË` reaches a folder note's link by its
+/// target, which is neither its path nor its file name.
+#[test]
+fn owner_filter_matches_a_linked_path_file_name_and_target_in_any_case() -> Result<()> {
+    let root = test_root("linked-target-case")?;
+    write(
+        &root,
+        "ctx.toml",
+        "version = 1\nfolder_notes = [\"index.md\"]\n",
+    )?;
+    write(
+        &root,
+        "people/émilie.md",
+        "---\nname: Émilie du Châtelet\n---\n# Profile\n",
+    )?;
+    write(
+        &root,
+        "teams/zoë/index.md",
+        "---\nname: Lens Team\n---\n# Team\n",
+    )?;
+    for (path, revisit_by, owner) in [
+        ("questions/lens.md", "2999-01-01", "[[émilie]]"),
+        ("questions/mirror.md", "2999-01-02", "[[people/émilie]]"),
+        ("questions/notes.md", "2999-01-03", "[[teams/zoë]]"),
+    ] {
+        write(
+            &root,
+            path,
+            &format!(
+                "---\ntype: question\nstatus: open\nrevisit_by: {revisit_by}\nowner: \"{owner}\"\n\
+                 ---\nWhich lens?\n"
+            ),
+        )?;
+    }
+    let file_name = ctx(&root, &["--owner", "ÉMILIE"]);
+    let path = ctx(&root, &["--owner", "PEOPLE/ÉMILIE"]);
+    let target = ctx(&root, &["--owner", "TEAMS/ZOË"]);
+    remove_test_root(&root)?;
+
+    assert_eq!(
+        paths(&file_name?)?,
+        ["questions/lens.md", "questions/mirror.md"]
+    );
+    assert_eq!(paths(&path?)?, ["questions/lens.md", "questions/mirror.md"]);
+    assert_eq!(paths(&target?)?, ["questions/notes.md"]);
+    Ok(())
+}
+
+/// A name matches in any case, letters outside ASCII included, in the whole owner field and
+/// in each name it joins.
+#[test]
+fn owner_filter_matches_a_name_in_any_case_beyond_ascii() -> Result<()> {
+    let root = test_root("unicode-case")?;
+    write(&root, "ctx.toml", "version = 1\n")?;
+    write(
+        &root,
+        "questions/solo.md",
+        "---\ntype: question\nstatus: open\nrevisit_by: 2999-01-01\nowner: Émilie du Châtelet\n\
+         ---\nWhich lens?\n",
+    )?;
+    write(
+        &root,
+        "questions/shared.md",
+        "---\ntype: question\nstatus: open\nrevisit_by: 2999-01-02\n\
+         owner: Alan Turing and Émilie du Châtelet\n---\nWhich mirror?\n",
+    )?;
+    let upper = ctx(&root, &["--owner", "ÉMILIE DU CHÂTELET"]);
+    remove_test_root(&root)?;
+
+    assert_eq!(
+        paths(&upper?)?,
+        ["questions/solo.md", "questions/shared.md"]
+    );
+    Ok(())
+}
+
 /// An open item's title is the record's text, which can quote anyone. `ctx open` prints it
 /// without its control characters (`CSI 2J`, `BEL`, the C1 `CSI`); what followed each stays.
 #[test]
@@ -562,5 +813,319 @@ fn piped_open_output_carries_none_of_the_tree_s_controls() -> Result<()> {
         .filter(|character| character.is_control() && !matches!(character, '\t' | '\n'))
         .collect();
     assert_eq!(controls, Vec::<char>::new(), "{stdout:?}");
+    Ok(())
+}
+
+/// Yesterday's date in UTC, the clock `ctx open` reads.
+fn yesterday() -> Result<NaiveDate> {
+    Utc::now()
+        .date_naive()
+        .checked_sub_days(Days::new(1))
+        .context("yesterday is a date")
+}
+
+/// The calendar pointer of the meeting `meetings_tree` writes as `status`: the series
+/// `EVENT-WEEKLY` and its instance on `date`.
+fn meeting_source(date: NaiveDate) -> String {
+    format!(
+        "gcal:team@example.com/EVENT-WEEKLY_{}T170000Z",
+        date.format("%Y%m%d")
+    )
+}
+
+/// A tree holding one meeting dated `date` in each status the ingest writes, `open` among them,
+/// each at `meetings/<status>.md`, and one open question.
+fn meetings_tree(date: NaiveDate) -> Result<PathBuf> {
+    let root = test_root("meetings")?;
+    write(&root, "ctx.toml", "version = 1\n")?;
+    for status in ["scheduled", "open", "held", "cancelled", "unconfirmed"] {
+        write(
+            &root,
+            &format!("meetings/{status}.md"),
+            &format!(
+                "---\ntype: meeting\nstatus: {status}\ntitle: Weekly sync\ndate: {date}\n\
+                 source: {}\ntier: 3\n---\nThe invite named Ada Lovelace.\n",
+                meeting_source(date)
+            ),
+        )?;
+    }
+    write(
+        &root,
+        "questions/venue.md",
+        "---\ntype: question\nstatus: open\nowner: Grace Hopper\n---\nWhich venue?\n",
+    )?;
+    Ok(root)
+}
+
+/// `--kind meeting` lists a meeting whose date passed while it is still `scheduled`, with what
+/// a pass that settles it reads: its path, the hash a guarded write of it names, its status,
+/// its date and the pointers it cites.
+#[test]
+fn kind_meeting_lists_a_passed_meeting_still_scheduled() -> Result<()> {
+    use sha2::Digest as _;
+    let date = yesterday()?;
+    let root = meetings_tree(date)?;
+    let outcome = (|| -> Result<_> {
+        let response = ctx(&root, &["--kind", "meeting"])?;
+        let bytes = std::fs::read(root.join("meetings/scheduled.md"))?;
+        Ok((response, format!("{:x}", sha2::Sha256::digest(bytes))))
+    })();
+    remove_test_root(&root)?;
+    let (response, sha256) = outcome?;
+
+    let scheduled = response
+        .pointer("/data/items")
+        .and_then(Value::as_array)
+        .context("open items are missing")?
+        .iter()
+        .find(|item| item.get("path").and_then(Value::as_str) == Some("meetings/scheduled.md"))
+        .with_context(|| format!("the scheduled meeting is not listed: {response}"))?;
+    for (field, expected) in [
+        ("kind", serde_json::json!("meeting")),
+        ("status", serde_json::json!("scheduled")),
+        ("date", serde_json::json!(date.to_string())),
+        ("sources", serde_json::json!([meeting_source(date)])),
+        ("sha256", serde_json::json!(sha256)),
+    ] {
+        assert_eq!(
+            scheduled.get(field),
+            Some(&expected),
+            "{field}: {scheduled}"
+        );
+    }
+    Ok(())
+}
+
+/// `--kind meeting` lists the meetings still `open` or `scheduled` and nothing else: no meeting
+/// a source showed `held` or `cancelled`, none already `unconfirmed`, and no open question.
+#[test]
+fn kind_meeting_lists_no_held_cancelled_or_unconfirmed_meeting() -> Result<()> {
+    let root = meetings_tree(yesterday()?)?;
+    let response = ctx(&root, &["--kind", "meeting"]);
+    remove_test_root(&root)?;
+
+    let mut listed = paths(&response?)?;
+    listed.sort();
+    assert_eq!(listed, ["meetings/open.md", "meetings/scheduled.md"]);
+    Ok(())
+}
+
+/// Without `--kind`, `ctx open` lists what it always listed: the open question, and no meeting,
+/// whatever its status, with no `date`, `source` or `sources` field added to its items.
+#[test]
+fn open_without_a_kind_lists_no_meeting() -> Result<()> {
+    let root = meetings_tree(yesterday()?)?;
+    let response = ctx(&root, &[]);
+    remove_test_root(&root)?;
+    let response = response?;
+
+    assert_eq!(paths(&response)?, ["questions/venue.md"]);
+    let item = response
+        .pointer("/data/items/0")
+        .and_then(Value::as_object)
+        .with_context(|| format!("no item: {response}"))?;
+    assert!(!item.contains_key("date"), "{response}");
+    assert!(!item.contains_key("source"), "{response}");
+    assert!(!item.contains_key("sources"), "{response}");
+    Ok(())
+}
+
+/// `--kind` takes `meeting` alone: any other kind is a usage error that names the one it takes.
+#[test]
+fn kind_refuses_any_kind_but_meeting() -> Result<()> {
+    let root = meetings_tree(yesterday()?)?;
+    let tree = root.to_str().context("test tree path is not valid UTF-8")?;
+    let output = binary()
+        .args(["--memory", tree, "open", "--kind", "decision"])
+        .output()
+        .context("running ctx open");
+    remove_test_root(&root)?;
+    let output = output?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("[possible values: meeting]"), "{stderr}");
+    Ok(())
+}
+
+/// The text listing of a meeting names its date where an item names its deadline, and each
+/// pointer it cites.
+#[test]
+fn kind_meeting_text_names_each_meeting_s_date_and_source() -> Result<()> {
+    let date = yesterday()?;
+    let root = meetings_tree(date)?;
+    let tree = root.to_str().context("test tree path is not valid UTF-8")?;
+    let output = binary()
+        .args(["--memory", tree, "open", "--kind", "meeting"])
+        .output()
+        .context("running ctx open");
+    remove_test_root(&root)?;
+    let output = output?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let when = format!("[meeting] {}", date.format("%a %Y-%m-%d"));
+    assert_eq!(stdout.matches(&when).count(), 2, "{stdout}");
+    let source = format!("     source {}", meeting_source(date));
+    assert_eq!(stdout.matches(&source).count(), 2, "{stdout}");
+    assert!(!stdout.contains("no date"), "{stdout}");
+    Ok(())
+}
+
+/// `--kind meeting` names, in `sources`, the frontmatter's source strings as written: its
+/// top-level `source`, then the `source` of each of its `quotes`, each once (its `sources` list
+/// is the next test's). A meeting that cites its sources only under `quotes`, as notes and a
+/// transcript kept on one record do, names those; one that writes none names none.
+#[test]
+fn kind_meeting_names_the_source_strings_of_its_frontmatter() -> Result<()> {
+    let root = test_root("meeting-sources")?;
+    write(&root, "ctx.toml", "version = 1\n")?;
+    write(
+        &root,
+        "meetings/both.md",
+        "---\ntype: meeting\nstatus: scheduled\ndate: 2026-11-06\n\
+         source: gmail:invite-1\ntier: 3\nquotes:\n  - quote: \"Weekly sync\"\n\
+         \x20   source: gmail:invite-1\n  - quote: \"we agreed to ship\"\n\
+         \x20   source: drive:notes-1\n  - quote: \"ship it\"\n    source: drive:transcript-1\n\
+         ---\nThe invite, the notes and the transcript.\n",
+    )?;
+    write(
+        &root,
+        "meetings/quotes-only.md",
+        "---\ntype: meeting\nstatus: open\ndate: 2026-11-07\ntier: 3\nquotes:\n\
+         \x20 - quote: \"we met\"\n    source: slack:C0EXAMPLE01/1\n\
+         \x20 - quote: \"notes attached\"\n    source: drive:notes-2\n---\nA message and notes.\n",
+    )?;
+    write(
+        &root,
+        "meetings/none.md",
+        "---\ntype: meeting\nstatus: open\ndate: 2026-11-08\n---\nNo source.\n",
+    )?;
+    let tree = root.to_str().context("test tree path is not valid UTF-8")?;
+    let response = ctx(&root, &["--kind", "meeting"]);
+    let text = binary()
+        .args(["--memory", tree, "open", "--kind", "meeting"])
+        .output()
+        .context("running ctx open");
+    remove_test_root(&root)?;
+    let (response, text) = (response?, text?);
+
+    let mut sources: Vec<(String, Value)> = response
+        .pointer("/data/items")
+        .and_then(Value::as_array)
+        .context("open items are missing")?
+        .iter()
+        .map(|item| {
+            let path = item.get("path").and_then(Value::as_str).unwrap_or_default();
+            (
+                path.to_owned(),
+                item.get("sources").cloned().unwrap_or(Value::Null),
+            )
+        })
+        .collect();
+    sources.sort_by(|first, second| first.0.cmp(&second.0));
+    assert_eq!(
+        sources,
+        [
+            (
+                "meetings/both.md".to_owned(),
+                serde_json::json!(["gmail:invite-1", "drive:notes-1", "drive:transcript-1"])
+            ),
+            ("meetings/none.md".to_owned(), serde_json::json!([])),
+            (
+                "meetings/quotes-only.md".to_owned(),
+                serde_json::json!(["slack:C0EXAMPLE01/1", "drive:notes-2"])
+            ),
+        ]
+    );
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    for line in [
+        "     source gmail:invite-1",
+        "     source drive:notes-1",
+        "     source drive:transcript-1",
+        "     source slack:C0EXAMPLE01/1",
+        "     source drive:notes-2",
+    ] {
+        assert_eq!(
+            stdout.lines().filter(|shown| *shown == line).count(),
+            1,
+            "{stdout}"
+        );
+    }
+    assert_eq!(stdout.matches("     source ").count(), 5, "{stdout}");
+    Ok(())
+}
+
+/// `sources` names the pointers of a meeting's structured `sources:` list too, after its
+/// top-level `source`: the `pointer` or `source` of each entry, and never its tier or a note
+/// written beside it, even one written as a string.
+#[test]
+fn kind_meeting_names_the_pointers_of_its_sources_list() -> Result<()> {
+    let root = test_root("meeting-sources-list")?;
+    write(&root, "ctx.toml", "version = 1\n")?;
+    write(
+        &root,
+        "meetings/listed.md",
+        "---\ntype: meeting\nstatus: scheduled\ndate: 2026-11-06\nsource: gmail:invite-9\n\
+         sources:\n  - pointer: drive:transcript-9\n    tier: \"3\"\n\
+         \x20   note: the generated transcript\n  - source: slack:C0EXAMPLE01/9\n    tier: \"2\"\n\
+         ---\nThe invite, the transcript and a message.\n",
+    )?;
+    let response = ctx(&root, &["--kind", "meeting"]);
+    remove_test_root(&root)?;
+    let response = response?;
+
+    assert_eq!(
+        response.pointer("/data/items/0/sources"),
+        Some(&serde_json::json!([
+            "gmail:invite-9",
+            "drive:transcript-9",
+            "slack:C0EXAMPLE01/9"
+        ])),
+        "{response}"
+    );
+    Ok(())
+}
+
+/// `--kind meeting` lists the meetings by date, oldest first and an undated one last, whatever
+/// their `revisit_by` or `due`: those order open items, not meetings.
+#[test]
+fn kind_meeting_lists_the_meetings_by_date() -> Result<()> {
+    let root = test_root("meeting-order")?;
+    write(&root, "ctx.toml", "version = 1\n")?;
+    for (path, front) in [
+        (
+            "meetings/a-late.md",
+            "date: 2026-11-20\nrevisit_by: 2000-01-01\n",
+        ),
+        ("meetings/b-undated.md", "revisit_by: 2000-01-02\n"),
+        (
+            "meetings/c-early.md",
+            "date: 2026-11-01\nrevisit_by: 2999-01-01\n",
+        ),
+        ("meetings/d-middle.md", "date: 2026-11-10\n"),
+    ] {
+        write(
+            &root,
+            path,
+            &format!("---\ntype: meeting\nstatus: scheduled\n{front}---\nA meeting.\n"),
+        )?;
+    }
+    let response = ctx(&root, &["--kind", "meeting"]);
+    remove_test_root(&root)?;
+
+    assert_eq!(
+        paths(&response?)?,
+        [
+            "meetings/c-early.md",
+            "meetings/d-middle.md",
+            "meetings/a-late.md",
+            "meetings/b-undated.md"
+        ]
+    );
     Ok(())
 }

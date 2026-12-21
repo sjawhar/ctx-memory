@@ -1,0 +1,44 @@
+{
+  "ok": true,
+  "data": {
+    "marker": {"window": "20261030T110000Z-0000"},
+    "windows": [
+      {
+        "window": "20261030T120000Z-0000",
+        "dir": "windows/20261030T120000Z-0000",
+        "window_end": "2026-10-30T12:00:00Z",
+        "status": "ok",
+        "new_messages": 3,
+        "listed_messages": 3,
+        "listed_pointers": ["echo:thread-a/1", "echo:thread-b/1", "echo:thread-a/2"]
+      }
+    ],
+    "delta": null,
+    "later_windows": 0,
+    "threads": [
+      {
+        "thread_key": "echo:thread-a",
+        "new_pointers": ["echo:thread-a/1", "echo:thread-a/2"],
+        "delivered": [
+          {"pointer": "echo:thread-a/1", "window": "20261030T120000Z-0000", "version": "v1"},
+          {"pointer": "echo:thread-a/2", "window": "20261030T120000Z-0000", "version": null}
+        ],
+        "windows": ["20261030T120000Z-0000"],
+        "records": ["decisions/example.md"],
+        "stored_messages": 4,
+        "streams": ["echo:stream"]
+      },
+      {
+        "thread_key": "echo:thread-b",
+        "new_pointers": ["echo:thread-b/1"],
+        "delivered": [
+          {"pointer": "echo:thread-b/1", "window": "20261030T120000Z-0000", "version": "v1"}
+        ],
+        "windows": ["20261030T120000Z-0000"],
+        "records": [],
+        "stored_messages": 1,
+        "streams": ["echo:stream"]
+      }
+    ]
+  }
+}

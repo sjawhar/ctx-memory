@@ -370,3 +370,150 @@ fn issue_and_comment_records_carry_author_type_state_and_assignees() -> Result<(
     assert_eq!(untyped.raw, json!({"author_type": null}));
     Ok(())
 }
+
+/// The rewound copy of `first_request`'s run after `first`: the cursor of `subject`'s stream is
+/// the one a rewind from `from` hands it ([`crate::rewind`]).
+fn rewound_request(
+    first_request: &TestRequest,
+    first: &SourceOutcome,
+    subject: &Repo,
+    from: &str,
+) -> Result<TestRequest> {
+    let mut next = next_request(first_request, first)?;
+    let stream = stream_id(subject);
+    let stored = next.cursors.get(&stream).cloned();
+    next.cursors.insert(
+        stream,
+        crate::source::rewind_cursor("github", stored.as_deref(), at(from)?),
+    );
+    Ok(next)
+}
+
+/// Deep's probe: the stream holds head `aaaaaaa1`, and a branch whose commit `ccccccc3` is
+/// dated before the rewind's time is then merged as `bbbbbbb2`. The rewound run reads the new
+/// head's history since the rewind's time and then the comparison from the head the stream
+/// held, so `ccccccc3` is stored; each commit both listings name is stored once. Control: the
+/// listing by time alone, `commits?sha=bbbbbbb2&since=…`, does not name it.
+#[test]
+fn a_rewound_stream_compares_from_the_head_it_held() -> Result<()> {
+    let base = api_base();
+    let subject = repo("example-org", "rewound");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![subject.clone()])]),
+        ..FakeGithub::default()
+    };
+    let old = commit("aaaaaaa1", "2026-10-25T09:00:00Z");
+    let (first_request, first) = a_branch_read_once(&fake, &subject, &old, vec![old.clone()])?;
+
+    let early = commit("ccccccc3", "2026-10-20T08:00:00Z");
+    let merge = commit("bbbbbbb2", "2026-10-27T00:05:00Z");
+    branch_at(&fake, &subject, &merge);
+    let from = "2026-10-24T00:00:00Z";
+    fake.page(&issues_url(&base, &subject, from), page(Vec::new()));
+    fake.page(
+        &commits_url(&base, &subject, "bbbbbbb2", from),
+        page(vec![merge.clone(), old]),
+    );
+    fake.page(
+        &compare_url(&base, &subject, "aaaaaaa1", "bbbbbbb2"),
+        page(vec![early, merge]),
+    );
+    let second = run(
+        &fake,
+        &rewound_request(&first_request, &first, &subject, from)?,
+        &config(vec![1], 600, 2000),
+    )?;
+
+    let stored: Vec<&str> = second
+        .records
+        .iter()
+        .map(|record| record.pointer.as_str())
+        .collect();
+    for pointer in [
+        "github:example-org/rewound@ccccccc3",
+        "github:example-org/rewound@bbbbbbb2",
+        "github:example-org/rewound@aaaaaaa1",
+    ] {
+        assert_eq!(
+            stored.iter().filter(|stored| **stored == pointer).count(),
+            1,
+            "{pointer} is stored once: {stored:?}"
+        );
+    }
+    assert_eq!(
+        cursor_of(&second, &stream_id(&subject))?,
+        Some(format!("feed={LATER_END},head=bbbbbbb2@{LATER_END}"))
+    );
+    Ok(())
+}
+
+/// A rewound run the budget stops after the history listing and before the comparison keeps
+/// the head the stream held as the comparison's base, so the next run compares from it and
+/// stores `ccccccc3`. The rewound cursor names that head and that it is rewound; a cursor that
+/// stream held no head for is handed the bare time.
+#[test]
+fn a_rewound_run_stopped_before_its_comparison_compares_from_the_held_head_next() -> Result<()> {
+    let base = api_base();
+    let subject = repo("example-org", "rewound-stopped");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![subject.clone()])]),
+        ..FakeGithub::default()
+    };
+    let old = commit("aaaaaaa1", "2026-10-25T09:00:00Z");
+    let (first_request, first) = a_branch_read_once(&fake, &subject, &old, vec![old.clone()])?;
+    let from = "2026-10-24T00:00:00Z";
+    let rewound = rewound_request(&first_request, &first, &subject, from)?;
+    assert_eq!(
+        rewound
+            .cursors
+            .get(&stream_id(&subject))
+            .map(String::as_str),
+        Some("feed=2026-10-24T00:00:00Z,head=aaaaaaa1,rewound@2026-10-24T00:00:00Z")
+    );
+    assert_eq!(
+        crate::source::rewind_cursor("github", Some(CURSOR), at(from)?),
+        from
+    );
+
+    let early = commit("ccccccc3", "2026-10-20T08:00:00Z");
+    let merge = commit("bbbbbbb2", "2026-10-27T00:05:00Z");
+    branch_at(&fake, &subject, &merge);
+    fake.page(&issues_url(&base, &subject, from), page(Vec::new()));
+    fake.page(&issues_url(&base, &subject, LATER_END), page(Vec::new()));
+    fake.page(
+        &commits_url(&base, &subject, "bbbbbbb2", from),
+        page(vec![merge.clone(), old]),
+    );
+    fake.page(
+        &compare_url(&base, &subject, "aaaaaaa1", "bbbbbbb2"),
+        page(vec![early, merge]),
+    );
+    // The feed, the head and the history: the comparison waits.
+    let second = run(&fake, &rewound, &config(vec![1], 3, 2000))?;
+    assert!(
+        !pointers(&second).contains("github:example-org/rewound-stopped@ccccccc3"),
+        "{:?}",
+        pointers(&second)
+    );
+    assert_eq!(
+        cursor_of(&second, &stream_id(&subject))?,
+        Some(format!(
+            "feed={LATER_END},head=aaaaaaa1,comparing=bbbbbbb2:0@{from}"
+        ))
+    );
+    let third = run(
+        &fake,
+        &next_request(&rewound, &second)?,
+        &config(vec![1], 600, 2000),
+    )?;
+    assert!(
+        pointers(&third).contains("github:example-org/rewound-stopped@ccccccc3"),
+        "{:?}",
+        pointers(&third)
+    );
+    assert_eq!(
+        cursor_of(&third, &stream_id(&subject))?,
+        Some(format!("feed={LATER_END},head=bbbbbbb2@{LATER_END}"))
+    );
+    Ok(())
+}

@@ -7,9 +7,12 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context as _, Result};
+use serde_json::json;
 
 use crate::filesystem::{assert_refused, make_runner_root, CycleRig};
-use crate::fixtures::{remove_scratch, scratch, script_function, write_executable};
+use crate::fixtures::{remove_scratch, runner_lib, scratch, script_function, write_executable};
+use crate::support::fake_gcs::FakeGcs;
+use crate::support::fake_http::FakeHttp;
 
 /// One run of each role at a time: the runner runs itself again under `ctx lease run`, a cycle
 /// under the `ingest` lease and a maintenance pass under `maintain-<pass>`, so a pass never waits
@@ -281,7 +284,8 @@ fn ctx_after_its_group_is_killed(label: &str, code: &str) -> Result<(bool, bool)
 /// `timeout` moves itself and the command it runs into a process group of their own unless it is
 /// given `--foreground`, and `ctx lease run` stops the runner by killing the runner's process
 /// group. So each `ctx` the runner runs under `timeout`, the wait for the server's read, each
-/// window's context read and each thread's context read, must stay in that group and die with it.
+/// window's context read and each call `job_ctx` bounds by the job's timeout (thread mode's
+/// `ctx extract` calls among them), must stay in that group and die with it.
 #[test]
 fn a_ctx_the_runner_runs_under_timeout_dies_with_the_runners_process_group() -> Result<()> {
     let probe = format!(
@@ -290,21 +294,21 @@ fn a_ctx_the_runner_runs_under_timeout_dies_with_the_runners_process_group() -> 
     );
     let context = format!(
         "set -eu\nCTX_DATA_DIR=\"$ROOT\"\nexecution=ctx-agent-test-1\nCONTEXT_BYTES=49152\n\
-         context_seconds_left=60\ncontext_subjects_left=30\n\
-         context_file=\"$ROOT/$execution.context.json\"\n{}\n\
+         CONTEXT_SECONDS=60\nCONTEXT_SUBJECTS=30\ncontext_seconds_left=520\n\
+         context_file=\"$ROOT/$execution.context.json\"\n{}\n{}\n\
          write_context '{{\"data\":{{\"windows\":[{{\"window\":\"w1\"}}]}}}}'\n",
+        script_function("bound_context")?,
         script_function("write_context")?
     );
-    let thread_context = format!(
-        "set -eu\nround_context_seconds_left=60\n{}\n\
-         printf '%s\\n' '{{\"threads\":[{{\"thread_key\":\"t1\"}}]}}' >\"$ROOT/assignment.json\"\n\
-         write_thread_context \"$ROOT/assignment.json\" \"$ROOT/context.json\"\n",
-        script_function("write_thread_context")?
+    let job_call = format!(
+        "set -eu\njob_started_at=$(date +%s)\nCTX_JOB_TIMEOUT_SECONDS=300\n{}\n\
+         job_ctx marker show --json\n",
+        script_function("job_ctx")?
     );
     for (label, code) in [
         ("timeout-server-read", probe),
         ("timeout-context-read", context),
-        ("timeout-thread-context-read", thread_context),
+        ("timeout-job-ctx", job_call),
     ] {
         let (before, after) = ctx_after_its_group_is_killed(label, &code)?;
         ensure!(before, "control: {label}: the ctx under timeout never ran");
@@ -314,4 +318,182 @@ fn a_ctx_the_runner_runs_under_timeout_dies_with_the_runners_process_group() -> 
         );
     }
     Ok(())
+}
+
+/// The job timeout, in seconds, [`the_runner_ends_a_ctx_call_that_would_outlast_its_job`] gives
+/// its runner.
+const SHORT_JOB: u64 = 40;
+
+/// A client sends a read again for up to 15 minutes while no server copy answers, as during a
+/// restart, which is longer than a job keeps for its work after a session. So the runner ends a
+/// `ctx` call it makes after a session before the job's timeout (`CTX_JOB_TIMEOUT_SECONDS`)
+/// passes, rather than the platform ending the job there: the runner prints its failure line and
+/// exits, and `ctx lease run`, which started it, gives the `ingest` lease up. Here every request
+/// to the server is answered `503`, and the job started now with a timeout of [`SHORT_JOB`]
+/// seconds; the runner checks the marker after its session.
+#[test]
+fn the_runner_ends_a_ctx_call_that_would_outlast_its_job() -> Result<()> {
+    let root = scratch("job-ends-ctx-call")?;
+    let outcome = (|| -> Result<_> {
+        let front = FakeHttp::start()?;
+        let unavailable = json!({ "error": "no copy is ready" }).to_string();
+        for route in ["/v1/command", "/v1/protocol"] {
+            front.json(route, 503, &unavailable)?;
+        }
+        let metadata = FakeHttp::start()?;
+        metadata.json(
+            "/computeMetadata/v1/instance/service-accounts/default/token",
+            200,
+            &json!({ "access_token": "ya29.lease", "expires_in": 3599 }).to_string(),
+        )?;
+        let storage = FakeGcs::start()?;
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin)?;
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ctx"), bin.join("ctx"))?;
+        let script = format!(
+            "set -eu\n. \"$RUNNER_LIB/ledger.sh\"\njob_started_at=$(date +%s)\n\
+             CTX_JOB_TIMEOUT_SECONDS={SHORT_JOB}\nmarker_before='{{\"data\":{{}}}}'\n\
+             check_session_marker 'after the session'\n"
+        );
+        let environment = [
+            ("CTX_SERVER", front.url("")),
+            ("GCE_METADATA_HOST", metadata.address().to_string()),
+            ("CTX_STORAGE_URL", storage.url()),
+        ];
+        let (status, stderr, took) = leased_runner(&root, &script, &environment)?;
+        let took_the_lease = storage
+            .writes()?
+            .first()
+            .and_then(|write| write.parameter("ifGenerationMatch"))
+            == Some("0");
+        Ok((
+            status,
+            stderr,
+            took,
+            front.hits("/v1/command")?,
+            took_the_lease,
+            storage.object("ingest")?,
+        ))
+    })();
+    remove_scratch(&root)?;
+    let (status, stderr, took, reads, took_the_lease, lease) = outcome?;
+
+    ensure!(
+        reads > 0,
+        "control: the marker read never reached the server: {stderr}"
+    );
+    ensure!(
+        took_the_lease,
+        "control: the runner ran without taking the ingest lease: {stderr}"
+    );
+    ensure!(
+        took < Duration::from_secs(SHORT_JOB),
+        "the runner ended {took:?} after the job started, past its {SHORT_JOB} s timeout: {stderr}"
+    );
+    ensure!(
+        stderr
+            .lines()
+            .any(|line| line == "run-cycle: ctx marker show failed after the session (exit 124)"),
+        "the runner printed no failure line for the marker read it ended: {stderr}"
+    );
+    ensure!(!status.success(), "the runner exited 0: {stderr}");
+    ensure!(
+        lease.is_none(),
+        "the ingest lease outlived the runner: {lease:?}"
+    );
+    Ok(())
+}
+
+/// Runs `script` under `ctx lease run ingest` in `root`, with `bin` beside it first on PATH, the
+/// runner's library in `RUNNER_LIB`, the `ctx-leases` bucket and `environment`: its exit status,
+/// its standard error and how long it ran. One still running [`SHORT_JOB`] + 5 seconds after it
+/// started is killed, with every process under it, and is an error.
+fn leased_runner(
+    root: &std::path::Path,
+    script: &str,
+    environment: &[(&str, String)],
+) -> Result<(std::process::ExitStatus, String, Duration)> {
+    let path = std::env::var("PATH").context("PATH is not set")?;
+    let stderr_file = root.join("stderr");
+    let started = Instant::now();
+    let mut runner = Command::new(env!("CARGO_BIN_EXE_ctx"))
+        .args(["lease", "run", "ingest", "--", "sh", "-c", script])
+        .current_dir(root)
+        .env("PATH", format!("{}:{path}", root.join("bin").display()))
+        .env("RUNNER_LIB", runner_lib())
+        .env("CTX_LEASE_BUCKET", "ctx-leases")
+        .env("CTX_TEST_RETRY_PAUSE_MS", "200")
+        .envs(
+            environment
+                .iter()
+                .map(|(name, value)| (*name, value.as_str())),
+        )
+        .env_remove("CTX_JOB_TIMEOUT_SECONDS")
+        .env_remove("CTX_SERVER_AUDIENCE")
+        .env_remove("CTX_IMPERSONATE_SA")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&stderr_file)?)
+        .spawn()?;
+    let deadline = started + Duration::from_secs(SHORT_JOB + 5);
+    let status = loop {
+        if let Some(status) = runner.try_wait()? {
+            break status;
+        }
+        if Instant::now() > deadline {
+            // `ctx lease run` starts its program in a process group of its own, so every process
+            // under it is found before any is killed, and each is killed by its pid.
+            for pid in descendants(runner.id()) {
+                Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .stderr(Stdio::null())
+                    .status()?;
+            }
+            runner.wait()?;
+            bail!(
+                "the runner was still in its ctx call {} s after the job started, past its \
+                 {SHORT_JOB} s timeout: {}",
+                SHORT_JOB + 5,
+                std::fs::read_to_string(&stderr_file)?
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    Ok((
+        status,
+        std::fs::read_to_string(&stderr_file)?,
+        started.elapsed(),
+    ))
+}
+
+/// `root` and every process descended from it, as `/proc` lists them now.
+fn descendants(root: u32) -> Vec<u32> {
+    let mut parents = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+                    .and_then(|parent| parent.parse::<u32>().ok())
+            });
+        if let Some(parent) = parent {
+            parents.push((pid, parent));
+        }
+    }
+    let mut found = vec![root];
+    let mut next = 0;
+    while let Some(&parent) = found.get(next) {
+        found.extend(
+            parents
+                .iter()
+                .filter(|(_, of)| *of == parent)
+                .map(|(pid, _)| *pid),
+        );
+        next += 1;
+    }
+    found
 }

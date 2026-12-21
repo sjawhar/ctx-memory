@@ -4,13 +4,15 @@
 
 use anyhow::Result;
 use chrono::{TimeZone, Utc};
+use ctx_memory::ledger::{Entry, Outcome};
 use ctx_memory::marker::{Marker, Page, PageMessage};
 use ctx_memory::protocol::{
-    sha256_hex, Captured, CommandRequest, Committed, DeleteRequest, Draft, Finding, MarkerRequest,
-    MarkerResponse, PageRequest, PageResponse, PutBatchRequest, PutRequest, RecordFile, Refused,
-    Stale, COMMAND_ROUTE, DELETE_ROUTE, GUARDED_SINCE, HEALTH_ROUTE, MARKER_ROUTE, PAGED_SINCE,
-    PAGE_ROUTE, PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, READY_ROUTE, STALE_RECORD, VERSION,
-    VERSION_HEADER,
+    sha256_hex, Captured, ChangeRequest, CommandRequest, Committed, DeleteFile, DeleteRequest,
+    Draft, Finding, MarkerRequest, MarkerResponse, PageRequest, PageResponse, PutBatchRequest,
+    PutRequest, RecordFile, Refused, Stale, StampedChange, ThreadStamp, CHANGED_SINCE,
+    CHANGE_ROUTE, COMMAND_ROUTE, DEADLINE_HEADER, DELETE_ROUTE, GUARDED_SINCE, HEALTH_ROUTE,
+    LEDGER_SINCE, MARKER_ROUTE, NAMED_SINCE, OPEN_KIND_SINCE, PAGED_SINCE, PAGE_ROUTE,
+    PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, READY_ROUTE, STALE_RECORD, VERSION, VERSION_HEADER,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -76,11 +78,124 @@ fn the_protocol_version_and_where_it_travels_are_pinned() {
 }
 
 /// Protocol 2 is the record put guard: a client sends `expect_sha256` only to a server of
-/// protocol 2 or later, since an older one would write the record without checking it.
+/// protocol 2 or later, since an older one would write the record without checking it. Protocol
+/// 3 adds one change, `/v1/records/change`, which a client sends only to a server of protocol 3
+/// or later, since an older one has no such route. Protocol 4 adds `ctx dossier --named` and
+/// `ctx open --kind meeting`, flags a server of protocol 3 refuses, so a client sends each only
+/// to a server of protocol 4 or later. Protocol 5 names each agent's and bot's `author_kind` in
+/// the answers, so an entry without it is neither, which a server of protocol 4 does not make
+/// true: the ingest runner, whose `ctx` speaks 5, starts no session against one. Protocol 6 adds
+/// the thread ledger: a change may carry the stamp of the thread that made it, and `thread
+/// --unit` reads a thread's unit. A client sends either only to a server of protocol 6 or later,
+/// since a server of protocol 5 would write the change and no entry, and refuse `--unit`.
 #[test]
-fn the_protocol_is_2_since_the_record_put_guard() {
-    assert_eq!(VERSION, 2);
+fn the_protocol_is_6_since_the_thread_ledger() {
+    assert_eq!(VERSION, 6);
     assert_eq!(GUARDED_SINCE, 2);
+    assert_eq!(CHANGED_SINCE, 3);
+    assert_eq!(NAMED_SINCE, 4);
+    assert_eq!(OPEN_KIND_SINCE, 4);
+    assert_eq!(LEDGER_SINCE, 6);
+    assert_eq!(CHANGE_ROUTE, "/v1/records/change");
+    assert_eq!(DEADLINE_HEADER, "X-Ctx-Deadline-Ms");
+}
+
+fn ledger_entry() -> Result<Entry> {
+    Ok(Entry {
+        version: 1,
+        thread_key: "slack:C1/1.2".to_owned(),
+        thread_version: "tv".to_owned(),
+        extractor_version: "xv".to_owned(),
+        covered_through: "20261028T000000Z-0001".to_owned(),
+        outcome: Outcome::Written,
+        commit: Some("c0ffee".to_owned()),
+        reason: None,
+        by: "ada@example.com (s)".to_owned(),
+        at: Utc
+            .with_ymd_and_hms(2026, 10, 28, 1, 2, 3)
+            .single()
+            .ok_or_else(|| anyhow::anyhow!("no such time"))?,
+    })
+}
+
+/// A change stamped with its thread carries the stamp under `thread`, its keys sorted, with
+/// `covered_through` and `reason` only when given; an unstamped change keeps the bytes protocol 3
+/// sent.
+#[test]
+fn a_stamped_change_request_keeps_its_bytes() -> Result<()> {
+    let old = r#"{"deletes":[],"puts":[],"session":"s","thread":{"extractor":"xv","key":"slack:C1/1.2","outcome":"released","reason":"passed by hand","version":"tv"}}"#;
+    same_bytes(
+        &ChangeRequest {
+            deletes: Vec::new(),
+            puts: Vec::new(),
+            session: Some("s".to_owned()),
+            thread: Some(ThreadStamp {
+                covered_through: None,
+                extractor: "xv".to_owned(),
+                key: "slack:C1/1.2".to_owned(),
+                outcome: Outcome::Released,
+                reason: Some("passed by hand".to_owned()),
+                version: "tv".to_owned(),
+            }),
+        },
+        old,
+    )?;
+    let bare: ChangeRequest = serde_json::from_str(r#"{"deletes":[],"puts":[]}"#)?;
+    assert!(bare.thread.is_none());
+    Ok(())
+}
+
+/// The answer to a stamped change names the entry the server wrote, in the order the ledger file
+/// keeps it, beside the commit and its changes when it committed.
+#[test]
+fn a_stamped_change_answer_keeps_its_bytes() -> Result<()> {
+    let old = r#"{"commit":"c0ffee","ledger":{"version":1,"thread_key":"slack:C1/1.2","thread_version":"tv","extractor_version":"xv","covered_through":"20261028T000000Z-0001","outcome":"written","commit":"c0ffee","reason":null,"by":"ada@example.com (s)","at":"2026-10-28T01:02:03Z"}}"#;
+    same_bytes(
+        &StampedChange {
+            commit: Some("c0ffee".to_owned()),
+            changes: Vec::new(),
+            ledger: ledger_entry()?,
+        },
+        old,
+    )?;
+    let unchanged: StampedChange = serde_json::from_str(
+        r#"{"ledger":{"version":1,"thread_key":"k","thread_version":"tv","extractor_version":"xv","covered_through":"20261028T000000Z-0001","outcome":"unchanged","commit":null,"reason":null,"by":"b","at":"2026-10-28T01:02:03Z"}}"#,
+    )?;
+    assert_eq!(unchanged.commit, None);
+    assert_eq!(unchanged.ledger.outcome, Outcome::Unchanged);
+    Ok(())
+}
+
+/// A change keeps its bytes: each delete with its hash and path, each put as a batch's record,
+/// and the session; one with no session reads as none.
+#[test]
+fn a_change_request_keeps_its_bytes() -> Result<()> {
+    let hash = sha256_hex(b"the record");
+    let old = json!({
+        "deletes": [{"expect_sha256": hash, "path": "decisions/gone.md"}],
+        "puts": [{"path": "projects/p.md", "content": "body", "expect_sha256": hash}],
+        "session": "session-7",
+    })
+    .to_string();
+    same_bytes(
+        &ChangeRequest {
+            deletes: vec![DeleteFile {
+                expect_sha256: hash.clone(),
+                path: "decisions/gone.md".to_owned(),
+            }],
+            puts: vec![RecordFile {
+                path: "projects/p.md".to_owned(),
+                content: "body".to_owned(),
+                expect_sha256: Some(hash.clone()),
+            }],
+            session: Some("session-7".to_owned()),
+            thread: None,
+        },
+        &old,
+    )?;
+    let bare: ChangeRequest = serde_json::from_str(r#"{"deletes":[],"puts":[]}"#)?;
+    assert_eq!(bare.session, None);
+    Ok(())
 }
 
 /// A put carries `expect_sha256` only when its writer names one, so an unguarded put keeps the

@@ -6,7 +6,7 @@
 # context file, both root's beside the transcript directories. It starts and judges sessions with
 # sessions.sh, reads the marker with ledger.sh, holds a context file under its bound with
 # context.sh and states the shell rule with run-cycle.sh's shell_rule. The settings and state it
-# reads beyond its own (runner_lib, execution, run_name, pass, nonce, SESSION_MINUTES,
+# reads beyond its own (runner_lib, execution, run_name, pass, nonce, SESSION_MINUTES, SESSION_STOP_MINUTES,
 # CTX_INGEST_WORKERS, CTX_DATA_DIR, AGENT_USER) are the entrypoint's, set before it calls these
 # functions, which a check of this file alone cannot see; so it leaves SC2154 out. Its sessions
 # are named after the run: run_name.c<K> for chunk K, run_name.c<K>r for that chunk's fresh
@@ -143,7 +143,7 @@ EOF
 
 # After a round of chunk sessions: reads the marker and its page again ($1 says when) and compares
 # each with marker_before, and sets pass_marker_moved when the pass must stop. No session moves
-# the marker or records a page (the policy admits neither command at the session's shell), but
+# the marker or records a page (a session has no shell and no tool that does either), but
 # the ingest runs beside a pass under its own lease, and its runner moves the marker past what its
 # sessions wrote. So a change is judged by its stamp, the server's `by`, `<caller> (<session>)`,
 # the newest stamp of the marker when the marker changed, and of the page when the page changed
@@ -158,7 +158,7 @@ pass_marker_moved=
 check_pass_marker() {
 	pass_marker_moved=
 	marker_status=0
-	marker_after="$(ctx marker show --json)" || marker_status=$?
+	marker_after="$(job_ctx marker show --json)" || marker_status=$?
 	if [ "$marker_status" -ne 0 ]; then
 		printf '%s\n' "$marker_after" >&2
 		echo "run-cycle: ctx marker show failed $1 of the $pass pass (exit $marker_status)" >&2
@@ -266,7 +266,7 @@ $(pass_complete_line "$1")"
 run_pass() {
 	read_marker_before
 	pass_open_status=0
-	pass_open="$(ctx open --json --threads)" || pass_open_status=$?
+	pass_open="$(job_ctx open --json --threads)" || pass_open_status=$?
 	if [ "$pass_open_status" -ne 0 ]; then
 		printf '%s\n' "$pass_open" >&2
 		echo "run-cycle: ctx open failed before the $pass pass (exit $pass_open_status)" >&2
@@ -318,7 +318,7 @@ run_pass() {
 			fi
 			[ -z "${run_terminated-}" ] || break
 			maintenance_prompt "$pass" "$nonce" "$job_records" "$chunk_context"
-			start_session "$CTX_DATA_DIR/agent-sessions/$run_name.c$pass_job" "$SESSION_MINUTES" "$prompt" || return 1
+			start_session "$CTX_DATA_DIR/agent-sessions/$run_name.c$pass_job" "$SESSION_MINUTES" "$prompt" "$SESSION_STOP_MINUTES" || return 1
 			pass_started="$pass_started$pass_job
 "
 		done

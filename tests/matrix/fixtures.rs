@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{anyhow, Context as _, Result};
 use chrono::{DateTime, Duration, Utc};
+use ctx_memory::lag::Lags;
 use ctx_memory::pointer::Schemes;
 use ctx_memory::record::Record;
 use ctx_memory::source::{
@@ -186,6 +187,7 @@ pub(super) fn ends(
                 status,
                 cursor,
                 error,
+                ..
             } => Some((stream.clone(), (*status, cursor.clone(), error.clone()))),
             _ => None,
         })
@@ -203,6 +205,66 @@ pub(super) fn cursors(messages: &[Message]) -> BTreeMap<String, String> {
                 .map(|cursor| (stream, cursor))
         })
         .collect()
+}
+
+/// Whether each stream that ended well says it stopped before it read to the window end.
+pub(super) fn stopped(messages: &[Message]) -> BTreeMap<String, bool> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::StreamEnd {
+                stream,
+                status: StreamStatus::Ok,
+                stopped,
+                ..
+            } => Some((stream.clone(), *stopped)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The lag `ctx fetch` prints for this run's source, in seconds, when each room the run
+/// reported last read to its end in the window that ended at `last_end`; the run's window ended
+/// at `window_end`. The messages pass through the protocol's [`Session`], as a fetch's do.
+pub(super) fn lag_after(
+    messages: &[Message],
+    window_end: &str,
+    last_end: &str,
+) -> Result<Option<i64>> {
+    let request = Request::Fetch(FetchRequest {
+        protocol: 1,
+        source: SourceRef {
+            id: "matrix".to_owned(),
+            kind: "matrix".to_owned(),
+            scheme: "matrix".to_owned(),
+        },
+        config: json!({}),
+        window_end: at(window_end)?,
+        backfill_hours: 24,
+        cursors: BTreeMap::new(),
+        discovered: Vec::new(),
+        state_dir: std::env::temp_dir(),
+        exclude: Vec::new(),
+    });
+    let schemes = Schemes::new(["matrix".to_owned()]);
+    let mut session = Session::new(&request, &schemes);
+    for message in messages {
+        session.accept(message.clone())?;
+    }
+    let outcome = session.finish(Ok(()));
+    let last = at(last_end)?;
+    let mut lags = Lags::default();
+    lags.sources.insert(
+        "matrix".to_owned(),
+        outcome
+            .streams
+            .keys()
+            .map(|room| (room.clone(), last))
+            .collect(),
+    );
+    Ok(lags
+        .note("matrix", &outcome.streams, at(window_end)?)
+        .map(|lag| lag.seconds))
 }
 
 pub(super) fn records(messages: &[Message]) -> Vec<&Record> {
@@ -228,6 +290,19 @@ pub(super) fn warnings(messages: &[Message]) -> Vec<String> {
         .iter()
         .filter_map(|message| match message {
             Message::Warning { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each warning's own words, with the detail beside them, which only the job log carries.
+pub(super) fn warnings_with_detail(messages: &[Message]) -> Vec<(String, Option<String>)> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Warning {
+                message, detail, ..
+            } => Some((message.clone(), detail.clone())),
             _ => None,
         })
         .collect()

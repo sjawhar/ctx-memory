@@ -4,13 +4,13 @@
 //! The tree is loaded once and kept behind a lock, so a query costs a search rather than a
 //! tree load, and a write cannot race another write.
 
+mod audit;
 pub mod command;
 pub mod context;
 pub mod identity;
 pub mod request_log;
 pub mod write;
 
-use std::collections::HashSet;
 use std::future::IntoFuture as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -37,7 +37,7 @@ use crate::lease::{self, Lease};
 use crate::output::{Outcome, Sink};
 use crate::protocol;
 use crate::redact::one_line;
-use crate::store::Store;
+use crate::store::{Keep, Store};
 use crate::windows;
 
 pub use identity::{Caller, Via};
@@ -108,25 +108,107 @@ pub struct ServeArgs {
     #[arg(long, value_name = "SECONDS", default_value_t = 90)]
     pub index_wait: u64,
 
-    /// Seconds from when the listeners open during which a write that finds the lease held by
-    /// another copy is a rollout's handover: answered `503` with `Retry-After` and logged
-    /// `write deferred:`, not `write failed:`, while this copy has never held the lease.
+    /// Seconds from when this copy's record index build ends — when `/v1/ready` starts to answer
+    /// `200` — during which a write that finds the lease held by another copy is a rollout's
+    /// handover: answered `503` with `Retry-After` and logged `write deferred:`, not
+    /// `write failed:`, while this copy has never held the lease.
     #[arg(long, value_name = "SECONDS", default_value_t = 300)]
     pub handover: u64,
+
+    /// The UTC hour, 0 to 23, at which this copy checks every quote of every record once a day,
+    /// in batches of 200 records that each hold the tree for themselves alone, and prints
+    /// `cite audit: <n> quotes, <b> broken`, with a `cite audit: broken <path>: <pointer>` line
+    /// before it for each quote that does not hold and each claim nothing could check, counted in
+    /// `<b>` too. A record it cannot check at all gets one `cite audit: failed <path>: <why>` line
+    /// before the summary, the audit goes on to the next record, and the summary then reads
+    /// `cite audit: <n> quotes, <b> broken, <f> failed`, `<f>` counting those records. Unset, no
+    /// audit runs. A remote `cite verify` must name its records, so this is the one whole-tree
+    /// check of quotes a server makes.
+    #[arg(long, value_name = "HOUR", value_parser = clap::value_parser!(u8).range(0..=23))]
+    pub cite_audit_hour: Option<u8>,
 }
 
 // A full commit hash fixes the tree and ctx.toml for a clean clone. Tree::load also reads
 // ignore rules outside the commit, such as parent .gitignore files, the global gitignore and
 // .git/info/exclude; changing those between writes can make the cached set differ from a load.
-type OrphanCache = Mutex<Option<(String, Arc<HashSet<String>>)>>;
+type FindingsCache = Mutex<Option<(String, Arc<write::validation::Structure>)>>;
 
-/// Everything the request handlers share: one loaded tree behind one lock, the orphan set cached
-/// by commit, the write lease this copy holds, the last health check, which a probe answers from
-/// while the tree is busy, how the follow loop is doing, whether the disk holds what a failed
-/// rollback left, and the server's own directories, which no answer names.
+/// When the client of one request stops waiting for its answer: the moment the request reached
+/// this server, on this server's own clock, plus the milliseconds the client names in
+/// [`protocol::DEADLINE_HEADER`].
+#[derive(Clone, Copy, Debug)]
+pub struct Deadline(std::time::Instant);
+
+impl Deadline {
+    /// The deadline `headers` name, counted from `arrived`, when the request reached the server;
+    /// `None` when they name none.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the request names no one deadline, which the caller is answered with.
+    pub fn of(
+        headers: &HeaderMap,
+        arrived: std::time::Instant,
+    ) -> std::result::Result<Option<Self>, String> {
+        let header = protocol::DEADLINE_HEADER;
+        let mut named = headers.get_all(header).iter();
+        let Some(value) = named.next() else {
+            return Ok(None);
+        };
+        if named.next().is_some() {
+            return Err(format!("the request names more than one {header} header"));
+        }
+        let milliseconds: u64 = value
+            .to_str()
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .ok_or_else(|| format!("{header} is not milliseconds, a whole number"))?;
+        Ok(Self::after(arrived, Duration::from_millis(milliseconds)))
+    }
+
+    /// The deadline `wait` after `arrived`; `None` when the clock cannot hold it.
+    #[must_use]
+    pub fn after(arrived: std::time::Instant, wait: Duration) -> Option<Self> {
+        arrived.checked_add(wait).map(Self)
+    }
+
+    /// Whether the deadline has passed.
+    #[must_use]
+    pub fn passed(self) -> bool {
+        std::time::Instant::now() >= self.0
+    }
+}
+
+/// The answer to a request whose deadline passed before the server started it: `504`, nothing
+/// done, and one line on standard error, `request dropped: <route> 504 <why>`. It is not
+/// `write failed:`, which an alert matches: the server is not at fault, its caller gave up.
+pub fn dropped(shared: &Shared, route: &str) -> Response {
+    gave_up(shared, route, protocol::DEADLINE_PASSED)
+}
+
+/// The answer to a command the server stopped part-way because its deadline passed while it
+/// ran: `504`, and the line [`dropped`] prints, with its own `<why>`.
+pub fn abandoned(shared: &Shared, route: &str) -> Response {
+    gave_up(shared, route, protocol::DEADLINE_PASSED_RUNNING)
+}
+
+/// `504` with `why`, and the line `request dropped: <route> 504 <why>` on standard error.
+fn gave_up(shared: &Shared, route: &str, why: &str) -> Response {
+    eprintln!(
+        "{}",
+        one_line(&format!("request dropped: {route} 504 {why}"))
+    );
+    command::error_response(shared, StatusCode::GATEWAY_TIMEOUT, why)
+}
+
+/// Everything the request handlers share: one loaded tree behind one lock, the structural
+/// findings of the tree a write starts from, cached by commit, the write lease this copy holds,
+/// the last health check, which a probe answers from while the tree is busy, how the follow loop
+/// is doing, whether the disk holds what a failed rollback left, and the server's own
+/// directories, which no answer names.
 pub struct Shared {
     context: Mutex<Context>,
-    orphan_cache: OrphanCache,
+    findings_cache: FindingsCache,
     lease: Mutex<WriteLease>,
     health: Mutex<command::Health>,
     following: Mutex<Following>,
@@ -141,8 +223,8 @@ pub struct Shared {
     /// waited for that build would make every later request wait behind it, which is the
     /// whole of what this copy must not do.
     index: tokio::sync::watch::Sender<bool>,
-    /// When this copy's handover ends: when its listeners open, plus `--handover` seconds.
-    /// Unset until then, and then nothing is a handover.
+    /// When this copy's handover ends: when the index build it started as it came up is over,
+    /// plus `--handover` seconds. Unset until then, and then nothing is a handover.
     handover: OnceLock<Instant>,
     places: Places,
 }
@@ -270,7 +352,7 @@ impl Shared {
         let places = Places::of(&context);
         Ok(Self {
             context: Mutex::new(context),
-            orphan_cache: Mutex::new(None),
+            findings_cache: Mutex::new(None),
             lease: Mutex::new(WriteLease {
                 held: None,
                 taken: false,
@@ -285,9 +367,9 @@ impl Shared {
         })
     }
 
-    /// Starts this copy's handover, which a copy does as its listeners bind: for `window`, a
-    /// write that finds the lease held by another copy is the copy this one replaces still
-    /// holding it, not two writers.
+    /// Starts this copy's handover, which a copy does as the index build it started as it came
+    /// up ends: for `window`, a write that finds the lease held by another copy is the copy this
+    /// one replaces still holding it, not two writers.
     fn open_handover(&self, window: Duration) {
         // A window too long for the clock to hold is no window anyone means: no handover.
         if let Some(ends) = Instant::now().checked_add(window) {
@@ -527,7 +609,7 @@ fn recover(context: &mut Context, shared: &Shared) -> Result<()> {
     } else if !clean_after_taint(shared, repo.as_ref())? {
         return Ok(());
     }
-    *context = Context::open(&root)?;
+    context.reload()?;
     Ok(())
 }
 
@@ -556,7 +638,12 @@ fn clean_after_taint(shared: &Shared, repo: Option<&Repo>) -> Result<bool> {
 /// # Errors
 ///
 /// Returns an error when a listener cannot be bound or an HTTP server stops with one.
-pub fn serve(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Result<Outcome> {
+pub fn serve(
+    context: Context,
+    arguments: &ServeArgs,
+    sink: &mut Sink<'_>,
+    held: Option<std::fs::File>,
+) -> Result<Outcome> {
     std::panic::set_hook(Box::new(|info| {
         let location = info.location().map(ToString::to_string);
         eprintln!("{}", panic_line(info.payload_as_str(), location.as_deref()));
@@ -565,7 +652,7 @@ pub fn serve(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Re
         .enable_all()
         .build()
         .context("starting the server runtime")?;
-    runtime.block_on(run(context, arguments, sink))?;
+    runtime.block_on(run(context, arguments, sink, held))?;
     Ok(Outcome::Pass)
 }
 
@@ -580,7 +667,12 @@ fn panic_line(payload: Option<&str>, location: Option<&str>) -> String {
     one_line(&line)
 }
 
-async fn run(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Result<()> {
+async fn run(
+    context: Context,
+    arguments: &ServeArgs,
+    sink: &mut Sink<'_>,
+    held: Option<std::fs::File>,
+) -> Result<()> {
     if arguments.listen.is_none()
         && arguments.tailnet_listen.is_none()
         && arguments.local_listen.is_none()
@@ -606,6 +698,22 @@ async fn run(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Re
              and the write lease is what keeps one of them the only writer"
         );
     }
+    // Two copies on one clone would reset it under each other's writes, so `ctx` took the
+    // clone for this copy before it touched anything (`git::try_hold_clone`). Holding the file
+    // open here holds that lock for as long as this copy runs. On Cloud Run each copy has a
+    // filesystem of its own, so this is for a clone that persists.
+    //
+    // A copy that found its tree through the working directory or the user configuration,
+    // rather than `--memory`, reaches here with none: nothing had a root to take then. It
+    // takes the clone now, before the reset below. Taking it a second time in this process
+    // would refuse this very copy, so it is taken only when none was passed in.
+    let _serving = match held {
+        Some(held) => Some(held),
+        None => match Repo::open_optional(&context.tree.root)? {
+            Some(repo) => Some(repo.hold_as_the_owner("serve")?),
+            None => None,
+        },
+    };
     // A copy that stopped mid-write leaves files behind; the remote is the record.
     let credentials = context.config.credentials.clone();
     let context = reset_clone(context, &credentials)?;
@@ -626,12 +734,9 @@ async fn run(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Re
     // which took the first caller after a restart 12.8 s while the next took 29 ms. Those
     // deltas are read here too, beside the index build and under the same bound, so the
     // first caller finds them read ([`warm_open`]).
-    warm_index(Arc::clone(&shared));
+    warm_index(Arc::clone(&shared), Duration::from_secs(arguments.handover));
     let open = warm_open(Arc::clone(&shared));
     wait_for_warm_up(&shared, open, arguments.index_wait).await;
-    // A rollout moves traffic to this copy before it stops the copy this one replaces, which
-    // holds the write lease until it stops, so this copy's handover starts as it can be reached.
-    shared.open_handover(Duration::from_secs(arguments.handover));
     let mut servers = Vec::new();
     // A container runtime stops this copy with SIGTERM before the copy that replaces it
     // writes. Every listener stops on that signal, and the lease is given up afterwards.
@@ -677,6 +782,9 @@ async fn run(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Re
         servers.push(serve_door(sink, "local-listen", address, identity, &shared, &stop).await?);
     }
     let following = follow(Arc::clone(&shared), arguments.pull_interval);
+    let audit = arguments
+        .cite_audit_hour
+        .map(|hour| audit::schedule(Arc::clone(&shared), hour));
     let signalled = tokio::spawn(async move {
         match terminated().await {
             Ok(()) => drop(stop.send(true)),
@@ -692,6 +800,9 @@ async fn run(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Re
     }
     signalled.abort();
     following.abort();
+    if let Some(audit) = audit {
+        audit.abort();
+    }
     // Every connection is closed, so the lease this copy holds is given up here: the copy that
     // replaces it writes at once instead of waiting out the takeover window. A write whose
     // caller hung up may still be running, and the release waits for it. The release talks to
@@ -795,9 +906,14 @@ async fn terminated() -> Result<()> {
 /// not have.
 ///
 /// A copy can stop mid-write and leave uncommitted files, a rebase git stopped part-way
-/// through, or a commit the remote does not have. In a clone made from `CTX_MEMORY_REMOTE`, as
-/// a container's is, none of that is anybody's work: the remote is the record, and a commit
-/// left behind is one whose caller was told the write failed. So all of it goes.
+/// through, a commit the remote does not have, or the lock file of a git it was killed in. In a
+/// clone made from `CTX_MEMORY_REMOTE`, as a container's is, none of that is anybody's work:
+/// the remote is the record, and a commit left behind is one whose caller was told the write
+/// failed. So all of it goes, the lock files first, since a lock left there would fail the
+/// reset that puts the clone back. A lock a git still holds is kept: this copy is the only
+/// `ctx serve` in the clone ([`Repo::hold_as_the_server`]) and nothing else of `ctx`'s is
+/// running, but a person's own git may be, and a killed copy's git outlives it, so only a lock
+/// old enough to be nobody's goes ([`Repo::remove_stale_locks`]).
 ///
 /// In a tree somebody keeps and works in, the same things are theirs. Resetting it once cost
 /// a person every uncommitted change in their checkout, and a commit they had not pushed would
@@ -822,12 +938,18 @@ fn reset_clone(context: Context, credentials: &crate::credentials::Config) -> Re
         }
         return Ok(context);
     }
+    for lock in repo.remove_stale_locks()? {
+        eprintln!(
+            "ctx serve: removed {}, a lock file a stopped git left in the clone",
+            lock.display()
+        );
+    }
     if repo.wedged()?.is_none() && repo.uncommitted()?.is_empty() {
         return Ok(context);
     }
     repo.with_credential(credentials, Access::Read)?
         .discard_strays()?;
-    Context::open(&root)
+    context.reopen()
 }
 
 /// What the follow loop prints, at most once every [`HEARTBEAT_EVERY`], while its passes
@@ -877,29 +999,60 @@ fn follow(shared: Arc<Shared>, interval: u64) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// Builds this copy's record index, and catches it up to the windows on the share.
+/// Builds this copy's record index, catches it up to the windows on the share, and then builds
+/// the search index of the tree it serves.
 ///
-/// The index is in the state directory, which a container's image does not carry, so it is
-/// replayed from every window on the share at every start. That replay is started here, as
+/// The record index is in the state directory, which a container's image does not carry, so it
+/// is replayed from every window on the share at every start. That replay is started here, as
 /// the server starts, rather than left to the first caller that needs an index or to the
-/// first follow pass, and it holds the tree for no part of itself. A request still waits for
-/// it — the index it would read is the one being built — but it waits in
-/// [`Shared::index_ready`], before it takes the tree, so the wait is the build's own and no
-/// request waits for the tree a request before it is holding only to wait for the build.
+/// first follow pass, and it holds the tree for no part of itself. The search index lives in the
+/// loaded tree, so its build holds the tree. A request still waits for both — the indexes it
+/// would read are the ones being built — but it waits in [`Shared::index_ready`], before it
+/// takes the tree, so the wait is the build's own and no request waits for the tree a request
+/// before it is holding only to wait for the build.
 ///
 /// [`Shared::index_ready`] says when the build is over, however it went: a failure is one
 /// line on standard error, and the next follow pass tries again. A tree that keeps no index —
 /// one whose `ctx.toml` names no `id` — is such a failure, and the copy serves what needs
-/// none.
+/// none. A search index that failed to build is built by the first search, as before.
 ///
-/// Which directories it reads is taken under the tree lock, as a follow pass takes them, and
-/// the lock is given back before the build itself.
-fn warm_index(shared: Arc<Shared>) {
+/// The copy's handover, `handover` long, starts as the build ends, before any request waiting
+/// for the build goes on: no write reaches the tree sooner, whether a startup probe on
+/// `/v1/ready` held traffic until now or a request waited out the rest of the build
+/// ([`Shared::open_handover`]).
+///
+/// Which directories it reads, and what of the share the index holds whole (the tree's rule and
+/// citations, [`Keep::read_now`]), are taken under the tree lock, as a follow pass takes them,
+/// and the lock is given back before the record index's build.
+fn warm_index(shared: Arc<Shared>, handover: Duration) {
     tokio::spawn(async move {
         let building = Arc::clone(&shared);
         let indexed = tokio::task::spawn_blocking(move || {
-            let (data, state) = dirs_of(&*building.tree()?)?;
-            index_windows(&data, &state)
+            // The guard goes before the replay: the record index's build holds no tree.
+            let windows = building
+                .tree()
+                .and_then(|context| Ok((dirs_of(&context)?, Keep::read_now(&context)?)))
+                .and_then(|((data, state), keep)| index_windows(&data, &state, &keep));
+            // The digests of the records' citations are written here too, so the first command
+            // after a start does not read every record's citations while it holds the tree.
+            // The context keeps that it found them held, so that command reads nothing more.
+            let citations = windows.and_then(|()| {
+                building.tree().and_then(|context| {
+                    let (data, state) = dirs_of(&context)?;
+                    Store::load(&data, &state, &Keep::of(&context)?)
+                        .map(drop)
+                        .context("noting the tree's citations")
+                })
+            });
+            // The search index is built here too, so the first search after a start does not
+            // build it while it holds the tree. Later reloads carry it (`Context::replace`).
+            let search = building.tree().and_then(|context| {
+                context
+                    .index()
+                    .map(drop)
+                    .context("building the search index")
+            });
+            citations.and(search)
         })
         .await;
         match indexed {
@@ -910,6 +1063,7 @@ fn warm_index(shared: Arc<Shared>) {
             ),
             Err(error) => eprintln!("building the record index: the build stopped: {error}"),
         }
+        shared.open_handover(handover);
         shared.index_done();
     });
 }
@@ -984,7 +1138,14 @@ fn warm_open(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
 /// every read waited that out.
 ///
 /// Which directories it indexes is read under that same lock, after the pull: a pull can
-/// bring a `ctx.toml` that names other ones, and the pass must index what a read now reads.
+/// bring a `ctx.toml` that names other ones, and the pass must index what a read now reads. So
+/// is what it keeps whole. A pass that finds no usable index, as after a failed start build or
+/// the restore step after a hand edit of the share, rebuilds it holding whole what the tree
+/// cites, as the start does ([`Keep::read_now`]). Any other pass only reads new windows in,
+/// under the eligibility rule with no citation read ([`Keep::without_citations`]): the windows
+/// a fetch wrote since the last pass hold no message the rule drops, the fetch having left
+/// those out, and a read that names a message noted without its body reads it from its window.
+/// [`Keep::for_load`] makes that choice, as a `ctx resolve` or a `ctx cite verify --live` does.
 ///
 /// A failed pull is not the end of the pass: the windows the fetch job wrote are on the
 /// share, not in the clone, so they are still indexed while the remote is unreachable.
@@ -997,22 +1158,20 @@ fn follow_once(shared: &Shared) -> Result<()> {
         let mut tree = shared.tree()?;
         let root = tree.tree.root.clone();
         let pulled = match Repo::open_optional(&root) {
-            Ok(Some(repo)) => follow_main(repo, &mut tree, &root, shared),
+            Ok(Some(repo)) => follow_main(repo, &mut tree, shared),
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
-        (pulled, dirs_of(&tree))
+        let dirs = dirs_of(&tree).and_then(|dirs| Ok((dirs, Keep::for_load(&tree)?)));
+        (pulled, dirs)
     };
-    let indexed = dirs.and_then(|(data, state)| index_windows(&data, &state));
+    let indexed = dirs.and_then(|((data, state), keep)| index_windows(&data, &state, &keep));
     pulled.and(indexed)
 }
 
 /// Where the tree as it is loaded now keeps the share's windows and this copy's index.
 fn dirs_of(tree: &Context) -> Result<(DataDir, StateDir)> {
-    Ok((
-        DataDir::new(tree.data()?.root().to_path_buf()),
-        StateDir::new(tree.state()?.root().to_path_buf()),
-    ))
+    Ok((tree.data()?.clone(), tree.state()?.clone()))
 }
 
 /// Brings the clone up to the remote: puts a clone `ctx` made back the way the remote has it
@@ -1025,7 +1184,7 @@ fn dirs_of(tree: &Context) -> Result<(DataDir, StateDir)> {
 /// which was never published and may have been refused. In a tree somebody keeps nothing of
 /// theirs is thrown away, so after a failed rollback the tree is not read back from disk,
 /// whatever the pull moved, until it holds nothing the remote lacks ([`clean_after_taint`]).
-fn follow_main(repo: Repo, tree: &mut Context, root: &Path, shared: &Shared) -> Result<()> {
+fn follow_main(repo: Repo, tree: &mut Context, shared: &Shared) -> Result<()> {
     let repo = repo.with_credential(&tree.config.credentials, Access::Read)?;
     let before = repo.head().ok();
     let discarded = repo.discard_strays()?;
@@ -1039,17 +1198,18 @@ fn follow_main(repo: Repo, tree: &mut Context, root: &Path, shared: &Shared) -> 
         return pulled;
     }
     if tainted || discarded || repo.head().ok() != before {
-        *tree = Context::open(root)?;
+        tree.reload()?;
     }
     pulled
 }
 
-/// Reads into this copy's index every completed window it has not read yet, oldest first.
+/// Reads into this copy's index every completed window it has not read yet, oldest first,
+/// holding whole what `keep` keeps.
 ///
 /// [`Store::load`] records each window it reads, so later passes read only missing windows,
 /// including backfills whose identifiers precede windows the index already holds.
-fn index_windows(data: &DataDir, state: &StateDir) -> Result<()> {
-    Store::load(data, state)
+fn index_windows(data: &DataDir, state: &StateDir, keep: &Keep<'_>) -> Result<()> {
+    Store::load(data, state, keep)
         .map(drop)
         .context("bringing this copy's record index up to the share")
 }
@@ -1077,6 +1237,7 @@ fn router(shared: Arc<Shared>, identity: Identity) -> Router {
         .route(protocol::PUT_ROUTE, post(write::put))
         .route(protocol::PUT_BATCH_ROUTE, post(write::put_batch))
         .route(protocol::DELETE_ROUTE, post(write::delete))
+        .route(protocol::CHANGE_ROUTE, post(write::change))
         .route(protocol::MARKER_ROUTE, post(write::marker_advance))
         .route(protocol::PAGE_ROUTE, post(write::marker_page))
         .route(protocol::CONTEXT_ROUTE, get(context::window_context))
@@ -1526,13 +1687,12 @@ mod tests {
         let passed = pass.join();
         // Read as the pass left it: `Store::load` reads the share itself, so it would find the
         // window whether the pass had indexed it or not.
-        let found =
-            Store::open(&index.store(), &share.sources(), &index.resolved()).and_then(|store| {
-                store.get(&Pointer {
-                    scheme: "echo".to_owned(),
-                    locator: "C0EXAMPLE01/record".to_owned(),
-                })
-            });
+        let found = Store::open(&index.store(), &share, &index.resolved()).and_then(|store| {
+            store.get(&Pointer {
+                scheme: "echo".to_owned(),
+                locator: "C0EXAMPLE01/record".to_owned(),
+            })
+        });
         std::fs::remove_dir_all(&root)?;
 
         if let Some(stall) = stalled {
@@ -1585,7 +1745,7 @@ mod tests {
             std::fs::remove_dir_all(&state)?;
         }
         let as_left = |stream: &str| -> Result<Option<String>> {
-            let store = Store::open(&index.store(), &share.sources(), &index.resolved())?;
+            let store = Store::open(&index.store(), &share, &index.resolved())?;
             Ok(store
                 .get(&Pointer {
                     scheme: "echo".to_owned(),
@@ -1638,6 +1798,454 @@ mod tests {
         assert!(
             waited.is_ok(),
             "a build that finished with nobody listening left every later request waiting"
+        );
+        Ok(())
+    }
+
+    /// The start build holds whole, as the replay meets it, each message the tree cites, and
+    /// notes none of them: a cited message noted there would be read back from its window at the
+    /// end of the start, where the replay already had it in hand. Control: the uncited bot
+    /// comment of the same window is noted.
+    #[tokio::test]
+    async fn the_start_build_never_notes_a_cited_message() -> Result<()> {
+        const CITED: &str = "github:example-org/tasks#7/comment/13";
+        const UNCITED: &str = "github:example-org/tasks#7/comment/14";
+        let id = format!("ctx-start-cites-{}", std::process::id());
+        let root = std::env::temp_dir().join(&id);
+        let data = root.join("data");
+        let window = data.join("windows/20260102T000000Z-0000");
+        std::fs::create_dir_all(&window)?;
+        std::fs::create_dir_all(root.join("decisions"))?;
+        std::fs::write(
+            root.join("ctx.toml"),
+            format!(
+                "version = 1\nid = \"{id}\"\ndata_dir = \"{}\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n",
+                data.display()
+            ),
+        )?;
+        std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
+        std::fs::write(
+            root.join("decisions/cites.md"),
+            format!("---\ntype: decision\nstatus: open\n---\nThe bot said so in {CITED}.\n"),
+        )?;
+        std::fs::write(
+            window.join("manifest.json"),
+            "{\"version\":1,\"window\":\"20260102T000000Z-0000\",\"generated_at\":\"2026-01-02T00:00:00Z\",\"window_end\":\"2026-01-02T00:00:00Z\",\"sources\":{},\"warnings\":[],\"exit_status\":\"ok\"}\n",
+        )?;
+        let comment = |pointer: &str| {
+            format!(
+                "{{\"source\":\"github\",\"record\":{{\"pointer\":\"{pointer}\",\"stream\":\"github:example-org/tasks\",\"ts\":\"2026-01-01T23:00:00Z\",\"label\":\"comment\",\"author\":\"ci[bot]\",\"text\":\"lint passed\"}}}}\n"
+            )
+        };
+        std::fs::write(
+            window.join("records.jsonl"),
+            [comment(CITED), comment(UNCITED)].concat(),
+        )?;
+        std::fs::write(window.join("rendered.md"), "# window\n")?;
+        let shared = Arc::new(Shared::new(Context::open_isolated(
+            &root,
+            &root.join("state"),
+        )?)?);
+        super::warm_index(Arc::clone(&shared), std::time::Duration::ZERO);
+        let built =
+            tokio::time::timeout(std::time::Duration::from_secs(120), shared.index_ready()).await;
+        let noted = crate::store::note_probe::noted_under(&root.join("state"));
+        drop(shared);
+        std::fs::remove_dir_all(&root)?;
+
+        assert!(built.is_ok(), "the start build did not end");
+        assert!(
+            noted.contains(UNCITED),
+            "control: the start build notes the uncited comment: {noted:?}"
+        );
+        assert!(
+            !noted.contains(CITED),
+            "the start build noted the cited comment: {noted:?}"
+        );
+        Ok(())
+    }
+
+    /// Serves `shared` at the local door on a loopback port, on a runtime of its own, which the
+    /// caller keeps for as long as it sends requests.
+    pub(super) fn serving(
+        shared: Arc<Shared>,
+    ) -> Result<(std::net::SocketAddr, tokio::runtime::Runtime)> {
+        let caller = super::identity::local("Ada <ada@example.com>")?;
+        serve(super::router(
+            shared,
+            super::Identity::Local(Arc::new(caller)),
+        ))
+    }
+
+    /// [`serving`], counting each request as it reaches the server's real [`super::router`], in a
+    /// layer outside the request log: a test waits on the count to know its requests have arrived.
+    fn serving_counted(
+        shared: Arc<Shared>,
+    ) -> Result<(
+        std::net::SocketAddr,
+        tokio::runtime::Runtime,
+        Arc<std::sync::atomic::AtomicUsize>,
+    )> {
+        let caller = super::identity::local("Ada <ada@example.com>")?;
+        let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let router = super::router(shared, super::Identity::Local(Arc::new(caller))).layer(
+            axum::middleware::from_fn_with_state(Arc::clone(&arrivals), count_arrival),
+        );
+        let (address, runtime) = serve(router)?;
+        Ok((address, runtime, arrivals))
+    }
+
+    /// Counts one request in `arrivals` and passes it on.
+    async fn count_arrival(
+        axum::extract::State(arrivals): axum::extract::State<Arc<std::sync::atomic::AtomicUsize>>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        arrivals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        next.run(request).await
+    }
+
+    /// Serves `router` on a loopback port, on a runtime of its own.
+    fn serve(router: axum::Router) -> Result<(std::net::SocketAddr, tokio::runtime::Runtime)> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let bound = std::net::TcpListener::bind("127.0.0.1:0")?;
+        bound.set_nonblocking(true)?;
+        let address = bound.local_addr()?;
+        let _guard = runtime.enter();
+        let listener = tokio::net::TcpListener::from_std(bound)?;
+        runtime.spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Ok((address, runtime))
+    }
+
+    /// Runs git in `directory` as a fixed test author, with signing off.
+    pub(super) fn git(directory: &std::path::Path, args: &[&str]) -> Result<()> {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+            .args(["-c", "commit.gpgsign=false", "-C"])
+            .arg(directory)
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    /// A clone of a bare remote under `root`, whose `main` holds a tree with a rules page that
+    /// links `index.md`.
+    pub(super) fn served_clone(root: &std::path::Path) -> Result<std::path::PathBuf> {
+        std::fs::create_dir_all(root)?;
+        git(
+            root,
+            &[
+                "init",
+                "--quiet",
+                "--bare",
+                "--initial-branch=main",
+                "remote.git",
+            ],
+        )?;
+        git(root, &["clone", "--quiet", "remote.git", "tree"])?;
+        let tree = root.join("tree");
+        let id = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("deadline");
+        std::fs::write(
+            tree.join("ctx.toml"),
+            format!("version = 1\nid = \"{id}\"\n"),
+        )?;
+        std::fs::write(
+            tree.join("rules.md"),
+            "---\ntype: rules\n---\n# Rules\n\n[[index]]\n",
+        )?;
+        std::fs::write(tree.join("index.md"), "---\ntype: index\n---\n# Index\n")?;
+        git(&tree, &["add", "."])?;
+        git(&tree, &["commit", "--quiet", "-m", "seed"])?;
+        git(&tree, &["push", "--quiet", "-u", "origin", "main"])?;
+        Ok(tree)
+    }
+
+    /// The milliseconds a client still waits, `seconds` from when it sends, as it names them in
+    /// its deadline header.
+    fn deadline_in(seconds: u64) -> String {
+        (seconds * 1000).to_string()
+    }
+
+    /// Sends `body` to `route` at `address`, or a `GET` of `route` when there is no body, on a
+    /// thread of its own, speaking this release's protocol as its client does and naming
+    /// `deadline` when it is given; the handle answers the status. The client gives up after
+    /// 120 s.
+    pub(super) fn send(
+        address: std::net::SocketAddr,
+        route: &'static str,
+        body: Option<serde_json::Value>,
+        deadline: Option<String>,
+    ) -> std::thread::JoinHandle<Result<u16>> {
+        request(
+            address,
+            route,
+            body,
+            deadline,
+            Some(std::time::Duration::from_secs(120)),
+        )
+    }
+
+    /// [`send`] with no client timeout, for a caller that waits on the server's progress instead
+    /// ([`answered`]).
+    fn send_untimed(
+        address: std::net::SocketAddr,
+        route: &'static str,
+        body: Option<serde_json::Value>,
+        deadline: Option<String>,
+    ) -> std::thread::JoinHandle<Result<u16>> {
+        request(address, route, body, deadline, None)
+    }
+
+    /// [`send`], with a client that gives up after `timeout`, or never when it is none.
+    fn request(
+        address: std::net::SocketAddr,
+        route: &'static str,
+        body: Option<serde_json::Value>,
+        deadline: Option<String>,
+        timeout: Option<std::time::Duration>,
+    ) -> std::thread::JoinHandle<Result<u16>> {
+        std::thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(timeout)
+                .build()?;
+            let url = format!("http://{address}{route}");
+            let mut request = match body {
+                Some(body) => client.post(url).json(&body),
+                None => client.get(url),
+            };
+            request = request.header("X-Ctx-Protocol", crate::protocol::VERSION.to_string());
+            if let Some(deadline) = deadline {
+                request = request.header("X-Ctx-Deadline-Ms", deadline);
+            }
+            Ok(request.send()?.status().as_u16())
+        })
+    }
+
+    /// What each request of [`waits_then_answers`] was answered, as `(what, status)`.
+    type Answers = Vec<(&'static str, u16)>;
+
+    /// Sends a read, a write, a context read, a marker advance and a page record that each wait
+    /// for the tree a holder keeps longer than the deadline `named` gives them, and a read and
+    /// a context read that wait for an index build that ends after it, and answers each status.
+    /// Each lock is held from the moment the server has counted every request of its group
+    /// ([`serving_counted`]), so a request a loaded machine sends late still waits:
+    /// [`DEADLINE_HOLD`] past that moment when `named`; with no deadline, [`NO_DEADLINE_HOLD`] on
+    /// the tree, so a server that gave such requests a default of 30 s or less answers them `504`.
+    /// The requests have no client timeout: [`answered`] waits for them while the server makes
+    /// progress.
+    fn waits_then_answers(label: &str, named: bool) -> Result<Answers> {
+        let root =
+            std::env::temp_dir().join(format!("ctx-deadline-{label}-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root)?;
+        }
+        let answers = (|| -> Result<Answers> {
+            let tree = served_clone(&root)?;
+            let shared = Arc::new(Shared::new(Context::open_isolated(
+                &tree,
+                &root.join("state"),
+            )?)?);
+            let (address, _runtime, arrivals) = serving_counted(Arc::clone(&shared))?;
+            let deadline = || named.then(|| deadline_in(1));
+            let index_hold = DEADLINE_HOLD;
+            let tree_hold = if named {
+                DEADLINE_HOLD
+            } else {
+                NO_DEADLINE_HOLD
+            };
+
+            // A command and a context read wait for the index build past their deadlines.
+            let waiting = vec![
+                (
+                    "a read waiting for the index",
+                    send_untimed(
+                        address,
+                        "/v1/command",
+                        Some(serde_json::json!({"argv": ["rules"]})),
+                        deadline(),
+                    ),
+                ),
+                (
+                    "a context read waiting for the index",
+                    send_untimed(address, "/v1/context?record=index.md", None, deadline()),
+                ),
+            ];
+            arrived(&arrivals, 2, &root)?;
+            std::thread::sleep(index_hold);
+            shared.index_done();
+            let mut answers = answered(waiting, &root)?;
+
+            // A read, a write, a context read, a marker advance and a page record that wait for
+            // the tree, which a holder keeps past their deadline.
+            let holder = shared.tree()?;
+            let window = "20260102T000000Z-0000";
+            let waiting = vec![
+                (
+                    "a read waiting for the tree",
+                    send_untimed(
+                        address,
+                        "/v1/command",
+                        Some(serde_json::json!({"argv": ["rules"]})),
+                        deadline(),
+                    ),
+                ),
+                (
+                    "a write waiting for the tree",
+                    send_untimed(
+                        address,
+                        "/v1/records/put",
+                        Some(serde_json::json!({
+                            "content": "---\ntype: index\n---\n# Index, again\n",
+                            "path": "index.md",
+                            "session": "deadline",
+                        })),
+                        deadline(),
+                    ),
+                ),
+                (
+                    "a context read waiting for the tree",
+                    send_untimed(address, "/v1/context?record=index.md", None, deadline()),
+                ),
+                (
+                    "a marker advance waiting for the tree",
+                    send_untimed(
+                        address,
+                        "/v1/marker/advance",
+                        Some(serde_json::json!({"window": window, "session": "deadline"})),
+                        deadline(),
+                    ),
+                ),
+                (
+                    "a page record waiting for the tree",
+                    send_untimed(
+                        address,
+                        "/v1/marker/page",
+                        Some(serde_json::json!({
+                            "ends_at": "echo:C0EXAMPLE01/record",
+                            "session": "deadline",
+                            "window": window,
+                        })),
+                        deadline(),
+                    ),
+                ),
+            ];
+            arrived(&arrivals, 7, &root)?;
+            std::thread::sleep(tree_hold);
+            drop(holder);
+            answers.extend(answered(waiting, &root)?);
+            Ok(answers)
+        })();
+        std::fs::remove_dir_all(&root)?;
+        answers
+    }
+
+    /// How long the no-deadline control holds the tree once its requests have arrived: 5 s past
+    /// 30 s, so it tells a request with no deadline from one a server gave a default of 30 s
+    /// with the same margin [`DEADLINE_HOLD`] leaves the named tests. The command route's own
+    /// default, [`crate::protocol::REQUEST_TIMEOUT`], is longer.
+    const NO_DEADLINE_HOLD: std::time::Duration = std::time::Duration::from_secs(35);
+
+    /// How long a deadline test holds each lock once its requests have been counted, against the
+    /// 1 s deadline they name. The count runs in a layer outside the request log, which stamps
+    /// the arrival a deadline counts from, in the same poll with no await between them; a 5 s
+    /// hold lets that one synchronous step be paused for up to 4 s before a request could reach
+    /// the lock with its deadline still running and be answered `200` where `504` is due. The
+    /// trade-off is chosen over counting after the stamp, which needs a seam in the server's own
+    /// code or a copy of `router()`'s stack that could drift from it.
+    const DEADLINE_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Waits until the server has counted `count` requests in `arrivals`, while it makes
+    /// progress: another request counted, or a file under `root` changed
+    /// ([`crate::progress::Progress`], with the count as its output). A request that never
+    /// arrives fails the test once nothing has moved for the progress module's idle limit.
+    fn arrived(
+        arrivals: &std::sync::atomic::AtomicUsize,
+        count: usize,
+        root: &std::path::Path,
+    ) -> Result<()> {
+        let mut progress = crate::progress::Progress::new(root);
+        loop {
+            let counted = arrivals.load(std::sync::atomic::Ordering::SeqCst);
+            if counted >= count {
+                return Ok(());
+            }
+            progress.check(counted).map_err(|stall| {
+                stall.context(format!("the server counted {counted} of {count} requests"))
+            })?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Each request's answer, in order, waited for while the server makes progress: a file under
+    /// `root` (the served tree, its remote and its state directory) created, removed, grown or
+    /// touched, or another of the requests answered ([`crate::progress::Progress`], with the
+    /// count of answered requests as its output). So a request that a loaded machine makes slow
+    /// is waited for, as a fixed client timeout did not, and one that hangs fails the test once
+    /// nothing has moved for the progress module's idle limit.
+    fn answered(
+        waiting: Vec<(&'static str, std::thread::JoinHandle<Result<u16>>)>,
+        root: &std::path::Path,
+    ) -> Result<Answers> {
+        let mut progress = crate::progress::Progress::new(root);
+        loop {
+            let done = waiting
+                .iter()
+                .filter(|(_, handle)| handle.is_finished())
+                .count();
+            if done == waiting.len() {
+                break;
+            }
+            progress.check(done).map_err(|stall| {
+                stall.context(format!(
+                    "waiting for {} of {} requests to be answered",
+                    waiting.len() - done,
+                    waiting.len()
+                ))
+            })?;
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        waiting
+            .into_iter()
+            .map(|(what, handle)| Ok((what, joined(handle)?)))
+            .collect()
+    }
+
+    /// What a request thread answered.
+    pub(super) fn joined<T>(handle: std::thread::JoinHandle<Result<T>>) -> Result<T> {
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("a request thread panicked"))?
+    }
+
+    /// A request whose deadline passes while it waits for the index build, or for the tree a
+    /// write holds, is answered `504` and does nothing: its caller has given up on it.
+    #[test]
+    fn a_request_whose_deadline_passes_while_it_waits_for_the_lock_is_answered_504() -> Result<()> {
+        let answers = waits_then_answers("passed", true)?;
+        assert_eq!(
+            answers,
+            [
+                ("a read waiting for the index", 504),
+                ("a context read waiting for the index", 504),
+                ("a read waiting for the tree", 504),
+                ("a write waiting for the tree", 504),
+                ("a context read waiting for the tree", 504),
+                ("a marker advance waiting for the tree", 504),
+                ("a page record waiting for the tree", 504),
+            ]
         );
         Ok(())
     }
@@ -1709,6 +2317,115 @@ mod tests {
         assert!(
             !marked_built,
             "the 200 of a ready copy is marked as starting"
+        );
+        Ok(())
+    }
+
+    /// Control: the same requests with no deadline are served as before, once the build ends
+    /// and the tree is free. The marker routes reach their own check of the window, which this
+    /// tree does not hold, and answer it `400`: served, not dropped.
+    #[test]
+    fn a_request_with_no_deadline_is_served_as_before() -> Result<()> {
+        let answers = waits_then_answers("none", false)?;
+        assert_eq!(
+            answers,
+            [
+                ("a read waiting for the index", 200),
+                ("a context read waiting for the index", 200),
+                ("a read waiting for the tree", 200),
+                ("a write waiting for the tree", 200),
+                ("a context read waiting for the tree", 200),
+                ("a marker advance waiting for the tree", 400),
+                ("a page record waiting for the tree", 400),
+            ]
+        );
+        Ok(())
+    }
+
+    /// A write reloads the tree it wrote, and the reloaded tree keeps the state directory it
+    /// was served with, so a test's write puts nothing in the user's own state directory.
+    ///
+    /// The body runs in a child ([`crate::test_environment::run_child`], which fails when the
+    /// child runs no test) whose user state directory, `CTX_STATE_DIR`, is a scratch directory
+    /// this test lists afterwards: a write there is one it sees. The child's `HOME` is scratch
+    /// too, and it gets no `XDG_CONFIG_HOME` or `XDG_STATE_HOME`, no data directory, no lease
+    /// bucket and no Cloud Run service name, so it reads no user configuration and touches no
+    /// real share or lease.
+    #[test]
+    fn a_reloaded_tree_keeps_the_state_directory_it_was_served_with() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("ctx-reload-{}", std::process::id()));
+        if crate::test_environment::isolated()? {
+            let written = write_and_read_the_state_directory(&root);
+            std::fs::remove_dir_all(&root)?;
+            return written;
+        }
+        if root.exists() {
+            std::fs::remove_dir_all(&root)?;
+        }
+        let users_state = root.join("users-state");
+        let home = root.join("home");
+        std::fs::create_dir_all(&users_state)?;
+        std::fs::create_dir_all(&home)?;
+        let name =
+            anyhow::Context::context(std::thread::current().name(), "test thread has no name")?
+                .to_owned();
+        let path_text = |path: &std::path::Path| {
+            anyhow::Context::context(
+                path.to_str().map(str::to_owned),
+                "a scratch path is not UTF-8",
+            )
+        };
+        let child = crate::test_environment::run_child(
+            &name,
+            &[
+                ("CTX_STATE_DIR", &path_text(&users_state)?),
+                ("HOME", &path_text(&home)?),
+            ],
+            &[
+                "XDG_CONFIG_HOME",
+                "XDG_STATE_HOME",
+                "CTX_DATA_DIR",
+                "CTX_LEASE_BUCKET",
+                "K_SERVICE",
+            ],
+        );
+        let written: Vec<std::path::PathBuf> = std::fs::read_dir(&users_state)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<_>>()?;
+        std::fs::remove_dir_all(&root)?;
+
+        assert!(
+            written.is_empty(),
+            "a test's write put {written:?} in the user's state directory"
+        );
+        child
+    }
+
+    /// Serves a clone under `root` with its state under `root/state`, writes one record, and
+    /// checks that the tree the write reloaded still keeps its state there.
+    fn write_and_read_the_state_directory(root: &std::path::Path) -> Result<()> {
+        let tree = served_clone(&root.join("served"))?;
+        let state = root.join("state");
+        let shared = Arc::new(Shared::new(Context::open_isolated(&tree, &state)?)?);
+        shared.index_done();
+        let (address, _runtime) = serving(Arc::clone(&shared))?;
+        let written = joined(send(
+            address,
+            "/v1/records/put",
+            Some(serde_json::json!({
+                "content": "---\ntype: index\n---\n# Index, again\n",
+                "path": "index.md",
+                "session": "reload",
+            })),
+            None,
+        ))?;
+        let (_, reloaded) = dirs_of(&*shared.tree()?)?;
+        anyhow::ensure!(written == 200, "the write was answered {written}");
+        anyhow::ensure!(
+            reloaded.root() == state.join("served"),
+            "the reloaded tree keeps its state in {}, not in {}",
+            reloaded.root().display(),
+            state.join("served").display()
         );
         Ok(())
     }

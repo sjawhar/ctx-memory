@@ -23,7 +23,7 @@ id = "github"
 kind = "github"
 "#;
 
-const RULED: &str = r#"
+pub(super) const RULED: &str = r#"
 version = 1
 id = "example"
 
@@ -83,15 +83,15 @@ github_notification_rule = "eligible-only"
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
-fn tree_config(text: &str) -> Result<TreeConfig> {
+pub(super) fn tree_config(text: &str) -> Result<TreeConfig> {
     toml::from_str(text).context("parsing the test configuration")
 }
 
-fn at(time: &str) -> DateTime<Utc> {
+pub(super) fn at(time: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(time).map_or(DateTime::UNIX_EPOCH, |time| time.with_timezone(&Utc))
 }
 
-fn record(pointer: &str, label: &str, author: &str, text: &str, raw: Value) -> Record {
+pub(super) fn record(pointer: &str, label: &str, author: &str, text: &str, raw: Value) -> Record {
     Record {
         pointer: pointer.to_owned(),
         stream: pointer
@@ -114,7 +114,7 @@ fn record(pointer: &str, label: &str, author: &str, text: &str, raw: Value) -> R
 }
 
 /// A GitHub notification mail as the Gmail source stores it: the whole message as `raw`.
-fn notification(id: &str, headers: &[(&str, &str)], text: &str) -> Record {
+pub(super) fn notification(id: &str, headers: &[(&str, &str)], text: &str) -> Record {
     let headers: Vec<Value> = headers
         .iter()
         .map(|(name, value)| json!({"name": name, "value": value}))
@@ -138,7 +138,7 @@ fn notification(id: &str, headers: &[(&str, &str)], text: &str) -> Record {
 
 /// The verdict with `reason`; `kept` says what the test expects of it, and must agree with the
 /// decision the reason makes.
-fn verdict(kept: bool, reason: Reason, author_kind: AuthorKind) -> Verdict {
+pub(super) fn verdict(kept: bool, reason: Reason, author_kind: AuthorKind) -> Verdict {
     let expected = Verdict::new(reason, author_kind);
     assert_eq!(
         expected.kept(),
@@ -147,6 +147,30 @@ fn verdict(kept: bool, reason: Reason, author_kind: AuthorKind) -> Verdict {
         expected.decision()
     );
     expected
+}
+
+/// The fingerprint is the same in every build, since the record index keeps it on disk with each
+/// message it notes, and every setting that changes verdicts changes it.
+#[test]
+fn the_fingerprint_is_fixed_and_follows_every_setting() -> Result<()> {
+    let of = |text: &str| -> Result<u64> {
+        Ok(Eligibility::configured(&tree_config(text)?)?.fingerprint())
+    };
+    let ruled = of(RULED)?;
+    let other_person = of(&RULED.replace("example-person", "other-person"))?;
+    let other_agents = of(&RULED.replace("[\"*-agent\"]", "[\"*-bot\"]"))?;
+    let more_agents = of(&RULED.replace("[\"*-agent\"]", "[\"*-agent\", \"*-bot\"]"))?;
+    let with_mail = of(RULED_WITH_MAIL)?;
+
+    assert_eq!(
+        ruled, 0xa11c_6508_fc20_6876,
+        "the fingerprint of RULED, which no build may change"
+    );
+    assert_eq!(of(GITHUB_ONLY)?, 0, "the rule that keeps everything");
+    let all = [ruled, other_person, other_agents, more_agents, with_mail];
+    let distinct = all.iter().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(distinct.len(), all.len(), "{all:x?}");
+    Ok(())
 }
 
 #[test]

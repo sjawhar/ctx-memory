@@ -230,7 +230,7 @@ fn healthz_reports_the_loaded_tree() -> Result<()> {
 
 /// The protocol version this release's server speaks, pinned as the wire carries it, so a
 /// release that changes it changes these tests too.
-const PROTOCOL: &str = "2";
+const PROTOCOL: &str = "6";
 
 /// The server names its protocol version in `/healthz` and in `X-Ctx-Protocol` on every answer,
 /// a refusal and an unknown path among them, so a deployment and a client can each read it
@@ -248,7 +248,7 @@ fn healthz_and_every_answer_name_the_server_s_protocol_version() -> Result<()> {
     remove_fixture(&tree)?;
 
     assert_eq!(health.status, 200, "{}", health.body);
-    assert_eq!(health.field("protocol")?, &json!(2), "{}", health.body);
+    assert_eq!(health.field("protocol")?, &json!(6), "{}", health.body);
     assert_eq!(anonymous.status, 401, "{}", anonymous.body);
     assert_eq!(unknown.0, 404);
     for (what, status, protocol) in [
@@ -281,7 +281,7 @@ fn the_protocol_route_names_the_version_at_either_door_without_an_identity() -> 
 
     for (door, reply) in [("tailnet", &tailnet), ("identity-token", &ingress)] {
         assert_eq!(reply.status, 200, "{door}: {}", reply.body);
-        assert_eq!(reply.body, json!({ "protocol": 2 }), "{door}");
+        assert_eq!(reply.body, json!({ "protocol": 6 }), "{door}");
         assert_eq!(reply.protocol.as_deref(), Some(PROTOCOL), "{door}");
     }
     let lines = request_lines(&printed)?;
@@ -322,7 +322,7 @@ fn the_ready_route_answers_at_either_door_without_an_identity() -> Result<()> {
         assert_eq!(reply.status, 200, "{door}: {}", reply.body);
         assert_eq!(
             reply.body,
-            json!({ "ready": true, "protocol": 2 }),
+            json!({ "ready": true, "protocol": 6 }),
             "{door}"
         );
         assert_eq!(reply.protocol.as_deref(), Some(PROTOCOL), "{door}");
@@ -355,23 +355,7 @@ fn ready_answers_503_while_the_index_build_runs_and_200_after() -> Result<()> {
     let tree = fixture_tree("server-ready-building")?;
     support::write_source_tree(&tree)?;
     support::fetch_window(&tree)?;
-    let paths = ctx_local(&tree, &["--json", "state", "path"])?;
-    ensure!(
-        paths.exit_code == 0,
-        "ctx state path failed: {}",
-        paths.stderr
-    );
-    let paths: Value = serde_json::from_str(&paths.stdout)?;
-    let state = paths
-        .pointer("/data/state_dir")
-        .and_then(Value::as_str)
-        .context("ctx state path named no state_dir")?;
-    let store = paths
-        .pointer("/data/store")
-        .and_then(Value::as_str)
-        .context("ctx state path named no store")?;
-    std::fs::remove_dir_all(state)?;
-    std::fs::create_dir_all(state)?;
+    let store = support::empty_state(&tree)?;
     let holder = rusqlite::Connection::open(store)?;
     holder.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;")?;
     let mut server = Server::start(&tree, &["--index-wait", "0"])?;
@@ -400,10 +384,10 @@ fn ready_answers_503_while_the_index_build_runs_and_200_after() -> Result<()> {
         "while the build is held: {}",
         building.body
     );
-    assert_eq!(building.body, json!({ "ready": false, "protocol": 2 }));
+    assert_eq!(building.body, json!({ "ready": false, "protocol": 6 }));
     assert_eq!(building.protocol.as_deref(), Some(PROTOCOL));
     assert_eq!(built.status, 200, "once the build is free: {}", built.body);
-    assert_eq!(built.body, json!({ "ready": true, "protocol": 2 }));
+    assert_eq!(built.body, json!({ "ready": true, "protocol": 6 }));
     let lines = request_lines(&printed)?;
     let [first, .., last] = lines.as_slice() else {
         anyhow::bail!("fewer than two request lines: {}", printed.join("\n"));
@@ -1409,6 +1393,148 @@ fn the_local_door_logs_each_request_as_the_local_caller() -> Result<()> {
     Ok(())
 }
 
+/// A request whose time ran out (`X-Ctx-Deadline-Ms: 0`, no millisecond left when it arrived)
+/// before the server started it does nothing, a write and a read alike: each is answered `504`,
+/// its request-log line is `WARNING` with the result `expired`, and standard error holds one
+/// `request dropped:` line for it and no `write failed:` line, since its caller had given up and
+/// the server is not at fault.
+#[test]
+fn a_request_whose_deadline_passed_is_dropped_and_logged_expired() -> Result<()> {
+    let tree = support::fixture_clone("server-deadline-passed")?;
+    let window = support::fetch_window(&tree)?;
+    let bare = support::remote_of(&tree)?;
+    let before = support::git(&bare, &["rev-parse", "main"])?;
+    let marker_before = ctx_local(&tree, &["--json", "marker", "show"])?.stdout;
+    let stderr_path = tree.parent().context("fixture root")?.join("server-stderr");
+    let mut server = Server::start_with_stderr(
+        &tree,
+        &["--pull-interval", "3600"],
+        std::fs::File::create(&stderr_path)?,
+    )?;
+    let address = server.tailnet_address()?;
+    // No millisecond left when the request arrives.
+    let passed = [
+        ("Tailscale-User-Login", "ada@example.com"),
+        ("X-Ctx-Deadline-Ms", "0"),
+    ];
+    let write = server.post(
+        address,
+        "/v1/records/put",
+        &json!({"path": "decisions/late.md", "content": support::cited_record(), "session": "late"}),
+        &passed,
+    )?;
+    let read = server.post(address, "/v1/command", &json!({"argv": ["rules"]}), &passed)?;
+    let context = server.get(address, "/v1/context?record=index.md", &passed)?;
+    let advance = server.post(
+        address,
+        "/v1/marker/advance",
+        &json!({"window": window, "session": "late"}),
+        &[
+            ("Tailscale-User-Login", "ada@example.com"),
+            ("X-Ctx-Deadline-Ms", "0"),
+            ("X-Ctx-Protocol", PROTOCOL),
+        ],
+    )?;
+    let printed = server.stop_and_read_stdout()?;
+    drop(server);
+    let after = support::git(&bare, &["rev-parse", "main"])?;
+    let marker_after = ctx_local(&tree, &["--json", "marker", "show"])?.stdout;
+    let stderr = std::fs::read_to_string(&stderr_path)?;
+    remove_fixture(&tree)?;
+
+    assert_eq!(
+        [write.status, read.status, context.status, advance.status],
+        [504, 504, 504, 504],
+        "{} {} {} {}",
+        write.body,
+        read.body,
+        context.body,
+        advance.body
+    );
+    assert_eq!(after, before, "a dropped write moved main");
+    assert_eq!(
+        marker_after, marker_before,
+        "a dropped advance moved the marker"
+    );
+    let logged: Vec<[Option<Value>; 3]> = request_lines(&printed)?
+        .iter()
+        .map(|line| ["severity", "command", "result"].map(|field| line.get(field).cloned()))
+        .collect();
+    let expired = |command: &str| ["WARNING", command, "expired"].map(|text| Some(json!(text)));
+    assert_eq!(
+        logged,
+        [
+            expired("record put"),
+            expired("rules"),
+            expired("context"),
+            expired("marker advance"),
+        ],
+        "{printed:?}"
+    );
+    let reason = "504 deadline passed before the server started this request";
+    let dropped: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("request dropped: "))
+        .collect();
+    assert_eq!(
+        dropped,
+        [
+            format!("request dropped: /v1/records/put {reason}"),
+            format!("request dropped: /v1/command {reason}"),
+            format!("request dropped: /v1/context {reason}"),
+            format!("request dropped: /v1/marker/advance {reason}"),
+        ],
+        "{stderr}"
+    );
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("write failed:")),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// A deadline is the time left, counted from when the request reached the server, so a client
+/// whose clock is wrong is served all the same. A client whose clock runs 10 minutes behind the
+/// server's would have named, as an absolute time, a moment the server had passed already; here
+/// it names its 120 s left, and the absolute time its clock gives is in the request too, as an
+/// old-style header the server must not read. A read and a write are answered, and the write
+/// lands.
+#[test]
+fn a_client_clock_ten_minutes_behind_is_served() -> Result<()> {
+    let tree = support::fixture_clone("server-deadline-skew")?;
+    support::fetch_window(&tree)?;
+    let server = Server::start(&tree, &["--pull-interval", "3600"])?;
+    let address = server.tailnet_address()?;
+    let behind = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis()
+        - 600_000
+        + 120_000;
+    let behind = behind.to_string();
+    let headers = [
+        ("Tailscale-User-Login", "ada@example.com"),
+        ("X-Ctx-Deadline-Ms", "120000"),
+        ("X-Ctx-Deadline", behind.as_str()),
+    ];
+    let read = server.post(
+        address,
+        "/v1/command",
+        &json!({"argv": ["rules"]}),
+        &headers,
+    )?;
+    let write = server.post(
+        address,
+        "/v1/records/put",
+        &json!({"path": "decisions/late.md", "content": support::cited_record(), "session": "skew"}),
+        &headers,
+    )?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(read.status, 200, "{}", read.body);
+    assert_eq!(write.status, 200, "{}", write.body);
+    Ok(())
+}
+
 fn wait_for_test_server(child: &mut support::ServerChild) -> Result<std::process::ExitStatus> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
@@ -1754,6 +1880,52 @@ fn remote_open_filters_by_waiting_on_and_overdue() -> Result<()> {
     assert_eq!(local.exit_code, 0, "{}", local.stderr);
     assert_eq!(remote_both.exit_code, local.exit_code);
     assert_eq!(remote_both.stdout, local.stdout);
+    Ok(())
+}
+
+/// The server runs `ctx open --kind meeting` for a remote caller, a read of protocol 4: it lists
+/// the server's meetings still `scheduled`, and none a source showed held, and the caller reads
+/// what a local run prints.
+#[test]
+fn remote_open_kind_meeting_lists_the_server_s_scheduled_meetings() -> Result<()> {
+    let tree = fixture_tree("remote-open-meeting")?;
+    std::fs::create_dir_all(tree.join("meetings"))?;
+    for status in ["scheduled", "held"] {
+        std::fs::write(
+            tree.join(format!("meetings/{status}.md")),
+            format!(
+                "---\ntype: meeting\nstatus: {status}\ntitle: Weekly sync\ndate: 2000-01-01\n\
+                 source: gcal:team@example.com/EVENT-WEEKLY_20000101T170000Z\ntier: 3\n---\n\
+                 The invite named Ada Lovelace.\n"
+            ),
+        )?;
+    }
+    let arguments = ["--json", "open", "--kind", "meeting"];
+    let local = ctx_local(&tree, &arguments)?;
+    let keys = support::fake_http::FakeHttp::start()?;
+    let server = ingress_server(&tree, &keys)?;
+    let metadata = metadata_identity("ctx-agent@example-project.iam.gserviceaccount.com")?;
+    let environment = cloud_env(&server, &metadata)?;
+    let elsewhere = support::scratch("remote-open-meeting-cwd")?;
+    let remote = support::ctx_remote(&elsewhere, &borrowed(&environment), &arguments, None);
+    drop(server);
+    support::remove_scratch(&elsewhere)?;
+    remove_fixture(&tree)?;
+    let remote = remote?;
+
+    assert_eq!(remote.exit_code, 0, "{}{}", remote.stdout, remote.stderr);
+    let envelope: Value = serde_json::from_str(remote.stdout.trim())
+        .with_context(|| format!("decoding {}", remote.stdout))?;
+    let listed: Vec<&str> = envelope
+        .pointer("/data/items")
+        .and_then(Value::as_array)
+        .with_context(|| format!("no items: {}", remote.stdout))?
+        .iter()
+        .filter_map(|item| item.get("path").and_then(Value::as_str))
+        .collect();
+    assert_eq!(listed, ["meetings/scheduled.md"]);
+    assert_eq!(local.exit_code, 0, "{}", local.stderr);
+    assert_eq!(remote.stdout, local.stdout);
     Ok(())
 }
 
@@ -2915,7 +3087,9 @@ fn a_client_too_old_for_paging_gets_409_and_keeps_its_unchanged_routes() -> Resu
 
 /// Cloud Run, a load balancer or a proxy can answer in place of the server, in text or HTML.
 /// The client read the body as JSON before it looked at the status, so the caller learned only
-/// that the body did not decode, and never that the answer was a 503.
+/// that the body did not decode, and never that the answer was a 503. A read answered `503` is
+/// sent again while its budget lasts, which this run sets to nothing, so the error it fails
+/// with names that first answer.
 #[test]
 fn the_client_reports_the_status_of_an_answer_that_is_not_json() -> Result<()> {
     let front = support::fake_http::FakeHttp::start()?;
@@ -2923,7 +3097,10 @@ fn the_client_reports_the_status_of_an_answer_that_is_not_json() -> Result<()> {
     let elsewhere = support::scratch("remote-not-json-cwd")?;
     let remote = support::ctx_remote(
         &elsewhere,
-        &[("CTX_SERVER", &front.url(""))],
+        &[
+            ("CTX_SERVER", &front.url("")),
+            ("CTX_TEST_RETRY_BUDGET_MS", "0"),
+        ],
         &["search", "renewal"],
         None,
     )?;

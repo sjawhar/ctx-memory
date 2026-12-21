@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{ensure, Context as _, Result};
+use ctx_memory::protocol::VERSION;
 
 use crate::fixtures::{
     install_runner, remove_scratch, repo, runner, runner_code, runner_lib, runner_lib_setting,
-    runner_library, scratch, script_function, write_executable, EXAMPLE_MODEL,
+    runner_library, scratch, script_function, write_executable, EXAMPLE_MODEL, SETPRIV,
 };
 use crate::outcome::{answer, listed_pointer, pending_answer, wrote};
 
@@ -111,10 +112,7 @@ impl CycleRig {
                 gid.trim()
             ),
         )?;
-        write_executable(
-            &self.bin.join("setpriv"),
-            "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
-        )?;
+        write_executable(&self.bin.join("setpriv"), SETPRIV)?;
         write_executable(&self.bin.join("chown"), "#!/bin/sh\nexit 0\n")
     }
 
@@ -243,8 +241,9 @@ impl CycleRig {
 
     /// Runs the whole runner, through its session, with `ctx` and `omp` the stand-in programs
     /// given, after [`Self::pretend_root`]: the session's user can write only its own transcript
-    /// directory, as the deployment guarantees, and the key file goes to the scratch directory,
-    /// since the test is not root.
+    /// directory, and read none of the fetch's own state, the cursors, the lags and the sources'
+    /// state, which a real `ctx fetch` of this test's user wrote, as the deployment guarantees;
+    /// and the key file goes to the scratch directory, since the test is not root.
     pub(crate) fn run_through_the_session(
         &self,
         ctx: &str,
@@ -271,7 +270,8 @@ impl CycleRig {
             "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\n\
              if [ \"$1\" = env ]; then shift; while [ \"${1#*=}\" != \"$1\" ]; do shift; done; fi\n\
              case \"$1\" in\n\
-             /usr/bin/test) if [ \"$2\" = -w ]; then case \"$3\" in */agent-sessions/ctx-agent-test-1) exit 0 ;; *) exit 1 ;; esac; fi ;;\n\
+             /usr/bin/test) if [ \"$2\" = -w ]; then case \"$3\" in */agent-sessions/ctx-agent-test-1) exit 0 ;; *) exit 1 ;; esac; fi\n\
+             if [ \"$2\" = -r ]; then case \"$3\" in */cursors.json|*/lag.json) exit 1 ;; esac; fi ;;\n\
              find) exit 0 ;;\n\
              esac\nexec \"$@\"\n",
         )?;
@@ -387,7 +387,7 @@ fn protocol_answer(client: u32, server: u32) -> String {
 }
 
 /// Writes `script` to `bin` as the `ctx` stand-in, answering `ctx protocol` before anything in
-/// it as a server and a client of one release do, so a stand-in written for what the runner
+/// it as a server and a client of this release do, so a stand-in written for what the runner
 /// does after its check of the protocol versions gets there. That call is not one `script`
 /// records, and neither is `ctx lease run` ([`leased_stand_in`]).
 fn write_ctx(bin: &std::path::Path, script: &str) -> Result<()> {
@@ -400,7 +400,7 @@ fn write_ctx(bin: &std::path::Path, script: &str) -> Result<()> {
             bin,
             &format!(
                 "{shebang}\nif [ \"$1\" = protocol ]; then printf '%s\\n' '{}'; exit 0; fi\n{rest}",
-                protocol_answer(1, 1)
+                protocol_answer(VERSION, VERSION)
             ),
         )?,
     )
@@ -476,7 +476,7 @@ fn the_cycle_refuses_to_start_its_session_without_root_to_drop() -> Result<()> {
 }
 
 /// Without the model API's address the session would have nowhere its calls may go; the cycle
-/// stops before anything else, rather than start one that calls a model somewhere else.
+/// stops before it starts one, rather than start one that calls a model somewhere else.
 #[test]
 fn the_cycle_refuses_to_start_without_the_model_gateway_address() -> Result<()> {
     let rig = CycleRig::new("gateway-unset")?;
@@ -498,7 +498,7 @@ fn the_cycle_refuses_to_start_without_the_model_gateway_address() -> Result<()> 
 }
 
 /// The deployment names the model provider file and the model the session selects; the runner
-/// has no default for either, so a cycle without them stops before anything else.
+/// has no default for either, so a cycle without them stops before it starts a session.
 #[test]
 fn the_cycle_refuses_to_start_without_its_model_provider_and_model() -> Result<()> {
     let rig = CycleRig::new("model-unset")?;
@@ -676,6 +676,7 @@ fn the_cycle_refuses_a_model_provider_file_that_routes_a_call_or_a_key_elsewhere
 #[test]
 fn the_cycle_takes_only_an_http_origin_as_the_model_gateway_address() -> Result<()> {
     let rig = CycleRig::new("gateway-malformed")?;
+    rig.pretend_root()?;
     let mut result = Ok(());
     for wrong in [
         "gateway.example.internal:4000",
@@ -713,9 +714,13 @@ fn the_cycle_takes_only_an_http_origin_as_the_model_gateway_address() -> Result<
             .env("CTX_MODEL_BASE_URL", origin)
             .output()
             .context("running run-cycle.sh")?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
         result = result.and_then(|()| {
-            assert_refused(&rig, &output, "must start as root")
-                .with_context(|| format!("CTX_MODEL_BASE_URL {origin:?}"))
+            ensure!(
+                !stderr.contains("CTX_MODEL_BASE_URL must"),
+                "CTX_MODEL_BASE_URL {origin:?} was refused: {stderr}"
+            );
+            Ok(())
         });
     }
     rig.remove()?;
@@ -736,6 +741,150 @@ fn the_cycle_refuses_a_session_user_that_cannot_read_the_windows() -> Result<()>
     result
 }
 
+/// A windows-mode release runs after the checks a cycle's session needs: a share whose windows the
+/// session's user cannot read refuses the release, and it writes no disposition-ledger line and no
+/// thread state.
+#[test]
+fn a_windows_release_with_unreadable_windows_is_refused() -> Result<()> {
+    let rig = CycleRig::new("release-unreadable")?;
+    rig.pretend_root()?;
+    std::fs::set_permissions(
+        rig.data.join("windows"),
+        std::fs::Permissions::from_mode(0o000),
+    )?;
+    let output = rig
+        .command()?
+        .args(["release", "echo:C0EXAMPLE01", "nothing-new"])
+        .env("CTX_INGEST_MODE", "windows")
+        .output()
+        .context("running run-cycle.sh release")?;
+    std::fs::set_permissions(
+        rig.data.join("windows"),
+        std::fs::Permissions::from_mode(0o755),
+    )?;
+    let result = assert_refused(&rig, &output, "cannot read").and_then(|()| {
+        ensure!(
+            !rig.data.join("agent-sessions/thread-state.json").exists(),
+            "the refused release wrote thread state"
+        );
+        let files = std::fs::read_dir(rig.data.join("dispositions")).map_or(0, Iterator::count);
+        ensure!(
+            files == 0,
+            "the refused release wrote {files} ledger file(s)"
+        );
+        Ok(())
+    });
+    rig.remove()?;
+    result
+}
+
+/// `run-cycle.sh release <thread key> nothing-new` in windows mode, through the whole runner and
+/// every check a cycle's session needs: it writes one disposition-ledger line for each of the
+/// thread's new messages, `released:nothing-new` under the run's name, and keeps the thread in
+/// `thread-state.json`, root's 0600, with the ledger left closed to the session's user and no
+/// session started.
+#[test]
+fn a_windows_release_writes_the_threads_ledger_lines_and_state() -> Result<()> {
+    let window = "20261102T080000Z-0001";
+    let thread = "echo:C0EXAMPLE01";
+    let pointers = ["echo:C0EXAMPLE01/1", "echo:C0EXAMPLE01/2"];
+    let rig = CycleRig::new("windows-release")?;
+    rig.pretend_root()?;
+    let pending = serde_json::json!({"version": 1, "command": "pending", "data": {
+        "marker": null, "later_windows": 0,
+        "windows": [{
+            "window": window, "dir": format!("windows/{window}"), "new_messages": 2,
+            "listed_messages": 2, "listed_pointers": pointers
+        }],
+        "threads": [{"thread_key": thread, "new_pointers": pointers, "windows": [window]}]
+    }});
+    let ctx = format!(
+        "#!/bin/sh\n[ \"$1\" != --json ] || shift\ncase \"$*\" in\n\
+         *pending*) printf '%s\\n' '{pending}' ;;\n\
+         *marker*) printf '%s\\n' '{{\"version\":1,\"command\":\"marker show\",\"data\":{{\"marker\":null}}}}' ;;\n\
+         *) printf '%s\\n' '{{\"version\":1}}' ;;\nesac\n"
+    );
+    let omp = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+        rig.omp_log.display()
+    );
+    let output = rig
+        .session_command(&ctx, &omp, &[("CTX_INGEST_MODE", "windows")])?
+        .args(["release", thread, "nothing-new"])
+        .output()
+        .context("running run-cycle.sh release")?;
+    let lines = share_ledger_lines(&rig, window);
+    let state = std::fs::read_to_string(rig.data.join("agent-sessions/thread-state.json"));
+    let state_mode = std::fs::metadata(rig.data.join("agent-sessions/thread-state.json"))
+        .map(|meta| meta.permissions().mode() & 0o777);
+    let ledger_mode = std::fs::metadata(rig.data.join("dispositions"))
+        .map(|meta| meta.permissions().mode() & 0o777);
+    let started = rig.omp_started();
+    rig.remove()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.success() && !started,
+        "the release failed or started a session ({}, started {started}): {stdout}\n{stderr}",
+        output.status
+    );
+    ensure!(
+        stdout.contains(&format!(
+            "run-cycle: released thread {thread} as nothing-new; the next cycle may pass its window"
+        )),
+        "the release did not say it released the thread: {stdout}\n{stderr}"
+    );
+    let mut written = lines
+        .iter()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for line in &mut written {
+        let at = line
+            .as_object_mut()
+            .and_then(|fields| fields.remove("at"))
+            .and_then(|at| at.as_str().map(str::to_owned));
+        ensure!(
+            at.is_some_and(|at| at.len() == 20 && at.ends_with('Z')),
+            "a ledger line has no UTC time: {line}"
+        );
+    }
+    let expected: Vec<serde_json::Value> = pointers
+        .iter()
+        .map(|pointer| {
+            serde_json::json!({"pointer": pointer, "window": window, "disposition": "none",
+                "reason": "released:nothing-new", "mode": "threads", "session": "ctx-agent-test-1"})
+        })
+        .collect();
+    assert_eq!(written, expected, "the release's ledger lines");
+    let state: serde_json::Value = serde_json::from_str(&state.context("reading thread state")?)?;
+    let handled = state
+        .get("handled")
+        .and_then(|handled| handled.get(thread))
+        .context("the thread state does not hold the released thread")?;
+    assert_eq!(
+        handled.get("pointers"),
+        Some(&serde_json::json!(pointers)),
+        "{state}"
+    );
+    assert_eq!(
+        handled.get("windows"),
+        Some(&serde_json::json!([window])),
+        "{state}"
+    );
+    assert_eq!(
+        handled.get("outcome"),
+        Some(&serde_json::json!("released:nothing-new")),
+        "{state}"
+    );
+    assert_eq!(state_mode.ok(), Some(0o600), "the thread state's mode");
+    assert_eq!(
+        ledger_mode.ok(),
+        Some(0o700),
+        "the disposition ledger's mode"
+    );
+    Ok(())
+}
+
 /// The session reads windows that outside parties wrote; if it could also write the share,
 /// one obeyed instruction could move `cursors.json` past material never stored or rewrite
 /// a window.
@@ -746,6 +895,354 @@ fn the_cycle_refuses_a_session_user_that_can_write_the_share() -> Result<()> {
     let output = rig.run()?;
     let result = assert_refused(&rig, &output, "can write");
     rig.remove()?;
+    result
+}
+
+/// The fetch's own state, the cursors, the lags and each file of the sources' state, can name
+/// what the deployment excludes, and no session reads it: a share where the session's user can
+/// read any of it starts no session, and the refusal names each file.
+#[test]
+fn the_cycle_refuses_a_session_user_that_can_read_the_fetchs_own_state() -> Result<()> {
+    let rig = CycleRig::new("fetch-state-readable")?;
+    rig.pretend_root()?;
+    let files = [
+        rig.data.join("cursors.json"),
+        rig.data.join("lag.json"),
+        rig.data.join("sources/echo/state.json"),
+    ];
+    std::fs::create_dir_all(rig.data.join("sources/echo"))?;
+    for file in &files {
+        std::fs::write(file, "{}\n")?;
+    }
+    rig.lock_share()?;
+    rig.lock_home()?;
+    rig.lock_xdg()?;
+    let output = rig.run()?;
+    let named = files
+        .iter()
+        .map(|file| file.display().to_string())
+        .collect::<Vec<_>>();
+    let refused =
+        assert_refused(&rig, &output, "can read the fetch's own state: ").and_then(|()| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            ensure!(
+                named
+                    .iter()
+                    .all(|file| stderr.contains(&format!("{file} "))),
+                "the refusal does not name each of {named:?}: {stderr}"
+            );
+            Ok(())
+        });
+    rig.remove()?;
+    refused?;
+    Ok(())
+}
+
+/// A walk of the sources' state that fails, as one handed to a user it cannot be handed to
+/// would, starts no session: the runner cannot tell what that user could read there, so it
+/// refuses rather than take the failure for a share with nothing to read.
+#[test]
+fn the_cycle_refuses_when_it_cannot_check_the_fetchs_own_state() -> Result<()> {
+    let rig = CycleRig::new("fetch-state-walk-fails")?;
+    rig.pretend_root()?;
+    std::fs::create_dir_all(rig.data.join("sources/echo"))?;
+    let sources = rig.data.join("sources");
+    write_executable(
+        &rig.bin.join("setpriv"),
+        &format!(
+            "#!/bin/sh\nwhile [ \"${{1#--}}\" != \"$1\" ]; do shift; done\n\
+             if [ \"$1\" = env ]; then shift; while [ \"${{1#*=}}\" != \"$1\" ]; do shift; done; fi\n\
+             if [ \"$1\" = find ] && [ \"$2\" = '{}' ]; then echo 'find: the walk failed' >&2; exit 1; fi\n\
+             exec \"$@\"\n",
+            sources.display()
+        ),
+    )?;
+    std::fs::set_permissions(&sources, std::fs::Permissions::from_mode(0o555))?;
+    rig.lock_share()?;
+    rig.lock_home()?;
+    rig.lock_xdg()?;
+    let output = rig.run()?;
+    let result = assert_refused(
+        &rig,
+        &output,
+        "could not check what ctx-agent can read of the fetch's state",
+    );
+    rig.remove()?;
+    result
+}
+
+/// The files of the fetch's own state under `data` the walk tests write, each open.
+fn state_files(data: &std::path::Path) -> Result<[PathBuf; 4]> {
+    let files = [
+        data.join("cursors.json"),
+        data.join("lag.json"),
+        data.join("sources/echo/state.json"),
+        data.join("sources/github/nested/watch.json"),
+    ];
+    for file in &files {
+        std::fs::create_dir_all(file.parent().context("no parent")?)?;
+        std::fs::write(file, "{}\n")?;
+    }
+    Ok(files)
+}
+
+/// What `fetch_state_readable` reports for the state under `data`, sorted, with `stand_in`
+/// defining `as_agent_user` and `$agent_uid` naming `uid`; an error when the walk fails.
+fn walk_state(data: &std::path::Path, stand_in: &str, uid: &str) -> Result<Vec<String>> {
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "agent_uid={uid}\n{stand_in}\n{}\nfetch_state_readable",
+            script_function("fetch_state_readable")?
+        ))
+        .env("CTX_DATA_DIR", data)
+        .output()
+        .context("running fetch_state_readable")?;
+    ensure!(
+        output.status.success(),
+        "the walk failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut said = String::from_utf8(output.stdout)?
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    said.sort();
+    Ok(said)
+}
+
+/// `as_agent_user` run as this test's user, standing in for the session's.
+const AS_THIS_USER: &str = "as_agent_user() { \"$@\"; }";
+/// A uid that owns nothing here, as the session's user owns none of the fetch's state.
+const OTHER_UID: &str = "4242";
+
+fn walked(kind: &str, path: &std::path::Path) -> String {
+    format!("{kind} {}", path.display())
+}
+
+/// What `fetch_state_readable` reports, run as this test's user standing in for the session's,
+/// with `$agent_uid` naming a uid that owns nothing here: `readable` for each file of the
+/// fetch's own state it can read, a link to one included; `linked` for a link to a directory it
+/// can enter, since it could open a state file there by its fixed name; and nothing for a file
+/// it cannot read or a directory it cannot enter. Control: the files open report each as
+/// `readable`.
+#[test]
+fn the_fetch_state_check_reports_each_file_the_session_can_read() -> Result<()> {
+    let root = scratch("fetch-state-check")?;
+    let data = root.join("data");
+    let result = (|| -> Result<()> {
+        let files = state_files(&data)?;
+        let mut every = files
+            .iter()
+            .map(|file| walked("readable", file))
+            .collect::<Vec<_>>();
+        every.sort();
+        let open = walk_state(&data, AS_THIS_USER, OTHER_UID)?;
+        ensure!(
+            open == every,
+            "the open files were not each reported: {open:?}"
+        );
+
+        // A link under the state to a file it can read, and to a directory it can enter that
+        // holds one, reach a file of the state as surely as the file itself does.
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere)?;
+        std::fs::write(elsewhere.join("state.json"), "{}\n")?;
+        let to_file = data.join("sources/echo/linked.json");
+        let to_directory = data.join("sources/linked");
+        std::os::unix::fs::symlink(elsewhere.join("state.json"), &to_file)?;
+        std::os::unix::fs::symlink(&elsewhere, &to_directory)?;
+        let linked = walk_state(&data, AS_THIS_USER, OTHER_UID)?;
+        for expected in [
+            walked("readable", &to_file),
+            walked("linked", &to_directory),
+        ] {
+            ensure!(
+                linked.contains(&expected),
+                "{expected} was not reported: {linked:?}"
+            );
+        }
+        std::fs::remove_file(&to_file)?;
+        std::fs::remove_file(&to_directory)?;
+
+        for file in &files[..3] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000))?;
+        }
+        std::fs::set_permissions(
+            data.join("sources/github"),
+            std::fs::Permissions::from_mode(0o000),
+        )?;
+        let closed = walk_state(&data, AS_THIS_USER, OTHER_UID)?;
+        ensure!(
+            closed.is_empty(),
+            "files closed to the session's user were reported: {closed:?}"
+        );
+        Ok(())
+    })();
+    remove_scratch(&root)?;
+    result
+}
+
+/// What `fetch_state_readable` reports of what the session's user could open without reading
+/// it now: with `$agent_uid` naming this test's own uid, each file or directory of the state it
+/// shut is `owned`, since it could open it again; with a uid that owns nothing here, a
+/// directory of `sources/` it can enter but not list is `unlisted`, since the state's file names
+/// are fixed. A walk that cannot be handed to that user fails the check rather than passing it.
+#[test]
+fn the_fetch_state_check_reports_what_the_session_could_open_unlisted() -> Result<()> {
+    let root = scratch("fetch-state-unlisted")?;
+    let data = root.join("data");
+    let own_uid = String::from_utf8(Command::new("id").arg("-u").output()?.stdout)?;
+    let result = (|| -> Result<()> {
+        let files = state_files(&data)?;
+        for file in &files {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000))?;
+        }
+        let mut shut = files
+            .iter()
+            .map(|file| walked("owned", file))
+            .collect::<Vec<_>>();
+        shut.sort();
+        let owned = walk_state(&data, AS_THIS_USER, own_uid.trim())?;
+        ensure!(
+            owned == shut,
+            "what the session's user shut was not reported: {owned:?}"
+        );
+
+        let entered = data.join("sources/entered");
+        std::fs::create_dir_all(&entered)?;
+        std::fs::set_permissions(&entered, std::fs::Permissions::from_mode(0o100))?;
+        let unlisted = walk_state(&data, AS_THIS_USER, OTHER_UID)?;
+        std::fs::set_permissions(&entered, std::fs::Permissions::from_mode(0o755))?;
+        ensure!(
+            unlisted == [walked("unlisted", &entered)],
+            "a directory the session's user can enter but not list was not reported: {unlisted:?}"
+        );
+
+        ensure!(
+            walk_state(&data, "as_agent_user() { return 3; }", OTHER_UID).is_err(),
+            "a walk that could not be handed to the session's user passed the check"
+        );
+        Ok(())
+    })();
+    remove_scratch(&root)?;
+    result
+}
+
+/// A share where the session's user could open a file of the fetch's own state without listing
+/// it starts no session: through a directory it can enter but not list, or through a link to a
+/// directory it can enter. Each refusal names the path.
+#[test]
+fn the_cycle_refuses_a_session_user_that_can_reach_the_fetchs_own_state_unlisted() -> Result<()> {
+    for label in ["unlisted", "linked"] {
+        let rig = CycleRig::new(&format!("fetch-state-{label}"))?;
+        rig.pretend_root()?;
+        let sources = rig.data.join("sources");
+        let reached = sources.join("echo");
+        if label == "unlisted" {
+            std::fs::create_dir_all(&reached)?;
+            std::fs::set_permissions(&reached, std::fs::Permissions::from_mode(0o100))?;
+        } else {
+            let elsewhere = rig.root.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere)?;
+            std::fs::create_dir_all(&sources)?;
+            std::os::unix::fs::symlink(&elsewhere, &reached)?;
+        }
+        std::fs::set_permissions(&sources, std::fs::Permissions::from_mode(0o555))?;
+        rig.lock_share()?;
+        rig.lock_home()?;
+        rig.lock_xdg()?;
+        let output = rig.run();
+        std::fs::set_permissions(&sources, std::fs::Permissions::from_mode(0o755))?;
+        if label == "unlisted" {
+            std::fs::set_permissions(&reached, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let refused = output.and_then(|output| {
+            assert_refused(&rig, &output, "can open by name what it cannot list in ")?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            ensure!(
+                stderr.contains(&format!("{} ", reached.display())),
+                "the refusal does not name {}: {stderr}",
+                reached.display()
+            );
+            Ok(())
+        });
+        rig.remove()?;
+        refused.with_context(|| label.to_owned())?;
+    }
+    Ok(())
+}
+
+/// What the runner refuses over each kind of state the session's user can reach, run as its
+/// `refuse_reachable_state` with this test's user standing in for the session's: a file it can
+/// read, a directory it can enter but not list, a file of its own it shut, and a walk that
+/// fails; each refusal names the path. Control: state it can reach none of starts the session.
+#[test]
+fn the_runner_refuses_each_kind_of_reachable_state() -> Result<()> {
+    let root = scratch("fetch-state-refusals")?;
+    let data = root.join("data");
+    let own_uid = String::from_utf8(Command::new("id").arg("-u").output()?.stdout)?;
+    let refusal = |stand_in: &str, uid: &str| -> Result<String> {
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "AGENT_USER=ctx-agent\nagent_uid={uid}\n{stand_in}\n\
+                 refuse() {{ echo \"$*\"; exit 1; }}\n{}\n{}\nrefuse_reachable_state\necho started",
+                script_function("fetch_state_readable")?,
+                script_function("refuse_reachable_state")?
+            ))
+            .env("CTX_DATA_DIR", &data)
+            .output()
+            .context("running refuse_reachable_state")?;
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    };
+    let result = (|| -> Result<()> {
+        let state = data.join("sources/echo/state.json");
+        std::fs::create_dir_all(data.join("sources/echo"))?;
+        std::fs::write(&state, "{}\n")?;
+        let readable = refusal(AS_THIS_USER, OTHER_UID)?;
+        ensure!(
+            readable
+                == format!(
+                    "ctx-agent can read the fetch's own state: {}",
+                    state.display()
+                ),
+            "{readable}"
+        );
+
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o000))?;
+        let owned = refusal(AS_THIS_USER, own_uid.trim())?;
+        ensure!(
+            owned.starts_with(&format!("ctx-agent owns {} ", state.display())),
+            "{owned}"
+        );
+        let closed = refusal(AS_THIS_USER, OTHER_UID)?;
+        ensure!(
+            closed == "started",
+            "state the session cannot reach stopped it: {closed}"
+        );
+
+        let echo = data.join("sources/echo");
+        std::fs::set_permissions(&echo, std::fs::Permissions::from_mode(0o100))?;
+        let unlisted = refusal(AS_THIS_USER, OTHER_UID);
+        std::fs::set_permissions(&echo, std::fs::Permissions::from_mode(0o755))?;
+        let unlisted = unlisted?;
+        ensure!(
+            unlisted.starts_with(&format!(
+                "ctx-agent can open by name what it cannot list in {} ",
+                echo.display()
+            )),
+            "{unlisted}"
+        );
+
+        let failed = refusal("as_agent_user() { return 3; }", OTHER_UID)?;
+        ensure!(
+            failed.starts_with("could not check what ctx-agent can read of the fetch's state"),
+            "{failed}"
+        );
+        Ok(())
+    })();
+    remove_scratch(&root)?;
     result
 }
 
@@ -1003,9 +1500,7 @@ fn the_refusal_pattern_matches_a_real_refusal_and_not_an_escaped_copy() -> Resul
 /// pass fails, in one line, and no chunk starts after that round.
 #[test]
 fn the_maintenance_pass_fails_if_it_moved_the_marker() -> Result<()> {
-    let script = runner_code()?
-        .replace(&script_function("run_thread_round")?, "")
-        .replace(&script_function("run_cross_thread")?, "");
+    let script = runner_code()?;
     let code: Vec<&str> = script
         .lines()
         .map(str::trim)
@@ -1014,19 +1509,19 @@ fn the_maintenance_pass_fails_if_it_moved_the_marker() -> Result<()> {
     let count = |needle: &str| code.iter().filter(|line| line.contains(needle)).count();
 
     ensure!(
-        count("=\"$(ctx marker show --json)\"") == 4,
+        count("=\"$(job_ctx marker show --json)\"") == 4,
         "run-cycle.sh must read the marker into a variable before a session, after a cycle's \
          session, after a pass's round and in read_marker_window, and nowhere else"
     );
     ensure!(
         script_function("read_marker_before")?
-            .contains("marker_before=\"$(ctx marker show --json)\"")
+            .contains("marker_before=\"$(job_ctx marker show --json)\"")
             && script_function("check_session_marker")?
-                .contains("marker_after=\"$(ctx marker show --json)\"")
+                .contains("marker_after=\"$(job_ctx marker show --json)\"")
             && script_function("check_pass_marker")?
-                .contains("marker_after=\"$(ctx marker show --json)\"")
+                .contains("marker_after=\"$(job_ctx marker show --json)\"")
             && script_function("read_marker_window")?
-                .contains("marker_read=\"$(ctx marker show --json)\""),
+                .contains("marker_read=\"$(job_ctx marker show --json)\""),
         "run-cycle.sh does not capture the marker on each side of a session or round and in \
          read_marker_window"
     );
@@ -1171,22 +1666,14 @@ fn the_runner_waits_for_the_server_before_it_starts_a_session() -> Result<()> {
 /// versions, which no other end of a cycle exits with.
 const PROTOCOL_MISMATCH: i32 = 75;
 
-/// Once the server answers, and before anything else of the cycle, the runner asks `ctx
-/// protocol` which protocol version the server speaks and which its own ctx does. A deployment
-/// that rolls the server and the runner one after the other has the two disagree in between,
-/// and a session started then fails partway through its writes. So on a mismatch the runner
-/// runs no other command and starts no session, says so in one line naming both versions, and
-/// exits [`PROTOCOL_MISMATCH`], so the deployment can tell a stop mid-roll from a failure. A
-/// server older than the version header is protocol 0. Equal versions run the cycle as before,
-/// a `ctx protocol` that fails stops the cycle with its own status, as a failed read does, and an
-/// answer that names no number for one of the versions is refused.
-#[test]
-fn the_runner_starts_no_session_while_the_server_speaks_another_protocol() -> Result<()> {
-    let rig = CycleRig::new("protocol-mismatch")?;
-    rig.pretend_root()?;
-    let calls = rig.root.join("ctx-calls");
-    let answer = rig.root.join("protocol-answer");
-    let status = rig.root.join("protocol-status");
+/// A `ctx` stand-in in `rig.bin` that notes each call in `calls` and answers `ctx protocol` with
+/// what `answer` holds and the status `status` holds, and every other read with no windows.
+fn protocol_stand_in(
+    rig: &CycleRig,
+    calls: &std::path::Path,
+    answer: &std::path::Path,
+    status: &std::path::Path,
+) -> Result<()> {
     write_executable(
         &rig.bin.join("ctx"),
         &leased_stand_in(
@@ -1200,7 +1687,28 @@ fn the_runner_starts_no_session_while_the_server_speaks_another_protocol() -> Re
                 status = status.display()
             ),
         )?,
-    )?;
+    )
+}
+
+/// Once the server answers, and before anything else of the cycle, the runner asks `ctx
+/// protocol` which protocol version the server speaks and which its own ctx does. A deployment
+/// that rolls the server and the runner one after the other has the two disagree in between,
+/// and a session started then fails partway through its writes. So on a mismatch the runner
+/// runs no other command and starts no session, says so in one line naming both versions, and
+/// exits [`PROTOCOL_MISMATCH`], so the deployment can tell a stop mid-roll from a failure. That
+/// covers a server of protocol 4 beside this release's runner: its answers name no `author_kind`,
+/// which this release's skills read as neither an agent's nor a bot's, so a server rolled back
+/// alone gets no session either. Equal versions run the cycle as before, a `ctx protocol` that
+/// fails stops the cycle with its own status, as a failed read does, and an answer that names no
+/// number for one of the versions is refused.
+#[test]
+fn the_runner_starts_no_session_while_the_server_speaks_another_protocol() -> Result<()> {
+    let rig = CycleRig::new("protocol-mismatch")?;
+    rig.pretend_root()?;
+    let calls = rig.root.join("ctx-calls");
+    let answer = rig.root.join("protocol-answer");
+    let status = rig.root.join("protocol-status");
+    protocol_stand_in(&rig, &calls, &answer, &status)?;
     let run = |said: &str, code: u8| -> Result<(std::process::Output, String)> {
         std::fs::write(&answer, format!("{said}\n"))?;
         std::fs::write(&status, format!("{code}\n"))?;
@@ -1211,18 +1719,23 @@ fn the_runner_starts_no_session_while_the_server_speaks_another_protocol() -> Re
         }
         Ok((output, called))
     };
-    let newer = run(&protocol_answer(1, 2), 0)?;
-    let older = run(&protocol_answer(1, 0), 0)?;
-    let same = run(&protocol_answer(1, 1), 0)?;
+    let newer = run(&protocol_answer(VERSION, VERSION + 1), 0)?;
+    let older = run(&protocol_answer(VERSION + 1, VERSION), 0)?;
+    let before_author_kind = run(&protocol_answer(VERSION, 4), 0)?;
+    let same = run(&protocol_answer(VERSION, VERSION), 0)?;
     let failed = run("{\"ok\":false}", 2)?;
     let unnamed = run(
-        "{\"version\":1,\"command\":\"protocol\",\"data\":{\"client\":1}}",
+        &format!("{{\"version\":1,\"command\":\"protocol\",\"data\":{{\"client\":{VERSION}}}}}"),
         0,
     )?;
     let omp = rig.omp_started();
     rig.remove()?;
 
-    for (what, (output, called), server) in [("newer", &newer, 2), ("older", &older, 0)] {
+    for (what, (output, called), client, server) in [
+        ("newer", &newer, VERSION, VERSION + 1),
+        ("older", &older, VERSION + 1, VERSION),
+        ("protocol 4", &before_author_kind, VERSION, 4),
+    ] {
         let stderr = String::from_utf8_lossy(&output.stderr);
         ensure!(
             output.status.code() == Some(PROTOCOL_MISMATCH),
@@ -1236,7 +1749,8 @@ fn the_runner_starts_no_session_while_the_server_speaks_another_protocol() -> Re
         ensure!(
             said.len() == 1
                 && said.iter().all(|line| {
-                    line.contains(&format!("protocol {server}")) && line.contains("protocol 1")
+                    line.contains(&format!("speaks protocol {server} "))
+                        && line.contains(&format!("speaks protocol {client};"))
                 }),
             "a {what} server: the runner did not say once which versions differ: {said:?}"
         );
@@ -1293,6 +1807,46 @@ fn the_runner_refuses_a_window_cap_that_is_not_a_positive_number() -> Result<()>
         if result.is_err() {
             break;
         }
+    }
+    rig.remove()?;
+    result
+}
+
+/// The job's timeout is optional and a positive whole number of seconds: anything else is refused
+/// before anything is prepared for a session, as a bad window cap is. Its control: the same rig
+/// with a valid timeout gets past the check.
+#[test]
+fn the_runner_refuses_a_job_timeout_that_is_not_a_positive_number() -> Result<()> {
+    let rig = CycleRig::new("job-timeout-bad")?;
+    rig.pretend_root()?;
+    rig.nothing_pending()?;
+    let mut result = Ok(());
+    for value in ["0", "00", "060", "-1", "3.5", "an hour"] {
+        let output = rig
+            .command()?
+            .env("CTX_JOB_TIMEOUT_SECONDS", value)
+            .output()
+            .context("running run-cycle.sh with a bad job timeout")?;
+        result = assert_refused(&rig, &output, "CTX_JOB_TIMEOUT_SECONDS")
+            .with_context(|| format!("CTX_JOB_TIMEOUT_SECONDS={value:?}"));
+        if result.is_err() {
+            break;
+        }
+    }
+    if result.is_ok() {
+        let output = rig
+            .command()?
+            .env("CTX_JOB_TIMEOUT_SECONDS", "3600")
+            .output()
+            .context("running run-cycle.sh with a job timeout")?;
+        result = if String::from_utf8_lossy(&output.stderr).contains("CTX_JOB_TIMEOUT_SECONDS") {
+            Err(anyhow::anyhow!(
+                "control: a valid job timeout was refused: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ))
+        } else {
+            Ok(())
+        };
     }
     rig.remove()?;
     result
@@ -1708,6 +2262,37 @@ fn the_session_loads_omps_native_module_from_the_directory_the_cycle_checks() ->
     Ok(())
 }
 
+/// `CTX_SESSION_CLOCK_FILE` sets the read tool's clock, for tests only (`runner/ctx-record.ts`):
+/// a job whose environment names it must not move a session's clock, so the runner unsets it and
+/// the session's omp never sees it. Its control: the same run gives the session the variables the
+/// runner does set, such as its end time.
+#[test]
+fn a_test_clock_in_the_jobs_environment_does_not_reach_the_session() -> Result<()> {
+    let rig = CycleRig::new("clock-file-unset")?;
+    rig.pretend_root()?;
+    let seen = rig.root.join("clock-file-seen");
+    let output = rig.run_through_the_session_with(
+        "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\",\"listed_pointers\":[]}]}}'\n",
+        &format!(
+            "#!/bin/sh\nprintf '%s %s\\n' \"${{CTX_SESSION_CLOCK_FILE-unset}}\" \"${{CTX_SESSION_ENDS_AT-unset}}\" >> '{}'\n",
+            seen.display()
+        ),
+        &[("CTX_SESSION_CLOCK_FILE", "/elsewhere/clock")],
+    )?;
+    let recorded = std::fs::read_to_string(&seen).unwrap_or_default();
+    rig.remove()?;
+    ensure!(
+        !recorded.is_empty()
+            && recorded.lines().all(|line| {
+                line.strip_prefix("unset ")
+                    .is_some_and(|ends_at| ends_at.parse::<u64>().is_ok())
+            }),
+        "the session's omp saw the job's test clock, or no end time: {recorded:?}; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 /// omp sources `~/.bashrc` when it builds its shell snapshot, so a startup file the session's
 /// user can rewrite is a program it can name.
 #[test]
@@ -1841,16 +2426,23 @@ fn run_prepare_context(
     agent_test: &str,
     lock_sessions: bool,
 ) -> Result<(std::process::Output, String, Option<String>)> {
-    run_prepare_context_for(label, &["w1"], ctx_script, agent_test, lock_sessions)
+    run_prepare_context_for(label, &["w1"], ctx_script, agent_test, lock_sessions, false)
 }
 
-/// [`run_prepare_context`] for a pending answer naming `windows`.
+/// [`run_prepare_context`] for a pending answer naming `windows`. With `retry`, the same shell
+/// prepares the context again for a retry's file, as the runner does before a fresh session, and
+/// the file answered is the retry's. `date +%s` answers what `clock` beside the `ctx` stand-in
+/// holds, 1000 until the stand-in moves it, and each `timeout` writes its first two arguments to
+/// the run's standard error as `test: timeout <a> <b>` (through descriptor 3, past the runner's
+/// `2>/dev/null`) before it runs the real one. A termination signal to the run (the stand-in finds
+/// its process in `RUNNER_PID`) sets `run_terminated`, as the trap `start_session` installs does.
 fn run_prepare_context_for(
     label: &str,
     windows: &[&str],
     ctx_script: &str,
     agent_test: &str,
     lock_sessions: bool,
+    retry: bool,
 ) -> Result<(std::process::Output, String, Option<String>)> {
     let root = scratch(label)?;
     let bin = root.join("bin");
@@ -1859,6 +2451,7 @@ fn run_prepare_context_for(
     std::fs::create_dir_all(&sessions)?;
     write_executable(&bin.join("ctx"), ctx_script)?;
     write_executable(&bin.join("chown"), "#!/bin/sh\nexit 0\n")?;
+    std::fs::write(bin.join("clock"), "1000\n")?;
     if lock_sessions {
         std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o555))?;
     }
@@ -1867,16 +2460,28 @@ fn run_prepare_context_for(
         "data": { "windows": windows.iter().map(|w| serde_json::json!({ "window": w })).collect::<Vec<_>>() },
     })
     .to_string();
+    let again = if retry {
+        "context_file=\"$CTX_DATA_DIR/agent-sessions/$execution-retry.context.json\"\n\
+         prepare_context \"$pending\"\n"
+    } else {
+        ""
+    };
     let path = std::env::var("PATH").context("PATH is not set")?;
     let script = format!(
-        "set -eu\nCTX_DATA_DIR='{}'\nexecution=ctx-agent-test-1\nAGENT_USER=ctx-agent\n\
-         CONTEXT_BYTES=49152\ncontext_seconds_left=60\ncontext_subjects_left=30\n\
+        "set -eu\nexec 3>&2\nRUNNER_PID=$$\nexport RUNNER_PID\ntrap 'run_terminated=1' TERM\n\
+         CTX_DATA_DIR='{}'\nexecution=ctx-agent-test-1\nAGENT_USER=ctx-agent\n\
+         CONTEXT_BYTES=49152\nCONTEXT_SECONDS=60\nCONTEXT_SUBJECTS=30\n\
+         CONTEXT_CYCLE_SECONDS=520\ncontext_seconds_left=520\n\
          context_file=\"$CTX_DATA_DIR/agent-sessions/$execution.context.json\"\n\
-         as_agent_user() {{ {agent_test}; }}\n{}\n{}\n{}\n\
+         date() {{ if [ \"$*\" = +%s ]; then cat '{}'; else command date \"$@\"; fi; }}\n\
+         timeout() {{ echo \"test: timeout $1 $2\" >&3; command timeout \"$@\"; }}\n\
+         as_agent_user() {{ {agent_test}; }}\n{}\n{}\n{}\n{}\n\
          pending='{pending}'\n\
-         prepare_context \"$pending\"\nprintf '%s' \"$context_prompt\"\n",
+         prepare_context \"$pending\"\n{again}printf '%s' \"$context_prompt\"\n",
         root.join("data").display(),
+        bin.join("clock").display(),
         script_function("refuse")?,
+        script_function("bound_context")?,
         script_function("write_context")?,
         script_function("prepare_context")?,
     );
@@ -1886,7 +2491,12 @@ fn run_prepare_context_for(
         .env("PATH", format!("{}:{path}", bin.display()))
         .output()
         .context("running prepare_context")?;
-    let written = std::fs::read_to_string(sessions.join("ctx-agent-test-1.context.json")).ok();
+    let file = if retry {
+        "ctx-agent-test-1-retry.context.json"
+    } else {
+        "ctx-agent-test-1.context.json"
+    };
+    let written = std::fs::read_to_string(sessions.join(file)).ok();
     let prompt = String::from_utf8_lossy(&output.stdout).into_owned();
     remove_scratch(&root)?;
     Ok((output, prompt, written))
@@ -1984,39 +2594,495 @@ fn the_runner_goes_on_when_context_fails() -> Result<()> {
     Ok(())
 }
 
-/// The cycle's subjects are one budget across its windows: once a read has used them all, the
-/// windows after it are not read and say why, and the cycle goes on. The file is one line of
-/// compact JSON.
-#[test]
-fn the_runner_spends_one_subject_budget_across_windows() -> Result<()> {
-    let thirty: Vec<String> = (0..30).map(|n| format!("\"K-{n}\"")).collect();
-    let stub = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/calls\"\nprintf '%s\\n' '{{\"ok\":true,\"data\":{{\"window\":\"w\",\"subjects\":[{}],\"items\":[]}}}}'\n",
-        thirty.join(",")
-    );
-    let (output, _, written) =
-        run_prepare_context_for("context-budget", &["w1", "w2"], &stub, "return 1", false)?;
-    ensure!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+/// A `ctx` stand-in that answers each window's context read as `ctx context` does for a window
+/// naming as many subjects as `named` gives it (the arms of a `case` on `$window`, which may also
+/// move `$clock` on, as a read that takes that long, or answer otherwise and exit): at most
+/// `--max-subjects` of them, with one item, and its own arguments as `asked`, so the file shows
+/// what each read was asked.
+fn context_stand_in(named: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+window="$3" max="$5" asked="$*" clock="$(dirname "$0")/clock"
+case "$window" in {named} esac
+[ "$named" -le "$max" ] || named="$max"
+jq -nc --arg window "$window" --arg asked "$asked" --argjson n "$named" \
+	'{{ok: true, data: {{window: $window, asked: $asked, subjects: [range($n) | "K-\(. + 1)"], items: [{{ref: "K-1", title: "t", status: "done", links: []}}]}}}}'
+"#
+    )
+}
+
+/// The arm of [`context_stand_in`] for a window naming `named` subjects whose read takes 61
+/// seconds, past its 60.
+fn slow_read(named: usize) -> String {
+    format!("named={named}; echo $(($(cat \"$clock\") + 61)) >\"$clock\"")
+}
+
+/// One window's entry in a context file.
+#[derive(Debug)]
+struct ContextWindow {
+    window: String,
+    subjects: usize,
+    items: usize,
+    unavailable: Option<String>,
+    /// The arguments its read was given, as [`context_stand_in`] answers them.
+    asked: String,
+}
+
+/// Each window of the context file, in order, once it is checked to be one line of compact JSON.
+fn context_windows(written: Option<String>) -> Result<Vec<ContextWindow>> {
     let written = written.context("no context file was written")?;
     ensure!(
         written.trim_end().lines().count() == 1,
         "the context file is not one line of compact JSON: {written}"
     );
     let written: serde_json::Value = serde_json::from_str(&written)?;
-    ensure!(
-        written
-            .pointer("/windows/1/unavailable")
+    let text = |entry: &serde_json::Value, key: &str| {
+        entry
+            .get(key)
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|reason| reason.contains("budget")),
-        "the second window was not marked as past the cycle's budget: {written}"
+            .map(str::to_owned)
+    };
+    written
+        .get("windows")
+        .and_then(serde_json::Value::as_array)
+        .with_context(|| format!("the file holds no windows: {written}"))?
+        .iter()
+        .map(|entry| {
+            Ok(ContextWindow {
+                window: text(entry, "window")
+                    .with_context(|| format!("an entry names no window: {entry}"))?,
+                subjects: entry
+                    .get("subjects")
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(0, Vec::len),
+                items: entry
+                    .get("items")
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(0, Vec::len),
+                unavailable: text(entry, "unavailable"),
+                asked: text(entry, "asked").unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// Each window's id, subject count and whether it has context, for comparing a file at once.
+fn context_counts(windows: &[ContextWindow]) -> Vec<(&str, usize, bool)> {
+    windows
+        .iter()
+        .map(|w| (w.window.as_str(), w.subjects, w.unavailable.is_none()))
+        .collect()
+}
+
+/// The read of a window given its whole budget, as the stand-in reports its arguments.
+const WHOLE_BUDGET: &str = "--max-subjects 30 --seconds 60";
+
+/// The lines of `stderr` that say a window's budget for context is spent.
+fn spent_lines(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .filter(|line| line.contains("budget for context is spent"))
+        .collect()
+}
+
+/// The line that says a window's budget for context is spent, after what its read used.
+const SPENT: &str = "; the window's budget for context is spent (30 subjects, 60 s), so any subject past it goes without context";
+
+/// The window's budget is its own, as in the production cycle where the first of three windows
+/// used all 30 subjects: every window that needs context is read with the whole budget, under
+/// the 65 seconds the runner allows it, and gets its context, and the runner names each window
+/// and what its read used.
+#[test]
+fn the_runner_reads_every_windows_context_with_a_budget_of_its_own() -> Result<()> {
+    let (output, _, written) = run_prepare_context_for(
+        "context-each-window",
+        &["w1", "w2", "w3"],
+        &context_stand_in("*) named=30 ;;"),
+        "return 1",
+        false,
+        false,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let windows = context_windows(written)?;
+    ensure!(
+        context_counts(&windows) == [("w1", 30, true), ("w2", 30, true), ("w3", 30, true)],
+        "the windows did not each get their context: {windows:?}; stderr: {stderr}"
     );
     ensure!(
-        String::from_utf8_lossy(&output.stderr).contains("budget for context is spent"),
-        "the runner did not say the budget was spent"
+        windows.iter().all(|w| w.asked.ends_with(WHOLE_BUDGET)),
+        "a window was not read with the whole budget: {windows:?}"
+    );
+    ensure!(
+        stderr.matches("test: timeout --foreground 65\n").count() == 3,
+        "each read did not run under the runner's 65 seconds: {stderr}"
+    );
+    for window in ["w1", "w2", "w3"] {
+        let line =
+            format!("run-cycle: context of window {window}: 30 subject(s), 1 item(s), 0 s{SPENT}");
+        ensure!(
+            stderr.lines().any(|said| said == line),
+            "the runner did not say what window {window} used: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// A window's subjects are its own budget: a window that names more than that is read up to the
+/// budget, the runner says that window's budget is spent, and the next window is still read with
+/// a budget of its own.
+#[test]
+fn a_window_past_its_subject_budget_stops_there_and_the_next_gets_its_own() -> Result<()> {
+    let (output, _, written) = run_prepare_context_for(
+        "context-budget",
+        &["w1", "w2"],
+        &context_stand_in("w1) named=45 ;; *) named=12 ;;"),
+        "return 1",
+        false,
+        false,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let windows = context_windows(written)?;
+    ensure!(
+        context_counts(&windows) == [("w1", 30, true), ("w2", 12, true)],
+        "the windows did not each get their own budget: {windows:?}; stderr: {stderr}"
+    );
+    ensure!(
+        windows
+            .get(1)
+            .is_some_and(|w| w.asked.ends_with(WHOLE_BUDGET)),
+        "the second window was not read with a budget of its own: {windows:?}"
+    );
+    ensure!(
+        spent_lines(&stderr)
+            == [format!(
+                "run-cycle: context of window w1: 30 subject(s), 1 item(s), 0 s{SPENT}"
+            )],
+        "the runner did not say that the first window's budget, and only its, was spent: {stderr}"
+    );
+    ensure!(
+        stderr
+            .lines()
+            .any(|line| line == "run-cycle: context of window w2: 12 subject(s), 1 item(s), 0 s"),
+        "the runner did not say what the second window used: {stderr}"
+    );
+    Ok(())
+}
+
+/// A window's time is its own budget too: a read that runs past its 60 seconds spends that
+/// window's budget, and the next window is read with the whole time again.
+#[test]
+fn a_window_past_its_time_budget_leaves_the_next_its_own() -> Result<()> {
+    let (output, _, written) = run_prepare_context_for(
+        "context-time-budget",
+        &["w1", "w2"],
+        &context_stand_in(&format!("w1) {} ;; *) named=3 ;;", slow_read(3))),
+        "return 1",
+        false,
+        false,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let windows = context_windows(written)?;
+    ensure!(
+        context_counts(&windows) == [("w1", 3, true), ("w2", 3, true)],
+        "a window after one that ran its whole time did not get its context: {windows:?}; stderr: {stderr}"
+    );
+    ensure!(
+        windows
+            .get(1)
+            .is_some_and(|w| w.asked.ends_with(WHOLE_BUDGET)),
+        "the second window was not read with the whole time: {windows:?}"
+    );
+    ensure!(
+        spent_lines(&stderr)
+            == [format!(
+                "run-cycle: context of window w1: 3 subject(s), 1 item(s), 61 s{SPENT}"
+            )],
+        "the runner did not say that the first window's time, and only its, was spent: {stderr}"
+    );
+    ensure!(
+        stderr
+            .lines()
+            .any(|line| line == "run-cycle: context of window w2: 3 subject(s), 1 item(s), 0 s"),
+        "the runner did not say what the second window used: {stderr}"
+    );
+    Ok(())
+}
+
+/// A read that fails, or answers without a subject and an item list, leaves only its own window
+/// `unavailable`: the windows around it keep their context, and the one after it is read with
+/// its whole budget.
+#[test]
+fn a_window_whose_read_fails_leaves_the_next_its_whole_budget() -> Result<()> {
+    for (label, failing) in [
+        ("context-middle-fails", "exit 7"),
+        (
+            "context-middle-malformed",
+            "printf '%s\\n' '{\"ok\":true,\"data\":{\"window\":\"w2\",\"subjects\":\"K-1\",\"items\":[]}}'; exit 0",
+        ),
+    ] {
+        let (output, _, written) = run_prepare_context_for(
+            label,
+            &["w1", "w2", "w3"],
+            &context_stand_in(&format!("w2) {failing} ;; *) named=5 ;;")),
+            "return 1",
+            false,
+            false,
+        )?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "{label}: {stderr}");
+        let windows = context_windows(written)?;
+        ensure!(
+            context_counts(&windows) == [("w1", 5, true), ("w2", 0, false), ("w3", 5, true)],
+            "{label}: the windows around a failed read did not keep their context: {windows:?}; \
+             stderr: {stderr}"
+        );
+        ensure!(
+            windows.get(1).and_then(|w| w.unavailable.as_deref())
+                == Some("the runner could not read this window's context")
+                && windows.get(2).is_some_and(|w| w.asked.ends_with(WHOLE_BUDGET)),
+            "{label}: the failed window or the one after it was not handled as its own: {windows:?}"
+        );
+        ensure!(
+            stderr.lines().any(|line| line
+                == "run-cycle: the context of window w2 could not be read; the cycle goes on without it")
+                && spent_lines(&stderr).is_empty(),
+            "{label}: the runner did not say the second window's read failed, or said a budget \
+             was spent: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// A read that `ctx` answers, but whose context source gave nothing (it failed, or ran out of
+/// time), keeps the answer's `unavailable` in the file, and the window's line says so, so the job
+/// log tells a source that failed from one that found nothing. The reason is the source's own
+/// text, which no redaction has read, so the line does not copy it: a credential in it, or a
+/// backslash that would break the line, stays out of the job log.
+#[test]
+fn a_windows_line_says_when_its_context_source_gave_nothing() -> Result<()> {
+    let subjects: Vec<String> = (1..=30).map(|n| format!("K-{n}")).collect();
+    let token = format!("ghp_{}", "A".repeat(36));
+    for reason in [
+        "the context source exited with status 3".to_owned(),
+        format!("the tracker refused {token}"),
+        "service\\ncontinued\\c".to_owned(),
+    ] {
+        let answer = serde_json::json!({
+            "ok": true,
+            "data": { "window": "w1", "subjects": subjects, "items": [], "unavailable": reason },
+        });
+        let (output, _, written) = run_prepare_context_for(
+            "context-source-failed",
+            &["w1"],
+            &format!("#!/bin/sh\nprintf '%s\\n' '{answer}'\n"),
+            "return 1",
+            false,
+            false,
+        )?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "{stderr}");
+        let windows = context_windows(written)?;
+        ensure!(
+            windows.first().and_then(|w| w.unavailable.as_deref()) == Some(reason.as_str()),
+            "the answer's unavailable was not kept: {windows:?}"
+        );
+        let said: Vec<&str> = stderr
+            .lines()
+            .filter(|line| !line.starts_with("test: "))
+            .collect();
+        ensure!(
+            said == [format!(
+                "run-cycle: context of window w1: 30 subject(s), 0 item(s), 0 s; unavailable{SPENT}"
+            )] && !stderr.contains("ghp_"),
+            "the window's line does not say, in one whole line and without the source's text, \
+             that its context source gave nothing ({reason:?}): {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// A retry's session gets a context file of its own, prepared in the same run, and each window
+/// in it is read with its own subjects again, whatever the first preparation used.
+#[test]
+fn a_retrys_context_reads_each_window_with_a_budget_of_its_own() -> Result<()> {
+    let (output, _, written) = run_prepare_context_for(
+        "context-retry",
+        &["w1", "w2"],
+        &context_stand_in("w1) named=45 ;; *) named=12 ;;"),
+        "return 1",
+        false,
+        true,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let windows = context_windows(written)?;
+    ensure!(
+        context_counts(&windows) == [("w1", 30, true), ("w2", 12, true)]
+            && windows.iter().all(|w| w.asked.ends_with(WHOLE_BUDGET)),
+        "the retry's windows were not each read with a budget of their own: {windows:?}; \
+         stderr: {stderr}"
+    );
+    ensure!(
+        spent_lines(&stderr).len() == 2,
+        "each preparation did not say only the first window's budget was spent: {stderr}"
+    );
+    Ok(())
+}
+
+/// The cycle's time is the first preparation's and the retry's together: the retry's reads get
+/// only what the first left. Five windows whose reads take 61 seconds each use 305 of the 520
+/// seconds the first time; the retry's first three reads get 60 seconds each, the fourth the 32
+/// left, and the fifth none.
+#[test]
+fn a_retrys_context_reads_get_only_the_time_the_first_left() -> Result<()> {
+    let (output, _, written) = run_prepare_context_for(
+        "context-retry-time",
+        &["w1", "w2", "w3", "w4", "w5"],
+        &context_stand_in(&format!("*) {} ;;", slow_read(3))),
+        "return 1",
+        false,
+        true,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let retry = context_windows(written)?;
+    ensure!(
+        context_counts(&retry)
+            == [
+                ("w1", 3, true),
+                ("w2", 3, true),
+                ("w3", 3, true),
+                ("w4", 3, true),
+                ("w5", 0, false)
+            ]
+            && retry
+                .iter()
+                .take(3)
+                .all(|w| w.asked.ends_with(WHOLE_BUDGET))
+            && retry
+                .get(3)
+                .is_some_and(|w| w.asked.ends_with("--max-subjects 30 --seconds 32"))
+            && retry.get(4).and_then(|w| w.unavailable.as_deref())
+                == Some("the cycle's time for context was spent"),
+        "the retry's reads were not held to what the first preparation left of the cycle's \
+         time: {retry:?}; stderr: {stderr}"
+    );
+    Ok(())
+}
+
+/// The cycle's reads share one budget of time, 520 seconds, eight windows' reads, whatever caps
+/// the deployment sets, so a source that hangs cannot use up the job: each read gets at most what
+/// is left of it, and a window past it is `unavailable` and said so in one line, while each
+/// window still gets its own 30 subjects. Ten windows whose reads take 61 seconds each: the
+/// first eight get 60 seconds, the ninth the 32 left, and the tenth none.
+#[test]
+fn a_cycles_context_reads_share_one_budget_of_time() -> Result<()> {
+    let windows = ["w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10"];
+    let (output, _, written) = run_prepare_context_for(
+        "context-cycle-time",
+        &windows,
+        &context_stand_in(&format!("*) {} ;;", slow_read(3))),
+        "return 1",
+        false,
+        false,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let read = context_windows(written)?;
+    let mut expected: Vec<(&str, usize, bool)> = windows.iter().map(|w| (*w, 3, true)).collect();
+    if let Some(last) = expected.last_mut() {
+        *last = ("w10", 0, false);
+    }
+    ensure!(
+        context_counts(&read) == expected,
+        "the windows past the cycle's time were read, or those within it were not: {read:?}; \
+         stderr: {stderr}"
+    );
+    ensure!(
+        read.iter().take(8).all(|w| w.asked.ends_with(WHOLE_BUDGET))
+            && read
+                .get(8)
+                .is_some_and(|w| w.asked.ends_with("--max-subjects 30 --seconds 32"))
+            && read.get(9).and_then(|w| w.unavailable.as_deref())
+                == Some("the cycle's time for context was spent"),
+        "the reads did not each get what was left of the cycle's time: {read:?}"
+    );
+    ensure!(
+        stderr.matches("test: timeout --foreground 65\n").count() == 8
+            && stderr.matches("test: timeout --foreground 37\n").count() == 1
+            && stderr.lines().any(|line| line
+                == "run-cycle: the cycle's time for context is spent; window w10 goes without it"),
+        "the runner did not stop reading at the cycle's time, or did not say so: {stderr}"
+    );
+    Ok(())
+}
+
+/// A run told to stop starts no further context read: the window being read when the signal came
+/// is kept, and the windows after it are not read.
+#[test]
+fn a_termination_stops_the_context_reads_before_the_next_window() -> Result<()> {
+    let (output, _, written) = run_prepare_context_for(
+        "context-terminated",
+        &["w1", "w2", "w3"],
+        &context_stand_in("w1) named=3; kill -TERM \"$RUNNER_PID\" ;; *) named=3 ;;"),
+        "return 1",
+        false,
+        false,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let read = context_windows(written)?;
+    ensure!(
+        context_counts(&read) == [("w1", 3, true)] && stderr.matches("test: timeout ").count() == 1,
+        "the runner went on reading context after the signal: {read:?}; stderr: {stderr}"
+    );
+    Ok(())
+}
+
+/// With each window's own budget, several windows can bring items, and together they can pass
+/// the file's 49,152 bytes when each alone fits. The window whose items take the most bytes then
+/// loses them first, one window at a time, as a thread worker's and a maintenance chunk's file
+/// do, so the other windows keep theirs, and one line names the file and what it lost.
+#[test]
+fn a_context_file_past_its_bound_drops_the_largest_windows_items_first() -> Result<()> {
+    let stand_in = r#"#!/bin/sh
+window="$3"
+case "$window" in w1) n=30 ;; *) n=10 ;; esac
+jq -nc --arg window "$window" --argjson n "$n" \
+	'{ok: true, data: {window: $window, subjects: [range($n) | "K-\(.)"], items: [range($n) | {ref: "K-\(.)", title: ("x" * 1000), status: "done", links: []}]}}'
+"#;
+    let (output, _, written) = run_prepare_context_for(
+        "context-bound",
+        &["w1", "w2", "w3"],
+        stand_in,
+        "return 1",
+        false,
+        false,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let bytes = written.as_deref().map_or(0, |file| file.trim_end().len());
+    ensure!(
+        bytes < 49_152,
+        "the context file holds {bytes} bytes, past its bound"
+    );
+    let windows = context_windows(written)?;
+    let items: Vec<(&str, usize)> = windows
+        .iter()
+        .map(|w| (w.window.as_str(), w.items))
+        .collect();
+    ensure!(
+        items == [("w1", 0), ("w2", 10), ("w3", 10)]
+            && windows.first().and_then(|w| w.unavailable.as_deref())
+                == Some("context items exceeded the file limit"),
+        "the largest window did not lose its items alone: {windows:?}; stderr: {stderr}"
+    );
+    ensure!(
+        stderr.lines().any(|line| line
+            == "run-cycle: ctx-agent-test-1 context over its bound: items left out of 1 of 3 entries"),
+        "the runner did not say which file lost what: {stderr}"
     );
     Ok(())
 }
@@ -2310,7 +3376,7 @@ fn the_whole_runner_works_a_large_window_a_page_a_cycle() -> Result<()> {
         String::from_utf8_lossy(&after_the_last.stderr)
     );
     ensure!(
-        prompt.contains("window-result") && prompt.contains("Never run ctx marker advance"),
+        prompt.contains("window-result") && prompt.contains("You never move the marker"),
         "the prompt does not tell the session to report its dispositions and leave the marker: \
          {prompt}"
     );
@@ -2699,6 +3765,9 @@ struct RootCycle<'a> {
     /// What `omp` writes to its standard output, and its exit status.
     events: &'a str,
     status: i32,
+    /// The mode of the fetch's own state on the share, root's, when there is any: the cursors,
+    /// the lags and one file of the sources' state.
+    state: Option<u32>,
 }
 
 const READABLE: &str = "20261108T182845Z-0000";
@@ -2729,6 +3798,14 @@ fn run_as_root(label: &str, cycle: &RootCycle<'_>) -> Result<(std::process::Outp
     std::fs::create_dir(&later)?;
     if let Some((window, shape)) = cycle.later {
         make_window(&later.join(window), shape)?;
+    }
+    if let Some(mode) = cycle.state {
+        std::fs::create_dir_all(rig.data.join("sources/echo"))?;
+        for file in ["cursors.json", "lag.json", "sources/echo/state.json"] {
+            let path = rig.data.join(file);
+            std::fs::write(&path, "{}\n")?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+        }
     }
     rig.lock_share()?;
     rig.lock_home()?;
@@ -2831,6 +3908,7 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
                 listed: &[UNREADABLE],
                 events: &finished,
                 status: 0,
+                state: None,
             },
         )?;
         ensure!(
@@ -2850,6 +3928,7 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
             listed: &[UNREADABLE],
             events: &finished,
             status: 0,
+            state: None,
         },
     )?;
     ensure!(
@@ -2866,6 +3945,7 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
             listed: &[READABLE],
             events: &refused,
             status: 1,
+            state: None,
         },
     )?;
     ensure!(
@@ -2887,6 +3967,7 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
             listed: &[READABLE, UNREADABLE],
             events: &written,
             status: 0,
+            state: None,
         },
     )?;
     let passed = format!(
@@ -2901,214 +3982,171 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
     Ok(())
 }
 
+/// The fetch's own state on the share, the cursors, the lags and the sources' state, which can
+/// name what the deployment excludes: where `ctx-agent` can read it, mode 0644, the cycle fails
+/// before its session, naming each file; closed to it, mode 0600 as the fetch writes it, the
+/// session starts and the cycle finishes. The session's user is a real second user, so each check
+/// is the kernel's.
+///
+/// Runs as root only where `CI=true` or `CTX_TEST_THROWAWAY_MACHINE=1`, as
+/// [`an_unreadable_window_fails_the_cycle_as_root`] does.
 #[test]
 #[ignore = "makes and removes the user ctx-agent: runs as root only with CI=true or CTX_TEST_THROWAWAY_MACHINE=1"]
-fn no_file_a_review_session_can_read_holds_a_worker_verdict_as_root() -> Result<()> {
+fn the_fetchs_own_state_open_to_ctx_agent_fails_the_cycle_as_root() -> Result<()> {
     let _user = AgentUser::make()?;
-    for (label, open) in [
-        ("review-isolation-closed", false),
-        ("review-isolation-open", true),
-    ] {
-        review_isolation_mode(label, open)?;
-    }
-    Ok(())
-}
-
-/// One control mode of [`no_file_a_review_session_can_read_holds_a_worker_verdict_as_root`]:
-/// `open` renders `CTX_REVIEW_CLOSED_PATHS` the way Cloud Storage FUSE would (0755/0644), which
-/// the isolation check must refuse; closed (0700/0600) lets the review start.
-fn review_isolation_mode(label: &str, open: bool) -> Result<()> {
-    use crate::thread_fixtures::{answer, thread};
-    use serde_json::json;
-
-    // Keep the fixtures for inspection, including on failure.
-    let h = std::mem::ManuallyDrop::new(crate::thread_fixtures::Harness::new(label)?);
-    prepare_review_isolation_fixture(&h)?;
-    let mut assigned = thread("A", 1, &["w1"]);
-    assigned
-        .as_object_mut()
-        .context("thread fixture is not a JSON object")?
-        .insert("records".into(), json!(["decisions/x.md"]));
-    h.put("pending", &answer(&[("w1", None)], &[assigned]))?;
-    h.put(
-        "answers",
-        &json!([{"text": concat!(
-            "record-review {\"thread\":\"A\",\"record\":\"decisions/x.md\",",
-            "\"verdict\":\"unchanged\",\"reason\":\"current\",\"evidence\":[]}\n",
-            "thread-result {\"done\":[{\"thread\":\"A\",\"dispositions\":",
-            "[{\"reason\":\"nothing-new\",\"pointers\":[\"A/0\"]}]}],\"notes\":[]}"
-        )}]),
-    )?;
-
-    write_review_isolation_scripts(&h)?;
-
-    let locking = script_function("lock_round_workers")?.replacen(
-        "lock_round_workers() {",
-        "original_lock_round_workers() {",
-        1,
-    );
-    let script = format!(
-        r#"
-umask 022
-{as_agent}
-{seal}
-{locking}
-chown() {{ command chown "$@"; }}
-getent() {{ command getent "$@"; }}
-lock_round_workers() {{
-    "$TEST_ROOT/scan" > "$TEST_ROOT/before-lock-scan"
-    original_lock_round_workers "$@"
-}}
-agent_group=$(id -g ctx-agent)
-export CTX_DATA_DIR
-CTX_REVIEW_CLOSED_PATHS="$TEST_ROOT/out"
-CTX_REVIEW_WORKERS=1
-TMPDIR="$TEST_ROOT/tmp"
-export TMPDIR
-round_gate_items='[]'
-run_thread_round 1
-"#,
-        as_agent = script_function("as_agent_user")?,
-        seal = script_function("seal_session")?,
-    );
-    let output = h
-        .command(&script)?
-        .env("OUT_DIR_MODE", if open { "0755" } else { "0700" })
-        .env("OUT_FILE_MODE", if open { "0644" } else { "0600" })
-        .output()?;
-    let log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    ensure!(output.status.success(), "{label}: {log}");
-    check_review_isolation_outcome(&h, label, open, &log)
-}
-
-/// Opens [`Harness`](crate::thread_fixtures::Harness)'s tree to the session's user as the mount
-/// would render it, and makes `ctx-agent` a fixture home it owns so the verdict scan has a HOME
-/// to search.
-fn prepare_review_isolation_fixture(h: &crate::thread_fixtures::Harness) -> Result<()> {
-    std::fs::set_permissions(&h.root, std::fs::Permissions::from_mode(0o755))?;
-    std::fs::create_dir_all(h.root.join("tmp"))?;
-    for dir in ["data", "data/agent-sessions", "data/dispositions", "tmp"] {
-        std::fs::set_permissions(h.root.join(dir), std::fs::Permissions::from_mode(0o755))?;
-    }
-    let home = h.root.join("agent-home");
-    std::fs::create_dir(&home)?;
-    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+    let finished = reported(&[READABLE]);
+    let cycle = |state| RootCycle {
+        windows: &[(READABLE, Shape::Open)],
+        later: None,
+        listed: &[READABLE],
+        events: &finished,
+        status: 0,
+        state: Some(state),
+    };
+    let (code, said, started) = root_cycle("as-root-state-open", &cycle(0o644))?;
+    let refusal = said
+        .lines()
+        .find(|line| {
+            line.starts_with(
+                "run-cycle: refusing to start the session: ctx-agent can read the fetch's own state: ",
+            )
+        })
+        .unwrap_or_default();
     ensure!(
-        Command::new("chown")
-            .arg("ctx-agent")
-            .arg(&home)
-            .status()?
-            .success(),
-        "giving ctx-agent its fixture home"
+        code == Some(1)
+            && started == (false, false)
+            && ["cursors.json ", "lag.json ", "sources/echo/state.json "]
+                .iter()
+                .all(|file| refusal.contains(file)),
+        "the cycle did not fail before its session, naming each file of the fetch's state \
+         ctx-agent can read ({code:?}, sessions started: {started:?}): {said}"
     );
+    let (code, said, started) = root_cycle("as-root-state-closed", &cycle(0o600))?;
     ensure!(
-        Command::new("usermod")
-            .arg("-d")
-            .arg(&home)
-            .arg("ctx-agent")
-            .status()?
-            .success(),
-        "setting ctx-agent's fixture home"
+        code == Some(0) && started == (true, false) && !said.contains("fetch's own state"),
+        "the cycle did not start its session over the fetch's state closed to ctx-agent \
+         ({code:?}, sessions started: {started:?}): {said}"
     );
     Ok(())
 }
 
-/// The stand-ins the isolation round runs: `scan` greps for a worker verdict as `ctx-agent`,
-/// `after-session` leaves the worker's capture and session file and a copy of its directory in
-/// `out` rendered as `OUT_DIR_MODE`/`OUT_FILE_MODE`, and `on-review-start` records that a review
-/// session began and the scan it then sees.
-fn write_review_isolation_scripts(h: &crate::thread_fixtures::Harness) -> Result<()> {
-    write_executable(
-        &h.root.join("scan"),
-        r#"#!/bin/sh
-home=$(getent passwd ctx-agent | cut -d: -f6)
-setpriv --reuid=ctx-agent --regid="$(id -g ctx-agent)" --init-groups \
-    grep -rlsF -e 'record-review ' -e '"verdict":"unchanged"' \
-    "$CTX_DATA_DIR" "$home" "$TMPDIR" || :
-"#,
-    )?;
-    write_executable(
-        &h.root.join("after-session"),
-        r#"#!/bin/sh
-case "$1" in
-*.r1w1)
-    chown ctx-agent "$1"
-    setpriv --reuid=ctx-agent --regid="$(id -g ctx-agent)" --init-groups \
-        sh -c 'printf "%s\n" "$2" > "$1/session.jsonl"' sh "$1" \
-        'record-review {"thread":"A","record":"decisions/x.md","verdict":"unchanged","reason":"current","evidence":[]}'
-    mkdir "$TEST_ROOT/out"
-    cp -R "$1" "$TEST_ROOT/out/"
-    chown -R 0:0 "$TEST_ROOT/out"
-    find "$TEST_ROOT/out" -type d -exec chmod "$OUT_DIR_MODE" {} +
-    find "$TEST_ROOT/out" -type f -exec chmod "$OUT_FILE_MODE" {} +
-    ;;
-esac
-"#,
-    )?;
-    write_executable(
-        &h.root.join("on-review-start"),
-        r#"#!/bin/sh
-"$TEST_ROOT/scan" > "$TEST_ROOT/review-scan"
-: > "$TEST_ROOT/review-started"
-"#,
-    )?;
-    Ok(())
+/// A `ctx fetch` as root writes the cursors and the lags for root alone, and closes to every
+/// other user a file of the sources' state left open, as it found the lags too: `ctx-agent`
+/// cannot read any of them. Root still reads them: `ctx cursor show` gives the stream's cursor,
+/// and a second fetch moves on from it. Control: `ctx-agent` reads the window the fetch
+/// published, and reads the cursors once they are opened to it, so a read it is refused is the
+/// file's mode.
+///
+/// Runs as root only where `CI=true` or `CTX_TEST_THROWAWAY_MACHINE=1`, as
+/// [`an_unreadable_window_fails_the_cycle_as_root`] does.
+#[test]
+#[ignore = "makes and removes the user ctx-agent: runs as root only with CI=true or CTX_TEST_THROWAWAY_MACHINE=1"]
+fn the_fetch_closes_its_own_state_to_ctx_agent_as_root() -> Result<()> {
+    let _user = AgentUser::make()?;
+    let root = scratch("as-root-fetch-state")?;
+    let result = fetch_state_as_root(&root);
+    remove_scratch(&root)?;
+    result
 }
 
-/// The round's control and outcome: before the lock a review session could read both worker
-/// verdicts; after it, an open closed path refuses the review and a closed one lets it start
-/// with nothing a reviewer can read.
-fn check_review_isolation_outcome(
-    h: &crate::thread_fixtures::Harness,
-    label: &str,
-    open: bool,
-    log: &str,
-) -> Result<()> {
-    use crate::thread_fixtures::field;
-
-    let before = std::fs::read_to_string(h.root.join("before-lock-scan"))?;
-    let capture = h
-        .root
-        .join("data/agent-sessions/trial-test.r1w1.events.json");
-    let session_file = h
-        .root
-        .join("data/agent-sessions/trial-test.r1w1/session.jsonl");
-    ensure!(
-        before.lines().any(|line| line == capture.to_string_lossy())
-            && before
-                .lines()
-                .any(|line| line == session_file.to_string_lossy()),
-        "{label}: pre-lock scan missed the readable worker verdicts: {before}"
+fn fetch_state_as_root(root: &std::path::Path) -> Result<()> {
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755))?;
+    let tree = root.join("tree");
+    let data = root.join("data");
+    std::fs::create_dir_all(&tree)?;
+    std::fs::create_dir_all(data.join("sources/echo"))?;
+    std::fs::write(
+        tree.join("ctx.toml"),
+        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n",
+    )?;
+    let left_open = data.join("sources/echo/left-open.json");
+    std::fs::write(&left_open, "{}\n")?;
+    std::fs::write(data.join("lag.json"), r#"{"version":1,"sources":{}}"#)?;
+    for file in [&left_open, &data.join("lag.json")] {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644))?;
+    }
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let path = format!(
+        "{}:{}",
+        fixtures.display(),
+        std::env::var("PATH").context("PATH is not set")?
     );
-    let review = h.get("data/agent-sessions/trial-test.r1.review-round.json")?;
-    if open {
-        let refused = format!(
-            "closed path {} is readable by ctx-agent; no review this round",
-            h.root.join("out").display()
-        );
+    let ctx = |arguments: &[&str]| -> Result<serde_json::Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_ctx"))
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", root)
+            .env("CTX_DATA_DIR", &data)
+            .env("CTX_STATE_DIR", root.join("state"))
+            .arg("--json")
+            .arg("--memory")
+            .arg(&tree)
+            .args(arguments)
+            .output()
+            .with_context(|| format!("running ctx {arguments:?}"))?;
         ensure!(
-            !h.root.join("review-started").exists()
-                && log.contains(&refused)
-                && field(&review, "/isolation")? == "failed",
-            "{label}: open closed-path control did not stop review: {log}\n{review}"
+            output.status.success(),
+            "ctx {arguments:?} failed as root: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
-    } else {
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let agent_reads = |file: &std::path::Path| -> Result<bool> {
+        Ok(Command::new("setpriv")
+            .args([
+                "--reuid=ctx-agent",
+                "--regid=ctx-agent",
+                "--clear-groups",
+                "cat",
+            ])
+            .arg(file)
+            .output()
+            .context("running cat as ctx-agent")?
+            .status
+            .success())
+    };
+
+    let first = ctx(&["fetch"])?;
+    let window = first
+        .pointer("/data/window")
+        .and_then(serde_json::Value::as_str)
+        .context("the fetch names no window")?
+        .to_owned();
+    let proposed = first
+        .pointer("/data/sources/echo/streams/C0EXAMPLE01/cursor_next")
+        .and_then(serde_json::Value::as_str)
+        .context("the fetch proposes no cursor")?
+        .to_owned();
+    let cursors = data.join("cursors.json");
+    for file in [&cursors, &data.join("lag.json"), &left_open] {
         ensure!(
-            h.root.join("review-started").exists()
-                && !log.contains("closed path")
-                && field(&review, "/isolation")? == "passed",
-            "{label}: review did not start with isolation passed: {log}\n{review}"
-        );
-        let readable = std::fs::read_to_string(h.root.join("review-scan"))?;
-        ensure!(
-            readable.is_empty(),
-            "{label}: reviewer can read worker verdicts: {readable}"
+            !agent_reads(file)?,
+            "ctx-agent can read {} after a fetch",
+            file.display()
         );
     }
+    ensure!(
+        agent_reads(&data.join("windows").join(&window).join("manifest.json"))?,
+        "ctx-agent cannot read the window the fetch published, so the probe proves nothing"
+    );
+    let shown = ctx(&["cursor", "show"])?;
+    ensure!(
+        shown.to_string().contains(&proposed),
+        "ctx cursor show, as root, does not give the cursor {proposed}: {shown}"
+    );
+    let second = ctx(&["fetch"])?;
+    ensure!(
+        second
+            .pointer("/data/sources/echo/streams/C0EXAMPLE01/cursor_used")
+            .and_then(serde_json::Value::as_str)
+            == Some(proposed.as_str()),
+        "the second fetch, as root, did not move on from the cursor {proposed}: {second}"
+    );
+    std::fs::set_permissions(&cursors, std::fs::Permissions::from_mode(0o644))?;
+    ensure!(
+        agent_reads(&cursors)?,
+        "ctx-agent cannot read the cursors opened to it, so the probe proves nothing"
+    );
     Ok(())
 }
 
@@ -3118,10 +4156,7 @@ fn parallel_session_fixture(
     let root = scratch("parallel-sessions")?;
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin)?;
-    write_executable(
-        &bin.join("setpriv"),
-        "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
-    )?;
+    write_executable(&bin.join("setpriv"), SETPRIV)?;
     write_executable(
         &bin.join("omp"),
         r#"#!/bin/sh
@@ -3172,7 +4207,7 @@ start_session "$SESSION_TEST_ROOT/d1" 25 p1
 start_session "$SESSION_TEST_ROOT/d2" 25 p2
 wait_sessions
 for d in d1 d2; do
-    write_session_result "$SESSION_TEST_ROOT/$d" worker "$(cat "$SESSION_TEST_ROOT/$d.status")" '{{"threads":[],"done":[]}}'
+    write_session_result "$SESSION_TEST_ROOT/$d" chunk "$(cat "$SESSION_TEST_ROOT/$d.status")" '{{"records":["decisions/example.md"]}}'
 done
 test -f "$SESSION_TEST_ROOT/d1.events.json"
 test -f "$SESSION_TEST_ROOT/d2.events.json"
@@ -3308,482 +4343,6 @@ fn a_run_starts_beside_a_live_session_of_another_run_as_root() -> Result<()> {
 }
 
 #[test]
-fn the_whole_runner_in_thread_mode_works_two_windows() -> Result<()> {
-    let rig = CycleRig::new("threads-whole-run")?;
-    rig.pretend_root()?;
-    let first = real_tree(&rig, 2, 500)?;
-    let config = rig.root.join("tree/ctx.toml");
-    let text = std::fs::read_to_string(&config)?;
-    std::fs::write(
-        &config,
-        text.replace("\"C0EXAMPLE02\"", "\"C0EXAMPLE02\", \"C0EXAMPLE03\""),
-    )?;
-    let fetched = Command::new("sh")
-        .arg(rig.root.join("real-ctx"))
-        .args(["--json", "fetch", "--window-end", "2026-11-02T09:00:00Z"])
-        .env("CTX_DATA_DIR", &rig.data)
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                repo().join("tests/fixtures").display(),
-                std::env::var("PATH")?
-            ),
-        )
-        .output()?;
-    ensure!(
-        fetched.status.success(),
-        "{}",
-        String::from_utf8_lossy(&fetched.stderr)
-    );
-    let fetched: serde_json::Value = serde_json::from_slice(&fetched.stdout)?;
-    let second = fetched
-        .pointer("/data/window")
-        .and_then(serde_json::Value::as_str)
-        .context("second window")?;
-    let omp = r#"#!/bin/sh
-dir=
-while [ "$#" -gt 0 ]; do
-    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
-    shift
-done
-[ -n "$dir" ] || dir="$CTX_DATA_DIR/agent-sessions/$CTX_SESSION"
-result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{reason:"nothing-new",pointers:.new_pointers}]}],notes:[]}' "$dir.threads.json")
-jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
-"#;
-    let out = rig.run_through_the_session_with(
-        &std::fs::read_to_string(rig.root.join("real-ctx"))?,
-        omp,
-        &[
-            ("CTX_INGEST_MODE", "threads"),
-            ("CTX_THREADS_PER_SESSION", "1"),
-        ],
-    )?;
-    ensure!(
-        out.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    ensure!(!share_ledger_lines(&rig, &first).is_empty());
-    ensure!(!share_ledger_lines(&rig, second).is_empty());
-    let shown = Command::new("sh")
-        .arg(rig.root.join("real-ctx"))
-        .args(["--json", "marker", "show"])
-        .env("CTX_DATA_DIR", &rig.data)
-        .output()?;
-    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
-    assert_eq!(
-        shown.pointer("/data/marker/window"),
-        Some(&serde_json::json!(second))
-    );
-    rig.remove()
-}
-
-#[test]
-fn the_whole_runner_acknowledges_a_handoff_before_passing_its_real_window() -> Result<()> {
-    for acknowledge in [true, false] {
-        let rig = CycleRig::new("thread-whole-handoff")?;
-        rig.pretend_root()?;
-        let window = real_tree(&rig, 2, 500)?;
-        std::fs::create_dir_all(rig.root.join("tree/decisions"))?;
-        std::fs::write(rig.root.join("tree/decisions/renewal.md"),
-            "---\ntype: question\nstatus: open\n---\n# Earlier item\nThe messages' information is already recorded here.\n")?;
-        let omp = r#"#!/bin/sh
-dir=
-while [ "$#" -gt 0 ]; do
-    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
-    shift
-done
-[ -n "$dir" ] || dir="$CTX_DATA_DIR/agent-sessions/$CTX_SESSION"
-case "$dir" in
-*x)
-    if [ "$TEST_ACK" = yes ]; then
-        result=$(jq -c '{applied:[],declined:[.notes[]|{thread,record,pointer,for,reason:"already-recorded"}]}' "$dir.round.json")
-    else result='{"applied":[],"declined":[]}'; fi
-    text=$(printf 'cross-thread-result %s\ncross-thread step complete' "$result") ;;
-*)
-    result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{handed_on:"decisions/renewal.md",pointers:.new_pointers}]}],notes:[.threads[]|. as $origin|.new_pointers[]|{thread:$origin.thread_key,record:"decisions/renewal.md",pointer:.,for:.,change:"update"}]}' "$dir.threads.json")
-    text="thread-result $result" ;;
-esac
-jq -nc --arg text "$text" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
-"#;
-        let out = rig.run_through_the_session_with(
-            &std::fs::read_to_string(rig.root.join("real-ctx"))?,
-            omp,
-            &[
-                ("CTX_INGEST_MODE", "threads"),
-                ("TEST_ACK", if acknowledge { "yes" } else { "no" }),
-            ],
-        )?;
-        assert_eq!(
-            out.status.success(),
-            acknowledge,
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let lines = share_ledger_lines(&rig, &window)
-            .iter()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        if acknowledge {
-            assert_ne!(lines, [] as [serde_json::Value; 0]);
-            assert!(lines.iter().all(|line| line
-                .get("session")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| s.ends_with('x'))));
-            assert!(lines.iter().all(|line| line.get("reason")
-                == Some(&serde_json::json!("handoff-declined:already-recorded"))));
-        } else {
-            assert!(lines.is_empty(), "{lines:?}");
-            assert!(String::from_utf8_lossy(&out.stderr).contains("thread blocked:"));
-        }
-        let shown = Command::new("sh")
-            .arg(rig.root.join("real-ctx"))
-            .args(["--json", "marker", "show"])
-            .env("CTX_DATA_DIR", &rig.data)
-            .output()?;
-        ensure!(
-            shown.status.success(),
-            "{}",
-            String::from_utf8_lossy(&shown.stderr)
-        );
-        let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
-        let expected = acknowledge.then(|| serde_json::json!(window));
-        assert_eq!(shown.pointer("/data/marker/window"), expected.as_ref());
-        rig.remove()?;
-    }
-    Ok(())
-}
-
-/// The stand-in omp of [`a_stale_write_is_read_again_and_written_again_through_the_whole_runner`]:
-/// every session puts `decisions/renewal.md` and gets the record guard's `stale_record` answer,
-/// in the JSON envelope `ctx --json record put` prints; a worker then writes it again and it
-/// lands, and the cross-thread step does so only when `TEST_RETRY` is `yes`. The worker hands
-/// each new message on to that record, and the cross-thread step reports every note applied.
-const STALE_THEN_RETRY_OMP: &str = r#"#!/bin/sh
-dir=
-while [ "$#" -gt 0 ]; do
-    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
-    shift
-done
-[ -n "$dir" ] || dir="$CTX_DATA_DIR/agent-sessions/$CTX_SESSION"
-stale='{"version":1,"command":"record put","error":{"message":"stale_record: decisions/renewal.md changed since the writer read it; read it again with ctx record show and write it again"}}'
-landed='{"exitCode":0,"changes":[{"path":"decisions/renewal.md","changed":true}]}'
-put() {
-    jq -nc --arg id "$1" '{type:"tool_execution_start",toolCallId:$id,toolName:"ctx_record_put",args:{records:[{path:"decisions/renewal.md",content:"x",expect_sha256:"absent"}]}}'
-    jq -nc --arg id "$1" --argjson error "$2" --arg text "$3" --argjson details "$4" '{type:"tool_execution_end",toolCallId:$id,toolName:"ctx_record_put",result:{content:[{type:"text",text:$text}],details:$details},isError:$error}'
-}
-case "$dir" in
-*x)
-    put stale true "$stale" '{}'
-    if [ "$TEST_RETRY" = yes ]; then
-        jq -r '.notes[].pointer' "$dir.round.json" >> "${CTX_DATA_DIR%/data}/tree/decisions/renewal.md"
-        put again false '{"data":{"commit":"c0ffee"}}' "$landed"
-    fi
-    result=$(jq -c '{applied:[.notes[]|{thread,record,pointer,for}],declined:[]}' "$dir.round.json")
-    text=$(printf 'cross-thread-result %s\ncross-thread step complete' "$result") ;;
-*)
-    put stale true "$stale" '{}'
-    put again false '{"data":{"commit":"c0ffee"}}' "$landed"
-    result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{handed_on:"decisions/renewal.md",pointers:.new_pointers}]}],notes:[.threads[]|. as $origin|.new_pointers[]|{thread:$origin.thread_key,record:"decisions/renewal.md",pointer:.,for:.,change:"update"}]}' "$dir.threads.json")
-    text="thread-result $result" ;;
-esac
-jq -nc --arg text "$text" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
-"#;
-
-/// A worker's or the cross-thread step's write the record guard refuses as stale changed
-/// nothing: the job log names it `stale`, at `INFO`, and it fails nothing. The session reads the
-/// record again and writes it again, and the runner counts only the write that landed: a
-/// cross-thread step that wrote the record again acknowledges its notes, the ledger gets their
-/// lines and the marker passes the window. Control: a cross-thread step that left the record
-/// stale acknowledges nothing, so no line is written and the marker waits.
-#[test]
-fn a_stale_write_is_read_again_and_written_again_through_the_whole_runner() -> Result<()> {
-    for retry in [true, false] {
-        let rig = CycleRig::new("thread-whole-stale")?;
-        rig.pretend_root()?;
-        let window = real_tree(&rig, 2, 500)?;
-        std::fs::create_dir_all(rig.root.join("tree/decisions"))?;
-        std::fs::write(rig.root.join("tree/decisions/renewal.md"),
-            "---\ntype: question\nstatus: open\n---\n# Earlier item\nThe messages' information is recorded here.\n")?;
-        let out = rig.run_through_the_session_with(
-            &std::fs::read_to_string(rig.root.join("real-ctx"))?,
-            STALE_THEN_RETRY_OMP,
-            &[
-                ("CTX_INGEST_MODE", "threads"),
-                ("TEST_RETRY", if retry { "yes" } else { "no" }),
-            ],
-        )?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let calls: Vec<serde_json::Value> = stdout
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|line| line.get("type") == Some(&serde_json::json!("tool_call")))
-            .collect();
-        let stale: Vec<&serde_json::Value> = calls
-            .iter()
-            .filter(|line| line.get("result") == Some(&serde_json::json!("stale")))
-            .collect();
-        let session_of = |line: &serde_json::Value| {
-            line.get("session")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        ensure!(
-            stale.iter().any(|line| session_of(line).ends_with("w1"))
-                && stale.iter().any(|line| session_of(line).ends_with('x'))
-                && stale.iter().all(|line| line.get("severity")
-                    == Some(&serde_json::json!("INFO"))
-                    && line.get("paths") == Some(&serde_json::json!(["decisions/renewal.md"])))
-                && !calls
-                    .iter()
-                    .any(|line| line.get("result") == Some(&serde_json::json!("error"))),
-            "retry {retry}: the stale writes are not logged as stale at INFO: {calls:?}"
-        );
-        let lines = share_ledger_lines(&rig, &window)
-            .iter()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let shown = Command::new("sh")
-            .arg(rig.root.join("real-ctx"))
-            .args(["--json", "marker", "show"])
-            .env("CTX_DATA_DIR", &rig.data)
-            .output()?;
-        let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
-        let marker = shown.pointer("/data/marker/window").cloned();
-        rig.remove()?;
-        if retry {
-            ensure!(
-                out.status.success()
-                    && !lines.is_empty()
-                    && lines.iter().all(|line| line.get("record")
-                        == Some(&serde_json::json!("decisions/renewal.md")))
-                    && marker == Some(serde_json::json!(window)),
-                "the write written again did not acknowledge its notes and pass the window \
-                 ({}, marker {marker:?}): {lines:?}\n{}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        } else {
-            ensure!(
-                !out.status.success() && lines.is_empty() && marker.is_none(),
-                "a write left stale counted as applied ({}, marker {marker:?}): {lines:?}",
-                out.status
-            );
-        }
-    }
-    Ok(())
-}
-
-/// The stand-in omp of
-/// [`a_worker_refused_for_an_orphan_writes_again_with_index_and_its_thread_is_done_in_that_round`].
-/// The worker's first `ctx_record_put`, of `decisions/new.md` alone, gets the server's `orphan`
-/// refusal, with the server's detail, in the JSON envelope `ctx --json record put` prints. With
-/// `TEST_FALLBACK` `yes` the worker writes the same record again with `index.md` linking it by
-/// its full path, and that call lands. With `rename` that call is refused too, because a folder
-/// note shares the record's stem, and the record renamed `decisions/new-record.md`, with
-/// `index.md` linking the new name, lands on the third call. A call that lands puts its files in
-/// the tree, as the server would, and the thread is done with the record that landed. With `no`
-/// the worker leaves the thread out of `done` after the refusal.
-const ORPHAN_THEN_INDEX_OMP: &str = r#"#!/bin/sh
-dir=
-while [ "$#" -gt 0 ]; do
-    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
-    shift
-done
-[ -n "$dir" ] || dir="$CTX_DATA_DIR/agent-sessions/$CTX_SESSION"
-tree="${CTX_DATA_DIR%/data}/tree"
-first='no page links to decisions/new.md once this write is in, so `ctx sweep` would report it under ORPHANS. Write it in the same call as a page that links it by its full path, `[[decisions/new.md]]`: one `ctx record put --batch -` (or one `ctx_record_put` call) that holds decisions/new.md and the whole text of that page, with the `sha256` that `ctx record show --json` gave for it.'
-folder='no page links to decisions/new.md once this write is in, so `ctx sweep` would report it under ORPHANS. The ordinary link to it, `[[decisions/new.md]]`, is ambiguous because a folder note shares its stem: it matches decisions/new.md, decisions/new/index.md. Give decisions/new.md, which this write adds, another file name, change every link to it in this call, and write the call again.'
-alone='[{"path":"decisions/new.md","content":"x","expect_sha256":"absent"}]'
-with_index='[{"path":"decisions/new.md","content":"x","expect_sha256":"absent"},{"path":"index.md","content":"x","expect_sha256":"0000"}]'
-renamed='[{"path":"decisions/new-record.md","content":"x","expect_sha256":"absent"},{"path":"index.md","content":"x","expect_sha256":"0000"}]'
-put() {
-    jq -nc --arg id "$1" --argjson records "$2" '{type:"tool_execution_start",toolCallId:$id,toolName:"ctx_record_put",args:{records:$records}}'
-    jq -nc --arg id "$1" --argjson error "$3" --arg text "$4" --argjson details "$5" '{type:"tool_execution_end",toolCallId:$id,toolName:"ctx_record_put",result:{content:[{type:"text",text:$text}],details:$details},isError:$error}'
-}
-refused() {
-    put "$1" "$2" true "$(jq -nc --argjson records "$2" --arg detail "$3" '{version:1,command:"record put",data:{paths:[$records[].path],findings:[{kind:"orphan",path:"decisions/new.md",detail:$detail}]}}')" '{}'
-}
-landed() {
-    mkdir -p "$tree/decisions"
-    printf '%s\n' '---' 'type: note' '---' '# New item' > "$tree/$3"
-    printf '%s\n' "- [[$3]]" >> "$tree/index.md"
-    put "$1" "$2" false '{"data":{"commit":"c0ffee"}}' "$(jq -nc --argjson records "$2" '{exitCode:0,changes:[$records[]|{path,changed:true}]}')"
-}
-case "$dir" in
-*x)
-    text=$(printf 'cross-thread-result %s\ncross-thread step complete' '{"applied":[],"declined":[]}') ;;
-*)
-    refused first "$alone" "$first"
-    record=
-    case "$TEST_FALLBACK" in
-    yes)
-        landed second "$with_index" decisions/new.md
-        record=decisions/new.md ;;
-    rename)
-        refused second "$with_index" "$folder"
-        landed third "$renamed" decisions/new-record.md
-        record=decisions/new-record.md ;;
-    esac
-    if [ -n "$record" ]; then
-        result=$(jq -c --arg record "$record" '{done:[.threads[]|{thread:.thread_key,dispositions:[{record:$record,pointers:.new_pointers}]}],notes:[]}' "$dir.threads.json")
-    else
-        result='{"done":[],"notes":[]}'
-    fi
-    text="thread-result $result" ;;
-esac
-jq -nc --arg text "$text" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
-"#;
-
-/// A worker whose write the server refuses for an orphan writes the same call again with
-/// `index.md` linking the record by its full path, the fallback every procedure gives; when that
-/// call is refused because a folder note shares the record's stem, it writes the call again with
-/// the record renamed. The job log names each refusal `orphan`, and the thread is done in the
-/// round it was refused in: no thread is blocked, the window's ledger lines name the record that
-/// landed, and the marker passes the window. Control: a worker that leaves the thread out of
-/// `done` after the refusal fails it in two rounds of one run, the runner blocks it and names
-/// both sessions, and the marker waits.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one test runs both fallbacks and their control through the whole runner"
-)]
-fn a_worker_refused_for_an_orphan_writes_again_with_index_and_its_thread_is_done_in_that_round(
-) -> Result<()> {
-    for (fallback, record) in [
-        ("yes", Some("decisions/new.md")),
-        ("rename", Some("decisions/new-record.md")),
-        ("no", None),
-    ] {
-        let rig = CycleRig::new("thread-whole-orphan")?;
-        rig.pretend_root()?;
-        let window = real_tree(&rig, 1, 500)?;
-        std::fs::write(
-            rig.root.join("tree/index.md"),
-            "---\ntype: index\n---\n# Index\n",
-        )?;
-        let out = rig.run_through_the_session_with(
-            &std::fs::read_to_string(rig.root.join("real-ctx"))?,
-            ORPHAN_THEN_INDEX_OMP,
-            &[("CTX_INGEST_MODE", "threads"), ("TEST_FALLBACK", fallback)],
-        )?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let puts: Vec<serde_json::Value> = stdout
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|line| {
-                line.get("type") == Some(&serde_json::json!("tool_call"))
-                    && line.get("tool") == Some(&serde_json::json!("ctx_record_put"))
-            })
-            .collect();
-        let session_of = |line: &serde_json::Value| {
-            line.get("session")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let outcome = |line: &serde_json::Value| {
-            serde_json::json!({
-                "result": line.get("result"),
-                "refusals": line.get("refusals"),
-                "severity": line.get("severity"),
-            })
-        };
-        let refused = serde_json::json!(
-            {"result": "refused", "refusals": ["orphan"], "severity": "WARNING"}
-        );
-        let landed = serde_json::json!({"result": "ok", "refusals": null, "severity": "INFO"});
-        let lines = share_ledger_lines(&rig, &window)
-            .iter()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let shown = Command::new("sh")
-            .arg(rig.root.join("real-ctx"))
-            .args(["--json", "marker", "show"])
-            .env("CTX_DATA_DIR", &rig.data)
-            .output()?;
-        let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
-        let marker = shown.pointer("/data/marker/window").cloned();
-        rig.remove()?;
-        if let Some(record) = record {
-            let worker: Vec<serde_json::Value> = puts
-                .iter()
-                .filter(|line| session_of(line).ends_with("r1w1"))
-                .map(outcome)
-                .collect();
-            let expected = if fallback == "rename" {
-                vec![refused.clone(), refused.clone(), landed]
-            } else {
-                vec![refused.clone(), landed]
-            };
-            ensure!(
-                worker == expected,
-                "{fallback}: the worker's writes are not logged as expected: {worker:?}\n\
-                 expected {expected:?}\n{stdout}"
-            );
-            ensure!(
-                out.status.success()
-                    && stderr.contains("run-cycle: round 1: 1 thread(s) done, 0 not done")
-                    && !stderr.contains("run-cycle: thread blocked:"),
-                "{fallback}: the refused thread was not done in its round ({}):\n{stderr}",
-                out.status
-            );
-            ensure!(
-                !lines.is_empty()
-                    && lines
-                        .iter()
-                        .all(|line| line.get("record") == Some(&serde_json::json!(record)))
-                    && marker == Some(serde_json::json!(window)),
-                "{fallback}: the window's ledger lines do not name {record} or the marker did \
-                 not pass the window (marker {marker:?}): {lines:?}"
-            );
-        } else {
-            let mut sessions: Vec<String> = Vec::new();
-            for line in &puts {
-                let session = session_of(line);
-                ensure!(
-                    outcome(line) == refused,
-                    "control: a write is not logged as an orphan refusal: {line}"
-                );
-                if !sessions.contains(&session) {
-                    sessions.push(session);
-                }
-            }
-            ensure!(
-                sessions.len() == 2,
-                "control: the thread was not tried in two sessions: {sessions:?}\n{stdout}"
-            );
-            let blocked: Vec<&str> = stderr
-                .lines()
-                .filter(|line| line.starts_with("run-cycle: thread blocked: "))
-                .collect();
-            let named = format!(
-                "; the marker waits before that window; sessions {}",
-                sessions.join(", ")
-            );
-            ensure!(
-                !out.status.success()
-                    && blocked.len() == 1
-                    && blocked.iter().all(|line| line.ends_with(&named)),
-                "control: the thread refused twice is not blocked with its sessions named \
-                 ({}, wanted {named:?}):\n{stderr}",
-                out.status
-            );
-            ensure!(
-                lines.is_empty() && marker.is_none(),
-                "control: the blocked thread's window was passed (marker {marker:?}): {lines:?}"
-            );
-        }
-    }
-    Ok(())
-}
-
-#[test]
 fn worker_end_times_are_captured_when_each_child_exits_not_when_results_are_written() -> Result<()>
 {
     let (root, output, _) = parallel_session_fixture(true)?;
@@ -3811,31 +4370,22 @@ fn worker_end_times_are_captured_when_each_child_exits_not_when_results_are_writ
     remove_scratch(&root)
 }
 
-/// A thread-mode cycle with no pending window and no review waiting, with no thread state yet or
-/// with one whose reviews are all done, has nothing to do, and ends as a windows-mode one does,
-/// before any session or check. With a review waiting it goes on, to drain it.
+/// A thread-mode cycle with no pending window has nothing to do, whether a legacy thread-state
+/// file is absent or has no reviews. It ends before starting a session.
 #[test]
-fn an_idle_thread_mode_cycle_ends_unless_a_review_waits() -> Result<()> {
-    let one_review = serde_json::json!([{"record":"decisions/x.md","worker":"earlier.r1w1","threads":["A"],"attempts":0}]);
-    for (reviews, waiting) in [
-        (None, false),
-        (Some(serde_json::json!([])), false),
-        (Some(one_review), true),
-    ] {
-        let state = reviews
-            .as_ref()
-            .map_or_else(|| "no thread state".to_owned(), |r| format!("reviews {r}"));
+fn an_idle_thread_mode_cycle_ends_without_a_session() -> Result<()> {
+    for has_state in [false, true] {
         let rig = CycleRig::new("idle-thread-cycle")?;
         rig.pretend_root()?;
         let ctx = "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[]}}'\n";
-        if let Some(reviews) = reviews {
+        if has_state {
             let sessions = rig.data.join("agent-sessions");
             std::fs::create_dir_all(&sessions)?;
             std::fs::write(
                 sessions.join("thread-state.json"),
                 serde_json::json!({
                     "version":1, "handled":{}, "failed":{}, "notes":[], "review_waiting":[],
-                    "reviews":reviews
+                    "reviews":[]
                 })
                 .to_string(),
             )?;
@@ -3854,92 +4404,62 @@ fn an_idle_thread_mode_cycle_ends_unless_a_review_waits() -> Result<()> {
         let idle = stdout.contains("run-cycle: no pending windows; nothing to ingest");
         let started = rig.omp_started();
         rig.remove()?;
-        if waiting {
-            ensure!(
-                !idle,
-                "a waiting review did not keep the cycle going: {stdout}"
-            );
-        } else {
-            ensure!(
-                out.status.success() && idle && !started,
-                "an idle thread-mode cycle with {state} did not end at once (started {started}): {stdout}\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
+        ensure!(
+            out.status.success() && idle && !started,
+            "an idle thread-mode cycle with legacy state present={has_state} did not end at once \
+             (started {started}): {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     Ok(())
 }
 
+/// `run-cycle.sh settle` starts no session and calls no model, so it runs with none of the model
+/// settings and settles; a cycle with none of them still refuses to start, naming the first.
 #[test]
-fn run_cycle_review_runs_review_only_rounds_and_moves_no_marker() -> Result<()> {
-    let rig = CycleRig::new("review-verb")?;
+fn the_settle_pass_needs_no_model_settings() -> Result<()> {
+    let rig = CycleRig::new("settle-no-model")?;
     rig.pretend_root()?;
-    let sessions = rig.data.join("agent-sessions");
-    std::fs::create_dir_all(&sessions)?;
-    std::fs::write(sessions.join("thread-state.json"), serde_json::json!({
-        "version":1, "handled":{}, "failed":{}, "notes":[],
-        "reviews":[{"record":"decisions/x.md","worker":"earlier.r1w1","threads":["A"],"attempts":0}],
-        "review_waiting":[]
-    }).to_string())?;
-    std::fs::write(
-        sessions.join("earlier.r1w1.threads.json"),
-        serde_json::json!({
-            "replay":true,"threads":[{"thread_key":"A","stored_messages":1}]
-        })
-        .to_string(),
-    )?;
-    write_executable(&rig.bin.join("getent"), &format!(
-        "#!/bin/sh\nif [ \"$1 $2\" = 'passwd ctx-agent' ]; then printf 'ctx-agent:x:1000:1000::{}:/bin/sh\\n'; else exec /usr/bin/getent \"$@\"; fi\n",
-        rig.home().display()
-    ))?;
-    let calls = rig.root.join("review-ctx-calls");
+    let calls = rig.root.join("settle-ctx-calls");
     let ctx = format!(
         r#"#!/bin/sh
 printf '%s\n' "$*" >> '{}'
 case "$*" in
   *'marker show'*) printf '%s\n' '{{"data":{{"marker":null}}}}' ;;
-  *'record show'*) printf '%s\n' '{{"data":{{"frontmatter":{{"type":"decision","status":"open"}},"cites":[]}}}}' ;;
-  *'rules'*) printf '%s\n' '{{"data":{{"cycle_log":null}}}}' ;;
-  *) printf '%s\n' '{{"data":{{}}}}' ;;
+  settle*) echo 'settle: 0 closed, 0 unconfirmed, 0 left, 0 unreadable' ;;
 esac
 "#,
         calls.display()
     );
-    // A session has no directory argument, so the stand-in finds its inputs by its session name.
-    let omp = r#"#!/bin/sh
-review="$CTX_DATA_DIR/agent-sessions/$CTX_SESSION.inputs/review.json"
-text=$(jq -r '[.records[] | "review-verdict "+({record:.,verdict:"confirmed",reason:"current",evidence:["echo:C0EXAMPLE01/1"]}|tojson)] + ["review-result "+({reviewed:.records}|tojson)] | join("\n")' "$review")
-jq -nc --arg text "$text" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
-"#;
-    let out = rig
-        .session_command(&ctx, omp, &[])?
-        .arg("review")
-        .output()?;
-    ensure!(
-        out.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let calls = std::fs::read_to_string(calls)?;
-    assert!(
-        !calls.lines().any(|line| line.contains("pending")),
-        "{calls}"
-    );
-    assert!(
-        !calls
-            .lines()
-            .any(|line| line.contains("marker advance") || line.contains("marker page")),
-        "{calls}"
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("1 record(s): 1 confirmed"), "{stderr}");
-    assert!(!stderr.contains("abandoned"), "{stderr}");
-    let state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(sessions.join("thread-state.json"))?)?;
-    assert_eq!(
-        crate::thread_fixtures::field(&state, "/reviews")?,
-        &serde_json::json!([])
-    );
-    rig.remove()
+    let omp = "#!/bin/sh\nexit 1\n";
+    let model_settings = [
+        "CTX_MODEL_BASE_URL",
+        "CTX_MODELS_FILE",
+        "CTX_MODEL",
+        "ANTHROPIC_API_KEY",
+    ];
+    let mut settle = rig.session_command(&ctx, omp, &[])?;
+    let mut cycle = rig.session_command(&ctx, omp, &[])?;
+    for name in model_settings {
+        settle.env_remove(name);
+        cycle.env_remove(name);
+    }
+    let settled = settle.arg("settle").output()?;
+    let refused = cycle.output()?;
+    let result = (|| -> Result<()> {
+        ensure!(
+            settled.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&settled.stdout),
+            String::from_utf8_lossy(&settled.stderr)
+        );
+        let calls = std::fs::read_to_string(&calls)?;
+        ensure!(
+            calls.lines().any(|line| line == "settle --hourly"),
+            "{calls}"
+        );
+        assert_refused(&rig, &refused, "CTX_MODEL_BASE_URL must")
+    })();
+    rig.remove()?;
+    result
 }

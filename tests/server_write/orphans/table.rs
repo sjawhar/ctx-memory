@@ -39,8 +39,6 @@ struct Case {
     folder_notes: bool,
     details: Vec<Detail>,
     rename: Option<Rename>,
-    linked_after_fallback: &'static [&'static str],
-    ambiguity_after_fallback: Option<(&'static str, &'static str)>,
     focus: Option<Focus>,
 }
 
@@ -77,8 +75,6 @@ fn cases() -> Vec<Case> {
         folder_notes: false,
         details: Vec::new(),
         rename: None,
-        linked_after_fallback: &[],
-        ambiguity_after_fallback: None,
         focus: None,
     };
     let setup = || {
@@ -163,6 +159,10 @@ fn cases() -> Vec<Case> {
             ],
             None,
         ),
+        // The new record shares its name with the record a page links by its stem, so the link
+        // turns ambiguous and both records lose it. The index fallback cannot fix that: the
+        // ambiguity is the write's own, so the fallback is refused for it, and the write lands
+        // once the new record has another file name.
         Case {
             details: vec![
                 detail(
@@ -175,8 +175,12 @@ fn cases() -> Vec<Case> {
                 ),
                 detail("notes/target.md", &["Write it in the same call"]),
             ],
-            linked_after_fallback: &["decisions/target.md", "notes/target.md"],
-            ambiguity_after_fallback: Some(("projects/q.md", "target")),
+            rename: Some(Rename {
+                from: "notes/target.md",
+                to: "notes/target-note.md",
+                refusal: "Give that record another file name",
+                also_linked: &["decisions/target.md"],
+            }),
             focus: Some(Focus::NameCapture),
             ..case(
                 "name-capture",
@@ -420,6 +424,49 @@ fn orphan_paths(result: &Value) -> Result<Vec<String>> {
         .collect()
 }
 
+/// Every structural finding of a sweep other than an orphan, as `(kind, the record it is
+/// about, its key)`, in the order the server names them: gaps, ambiguous links, untiered and
+/// unquoted records, unsourced negatives.
+fn other_findings(result: &Value) -> Result<Vec<(String, String, String)>> {
+    let text = |item: &Value, field: &str| {
+        item.get(field)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .with_context(|| format!("sweep finding without {field}: {item}"))
+    };
+    let list = |name: &str| {
+        result
+            .pointer(&format!("/data/{name}"))
+            .and_then(Value::as_array)
+            .cloned()
+            .with_context(|| format!("sweep {name}"))
+    };
+    let mut found = Vec::new();
+    for (name, kind) in [("gaps", "gap"), ("ambiguous", "ambiguous")] {
+        for item in list(name)? {
+            found.push((
+                kind.to_owned(),
+                text(&item, "from")?,
+                text(&item, "target")?,
+            ));
+        }
+    }
+    for (name, kind) in [("untiered", "untiered"), ("unquoted", "unquoted")] {
+        for item in list(name)? {
+            let path = item.as_str().context("a path")?.to_owned();
+            found.push((kind.to_owned(), path.clone(), path));
+        }
+    }
+    for item in list("negatives")? {
+        found.push((
+            "negative".to_owned(),
+            text(&item, "path")?,
+            text(&item, "snippet")?,
+        ));
+    }
+    Ok(found)
+}
+
 fn run_table_case(case: &Case, fallback: bool) -> Result<()> {
     let tree = fixture_clone(&format!("orphan-table-{}", case.name))?;
     fetch_window(&tree)?;
@@ -445,15 +492,20 @@ fn run_table_case(case: &Case, fallback: bool) -> Result<()> {
         std::fs::remove_file(copy.join(path))?;
     }
     let after = orphan_paths(&cli_sweep(&copy)?)?;
-    let expected: Vec<_> = if case.delete.is_some() {
-        Vec::new()
-    } else {
-        after
-            .iter()
-            .filter(|path| !before.contains(path))
-            .cloned()
-            .collect()
-    };
+    // What the server must refuse the write for: every structural finding the tree with the
+    // write in holds that the tree before it did not, orphans and the rest alike, a delete's
+    // as much as a put's.
+    let expected: Vec<_> = after
+        .iter()
+        .filter(|path| !before.contains(path))
+        .cloned()
+        .collect();
+    let others_before = other_findings(&cli_sweep(&tree)?)?;
+    let expected_others: Vec<(String, String)> = other_findings(&cli_sweep(&copy)?)?
+        .into_iter()
+        .filter(|finding| !others_before.contains(finding))
+        .map(|(kind, path, _)| (kind, path))
+        .collect();
     let server = Server::start(&tree, &["--pull-interval", "3600"])?;
     let request = |server: &Server| -> Result<_> {
         if let Some(path) = case.delete {
@@ -481,30 +533,20 @@ fn run_table_case(case: &Case, fallback: bool) -> Result<()> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let mut actual = Vec::new();
-    for finding in &findings {
-        assert_eq!(
-            finding.get("kind"),
-            Some(&json!("orphan")),
-            "{}: {finding}",
-            case.name
-        );
-        actual.push(
-            finding
-                .get("path")
-                .and_then(Value::as_str)
-                .context("finding path")?
-                .to_owned(),
-        );
-    }
+    let (actual, actual_others) = split_findings(&findings)?;
     assert_eq!(
         answer.status,
-        if expected.is_empty() { 200 } else { 422 },
+        if expected.is_empty() && expected_others.is_empty() {
+            200
+        } else {
+            422
+        },
         "{}: {}",
         case.name,
         answer.body
     );
     assert_eq!(actual, expected, "{}", case.name);
+    assert_eq!(actual_others, expected_others, "{}", case.name);
     assert_case_details(case, &findings)?;
     if answer.status == 200 {
         let sweep_reply = server.command(&["--json", "sweep"])?;
@@ -516,6 +558,32 @@ fn run_table_case(case: &Case, fallback: bool) -> Result<()> {
     drop(server);
     remove_fixture(&tree)?;
     Ok(())
+}
+
+/// A refusal's findings: the paths of its orphans, and the rest as `(kind, path)`.
+type SplitFindings = (Vec<String>, Vec<(String, String)>);
+
+/// The findings of a refusal, split into the paths of its orphans and the rest, each in the
+/// order the server names them.
+fn split_findings(findings: &[Value]) -> Result<SplitFindings> {
+    let mut orphans = Vec::new();
+    let mut others = Vec::new();
+    for finding in findings {
+        let text = |field: &str| {
+            finding
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .with_context(|| format!("finding {field}"))
+        };
+        let (kind, path) = (text("kind")?, text("path")?);
+        if kind == "orphan" {
+            orphans.push(path);
+        } else {
+            others.push((kind, path));
+        }
+    }
+    Ok((orphans, others))
 }
 
 fn check_fallback(case: &Case, server: &Server, actual: &[String]) -> Result<()> {
@@ -546,36 +614,35 @@ fn check_fallback(case: &Case, server: &Server, actual: &[String]) -> Result<()>
         .map(|(path, text)| json!({"path":path,"content":text}))
         .collect();
     records.push(json!({"path":"index.md","content":index,"expect_sha256":hash}));
-    let second = server.post_as(
-        "ada@example.com",
-        BATCH,
-        &json!({"records":records,"session":"fallback"}),
-    )?;
+    // A delete that would orphan a record goes in one change with the index's put that links
+    // the record, the delete naming the hash of the record it removes.
+    let second = if let Some(path) = case.delete {
+        let shown = server.command(&["--json", "record", "show", path])?;
+        let removed: Value = serde_json::from_str(shown.text("stdout")?)?;
+        let removed_hash = removed
+            .pointer("/data/sha256")
+            .and_then(Value::as_str)
+            .context("removed record hash")?;
+        server.post_as(
+            "ada@example.com",
+            "/v1/records/change",
+            &json!({
+                "deletes": [{"expect_sha256": removed_hash, "path": path}],
+                "puts": records,
+                "session": "fallback",
+            }),
+        )?
+    } else {
+        server.post_as(
+            "ada@example.com",
+            BATCH,
+            &json!({"records":records,"session":"fallback"}),
+        )?
+    };
     if let Some(rename) = &case.rename {
         check_rename_fallback(case, rename, server, &second, text, hash)?;
     } else {
         assert_eq!(second.status, 200, "{}: {}", case.name, second.body);
-    }
-    if !case.linked_after_fallback.is_empty() || case.ambiguity_after_fallback.is_some() {
-        let swept = server.command(&["--json", "sweep"])?;
-        let value: Value = serde_json::from_str(swept.text("stdout")?)?;
-        let orphans = orphan_paths(&value)?;
-        for path in case.linked_after_fallback {
-            assert!(!orphans.iter().any(|orphan| orphan == path), "{value}");
-        }
-        if let Some((from, target)) = case.ambiguity_after_fallback {
-            let ambiguous = value
-                .pointer("/data/ambiguous")
-                .and_then(Value::as_array)
-                .context("ambiguous findings")?;
-            assert!(
-                ambiguous
-                    .iter()
-                    .any(|item| item.get("from") == Some(&json!(from))
-                        && item.get("target") == Some(&json!(target))),
-                "{value}"
-            );
-        }
     }
     Ok(())
 }

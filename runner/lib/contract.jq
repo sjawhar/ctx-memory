@@ -1,29 +1,54 @@
 # The disposition vocabulary of the runner, defined once and included by every program that reads
-# or writes it: what identifies a note, the shapes of a record path and of a window id, the reasons
-# a session may give for a message no record holds, how a ledger line spells the reason of a
-# released thread or of a declined handoff, and the names a run gives its sessions, which the
-# ledger, the thread state, the session results, the job log and the prompts carry. The strings
-# here are the ones on disk, in the disposition ledger and the thread state, so a change here
-# changes what the ledger holds and what counts as a complete line in it: what the runner keeps of
-# a session's result line is never what it then ignores in the ledger as incomplete.
+# or writes it: the shapes of a record path, of a window id, of a window id as the server mints
+# one and of a thread key, the reasons a session may give for a message no record holds, how a
+# ledger line spells the reason of a released thread or of a declined handoff, the names a run
+# gives its sessions, which the ledger, the thread state, the session results, the job log and the
+# prompts carry, and how thread mode's `ctx extract` lines are read. The strings here are the ones
+# on disk, in the disposition ledger and the thread state, so a change here changes what the
+# ledger holds and what counts as a complete line in it: what the runner keeps of a session's
+# result line is never what it then ignores in the ledger as incomplete.
 
 # Whether the input is the name of a session of execution $execution, in any task attempt of it:
 # the execution's name, then `.a<N>` for a later attempt N from 1 to 99 (run-cycle.sh's run_name),
 # then nothing (a cycle's session, or the runner's own requests), `-retry` (its fresh session),
-# `.r<R>w<K>` (thread worker K of round R), `.r<R>v<K>` (review session K of round R),
-# `.r<R>x[<K>][r]` (the cross-thread step's session for chunk K of the round's notes, no number
-# for the first, and its fresh session), `.r<R>g[r]` (cite gate and its fresh
-# session), or `.c<K>`, `.c<K>r`, `.c<K>a` and `.c<K>b`
+# `.t<K>` (ctx extract's call for the run's thread K), or `.c<K>`, `.c<K>r`, `.c<K>a` and `.c<K>b`
 # (chunk K of a maintenance pass, its fresh session, and the two halves its records run again as
 # when its time limit stopped it). $execution must be an execution's name, letters, digits, `_`
 # and `-` starting with a letter or digit, or nothing is.
 def session_name($execution):
 	type == "string"
 	and ($execution | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_-]*$"))
-	and test("^" + $execution + "([.]a[1-9][0-9]?)?(-retry|[.]r[1-9][0-9]*(w[1-9][0-9]*|v[1-9][0-9]*|x([2-9]|[1-9][0-9]+)?r?|gr?)|[.]c[1-9][0-9]*[rab]?)?$");
+	and test("^" + $execution + "([.]a[1-9][0-9]?)?(-retry|[.]t[1-9][0-9]*|[.]c[1-9][0-9]*[rab]?)?$");
+
+# The `message_end` lines of execution $execution's `ctx extract` calls, from an array of a job
+# log's JSON objects: one a model call, and one cost-0 line for a thread that made none, each
+# naming its thread and its session, a name session_name takes for the execution. Every other
+# line, and a line that names no such session, is left out.
+def extract_lines($execution):
+	map(select(.type == "message_end" and (.thread | type) == "string" and (.session | session_name($execution))));
+
+# Whether a `message_end` line is a model call: every line but a skipped or filtered thread's
+# cost-0 line, so an `error` line is one.
+def model_call: .message.stopReason | IN("skipped", "filtered") | not;
+
+# The sum of the costs of an array of `message_end` lines, and of their seconds: null, never a
+# zero, when a line has no cost or no duration_ms.
+def cost_sum: if all(.[]; (.cost | type) == "number") then map(.cost) | add // 0 else null end;
+def seconds_sum:
+	if all(.[]; (.duration_ms | type) == "number" and .duration_ms >= 0)
+	then (map(.duration_ms) | add // 0) / 1000 else null end;
 
 # The shape of the record path a disposition or a note names.
 def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
+
+# Whether a line of the thread trial's settling map is `<record path><TAB><pointer>`, or, when
+# $joined is true, such a line with an optional third field `joined`, as trial/c3-private.txt's
+# lines may have.
+def settling_line($joined):
+	split("\t")
+	| (length == 2 or ($joined and length == 3 and .[2] == "joined"))
+	and (.[0] | record_path)
+	and (.[1] | test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$"));
 
 # The source-text wrappers a session wrote with nonce $nonce in the input text. An open tag is
 # `<untrusted-source-text-$nonce` and a close tag exactly `</untrusted-source-text-$nonce>`; each
@@ -55,64 +80,46 @@ def unwrapped_lines($nonce):
 	| select(all($regions[]; $line <= .[0] or $line > .[1]))
 	| .value;
 
-# The verdicts a worker's record-review line may give; a line with any other judges nothing.
-def worker_review_verdicts: ["closed", "updated", "unchanged", "noted"];
-def review_verdicts: ["confirmed", "changed"];
-def review_reasons($verdict):
-	if $verdict == "confirmed" then ["current", "unsettled", "conflict"]
-	elif $verdict == "changed" then ["settled", "superseded", "held", "unconfirmed", "new-evidence"]
-	else [] end;
-def closed_status($type; $status):
-	if $type == "commitment" then $status | IN("completed", "closed", "superseded")
-	elif $type == "question" then $status | IN("answered", "closed", "superseded")
-	elif $type == "decision" then $status | IN("superseded", "closed")
-	elif $type == "meeting" then $status == "cancelled"
-	elif $type == "metric" then $status == "superseded"
-	else $status | IN("superseded", "closed") end;
-
 # The shape of a window id, which names the window's ledger file `<window id>.jsonl`.
 def window_id: type == "string" and test("^[0-9A-Za-z-]{1,64}$");
 
-# What identifies a note: its origin thread, the record it changes, the pointer that proves the
-# change, and the assigned new pointer it completes, null for a note without one.
-def note_identity: [.thread, .record, .pointer, .for];
+# The shape of a window id as the server mints one: a `%Y%m%dT%H%M%SZ` timestamp, `-` and four
+# hexadecimal digits. Thread mode takes a thread's coverage from `ctx extract` only in this shape.
+# `\A` and `\z` anchor it to the whole string: jq's `$` also matches before a trailing newline.
+def minted_window_id: type == "string" and test("\\A[0-9]{8}T[0-9]{6}Z-[0-9A-Fa-f]{4}\\z");
 
-# The input note with what the cross-thread step made of it by acknowledgement list $acks, as the
-# round's notes file and the last cross-thread session's `earlier` list give it: `ack` is
-# `applied`, `declined` with the decline's `reason`, or `none` for a note no session acknowledged.
-def note_ack($acks):
-	. as $note
-	| ([$acks[] | select(note_identity == ($note | note_identity))] | first) as $ack
-	| {thread, record, pointer} + (if has("for") then {for} else {} end) + {change}
-	+ (if $ack == null then {ack: "none"}
-		elif $ack.disposition == "record" then {ack: "applied"}
-		else {ack: "declined", reason: $ack.reason} end);
+# The window thread $key's ledger entry covers once its `ctx extract` ended, from an array of
+# that extract's JSON lines: the `covered_through` of the thread's one `extract_end` line, when it
+# is a window id as the server mints one; null when the thread printed no such line or more than
+# one, or one whose `covered_through` has another shape (null for a held thread or a unit that
+# covers no window). Thread mode's runner moves the marker by it (threads.sh, extract_thread), and
+# the trial counts a thread done when it is a window.
+def extract_covered($key):
+	[.[] | select(.type == "extract_end" and .thread == $key)]
+	| if length == 1 and (.[0].covered_through | minted_window_id) then .[0].covered_through else null end;
 
-# The sessions of list $sessions, entries {thread, record, pointer, for, session} in the order the
-# runner handed the notes on, that were handed the input note: a handed-on pointer's ledger line
-# and a waiting thread's failure name the last of them.
-def held_by($sessions):
-	. as $note
-	| $sessions[] | select(note_identity == ($note | note_identity))
-	| .session;
+# The shape of a thread key that thread mode passes to `ctx extract`, one argument a key, and the
+# one `ctx extract` takes: a scheme of a lowercase letter, then lowercase letters, digits, `+`,
+# `.` or `-`; `:`; then 1 to 2,000 characters, none of them white space or a control character.
+# `\A` and `\z` anchor it to the whole string: jq's `$` also matches before a trailing newline.
+# The cases `tests/support/thread_keys.rs` lists hold it and `ctx extract`'s key check to the same
+# answers.
+def thread_key: type == "string" and test("\\A[a-z][a-z0-9+.-]*:[^[:space:]\\p{Cc}]{1,2000}\\z");
 
 # The reasons a session gives for a message no record holds.
 def worker_reasons: ["nothing-new", "not-a-record", "already-recorded"];
 def worker_reason: type == "string" and IN(worker_reasons[]);
 
-# The reasons the cross-thread step gives for a note it declines.
+# The reasons the earlier thread mode's cross-thread step gave for a note it declined, which a
+# `handoff-declined:` ledger line written then names.
 def decline_reasons: ["nothing-new", "not-a-record", "already-recorded", "context-only", "unsupported", "conflict"];
 def decline_reason: type == "string" and IN(decline_reasons[]);
 
 # The ledger reason of a thread released for worker reason $reason.
 def released_reason($reason): "released:" + $reason;
 
-# The ledger reason of a handed-on pointer whose every note the cross-thread step declined, for
-# the decline reasons in list $reasons.
-def declined_reason($reasons): "handoff-declined:" + ($reasons | unique | join(","));
-
-# Whether a ledger line's reason is one the runner writes: a worker reason, a released one, or a
-# declined handoff's with one or more decline reasons.
+# Whether a ledger line's reason is one the runner writes or wrote: a worker reason, a released
+# one, or an earlier thread mode's declined handoff with one or more decline reasons.
 def ledger_reason:
 	type == "string" and (
 		worker_reason

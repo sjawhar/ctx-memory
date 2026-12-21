@@ -1,6 +1,6 @@
 //! Command-line parsing and dispatch for tree commands.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -16,7 +16,7 @@ use crate::context::Context;
 use crate::context_source::Scope;
 use crate::cursor::{self, AdvanceOutcome, Cursors};
 use crate::db;
-use crate::delta;
+use crate::delta::{self, Served};
 use crate::eligibility::check::{
     self as eligible_check, read_list, read_requests, Expectations, Outcome as CheckOutcome,
 };
@@ -29,7 +29,7 @@ use crate::lease::{self, Lease};
 use crate::marker::{self, Marker};
 use crate::open::{
     self, apply_staleness, open_items_with_filters, parse_linked, LinkedFilter, OpenFilter,
-    OpenItemView,
+    OpenItemView, OpenKind,
 };
 use crate::output::{self, Outcome, Sink};
 use crate::plugin::{run_external, PluginEnv};
@@ -44,11 +44,10 @@ use crate::search;
 use crate::server;
 use crate::session_id;
 use crate::slack_login;
-use crate::source::slack::{slack_schemes, Mentions};
 use crate::source::{
     self, FetchRequest, Request as SourceRequest, ResolveRequest, Session, SourceRef,
 };
-use crate::store::Store;
+use crate::store::Keep;
 use crate::sweep;
 use crate::thread::{self, Citing, ThreadInfo, ThreadView};
 use crate::tree::Doc;
@@ -108,15 +107,37 @@ pub enum Command {
         limit: usize,
     },
     /// Find documents that mention an entity.
-    Dossier { entity: String },
-    /// List open decisions, commitments, and questions.
+    Dossier {
+        entity: String,
+        /// List only the records whose `name` or one of whose `aliases` is the entity, each
+        /// with its path, type, name and aliases, and none of the records that mention it.
+        #[arg(long)]
+        named: bool,
+    },
+    /// List open decisions, commitments, and questions, or with --kind meeting the meetings
+    /// still open or scheduled.
     Open {
+        /// List this kind of record in place of the open items: `meeting` lists the meetings
+        /// whose status is `open` or `scheduled`, whatever their date, by date, each with its
+        /// `date` and, in `sources`, the frontmatter's source strings as written, which may be
+        /// free text: its top-level `source`, the `pointer` and `source` of each entry of its
+        /// `sources` list and the `source` of each of its `quotes`. `--threads` is the list of
+        /// the threads it cites. The other filters apply to them as to any item: `--overdue`
+        /// still keeps the items past their `revisit_by` or `due`, not the meetings whose date
+        /// passed.
+        #[arg(long, value_enum)]
+        kind: Option<OpenKind>,
         #[arg(
             long,
             value_name = "FIELD=VALUE[,VALUE…]",
             value_parser = parse_linked
         )]
         linked: Vec<LinkedFilter>,
+        /// Keep the items one of these people owns: each is a whole name that is the owner, one
+        /// of the names the owner joins with `and` or commas, or the name or an alias of a person
+        /// record the owner links. One name that holds `and` or a comma is read as the names they
+        /// join, so inside a shared owner it cannot be matched whole. Names compare word by word,
+        /// each character lowercased, with no Unicode case folding or normalization beyond that.
         #[arg(long, value_name = "NAME", value_delimiter = ',')]
         owner: Vec<String>,
         /// Keep the items that wait on one of these people, matched as `--owner` matches.
@@ -156,27 +177,48 @@ pub enum Command {
         #[arg(long)]
         threads: bool,
     },
-    /// Describe the threads named by source pointers or record paths.
+    /// Describe the threads named by source pointers or record paths, or with --unit build one
+    /// thread's unit: its eligible messages, the records that cite it, the records of other
+    /// threads the joins find, and its ledger entry.
     Thread {
+        #[arg(conflicts_with = "unit")]
         pointers: Vec<String>,
-        #[arg(long = "record", value_name = "PATH")]
+        #[arg(long = "record", value_name = "PATH", conflicts_with = "unit")]
         records: Vec<String>,
+        /// Build the unit of the thread with this key.
+        #[arg(long, value_name = "KEY")]
+        unit: Option<String>,
+        /// With --unit: a named replay, in which every message of the thread is new.
+        #[arg(long, requires = "unit", conflicts_with_all = ["pointers", "records"])]
+        replay: bool,
+        /// With --unit: the unit's cap, in estimated tokens (150000 when omitted).
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "unit",
+            conflicts_with_all = ["pointers", "records"]
+        )]
+        max_tokens: Option<usize>,
     },
     /// List or count what the eligibility rule keeps and drops in stored windows.
     Eligible(EligibleArgs),
     /// Print context for exactly one window, thread or record.
-    #[command(group(clap::ArgGroup::new("scope").required(true).args(["window", "thread", "record"])))]
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["window", "thread", "record", "tracked"])))]
     Context {
         window: Option<String>,
         #[arg(long)]
         thread: Option<String>,
         #[arg(long)]
         record: Option<String>,
-        /// Send at most this many subjects (at most 30): what is left of a cycle's budget.
+        /// A record read for what it tracks: only the subjects its own text names, its
+        /// provenance (`source`, `sources`, `quote`, `quotes`) left out and no thread it cites
+        /// read, as `ctx settle` judges it.
+        #[arg(long, value_name = "PATH")]
+        tracked: Option<String>,
+        /// Send at most this many subjects (at most 30).
         #[arg(long, value_name = "N")]
         max_subjects: Option<usize>,
-        /// Let the context source run at most this many seconds (at most 60): what is left of
-        /// a cycle's time.
+        /// Let the context source run at most this many seconds (at most 60).
         #[arg(long, value_name = "SECONDS")]
         seconds: Option<u64>,
     },
@@ -187,7 +229,8 @@ pub enum Command {
     },
     /// Resolve citation pointers from the local store. Exits 1 when a pointer is invalid,
     /// names no configured source, names no message without --thread, or its source fails to
-    /// resolve it.
+    /// resolve it; a --thread of a thread the store holds whose messages the eligibility rule
+    /// drops all exits 0 even then, and gives the source's failure as `live_error`.
     Resolve {
         #[arg(long)]
         thread: bool,
@@ -230,6 +273,13 @@ pub enum Command {
         #[command(subcommand)]
         command: DbCommand,
     },
+    /// Close the open commitments and questions whose items are settled, and mark the meetings
+    /// whose date passed with no notes stored, by the tree's `[settle]` table: through the
+    /// server, with no model call.
+    Settle(crate::settle::SettleArgs),
+    /// Extract threads through the server: build each thread's unit, make one model call,
+    /// check the answer and write the thread's records in one stamped change.
+    Extract(ExtractArgs),
     /// Serve read commands and record writes over HTTP.
     Serve(server::ServeArgs),
     /// Print the protocol version this ctx speaks to a server and, when a server is configured,
@@ -237,6 +287,55 @@ pub enum Command {
     Protocol,
     #[command(external_subcommand)]
     External(Vec<OsString>),
+}
+
+/// Arguments of `ctx extract`.
+#[derive(clap::Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct ExtractArgs {
+    #[command(subcommand)]
+    pub command: Option<ExtractCommand>,
+    /// The threads to extract, by key, in order.
+    #[arg(value_name = "KEY")]
+    pub keys: Vec<String>,
+    /// A named replay: every message of each thread is new.
+    #[arg(long)]
+    pub replay: bool,
+    /// Each unit's cap, in estimated input tokens, which the extractor version holds.
+    #[arg(long, value_name = "N", default_value_t = crate::unit::MAX_TOKENS)]
+    pub max_tokens: usize,
+    /// The run's name: the K-th thread's `message_end` line and commits name the session
+    /// `<SESSION>.t<K>`.
+    #[arg(long, default_value = "ctx-extract")]
+    pub session: String,
+    /// The number K of the first key in the run.
+    #[arg(long, value_name = "K", default_value_t = 1)]
+    pub first: usize,
+    /// Print the extractor version and exit.
+    #[arg(long = "version")]
+    pub print_version: bool,
+}
+
+/// What `ctx extract` does besides extracting threads.
+#[derive(Subcommand, Debug)]
+pub enum ExtractCommand {
+    /// Pass a held thread: the server writes its `released` ledger entry.
+    Release {
+        key: String,
+        /// Why the thread is passed, which the entry keeps.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Check `extract.toml`'s filter rules against samples, with no server.
+    Filter {
+        /// The `extract.toml` to check.
+        #[arg(long, value_name = "TOML")]
+        check: PathBuf,
+        /// Samples, one JSON object a line: `expect` (`drop` or `keep`), `stream`, `text`, and
+        /// optionally `pointer`.
+        #[arg(long, value_name = "FILE")]
+        samples: PathBuf,
+    },
 }
 
 /// Arguments of `ctx fetch`.
@@ -403,10 +502,37 @@ pub enum RecordCommand {
         #[arg(long, value_name = "SOURCE", conflicts_with_all = ["path", "source"])]
         batch: Option<String>,
     },
-    /// Remove a record.
+    /// Remove a record. With `--expect-sha256`, the removal is one change: the record goes, with
+    /// each `--rm`, and each `--put` is written, in one commit checked as a whole, so a record a
+    /// page links goes together with the page's put that takes the link out, and records that
+    /// link only each other go together.
     Rm {
         /// Tree-relative path of the record.
         path: String,
+        /// The `sha256` `ctx record show --json` gave for the record this removes. The server
+        /// refuses the change as `stale_record` when the record no longer is what was read.
+        #[arg(long, value_name = "HEX", value_parser = parse_removed_sha256)]
+        expect_sha256: Option<String>,
+        /// Another record removed in the same change: its path and the `sha256` `ctx record show
+        /// --json` gave for it. Repeat it for each record.
+        #[arg(
+            long = "rm",
+            num_args = 2,
+            value_names = ["PATH", "HEX"],
+            requires = "expect_sha256"
+        )]
+        also_rm: Vec<String>,
+        /// A record written in the same commit as the removal, such as the page that linked the
+        /// removed record: its path, the file that holds its whole text (`-` for standard input,
+        /// once), and the `sha256` `ctx record show --json` gave for the text it replaces, or
+        /// `absent` for a new record. Repeat it for each record.
+        #[arg(
+            long,
+            num_args = 3,
+            value_names = ["PATH", "FILE", "HEX|absent"],
+            requires = "expect_sha256"
+        )]
+        put: Vec<String>,
     },
 }
 
@@ -523,7 +649,17 @@ impl Command {
             Self::Db {
                 command: DbCommand::Status,
             } => "db status".to_owned(),
+            Self::Extract(ExtractArgs {
+                command: Some(ExtractCommand::Release { .. }),
+                ..
+            }) => "extract release".to_owned(),
+            Self::Extract(ExtractArgs {
+                command: Some(ExtractCommand::Filter { .. }),
+                ..
+            }) => "extract filter".to_owned(),
+            Self::Extract(_) => "extract".to_owned(),
             Self::Serve(_) => "serve".to_owned(),
+            Self::Settle(_) => "settle".to_owned(),
             Self::Protocol => "protocol".to_owned(),
             Self::External(arguments) => arguments
                 .first()
@@ -582,9 +718,30 @@ impl Command {
                 source,
                 expect_sha256: expect_sha256.as_deref(),
             },
+            // clap requires `--expect-sha256` for each `--rm` and `--put`, so a removal without
+            // it names nothing else.
             Self::Record {
-                command: RecordCommand::Rm { path },
+                command:
+                    RecordCommand::Rm {
+                        path,
+                        expect_sha256: None,
+                        ..
+                    },
             } => Remote::Rm { path },
+            Self::Record {
+                command:
+                    RecordCommand::Rm {
+                        path,
+                        expect_sha256: Some(expect_sha256),
+                        also_rm,
+                        put,
+                    },
+            } => Remote::Change {
+                path,
+                expect_sha256,
+                also_rm,
+                puts: put,
+            },
             Self::Marker {
                 command: MarkerCommand::Advance { window },
             } => Remote::MarkerAdvance { window },
@@ -592,19 +749,15 @@ impl Command {
                 command: MarkerCommand::Page { window, ends_at },
             } => Remote::MarkerPage { window, ends_at },
             Self::Context {
-                window,
-                thread,
-                record,
                 max_subjects,
                 seconds,
-            } => context_scope(window.as_deref(), thread.as_deref(), record.as_deref()).map_or(
-                Remote::Local,
-                |scope| Remote::Context {
-                    scope,
-                    limits: crate::context_source::Limits::capped(*max_subjects, *seconds),
-                },
-            ),
+                ..
+            } => self.context_scope().map_or(Remote::Local, |scope| Remote::Context {
+                scope,
+                limits: crate::context_source::Limits::capped(*max_subjects, *seconds),
+            }),
             Self::Protocol => Remote::Protocol,
+            Self::Settle(arguments) => Remote::Settle(arguments),
             // `--write` replaces the window's `delta.json`, `delta.md` and
             // `open-snapshot.json`, which the fetch job owns.
             Self::Delta { write: true, .. }
@@ -619,6 +772,7 @@ impl Command {
             | Self::Lease { .. }
             // The database is this machine's own connection, never a server's.
             | Self::Db { .. }
+            | Self::Extract(_)
             | Self::Serve(_)
             // Its check flags name files on the caller's machine, which a server must never
             // read as its own.
@@ -626,6 +780,27 @@ impl Command {
             // What an external subcommand does is its own business.
             | Self::External(_) => Remote::Local,
         }
+    }
+
+    /// The scope `ctx context` names: its window, thread, record or tracked record, the first
+    /// given; `None` for any other command or a context command that names none.
+    fn context_scope(&self) -> Option<Scope<&str>> {
+        let Self::Context {
+            window,
+            thread,
+            record,
+            tracked,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        window
+            .as_deref()
+            .map(Scope::Window)
+            .or_else(|| thread.as_deref().map(Scope::Thread))
+            .or_else(|| record.as_deref().map(Scope::Record))
+            .or_else(|| tracked.as_deref().map(Scope::Tracked))
     }
 }
 
@@ -649,6 +824,15 @@ pub enum Remote<'a> {
     PutBatch { source: &'a str },
     /// `record rm`: `/v1/records/delete`.
     Rm { path: &'a str },
+    /// `record rm --expect-sha256`: one change to `/v1/records/change`, which removes `path`,
+    /// whose record held the text of hash `expect_sha256`, removes `also_rm`, each `[path,
+    /// hash]` in turn, and writes `puts`, each `[path, file, hash]` in turn.
+    Change {
+        path: &'a str,
+        expect_sha256: &'a str,
+        also_rm: &'a [String],
+        puts: &'a [String],
+    },
     /// `marker advance`: `/v1/marker/advance`, under the server's write lease.
     MarkerAdvance { window: &'a str },
     /// `marker page`: `/v1/marker/page`, under the server's write lease.
@@ -661,6 +845,9 @@ pub enum Remote<'a> {
     /// `protocol`: the client's own protocol version, and `GET /v1/protocol` for the server's,
     /// or `GET /healthz` for a server older than that route and the version header.
     Protocol,
+    /// `settle`: a pass this machine runs, which reads and writes through the server's own read
+    /// and write routes ([`crate::settle`]).
+    Settle(&'a crate::settle::SettleArgs),
 }
 
 #[derive(Serialize)]
@@ -677,6 +864,21 @@ struct RulesPayload<'a> {
     /// The tree's own record schemas, so a writer sees which fields its record type requires
     /// before it writes, rather than after the server refuses the write.
     schemas: Vec<records_schema::SchemaFile>,
+    /// The tree's `[settle]` table, with, for its meeting rule, the transcript list of its
+    /// `extract.toml`, which `ctx settle` reads; `null` when the tree sets none or the meeting
+    /// rule cannot read that list ([`crate::settle::rules`]).
+    settle: Option<crate::settle::Rules>,
+    /// Why the meeting rule cannot read the transcript list, naming the file. Only `ctx settle`
+    /// fails on it; the rules answer stands for every other reader.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settle_error: Option<String>,
+    /// The tree's `extract.toml`, parsed: the settings only the thread ingest reads. `null`
+    /// when the tree has none or it cannot be read.
+    extract: serde_json::Value,
+    /// Why `extract.toml` could not be read, when it could not. Only `thread --unit`, which the
+    /// thread ingest reads, fails on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extract_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -861,16 +1063,72 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
         return run_db(command, cli.json, sink);
     }
 
+    if let Command::Extract(arguments) = &cli.command {
+        return crate::extract::run(arguments, sink);
+    }
+
     if let Some(outcome) = remote::run(cli, sink)? {
         return Ok(outcome);
     }
 
+    // `ctx serve` and `ctx fetch` can each put the clone they work in back the way the remote
+    // has it as they start, which on a clone another copy is writing in would throw that
+    // write away. So each takes the clone for itself before it touches anything, and holds it
+    // for its whole run.
+    //
+    // A second `ctx serve` refuses, having changed nothing: it would serve a clone another
+    // copy writes in. A `ctx fetch` goes on instead, leaving the clone exactly as it stands,
+    // as a command that owns none does: it writes its windows to the share, and reads the
+    // tree as the copy that owns it left it.
+    //
+    // The fetch takes the clone only with `CTX_MEMORY_REMOTE` set, which is where it changes
+    // the tree at all: a clone `ctx` made it puts back the way the remote has it, and a tree
+    // somebody keeps it fast-forwards. With the variable unset it takes none, since it then
+    // touches no tree, and taking one would stop its owner starting a `ctx serve` while a
+    // fetch runs, which is the usual way one tree is shared on a dev box. The server takes
+    // the clone in either tree: a second copy serving one tree is two writers whatever made
+    // it.
+    //
+    // Every other command owns nothing: a lock or a file in the clone may be a running git's.
+    let owner = match cli.command {
+        Command::Serve(_) => Some("serve"),
+        Command::Fetch(_) => Some("fetch"),
+        _ => None,
+    };
+    let mut held = None;
+    let mut owns = owner.is_some();
     if let Some(root) = cli.memory.as_deref() {
-        git::clone_when_empty(root)?;
+        let touches_tree = std::env::var_os(git::REMOTE_ENV).is_some();
+        let takes = owner.filter(|kind| *kind != "fetch" || touches_tree);
+        if let Some(kind) = takes {
+            match git::try_hold_clone(root, kind)? {
+                git::Holding::Took(file) => held = file,
+                git::Holding::Taken(holder) if kind == "fetch" => {
+                    eprintln!(
+                        "ctx fetch: another ctx {holder} owns {}, so this run leaves the clone as it stands",
+                        root.display()
+                    );
+                    owns = false;
+                }
+                git::Holding::Taken(holder) => {
+                    return Err(anyhow::Error::new(git::Held {
+                        holder,
+                        root: root.display().to_string(),
+                    }))
+                }
+            }
+        }
+        git::clone_when_empty(root, owns)?;
+        // A directory that held no clone holds one now: take it before anything else can.
+        if let (true, None, Some(kind)) = (owns, held.as_ref(), takes) {
+            if let git::Holding::Took(file) = git::try_hold_clone(root, kind)? {
+                held = file;
+            }
+        }
     }
     let context = Context::load(&GlobalArgs::from(cli))?;
     if let Command::Serve(arguments) = &cli.command {
-        return server::serve(context, arguments, sink);
+        return server::serve(context, arguments, sink, held);
     }
     run_loaded(cli, &context, sink)
 }
@@ -881,11 +1139,12 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
 ///
 /// Returns an error when the command fails.
 pub fn run_loaded(cli: &Cli, context: &Context, sink: &mut Sink<'_>) -> Result<Outcome> {
-    run_loaded_with(cli, context, &[], sink)
+    run_loaded_with(cli, context, &[], crate::unit::ContextAccess::Read, sink)
 }
 
 /// Runs one parsed command against an already loaded tree, with drafts a remote caller sent
-/// for `cite verify` to check as text: each stands for the file the caller named by its path.
+/// for `cite verify` to check as text: each stands for the file the caller named by its path,
+/// and with what a `thread --unit` may say of the context source ([`crate::unit::ContextAccess`]).
 ///
 /// # Errors
 ///
@@ -894,6 +1153,7 @@ pub fn run_loaded_with(
     cli: &Cli,
     context: &Context,
     drafts: &[Doc],
+    unit_context: crate::unit::ContextAccess,
     sink: &mut Sink<'_>,
 ) -> Result<Outcome> {
     dispatch(
@@ -902,17 +1162,21 @@ pub fn run_loaded_with(
             context,
             drafts,
             json: cli.json,
+            unit_context,
             sink,
         },
     )
 }
 
-/// One command's execution environment: the loaded tree, the drafts a remote caller sent, the
-/// output format, and where the output goes.
+/// One command's execution environment: the loaded tree, the drafts a remote caller sent, what a
+/// thread's unit may say of the context source, the output format, and where the output goes.
 pub struct Run<'ctx, 'sink> {
     context: &'ctx Context,
     drafts: &'ctx [Doc],
     json: bool,
+    /// What the one `thread --unit` of this run may say of the context source; taken once, and
+    /// [`crate::unit::ContextAccess::Withheld`] after that, so no second read says more.
+    unit_context: crate::unit::ContextAccess,
     sink: &'ctx mut Sink<'sink>,
 }
 
@@ -932,6 +1196,10 @@ impl Run<'_, '_> {
 /// # Errors
 ///
 /// Returns an error when the command fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per command, each a call or a few lines"
+)]
 fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
     match command {
         Command::Rules => run_rules(run),
@@ -959,8 +1227,9 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
             run.emit("search", &found, search::print)?;
             Ok(Outcome::Pass)
         }
-        Command::Dossier { entity } => run_dossier(run, entity),
+        Command::Dossier { entity, named } => run_dossier(run, entity, *named),
         Command::Open {
+            kind,
             linked,
             owner,
             waiting_on,
@@ -969,6 +1238,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         } => run_open(
             run,
             &OpenFilter {
+                kind: *kind,
                 linked,
                 owners: owner,
                 waiting_on,
@@ -984,17 +1254,24 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         } => run_delta(run, window.as_deref(), *write, *threads),
         Command::Cursor { command } => run_cursor(run, command),
         Command::Pending { limit, threads } => run_pending(run, *limit, *threads),
-        Command::Thread { pointers, records } => run_thread(run, pointers, records),
+        Command::Thread {
+            unit: Some(key),
+            replay,
+            max_tokens,
+            ..
+        } => run_unit(run, key, *replay, *max_tokens),
+        Command::Thread {
+            pointers, records, ..
+        } => run_thread(run, pointers, records),
         Command::Eligible(arguments) => run_eligible(run, arguments),
         Command::Context {
-            window,
-            thread,
-            record,
             max_subjects,
             seconds,
+            ..
         } => run_context(
             run,
-            context_scope(window.as_deref(), thread.as_deref(), record.as_deref())
+            command
+                .context_scope()
                 .context("context needs one window, thread or record")?,
             crate::context_source::Limits::capped(*max_subjects, *seconds),
         ),
@@ -1016,9 +1293,9 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         Command::Record {
             command: RecordCommand::Show { path },
         } => run_record_show(run, path),
-        Command::Record { .. } => Err(anyhow!(
-            "ctx record put and ctx record rm write through the server; set CTX_SERVER or \
-             server in the user config"
+        Command::Record { .. } | Command::Settle(_) => Err(anyhow!(
+            "ctx record put, ctx record rm and ctx settle write through the server; set \
+             CTX_SERVER or server in the user config"
         )),
         Command::Slack { .. } => Err(anyhow!(
             "slack commands are dispatched before the tree commands"
@@ -1027,6 +1304,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         Command::Db { .. } => Err(anyhow!(
             "db commands are dispatched before the tree commands"
         )),
+        Command::Extract(_) => Err(anyhow!("extract is dispatched before the tree commands")),
         Command::Serve(_) => Err(anyhow!("serve is dispatched before the tree commands")),
         Command::Protocol => Err(anyhow!("protocol is dispatched before the tree commands")),
         Command::External(_) => Err(anyhow!("external command dispatch failed")),
@@ -1082,7 +1360,13 @@ where
         Ok(outcome) => outcome.exit_code(),
         Err(error) => {
             let message = format!("{error:#}");
-            if cli.json {
+            if cli.json && matches!(cli.command, Command::Fetch(_)) {
+                // A fetch's error carries the words of wherever it arose, a server's or a
+                // source's among them, and its answer is read where the window is: the answer
+                // says only that it failed, and the job log, standard error, says why.
+                let _ = writeln!(sink.err, "{}", redact::flattened(&message));
+                report_error(sink, &cli.command.name(), FETCH_FAILED.to_owned());
+            } else if cli.json {
                 report_error(sink, &cli.command.name(), message);
             } else if matches!(
                 cli.command,
@@ -1101,6 +1385,9 @@ where
         }
     }
 }
+
+/// What `ctx --json fetch` answers when it fails; standard error says why.
+const FETCH_FAILED: &str = "the fetch failed; its standard error says why";
 
 /// Writes an error envelope to stdout, or the reason it could not be written to stderr.
 fn report_error(sink: &mut Sink<'_>, command: &str, message: String) {
@@ -1290,6 +1577,7 @@ fn run_delta(
     let directory = windows::resolve_arg(requested.unwrap_or("newest"), &data.windows())?;
     let window = Window::open(directory)?;
     let exclusion = Exclusion::configured(&context.config)?;
+    let eligibility = Eligibility::configured(&context.config)?;
     if write {
         let previous = windows::previous(&data.windows(), &window.id)?;
         let schemes = source::configured_schemes(&context.config.sources)?;
@@ -1310,32 +1598,38 @@ fn run_delta(
             .as_ref()
             .map_or(Ok(()), Lease::check)
             .context("before writing the delta")?;
-        delta::write(&window, &snapshot, &computed)?;
+        delta::write(
+            &window,
+            &snapshot,
+            &computed,
+            &eligibility,
+            &window.records()?,
+        )?;
         give_back(lease, run.sink.err);
     }
-    let eligibility = Eligibility::configured(&context.config)?;
     let mut shown = delta::read_required(&window, &exclusion, &eligibility)?;
+    let store = delta::answer_store(context, Some(&eligibility), threads)?;
+    let served = store
+        .as_ref()
+        .map(|store| Served::new(store, &context.config.sources))
+        .transpose()?;
     // A delta quotes each new message, which a Slack message serves with the people it
-    // mentions named by the names the store holds, whatever the window's file says.
-    let slack = slack_schemes(&context.config.sources)?;
-    if !slack.is_empty() {
-        let store = Store::load(data, context.state()?)?;
-        shown.serve(&Mentions::new(&store, &context.config.sources)?)?;
-    }
+    // mentions named by the names the store holds, whatever the window's file says, and gives
+    // each its author's kind.
+    shown.serve(served.as_ref(), &eligibility, usize::MAX)?;
     // What is printed is also what a server answers with, so it is cut to one answer's size;
     // `omitted_messages` counts what the window's own delta.json lists beyond it.
     shown.fit(delta::ANSWER_DELTA_BYTES);
-    if threads {
-        let store = Store::load(data, context.state()?)?;
+    if let Some(store) = store.as_ref().filter(|_| threads) {
         let schemes = source::configured_schemes(&context.config.sources)?;
-        let citing = Citing::build(&context.tree, &schemes, &store)?;
+        let citing = Citing::build(&context.tree, &schemes, store)?;
         let threads = thread::view(
             shown
                 .new_messages
                 .iter()
                 .map(|message| (window.id.as_str(), message)),
             &citing,
-            &store,
+            store,
             &eligibility,
         )?;
         let payload = DeltaThreadPayload {
@@ -1408,17 +1702,6 @@ fn run_cursor(run: &mut Run<'_, '_>, command: &CursorCommand) -> Result<Outcome>
     Ok(Outcome::Pass)
 }
 
-fn context_scope<'a>(
-    window: Option<&'a str>,
-    thread: Option<&'a str>,
-    record: Option<&'a str>,
-) -> Option<Scope<&'a str>> {
-    window
-        .map(Scope::Window)
-        .or_else(|| thread.map(Scope::Thread))
-        .or_else(|| record.map(Scope::Record))
-}
-
 fn run_context(
     run: &mut Run<'_, '_>,
     scope: Scope<&str>,
@@ -1435,36 +1718,16 @@ fn run_context(
 /// `ctx eligible`: what the eligibility rule keeps and drops in one window or a range of them,
 /// or with `--check`, C1's report on them.
 fn run_eligible(run: &mut Run<'_, '_>, arguments: &EligibleArgs) -> Result<Outcome> {
-    let range = arguments
-        .from
-        .as_deref()
-        .map(|from| -> Result<Range> {
-            Ok(Range {
-                from: WindowId::parse(from)?,
-                until: arguments
-                    .until
-                    .as_deref()
-                    .map(WindowId::parse)
-                    .transpose()?,
-            })
-        })
-        .transpose()?;
     if !arguments.check {
-        let selection = match (&arguments.window, range) {
-            (Some(id), _) => Selection::Window {
-                id: id.clone(),
-                only: arguments.only,
-            },
-            (None, Some(range)) => Selection::Range(range),
-            // clap requires --window unless --from is given.
-            (None, None) => return Err(anyhow!("ctx eligible needs --window or --from")),
-        };
-        let report = eligible::report(run.context, &selection)?;
-        run.emit("eligible", &report, eligible::print)?;
-        return Ok(Outcome::Pass);
+        return run_taken(
+            take_eligible(arguments, run.context)?,
+            &|| false,
+            run.json,
+            run.sink,
+        );
     }
     // clap requires --from with --check.
-    let range = range.context("ctx eligible --check needs --from")?;
+    let range = eligible_range(arguments)?.context("ctx eligible --check needs --from")?;
     let EligibleArgs {
         expect_kept,
         expect_ready,
@@ -1492,6 +1755,180 @@ fn run_eligible(run: &mut Run<'_, '_>, arguments: &EligibleArgs) -> Result<Outco
     } else {
         Outcome::StructuralDefects
     })
+}
+
+/// A command that runs with the tree given back, with its arguments and what it took of the
+/// tree while it held it ([`take`]). It reads no record of the tree it was not handed here.
+///
+/// `keep` is what the record index holds whole. The server's ([`take`]) is chosen while it holds
+/// the tree and reads no record's citations unless the index needs a rebuild
+/// ([`Keep::for_load`]). A local `ctx resolve`'s reads the citations of the records that changed
+/// since the index last held them whole ([`Keep::of`]), so a local command holds whole a message
+/// a record now cites, as every local command does.
+pub enum Taken<'a> {
+    /// `ctx eligible`, which reads windows of the share: every window of a range, which over a
+    /// whole share takes minutes.
+    Eligible {
+        selection: Selection,
+        inputs: eligible::Inputs,
+    },
+    /// `ctx resolve`, which asks a source live for a pointer the store lacks, for as long as the
+    /// source's timeout allows, judging threads by `eligibility`.
+    Resolve {
+        inputs: resolve::Inputs,
+        keep: Keep<'a>,
+        eligibility: Eligibility,
+        pointers: Vec<String>,
+        reach: Reach,
+    },
+    /// `ctx cite verify --live`, which asks the source of each pointer it checks live, with
+    /// copies of the records it checks.
+    Verify {
+        inputs: resolve::Inputs,
+        keep: Keep<'a>,
+        documents: Vec<Doc>,
+    },
+}
+
+/// What `cli`'s command takes of `context`, the loaded tree, when a server runs it with the
+/// tree given back; `None` for a command that holds the tree for as long as it runs. `drafts`
+/// are the records a remote caller sent for `cite verify` to check as text. Each is checked in
+/// the order a local run checks it, so a refusal names the same thing.
+#[must_use]
+pub fn take(cli: &Cli, context: &Context, drafts: &[Doc]) -> Option<Result<Taken<'static>>> {
+    Some(match &cli.command {
+        Command::Eligible(arguments @ EligibleArgs { check: false, .. }) => {
+            take_eligible(arguments, context)
+        }
+        Command::Resolve {
+            thread,
+            newest,
+            pointers,
+        } => Keep::for_load(context).and_then(|keep| {
+            take_resolve(context, keep, pointers, resolve_reach(*thread, *newest))
+        }),
+        Command::Cite {
+            command: CiteCommand::Verify { live: true, files },
+        } => resolve::copied_documents(context, files, drafts).and_then(|documents| {
+            Ok(Taken::Verify {
+                inputs: resolve::Inputs::of(context)?,
+                keep: Keep::for_load(context)?,
+                documents,
+            })
+        }),
+        _ => return None,
+    })
+}
+
+/// `ctx eligible` without `--check`: the window or the range `arguments` select, then what it
+/// reads of `context`.
+fn take_eligible(arguments: &EligibleArgs, context: &Context) -> Result<Taken<'static>> {
+    let range = eligible_range(arguments)?;
+    let selection = match (&arguments.window, range) {
+        (Some(id), _) => Selection::Window {
+            id: id.clone(),
+            only: arguments.only,
+        },
+        (None, Some(range)) => Selection::Range(range),
+        // clap requires --window unless --from is given.
+        (None, None) => return Err(anyhow!("ctx eligible needs --window or --from")),
+    };
+    Ok(Taken::Eligible {
+        selection,
+        inputs: eligible::Inputs::of(context)?,
+    })
+}
+
+/// `ctx resolve` of `pointers`, each as far as `reach` goes, loading the index under `keep`: what
+/// it reads of `context`, then the rule it judges threads by.
+fn take_resolve<'a>(
+    context: &Context,
+    keep: Keep<'a>,
+    pointers: &[String],
+    reach: Reach,
+) -> Result<Taken<'a>> {
+    Ok(Taken::Resolve {
+        inputs: resolve::Inputs::of(context)?,
+        keep,
+        eligibility: Eligibility::configured(&context.config)?,
+        pointers: pointers.to_vec(),
+        reach,
+    })
+}
+
+/// Runs a command from what it took of the tree ([`take`]): the server with its tree given
+/// back, and a local run, so both print the same. Before each window, pointer or record it
+/// reads it asks `gave_up` whether its caller stopped waiting, and stops if so.
+///
+/// # Errors
+///
+/// Returns an error when the command fails or `gave_up` stopped it.
+pub fn run_taken(
+    taken: Taken<'_>,
+    gave_up: &dyn Fn() -> bool,
+    json: bool,
+    sink: &mut Sink<'_>,
+) -> Result<Outcome> {
+    match taken {
+        Taken::Eligible { selection, inputs } => {
+            let report = eligible::report(&inputs, &selection, gave_up)?;
+            output::emit(sink, json, "eligible", &report, eligible::print)?;
+            Ok(Outcome::Pass)
+        }
+        Taken::Resolve {
+            inputs,
+            keep,
+            eligibility,
+            pointers,
+            reach,
+        } => {
+            let payload = ResolvePayload {
+                results: resolve::resolve(&inputs, &keep, &eligibility, &pointers, reach, gave_up)?,
+            };
+            let source_errors = payload.results.iter().any(|result| result.source_error);
+            let unresolvable = payload
+                .results
+                .iter()
+                .any(|result| result.pointer.is_none() || result.missing);
+            output::emit(sink, json, "resolve", &payload, |payload, out| {
+                resolve::print_resolved(&payload.results, out)
+            })?;
+            Ok(if source_errors {
+                Outcome::SourceErrors
+            } else if unresolvable {
+                Outcome::StructuralDefects
+            } else {
+                Outcome::Pass
+            })
+        }
+        Taken::Verify {
+            inputs,
+            keep,
+            documents,
+        } => {
+            let documents: Vec<&Doc> = documents.iter().collect();
+            let verification = resolve::verify_with(&inputs, &keep, &documents, true, gave_up)?;
+            report_verify(&verification, json, sink)
+        }
+    }
+}
+
+/// The windows `--from` and `--until` name, when `--from` is given.
+fn eligible_range(arguments: &EligibleArgs) -> Result<Option<Range>> {
+    arguments
+        .from
+        .as_deref()
+        .map(|from| -> Result<Range> {
+            Ok(Range {
+                from: WindowId::parse(from)?,
+                until: arguments
+                    .until
+                    .as_deref()
+                    .map(WindowId::parse)
+                    .transpose()?,
+            })
+        })
+        .transpose()
 }
 
 fn run_pending(run: &mut Run<'_, '_>, limit: Option<usize>, threads: bool) -> Result<Outcome> {
@@ -1555,6 +1992,8 @@ fn run_rules(run: &mut Run<'_, '_>) -> Result<Outcome> {
         .tree
         .rules()
         .ok_or_else(|| anyhow!("rules.md is missing from the tree root"))?;
+    let (settle, settle_error) = crate::settle::rules(&run.context.config, &run.context.tree.root);
+    let (extract, extract_error) = crate::extract_toml::for_rules(&run.context.tree.root);
     let payload = RulesPayload {
         path: document.rel.to_string_lossy().into_owned(),
         bytes: document.raw.len(),
@@ -1569,6 +2008,10 @@ fn run_rules(run: &mut Run<'_, '_>) -> Result<Outcome> {
             }
         }),
         schemas: records_schema::files(&run.context.tree)?,
+        settle,
+        settle_error,
+        extract,
+        extract_error,
     };
     // The rules page and each schema are the tree's own text, printed without the control
     // characters that would drive a terminal.
@@ -1595,7 +2038,7 @@ fn run_record_show(run: &mut Run<'_, '_>, path: &str) -> Result<Outcome> {
             .json
             .then(|| -> Result<Vec<String>> {
                 let schemes = crate::source::configured_schemes(&run.context.config.sources)?;
-                Ok(crate::delta::cited_pointers(document, &schemes)
+                Ok(crate::delta::cited_pointers(&document.raw, &schemes)
                     .into_iter()
                     .collect())
             })
@@ -1608,9 +2051,14 @@ fn run_record_show(run: &mut Run<'_, '_>, path: &str) -> Result<Outcome> {
     Ok(Outcome::Pass)
 }
 
-fn run_dossier(run: &mut Run<'_, '_>, entity: &str) -> Result<Outcome> {
-    let payload = search::dossier(&run.context.tree, entity, &run.context.config)?;
-    run.emit("dossier", &payload, search::print_dossier)?;
+fn run_dossier(run: &mut Run<'_, '_>, entity: &str, named: bool) -> Result<Outcome> {
+    if named {
+        let payload = search::named(&run.context.tree, entity)?;
+        run.emit("dossier", &payload, search::print_named)?;
+    } else {
+        let payload = search::dossier(&run.context.tree, entity, &run.context.config)?;
+        run.emit("dossier", &payload, search::print_dossier)?;
+    }
     Ok(Outcome::Pass)
 }
 
@@ -1624,29 +2072,32 @@ fn resolve_reach(thread: bool, newest: Option<NonZeroUsize>) -> Reach {
 }
 
 fn run_resolve(run: &mut Run<'_, '_>, pointers: &[String], reach: Reach) -> Result<Outcome> {
-    let payload = ResolvePayload {
-        results: resolve::resolve(run.context, pointers, reach)?,
-    };
-    let source_errors = payload.results.iter().any(|result| result.source_error);
-    let unresolvable = payload
-        .results
-        .iter()
-        .any(|result| result.pointer.is_none() || result.missing);
-    run.emit("resolve", &payload, |payload, out| {
-        resolve::print_resolved(&payload.results, out)
-    })?;
-    Ok(if source_errors {
-        Outcome::SourceErrors
-    } else if unresolvable {
-        Outcome::StructuralDefects
-    } else {
-        Outcome::Pass
-    })
+    run_taken(
+        take_resolve(run.context, Keep::of(run.context)?, pointers, reach)?,
+        &|| false,
+        run.json,
+        run.sink,
+    )
 }
 
 fn run_verify(run: &mut Run<'_, '_>, files: &[PathBuf], live: bool) -> Result<Outcome> {
     let verification = resolve::verify(run.context, files, run.drafts, live)?;
-    run.emit("cite verify", &verification, resolve::print_verification)?;
+    report_verify(&verification, run.json, run.sink)
+}
+
+/// Prints what `ctx cite verify` found, and answers its outcome.
+fn report_verify(
+    verification: &resolve::Verification,
+    json: bool,
+    sink: &mut Sink<'_>,
+) -> Result<Outcome> {
+    output::emit(
+        sink,
+        json,
+        "cite verify",
+        verification,
+        resolve::print_verification,
+    )?;
     // A quote nothing could check is not a checked one, and the writer refuses it as it
     // refuses a broken one: the exit code says so to a cycle that reads only the code.
     Ok(if verification.source_errors {
@@ -1691,6 +2142,19 @@ fn parse_expect_sha256(value: &str) -> std::result::Result<String, String> {
     ))
 }
 
+/// `record rm --expect-sha256`: the hash of the record it removes, which holds text, so a
+/// [`names_a_record_state`] hash and never [`ABSENT`], as the server takes it.
+fn parse_removed_sha256(value: &str) -> std::result::Result<String, String> {
+    if value != ABSENT && names_a_record_state(value) {
+        return Ok(value.to_owned());
+    }
+    Err(
+        "not 64 lowercase hexadecimal digits: name the sha256 `ctx record show --json` gave \
+         for the record it removes"
+            .to_owned(),
+    )
+}
+
 fn print_fetch(payload: &FetchPayload<'_>, out: &mut dyn Write) -> std::io::Result<()> {
     writeln!(out, "{}", payload.window)?;
     for (source, manifest) in payload.sources {
@@ -1700,16 +2164,16 @@ fn print_fetch(payload: &FetchPayload<'_>, out: &mut dyn Write) -> std::io::Resu
             output::printable(source),
             manifest.status.label()
         )?;
-        // Why the source failed, on the same line with any credential taken out, so the fetch
-        // job's log says what to do and not only that it failed (a revoked Slack token names
-        // `ctx slack login`).
+        // That the source failed, as the manifest says it: the error itself, which can quote a
+        // server or name an item the deployment excludes, the fetch said on standard error, the
+        // job log, beside the source's lines ([`crate::fetch`]).
         if let Some(error) = &manifest.error {
             write!(out, ": {}", crate::redact::one_line(error))?;
         }
         writeln!(out)?;
         // A source that ran can still hold a stream that failed, which holds that stream's
-        // cursor; each says why on a line of its own, its id flattened too since a source names
-        // its own streams, so the log names the stream and the cause without the manifest.
+        // cursor; each is named on a line of its own, its id flattened too since a source names
+        // its own streams, and the job log says why.
         for (stream, result) in &manifest.streams {
             if result.status != Status::Error {
                 continue;
@@ -1721,8 +2185,8 @@ fn print_fetch(payload: &FetchPayload<'_>, out: &mut dyn Write) -> std::io::Resu
             writeln!(out)?;
         }
     }
-    // Each on a line of its own and flattened, as a source's words can be anything, so the fetch
-    // job's log carries what the manifest says without anyone opening it.
+    // Each on a line of its own and flattened, as the manifest holds it, so the fetch job's log
+    // carries what the manifest says without anyone opening it.
     for warning in payload.warnings {
         writeln!(out, "warning: {}", crate::redact::one_line(warning))?;
     }
@@ -1773,7 +2237,8 @@ fn print_replay(payload: &ReplayPayload<'_>, out: &mut dyn Write) -> std::io::Re
 
 fn run_open(run: &mut Run<'_, '_>, filter: &OpenFilter<'_>, threads: bool) -> Result<Outcome> {
     let context = run.context;
-    let stale = if context.config.sources.is_empty() {
+    let mut items = open_items_with_filters(&context.tree, filter, today_utc())?;
+    let mut stale = if context.config.sources.is_empty() {
         BTreeMap::new()
     } else {
         delta::staleness(
@@ -1782,12 +2247,19 @@ fn run_open(run: &mut Run<'_, '_>, filter: &OpenFilter<'_>, threads: bool) -> Re
             &Exclusion::configured(&context.config)?,
         )?
     };
-    let mut items = open_items_with_filters(&context.tree, filter, today_utc())?;
-    apply_staleness(&mut items, &stale);
-    if threads {
-        let store = Store::load(context.data()?, context.state()?)?;
+    let shown: BTreeSet<&str> = items.iter().map(|item| item.path.as_str()).collect();
+    stale.retain(|path, _| shown.contains(path.as_str()));
+    let marks = (!stale.is_empty())
+        .then(|| Eligibility::configured(&context.config))
+        .transpose()?;
+    let store = delta::answer_store(context, marks.as_ref(), threads)?;
+    if let (Some(marks), Some(store)) = (&marks, &store) {
+        delta::mark_stale(&mut stale, store, marks)?;
+    }
+    apply_staleness(&mut items, stale);
+    if let Some(store) = store.as_ref().filter(|_| threads) {
         let schemes = source::configured_schemes(&context.config.sources)?;
-        let citing = Citing::build(&context.tree, &schemes, &store)?;
+        let citing = Citing::build(&context.tree, &schemes, store)?;
         for item in &mut items {
             item.threads = Some(citing.keys_of(&item.path).map(str::to_owned).collect());
         }
@@ -1806,5 +2278,37 @@ fn run_thread(run: &mut Run<'_, '_>, pointers: &[String], records: &[String]) ->
     run.emit("thread", &payload, |payload, out| {
         thread::print(&payload.threads, out)
     })?;
+    Ok(Outcome::Pass)
+}
+
+fn run_unit(
+    run: &mut Run<'_, '_>,
+    key: &str,
+    replay: bool,
+    max_tokens: Option<usize>,
+) -> Result<Outcome> {
+    let options = crate::unit::Options {
+        replay,
+        max_tokens: max_tokens.unwrap_or(crate::unit::MAX_TOKENS),
+    };
+    let unit = crate::unit::build(run.context, key, options, run.unit_context.take())?;
+    // Each join 3 miss is a line of its own on standard error, which a log counts by zone:
+    // notes in a zone the table does not hold, and notes in a zone it holds that matched no
+    // event.
+    for miss in &unit.zone_misses {
+        let message = output::printable(&miss.message);
+        let zone = output::printable(&miss.zone);
+        match miss.miss {
+            crate::unit::joins::Miss::NotInTable => writeln!(
+                run.sink.err,
+                "ctx thread: {message} join 3: zone {zone} not in NOTES_ZONES"
+            )?,
+            crate::unit::joins::Miss::NoEvent => writeln!(
+                run.sink.err,
+                "ctx thread: {message} join 3: no event for zone {zone}"
+            )?,
+        }
+    }
+    run.emit("thread", &unit, crate::unit::print)?;
     Ok(Outcome::Pass)
 }

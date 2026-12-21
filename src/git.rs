@@ -10,6 +10,7 @@
 //! process on the box reads it out of `/proc`.
 
 use std::collections::BTreeMap;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
@@ -30,12 +31,44 @@ pub const REMOTE_ENV: &str = "CTX_MEMORY_REMOTE";
 /// [`REMOTE_ENV`]. It holds the remote's URL. git never commits or shows it.
 const CLONE_MARK: &str = "ctx-memory-clone";
 
-/// How long one call to the remote — a fetch, a pull or a push — may take before git is
-/// stopped.
+/// The file, in a clone's git directory, that the one command owning the clone — `ctx serve`
+/// or `ctx fetch` — holds an exclusive lock on while it runs ([`Repo::hold_as_the_owner`]). A
+/// second `ctx serve` refuses to start; a `ctx fetch` goes on, leaving the clone as it stands.
+/// The file holds that command's name, so either message can name the holder. Its name ends in
+/// no `.lock`, so no lock sweep sees it, and git does not know it.
+const SERVE_MARK: &str = "ctx-memory-serve";
+
+/// Another command that owns a clone holds it ([`Repo::hold_as_the_owner`]).
+#[derive(Debug)]
+pub struct Held {
+    /// The command holding it, `serve` or `fetch`.
+    pub holder: String,
+    /// The clone it holds.
+    pub root: String,
+}
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "another ctx {} is running on {}: one command owns a clone at a time, because each \
+             puts it back the way the remote has it as it starts, and two would do that under \
+             each other's writes",
+            self.holder, self.root
+        )
+    }
+}
+
+impl std::error::Error for Held {}
+
+/// How long one call to the remote — a fetch or a push — may take before git is asked to stop.
 ///
 /// The write lease lets another copy take over 30 seconds after the last check this copy
-/// passed, and the writer checks the lease again right before each push. A push bounded to
-/// less than that lands, if it lands at all, while this copy is still the one writer.
+/// passed, and the writer checks the lease again right before each push. A push stopped at this
+/// limit is asked to stop (SIGTERM) and killed a second later if it has not
+/// ([`crate::proc`]), so it ends within 26 seconds, and lands, if it lands at all, while this
+/// copy is still the one writer. Local work — a rebase, a fast-forward, a checkout — has no
+/// limit, as a commit has none: stopped part way it would leave the clone half changed.
 pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// How long a first clone may take. It carries the whole history, and no lease waits on it.
@@ -440,6 +473,20 @@ impl Repo {
         git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists()
     }
 
+    /// The files git could not join and left for a person to resolve, as
+    /// `git diff --name-only --diff-filter=U` names them: empty when nothing conflicts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when git cannot list them.
+    pub fn unmerged(&self) -> Result<Vec<String>> {
+        Ok(self
+            .run(&["diff", "--name-only", "--diff-filter=U"])?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
     /// Abandons a rebase git stopped part-way through, if there is one.
     ///
     /// "There was none" is not a failure, and neither is a rebase git will not abandon: the
@@ -519,11 +566,22 @@ impl Repo {
 
     /// Updates the remote-tracking branches from `origin`.
     ///
+    /// It runs git's automatic maintenance for none of it (`--no-auto-maintenance`). Every
+    /// other git call runs that maintenance in the foreground ([`Repo::command`]), which is
+    /// right for a call with no time limit: it finishes under the tree lock. A fetch is
+    /// bounded ([`NETWORK_TIMEOUT`]), and a repack inside it would count against that bound,
+    /// so a clone large enough would fail every fetch, and every write and follow pass with
+    /// it, after the download had already succeeded. A commit, a merge or a rebase runs the
+    /// maintenance a fetch leaves.
+    ///
     /// # Errors
     ///
     /// Returns an error when the fetch fails.
     pub fn fetch(&self) -> Result<()> {
-        self.run_bounded(&["fetch", "--quiet", "origin"], &[])?;
+        self.run_bounded(
+            &["fetch", "--quiet", "--no-auto-maintenance", "origin"],
+            &[],
+        )?;
         Ok(())
     }
 
@@ -532,16 +590,32 @@ impl Repo {
     /// - A rebase left in progress, or a clone and a remote that have each moved on from the
     ///   other: from either state `pull --ff-only` fails, so every write and every follow pass
     ///   fails until something clears it.
+    /// - A clone `ctx` made that holds a lock file git left ([`Repo::stale_locks`]): every git
+    ///   call that takes that lock fails. Every git `ctx` runs in the clone runs under the tree
+    ///   lock, as this check does, and automatic maintenance runs inside those calls rather
+    ///   than detaching from them ([`Repo::command`]), so no git of `ctx`'s holds a lock while
+    ///   this check reads. One a person's own git holds, or a killed copy's, reads as wedged
+    ///   until it ends: the next start keeps it while it is young ([`Repo::remove_stale_locks`]).
+    ///   In a tree somebody keeps, a lock is never read at all.
     /// - A clone `ctx` made that holds a commit the remote does not have. Outside a write that
     ///   commit is one whose caller was told the write failed, and the next push would publish
     ///   it. A tree somebody keeps may be ahead of the remote: those commits are theirs to push.
     ///
-    /// A repository with no remote, or a branch with no upstream, is never wedged.
+    /// A repository with no remote, or a branch with no upstream, is never wedged but for a
+    /// lock file.
     ///
     /// # Errors
     ///
-    /// Returns an error when git cannot report the status of the branch.
+    /// Returns an error when git cannot report the status of the branch, or the git directory
+    /// cannot be listed.
     pub fn wedged(&self) -> Result<Option<&'static str>> {
+        if self.cloned_by_ctx() && !self.stale_locks()?.is_empty() {
+            return Ok(Some(
+                "git left a lock file in the clone, so every git call that takes that lock \
+                 fails until the lock is ten minutes old and the copy restarts, which removes \
+                 it",
+            ));
+        }
         if self.rebase_in_progress() {
             return Ok(Some(
                 "a rebase was left in progress, so no pull can run and no write can be published",
@@ -572,6 +646,151 @@ impl Repo {
     fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
         self.run(&["merge-base", "--is-ancestor", ancestor, descendant])
             .is_ok()
+    }
+
+    /// The lock files in this repository's git directory: `.git/*.lock` and every `*.lock`
+    /// under `.git/refs`, where git takes the locks a commit, a fetch, a reset or a ref update
+    /// holds. git removes each when it ends, and when it is asked to stop; one left behind is a
+    /// git that was killed, or one still running.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the git directory cannot be listed.
+    pub fn stale_locks(&self) -> Result<Vec<PathBuf>> {
+        let Some(git_dir) = self.git_dir.get() else {
+            return Ok(Vec::new());
+        };
+        let mut locks = Vec::new();
+        let mut pending = vec![(git_dir.clone(), false)];
+        while let Some((directory, recurse)) = pending.pop() {
+            let entries = match std::fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("listing {}", directory.display()))
+                }
+            };
+            for entry in entries {
+                let entry = entry.with_context(|| format!("listing {}", directory.display()))?;
+                let path = entry.path();
+                let kind = entry
+                    .file_type()
+                    .with_context(|| format!("reading {}", path.display()))?;
+                if kind.is_dir() {
+                    if recurse || path == git_dir.join("refs") {
+                        pending.push((path, true));
+                    }
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension == "lock")
+                {
+                    locks.push(path);
+                }
+            }
+        }
+        locks.sort();
+        Ok(locks)
+    }
+
+    /// Takes the lock that makes this command the only owner of the clone, and holds it as
+    /// long as the returned file is open: for the command's whole run.
+    ///
+    /// `ctx serve` and `ctx fetch` own the clone they work in: each resets it to the remote as
+    /// it starts, removing lock files and whatever a stopped copy left, so two of them at once
+    /// would do that under each other's writes. Each takes this lock before it touches
+    /// anything. A second `ctx serve` then refuses, having changed nothing, since it would
+    /// serve a clone another copy writes in; a `ctx fetch` goes on with the clone left as it
+    /// stands, reading the tree as the owner left it and writing its windows to the share
+    /// ([`crate::cli`]). `kind` names the command, and goes into the file so either message
+    /// can name the holder. On Cloud Run each copy has a filesystem of its own, so this is for
+    /// a clone that persists: a dev box, or a container somebody runs twice.
+    ///
+    /// The lock file sits in the git directory, beside the clone's mark, and its name ends in
+    /// no `.lock`, so no lock sweep ([`Repo::stale_locks`]) ever sees it. git does not know it.
+    /// It is an `flock`, so the kernel frees it when the holder dies, however it dies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Held`] when another command holds it, and an error when the file cannot be
+    /// opened, locked or written.
+    pub fn hold_as_the_owner(&self, kind: &str) -> Result<std::fs::File> {
+        let git_dir = self
+            .git_dir
+            .get()
+            .ok_or_else(|| anyhow!("{} has no git directory", self.root.display()))?;
+        let path = git_dir.join(SERVE_MARK);
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {
+                file.set_len(0)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                std::io::Write::write_all(&mut file, kind.as_bytes())
+                    .with_context(|| format!("writing {}", path.display()))?;
+                Ok(file)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let holder = std::fs::read_to_string(&path).unwrap_or_default();
+                let holder = holder.trim();
+                let holder = if holder.is_empty() { "serve" } else { holder }.to_owned();
+                Err(anyhow!(Held {
+                    holder,
+                    root: self.root.display().to_string(),
+                }))
+            }
+            Err(error) => Err(error).with_context(|| format!("locking {}", path.display())),
+        }
+    }
+
+    /// How old a lock file must be before a start removes it.
+    ///
+    /// A git that is running holds a lock for well under a second: the longest `ctx` runs is a
+    /// push, bounded at [`NETWORK_TIMEOUT`], and it holds no ref lock while it talks to the
+    /// remote. A killed server's git is no longer killed with it, since each git runs in a
+    /// process group of its own ([`Repo::command`]), so a quick restart can meet one that is
+    /// still running. A lock older than this is one no live git is waiting on.
+    const LOCK_IS_STALE_AFTER: Duration = Duration::from_secs(600);
+
+    /// Removes the lock files of a clone `ctx` made that are older than
+    /// [`Repo::LOCK_IS_STALE_AFTER`] ([`Repo::stale_locks`]), and returns them.
+    ///
+    /// Only for a command that owns the clone, `ctx serve` or `ctx fetch` as it starts. Even
+    /// then a git of someone else's may be running in it — a person's on a dev box, or one of a
+    /// copy that was killed — so a lock young enough to be theirs is left, and the git that
+    /// holds it keeps it. A tree somebody keeps is never touched at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the git directory cannot be listed, a lock's age cannot be read,
+    /// or a lock cannot be removed.
+    pub fn remove_stale_locks(&self) -> Result<Vec<PathBuf>> {
+        if !self.cloned_by_ctx() {
+            return Ok(Vec::new());
+        }
+        let mut removed = Vec::new();
+        for lock in self.stale_locks()? {
+            let age = std::fs::metadata(&lock)
+                .and_then(|metadata| metadata.modified())
+                .with_context(|| format!("reading the age of {}", lock.display()))?
+                .elapsed()
+                .unwrap_or_default();
+            if age < Self::LOCK_IS_STALE_AFTER {
+                continue;
+            }
+            match std::fs::remove_file(&lock) {
+                // A git of its own may have ended and removed it since the listing.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("removing {}", lock.display()))
+                }
+                Ok(()) => removed.push(lock),
+            }
+        }
+        Ok(removed)
     }
 
     /// Which of `paths` hold other bytes at commit `to` than at commit `from`, a file added or
@@ -616,23 +835,39 @@ impl Repo {
             .collect())
     }
 
-    /// Fast-forwards the current branch from `remote`, doing nothing when there is no remote.
+    /// Fast-forwards the current branch onto its upstream, doing nothing when there is no
+    /// remote: fetches, then `git merge --ff-only @{upstream}`, as `git pull --ff-only` does.
     ///
-    /// `--no-rebase` keeps a machine whose git config sets `pull.rebase` from turning this
-    /// into a rebase.
+    /// Only the fetch talks to the remote, so only the fetch is bounded ([`NETWORK_TIMEOUT`]),
+    /// as [`Repo::pull_rebase`]'s is. The fast-forward is local work: stopped part way it would
+    /// leave the working tree half checked out or a ref lock behind, and would buy nothing.
+    ///
+    /// A branch with no upstream is refused, as `git pull` refuses it. [`Repo::unpublished`]
+    /// sees a commit the remote lacks only through the upstream, so this refusal is what stops a
+    /// write from publishing a person's own commit on such a branch.
     ///
     /// # Errors
     ///
-    /// Returns an error when the pull fails or would need a merge.
+    /// Returns an error when the fetch fails, the branch has no upstream, or the fast-forward
+    /// fails or would need a merge.
     pub fn pull_ff_only(&self) -> Result<()> {
         if !self.has_remote()? {
             return Ok(());
         }
-        self.run_bounded(&["pull", "--ff-only", "--no-rebase", "--quiet"], &[])?;
+        self.fetch()?;
+        self.run(&["merge", "--ff-only", "--quiet", "@{upstream}"])?;
         Ok(())
     }
 
-    /// Replays local commits on top of the remote branch, as `committer`.
+    /// Replays local commits on top of the remote branch, as `committer`: fetches it, then
+    /// rebases onto it as `git pull --rebase` does, from the fork point the remote-tracking
+    /// branch's reflog gives.
+    ///
+    /// Only the fetch talks to the remote, so only the fetch is bounded ([`NETWORK_TIMEOUT`]).
+    /// The rebase is local work, as a commit is: a time limit that stopped it part way would
+    /// leave a rebase in progress, which a write reads as a conflict although no change met
+    /// another, and would buy nothing, since no remote can hold it open. A loaded disk that slows
+    /// it holds the tree lock longer, as it does a slow commit.
     ///
     /// A rebase writes a new commit for every one it replays, and each one needs a committer.
     /// The caller of the write is that committer, as they are of the commit itself
@@ -642,10 +877,21 @@ impl Repo {
     ///
     /// # Errors
     ///
-    /// Returns an error when the rebase fails, leaving the repository as git left it.
+    /// Returns an error when the fetch fails, starting no rebase, or when the rebase fails,
+    /// leaving the repository as git left it.
     pub fn pull_rebase(&self, committer: &Author) -> Result<()> {
-        self.run_bounded(
-            &["-c", "commit.gpgsign=false", "pull", "--rebase", "--quiet"],
+        self.fetch()?;
+        let upstream = self.remote_branch()?;
+        self.run_with_env(
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "rebase",
+                "--quiet",
+                "--no-autostash",
+                "--fork-point",
+                &upstream,
+            ],
             &[
                 ("GIT_COMMITTER_NAME", committer.name.as_str()),
                 ("GIT_COMMITTER_EMAIL", committer.email.as_str()),
@@ -856,8 +1102,9 @@ impl Repo {
             .with_context(|| format!("running git {}", arguments.join(" ")))?;
         if !output.status.success() {
             bail!(
-                "git {} failed: {}",
+                "git {} failed ({}): {}",
                 arguments.join(" "),
+                output.status,
                 self.reason(&output.stdout, &output.stderr)
             );
         }
@@ -912,15 +1159,32 @@ impl Repo {
     /// Every path `ctx` hands git is a name, never a pattern: a record path comes from a
     /// caller, and with pathspec magic on, `decisions/*.md` would name every record in the
     /// directory and `:(top)…` would name something else again.
+    ///
+    /// git starts in a process group of its own, as a call with a time limit does
+    /// ([`crate::proc`]). A Ctrl-C to a `ctx serve` running in a terminal reaches the server's
+    /// process group; in it, a fast-forward or a checkout could stop part way and leave the tree
+    /// half written. Out of it, git finishes, and the server's graceful stop waits for it.
+    ///
+    /// Automatic maintenance runs in the foreground, not detached. Detached, it goes on after
+    /// `ctx`'s own git has returned and the tree lock is free, holding `packed-refs.lock` and
+    /// ref locks: git 2.47 packs refs and expires reflogs inside the detached process, so the
+    /// next git call `ctx` makes can fail on those locks, and a health check in that window
+    /// reads the clone as wedged. In the foreground it finishes inside this call, under the
+    /// tree lock. That costs this call whatever the maintenance costs — on git 2.56 the whole
+    /// of it, repack included — which is why the one call with a time limit, the fetch, asks
+    /// for no maintenance at all ([`Repo::fetch`]).
     fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new("git");
         command
             .arg("-C")
             .arg(&self.root)
+            .args(["-c", "maintenance.autoDetach=false"])
+            .args(["-c", "gc.autoDetach=false"])
             .args(arguments)
             .env("GIT_LITERAL_PATHSPECS", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "true");
+            .env("GIT_ASKPASS", "true")
+            .process_group(0);
         if let Some(credential) = &self.credential {
             credential.apply(&mut command);
         }
@@ -942,15 +1206,61 @@ pub enum Push {
     RemoteFailed(String),
 }
 
-/// Clones `CTX_MEMORY_REMOTE` into `root` when that path holds no tree yet, and brings it up
-/// to the remote when it does.
+/// What [`try_hold_clone`] found.
+pub enum Holding {
+    /// The clone is this command's while the file it holds is open. `None` inside it when
+    /// there is no clone at that path yet: nothing can be running in one that is not there.
+    Took(Option<std::fs::File>),
+    /// Another command that owns a clone holds it; what it is, `serve` or `fetch`.
+    Taken(String),
+}
+
+/// Takes the clone at `root` for a command that owns it, `kind`, and holds it while the file
+/// it returns is open ([`Repo::hold_as_the_owner`]).
+///
+/// # Errors
+///
+/// Returns an error when the lock cannot be opened or taken for any reason but another
+/// command holding it, which is [`Holding::Taken`].
+pub fn try_hold_clone(root: &Path, kind: &str) -> Result<Holding> {
+    // A path that holds no clone, or none yet: `clone_when_empty` makes one, and the caller
+    // takes it then. `Repo::open_optional` wants a directory git can read.
+    if !root.join(".git").exists() {
+        return Ok(Holding::Took(None));
+    }
+    let Some(repo) = Repo::open_optional(root)? else {
+        return Ok(Holding::Took(None));
+    };
+    match repo.hold_as_the_owner(kind) {
+        Ok(file) => Ok(Holding::Took(Some(file))),
+        Err(error) => match error.downcast::<Held>() {
+            Ok(held) => Ok(Holding::Taken(held.holder)),
+            Err(error) => Err(error),
+        },
+    }
+}
+
+/// Clones `CTX_MEMORY_REMOTE` into `root` when that path holds no tree yet, and, for the
+/// command that owns the clone, brings an existing one up to the remote.
 ///
 /// The server and the fetch job start from an empty container filesystem, so both call this
 /// before they load a tree. With no `CTX_MEMORY_REMOTE` set, a local tree is left alone.
 ///
-/// A clone this function made is marked as `ctx`'s own, and brought up to date by being put
-/// back the way the remote has it: whatever a stopped copy left in it is nobody's work, and a
-/// pull would refuse to run over it. Any other tree is somebody's, and is only fast-forwarded.
+/// `owns_clone` says whether the caller is one of those two, each starting alone in a
+/// container of its own, so that nothing else is running in the clone. Only such a caller
+/// touches a clone that is already there:
+///
+/// - A clone `ctx` made is put back the way the remote has it. Whatever a stopped copy left in
+///   it is nobody's work, and a pull would refuse to run over it. That includes the lock file
+///   of a git the copy was killed in, which would fail the reset, so the lock files go first
+///   ([`Repo::remove_stale_locks`]), one line on standard error each.
+/// - Any other tree is somebody's, and is only fast-forwarded.
+///
+/// Every other command may run beside a server or a fetch job — `docker exec <server> ctx
+/// search` does, since the container carries both variables — so it leaves an existing clone
+/// exactly as it stands: a lock there may be a running git's, and a reset would throw away a
+/// write in flight. It reads the tree as the owner last left it. It still clones into an empty
+/// directory, which has nothing to lose.
 ///
 /// The graph repository is private, so the clone and the pull carry a read credential
 /// ([`credential_for`]): the token of the remote's owner from the token secret
@@ -963,7 +1273,7 @@ pub enum Push {
 /// Returns an error when the clone fails, when `root` holds files that are not a clone of the
 /// remote, when the token secret cannot be read or holds no token for the remote's owner, or
 /// when the `github_app` credential is named but cannot be read or parsed.
-pub fn clone_when_empty(root: &Path) -> Result<()> {
+pub fn clone_when_empty(root: &Path, owns_clone: bool) -> Result<()> {
     let Some(remote) = std::env::var_os(REMOTE_ENV) else {
         return Ok(());
     };
@@ -973,8 +1283,17 @@ pub fn clone_when_empty(root: &Path) -> Result<()> {
         .to_owned();
     let credentials = credentials::Config::new();
     if root.join(".git").exists() {
+        if !owns_clone {
+            return Ok(());
+        }
         let repo = Repo::open_with_credential(root, &credentials, Access::Read)?;
         if repo.cloned_by_ctx() {
+            for lock in repo.remove_stale_locks()? {
+                eprintln!(
+                    "ctx: removed {}, a lock file a stopped git left in the clone",
+                    lock.display()
+                );
+            }
             return repo.reset_to_remote();
         }
         return repo.pull_ff_only();
@@ -993,7 +1312,13 @@ pub fn clone_when_empty(root: &Path) -> Result<()> {
     clone_into(&remote, root, credential.as_ref(), CLONE_TIMEOUT)
 }
 
-/// Clones `remote` into `root`, marks the clone as `ctx`'s own, and gives up after `timeout`.
+/// Clones `remote` into `root`, marks the clone as `ctx`'s own, and checks out its files.
+///
+/// Only the clone itself talks to the remote, so only it is bounded, by `timeout`, and it
+/// checks out nothing (`--no-checkout`). The mark is written next, and the checkout runs
+/// after it with no limit, as local work does: a checkout stopped part way leaves a clone that
+/// is marked as `ctx`'s own, which the next start puts back the way the remote has it
+/// ([`clone_when_empty`]), where an unmarked one would read as a person's tree and stop it.
 fn clone_into(
     remote: &str,
     root: &Path,
@@ -1004,6 +1329,7 @@ fn clone_into(
     command
         .arg("clone")
         .arg("--quiet")
+        .arg("--no-checkout")
         .arg(remote)
         .arg(root)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1021,6 +1347,17 @@ fn clone_into(
     }
     let mark = root.join(".git").join(CLONE_MARK);
     std::fs::write(&mark, remote).with_context(|| format!("writing {}", mark.display()))?;
+    let repo = Repo::open(root)?;
+    // An empty remote's clone has no commit to check out.
+    // `rev-parse --verify --quiet` exits 1 only when HEAD names no commit; any other failure
+    // is an error, never "the remote is empty".
+    if repo
+        .query(&["rev-parse", "--verify", "--quiet", "HEAD"], 1)?
+        .is_some()
+    {
+        repo.run(&["reset", "--hard", "--quiet"])
+            .with_context(|| format!("checking out the clone of {remote}"))?;
+    }
     Ok(())
 }
 

@@ -217,53 +217,6 @@ fn a_write_beside_or_onto_an_orphan_main_already_has_lands() -> Result<()> {
 }
 
 #[test]
-fn a_delete_that_leaves_a_record_unlinked_lands_and_the_sweep_reports_it() -> Result<()> {
-    let tree = fixture_clone("orphan-delete")?;
-    fetch_window(&tree)?;
-    let server = Server::start(&tree, &[])?;
-    let linking_page = "---\ntype: index\n---\n# Page\n\n[[decisions/kept]]\n";
-    let index = "---\ntype: index\n---\n# Index\n\n[[projects/p]]\n";
-    let initial = server.post_as(
-        "ada@example.com",
-        BATCH,
-        &batch(&[
-            ("index.md", index),
-            ("projects/p.md", linking_page),
-            ("decisions/kept.md", &good_record()),
-        ]),
-    )?;
-    let answer = server.post_as(
-        "ada@example.com",
-        "/v1/records/delete",
-        &json!({"path":"projects/p.md", "session":"delete-link"}),
-    )?;
-    let swept = server.command(&["--json", "sweep"])?;
-    let result: Value = serde_json::from_str(swept.text("stdout")?)?;
-    let next_index = "---\ntype: index\n---\n# Index\n\n[[decisions/next]]\n";
-    let next = server.post_as(
-        "ada@example.com",
-        BATCH,
-        &batch(&[
-            ("index.md", next_index),
-            ("decisions/next.md", &good_record()),
-        ]),
-    )?;
-    drop(server);
-    remove_fixture(&tree)?;
-    assert_eq!(initial.status, 200, "{}", initial.body);
-    assert_eq!(answer.status, 200, "{}", answer.body);
-    assert_eq!(next.status, 200, "{}", next.body);
-    assert!(
-        result
-            .pointer("/data/orphans")
-            .and_then(Value::as_array)
-            .is_some_and(|orphans| orphans.contains(&json!("decisions/kept.md"))),
-        "{result}"
-    );
-    Ok(())
-}
-
-#[test]
 fn a_put_after_main_moved_under_the_server_is_not_refused_for_an_orphan_the_pull_brought(
 ) -> Result<()> {
     let tree = fixture_clone("orphan-pull")?;
@@ -626,7 +579,7 @@ fn an_unreadable_base_is_logged_once_with_its_tree_path_hidden() -> Result<()> {
     assert_eq!(answer.status, 200, "{}", answer.body);
     let lines: Vec<_> = log
         .lines()
-        .filter(|line| line.starts_with("orphan base could not load: "))
+        .filter(|line| line.starts_with("write check base could not load: "))
         .collect();
     assert_eq!(lines.len(), 1, "{log}");
     let line = lines.first().context("missing base-load log")?;

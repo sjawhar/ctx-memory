@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::config::TreeConfig;
 use crate::index::{self, Index};
 use crate::output::printable;
-use crate::tree::{wikilinks, Doc, Resolution, Tier, Tree};
+use crate::tree::{same_name, wikilinks, Doc, Resolution, Tier, Tree};
 
 #[derive(Debug, Serialize)]
 pub struct Hit {
@@ -45,6 +45,26 @@ pub struct Dossier {
 pub struct DossierPage {
     pub path: String,
     pub vitals: BTreeMap<String, serde_json::Value>,
+}
+
+/// What `ctx dossier --named` found: each record a name names.
+#[derive(Debug, Serialize)]
+pub struct Named {
+    pub entity: String,
+    pub named: Vec<NamedRecord>,
+}
+
+/// A record whose `name` or one of whose `aliases` is the name asked for, with the addresses
+/// its `emails` field lists, if any.
+#[derive(Debug, Serialize)]
+pub struct NamedRecord {
+    pub path: String,
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    pub aliases: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub emails: Vec<String>,
 }
 
 fn tier_rank(tier: Option<Tier>) -> u8 {
@@ -183,29 +203,65 @@ fn matching_entities(tree: &Tree, entity: &str, entity_lower: &str, exact: bool)
         .collect()
 }
 
+/// Whether `document` is the entity: exactly, its path, file name, title, `name` or an alias
+/// by [`same_name`]; or else its path, file name, title or `name` holds the entity lowercased.
 fn entity_matches(document: &Doc, entity: &str, entity_lower: &str, exact: bool) -> bool {
-    let matches = |value: &str| {
-        if exact {
-            value.eq_ignore_ascii_case(entity)
-        } else {
-            value.to_lowercase().contains(entity_lower)
-        }
-    };
-
-    matches(&document.stem())
-        || document
-            .rel
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .is_some_and(matches)
-        || document.front.name.as_deref().is_some_and(matches)
-        || document.front.title.as_deref().is_some_and(matches)
-        || exact
-            && document
+    if exact {
+        document.is_path_named(entity)
+            || document
                 .front
-                .aliases
-                .iter()
-                .any(|alias| alias.eq_ignore_ascii_case(entity))
+                .title
+                .as_deref()
+                .is_some_and(|title| same_name(title, entity))
+            || document.is_named(entity)
+    } else {
+        let holds = |value: &str| value.to_lowercase().contains(entity_lower);
+        holds(&document.stem())
+            || document
+                .rel
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(holds)
+            || document.front.title.as_deref().is_some_and(holds)
+            || document.front.name.as_deref().is_some_and(holds)
+    }
+}
+
+/// Returns each record whose `name` or one of whose `aliases` is `entity`, by
+/// [`Doc::is_named`], in tree order, with the strings its `emails` list holds; an `emails`
+/// value that is not a list is ignored. None of the records that only mention it.
+///
+/// # Errors
+///
+/// Returns an error when `entity` is empty.
+pub fn named(tree: &Tree, entity: &str) -> Result<Named> {
+    let entity = entity.trim();
+    if entity.is_empty() {
+        bail!("dossier entity must not be empty");
+    }
+    let named = tree
+        .docs
+        .iter()
+        .filter(|document| document.is_named(entity))
+        .map(|document| NamedRecord {
+            path: document.rel.to_string_lossy().into_owned(),
+            kind: document.front.kind.clone(),
+            name: document.front.name.clone(),
+            aliases: document.front.aliases.clone(),
+            emails: match document.front.extra.get("emails") {
+                Some(serde_json::Value::Array(addresses)) => addresses
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+                _ => Vec::new(),
+            },
+        })
+        .collect();
+    Ok(Named {
+        entity: entity.to_owned(),
+        named,
+    })
 }
 
 fn entity_match(mut positions: Vec<usize>) -> EntityMatch {
@@ -437,4 +493,34 @@ pub fn print_dossier(dossier: &Dossier, out: &mut dyn Write) -> std::io::Result<
         return writeln!(out, "no hits");
     }
     print_hits(&dossier.hits, out)
+}
+
+/// Prints the records a name names, one a line: path, type, name, aliases and any emails.
+///
+/// # Errors
+///
+/// Returns an error when the output cannot be written.
+pub fn print_named(named: &Named, out: &mut dyn Write) -> std::io::Result<()> {
+    if named.named.is_empty() {
+        return writeln!(
+            out,
+            "no record is named {}",
+            printable(&named.entity).bold()
+        );
+    }
+    for record in &named.named {
+        write!(
+            out,
+            "{}  {}  {}  aliases: {}",
+            printable(&record.path),
+            printable(record.kind.as_deref().unwrap_or("-")),
+            printable(record.name.as_deref().unwrap_or("-")),
+            printable(&record.aliases.join(", "))
+        )?;
+        if !record.emails.is_empty() {
+            write!(out, "  emails: {}", printable(&record.emails.join(", ")))?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }

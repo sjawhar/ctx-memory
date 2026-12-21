@@ -116,14 +116,29 @@ fn a_listed_archived_channel_gets_a_warning_of_its_own() -> Result<()> {
 
     assert_eq!(streams, ["G0PRIVLIST0"]);
     // A channel the user is not in, a group message while direct messages are off, and a
-    // direct message keep the warnings they had.
+    // direct message keep the warnings they had, each about every pointer of its channel.
     assert_eq!(
-        warnings,
+        warnings
+            .iter()
+            .map(|warning| (warning.message.as_str(), warning.about.as_deref()))
+            .collect::<Vec<_>>(),
         [
-            r#"configured Slack channel "G0ARCHIVED1" is archived; skipping"#,
-            r#"configured Slack channel "G0NOTMEMBR1" is not a conversation you are in that this source reads; skipping; a group direct message needs direct_messages = true"#,
-            r#"configured Slack channel "G0GROUPDM01" is not a conversation you are in that this source reads; skipping; a group direct message needs direct_messages = true"#,
-            r#"configured Slack channel "D0DIRECT001" is a direct or group message, which ctx fetches only with direct_messages = true; skipping"#,
+            (
+                r#"configured Slack channel "G0ARCHIVED1" is archived; skipping"#,
+                Some("slack:G0ARCHIVED1/")
+            ),
+            (
+                r#"configured Slack channel "G0NOTMEMBR1" is not a conversation you are in that this source reads; skipping; a group direct message needs direct_messages = true"#,
+                Some("slack:G0NOTMEMBR1/")
+            ),
+            (
+                r#"configured Slack channel "G0GROUPDM01" is not a conversation you are in that this source reads; skipping; a group direct message needs direct_messages = true"#,
+                Some("slack:G0GROUPDM01/")
+            ),
+            (
+                r#"configured Slack channel "D0DIRECT001" is a direct or group message, which ctx fetches only with direct_messages = true; skipping"#,
+                Some("slack:D0DIRECT001/")
+            ),
         ]
     );
     // The listing says which channels are archived, so discovery asks about none of them.
@@ -136,7 +151,9 @@ fn a_listed_archived_channel_gets_a_warning_of_its_own() -> Result<()> {
     // A resolve keeps archived channels: what a fetch read there before is still in scope.
     let (streams, warnings) = discover_streams(&api, &config, &mut |_| true)?;
     assert_eq!(streams, ["G0ARCHIVED1", "G0PRIVLIST0"]);
-    assert!(!warnings.iter().any(|warning| warning.contains("archived")));
+    assert!(!warnings
+        .iter()
+        .any(|warning| warning.message.contains("archived")));
     Ok(())
 }
 
@@ -267,7 +284,7 @@ fn an_archived_channel_whose_history_shows_no_archive_is_read_once() -> Result<(
     assert_eq!(
         archive_lines(),
         [format!(
-            "ctx fetch: source slack: Slack channel {ARCHIVED} is archived, and this fetch read it through the window end, as its history from 2026-12-13T01:30:00Z shows no archive event that still holds (2026-12-15T02:00:00Z); later fetches leave it out"
+            "ctx fetch: source slack: Slack channel {ARCHIVED} is archived, and this fetch read it through the window end, as its history from 2026-11-15T01:30:00Z shows no archive event that still holds (2026-12-15T02:00:00Z); later fetches leave it out"
         )]
     );
 
@@ -659,22 +676,22 @@ fn an_archive_undone_by_an_unarchive_is_not_recorded() -> Result<()> {
 #[test]
 fn a_long_archived_channel_logs_how_far_back_its_last_read_looked() -> Result<()> {
     // The archive is in the first seven-day slice; the last read, through the window end,
-    // looks back 48 hours from its cursor and no further.
+    // looks back `thread_poll_days` from its cursor and no further.
     let root = scratch("archived-long-ago")?;
     let end = at("2026-12-15T02:00:00Z")?;
-    let cursor = end - Duration::days(30);
+    let cursor = end - Duration::days(45);
     let api = api_with(
         vec![event(cursor + Duration::hours(2), "channel_archive")],
         true,
     );
     archive_lines();
 
-    fetches(&first_fetch(&root, end, cursor, &[LIVE, ARCHIVED]), &api, 6)?;
+    fetches(&first_fetch(&root, end, cursor, &[LIVE, ARCHIVED]), &api, 7)?;
 
     assert_eq!(
         archive_lines(),
         [format!(
-            "ctx fetch: source slack: Slack channel {ARCHIVED} is archived, and this fetch read it through the window end, as its history from 2026-12-11T02:00:00Z shows no archive event that still holds (2026-12-15T03:00:00Z); later fetches leave it out"
+            "ctx fetch: source slack: Slack channel {ARCHIVED} is archived, and this fetch read it through the window end, as its history from 2026-11-12T02:00:00Z shows no archive event that still holds (2026-12-15T03:30:00Z); later fetches leave it out"
         )]
     );
     Ok(())

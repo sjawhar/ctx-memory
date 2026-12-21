@@ -349,22 +349,76 @@ fn join_readers(
     Ok((stdout, stderr))
 }
 
+/// How long a run past its limit has, once asked to stop (SIGTERM), before it is killed. git
+/// removes its lock files when it is asked to stop and leaves them when it is killed, after
+/// which every later git call that takes the same lock fails until a person removes it.
+const STOP_GRACE: Duration = Duration::from_secs(1);
+
 fn kill_process_group(child: &std::process::Child, program: &str, timeout: Duration) -> Result<()> {
+    signal_process_group(child, libc::SIGKILL, program, timeout)
+}
+
+/// Stops a run's process group: asks it to stop (SIGTERM), gives it up to [`STOP_GRACE`] to
+/// end, then kills what is left (SIGKILL) and reaps the child. `status` is the child's exit
+/// status when it is already known, and holds it afterwards.
+fn stop_process_group(
+    child: &mut std::process::Child,
+    status: &mut Option<std::process::ExitStatus>,
+    program: &str,
+    timeout: Duration,
+) -> Result<()> {
+    // Asked to stop first, git removes the lock files it holds; killed, it leaves them.
+    signal_process_group(child, libc::SIGTERM, program, timeout)?;
+    let grace = Instant::now() + STOP_GRACE;
+    while Instant::now() < grace {
+        if status.is_none() {
+            *status = child
+                .try_wait()
+                .map_err(|error| anyhow!("{program}: waiting: {error}"))?;
+        }
+        if status.is_some() && !group_alive(child) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    kill_process_group(child, program, timeout)?;
+    if status.is_none() {
+        *status = Some(
+            child
+                .wait()
+                .map_err(|error| anyhow!("{program}: waiting after it was stopped: {error}"))?,
+        );
+    }
+    Ok(())
+}
+
+/// Sends `signal` to the child's process group: the child and every descendant that kept it.
+fn signal_process_group(
+    child: &std::process::Child,
+    signal: libc::c_int,
+    program: &str,
+    timeout: Duration,
+) -> Result<()> {
     let process_group = i32::try_from(child.id())
         .map_err(|error| anyhow!("{program}: converting process group: {error}"))?;
     // `process_group(0)` assigns the child PID as its process-group ID. A negative PID tells
     // `kill` to signal every process in that group, including descendants that inherited pipes.
-    let result = unsafe { libc::kill(-process_group, libc::SIGKILL) };
+    let result = unsafe { libc::kill(-process_group, signal) };
     if result == -1 {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ESRCH) {
             return Err(anyhow!(
-                "{program}: timed out after {}s: killing process group: {error}",
+                "{program}: timed out after {}s: signalling process group: {error}",
                 timeout.as_secs()
             ));
         }
     }
     Ok(())
+}
+
+/// Whether any process of the child's process group is still running.
+fn group_alive(child: &std::process::Child) -> bool {
+    i32::try_from(child.id()).is_ok_and(|group| unsafe { libc::kill(-group, 0) } == 0)
 }
 
 /// A run stopped because it went past its wall-clock limit.
@@ -411,8 +465,8 @@ fn timeout_error(program: &str, timeout: Duration, stderr: String) -> anyhow::Er
 /// Run `program args…` with `stdin` and a wall-clock limit.
 ///
 /// An empty `stdin` closes the child's standard input. A missing binary errors as
-/// `<program>: not found`; a run past `timeout` terminates its process group and errors as
-/// `<program>: timed out after <N>s`.
+/// `<program>: not found`; a run past `timeout` stops its process group, as [`run_command`]
+/// says, and errors as `<program>: timed out after <N>s`.
 ///
 /// # Errors
 ///
@@ -433,7 +487,9 @@ pub fn run_with_stdin(
 ///
 /// The caller sets the program, arguments, environment and directory; this sets the three
 /// standard streams and puts the child in a process group of its own, so a run past
-/// `timeout` stops every process it started. `program` names it in errors.
+/// `timeout` stops every process it started. It asks the group to stop (SIGTERM) and kills it
+/// a second later (`STOP_GRACE`), so a run ends at most a second past its limit, and a git
+/// that was asked to stop has removed its lock files. `program` names it in errors.
 ///
 /// # Errors
 ///
@@ -513,10 +569,8 @@ pub fn run_command_limited(
             .take()
             .ok_or_else(|| anyhow!("{program}: stdin not captured"))?;
         if let Err(error) = write_pipe_until(stdin_pipe, stdin, deadline) {
-            kill_process_group(&child, program, timeout)?;
-            child.wait().map_err(|wait_error| {
-                anyhow!("{program}: waiting after stdin error: {wait_error}")
-            })?;
+            let mut status = None;
+            stop_process_group(&mut child, &mut status, program, timeout)?;
             return Err(anyhow!("{program}: writing stdin: {error}"));
         }
     }
@@ -544,12 +598,7 @@ pub fn run_command_limited(
         thread::sleep(Duration::from_millis(10));
     }
 
-    kill_process_group(&child, program, timeout)?;
-    if status.is_none() {
-        child
-            .wait()
-            .map_err(|error| anyhow!("{program}: waiting after timeout: {error}"))?;
-    }
+    stop_process_group(&mut child, &mut status, program, timeout)?;
     // The deadline has passed, so the standard error reader stops at its next poll, and what it
     // read is what the program wrote before it was stopped. The standard output reader is left
     // to stop on its own: a stopped run's answer is never read.
@@ -800,5 +849,35 @@ mod tests {
             None,
             "a timeout too large to add to the start must have no deadline, not a wrapped one"
         );
+    }
+
+    /// A program that stops reading its standard input is asked to stop before it is killed,
+    /// as a program past its limit is: a git asked to stop removes its lock files.
+    #[test]
+    fn a_stdin_error_asks_the_program_to_stop_first() -> Result<()> {
+        use anyhow::Context as _;
+
+        let dir = std::env::temp_dir().join(format!("ctx-proc-stdin-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let asked = dir.join("asked");
+        let script = format!(
+            "trap 'echo asked > \"{}\"; exit 0' TERM; exec 0<&-; sleep 30 & wait",
+            asked.display()
+        );
+        let stdin = vec![b'x'; 1 << 20];
+        let ran = run_with_stdin("sh", &["-c", &script], &stdin, Duration::from_secs(20));
+        let said = std::fs::read_to_string(&asked).unwrap_or_default();
+        std::fs::remove_dir_all(&dir)?;
+
+        let error = ran
+            .err()
+            .context("a write into a closed standard input succeeded")?;
+        assert!(format!("{error:#}").contains("writing stdin"), "{error:#}");
+        assert_eq!(
+            said.trim(),
+            "asked",
+            "the program was killed without being asked to stop"
+        );
+        Ok(())
     }
 }

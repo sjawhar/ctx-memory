@@ -177,6 +177,14 @@ pub(super) fn stream_end(messages: &[Message]) -> Option<(StreamStatus, Option<S
     })
 }
 
+/// Whether the stream's end says it stopped before it read to the window end.
+pub(super) fn stopped(messages: &[Message]) -> Option<bool> {
+    messages.iter().find_map(|message| match message {
+        Message::StreamEnd { stopped, .. } => Some(*stopped),
+        _ => None,
+    })
+}
+
 pub(super) fn warnings(messages: &[Message]) -> Vec<String> {
     messages
         .iter()

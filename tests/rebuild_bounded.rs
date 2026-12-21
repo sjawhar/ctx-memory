@@ -4,15 +4,17 @@
 //! never discards one, so a rebuild that holds all of the windows at the same time grows with
 //! the age of the share. This test measures the memory of two rebuilds of the same shape. The
 //! second share holds four times the windows of the first. Each window holds the same number
-//! of records. If the rebuild holds one window at a time, the two peaks are near each other.
-//! If the rebuild holds all of the windows, the second peak is near four times the first.
+//! of records. If the rebuild holds a fixed number of windows at a time, as its read-ahead
+//! does (at most eight windows, or 64 MiB of records.jsonl, read at one time, the one it stores
+//! included, and only that one parsed), the two peaks are near each other. If the rebuild holds
+//! all of the windows, the second peak is near four times the first.
 //!
 //! # How the measurement works
 //!
 //! This file declares its own `#[global_allocator]`. The allocator counts the live bytes of
 //! Rust's heap and keeps the highest count it saw. A `#[global_allocator]` applies to one test
-//! binary, so this counter reaches no other test and no part of the shipped program. This file
-//! holds one `#[test]`, so no other test thread adds to the count.
+//! binary, so this counter reaches no other test and no part of the shipped program. Each test
+//! in this file holds [`ONE_AT_A_TIME`] while it runs, so no other test thread adds to the count.
 //!
 //! The index is a SQLite database, and the bundled SQLite allocates through C and not through
 //! Rust's allocator. The counter therefore does not see the pages of the index. It sees the
@@ -25,17 +27,31 @@
 //! megabytes above the smaller share's rebuild, and the whole test writes the windows and
 //! rebuilds three times in about 2 seconds. The allowance is 262144 bytes (256 KiB).
 //!
-//! Measured on 2026-11-10, this tree's rebuild gave peaks of 58759 and 79218 bytes. The
-//! difference is 20459 bytes, which is 8 percent of the allowance, so the allowance leaves
-//! this rebuild much room. The rebuild that held every window at the same time gave 641211
-//! and 2503992 bytes on the same day. That difference is 1862781 bytes, which is 7.1 times
-//! the allowance, so this test fails for that rebuild by a wide margin.
+//! Measured on 2026-11-10, the rebuild that read one window at a time gave peaks of 58759 and
+//! 79218 bytes. The rebuild that held every window at the same time gave 641211 and 2503992
+//! bytes on the same day. That difference is 1862781 bytes, which is 7.1 times the allowance,
+//! so this test fails for that rebuild by a wide margin.
+//!
+//! Measured on 2026-12-19, the rebuild that reads at most eight windows ahead as their files'
+//! bytes, and parses one at a time, gave 251363 and 271342 bytes: a difference of 19979 bytes,
+//! 8 percent of the allowance. Earlier that day, a rebuild that read windows ahead parsed, with
+//! no limit on how far, gave 666779 and 2522447 bytes, 7.1 times the allowance apart, and this
+//! test failed for it.
+//!
+//! # Large windows
+//!
+//! A second test rebuilds a share of windows over 8 MiB each, so the read-ahead's byte limit,
+//! 64 MiB of `records.jsonl`, binds before its limit of eight windows. A window's records
+//! parsed take several times the bytes of its file, so the rebuild must hold the windows it
+//! reads ahead as their files' bytes, and parse one at a time: its peak must stay within the
+//! byte limit and two parsed windows, measured on the same share.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
@@ -43,7 +59,10 @@ use chrono::{DateTime, TimeZone as _, Utc};
 use ctx_memory::config::{DataDir, StateDir};
 use ctx_memory::record::Record;
 use ctx_memory::store::Store;
-use ctx_memory::windows::{Manifest, SourcedRecord, Status};
+use ctx_memory::windows::{self, Manifest, SourcedRecord, Status};
+
+/// Taken by each test for as long as it measures.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// The live bytes of Rust's heap now.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -203,7 +222,8 @@ fn peak_of_rebuild(label: &str, windows: usize, records: usize) -> Result<usize>
 
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
-    let store = Store::rebuild(&data, &state).context("rebuilding the index")?;
+    let store = Store::rebuild(&data, &state, &ctx_memory::store::Keep::everything())
+        .context("rebuilding the index")?;
     let peak = PEAK.load(Ordering::Relaxed).saturating_sub(before);
     drop(store);
 
@@ -214,6 +234,7 @@ fn peak_of_rebuild(label: &str, windows: usize, records: usize) -> Result<usize>
 /// The memory of a rebuild must not grow with the number of windows on the share.
 #[test]
 fn rebuild_holds_a_bounded_number_of_records() -> Result<()> {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let started = Instant::now();
     // One small rebuild first, so that the one-time allocations of SQLite and of the JSON
     // reader belong to neither of the two measurements.
@@ -240,6 +261,275 @@ fn rebuild_holds_a_bounded_number_of_records() -> Result<()> {
          with the share.",
         hundredths / 100,
         hundredths % 100,
+    );
+    Ok(())
+}
+
+/// The byte limit of the rebuild's read-ahead, `REPLAY_AHEAD_BYTES` in `src/store.rs`.
+const AHEAD_BYTES: usize = 64 << 20;
+
+/// The least size of each window's `records.jsonl` in the large share: over an eighth of
+/// [`AHEAD_BYTES`], so seven windows fill the byte limit before eight windows fill the other.
+const LARGE_WINDOW_BYTES: usize = 9 << 20;
+
+/// The number of windows of the large share: more than the read-ahead holds.
+const LARGE_WINDOWS: usize = 9;
+
+/// Writes `windows` completed windows under `data`, each with records shaped like Slack
+/// messages, whose raw payloads hold many small values, until its `records.jsonl` holds at
+/// least `bytes` bytes.
+fn large_share(data: &DataDir, windows: usize, bytes: usize) -> Result<()> {
+    share(data, windows, 0)?;
+    let words = (0..24)
+        .map(|word| serde_json::json!({ "type": "text", "text": format!("word{word}") }))
+        .collect::<Vec<_>>();
+    for index in 0..windows {
+        let generated_at = at(index)?;
+        let id = format!("{}-0000", generated_at.format("%Y%m%dT%H%M%SZ"));
+        let mut jsonl = String::new();
+        let mut number = 0;
+        while jsonl.len() < bytes {
+            let raw = serde_json::json!({
+                "type": "message",
+                "user": "U0EXAMPLE1",
+                "ts": format!("1761393600.{number:06}"),
+                "text": TEXT,
+                "blocks": [{
+                    "type": "rich_text",
+                    "elements": [{ "type": "rich_text_section", "elements": words }],
+                }],
+                "reactions": [{ "name": "eyes", "users": ["U0EXAMPLE2", "U0EXAMPLE3"], "count": 2 }],
+            });
+            let sourced = SourcedRecord {
+                source: "slack".to_owned(),
+                record: Record {
+                    pointer: format!("slack:C0EXAMPLE01/{index}.{number}"),
+                    stream: "C0EXAMPLE01".to_owned(),
+                    ts: generated_at,
+                    label: None,
+                    author: Some("Bob".to_owned()),
+                    author_id: Some("U0EXAMPLE1".to_owned()),
+                    thread: None,
+                    title: None,
+                    url: None,
+                    text: TEXT.to_owned(),
+                    aliases: Vec::new(),
+                    context: false,
+                    raw,
+                },
+            };
+            jsonl.push_str(&serde_json::to_string(&sourced).context("serializing a test record")?);
+            jsonl.push('\n');
+            number += 1;
+        }
+        let dir = data.windows().join(&id);
+        fs::write(dir.join("records.jsonl"), jsonl)
+            .with_context(|| format!("writing the records of {id}"))?;
+    }
+    Ok(())
+}
+
+/// A rebuild of windows over 8 MiB each holds at most the read-ahead's byte limit of files
+/// read ahead, beside the window it stores parsed: its peak stays within the byte limit and two
+/// parsed windows, where a parsed window is what reading one window's records holds.
+#[test]
+fn a_rebuild_of_large_windows_holds_its_byte_limit_and_one_parsed_window() -> Result<()> {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let started = Instant::now();
+    peak_of_rebuild("large-warm-up", 1, 1)?;
+    let root = scratch("large")?;
+    let data = DataDir::new(root.join("data"));
+    let state = StateDir::new(root.join("state"));
+    large_share(&data, LARGE_WINDOWS, LARGE_WINDOW_BYTES)?;
+    let first = windows::after(&data.windows(), None)?
+        .into_iter()
+        .next()
+        .context("the large share has a window")?;
+
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let parsed = first.records_by_source()?;
+    let one_parsed = PEAK.load(Ordering::Relaxed).saturating_sub(before);
+    drop(parsed);
+
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let store = Store::rebuild(&data, &state, &ctx_memory::store::Keep::everything())
+        .context("rebuilding the large share")?;
+    let rebuild = PEAK.load(Ordering::Relaxed).saturating_sub(before);
+    drop(store);
+    remove_scratch(&root)?;
+
+    let bound = AHEAD_BYTES.saturating_add(one_parsed.saturating_mul(2));
+    println!(
+        "{LARGE_WINDOWS} windows of {LARGE_WINDOW_BYTES} bytes or more: one window parsed \
+         {one_parsed} bytes; the rebuild {rebuild} bytes; bound {bound} bytes; {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    assert!(
+        one_parsed > LARGE_WINDOW_BYTES,
+        "one window parsed held {one_parsed} bytes, no more than its file"
+    );
+    assert!(
+        rebuild <= bound,
+        "a rebuild of {LARGE_WINDOWS} windows of {LARGE_WINDOW_BYTES} bytes or more held \
+         {rebuild} bytes, over the byte limit of {AHEAD_BYTES} bytes and two parsed windows of \
+         {one_parsed} bytes each: it holds the windows it reads ahead parsed."
+    );
+    Ok(())
+}
+
+/// Writes one large, unrelated JSONL record without retaining its raw payload in the fixture.
+fn large_unrelated_record(file: &mut impl std::io::Write, pointer: &str) -> Result<()> {
+    write!(
+        file,
+        "{{\"source\":\"slack\",\"record\":{{\"pointer\":\"{pointer}\",\"stream\":\"C0EXAMPLE01\",\"ts\":\"2026-10-25T12:00:00Z\",\"text\":\"unrelated\",\"raw\":{{\"items\":["
+    )?;
+    for number in 0..70_000 {
+        if number != 0 {
+            write!(file, ",")?;
+        }
+        write!(
+            file,
+            "{{\"kind\":\"word\",\"text\":\"payload\",\"nested\":{{\"index\":{number},\"flag\":true}}}}"
+        )?;
+    }
+    writeln!(file, "]}}}}}}")?;
+    Ok(())
+}
+
+/// How many versions of `pointer` the index in `state` holds in `table`, `record` or `dropped`.
+fn versions_in(state: &StateDir, table: &str, pointer: &str) -> Result<i64> {
+    Ok(rusqlite::Connection::open(state.store())?.query_row(
+        &format!("SELECT COUNT(*) FROM {table} WHERE pointer = ?1"),
+        [pointer],
+        |row| row.get(0),
+    )?)
+}
+
+/// The state of an index built under `keep` from a copy of `window` alone, under `root`: the
+/// premise of a promotion test, what that window notes before a later one holds it whole.
+fn built_from_alone(
+    root: &Path,
+    window: &Path,
+    keep: &ctx_memory::store::Keep<'_>,
+) -> Result<StateDir> {
+    let alone = DataDir::new(root.join("alone"));
+    let copy = alone
+        .windows()
+        .join(window.file_name().context("the window's name")?);
+    fs::create_dir_all(&copy)?;
+    for name in ["manifest.json", "records.jsonl", "rendered.md"] {
+        fs::copy(window.join(name), copy.join(name))?;
+    }
+    let state = StateDir::new(root.join("alone-state"));
+    drop(Store::rebuild(&alone, &state, keep)?);
+    Ok(state)
+}
+
+/// A large unrelated record in an older window is not materialized beside the current parsed
+/// window just to promote one small noted message. The two windows themselves are real files.
+#[test]
+fn promotion_does_not_materialize_an_unrelated_large_record() -> Result<()> {
+    use ctx_memory::config::TreeConfig;
+    use ctx_memory::eligibility::Eligibility;
+    use ctx_memory::store::Keep;
+    use std::io::Write as _;
+
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    peak_of_rebuild("promotion-warm-up", 1, 1)?;
+    let root = scratch("promotion-unrelated-large")?;
+    let data = DataDir::new(root.join("data"));
+    let state = StateDir::new(root.join("state"));
+    share(&data, 2, 0)?;
+    let windows = windows::after(&data.windows(), None)?;
+    let first = windows.first().context("first window")?;
+    let second = windows.get(1).context("second window")?;
+    let mut bot = Record {
+        pointer: "github:example-org/tasks#7/comment/13".to_owned(),
+        stream: "github:example-org/tasks".to_owned(),
+        ts: at(0)?,
+        label: Some("comment".to_owned()),
+        author: Some("ci[bot]".to_owned()),
+        author_id: None,
+        thread: None,
+        title: None,
+        url: None,
+        text: "the bot message".to_owned(),
+        aliases: Vec::new(),
+        context: false,
+        raw: serde_json::Value::Null,
+    };
+    for (window, context) in [(first, false), (second, true)] {
+        let path = window.dir.join("records.jsonl");
+        let mut file = std::io::BufWriter::new(fs::File::create(&path)?);
+        large_unrelated_record(&mut file, &format!("slack:C0EXAMPLE01/{context}"))?;
+        bot.context = context;
+        serde_json::to_writer(
+            &mut file,
+            &SourcedRecord {
+                source: "slack".to_owned(),
+                record: bot.clone(),
+            },
+        )?;
+        writeln!(file)?;
+        file.flush()?;
+    }
+
+    let raw_bytes = fs::metadata(first.dir.join("records.jsonl"))?.len()
+        + fs::metadata(second.dir.join("records.jsonl"))?.len();
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let parsed = first.records_by_source()?;
+    let one_parsed = PEAK.load(Ordering::Relaxed).saturating_sub(before);
+    drop(parsed);
+    let config: TreeConfig = toml::from_str(
+        "version = 1\nid = \"example\"\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n",
+    )?;
+    let keep = Keep::with(
+        Eligibility::configured(&config)?,
+        std::collections::BTreeSet::new(),
+    );
+    // The first window alone, built under the same rule, notes the bot's message: the premise
+    // of the promotion the second window's context copy makes.
+    let noted_first = versions_in(
+        &built_from_alone(&root, &first.dir, &keep)?,
+        "dropped",
+        &bot.pointer,
+    )?;
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let rebuilt = Store::rebuild(&data, &state, &keep)?;
+    let peak = PEAK.load(Ordering::Relaxed).saturating_sub(before);
+    drop(rebuilt);
+    let promoted = (
+        versions_in(&state, "dropped", &bot.pointer)?,
+        versions_in(&state, "record", &bot.pointer)? > 0,
+    );
+    remove_scratch(&root)?;
+
+    assert_eq!(
+        noted_first, 1,
+        "control: the first window notes the bot's message"
+    );
+    assert_eq!(
+        promoted,
+        (0, true),
+        "the second window holds the message whole"
+    );
+
+    let raw = usize::try_from(raw_bytes)?;
+    let bound = one_parsed + raw + one_parsed / 2 + (4 << 20);
+    println!("one parsed={one_parsed} bytes, two raw={raw} bytes, promotion peak={peak} bytes, bound={bound} bytes");
+    assert!(
+        one_parsed / 2 > raw + (4 << 20),
+        "control: the slack in the bound, {} bytes, must be smaller than the {one_parsed} bytes \
+         a second parsed copy of the record would add",
+        raw + one_parsed / 2 + (4 << 20)
+    );
+    assert!(
+        peak <= bound,
+        "promotion materialized the unrelated older record"
     );
     Ok(())
 }

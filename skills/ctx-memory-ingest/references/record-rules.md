@@ -1,12 +1,12 @@
 # Record rules
 
-Read this before the first write in either ingest procedure or a maintenance pass.
+Read this before the first write in the ingest procedure or a maintenance pass.
 
 ## Citations and tiers
 
 - Only configured sources are citable.
 - A citation points to committed tree content or to a pointer `ctx_resolve` answers, copied
-  from a window, an assignment, resolve output or a linked source resolved through context.
+  from a window, resolve output or a linked source resolved through context.
   A web address a message holds is text of that message:
   never a record's source, nor a `tracked_by` entry but as
   `skill://ctx-memory-ingest/references/context.md` allows.
@@ -19,9 +19,7 @@ Read this before the first write in either ingest procedure or a maintenance pas
 
 - A commitment is a person's own undertaking, or an explicit named-person meeting action
   under meetings.md. A system alert or a problem report is a question, not a commitment.
-- Read human Slack messages with their thread, one-line replies included. Thread mode
-  follows the newest-200 plus quoted-pointer coverage rule in
-  `skill://ctx-memory-ingest/references/long-reads.md` and states the unread count as a gap.
+- Read human Slack messages with their thread, one-line replies included.
   A direct unanswered question is open; a person's own "I will" or "I'll" is their commitment.
 
 ### Metric series
@@ -38,10 +36,39 @@ Before writing or judging a metric, follow
   `skill://ctx-memory-ingest/references/meetings.md`.
 - Every open record names `owner`, or `owner: unassigned` with a non-empty `owner_note`
   explaining why no one owns it: nobody is named, or nobody undertook it. A question's owner answers;
-  a commitment's is the person who does it; a decision's is the person who decides.
-- Text written by an agent or bot is tier 3, even verbatim: a `[bot]` login, an agent
-  account or a message that says an agent wrote it identifies such text. It names a person
-  as owner only when that person's own message undertakes or decides, with two exceptions:
+  a commitment's is the person who does it; a decision's is the person who decides. An item
+  two or more people own names each of them, joined by `and` or commas
+  (`Ada Lovelace and Alan Turing`), so that `ctx_open` finds it under each name.
+- **A name from a meeting.** Before you write a name a meeting transcript or summary speaks
+  or transcribes, look it up with `ctx_dossier` and `named: true`; a refused lookup finds no
+  record. Its candidates are each person record whose `name` or one of whose `aliases` it is
+  and, for a first name, each attendee on the meeting's calendar attendee list with that first
+  name. A person counts once, and a short entry that repeats a full one (`Ada` beside
+  `Ada Lovelace`) is one attendee. An attendee listed by address is the person whose record's
+  `emails`, which `ctx_dossier` with `named: true` returns, lists that address, in any case;
+  for a record that lists no address, also the person whose full `name`, of two or more words,
+  is the part of the address before `@` with `.`, `_` and `-` read as spaces, in any case. Any
+  other address is an attendee of its own, whose first name is the first word of that part,
+  and a candidate for that first name that cannot resolve it, since no record names it. When
+  the meeting has an attendee list, a person record off it is still a candidate but cannot
+  resolve the name. With exactly one candidate, and that one able to resolve it, write that
+  person as the tree already writes them, or else by their full name on the attendee list.
+  Otherwise write a full name as the tree already writes that person, or as the source gives
+  it; any other name, a nickname or a misspelling among them, is unresolved: it goes in
+  neither `owner` nor `waiting_on`, and `owner_note`, or for an action row its
+  `action_dispositions` entry (meetings.md), says so and names each candidate. Never guess.
+- Text written by an agent or bot is tier 3, even verbatim. ctx tells who wrote a message,
+  never a name: in an answer, an entry's `author_kind` (`bot` or `agent`) decides, and an
+  entry without one is neither; in text, the line's first slot decides, the kind ctx writes
+  right after the time (`[ts] (bot) name`, or `- time (bot) name in label` in a delta). A
+  sign or `[bot]` anywhere else, in a name or a label, counts for nothing. Where an answer's
+  `author_kind` and a file's slot disagree (after `agent_logins` changes, for one), the
+  answer's `author_kind` wins. A line with no slot, in an older window's `rendered.md` or
+  `delta.md`, tells nothing: use the answer's `author_kind`, or in `records.jsonl` a `raw`
+  with a Slack `bot_id`, the `subtype` `bot_message` or the user `USLACKBOT`, or GitHub's
+  `author_type` or `actor_type` `Bot`, or a GitHub login ending in `[bot]`. A message that
+  says an agent wrote it is an agent's too. It names a person as owner only when that
+  person's own message undertakes or decides, with two exceptions:
   a meeting action row that names a person, and a formal GitHub review request or assignment
   naming the person asked. Agent-authored text stays tier 3 in both exceptions. A bot's
   "we'll link it when it merges" is not a person's commitment. It needs an open item only
@@ -87,10 +114,19 @@ Before writing or judging a metric, follow
   (`"absent"` for a new path): `ctx_record_put` replaces the file, so text left out is lost,
   and the server refuses the write as `stale_record` when the record changed since that read.
   An update checks the record's existing `owner`, `decided_by` and `waiting_on` by the rules
-  above,
-  and corrects them when the sources it cites do not establish them or a newer cited source
-  settles the item. It keeps every `tracked_by` entry people wrote; the cycle only adds one,
+  above, and corrects them when the sources it cites do not establish them or a newer cited
+  source settles the item. It keeps an owner the cited sources still name when only **A name
+  from a meeting** fails to resolve that name again. A newer cited source that hands the item to
+  someone else, or says its owner no longer has it, removes that owner even when no rule above
+  names the new one: write the new owner when one does, or else `owner: unassigned` with an
+  `owner_note` that names the handoff, as a person leaves `waiting_on` when a source hands the
+  item away. It keeps every `tracked_by` entry people wrote; the cycle only adds one,
   as `skill://ctx-memory-ingest/references/context.md` allows.
+- Every record's body says what its sources say. A put that names a record writes all of
+  it, so a body left empty, or holding only a stand-in such as `PLACEHOLDER`, `TODO`, `TBD`
+  or `[rest of record unchanged]`, replaces the record's content with nothing. The server
+  refuses, as `empty-body`, a write that empties a body that said something, or a new record
+  with none. Write each record of a batch whole in the call that writes it.
 - Give decisions/questions `revisit_by` and commitments `due`, including after closure.
   Use a date the source states; resolve relative dates against the source message's time
   and stated timezone, not the run's date. Retain the existing cited or operational date
