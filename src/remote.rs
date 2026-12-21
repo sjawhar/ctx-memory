@@ -73,12 +73,17 @@ pub fn flags_of(argv: &[String]) -> impl Iterator<Item = &String> {
 pub struct Client {
     base: String,
     http: reqwest::blocking::Client,
-    token: Option<String>,
+    token: Option<Bearer>,
     session: Option<String>,
     /// How long the client waits for each answer: its request timeout ([`request_timeout`]).
     timeout: Duration,
     /// How it sends again a request that is safe to send again.
     retry: Retry,
+}
+
+enum Bearer {
+    Minted(String),
+    Projected(std::path::PathBuf),
 }
 
 /// How long, from when a client is built, it goes on sending again a request that is safe to
@@ -239,13 +244,28 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns an error when the base is not such an address, when `CTX_SERVER_AUDIENCE` names
-    /// another server, when the HTTP client cannot be built, or when an identity token is
-    /// asked for and cannot be minted.
+    /// Returns an error when the server or its credential configuration is invalid, when the
+    /// HTTP client cannot be built, or when the configured token cannot be read or minted.
     pub fn new(base: &str, session: Option<&str>) -> Result<Self> {
         let base = base.trim_end_matches('/');
-        let origin = origin(base)?;
-        let token = identity_token(&origin)?;
+        let token_file = std::env::var_os("CTX_SESSION_TOKEN_FILE");
+        let origin = if token_file.is_some() {
+            session_origin(base)?
+        } else {
+            origin(base)?
+        };
+        let token = if let Some(path) = &token_file {
+            let path = std::path::PathBuf::from(path);
+            session_token(&path)?;
+            Some(Bearer::Projected(path))
+        } else {
+            identity_token(&origin)?.map(Bearer::Minted)
+        };
+        let base = if token_file.is_some() {
+            origin.as_str()
+        } else {
+            base
+        };
         let mut speaks = reqwest::header::HeaderMap::new();
         speaks.insert(
             protocol::VERSION_HEADER,
@@ -255,8 +275,17 @@ impl Client {
         let mut builder = reqwest::blocking::Client::builder()
             .timeout(timeout)
             .default_headers(speaks)
-            .redirect(same_origin_redirects(origin.clone()));
-        if origin.starts_with("http://") {
+            .redirect(same_origin_redirects(origin.clone(), token_file.is_none()));
+        if token_file.is_some() {
+            builder = builder
+                .https_only(true)
+                .no_proxy()
+                .retry(reqwest::retry::never());
+            if let Some(path) = std::env::var_os("CTX_SESSION_CA_FILE") {
+                builder =
+                    builder.tls_certs_only(credentials::ca_bundle(std::path::Path::new(&path))?);
+            }
+        } else if origin.starts_with("http://") {
             // Plain HTTP is taken only to loopback or over the tailnet, whose tunnel carries
             // it. A proxy from `HTTP_PROXY` or `ALL_PROXY` would carry the record and the
             // token outside that tunnel, unencrypted, so plain HTTP goes to the server direct.
@@ -334,7 +363,7 @@ impl Client {
         let url = format!("{}{path}", self.base);
         let mut pauses = self.retry.pauses();
         loop {
-            let (why, cause) = match self.carrying(self.http.get(url.as_str())).send() {
+            let (why, cause) = match self.carrying(self.http.get(url.as_str()))?.send() {
                 Ok(response) => {
                     let status = response.status();
                     let named = response
@@ -380,7 +409,7 @@ impl Client {
 
     /// A `GET` of `path` on the server, carrying the caller's identity token, session and
     /// deadline ([`Client::carrying`]).
-    fn get(&self, path: &str) -> reqwest::blocking::RequestBuilder {
+    fn get(&self, path: &str) -> Result<reqwest::blocking::RequestBuilder> {
         self.carrying(self.http.get(format!("{}{path}", self.base)))
     }
 
@@ -392,17 +421,19 @@ impl Client {
     fn carrying(
         &self,
         mut request: reqwest::blocking::RequestBuilder,
-    ) -> reqwest::blocking::RequestBuilder {
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
+    ) -> Result<reqwest::blocking::RequestBuilder> {
+        match &self.token {
+            Some(Bearer::Minted(token)) => request = request.bearer_auth(token),
+            Some(Bearer::Projected(path)) => request = request.bearer_auth(session_token(path)?),
+            None => {}
         }
         if let Some(session) = &self.session {
             request = request.header(session_id::HEADER, session);
         }
-        request.header(
+        Ok(request.header(
             protocol::DEADLINE_HEADER,
             self.timeout.as_millis().to_string(),
-        )
+        ))
     }
 
     /// Runs one command on the server and returns what it printed. `drafts` are the files on
@@ -713,7 +744,7 @@ impl Client {
                 Some(("tracked", record)),
             ),
         };
-        let mut request = self.get(&path).query(&[
+        let mut request = self.get(&path)?.query(&[
             ("max_subjects", limits.max_subjects.to_string()),
             ("seconds", limits.seconds.to_string()),
         ]);
@@ -843,7 +874,7 @@ impl Client {
         let mut pauses = self.retry.pauses();
         let mut resent = false;
         loop {
-            let (why, pause, deferred, cause) = match self.send(&url, body) {
+            let (why, pause, deferred, cause) = match self.send(&url, body)? {
                 Sent::Answer {
                     status,
                     pause: Some(pause),
@@ -939,7 +970,7 @@ impl Client {
         read_with: &str,
     ) -> Result<(reqwest::StatusCode, Option<Duration>, Value)> {
         let url = format!("{}{path}", self.base);
-        let (what, detail, (cause, status)) = match self.send(&url, body) {
+        let (what, detail, (cause, status)) = match self.send(&url, body)? {
             Sent::Answer {
                 status,
                 pause: None,
@@ -986,25 +1017,27 @@ impl Client {
     }
 
     /// Sends one `POST` of `body` to `url` and reads what came of it.
-    fn send(&self, url: &str, body: &impl Serialize) -> Sent {
-        match self.carrying(self.http.post(url).json(body)).send() {
-            Ok(response) => {
-                let status = response.status();
-                let pause = deferral_pause(&response);
-                match response.text() {
-                    Ok(text) => Sent::Answer {
-                        status,
-                        pause,
-                        text,
-                    },
-                    // A failure while reading a body whose status had arrived lost the answer,
-                    // whatever kind of error reqwest names for it.
-                    Err(failure) => Sent::Lost(failure),
+    fn send(&self, url: &str, body: &impl Serialize) -> Result<Sent> {
+        Ok(
+            match self.carrying(self.http.post(url).json(body))?.send() {
+                Ok(response) => {
+                    let status = response.status();
+                    let pause = deferral_pause(&response);
+                    match response.text() {
+                        Ok(text) => Sent::Answer {
+                            status,
+                            pause,
+                            text,
+                        },
+                        // A failure while reading a body whose status had arrived lost the answer,
+                        // whatever kind of error reqwest names for it.
+                        Err(failure) => Sent::Lost(failure),
+                    }
                 }
-            }
-            Err(failure) if unanswered(&failure) => Sent::Lost(failure),
-            Err(failure) => Sent::Failed(failure),
-        }
+                Err(failure) if unanswered(&failure) => Sent::Lost(failure),
+                Err(failure) => Sent::Failed(failure),
+            },
+        )
     }
 }
 
@@ -1267,6 +1300,9 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
     let route = cli.command.remote();
     let user = UserConfig::load()?;
     let Some(base) = server_url(&user) else {
+        if route != Remote::Local && std::env::var_os("CTX_SESSION_TOKEN_FILE").is_some() {
+            bail!("CTX_SESSION_TOKEN_FILE requires an explicit HTTPS origin in CTX_SERVER");
+        }
         // Only a record write has no local meaning at all: a tree on one machine still moves
         // its own marker and shows its own records, and routes both to the server when one is
         // configured.
@@ -1841,7 +1877,7 @@ fn origin(base: &str) -> Result<String> {
 /// The token and the record a request carries are meant for that server alone. An answer that
 /// redirects elsewhere — another host, another port, or HTTP for HTTPS — is refused, so the
 /// request is not sent there at all, with its token or without it.
-fn same_origin_redirects(origin: String) -> reqwest::redirect::Policy {
+fn same_origin_redirects(origin: String, follow_same_origin: bool) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
         let next = attempt.url().origin().ascii_serialization();
         if next != origin {
@@ -1851,11 +1887,44 @@ fn same_origin_redirects(origin: String) -> reqwest::redirect::Policy {
             );
             return attempt.error(why);
         }
+        if !follow_same_origin {
+            return attempt.error("a Kubernetes session request does not follow redirects");
+        }
         if attempt.previous().len() >= 10 {
             return attempt.error("the server redirected more than 10 times");
         }
         attempt.follow()
     })
+}
+
+/// Projected tokens go only to the HTTPS origin configured explicitly for the session.
+fn session_origin(base: &str) -> Result<String> {
+    for variable in ["CTX_SERVER_AUDIENCE", "CTX_IMPERSONATE_SA"] {
+        if std::env::var_os(variable).is_some() {
+            bail!("CTX_SESSION_TOKEN_FILE cannot be used with {variable}; unset {variable}");
+        }
+    }
+    if !std::env::var("CTX_SERVER").is_ok_and(|value| value.trim_end_matches('/') == base) {
+        bail!("CTX_SESSION_TOKEN_FILE requires an explicit HTTPS origin in CTX_SERVER");
+    }
+    let url = reqwest::Url::parse(base).context("CTX_SERVER is not a URL")?;
+    if !credentials::is_https_origin(&url) {
+        bail!("CTX_SESSION_TOKEN_FILE requires CTX_SERVER to be an HTTPS origin without credentials, a path, a query or a fragment");
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+fn session_token(path: &std::path::Path) -> Result<String> {
+    let mut token = std::fs::read_to_string(path).context("reading CTX_SESSION_TOKEN_FILE")?;
+    let trimmed = token.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_graphic()) {
+        bail!("CTX_SESSION_TOKEN_FILE must contain one nonempty bearer token");
+    }
+    // Projected files normally have no surrounding whitespace.
+    if trimmed.len() != token.len() {
+        token = trimmed.to_owned();
+    }
+    Ok(token)
 }
 
 /// The token this caller presents to the server at `origin`, in the order the deployment needs.

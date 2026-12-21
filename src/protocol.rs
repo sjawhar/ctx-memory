@@ -74,6 +74,9 @@ pub const DEADLINE_PASSED_RUNNING: &str =
 /// the server's. A request without it is from a client of protocol 0.
 pub const VERSION_HEADER: &str = "X-Ctx-Protocol";
 
+/// An optional email claim on a write. It must match the independently authenticated caller.
+pub const ACTOR_HEADER: &str = "Ctx-Actor";
+
 /// The oldest client protocol that works a window a page at a time. An older client is answered
 /// `409` on [`PAGE_ROUTE`], and on a move of the marker ([`MARKER_ROUTE`]) that would pass a
 /// window with pages left: by that move it means to pass the whole window.

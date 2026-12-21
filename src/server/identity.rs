@@ -1,8 +1,8 @@
 //! Who called the server, and how they proved it.
 //!
-//! Three ports, three rules. Cloud Run ingress carries a Google identity token, which is checked
-//! against Google's published keys for the audience this server was given; a header is never
-//! trusted there. The loopback port behind the Tailscale sidecar carries the login header
+//! Three ports, three rules. Cloud Run ingress checks a Google identity token against Google's
+//! keys or a session token against the configured Kubernetes API. It trusts no identity header.
+//! The loopback port behind the Tailscale sidecar carries the login header
 //! Tailscale Serve sets for a signed-in user device and strips for a tagged one. A tagged node
 //! is identified, when the deployment allows its tag, by asking tailscaled's local API who the
 //! address in `X-Forwarded-For` is: Tailscale Serve overwrites that header with the tailnet
@@ -23,11 +23,13 @@ use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
+use super::kubernetes;
+
 /// Where Google publishes the keys that sign identity tokens.
 pub const GOOGLE_KEYS_URL: &str = "https://www.googleapis.com/oauth2/v3/certs";
 
 /// The issuer values Google puts in an identity token.
-const GOOGLE_ISSUERS: [&str; 2] = ["https://accounts.google.com", "accounts.google.com"];
+pub(super) const GOOGLE_ISSUERS: [&str; 2] = ["https://accounts.google.com", "accounts.google.com"];
 
 /// The header Tailscale Serve sets for a signed-in user device.
 pub const TAILSCALE_LOGIN_HEADER: &str = "Tailscale-User-Login";
@@ -56,6 +58,8 @@ pub struct Caller {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Via {
     GoogleToken,
+    /// A projected Kubernetes token for a Pod whose protected label names its owner.
+    KubernetesSession,
     Tailscale,
     /// A tagged tailnet node, by a tag the deployment allows; tailscaled named its tags.
     TailscaleTag,
@@ -206,6 +210,50 @@ pub fn tags(entries: &[String]) -> Result<Vec<String>> {
     Ok(tags)
 }
 
+/// Verifies the bearer at the ingress listener against the configured issuer.
+pub struct Ingress {
+    google: Google,
+    kubernetes: Option<kubernetes::Verifier>,
+}
+
+impl Ingress {
+    pub(super) const fn new(google: Google, kubernetes: Option<kubernetes::Verifier>) -> Self {
+        Self { google, kubernetes }
+    }
+
+    pub(super) async fn caller(&self, headers: &HeaderMap) -> Result<Caller> {
+        let Some(kubernetes) = &self.kubernetes else {
+            return self.google.caller(headers).await;
+        };
+        if headers.get_all(AUTHORIZATION).iter().nth(1).is_some() {
+            bail!("the request carries more than one Authorization header");
+        }
+        let token = bearer(headers)?;
+        if kubernetes.selects(token)? {
+            return kubernetes.caller(token).await.map_err(|cause| {
+                eprintln!(
+                    "checking Kubernetes session identity: {}",
+                    crate::redact::one_line(&format!("{cause:#}"))
+                );
+                anyhow!("Kubernetes session authentication failed")
+            });
+        }
+        self.google.verify_token(token).await
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Result<&str> {
+    let authorization = headers
+        .get(AUTHORIZATION)
+        .ok_or_else(|| anyhow!("no Authorization header"))?
+        .to_str()
+        .context("the Authorization header is not text")?;
+    Ok(authorization
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| anyhow!("the Authorization header is not a bearer token"))?
+        .trim())
+}
+
 /// One key set, with the moment it was fetched.
 struct Cached {
     fetched: Instant,
@@ -248,15 +296,10 @@ impl Google {
     /// meant for another audience, expired, carries no verified email, or names an account
     /// this server does not answer.
     pub async fn caller(&self, headers: &HeaderMap) -> Result<Caller> {
-        let authorization = headers
-            .get(AUTHORIZATION)
-            .ok_or_else(|| anyhow!("no Authorization header"))?
-            .to_str()
-            .context("the Authorization header is not text")?;
-        let token = authorization
-            .strip_prefix("Bearer ")
-            .ok_or_else(|| anyhow!("the Authorization header is not a bearer token"))?
-            .trim();
+        self.verify_token(bearer(headers)?).await
+    }
+
+    async fn verify_token(&self, token: &str) -> Result<Caller> {
         let header = decode_header(token).context("reading the token header")?;
         if header.alg != Algorithm::RS256 {
             bail!("identity tokens must be signed with RS256");
