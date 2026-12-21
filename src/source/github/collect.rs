@@ -9,9 +9,9 @@ use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::api::client::NoAnswer;
 use crate::api::github::{
-    api_base, retry_after, Listing, Page, PageKind, Repo, RepositoryRead, Throttled, Unauthorized,
+    api_base, retry_after_if_allowed, Listing, Page, PageKind, Repo, RepositoryRead, Throttled,
+    Unauthorized,
 };
 use crate::exclude::Exclusion;
 use crate::record::Record;
@@ -1357,7 +1357,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     /// `missing_ok`, when the caller gets that page.
     ///
     /// Each attempt counts against the budget before it is sent. A request that got no answer
-    /// can be sent again under [`retry_after`]. A first token-secret [`Unauthorized`] can be
+    /// can be sent again under [`retry_after_if_allowed`]. A first token-secret [`Unauthorized`] can be
     /// retried after reloading. If only the repository cap prevents a retry, the stream keeps
     /// its finished prefix and defers the request.
     pub(super) fn page(
@@ -1408,14 +1408,10 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 Err(error) if self.governor.budget == 0 => {
                     return Err(error);
                 }
-                Err(error)
-                    if self.repository_budget == Some(0)
-                        && (error.is::<NoAnswer>()
-                            || (!read_again && error.is::<Unauthorized>())) =>
-                {
-                    return Ok(Err(Stop::RepositoryBudget));
-                }
-                Err(error) if !read_again && error.downcast_ref::<Unauthorized>().is_some() => {
+                Err(error) if !read_again && error.is::<Unauthorized>() => {
+                    if self.repository_budget == Some(0) {
+                        return Ok(Err(Stop::RepositoryBudget));
+                    }
                     self.api
                         .read_tokens_again()
                         .with_context(|| format!("{error:#}"))?;
@@ -1426,7 +1422,9 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                     return Err(error.context("GitHub refused the newest token too, after the token secret was read again"));
                 }
                 Err(error) => {
-                    retry_after(error, attempt)?;
+                    if !retry_after_if_allowed(error, attempt, self.repository_budget != Some(0))? {
+                        return Ok(Err(Stop::RepositoryBudget));
+                    }
                     attempt += 1;
                     continue;
                 }

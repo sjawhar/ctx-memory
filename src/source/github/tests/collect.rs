@@ -957,6 +957,37 @@ fn a_retryable_error_at_the_repository_cap_keeps_the_finished_prefix() -> Result
     Ok(())
 }
 
+#[test]
+fn only_a_retryable_no_answer_becomes_a_repository_budget_stop() -> Result<()> {
+    for (cap, terminal) in [(2, false), (3, true)] {
+        let subject = repo("example-org", "example-repo");
+        let fake = FakeGithub {
+            repos: BTreeMap::from([(1, vec![subject.clone()])]),
+            ..FakeGithub::default()
+        };
+        let feed = issues_url(&api_base(), &subject, SINCE);
+        fake.no_answer.borrow_mut().insert(feed.clone(), 3);
+        let stream = stream_id(&subject);
+        let request = request(BTreeMap::from([(stream.clone(), CURSOR.to_owned())]))?;
+        let mut configured = config(vec![1], 10, 2000);
+        configured.repo_budget = cap;
+        let outcome = run(&fake, &request, &configured)?;
+        assert_eq!(*fake.get_log.borrow(), vec![feed; usize::try_from(cap)?]);
+        if terminal {
+            let result = outcome.streams.get(&stream).context("repository result")?;
+            assert_eq!(result.status, StreamStatus::Error);
+            assert!(result
+                .error
+                .as_deref()
+                .is_some_and(|error| { error.contains("GitHub gave no answer in 3 tries") }));
+        } else {
+            assert!(stopped_of(&outcome, &stream)?);
+            assert_eq!(cursor_of(&outcome, &stream)?.as_deref(), Some(CURSOR));
+        }
+    }
+    Ok(())
+}
+
 /// A page GitHub refuses again after the secret was read again is not sent a third time.
 #[test]
 fn a_page_refused_with_401_twice_is_not_sent_a_third_time() -> Result<()> {
