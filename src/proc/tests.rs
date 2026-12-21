@@ -54,43 +54,53 @@ fn hung_process_is_killed_and_reported() {
 /// A run stopped at its deadline keeps what the program wrote on its standard error before
 /// then, which is often the only sign of what it was waiting on.
 ///
-/// The program writes its line and then a marker file, and sleeps past the deadline. A run
-/// whose deadline struck before the program wrote the marker, as on a loaded machine where the
-/// shell starts late, tests nothing, so the test tries again with the deadline doubled, for up
-/// to [`STDERR_TRIES`] tries. The first try whose program wrote the marker wrote its line
-/// before the deadline, and must keep it. Every try is stopped at its deadline.
+/// The program writes its line, then the wall-clock time into a marker file named by its first
+/// argument, and sleeps past the deadline. A try is evidence only when that time is before the
+/// test's own start of the run plus the timeout, which is no later than the run's deadline: the
+/// line was then written before the deadline, barring a step of the clock. On a loaded machine the
+/// shell can start late, so a try that is no evidence tests nothing, and the test tries again with
+/// the deadline doubled, for up to [`STDERR_TRIES`] tries. Every try is stopped at its deadline.
 #[test]
 fn a_run_stopped_at_its_deadline_keeps_what_it_wrote_on_stderr() -> Result<()> {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
+    let now = || -> Result<u128> {
+        Ok(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos())
+    };
     let marker = std::env::temp_dir().join(format!(
-        "ctx-memory-proc-stderr-{}-{unique}",
-        std::process::id()
+        "ctx-memory-proc-stderr-{}-{}",
+        std::process::id(),
+        now()?
     ));
-    let script = format!(
-        "echo 'waiting on the tracker' >&2; : > '{}'; exec sleep 120",
-        marker.display()
-    );
+    let marker_arg = marker
+        .to_str()
+        .ok_or_else(|| anyhow!("the marker path is not UTF-8"))?;
+    let script = "echo 'waiting on the tracker' >&2; date +%s%N > \"$1\"; exec sleep 120";
     let mut timeout = Duration::from_secs(1);
     for _ in 0..STDERR_TRIES {
-        let error = run("sh", &["-c", &script], timeout)
+        let _ = std::fs::remove_file(&marker);
+        let started = now()?;
+        let error = run("sh", &["-c", script, "sh", marker_arg], timeout)
             .err()
             .ok_or_else(|| anyhow!("a run past its deadline succeeded"))?;
         let stopped = error
             .downcast_ref::<TimedOut>()
             .ok_or_else(|| anyhow!("not a timeout: {error:#}"))?;
-        if marker.exists() {
+        let written = std::fs::read_to_string(&marker)
+            .ok()
+            .and_then(|text| text.trim().parse::<u128>().ok());
+        if written.is_some_and(|written| written < started + timeout.as_nanos()) {
             std::fs::remove_file(&marker)?;
             assert_eq!(
                 stopped.stderr(),
                 "waiting on the tracker\n",
-                "a run stopped {timeout:?} in, after the program wrote its line"
+                "a run stopped {timeout:?} in, after the program wrote its line before the deadline"
             );
             return Ok(());
         }
         timeout = timeout.saturating_mul(2);
     }
+    let _ = std::fs::remove_file(&marker);
     Err(anyhow!(
         "in {STDERR_TRIES} tries, the last with a deadline of {:?}, the program never wrote its \
              line before the deadline, so this test checks nothing",
@@ -153,6 +163,151 @@ fn a_reader_late_to_its_deadline_keeps_what_the_pipe_already_holds() -> Result<(
         "the read did not end on its deadline"
     );
     Ok(())
+}
+
+/// A pipe holding `bytes` whose every writer has closed. A child that another test's thread
+/// forks holds a copy of the write end until it execs, which on a loaded machine can take a
+/// while, so this waits until the pipe reports no writer left ([`writers_closed`]); once it does,
+/// no writer can come back, since nothing holds the write end to copy.
+fn closed_pipe(bytes: &[u8]) -> Result<std::io::PipeReader> {
+    let (read_end, mut write_end) = std::io::pipe()?;
+    write_end.write_all(bytes)?;
+    drop(write_end);
+    let waited = Instant::now();
+    while !writers_closed(read_end.as_raw_fd()) {
+        if waited.elapsed() > Duration::from_secs(10) {
+            return Err(anyhow!(
+                "a copy of the pipe's write end stayed open for 10 s"
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(read_end)
+}
+
+/// A reader that looks only after its deadline at a pipe whose every writer has closed reads it
+/// to its end and ends as at the end, not on the deadline: the program finished writing, and a
+/// run whose child also ended answers what it wrote rather than a timeout.
+#[test]
+fn a_reader_late_to_its_deadline_reads_a_closed_pipe_to_its_end() -> Result<()> {
+    for past in [Past::KeepEnd, Past::Fail] {
+        let (bytes, read) = read_pipe_until(closed_pipe(b"out\n")?, Instant::now(), 1024, past);
+        assert_eq!(String::from_utf8_lossy(&bytes), "out\n");
+        assert!(
+            read.is_ok(),
+            "the read of a closed pipe ended with {read:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A run whose child has ended waits for its readers, also past the deadline, and answers from
+/// them: each reader ends on its own once the deadline has passed, and a child that has ended is
+/// not stopped as a timeout only because a reader thread ran late. A run whose child still runs
+/// stops at the deadline.
+#[test]
+fn a_run_whose_child_has_ended_waits_for_its_readers_past_the_deadline() {
+    for (exited, read, past, expected) in [
+        (true, true, false, Next::Answer),
+        (true, true, true, Next::Answer),
+        (true, false, false, Next::Wait),
+        (true, false, true, Next::Wait),
+        (false, false, false, Next::Wait),
+        (false, true, false, Next::Wait),
+        (false, false, true, Next::Stop),
+        (false, true, true, Next::Stop),
+    ] {
+        assert_eq!(
+            next(exited, read, past),
+            expected,
+            "exited {exited}, readers done {read}, past the deadline {past}"
+        );
+    }
+}
+
+/// A child that finished and closed its pipes before the deadline is answered with what it
+/// wrote, also when both its readers look only after the deadline: the readers read the closed
+/// pipes to their ends, so [`answered`] holds the child's whole output and its exit code.
+#[test]
+fn a_finished_child_whose_readers_look_after_the_deadline_is_answered() -> Result<()> {
+    let stdout_end = closed_pipe(b"{\"answer\":1}\n")?;
+    let stderr_end = closed_pipe(b"")?;
+    let deadline = Instant::now();
+    let output = answered(
+        "src",
+        Duration::from_secs(1),
+        Some(0),
+        read_pipe_until(stdout_end, deadline, 1024, Past::Fail),
+        read_pipe_until(stderr_end, deadline, 1024, Past::KeepEnd),
+    )?;
+    assert_eq!(
+        (output.code, output.stdout.as_str(), output.stderr.as_str()),
+        (Some(0), "{\"answer\":1}\n", "")
+    );
+    Ok(())
+}
+
+/// A run whose child exits at once but leaves a process holding its pipes is a timeout, and no
+/// member of its process group is left running after it answers: the run waits for its readers,
+/// which end on the deadline, and stops the group before it answers [`TimedOut`]. With no
+/// contention the shell exits well before the deadline, so the run reaches that stop on its answer
+/// path. A try whose shell had not written the background process's id by the deadline tests
+/// nothing, so the test tries again with the deadline doubled, for up to [`STDERR_TRIES`] tries.
+#[test]
+fn a_child_that_exits_leaving_its_pipes_held_is_stopped_with_its_group() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "ctx-memory-proc-group-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let pidfile = dir.join("pid");
+    let pidfile_arg = pidfile
+        .to_str()
+        .ok_or_else(|| anyhow!("the pid file path is not UTF-8"))?;
+    // The stopped process is reaped by whoever adopted it, which can take a moment.
+    let gone = |pid| {
+        // Signal 0 only asks whether the process exists.
+        let asked = unsafe { libc::kill(pid, 0) };
+        asked == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    };
+    let mut timeout = Duration::from_secs(1);
+    for _ in 0..STDERR_TRIES {
+        let ran = run(
+            "sh",
+            &[
+                "-c",
+                "sleep 120 & echo $! > \"$1.new\" && mv \"$1.new\" \"$1\"; exit 0",
+                "sh",
+                pidfile_arg,
+            ],
+            timeout,
+        );
+        let error = ran
+            .err()
+            .ok_or_else(|| anyhow!("a run whose pipes were held past its deadline answered"))?;
+        assert!(error.is::<TimedOut>(), "not a timeout: {error:#}");
+        let Ok(text) = std::fs::read_to_string(&pidfile) else {
+            timeout = timeout.saturating_mul(2);
+            continue;
+        };
+        std::fs::remove_dir_all(&dir)?;
+        let pid = text.trim().parse::<libc::pid_t>()?;
+        let waited = Instant::now();
+        while !gone(pid) && waited.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(gone(pid), "the process group's sleep {pid} still runs");
+        return Ok(());
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Err(anyhow!(
+        "in {STDERR_TRIES} tries, the last with a deadline of {:?}, the shell never wrote the \
+             background process's id, so this test checks nothing",
+        timeout / 2
+    ))
 }
 
 /// A standard error past its limit is no failure: the run keeps its last `stderr_limit`

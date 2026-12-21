@@ -228,41 +228,84 @@ enum Past {
 /// the end of a credential that no redaction knows by its end alone. A failure drops the pipe, so
 /// a writer that goes on writing gets `EPIPE` rather than filling this process's memory. What it
 /// read comes back beside how the read ended, also when it failed, so a run stopped at its
-/// deadline still shows what the program wrote before then. When the deadline passes it first
-/// reads what the pipe already holds ([`read_what_is_held`]), so a line written before the
-/// deadline is kept even when this thread only looks after it.
+/// deadline still shows what the program wrote before then.
+///
+/// When this thread looks only after the deadline, as on a loaded machine, a pipe whose every
+/// writer has closed ([`writers_closed`]) is read to its end, which takes no waiting: the program
+/// finished writing before the read ended, so the read ends as at the end. Otherwise a
+/// [`Past::KeepEnd`] reader first reads the bytes the pipe holds at that moment
+/// ([`read_what_is_held`]), so a line written before the deadline is kept, and the read ends on
+/// the deadline; a [`Past::Fail`] reader does not, since a stopped run's standard output is never
+/// read.
 fn read_pipe_until<R>(mut pipe: R, deadline: Instant, limit: usize, past: Past) -> PipeRead
 where
     R: Read + AsRawFd,
 {
     let descriptor = pipe.as_raw_fd();
     let mut kept = Kept::new(limit, past);
-    let mut chunk = [0_u8; 8_192];
     let read = loop {
-        if let Err(error) = poll_until_ready(descriptor, libc::POLLIN | libc::POLLHUP, deadline) {
-            if error.kind() == std::io::ErrorKind::TimedOut {
-                break read_what_is_held(&mut pipe, &mut kept).and(Err(error));
+        let ready = poll_until_ready(descriptor, libc::POLLIN | libc::POLLHUP, deadline);
+        let expired = match &ready {
+            Ok(()) => Instant::now() >= deadline,
+            Err(error) => error.kind() == std::io::ErrorKind::TimedOut,
+        };
+        if expired {
+            if writers_closed(descriptor) {
+                break read_to_end(&mut pipe, &mut kept);
             }
+            if matches!(past, Past::KeepEnd) {
+                // The read ends on the deadline whatever this meets: a drain that fails part way
+                // changes only how much of what the pipe held is kept.
+                let _ = read_what_is_held(&mut pipe, &mut kept);
+            }
+            break Err(deadline_error());
+        }
+        if let Err(error) = ready {
             break Err(error);
         }
-        if Instant::now() >= deadline {
-            break read_what_is_held(&mut pipe, &mut kept).and(Err(deadline_error()));
-        }
-        let bytes_read = match pipe.read(&mut chunk) {
+        match read_into(&mut pipe, usize::MAX, &mut kept) {
             Ok(0) => break Ok(()),
-            Ok(count) => count,
+            Ok(_) => {}
             Err(error) => break Err(error),
-        };
-        let Some(bytes) = chunk.get(..bytes_read) else {
-            break Err(std::io::Error::other(
-                "pipe returned more bytes than the read buffer can hold",
-            ));
-        };
-        if let Err(error) = kept.take(bytes) {
-            break Err(error);
         }
     };
     (kept.finish(), read)
+}
+
+/// Whether every writer of the pipe behind `descriptor` has closed it: a poll that does not wait
+/// reports `POLLHUP`. Such a pipe holds no more than its capacity and gets nothing more, so it
+/// reads to its end without waiting.
+fn writers_closed(descriptor: std::os::fd::RawFd) -> bool {
+    let mut poll_fd = libc::pollfd {
+        fd: descriptor,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // `poll_fd` points to a valid descriptor owned by its caller for this system call.
+    let polled = unsafe { libc::poll(&raw mut poll_fd, 1, 0) };
+    polled > 0 && poll_fd.revents & libc::POLLHUP != 0
+}
+
+/// Reads `pipe` into `kept` until its end.
+fn read_to_end<R: Read>(pipe: &mut R, kept: &mut Kept) -> std::io::Result<()> {
+    while read_into(pipe, usize::MAX, kept)? > 0 {}
+    Ok(())
+}
+
+/// Reads once from `pipe`, at most `most` bytes and at most one chunk, into `kept`. Answers how
+/// many bytes it read: 0 at the pipe's end.
+fn read_into<R: Read>(pipe: &mut R, most: usize, kept: &mut Kept) -> std::io::Result<usize> {
+    let mut chunk = [0_u8; 8_192];
+    let room_len = most.min(chunk.len());
+    let room = chunk
+        .get_mut(..room_len)
+        .ok_or_else(|| std::io::Error::other("the read buffer is smaller than asked"))?;
+    let count = pipe.read(room)?;
+    let bytes = room.get(..count).ok_or_else(|| {
+        std::io::Error::other("pipe returned more bytes than the read buffer can hold")
+    })?;
+    kept.take(bytes)?;
+    Ok(count)
 }
 
 /// What a pipe reader holds of what it read: all of it, or for [`Past::KeepEnd`] past `limit`,
@@ -319,9 +362,11 @@ impl Kept {
     }
 }
 
-/// Reads what `pipe` holds at this moment (`FIONREAD`), without waiting for more: those bytes
-/// were written before now, and so, at a deadline, before it. A writer that goes on writing adds
-/// nothing to what this reads.
+/// Reads the bytes `pipe` holds at this moment (`FIONREAD`), without waiting for more. Called
+/// past a deadline, those are the bytes written before this thread looked, which include every
+/// byte written before the deadline but can include later ones, as late as the thread looks: on
+/// a stopped run, what the program wrote once asked to stop. It reads only that many, so a
+/// writer that goes on writing cannot extend it.
 fn read_what_is_held<R>(pipe: &mut R, kept: &mut Kept) -> std::io::Result<()>
 where
     R: Read + AsRawFd,
@@ -332,21 +377,11 @@ where
         return Err(std::io::Error::last_os_error());
     }
     let mut left = usize::try_from(held).unwrap_or(0);
-    let mut chunk = [0_u8; 8_192];
     while left > 0 {
-        let Some(room) = chunk.get_mut(..left.min(8_192)) else {
-            break;
-        };
-        let count = pipe.read(room)?;
+        let count = read_into(pipe, left, kept)?;
         if count == 0 {
             break;
         }
-        let Some(bytes) = room.get(..count) else {
-            return Err(std::io::Error::other(
-                "pipe returned more bytes than the read buffer can hold",
-            ));
-        };
-        kept.take(bytes)?;
         left = left.saturating_sub(count);
     }
     Ok(())
@@ -413,9 +448,10 @@ fn joined(program: &str, stream: &str, reader: JoinHandle<PipeRead>) -> Result<P
 
 /// What a run whose child has ended answers once both readers have finished: its output, or
 /// [`TimedOut`] with the standard error read so far when either reader stopped at the deadline.
-/// A reader stops at the deadline only once it has passed, so such a run went past it however
-/// the child then ended: a shell left writing to a pipe its stopped reader dropped dies of
-/// `SIGPIPE`, and the run can see that exit before it looks at the deadline itself.
+/// A reader stops at the deadline only once it has passed with a writer still holding its pipe
+/// open, so such a run went past it however the child then ended: a process the child left
+/// behind still held the pipe, or a shell left writing to a pipe its stopped reader dropped died
+/// of `SIGPIPE`, and the run saw that exit before it looked at the deadline itself.
 fn answered(
     program: &str,
     timeout: Duration,
@@ -442,6 +478,32 @@ fn answered(
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
+}
+
+/// What a run does after one look at its child and its readers.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// Answer from the readers ([`answered`]).
+    Answer,
+    /// Stop the process group, past the deadline.
+    Stop,
+    /// Look again shortly.
+    Wait,
+}
+
+/// What a run does when its child has `exited` or not, its readers have both finished (`read`)
+/// or not, and its deadline has passed (`past`) or not. A run whose child has ended waits for
+/// its readers also past the deadline: each ends on its own once the deadline has passed, since
+/// its poll waits no longer than that and what it reads after it takes no waiting, so a child that
+/// has ended is not stopped as a timeout only because a reader thread ran late.
+fn next(exited: bool, read: bool, past: bool) -> Next {
+    if exited && read {
+        Next::Answer
+    } else if past && !exited {
+        Next::Stop
+    } else {
+        Next::Wait
+    }
 }
 
 /// How long a run past its limit has, once asked to stop (SIGTERM), before it is killed. git
@@ -677,28 +739,29 @@ pub fn run_command_limited(
                 .try_wait()
                 .map_err(|error| anyhow!("{program}: waiting: {error}"))?;
         }
-        if let Some(exit_status) = status {
-            if stdout_reader.is_finished() && stderr_reader.is_finished() {
+        let read = stdout_reader.is_finished() && stderr_reader.is_finished();
+        match next(status.is_some(), read, Instant::now() >= deadline) {
+            Next::Answer => {
                 let stdout = joined(program, "stdout", stdout_reader)?;
                 let stderr = joined(program, "stderr", stderr_reader)?;
-                let answer = answered(program, timeout, exit_status.code(), stdout, stderr);
+                let code = status.and_then(|exit_status| exit_status.code());
+                let answer = answered(program, timeout, code, stdout, stderr);
                 if answer.as_ref().is_err_and(anyhow::Error::is::<TimedOut>) {
                     // Past the deadline: stop what is left of the process group, as below.
                     stop_process_group(&mut child, &mut status, program, timeout)?;
                 }
                 return answer;
             }
+            Next::Stop => break,
+            Next::Wait => thread::sleep(Duration::from_millis(10)),
         }
-        if Instant::now() >= deadline {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
     }
 
     stop_process_group(&mut child, &mut status, program, timeout)?;
-    // The deadline has passed, so the standard error reader stops at its next poll, and what it
-    // read is what the program wrote before it was stopped. The standard output reader is left
-    // to stop on its own: a stopped run's answer is never read.
+    // The deadline has passed, so the standard error reader ends at its next look, and what it
+    // read is what the program wrote before then, which can include what it wrote once asked to
+    // stop. The standard output reader is left to end on its own: a stopped run's answer is never
+    // read.
     let stderr = stderr_reader.join().map_or_else(
         |_| String::new(),
         |(bytes, _)| String::from_utf8_lossy(&bytes).into_owned(),
