@@ -33,7 +33,10 @@ done
   --c3-settling: one "<record path><TAB><pointer>" a line, each C3 record and a message that settles it
   --joined-records: one record path a line, each C3 record that only a join reaches (the reach
     control of the design): with the joins off, the reach stage must miss each one; an empty file
-    names none, and the control is then not run, as summary.json and the last line say'
+    names none, and the control is then not run, as summary.json and the last line say
+  The overlay commit must hold trial/c3-private.txt: more lines of the settling map, for the C3
+    records no public list may name, each with an optional third field "joined" that adds its
+    record to the reach control; the trial merges its records into --c3-records and --records'
 case "$overlay_commit" in
 *[!0-9a-f]*) usage "--overlay-commit must be a commit's full hexadecimal name: '$overlay_commit'" ;;
 esac
@@ -95,9 +98,8 @@ cut -f1 "$scratch/map" | sort -u >"$scratch/map-records"
 if [ -n "$c3" ]; then
     [ -f "$c3" ] || fail 'cannot read c3-records file'
     grep -v '^$' "$c3" | sort -u >"$scratch/c3-records" || :
-    difference="$(comm -3 "$scratch/c3-records" "$scratch/map-records")"
-    [ -z "$difference" ] || fail "c3-records and c3-settling differ: $difference"
 fi
+[ -z "$records" ] || [ -f "$records" ] || fail 'cannot read records file'
 # The records only a join reaches, which the reach stage's control must miss with the joins off:
 # each one a record of the settling map.
 grep -v '^$' "$joined" | sort -u >"$scratch/joined-records" || :
@@ -220,6 +222,47 @@ if ! git -C "$scratch/overlay-work" diff --cached --quiet; then
 fi
 base="$(git --git-dir="$scratch/tree.git" rev-parse refs/heads/main)"
 printf 'thread-trial: base %s, with %s and %s of %s\n' "$base" "$overlay_paths" "$samples" "$overlay_commit"
+# C3's private rows: the overlay commit's trial/c3-private.txt holds the C3 records no public list
+# may name, as more lines of the settling map ("<record path><TAB><pointer>"; a line that starts
+# with # is a comment). Its records join the C3 records and the records list, and its lines the
+# settling map, before the reach stage. A record a line marks with a third field, `joined`, is
+# one only a join reaches, and joins the reach control beside the records --joined-records names.
+# A commit without the file, or with a line of another form, stops the trial here, before any
+# server starts.
+git -C "$scratch/overlay" show "$overlay_commit:trial/c3-private.txt" >"$scratch/c3-private" 2>/dev/null ||
+    fail "the overlay commit $overlay_commit has no trial/c3-private.txt"
+line_no=0
+: >"$scratch/private-map"
+: >"$scratch/private-joined"
+while IFS= read -r line || [ -n "$line" ]; do
+    line_no=$((line_no+1))
+    case "$line" in '' | '#'*) continue ;; esac
+    if ! printf '%s\n' "$line" | jq -Rer -L "$trial_lib" 'include "contract";
+        split("\t") | (length == 2 or (length == 3 and .[2] == "joined")) and (.[0] | record_path)
+        and (.[1] | test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$"))' >/dev/null; then
+        fail "trial/c3-private.txt line $line_no is not \"<record path><TAB><pointer>\" with an optional \"<TAB>joined\""
+    fi
+    printf '%s\n' "$line" | cut -f1,2 >>"$scratch/private-map"
+    case "$line" in *"${tab}joined") printf '%s\n' "${line%%"$tab"*}" >>"$scratch/private-joined" ;; esac
+done <"$scratch/c3-private"
+cut -f1 "$scratch/private-map" | sort -u >"$scratch/private-records"
+sort -u -o "$scratch/private-joined" "$scratch/private-joined"
+cat "$scratch/private-map" >>"$scratch/map"
+cut -f1 "$scratch/map" | sort -u >"$scratch/map-records"
+sort -u -o "$scratch/joined-records" "$scratch/joined-records" "$scratch/private-joined"
+if [ -n "$c3" ]; then
+    sort -u -o "$scratch/c3-records" "$scratch/c3-records" "$scratch/private-records"
+    c3="$scratch/c3-records"
+    difference="$(comm -3 "$scratch/c3-records" "$scratch/map-records")"
+    [ -z "$difference" ] || fail "c3-records and c3-settling differ: $difference"
+fi
+if [ -n "$records" ]; then
+    awk 'NF && !seen[$0]++' "$records" "$scratch/private-records" >"$scratch/records-list"
+    records="$scratch/records-list"
+fi
+printf 'thread-trial: trial/c3-private.txt of %s: %s C3 records, %s settling pointers, %s joined\n' "$overlay_commit" \
+    "$(awk 'END {print NR}' "$scratch/private-records")" "$(awk 'END {print NR}' "$scratch/private-map")" \
+    "$(awk 'END {print NR}' "$scratch/private-joined")"
 # The filter stage, on the overlay's extract.toml and samples, before any server starts or any
 # run spends. ctx's own rules answer for the overlaid tree gives its extract.toml as TOML: a file
 # that is not TOML stops the trial. A file with no [[filter]] rule has nothing for the check to
@@ -471,11 +514,11 @@ if ! jq -Rn '[inputs | split("\t")] | .[1:] | group_by(.[0]) | all(.[]; any(.[];
         "thread-trial: C3 record \(.[0][0]) has no settling message its extraction reads (\(map(.[1] + " " + (.[7] | ltrimstr("none:"))) | join(", "))); stopping before any run spends"' "$out/settling.tsv" >&2
     exit 1
 fi
-# The reach stage's control: with the joins off, it must miss every record --joined-records names,
-# the records only a join reaches. Each such record it reaches anyway is named, with the settling
-# message and the thread whose unit holds both, and the trial stops before any run spends. With
-# no record named the control is not run, and summary.json (reach_control) and the last line say
-# so, so whoever reads C3 sees it.
+# The reach stage's control: with the joins off, it must miss every record --joined-records names
+# and every record trial/c3-private.txt marks `joined`, the records only a join reaches. Each such
+# record it reaches anyway is named, with the settling message and the thread whose unit holds
+# both, and the trial stops before any run spends. With no record named the control is not run,
+# and summary.json (reach_control) and the last line say so, so whoever reads C3 sees it.
 joined_count="$(awk 'END {print NR}' "$scratch/joined-records")"
 if [ "$joined_count" -eq 0 ]; then
     echo 'thread-trial: reach control not run: --joined-records names no record'

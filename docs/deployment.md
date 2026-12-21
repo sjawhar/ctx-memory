@@ -274,11 +274,13 @@ The settling map and the joined records are required: without either, or with an
 trial does not know, it refuses with exit status 2 before anything runs, so the reach stage and
 the C3 subset are never skipped while run B spends. The joined records file names the C3 records
 that only a join reaches, the reach control of the design: with the joins off, the reach stage
-must miss each one. Each must be a record of the settling map. An empty file names none: the
-control is then not run, the job log says `thread-trial: reach control not run: --joined-records
+must miss each one. Each must be a record of the settling map. The control also takes each record
+the overlay commit's `trial/c3-private.txt` marks `joined` (step 1). With none named by either
+file, the control is not run, the job log says `thread-trial: reach control not run: --joined-records
 names no record`, `summary.json` has `reach_control` `run` false, and the `C3 mechanical` line ends
 `reach control: not run`; the trial's exit does not change, so whoever reads C3 checks
-`reach_control.run` first. The map's record paths must match the C3 file when both are given.
+`reach_control.run` first. The map's record paths must match the C3 file when both are given,
+each with the private file's records merged in.
 The optional records file and the settling map add their threads to the replay. No run replays a
 thread with no stored message the eligibility rule keeps (`ctx thread --json`'s
 `stored_messages` is 0). For a thread whose stored messages the rule drops all
@@ -297,7 +299,14 @@ stages that spend:
    `--filter-samples` (a relative path in that commit) replace the base tree's in one commit on the
    base, and that commit is the base every run starts from. A commit the clone lacks, or one that
    lacks any of those paths, stops the trial. The job log has `thread-trial: base <commit>, with
-   <paths> of <overlay commit>`.
+   <paths> of <overlay commit>`. The commit must also hold `trial/c3-private.txt`, the C3 records
+   no public list may name: lines of the settling map's format, each with an optional third field
+   `joined` that marks its record as one only a join reaches; a line that starts with `#` is a
+   comment. The trial reads the file without overlaying it, and merges it before the reach stage:
+   its lines into the settling map, its records into the C3 records and the records list (each
+   when given), and each marked record into the reach control. The job log has `thread-trial:
+   trial/c3-private.txt of <overlay commit>: <n> C3 records, <n> settling pointers, <n> joined`. A
+   commit without the file, or a line of another form, stops the trial before any server starts.
 2. **The filter check.** ctx's own `rules` answer for the overlaid tree reads its `extract.toml`
    as TOML. A file that is not TOML stops the trial before any server starts, with `thread-trial:
    the overlay's extract.toml does not parse: <error>`. A file with no `[[filter]]` rule has
