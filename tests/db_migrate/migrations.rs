@@ -13,6 +13,8 @@ use super::harness::{
     unique, TestDb, SCHEMA, TABLES,
 };
 
+mod authority;
+
 #[test]
 fn migrate_creates_every_table_once() -> Result<()> {
     let Some(db) = TestDb::new("migrate_creates_every_table_once")? else {
@@ -117,31 +119,33 @@ fn each_search_index_finds_a_word_without_its_accent() -> Result<()> {
         )?;
         allowed(
             &admin,
-            &format!("UPDATE record SET s_{field} = 'Café plan' WHERE path = 'notes/server.md'"),
+            &format!("UPDATE record SET s_{field} = 'café2 plan, Café, alpha-café3' WHERE path = 'notes/server.md'"),
         )?;
-        let scores: Vec<(String, f64)> = admin.blocking(|client| {
-            client
-                .query(
-                    &format!(
-                        "SELECT path, s_{field} <@> to_bm25query('cafe', 'record_s_{field}_bm25')
-                           FROM record ORDER BY 2, path"
-                    ),
-                    &[],
-                )?
-                .iter()
-                .map(|row| Ok((row.try_get::<_, String>(0)?, row.try_get::<_, f64>(1)?)))
-                .collect()
-        })?;
-        let (best, score) = scores.first().context("no record scored")?;
-        assert_eq!(best, "notes/server.md", "{field}: {scores:?}");
-        assert!(
-            *score < 0.0,
-            "{field}: BM25 scores a match below 0: {scores:?}"
-        );
-        assert!(
-            scores.iter().skip(1).all(|(_, other)| *other == 0.0),
-            "{field}: only the accented field matches: {scores:?}"
-        );
+        for term in ["cafe", "cafe2", "alpha-cafe3", "cafe3"] {
+            let scores: Vec<(String, f64)> = admin.blocking(|client| {
+                client
+                    .query(
+                        &format!(
+                            "SELECT path, s_{field} <@> to_bm25query($1, 'record_s_{field}_bm25')
+                               FROM record ORDER BY 2, path"
+                        ),
+                        &[&term],
+                    )?
+                    .iter()
+                    .map(|row| Ok((row.try_get::<_, String>(0)?, row.try_get::<_, f64>(1)?)))
+                    .collect()
+            })?;
+            let (best, score) = scores.first().context("no record scored")?;
+            assert_eq!(best, "notes/server.md", "{field}/{term}: {scores:?}");
+            assert!(
+                *score < 0.0,
+                "{field}/{term}: BM25 scores a match below 0: {scores:?}"
+            );
+            assert!(
+                scores.iter().skip(1).all(|(_, other)| *other == 0.0),
+                "{field}/{term}: only the accented field matches: {scores:?}"
+            );
+        }
     }
     Ok(())
 }

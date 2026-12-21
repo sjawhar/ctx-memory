@@ -1,14 +1,11 @@
 # The test Postgres that scripts/test-pg starts: PostgreSQL 17 with the two extensions the Postgres
-# store needs, pgvector and pg_textsearch, at the versions Cloud SQL for PostgreSQL 17 offers, and
-# TLS from a certificate authority of its own, so a client's check of the server's certificate has
-# something to pass and to fail. It is for tests alone: its passwords and keys are not secrets.
+# store needs, pgvector and pg_textsearch. Its own certificate authority lets the tests check
+# that the client accepts a trusted certificate and refuses an untrusted one.
 #
-# Each download is pinned by its SHA-256, for amd64 and arm64 machines alike: the build fetches
-# both and installs the one of its own architecture. pgvector is 0.8.5, the version Cloud SQL's
-# extensions page names for PostgreSQL 17; PGDG's bookworm suite has moved past it, so its .deb
-# comes from PGDG's archive. pg_textsearch is 1.6.1, the newest 1.x release, whose release ships
-# its .deb inside a zip; Cloud SQL's pages name no pg_textsearch version, so this moves to the one
-# a Cloud SQL instance lists in pg_available_extensions once one is read.
+# Each download is pinned by its SHA-256, for amd64 and arm64. The build installs the package
+# for its architecture. The image takes pgvector 0.8.5 from the PGDG archive and pg_textsearch
+# 1.6.1 from its GitHub release. Verify extension versions on the target database before
+# comparing search results across deployments.
 FROM postgres:17-bookworm@sha256:d37cf83f425854e3332fe14def56d7f1562ee512fe7b7888b9754e3b62d32a85
 
 ADD --checksum=sha256:2636aa268c874513625e79195f1cb8ecfdb03b51e95211122256d72c8a010d1a \

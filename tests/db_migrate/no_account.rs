@@ -87,9 +87,8 @@ fn lex(sql: &str) -> Lexed {
     lexed
 }
 
-/// The string literals a migration may hold beside the six roles' names: record origins,
-/// revision kinds, the JSON key the author index reads and the search configuration's name.
-const LITERALS: [&str; 9] = [
+/// The migration string literals other than role names. None names a deployment account.
+const LITERALS: [&str; 10] = [
     "server",
     "reviewed",
     "entities",
@@ -99,6 +98,7 @@ const LITERALS: [&str; 9] = [
     "config",
     "author_id",
     "public.ctx_simple",
+    "% has cluster privileges",
 ];
 
 /// What in one migration's text could name an account, or gives a right to anything but the

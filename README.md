@@ -369,15 +369,20 @@ Two agent skills ship with the package: [skills/ctx-memory/SKILL.md](skills/ctx-
 ctx is moving its records from a git tree to a Postgres database of record, with the tree kept as a Markdown mirror. This release holds the database's schema and the commands that set it up; no other command reads or writes the database yet.
 
 - [`migrations/`](migrations) holds the schema as numbered migrations. `ctx db migrate` applies the ones a database lacks, each once and in its own transaction, and refuses a migration that was applied with other text: a change to the schema is a new migration.
-- The migrations make six group roles that sign in to nothing: `ctx_writer` (the server), `ctx_fetcher` (the fetch), `ctx_syncer` (the mirror job, which may write records of origin `reviewed` and `entities` and those records' links and citations, but no other record or its links and citations; may move the target of any record's link, and nothing else of it, when a reviewed change moves its resolution; and files only of its own kinds of revision, configuration copies and entity changes, never the file of a server record. It stores no vector and sets no record's vector hash: a rule over the records that carry a text's hash would check a claim it makes itself, so the server and the fetch keep the vectors and the server embeds the mirror job's records. When the mirror job changes the text of a record the server already embedded, it clears the old text's hash in the same write; the database refuses any other hash it writes), `ctx_reader`, and `ctx_replayer` and `ctx_restorer`, which a load, a replay or a restore holds beside another role. `ctx db migrate --grant <role>=<user>` makes a database user a member of a role and `--revoke <role>=<user>` takes the membership away, with no error when there is none, so the repository names no account; a role that signs in to nothing, a group role among them, is never made a member of another. The grants and revokes of one run are made together or not at all.
+- Six group roles cannot sign in: `ctx_writer` (server), `ctx_fetcher` (fetch), `ctx_syncer` (mirror), `ctx_reader` (read-only), and `ctx_replayer` and `ctx_restorer` (load, replay or restore, alongside another role). The migration refuses to reuse a group role with cluster privileges.
+- The mirror changes only reviewed or entity records and their links and citations, and files of configuration or entity revisions that are not server records. It can also change the target of any link, but no other field of a server record's link. It has no access to the embedding cache. When it changes embedded text, it clears the old hash and model in the same write, and the server embeds the new text.
+- `ctx db migrate --grant <role>=<user>` grants a group role to a sign-in with no members of its own. `--revoke <role>=<user>` removes the membership and succeeds if none exists. The grants and revokes of one run apply together or not at all.
 
 Both read `CTX_DATABASE_URL`, a `postgres://` URL; `CTX_DATABASE_PASSWORD`, unset or `google-metadata`, which signs in with an access token from Google's metadata server, as Cloud SQL's IAM sign-in takes it, minted for each new connection; and `CTX_DATABASE_CA`, the PEM text of the certificate authority the server's certificate must chain to. With `CTX_DATABASE_CA` set every connection is TLS, and the certificate's name is not checked, as libpq's `verify-ca` does not check it; set but empty, it is refused, never read as no TLS. The URL's `sslmode=verify-ca` or `verify-full`, and `sslmode=require` without `CTX_DATABASE_CA`, are refused, since the certificate check comes from `CTX_DATABASE_CA`; a metadata token is sent only with `CTX_DATABASE_CA` set or to a database on the same machine, such as a local proxy; and a password's `@` must be written `%40`.
 
 The database's tests run against the test Postgres of [`tests/pg/Dockerfile`](tests/pg/Dockerfile): PostgreSQL 17 with pgvector and pg_textsearch, and TLS from a certificate authority of its own. [`scripts/test-pg`](scripts/test-pg) builds and starts it and prints the two variables the tests read, one `NAME=value` line each, which CI appends to `$GITHUB_ENV` and a shell exports:
 
 ```bash
-while IFS= read -r setting; do export "$setting"; done < <(scripts/test-pg)
-env -u CTX_SERVER cargo test --test db_migrate
+(
+  settings=$(scripts/test-pg) || exit
+  while IFS= read -r setting; do export "$setting"; done <<< "$settings"
+  env -u CTX_SERVER cargo test --test db_migrate
+)
 ```
 
 Without `CTX_TEST_DATABASE_URL` a Postgres test prints `skipped: CTX_TEST_DATABASE_URL is unset` and passes, but under `CI` it fails, and CI starts the test Postgres before the tests. The script names its container on standard error; `docker stop` it when done.

@@ -5,8 +5,8 @@
 #   CTX_TEST_DATABASE_URL=postgres://postgres:<password>@127.0.0.1:<port>/postgres
 #   CTX_TEST_DATABASE_CA_FILE=<the PEM file of the authority that signed the server's certificate>
 #
-# The output is an environment file: CI appends it to $GITHUB_ENV, and a bash shell exports it with
-#   while IFS= read -r setting; do export "$setting"; done < <(scripts/test-pg)
+# CI appends the output to $GITHUB_ENV. For a local shell, see "The Postgres database"
+# in README.md for how to check startup before exporting the settings.
 # The container removes itself when it stops: `docker stop <name>`, with the name this prints on
 # standard error.
 set -eu

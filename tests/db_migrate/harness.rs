@@ -450,14 +450,6 @@ pub(super) fn refused_privilege(error: &anyhow::Error) -> bool {
         == Some(&SqlState::INSUFFICIENT_PRIVILEGE)
 }
 
-/// Runs `sql` in a transaction that is rolled back, so it leaves nothing behind.
-pub(super) fn rolled_back(db: &Db, sql: &str) -> Result<u64> {
-    db.blocking(|client| {
-        // A transaction dropped before its commit rolls back.
-        client.transaction()?.execute(sql, &[])
-    })
-}
-
 /// The id of the configuration copy [`TestDb::seed`] writes.
 pub(super) const CONFIG_REVISION: i64 = 50;
 

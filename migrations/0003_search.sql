@@ -8,7 +8,8 @@ CREATE EXTENSION IF NOT EXISTS unaccent;
 -- configuration is named with its schema.
 CREATE TEXT SEARCH CONFIGURATION public.ctx_simple (COPY = simple);
 ALTER TEXT SEARCH CONFIGURATION public.ctx_simple
-  ALTER MAPPING FOR asciiword, asciihword, hword_asciipart, word, hword, hword_part
+  ALTER MAPPING FOR asciiword, asciihword, hword_asciipart, word, hword, hword_part,
+                    numword, numhword, hword_numpart
   WITH unaccent, simple;
 
 CREATE INDEX record_s_title_bm25 ON record USING bm25 (s_title)

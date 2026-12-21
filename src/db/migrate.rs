@@ -119,6 +119,9 @@ fn valid_user(user: &str) -> std::result::Result<(), String> {
 /// Applies this release's migrations the database lacks, then the grants and the revokes.
 /// Returns the schema version: the newest migration applied.
 ///
+/// The first migration that alters a live table must set a local `lock_timeout` before the
+/// alteration, so a busy table cannot leave the migration waiting indefinitely.
+///
 /// # Errors
 ///
 /// Returns an error when a role is not one of [`ROLES`], a user name is invalid, an applied
@@ -197,18 +200,22 @@ pub fn migrate_with(
                 revoke(&mut transaction, role, user)?;
                 continue;
             }
-            let signs_in: Option<bool> = transaction
-                .query_opt(
-                    "SELECT rolcanlogin FROM pg_roles WHERE rolname = $1",
-                    &[&user],
-                )?
-                .map(|row| row.try_get(0))
-                .transpose()?;
-            ensure!(
-                signs_in != Some(false),
-                "ctx db migrate: {user} signs in to nothing; ctx db migrate grants roles to users \
-                 that sign in"
-            );
+            if let Some(account) = transaction.query_opt(
+                "SELECT r.rolcanlogin,
+                        EXISTS (SELECT FROM pg_auth_members m WHERE m.roleid = r.oid)
+                 FROM pg_roles r WHERE r.rolname = $1",
+                &[&user],
+            )? {
+                ensure!(
+                    account.try_get::<_, bool>(0)?,
+                    "ctx db migrate: {user} signs in to nothing; ctx db migrate grants roles to \
+                     users that sign in"
+                );
+                ensure!(
+                    !account.try_get::<_, bool>(1)?,
+                    "ctx db migrate: {user} has members; grant the role to each user that needs it"
+                );
+            }
             transaction
                 .batch_execute(&format!("GRANT {role} TO {}", identifier(user)))
                 .with_context(|| format!("ctx db migrate: granting {role} to {user}"))?;

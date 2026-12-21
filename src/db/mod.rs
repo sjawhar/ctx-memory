@@ -15,10 +15,12 @@ use deadpool::managed::{
     self, Metrics, Object, Pool, PoolError, RecycleError, RecycleResult, TimeoutType,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::WebPkiServerVerifier;
+use rustls::client::verify_server_cert_signed_by_trust_anchor;
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
+use rustls::server::ParsedCertificate;
+use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 use serde::Serialize;
 use tokio::runtime::{Handle, Runtime};
 use tokio::task::JoinHandle;
@@ -136,17 +138,6 @@ impl Db {
     /// not make, when `ca_pem` holds no certificate, when a metadata token would leave this
     /// machine without TLS, or when the first connection fails.
     pub fn connect(url: &str, password: Password, ca_pem: Option<&str>) -> Result<Self> {
-        // libpq spells a certificate check in the URL; tokio-postgres knows only disable,
-        // prefer and require, and ctx takes the authority from its own setting.
-        if let Some(mode) = ["verify-ca", "verify-full"]
-            .into_iter()
-            .find(|mode| url.contains(&format!("sslmode={mode}")))
-        {
-            bail!(
-                "ctx db: the database URL asks for sslmode={mode}, which ctx does not read; set \
-                 CTX_DATABASE_CA to the authority the server's certificate must chain to"
-            );
-        }
         // A raw '@' in a password puts what follows it, up to the next '/', in the host, which
         // an error names and a resolver is asked for. The driver takes the user and password up
         // to the first '@' anywhere in the URL, a '?' before it included, so the text counted
@@ -166,10 +157,22 @@ impl Db {
                     <= 1,
             "ctx db: the database URL does not parse; percent-encode '@' in its password"
         );
-        // A malformed URL can become an "unknown option" whose name contains its password.
-        let mut config: tokio_postgres::Config = url
-            .parse()
-            .map_err(|_| anyhow!("ctx db: the database URL does not parse"))?;
+        // The driver parses both connection-string forms. Its error can contain credentials
+        // from malformed input, so only recognize its fixed diagnostic for the sslmode key.
+        let mut config: tokio_postgres::Config =
+            url.parse().map_err(|error: tokio_postgres::Error| {
+                if std::error::Error::source(&error)
+                    .is_some_and(|cause| cause.to_string() == "invalid value for option `sslmode`")
+                {
+                    anyhow!(
+                        "ctx db: unsupported sslmode; instead of sslmode=verify-ca or \
+                         sslmode=verify-full, set CTX_DATABASE_CA to the authority the \
+                         server's certificate must chain to"
+                    )
+                } else {
+                    anyhow!("ctx db: the database URL does not parse")
+                }
+            })?;
         ensure!(
             !config
                 .get_hosts()
@@ -338,41 +341,43 @@ fn chain_only_tls(pem: &str) -> Result<MakeRustlsConnect> {
     }
     ensure!(!roots.is_empty(), "CTX_DATABASE_CA holds no certificate");
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let chain = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-        .build()
-        .context("building the certificate check of CTX_DATABASE_CA")?;
+    let verifier = ChainOnly {
+        roots,
+        algorithms: provider.signature_verification_algorithms,
+    };
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("choosing the TLS versions")?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(ChainOnly(chain)))
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     Ok(MakeRustlsConnect::new(config))
 }
 
 #[derive(Debug)]
-struct ChainOnly(Arc<WebPkiServerVerifier>);
+struct ChainOnly {
+    roots: RootCertStore,
+    algorithms: WebPkiSupportedAlgorithms,
+}
 
 impl ServerCertVerifier for ChainOnly {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
         now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        // webpki checks the chain before the name, so a name refusal comes only after the chain
-        // was found good.
-        match self
-            .0
-            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
-        {
-            Err(rustls::Error::InvalidCertificate(
-                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
-            )) => Ok(ServerCertVerified::assertion()),
-            checked => checked,
-        }
+        let end_entity = ParsedCertificate::try_from(end_entity)?;
+        verify_server_cert_signed_by_trust_anchor(
+            &end_entity,
+            &self.roots,
+            intermediates,
+            now,
+            self.algorithms.all,
+        )?;
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -381,8 +386,7 @@ impl ServerCertVerifier for ChainOnly {
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        self.0
-            .verify_tls12_signature(message, certificate, signature)
+        verify_tls12_signature(message, certificate, signature, &self.algorithms)
     }
 
     fn verify_tls13_signature(
@@ -391,12 +395,11 @@ impl ServerCertVerifier for ChainOnly {
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        self.0
-            .verify_tls13_signature(message, certificate, signature)
+        verify_tls13_signature(message, certificate, signature, &self.algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.supported_verify_schemes()
+        self.algorithms.supported_schemes()
     }
 }
 
@@ -786,14 +789,31 @@ mod tests {
     #[test]
     fn a_url_that_asks_libpq_to_check_the_certificate_says_where_the_check_is() -> Result<()> {
         // `require` with no authority would need TLS that checks nothing.
-        for mode in ["verify-ca", "verify-full", "require"] {
-            let error = Db::connect(
-                &format!("postgres://user:secret@127.0.0.1:1/db?sslmode={mode}"),
-                Password::InUrl,
-                None,
-            )
-            .err()
-            .context("a libpq certificate mode was accepted")?;
+        for (connection, mode) in [
+            (
+                "postgres://user:secret@127.0.0.1:1/db?sslmode=verify-ca",
+                "verify-ca",
+            ),
+            (
+                "postgres://user:secret@127.0.0.1:1/db?sslmode=verify-full",
+                "verify-full",
+            ),
+            (
+                "postgres://user:secret@127.0.0.1:1/db?sslmode=require",
+                "require",
+            ),
+            (
+                "postgres://user:secret@127.0.0.1:1/db?%73slmode=verify%2Dca",
+                "verify-ca",
+            ),
+            (
+                "host=127.0.0.1 port=1 user=user password=secret sslmode = 'verify-full'",
+                "verify-full",
+            ),
+        ] {
+            let error = Db::connect(connection, Password::InUrl, None)
+                .err()
+                .context("a libpq certificate mode was accepted")?;
             let message = format!("{error:#}");
             assert!(
                 message.contains(&format!("sslmode={mode}")) && message.contains("CTX_DATABASE_CA"),

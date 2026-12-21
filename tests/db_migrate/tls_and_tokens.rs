@@ -63,6 +63,23 @@ fn an_empty_or_unreadable_ca_is_refused_not_ignored() -> Result<()> {
 }
 
 #[test]
+fn sslmode_text_in_an_application_name_is_not_an_option() -> Result<()> {
+    let Some(db) = TestDb::new("sslmode_text_in_an_application_name_is_not_an_option")? else {
+        return Ok(());
+    };
+    let url = Url {
+        options: "application_name=sslmode=verify-ca".to_owned(),
+        ..db.database()
+    };
+    let connection = Db::connect(&url.render(), Password::InUrl, None)?;
+    connection.blocking(|client| {
+        let name: String = client.query_one("SHOW application_name", &[])?.get(0);
+        assert_eq!(name, "sslmode=verify-ca");
+        Ok(())
+    })
+}
+
+#[test]
 fn a_wrong_address_or_ca_fails_the_first_connection_naming_it() -> Result<()> {
     let Some(db) = TestDb::new("a_wrong_address_or_ca_fails_the_first_connection_naming_it")?
     else {
@@ -219,6 +236,7 @@ fn a_metadata_token_is_the_password_of_each_new_connection() -> Result<()> {
             (TOKEN_URL, signed_out.as_str()),
             ("GCE_METADATA_HOST", host.as_str()),
         ],
+        &[],
     )?;
     let asked = metadata.requests()?;
     assert_eq!(
@@ -273,6 +291,7 @@ fn a_second_connection_signs_in_with_a_token_of_its_own() -> Result<()> {
             (SECOND_TOKEN_URL, signed_out.as_str()),
             ("GCE_METADATA_HOST", host.as_str()),
         ],
+        &[],
     )?;
     assert_eq!(metadata.requests()?.len(), 2);
     Ok(())
@@ -421,6 +440,7 @@ fn a_metadata_token_travels_only_over_tls() -> Result<()> {
             (CLEAR_URL, url(&clear).as_str()),
             ("GCE_METADATA_HOST", host.as_str()),
         ],
+        &[],
     )?;
     let sent = tls.received()?;
     ensure!(

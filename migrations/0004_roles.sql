@@ -7,9 +7,9 @@
 --               cache, and stores a source record a live resolve obtained, with no window.
 -- ctx_fetcher   the fetch: reads everything; writes windows, source records, source
 --               declarations and the embedding cache.
--- ctx_syncer    the mirror job: reads everything; writes the graph for records of origin
---               reviewed and entities alone, moves the target of any record's link when a
---               reviewed change moves its resolution, and writes the reviewed configuration
+-- ctx_syncer    the mirror job: does not read the embedding cache. It writes the graph for
+--               records of origin reviewed and entities alone, moves the target of any record's
+--               link when a reviewed change moves its resolution, and writes the reviewed configuration
 --               and the mirror's position. It stores no vector and sets no record's vector
 --               hash: a rule over the records that carry a text's hash would check a claim it
 --               makes itself, since it could set that hash on a record of its own, store the
@@ -22,40 +22,52 @@
 -- ctx_restorer  what the end of a restore sets: the revision sequence, the marker and its page,
 --               the mirror's position, and the restoring flag it clears.
 --
--- Roles belong to the whole cluster, not to one database, so a role that exists is kept and
--- held to NOLOGIN.
+-- Roles belong to the whole cluster. Keep an existing role only if it has no cluster
+-- privileges, and prevent it from signing in.
+DO $$
+DECLARE
+  candidate name;
+  existing pg_roles%ROWTYPE;
+BEGIN
+  FOR candidate IN SELECT unnest(ARRAY[
+    'ctx_writer', 'ctx_fetcher', 'ctx_syncer', 'ctx_reader', 'ctx_replayer', 'ctx_restorer'
+  ]) LOOP
+    BEGIN
+      CASE candidate
+        WHEN 'ctx_writer' THEN CREATE ROLE ctx_writer NOLOGIN;
+        WHEN 'ctx_fetcher' THEN CREATE ROLE ctx_fetcher NOLOGIN;
+        WHEN 'ctx_syncer' THEN CREATE ROLE ctx_syncer NOLOGIN;
+        WHEN 'ctx_reader' THEN CREATE ROLE ctx_reader NOLOGIN;
+        WHEN 'ctx_replayer' THEN CREATE ROLE ctx_replayer NOLOGIN;
+        WHEN 'ctx_restorer' THEN CREATE ROLE ctx_restorer NOLOGIN;
+      END CASE;
+    EXCEPTION WHEN duplicate_object OR unique_violation THEN
+      SELECT * INTO STRICT existing FROM pg_roles WHERE rolname = candidate;
+      IF existing.rolsuper OR existing.rolbypassrls OR existing.rolcreaterole
+        OR existing.rolcreatedb OR existing.rolreplication THEN
+        RAISE EXCEPTION '% has cluster privileges', candidate;
+      END IF;
+      IF existing.rolcanlogin THEN
+        CASE candidate
+          WHEN 'ctx_writer' THEN ALTER ROLE ctx_writer NOLOGIN;
+          WHEN 'ctx_fetcher' THEN ALTER ROLE ctx_fetcher NOLOGIN;
+          WHEN 'ctx_syncer' THEN ALTER ROLE ctx_syncer NOLOGIN;
+          WHEN 'ctx_reader' THEN ALTER ROLE ctx_reader NOLOGIN;
+          WHEN 'ctx_replayer' THEN ALTER ROLE ctx_replayer NOLOGIN;
+          WHEN 'ctx_restorer' THEN ALTER ROLE ctx_restorer NOLOGIN;
+        END CASE;
+      END IF;
+    END;
+  END LOOP;
+END $$;
 
-DO $$ BEGIN CREATE ROLE ctx_writer NOLOGIN;
-EXCEPTION WHEN duplicate_object OR unique_violation THEN
-  IF (SELECT rolcanlogin FROM pg_roles WHERE rolname = 'ctx_writer') THEN ALTER ROLE ctx_writer NOLOGIN; END IF;
-END $$;
-DO $$ BEGIN CREATE ROLE ctx_fetcher NOLOGIN;
-EXCEPTION WHEN duplicate_object OR unique_violation THEN
-  IF (SELECT rolcanlogin FROM pg_roles WHERE rolname = 'ctx_fetcher') THEN ALTER ROLE ctx_fetcher NOLOGIN; END IF;
-END $$;
-DO $$ BEGIN CREATE ROLE ctx_syncer NOLOGIN;
-EXCEPTION WHEN duplicate_object OR unique_violation THEN
-  IF (SELECT rolcanlogin FROM pg_roles WHERE rolname = 'ctx_syncer') THEN ALTER ROLE ctx_syncer NOLOGIN; END IF;
-END $$;
-DO $$ BEGIN CREATE ROLE ctx_reader NOLOGIN;
-EXCEPTION WHEN duplicate_object OR unique_violation THEN
-  IF (SELECT rolcanlogin FROM pg_roles WHERE rolname = 'ctx_reader') THEN ALTER ROLE ctx_reader NOLOGIN; END IF;
-END $$;
-DO $$ BEGIN CREATE ROLE ctx_replayer NOLOGIN;
-EXCEPTION WHEN duplicate_object OR unique_violation THEN
-  IF (SELECT rolcanlogin FROM pg_roles WHERE rolname = 'ctx_replayer') THEN ALTER ROLE ctx_replayer NOLOGIN; END IF;
-END $$;
-DO $$ BEGIN CREATE ROLE ctx_restorer NOLOGIN;
-EXCEPTION WHEN duplicate_object OR unique_violation THEN
-  IF (SELECT rolcanlogin FROM pg_roles WHERE rolname = 'ctx_restorer') THEN ALTER ROLE ctx_restorer NOLOGIN; END IF;
-END $$;
-
--- Reads: every table, to the four roles a workload signs in with.
+-- The mirror does not read the embedding cache.
 GRANT SELECT ON
   schema_migration, revision, graph_head, record, link, record_cite, revision_file,
   config_file, config_state, mirror_position, marker, marker_page, marker_event,
-  fetch_window, source_record, source_declaration, embedding
+  fetch_window, source_record, source_declaration
   TO ctx_writer, ctx_fetcher, ctx_syncer, ctx_reader;
+GRANT SELECT ON embedding TO ctx_writer, ctx_fetcher, ctx_reader;
 
 -- The graph, written by the server and, for its own origins, by the mirror job.
 GRANT INSERT ON revision, revision_file TO ctx_writer, ctx_syncer;
