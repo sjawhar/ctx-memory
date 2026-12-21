@@ -83,8 +83,9 @@ const REPLAY_READERS: usize = 4;
 const REPLAY_AHEAD: usize = 8;
 
 /// How long a writer waits for another connection's write lock before it fails: a busy timeout
-/// of 5,000 ms of planned sleeps between tries, which the store sets on each connection it opens
-/// (the same as rusqlite's default on open; SQLite's own is no wait). SQLite counts the sleeps
+/// of 5,000 ms of planned sleeps between tries, which `Store::open` sets on the store's
+/// connection; the store's other connections (`usable`, `publish`) get the same 5,000 ms from
+/// rusqlite's default on open (SQLite's own is no wait). SQLite counts the sleeps
 /// it plans, not the time that passes, so on a starved machine, where each sleep overruns, the
 /// wait can take longer in wall time. It ends when the other writer lets go or when the sleeps
 /// run out, whichever comes first, so it does not wait out a writer that holds the lock longer.
