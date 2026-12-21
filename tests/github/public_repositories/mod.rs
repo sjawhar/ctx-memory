@@ -235,6 +235,7 @@ fn fact_pull(number: u64, requests: Vec<Value>, events: Vec<Value>) -> Value {
 fn fact_head(approved_on: &str) -> Value {
     json!({
         "headRefOid": HEAD,
+        "mergeStateStatus": "BLOCKED",
         "latestOpinionatedReviews": {"pageInfo": page_info(), "nodes": [{
             "state": "APPROVED", "submittedAt": "2026-10-26T20:30:00Z",
             "author": actor("Bot", "example-reviewer"), "commit": {"oid": approved_on}}]},
@@ -262,8 +263,8 @@ fn comment(id: u64, login: &str, kind: &str, body: &str) -> Value {
 
 /// The public repository's discussion: an issue an agent opened, with a person's comment, an
 /// agent's, a bot's and a bot's that names the person; a ready code-owner change (#58), a
-/// person's request by name (#61), a team's request (#62) and a code-owner request on a head no
-/// one approved (#63); and a commit on its default branch.
+/// person's request by name (#61), a team's request (#62), a code-owner request on a head no
+/// one approved (#63), a conflicting change (#64), and a commit on its default branch.
 fn discussion() -> Github {
     let mut github = Github::new();
     github.rest(
@@ -277,7 +278,7 @@ fn discussion() -> Github {
         "updated_at": UPDATED, "html_url": format!("https://github.com/{PUBLIC}/issues/7"),
     });
     let mut feed = vec![issue];
-    feed.extend([58, 61, 62, 63].map(rest_pull));
+    feed.extend([58, 61, 62, 63, 64].map(rest_pull));
     github.rest(&format!("/repos/{PUBLIC}/issues"), 200, Value::Array(feed));
     github.rest(
         &format!("/repos/{PUBLIC}/issues/7/comments"),
@@ -294,7 +295,7 @@ fn discussion() -> Github {
             ),
         ]),
     );
-    for number in [58, 61, 62, 63] {
+    for number in [58, 61, 62, 63, 64] {
         github.rest(
             &format!("/repos/{PUBLIC}/issues/{number}/comments"),
             200,
@@ -345,6 +346,15 @@ fn discussion() -> Github {
     github
         .heads
         .insert(format!("{PUBLIC}#63"), fact_head(OLDER));
+    github.items.insert(
+        format!("{PUBLIC}#64"),
+        fact_pull(64, vec![to_person(true)], vec![asked(&implementer)]),
+    );
+    let mut conflicting = fact_head(HEAD);
+    if let Some(head) = conflicting.as_object_mut() {
+        head.insert("mergeStateStatus".to_owned(), json!("DIRTY"));
+    }
+    github.heads.insert(format!("{PUBLIC}#64"), conflicting);
     github
 }
 
@@ -452,6 +462,12 @@ fn a_listed_public_repository_is_read_under_the_rule() -> Result<()> {
         assert!(
             log.contains(&format!(
                 r#"{{"event":"review-request","item":"github:{PUBLIC}#63","to":"person","verdict":"waiting","why":"unreviewed-head"}}"#
+            )),
+            "{log}"
+        );
+        assert!(
+            log.contains(&format!(
+                r#"{{"event":"review-request","item":"github:{PUBLIC}#64","to":"person","verdict":"waiting","why":"merge-conflict"}}"#
             )),
             "{log}"
         );

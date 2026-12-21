@@ -36,7 +36,7 @@ fn check_run(name: &str, required: bool, at: &str) -> Value {
 }
 
 fn head(at: &str) -> Value {
-    json!({"headRefOid": HEAD,
+    json!({"headRefOid": HEAD, "mergeStateStatus": "BLOCKED",
         "latestOpinionatedReviews": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
             "state": "APPROVED", "submittedAt": at,
             "author": {"__typename": "Bot", "login": "example-reviewer"}, "commit": {"oid": HEAD}}]},

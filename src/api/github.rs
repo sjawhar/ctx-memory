@@ -1215,11 +1215,24 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
 ///
 /// Returns the error to fail with when the read is not to be sent again.
 pub fn retry_after(error: anyhow::Error, attempt: u32) -> Result<()> {
+    retry_after_if_allowed(error, attempt, true).map(|_| ())
+}
+
+/// Like [`retry_after`], but returns `Ok(false)` without waiting if this would be a retry and
+/// the caller has no budget for it. Terminal errors still fail.
+pub(crate) fn retry_after_if_allowed(
+    error: anyhow::Error,
+    attempt: u32,
+    allowed: bool,
+) -> Result<bool> {
     if error.downcast_ref::<NoAnswer>().is_none() {
         return Err(error);
     }
     if attempt >= READ_ATTEMPTS {
         return Err(error.context(format!("GitHub gave no answer in {attempt} tries")));
+    }
+    if !allowed {
+        return Ok(false);
     }
     eprintln!(
         "{}",
@@ -1235,7 +1248,7 @@ pub fn retry_after(error: anyhow::Error, attempt: u32) -> Result<()> {
         ))
     );
     std::thread::sleep(READ_RETRY_PAUSE);
-    Ok(())
+    Ok(true)
 }
 
 /// The headers of a refusal whose body GitHub cut short, when it refused to protect a rate

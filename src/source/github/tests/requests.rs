@@ -155,6 +155,7 @@ pub(super) fn owner_pull(number: u64) -> Value {
 pub(super) fn fact_head(approved_on: &str, status: &str, conclusion: Option<&str>) -> Value {
     json!({
         "headRefOid": HEAD,
+        "mergeStateStatus": "BLOCKED",
         "latestOpinionatedReviews": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
             "state": "APPROVED",
             "submittedAt": "2026-10-25T10:30:00Z",
@@ -645,6 +646,86 @@ fn branch_rule_reads_do_not_exceed_the_paid_rest_budget() -> Result<()> {
     );
     assert!(labelled(&outcome, "review-request").is_empty());
     assert_eq!(watched_numbers(&first)?, vec![58]);
+    assert!(stopped_of(&outcome, "github:example-org/tasks")?);
+    Ok(())
+}
+
+#[test]
+fn a_busy_repository_reads_watched_readiness_even_while_its_backlog_continues() -> Result<()> {
+    let fake = fake();
+    for since in [SINCE, UPDATED] {
+        feed_since(&fake, since, (58..=65).map(rest_pull).collect());
+    }
+    knows(
+        &fake,
+        58,
+        owner_pull(58),
+        Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+    );
+    let mut request = first_request()?;
+    let stream = stream_id(&tasks());
+    seed_watch(
+        &request.state_dir,
+        &BTreeMap::from([(stream.clone(), BTreeSet::from([58]))]),
+    )?;
+    let mut configured = ruled(60);
+    configured.repo_budget = 10;
+    for _ in 0..2 {
+        fake.get_log.borrow_mut().clear();
+        let outcome = run(&fake, &request, &configured)?;
+        assert!(stopped_of(&outcome, &stream)?);
+        assert_eq!(
+            labelled(&outcome, "review-request").len(),
+            1,
+            "{:?}",
+            outcome.warnings
+        );
+        assert!(fake.get_log.borrow().len() <= 10);
+        let next = cursor_of(&outcome, &stream)?.context("busy repository cursor")?;
+        let previous = request.cursors.insert(stream.clone(), next.clone());
+        assert_ne!(previous.as_deref(), Some(next.as_str()));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_multi_page_feed_keeps_its_last_repository_slot_for_watched_readiness() -> Result<()> {
+    let fake = fake();
+    let first = issues_url(&api_base(), &tasks(), SINCE);
+    let second = format!("{first}&after=70");
+    let third = format!("{first}&after=71");
+    for (url, number, next) in [(&first, 70, &second), (&second, 71, &third)] {
+        let mut answer = page(vec![rest_issue(number, &[])]);
+        answer.next = Some(next.clone());
+        fake.page(url, answer);
+    }
+    fake.page(&third, page(vec![rest_issue(72, &[])]));
+    knows(
+        &fake,
+        58,
+        owner_pull(58),
+        Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+    );
+    let request = first_request()?;
+    let stream = stream_id(&tasks());
+    seed_watch(
+        &request.state_dir,
+        &BTreeMap::from([(stream.clone(), BTreeSet::from([58]))]),
+    )?;
+    let mut configured = ruled(60);
+    configured.repo_budget = 3;
+    let outcome = run(&fake, &request, &configured)?;
+
+    assert_eq!(
+        labelled(&outcome, "review-request").len(),
+        1,
+        "{:?}",
+        outcome.warnings
+    );
+    assert!(stopped_of(&outcome, &stream)?);
+    let sent = fake.get_log.borrow();
+    assert_eq!(sent.len(), 3);
+    assert!(!sent.contains(&third), "{sent:?}");
     Ok(())
 }
 
@@ -1222,7 +1303,7 @@ fn unprotected() -> Value {
 /// answers for a branch without classic protection whose ruleset requires no approving
 /// review. `rules` are the branch's ruleset rules; `reviews` the latest opinionated reviews
 /// of its head, whose one required check passed; and `merge_state` the head's
-/// `mergeStateStatus`, absent from the answer when `None`.
+/// `mergeStateStatus`, null when `None`.
 fn ruleset_only(
     base_ref: Value,
     merge_state: Option<&str>,
@@ -1280,12 +1361,7 @@ fn ruleset_only_with(
         )?;
         head = changed(head, "/headRefOid", json!(reads.oid))?;
         head = changed(head, "/commits/nodes/0/commit/oid", json!(reads.oid))?;
-        if let Some(state) = state {
-            head.as_object_mut()
-                .context("the head fixture is an object")?
-                .insert("mergeStateStatus".to_owned(), json!(state));
-        }
-        Ok(head)
+        changed(head, "/mergeStateStatus", json!(state))
     };
     knows(&fake, 58, item, Some(with_state(reads.first)?));
     if let Some(later) = reads.later {
@@ -1557,6 +1633,39 @@ fn merge_state_queries(fake: &FakeGithub) -> usize {
 }
 
 #[test]
+fn a_review_decision_cannot_make_a_conflicting_change_ready() -> Result<()> {
+    for (state, expected, reads) in [
+        (Some("DIRTY"), "merge-conflict", 1),
+        (Some("BLOCKED"), "ready", 1),
+        (Some("UNKNOWN"), "incomplete-facts", 2),
+        (None, "incomplete-facts", 1),
+    ] {
+        let fake = fake();
+        feed(&fake, vec![rest_pull(58)]);
+        let head = changed(
+            fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+            "/mergeStateStatus",
+            json!(state),
+        )?;
+        knows(&fake, 58, owner_pull(58), Some(head));
+        let outcome = run(&fake, &first_request()?, &ruled(60))?;
+        assert_eq!(
+            whys(&fake)?,
+            vec![(
+                "github:example-org/tasks#58".to_owned(),
+                expected.to_owned()
+            )],
+        );
+        assert_eq!(
+            labelled(&outcome, "review-request").len(),
+            usize::from(expected == "ready")
+        );
+        assert_eq!(merge_state_queries(&fake), reads, "{state:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn only_an_item_whose_readiness_turns_on_the_merge_state_costs_a_merge() -> Result<()> {
     // The derived item's head read asks GitHub for its merge state.
     let (derived, _) = ruleset_only(
@@ -1574,26 +1683,6 @@ fn only_an_item_whose_readiness_turns_on_the_merge_state_costs_a_merge() -> Resu
         &[head_review("APPROVED", "example-reviewer", HEAD)],
     )?;
     assert_eq!(merge_state_queries(&undecided), 0);
-    // An item GitHub gives a review decision gets a head read for its checks and reviews,
-    // which asks for no merge state, nor asks again where GitHub would answer UNKNOWN, so the
-    // run never pauses for it.
-    let classic = fake();
-    feed(&classic, vec![rest_pull(58)]);
-    let mut head = fact_head(HEAD, "COMPLETED", Some("SUCCESS"));
-    head.as_object_mut()
-        .context("the head fixture is an object")?
-        .insert("mergeStateStatus".to_owned(), json!("UNKNOWN"));
-    knows(&classic, 58, owner_pull(58), Some(head));
-    run(&classic, &first_request()?, &ruled(60))?;
-    assert_eq!(
-        whys(&classic)?,
-        vec![("github:example-org/tasks#58".to_owned(), "ready".to_owned())]
-    );
-    assert_eq!(
-        (merge_state_queries(&classic), classic.fact_queries()),
-        (0, 2)
-    );
-    assert_eq!(*classic.slept.borrow(), NO_WAIT, "the run paused");
     Ok(())
 }
 
