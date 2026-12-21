@@ -92,6 +92,14 @@ jobs:
             retry git fetch --no-tags --depth=1 origin +refs/tags/v0.4.5:refs/tags/v0.4.5
             retry git fetch --no-tags --depth=1 origin 3976c6ad7b7d8e34127fabd0655261ab4a31b341
           )
+      - name: Start the test Postgres
+        run: scripts/test-pg >> "$GITHUB_ENV"
+      - name: The Postgres tests have their database
+        run: |
+          if [ -z "${CTX_TEST_DATABASE_URL:-}" ] || [ ! -s "${CTX_TEST_DATABASE_CA_FILE:-}" ]; then
+            echo "::error::scripts/test-pg left CTX_TEST_DATABASE_URL or CTX_TEST_DATABASE_CA_FILE empty"
+            exit 1
+          fi
       - run: cargo test --locked
       - name: fetch report under jaq
         run: |
@@ -134,11 +142,12 @@ jobs:
       # session's privileges is security-relevant, so they are checked like the Rust is: the
       # entrypoint, the library it sources from runner/lib, the trial and its report; so are the
       # driver that runs the eligibility check on a copy of the data directory, the one that reads
-      # how long the fetch job's runs take, the script that reads and checks the Rust version, and
-      # the one that sets a release pull request's `test` status. The tests' shell fixtures that
-      # run the runner's library are checked too: the release baseline's capture, which sources
-      # its release.sh (-x), and the thread runner's setup, which a test prepends to its own sh.
+      # how long the fetch job's runs take, the script that reads and checks the Rust version,
+      # the one that starts the test Postgres, and the one that sets a release pull request's
+      # `test` status. The tests' shell fixtures that run the runner's library are checked too:
+      # the release baseline's capture, which sources its release.sh (-x), and the thread
+      # runner's setup, which a test prepends to its own sh.
       - run: |
-          shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/remote-smoke.sh scripts/sweep-runs scripts/release-pr-status
+          shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/remote-smoke.sh scripts/sweep-runs scripts/test-pg scripts/release-pr-status
           shellcheck -x tests/fixtures/release-baseline/capture.sh tests/fixtures/release-baseline/release.sh
           shellcheck -s sh tests/fixtures/thread-runner.sh

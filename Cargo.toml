@@ -21,6 +21,7 @@ base64 = "0.23.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
 encoding_rs = "0.8"
 errno = "0.3.14"
 fs2 = "0.4"
@@ -32,11 +33,14 @@ rusqlite = { version = "0.32", features = ["backup", "bundled"] }
 owo-colors = "4"
 regex = "1"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "form", "json", "query", "rustls"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = "2"
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "signal", "time", "sync", "macros"] }
+tokio-postgres = { version = "0.7.19", features = ["with-chrono-0_4", "with-serde_json-1"] }
+tokio-postgres-rustls = "0.14.0"
 toml = "0.8"
 unicode-general-category = "1"
 unicode-normalization = "0.1"
@@ -44,6 +48,7 @@ unicode-normalization = "0.1"
 [dev-dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 jsonwebtoken = { version = "11.1.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+pgvector = { version = "0.4.2", features = ["postgres"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "query", "rustls"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
 

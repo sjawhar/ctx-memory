@@ -364,6 +364,28 @@ Unknown commands use the same convention: `ctx report ...` runs `ctx-report` fro
 
 Two agent skills ship with the package: [skills/ctx-memory/SKILL.md](skills/ctx-memory/SKILL.md) is the reading and writing protocol, and [skills/ctx-memory-ingest/SKILL.md](skills/ctx-memory-ingest/SKILL.md) is the ingest cycle. The reasoning behind their rules is in [docs/method.md](docs/method.md).
 
+## The Postgres database
+
+ctx is moving its records from a git tree to a Postgres database of record, with the tree kept as a Markdown mirror. This release holds the database's schema and the commands that set it up; no other command reads or writes the database yet.
+
+- [`migrations/`](migrations) holds the schema as numbered migrations. `ctx db migrate` applies the ones a database lacks, each once and in its own transaction, and refuses a migration that was applied with other text: a change to the schema is a new migration.
+- Six group roles cannot sign in: `ctx_writer` (server), `ctx_fetcher` (fetch), `ctx_syncer` (mirror), `ctx_reader` (read-only), and `ctx_replayer` and `ctx_restorer` (load, replay or restore, alongside another role). The migration refuses to reuse a group role that has cluster privileges or belongs to another role.
+- The mirror changes only reviewed or entity records and their links and citations, and files of configuration or entity revisions that are not server records. It can also change the target of any link, but no other field of a server record's link. It has no access to the embedding cache. When it changes embedded text, it clears the old hash and model in the same write, and the server embeds the new text.
+- `ctx db migrate --grant <role>=<user>` grants a group role to a sign-in with no members of its own. `--revoke <role>=<user>` removes the membership and succeeds if none exists. The grants and revokes of one run apply together or not at all.
+
+Both read `CTX_DATABASE_URL`, a `postgres://` URL; `CTX_DATABASE_PASSWORD`, unset or `google-metadata`, which signs in with an access token from Google's metadata server, as Cloud SQL's IAM sign-in takes it, minted for each new connection; and `CTX_DATABASE_CA`, the PEM text of the certificate authority the server's certificate must chain to. With `CTX_DATABASE_CA` set every connection is TLS, and the certificate's name is not checked, as libpq's `verify-ca` does not check it; set but empty, it is refused, never read as no TLS. The URL's `sslmode=verify-ca` or `verify-full`, and `sslmode=require` without `CTX_DATABASE_CA`, are refused, since the certificate check comes from `CTX_DATABASE_CA`; a metadata token is sent only with `CTX_DATABASE_CA` set or to a database on the same machine, such as a local proxy; and a password's `@` must be written `%40`.
+
+The database's tests run against the test Postgres of [`tests/pg/Dockerfile`](tests/pg/Dockerfile): PostgreSQL 17 with pgvector and pg_textsearch, and TLS from a certificate authority of its own. [`scripts/test-pg`](scripts/test-pg) builds and starts it and prints the two variables the tests read, one `NAME=value` line each, which CI appends to `$GITHUB_ENV` and a shell exports:
+
+```bash
+(
+  settings=$(scripts/test-pg) || exit
+  while IFS= read -r setting; do export "$setting"; done <<< "$settings"
+  env -u CTX_SERVER cargo test --test db_migrate
+)
+```
+
+Without `CTX_TEST_DATABASE_URL` a Postgres test prints `skipped: CTX_TEST_DATABASE_URL is unset` and passes, but under `CI` it fails, and CI starts the test Postgres before the tests. The script names its container on standard error; `docker stop` it when done.
 ## Releases
 
 A release is the merge of the release pull request that [`.github/workflows/release-plz.yml`](.github/workflows/release-plz.yml) keeps open on `main`. On each push to `main`, [release-plz](https://release-plz.dev) ([`release-plz.toml`](release-plz.toml)) reads the commits since the last `v*` tag and opens or updates that pull request: it moves the version in `Cargo.toml` and `Cargo.lock`, by a patch for fixes and features and, while the version is `0.x`, by a minor version for a breaking change, and the workflow moves `package.json`'s to match. Commit messages and pull request titles therefore take the [Conventional Commits](https://www.conventionalcommits.org) form (`fix: …`, `feat: …`, `feat!: …`), which a squash merge carries onto `main`. The workflow's own token opens the pull request, which needs the repository setting "Allow GitHub Actions to create and approve pull requests". A pull request that token opens starts its own checks only once a person approves them ("Approve workflows to run"), and GitHub counts no check from a run started by hand toward a required check, so the workflow starts `ci.yml` on the pull request's head, waits for it, and sets its result on that commit as the commit status `test`, the check `main` requires ([`scripts/release-pr-status`](scripts/release-pr-status), which `tests/release_pr_status.rs` tests). A release pull request whose `test` failed or never ended cannot merge, and running ci.yml again by hand does not change that, since only the job that started a run sets `test` from it: run release-plz.yml's job `release-pr` again (`gh run rerun <run> --job <release-pr job>`), or push to `main`, which runs it, and it starts ci.yml again and sets `test` from that run.

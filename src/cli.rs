@@ -15,6 +15,7 @@ use crate::api::github;
 use crate::context::Context;
 use crate::context_source::Scope;
 use crate::cursor::{self, AdvanceOutcome, Cursors};
+use crate::db;
 use crate::delta::{self, Served};
 use crate::eligibility::check::{
     self as eligible_check, read_list, read_requests, Expectations, Outcome as CheckOutcome,
@@ -267,6 +268,11 @@ pub enum Command {
         #[command(subcommand)]
         command: LeaseCommand,
     },
+    /// Migrate or inspect the Postgres database `CTX_DATABASE_URL` names.
+    Db {
+        #[command(subcommand)]
+        command: DbCommand,
+    },
     /// Close the open commitments and questions whose items are settled, and mark the meetings
     /// whose date passed with no notes stored, by the tree's `[settle]` table: through the
     /// server, with no model call.
@@ -440,6 +446,27 @@ pub enum LeaseCommand {
         #[arg(last = true, required = true, value_name = "PROGRAM")]
         program: Vec<OsString>,
     },
+}
+
+/// The Postgres database: `CTX_DATABASE_URL` names it, `CTX_DATABASE_PASSWORD` set to
+/// `google-metadata` signs in with the metadata server's access token, and `CTX_DATABASE_CA`
+/// holds the PEM text of the certificate authority its certificate must chain to.
+#[derive(Subcommand)]
+pub enum DbCommand {
+    /// Apply the migrations this ctx holds that the database lacks, then grant and revoke
+    /// memberships of the group roles. A migration applied with other text is refused.
+    Migrate {
+        /// Make USER a member of ROLE, one of `ctx_writer`, `ctx_fetcher`, `ctx_syncer`,
+        /// `ctx_reader`, `ctx_replayer` and `ctx_restorer`.
+        #[arg(long = "grant", value_name = "ROLE=USER", value_parser = db::migrate::parse_membership)]
+        grants: Vec<(String, String)>,
+        /// Take ROLE from USER; a user that is no member is no error.
+        #[arg(long = "revoke", value_name = "ROLE=USER", value_parser = db::migrate::parse_membership)]
+        revokes: Vec<(String, String)>,
+    },
+    /// Print the schema version, the graph's revision, the record counts, the fence, and the
+    /// group roles each user holds.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -616,6 +643,12 @@ impl Command {
             Self::Lease {
                 command: LeaseCommand::Run { .. },
             } => "lease run".to_owned(),
+            Self::Db {
+                command: DbCommand::Migrate { .. },
+            } => "db migrate".to_owned(),
+            Self::Db {
+                command: DbCommand::Status,
+            } => "db status".to_owned(),
             Self::Extract(ExtractArgs {
                 command: Some(ExtractCommand::Release { .. }),
                 ..
@@ -737,6 +770,8 @@ impl Command {
             | Self::Slack { .. }
             // `lease run` takes a lease and runs a program on this machine.
             | Self::Lease { .. }
+            // The database is this machine's own connection, never a server's.
+            | Self::Db { .. }
             | Self::Extract(_)
             | Self::Serve(_)
             // Its check flags name files on the caller's machine, which a server must never
@@ -1022,6 +1057,12 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
         return lease::run(role, *held_status, program).map(Outcome::Code);
     }
 
+    // `db migrate` and `db status` reach the database `CTX_DATABASE_URL` names; they load no
+    // tree and reach no server.
+    if let Command::Db { command } = &cli.command {
+        return run_db(command, cli.json, sink);
+    }
+
     if let Command::Extract(arguments) = &cli.command {
         return crate::extract::run(arguments, sink);
     }
@@ -1260,6 +1301,9 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
             "slack commands are dispatched before the tree commands"
         )),
         Command::Lease { .. } => Err(anyhow!("lease run is dispatched before the tree commands")),
+        Command::Db { .. } => Err(anyhow!(
+            "db commands are dispatched before the tree commands"
+        )),
         Command::Extract(_) => Err(anyhow!("extract is dispatched before the tree commands")),
         Command::Serve(_) => Err(anyhow!("serve is dispatched before the tree commands")),
         Command::Protocol => Err(anyhow!("protocol is dispatched before the tree commands")),
@@ -1324,11 +1368,14 @@ where
                 report_error(sink, &cli.command.name(), FETCH_FAILED.to_owned());
             } else if cli.json {
                 report_error(sink, &cli.command.name(), message);
-            } else if matches!(cli.command, Command::Serve(_) | Command::Fetch(_)) {
-                // The server and the fetch job run on Cloud Run, where each line of standard
-                // error is its own log entry, and every other line they write there is one
-                // line: so is the error that stops them, though it carries git's words or a
-                // list of a tree's files.
+            } else if matches!(
+                cli.command,
+                Command::Serve(_) | Command::Fetch(_) | Command::Db { .. }
+            ) {
+                // The server, the fetch job and the migration job run on Cloud Run, where each
+                // line of standard error is its own log entry, and every other line they write
+                // there is one line: so is the error that stops them, though it carries git's
+                // words, a list of a tree's files or Postgres's detail lines.
                 let _ = writeln!(sink.err, "{}", redact::flattened(&message));
             } else {
                 // An error can carry a server's or a source's own words.
@@ -1614,6 +1661,31 @@ fn give_back(lease: Option<Lease>, err: &mut dyn Write) {
             );
         }
     }
+}
+
+/// `ctx db migrate` and `ctx db status`, against the database `CTX_DATABASE_URL` names.
+fn run_db(command: &DbCommand, json: bool, sink: &mut Sink<'_>) -> Result<Outcome> {
+    match command {
+        DbCommand::Migrate { grants, revokes } => {
+            let schema = db::migrate::migrate(&db::Db::from_env()?, grants, revokes)?;
+            output::emit(
+                sink,
+                json,
+                "db migrate",
+                &db::migrate::Migrated {
+                    schema,
+                    granted: grants,
+                    revoked: revokes,
+                },
+                db::migrate::print_migrated,
+            )?;
+        }
+        DbCommand::Status => {
+            let status = db::status(&db::Db::from_env()?)?;
+            output::emit(sink, json, "db status", &status, db::print_status)?;
+        }
+    }
+    Ok(Outcome::Pass)
 }
 
 fn run_cursor(run: &mut Run<'_, '_>, command: &CursorCommand) -> Result<Outcome> {
