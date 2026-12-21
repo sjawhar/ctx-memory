@@ -548,6 +548,11 @@ mod tests {
         Ok(())
     }
 
+    /// A lease last renewed 88 s ago leaves the program its 30 s grace and two polling intervals
+    /// inside the 120 s takeover, so supervision stops it at once. The lease's clock stands still,
+    /// so the renewal age is 88 s however long a loaded machine takes to start the supervisor,
+    /// and a supervisor that would wait for a later age never stops it: the 60 s wait only keeps
+    /// such a test from hanging.
     #[test]
     fn the_local_stop_deadline_fits_the_grace_inside_takeover() -> Result<()> {
         use std::os::unix::process::CommandExt as _;
@@ -556,15 +561,16 @@ mod tests {
 
         use crate::lease::{Clock, Held, Lease, State};
 
+        let now = chrono::Utc::now();
         let held = Arc::new(Held::new(
             "test-leases",
             "ingest",
             "holder",
-            Clock::system(),
+            Clock::from_fn(move || now),
         )?);
         held.set(State {
             generation: 1,
-            renewed_at: chrono::Utc::now() - chrono::Duration::seconds(88),
+            renewed_at: now - chrono::Duration::seconds(88),
             lost: None,
             released: false,
         })?;
@@ -585,7 +591,7 @@ mod tests {
             send.send(matches!(ended, super::Ended::Lost(_)))?;
             Ok(())
         });
-        let ended = receive.recv_timeout(Duration::from_secs(2));
+        let ended = receive.recv_timeout(Duration::from_secs(60));
         if ended.is_err() {
             super::kill_group(pid);
         }

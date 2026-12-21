@@ -520,8 +520,10 @@ fn release_respects_windows_mode() -> Result<()> {
 /// The lease supervisor stops in-flight extract processes before it returns the lease. The
 /// stand-in extract's child waits for a release file that the test writes only once the lease run
 /// has exited, so it cannot end on its own first, however late a loaded machine lets the test see
-/// it start; a child still alive then writes the completion marker and ends. An unsupervised
-/// shell is the control (`CTX_TEST_NO_LEASE_CONTROL`): its child outlives it and writes the marker.
+/// it start; a child still alive then writes the completion marker and ends. It also ends, with
+/// no marker, once the test's root is gone, so a test that fails first leaves no child behind. An
+/// unsupervised shell is the control (`CTX_TEST_NO_LEASE_CONTROL`): its child outlives it and
+/// writes the marker.
 #[test]
 fn termination_stops_an_in_flight_extract_before_the_lease_returns() -> Result<()> {
     use std::os::unix::process::CommandExt as _;
@@ -532,7 +534,7 @@ fn termination_stops_an_in_flight_extract_before_the_lease_returns() -> Result<(
         r#"{}
 job_ctx() {{
     if [ "${{1-}}" = extract ]; then
-        sh -c 'until [ -e "$TEST_ROOT/release" ]; do sleep 0.1; done; printf done > "$TEST_ROOT/completed"' &
+        sh -c 'while [ -d "$TEST_ROOT" ] && [ ! -e "$TEST_ROOT/release" ]; do sleep 0.1; done; [ ! -e "$TEST_ROOT/release" ] || printf done > "$TEST_ROOT/completed"' &
         printf '%s\n' "$!" > "$TEST_ROOT/child"
         printf started > "$TEST_ROOT/started"
         wait "$!"
@@ -570,15 +572,20 @@ run_threads
         let stderr = crate::progress::stop(child, &h.root);
         anyhow::bail!("{stall:#}: {stderr}");
     }
+    // Control: `ps` sees the child while it runs, so a child it no longer lists below has ended.
+    let pid = std::fs::read_to_string(h.root.join("child"))?
+        .trim()
+        .to_owned();
+    if !process_runs(&pid)? {
+        let stderr = crate::progress::stop(child, &h.root);
+        anyhow::bail!("control: ps does not see the stand-in extract's child {pid}: {stderr}");
+    }
     let signal = Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
         .status()?;
     assert!(signal.success());
     let status = crate::progress::wait_for_child(child, &h.root)?.status;
     assert!(!status.success(), "{status}");
-    let pid = std::fs::read_to_string(h.root.join("child"))?
-        .trim()
-        .to_owned();
     std::fs::write(h.root.join("release"), "")?;
     let mut progress = crate::progress::Progress::new(&h.root);
     while process_runs(&pid)? {
@@ -595,11 +602,18 @@ run_threads
     Ok(())
 }
 
-/// Whether process `pid` still runs: `ps` lists it, and not as a zombie.
+/// Whether process `pid` still runs: `ps` lists it, and not as a zombie. A `ps` that fails with
+/// an error of its own fails the test rather than read as an ended process; procps exits 1 with
+/// nothing on standard error for a process that is gone.
 fn process_runs(pid: &str) -> Result<bool> {
     let out = Command::new("ps")
         .args(["-o", "stat=", "-p", pid])
         .output()?;
+    ensure!(
+        out.status.success() || out.stderr.is_empty(),
+        "ps -o stat= -p {pid} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
     let stat = String::from_utf8_lossy(&out.stdout);
     let stat = stat.trim();
     Ok(!stat.is_empty() && !stat.starts_with('Z'))

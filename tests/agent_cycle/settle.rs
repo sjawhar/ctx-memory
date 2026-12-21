@@ -33,9 +33,9 @@ const PASSES: StandIn = StandIn {
 /// Runs the runner's `settle_records` under `set -eu`, as the settle pass does, with a stand-in
 /// `ctx` that logs its arguments to `root/calls`, a stand-in clock that `date -u +%s` reads from
 /// `root/clock` (every other `date` is the real one), and a budget of `budget` seconds. Prints
-/// `settled` when it answers 0 and `not settled` otherwise. The stand-in writes the real time it
-/// started, in seconds since the epoch, to `root/pass-started`, and touches `root/woke` once its
-/// sleep is over, which a stand-in stopped in its sleep never does.
+/// `settled` when it answers 0 and `not settled` otherwise. The stand-in touches `root/woke`
+/// once its sleep is over, which a stand-in stopped in its sleep never does, and a stand-in
+/// `timeout` logs its arguments to `root/timeouts` before it runs the real one.
 fn settle_records(root: &Path, stand_in: StandIn, budget: u32) -> Result<Output> {
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin)?;
@@ -49,6 +49,20 @@ fn settle_records(root: &Path, stand_in: StandIn, budget: u32) -> Result<Output>
             .args(["-c", "command -v date"])
             .output()?
             .stdout,
+    )?;
+    let real_timeout = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v timeout"])
+            .output()?
+            .stdout,
+    )?;
+    write_executable(
+        &bin.join("timeout"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec {} \"$@\"\n",
+            root.join("timeouts").display(),
+            real_timeout.trim()
+        ),
     )?;
     write_executable(
         &bin.join("date"),
@@ -70,11 +84,10 @@ fn settle_records(root: &Path, stand_in: StandIn, budget: u32) -> Result<Output>
     write_executable(
         &bin.join("ctx"),
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ndate +%s > '{started}'\n{cross}sleep {} >/dev/null 2>&1\n: > '{woke}'\necho \"settle: the stand-in ran $*\"\nexit {}\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{cross}sleep {} >/dev/null 2>&1\n: > '{woke}'\necho \"settle: the stand-in ran $*\"\nexit {}\n",
             root.join("calls").display(),
             stand_in.sleep,
             stand_in.status,
-            started = root.join("pass-started").display(),
             woke = root.join("woke").display(),
         ),
     )?;
@@ -106,7 +119,12 @@ fn settle_records(root: &Path, stand_in: StandIn, budget: u32) -> Result<Output>
 
 /// The argument lists the stand-in `ctx` was run with, one a run.
 fn calls(root: &Path) -> Result<Vec<String>> {
-    match std::fs::read_to_string(root.join("calls")) {
+    logged(root, "calls")
+}
+
+/// The lines of the log `name` under `root`, none when there is no such file.
+fn logged(root: &Path, name: &str) -> Result<Vec<String>> {
+    match std::fs::read_to_string(root.join(name)) {
         Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(error.into()),
@@ -320,8 +338,8 @@ fn a_failed_settle_fails_the_run_and_writes_no_stamp() -> Result<()> {
 
 /// A pass still running when the run's time budget ends is stopped: it says so, writes no stamp
 /// and fails the run, and every record it wrote before stays written. The stand-in sleeps 30 s
-/// against a budget of 2 s. It must not wake, and the run must end within 20 s of the pass's own
-/// start, so the time a loaded machine takes to start the run's shell counts for nothing.
+/// against a budget of 2 s. The pass runs under `timeout --foreground 2`, and it must not wake,
+/// so no clock reading decides the test, however slowly a loaded machine runs it.
 #[test]
 fn a_settle_past_its_budget_is_stopped() -> Result<()> {
     let root = scratch("settle-budget")?;
@@ -334,7 +352,6 @@ fn a_settle_past_its_budget_is_stopped() -> Result<()> {
             },
             2,
         )?;
-        let ended = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
         let stderr = String::from_utf8_lossy(&run.stderr);
         ensure!(stdout(&run).ends_with("not settled\n"), "{}", shown(&run));
         ensure!(
@@ -349,13 +366,10 @@ fn a_settle_past_its_budget_is_stopped() -> Result<()> {
             !root.join("woke").exists(),
             "the budget did not stop the pass: the stand-in slept its 30 s through"
         );
-        let started: u64 = std::fs::read_to_string(root.join("pass-started"))?
-            .trim()
-            .parse()?;
-        let took = ended.as_secs().saturating_sub(started);
         ensure!(
-            took < 20,
-            "the budget stopped the pass {took} s after it started"
+            logged(&root, "timeouts")? == ["--foreground 2 ctx settle --hourly"],
+            "the pass did not run under a 2 s timeout: {:?}",
+            logged(&root, "timeouts")?
         );
         ensure!(
             !root.join("data/settle/hourly").exists(),
