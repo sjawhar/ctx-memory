@@ -674,7 +674,9 @@ fn session_identity_reloads_the_projected_token_on_retry() -> Result<()> {
             "session-token-retry",
             Some(tls_fixture::config()?.into()),
             move |request, _| {
-                let mut requests = captured.lock().expect("request lock");
+                let mut requests = captured
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("the request log is poisoned"))?;
                 requests.push(request.clone());
                 if requests.len() == 1 {
                     let next = projected.with_extension("new");
@@ -696,7 +698,9 @@ fn session_identity_reloads_the_projected_token_on_retry() -> Result<()> {
             ("CTX_TEST_REQUEST_TIMEOUT_MS", "2000"),
             ("CTX_TEST_RETRY_BUDGET_MS", "6000"),
         ])?;
-        let requests = requests.lock().expect("request lock");
+        let requests = requests
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the request log is poisoned"))?;
         let bearers: Vec<_> = requests
             .iter()
             .map(|request| request.headers.get("authorization").map(String::as_str))
@@ -707,7 +711,10 @@ fn session_identity_reloads_the_projected_token_on_retry() -> Result<()> {
                 bearers,
                 [Some("Bearer session-one"), Some("Bearer session-two")]
             );
-            assert_eq!(requests[0].body, requests[1].body);
+            let [first, second] = requests.as_slice() else {
+                bail!("expected two requests, got {}", requests.len());
+            };
+            assert_eq!(first.body, second.body);
         } else {
             assert_ne!(result.exit_code, 0);
             assert_eq!(bearers, [Some("Bearer session-one")]);
