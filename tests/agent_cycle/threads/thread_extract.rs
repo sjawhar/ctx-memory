@@ -517,8 +517,11 @@ fn release_respects_windows_mode() -> Result<()> {
     Ok(())
 }
 
-/// The lease supervisor stops in-flight extract processes before it returns the lease. An
-/// unsupervised shell is the control: its child writes the completion marker after it is killed.
+/// The lease supervisor stops in-flight extract processes before it returns the lease. The
+/// stand-in extract's child waits for a release file that the test writes only once the lease run
+/// has exited, so it cannot end on its own first, however late a loaded machine lets the test see
+/// it start; a child still alive then writes the completion marker and ends. An unsupervised
+/// shell is the control (`CTX_TEST_NO_LEASE_CONTROL`): its child outlives it and writes the marker.
 #[test]
 fn termination_stops_an_in_flight_extract_before_the_lease_returns() -> Result<()> {
     use std::os::unix::process::CommandExt as _;
@@ -529,7 +532,8 @@ fn termination_stops_an_in_flight_extract_before_the_lease_returns() -> Result<(
         r#"{}
 job_ctx() {{
     if [ "${{1-}}" = extract ]; then
-        sh -c 'sleep 2; printf done > "$TEST_ROOT/completed"' &
+        sh -c 'until [ -e "$TEST_ROOT/release" ]; do sleep 0.1; done; printf done > "$TEST_ROOT/completed"' &
+        printf '%s\n' "$!" > "$TEST_ROOT/child"
         printf started > "$TEST_ROOT/started"
         wait "$!"
     else
@@ -572,13 +576,33 @@ run_threads
     assert!(signal.success());
     let status = crate::progress::wait_for_child(child, &h.root)?.status;
     assert!(!status.success(), "{status}");
-    std::thread::sleep(Duration::from_millis(2400));
+    let pid = std::fs::read_to_string(h.root.join("child"))?
+        .trim()
+        .to_owned();
+    std::fs::write(h.root.join("release"), "")?;
+    let mut progress = crate::progress::Progress::new(&h.root);
+    while process_runs(&pid)? {
+        progress
+            .check(0)
+            .map_err(|stall| stall.context("waiting for the stand-in extract's child to end"))?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert!(
         !h.root.join("completed").exists(),
         "an extract child survived lease shutdown"
     );
     assert_eq!(h.lines("moves"), Vec::<String>::new());
     Ok(())
+}
+
+/// Whether process `pid` still runs: `ps` lists it, and not as a zombie.
+fn process_runs(pid: &str) -> Result<bool> {
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()?;
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    Ok(!stat.is_empty() && !stat.starts_with('Z'))
 }
 
 /// An unreadable oldest thread gets a worker before newer work even if its key sorts last.
