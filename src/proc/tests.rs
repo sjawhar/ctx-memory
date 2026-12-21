@@ -317,12 +317,18 @@ fn a_child_that_exits_leaving_its_pipes_held_is_stopped_with_its_group() -> Resu
 
 /// Whether process `pid` still runs: `/proc/<pid>/stat` exists and its state is not a zombie
 /// (`Z`) or dead (`X`). A process that was killed stays listed, as a zombie, until whoever adopted
-/// it reaps it, and `kill(pid, 0)` still finds it then. `/proc` is read directly, not through `ps`,
-/// which reads every process on the machine and took minutes under a CPU quota.
+/// it reaps it, and `kill(pid, 0)` still finds it then. A process reaped between the open and the
+/// read fails the read with `ESRCH`, not `ENOENT`, and is gone as well. `/proc` is read directly,
+/// not through `ps`, which reads every process on the machine and took minutes under a CPU quota.
 fn process_runs(pid: impl std::fmt::Display) -> Result<bool> {
     let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            return Ok(false)
+        }
         Err(error) => return Err(anyhow!("reading /proc/{pid}/stat: {error}")),
     };
     let state = stat

@@ -646,7 +646,8 @@ fn timeout_error(program: &str, timeout: Duration, stderr: String) -> anyhow::Er
 /// Run `program args…` with `stdin` and a wall-clock limit.
 ///
 /// An empty `stdin` closes the child's standard input. A missing binary errors as
-/// `<program>: not found`. A run whose program still runs once `timeout` has passed stops its
+/// `<program>: not found`. A run whose program still runs once `timeout` has passed, or whose
+/// pipes have not reached their end by then because another process still holds them, stops its
 /// process group, as [`run_command`] says, and errors as `<program>: timed out after <N>s`. A
 /// program that ended by itself, and whose pipes reached their end, is answered with its output
 /// and exit code, also when the run first sees that after the deadline.
@@ -654,7 +655,8 @@ fn timeout_error(program: &str, timeout: Duration, stderr: String) -> anyhow::Er
 /// # Errors
 ///
 /// Returns an error when the program cannot start, stdin cannot be written, a pipe cannot be
-/// read, or the process group still runs once the deadline has passed.
+/// read, or, once the deadline has passed, the program still runs or its pipes have not reached
+/// their end.
 pub fn run_with_stdin(
     program: &str,
     args: &[&str],
@@ -670,16 +672,19 @@ pub fn run_with_stdin(
 ///
 /// The caller sets the program, arguments, environment and directory; this sets the three
 /// standard streams and puts the child in a process group of its own, so a run whose program
-/// still runs once `timeout` has passed stops every process it started. It asks the group to
-/// stop (SIGTERM) and kills it a second later (`STOP_GRACE`), so a run ends at most a second past
-/// its limit, and a git that was asked to stop has removed its lock files. A program that ended
-/// by itself, and whose pipes reached their end, is answered with its output and exit code, also
-/// when the run first sees that after the deadline. `program` names it in errors.
+/// still runs once `timeout` has passed, or whose pipes have not reached their end by then,
+/// stops every process it started. Once the run sees that the deadline has passed, it asks the
+/// group to stop (SIGTERM) and kills it a second later (`STOP_GRACE`), so a git that was asked to
+/// stop has removed its lock files; the grace counts from when the run looks, which a loaded
+/// machine can make later than the deadline. A program that ended by itself, and whose pipes
+/// reached their end, is answered with its output and exit code, also when the run first sees
+/// that after the deadline. `program` names it in errors.
 ///
 /// # Errors
 ///
 /// Returns an error when the program cannot start, stdin cannot be written, a pipe cannot be
-/// read, or the process group still runs once the deadline has passed.
+/// read, or, once the deadline has passed, the program still runs or its pipes have not reached
+/// their end.
 pub fn run_command(
     command: Command,
     program: &str,
@@ -700,8 +705,8 @@ pub fn run_command(
 /// # Errors
 ///
 /// Returns an error when the program cannot start, stdin cannot be written, a pipe cannot be
-/// read, standard output holds more than its limit, or the process group still runs once the
-/// deadline has passed.
+/// read, standard output holds more than its limit, or, once the deadline has passed, the program
+/// still runs or its pipes have not reached their end.
 pub fn run_command_limited(
     mut command: Command,
     program: &str,
