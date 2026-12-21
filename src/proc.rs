@@ -170,7 +170,9 @@ fn deadline_error() -> std::io::Error {
 
 /// The instant a run that began at `start` with `timeout` must finish by. `None` when `timeout`
 /// is so large the sum overflows. This is the one place a run's deadline is computed, so a test
-/// can hold it to `start + timeout` exactly, without waiting.
+/// can hold it to `start + timeout` exactly, without waiting. A run that looks late answers a
+/// child that has already ended from its output; the deadline stops waiting, it does not judge
+/// when the child ended ([`answered`]).
 fn run_deadline(start: Instant, timeout: Duration) -> Option<Instant> {
     start.checked_add(timeout)
 }
@@ -229,55 +231,178 @@ enum Past {
 /// a writer that goes on writing gets `EPIPE` rather than filling this process's memory. What it
 /// read comes back beside how the read ended, also when it failed, so a run stopped at its
 /// deadline still shows what the program wrote before then.
+///
+/// When this thread looks only after the deadline, as on a loaded machine, a pipe whose every
+/// writer has closed ([`writers_closed`]) is read to its end, which takes no waiting: the program
+/// finished writing before the read ended, so the read ends as at the end. Otherwise a
+/// [`Past::KeepEnd`] reader first reads the bytes the pipe holds at that moment
+/// ([`read_what_is_held`]), so a line written before the deadline is kept, and the read ends on
+/// the deadline; a [`Past::Fail`] reader does not, since a stopped run's standard output is never
+/// read.
 fn read_pipe_until<R>(mut pipe: R, deadline: Instant, limit: usize, past: Past) -> PipeRead
 where
     R: Read + AsRawFd,
 {
     let descriptor = pipe.as_raw_fd();
-    let mut buffer = Vec::new();
-    let mut cut_in_a_line = false;
-    let mut chunk = [0_u8; 8_192];
+    let mut kept = Kept::new(limit, past);
+    let mut chunk = [0_u8; CHUNK];
     let read = loop {
-        if let Err(error) = poll_until_ready(descriptor, libc::POLLIN | libc::POLLHUP, deadline) {
-            break Err(error);
-        }
-        if Instant::now() >= deadline {
+        let ready = poll_until_ready(descriptor, libc::POLLIN | libc::POLLHUP, deadline);
+        let expired = match &ready {
+            Ok(()) => Instant::now() >= deadline,
+            Err(error) => error.kind() == std::io::ErrorKind::TimedOut,
+        };
+        if expired {
+            if writers_closed(descriptor) {
+                break read_to_end(&mut pipe, &mut chunk, &mut kept);
+            }
+            if matches!(past, Past::KeepEnd) {
+                // The read ends on the deadline whatever this meets: a drain that fails part way
+                // changes only how much of what the pipe held is kept.
+                let _ = read_what_is_held(&mut pipe, &mut chunk, &mut kept);
+            }
             break Err(deadline_error());
         }
-        let bytes_read = match pipe.read(&mut chunk) {
-            Ok(0) => break Ok(()),
-            Ok(count) => count,
-            Err(error) => break Err(error),
-        };
-        let Some(bytes) = chunk.get(..bytes_read) else {
-            break Err(std::io::Error::other(
-                "pipe returned more bytes than the read buffer can hold",
-            ));
-        };
-        let past_limit = buffer.len().saturating_add(bytes.len()) > limit;
-        if past_limit && matches!(past, Past::Fail) {
-            break Err(std::io::Error::other(format!(
-                "output exceeds {limit} bytes"
-            )));
+        if let Err(error) = ready {
+            break Err(error);
         }
-        buffer.extend_from_slice(bytes);
-        if past_limit {
-            let excess = buffer.len().saturating_sub(limit);
-            cut_in_a_line = excess
-                .checked_sub(1)
-                .and_then(|last| buffer.get(last))
-                .is_some_and(|&byte| byte != b'\n');
-            buffer.drain(..excess);
+        match read_into(&mut pipe, &mut chunk, usize::MAX, &mut kept) {
+            Ok(0) => break Ok(()),
+            Ok(_) => {}
+            Err(error) => break Err(error),
         }
     };
-    if cut_in_a_line {
-        let first_line_end = buffer
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(buffer.len(), |newline| newline.saturating_add(1));
-        buffer.drain(..first_line_end);
+    (kept.finish(), read)
+}
+
+/// Whether every writer of the pipe behind `descriptor` has closed it: a poll that does not wait
+/// reports `POLLHUP`. Such a pipe holds no more than its capacity and gets nothing more, so it
+/// reads to its end without waiting.
+fn writers_closed(descriptor: std::os::fd::RawFd) -> bool {
+    let mut poll_fd = libc::pollfd {
+        fd: descriptor,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // `poll_fd` points to a valid descriptor owned by its caller for this system call.
+    let polled = unsafe { libc::poll(&raw mut poll_fd, 1, 0) };
+    polled > 0 && poll_fd.revents & libc::POLLHUP != 0
+}
+
+/// Reads `pipe` into `kept` until its end.
+fn read_to_end<R: Read>(
+    pipe: &mut R,
+    chunk: &mut [u8; CHUNK],
+    kept: &mut Kept,
+) -> std::io::Result<()> {
+    while read_into(pipe, chunk, usize::MAX, kept)? > 0 {}
+    Ok(())
+}
+
+/// The most one read of a pipe takes, and the size of the buffer each reader reads into.
+const CHUNK: usize = 8_192;
+
+/// Reads once from `pipe` into `chunk`, at most `most` bytes, and hands them to `kept`. Answers
+/// how many bytes it read: 0 at the pipe's end. `chunk` is the reader's own buffer, made once.
+fn read_into<R: Read>(
+    pipe: &mut R,
+    chunk: &mut [u8; CHUNK],
+    most: usize,
+    kept: &mut Kept,
+) -> std::io::Result<usize> {
+    let room_len = most.min(chunk.len());
+    let room = chunk
+        .get_mut(..room_len)
+        .ok_or_else(|| std::io::Error::other("the read buffer is smaller than asked"))?;
+    let count = pipe.read(room)?;
+    let bytes = room.get(..count).ok_or_else(|| {
+        std::io::Error::other("pipe returned more bytes than the read buffer can hold")
+    })?;
+    kept.take(bytes)?;
+    Ok(count)
+}
+
+/// What a pipe reader holds of what it read: all of it, or for [`Past::KeepEnd`] past `limit`,
+/// the last `limit` bytes.
+struct Kept {
+    buffer: Vec<u8>,
+    cut_in_a_line: bool,
+    limit: usize,
+    past: Past,
+}
+
+impl Kept {
+    fn new(limit: usize, past: Past) -> Self {
+        Self {
+            buffer: Vec::new(),
+            cut_in_a_line: false,
+            limit,
+            past,
+        }
     }
-    (buffer, read)
+
+    /// Keeps `bytes`, or fails for [`Past::Fail`] once they take it past its limit.
+    fn take(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let past_limit = self.buffer.len().saturating_add(bytes.len()) > self.limit;
+        if past_limit && matches!(self.past, Past::Fail) {
+            return Err(std::io::Error::other(format!(
+                "output exceeds {} bytes",
+                self.limit
+            )));
+        }
+        self.buffer.extend_from_slice(bytes);
+        if past_limit {
+            let excess = self.buffer.len().saturating_sub(self.limit);
+            self.cut_in_a_line = excess
+                .checked_sub(1)
+                .and_then(|last| self.buffer.get(last))
+                .is_some_and(|&byte| byte != b'\n');
+            self.buffer.drain(..excess);
+        }
+        Ok(())
+    }
+
+    /// What it kept, less the part of the line a cut fell in.
+    fn finish(mut self) -> Vec<u8> {
+        if self.cut_in_a_line {
+            let first_line_end = self
+                .buffer
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(self.buffer.len(), |newline| newline.saturating_add(1));
+            self.buffer.drain(..first_line_end);
+        }
+        self.buffer
+    }
+}
+
+/// Reads the bytes `pipe` holds at this moment (`FIONREAD`), without waiting for more. Called
+/// past a deadline, those are the bytes written before this thread looked, which include every
+/// byte written before the deadline but can include later ones, as late as the thread looks: on
+/// a stopped run, what the program wrote once asked to stop. It reads only that many, so a
+/// writer that goes on writing cannot extend it.
+fn read_what_is_held<R>(
+    pipe: &mut R,
+    chunk: &mut [u8; CHUNK],
+    kept: &mut Kept,
+) -> std::io::Result<()>
+where
+    R: Read + AsRawFd,
+{
+    let mut held: libc::c_int = 0;
+    // `held` is a valid int for `FIONREAD` to fill, and the descriptor is the open pipe.
+    if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &raw mut held) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut left = usize::try_from(held).unwrap_or(0);
+    while left > 0 {
+        let count = read_into(pipe, chunk, left, kept)?;
+        if count == 0 {
+            break;
+        }
+        left = left.saturating_sub(count);
+    }
+    Ok(())
 }
 
 /// What a pipe reader read, and how its read ended.
@@ -332,21 +457,77 @@ where
     Ok(())
 }
 
-fn join_reader(program: &str, stream: &str, reader: JoinHandle<PipeRead>) -> Result<Vec<u8>> {
-    let (bytes, read) = reader
+/// The read a reader thread ended with.
+fn joined(program: &str, stream: &str, reader: JoinHandle<PipeRead>) -> Result<PipeRead> {
+    reader
         .join()
-        .map_err(|_| anyhow!("{program}: {stream} reader failed"))?;
-    checked_reader_output(program, stream, read.map(|()| bytes))
+        .map_err(|_| anyhow!("{program}: {stream} reader failed"))
 }
 
-fn join_readers(
+/// What a run whose child has ended answers once both readers have finished: its output, or
+/// [`TimedOut`] with the standard error read so far when either reader stopped at the deadline.
+/// A reader stops at the deadline only once it has passed with a writer still holding its pipe
+/// open, so such a run went past it however the child then ended: a process the child left
+/// behind still held the pipe, or a shell left writing to a pipe its stopped reader dropped died
+/// of `SIGPIPE`, and the run saw that exit before it looked at the deadline itself.
+///
+/// A run that looks late answers a child that has already ended from its output; the deadline
+/// stops waiting, it does not judge when the child ended. Neither a pipe's close nor a child's
+/// exit carries a time, so a run that looks late cannot tell a child that ended before the
+/// deadline from one that ended after it, before the look. Answering the output that is already
+/// there costs no wait, and a [`TimedOut`] would make a caller retry or fail work that finished.
+fn answered(
     program: &str,
-    stdout_reader: JoinHandle<PipeRead>,
-    stderr_reader: JoinHandle<PipeRead>,
-) -> Result<(Vec<u8>, Vec<u8>)> {
-    let stdout = join_reader(program, "stdout", stdout_reader)?;
-    let stderr = join_reader(program, "stderr", stderr_reader)?;
-    Ok((stdout, stderr))
+    timeout: Duration,
+    code: Option<i32>,
+    stdout: PipeRead,
+    stderr: PipeRead,
+) -> Result<Output> {
+    let at_deadline = |read: &std::io::Result<()>| {
+        read.as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+    };
+    let ((stdout, stdout_read), (stderr, stderr_read)) = (stdout, stderr);
+    if at_deadline(&stdout_read) || at_deadline(&stderr_read) {
+        return Err(timeout_error(
+            program,
+            timeout,
+            String::from_utf8_lossy(&stderr).into_owned(),
+        ));
+    }
+    let stdout = checked_reader_output(program, "stdout", stdout_read.map(|()| stdout))?;
+    let stderr = checked_reader_output(program, "stderr", stderr_read.map(|()| stderr))?;
+    Ok(Output {
+        code,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+/// What a run does after one look at its child and its readers.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// Answer from the readers ([`answered`]).
+    Answer,
+    /// Stop the process group, past the deadline.
+    Stop,
+    /// Look again shortly.
+    Wait,
+}
+
+/// What a run does when its child has `exited` or not, its readers have both finished (`read`)
+/// or not, and its deadline has passed (`past`) or not. A run whose child has ended waits for
+/// its readers also past the deadline: each ends on its own once the deadline has passed, since
+/// its poll waits no longer than that and what it reads after it takes no waiting, so a child that
+/// has ended is not stopped as a timeout only because a reader thread ran late.
+fn next(exited: bool, read: bool, past: bool) -> Next {
+    if exited && read {
+        Next::Answer
+    } else if past && !exited {
+        Next::Stop
+    } else {
+        Next::Wait
+    }
 }
 
 /// How long a run past its limit has, once asked to stop (SIGTERM), before it is killed. git
@@ -465,13 +646,17 @@ fn timeout_error(program: &str, timeout: Duration, stderr: String) -> anyhow::Er
 /// Run `program args…` with `stdin` and a wall-clock limit.
 ///
 /// An empty `stdin` closes the child's standard input. A missing binary errors as
-/// `<program>: not found`; a run past `timeout` stops its process group, as [`run_command`]
-/// says, and errors as `<program>: timed out after <N>s`.
+/// `<program>: not found`. A run whose program still runs once `timeout` has passed, or whose
+/// pipes have not reached their end by then because another process still holds them, stops its
+/// process group, as [`run_command`] says, and errors as `<program>: timed out after <N>s`. A
+/// program that ended by itself, and whose pipes reached their end, is answered with its output
+/// and exit code, also when the run first sees that after the deadline.
 ///
 /// # Errors
 ///
 /// Returns an error when the program cannot start, stdin cannot be written, a pipe cannot be
-/// read, or the process group exceeds the deadline.
+/// read, or, once the deadline has passed, the program still runs or its pipes have not reached
+/// their end.
 pub fn run_with_stdin(
     program: &str,
     args: &[&str],
@@ -486,15 +671,20 @@ pub fn run_with_stdin(
 /// Run a prepared command with `stdin` and a wall-clock limit, as [`run_with_stdin`] does.
 ///
 /// The caller sets the program, arguments, environment and directory; this sets the three
-/// standard streams and puts the child in a process group of its own, so a run past
-/// `timeout` stops every process it started. It asks the group to stop (SIGTERM) and kills it
-/// a second later (`STOP_GRACE`), so a run ends at most a second past its limit, and a git
-/// that was asked to stop has removed its lock files. `program` names it in errors.
+/// standard streams and puts the child in a process group of its own, so a run whose program
+/// still runs once `timeout` has passed, or whose pipes have not reached their end by then,
+/// stops every process it started. Once the run sees that the deadline has passed, it asks the
+/// group to stop (SIGTERM) and kills it a second later (`STOP_GRACE`), so a git that was asked to
+/// stop has removed its lock files; the grace counts from when the run looks, which a loaded
+/// machine can make later than the deadline. A program that ended by itself, and whose pipes
+/// reached their end, is answered with its output and exit code, also when the run first sees
+/// that after the deadline. `program` names it in errors.
 ///
 /// # Errors
 ///
 /// Returns an error when the program cannot start, stdin cannot be written, a pipe cannot be
-/// read, or the process group exceeds the deadline.
+/// read, or, once the deadline has passed, the program still runs or its pipes have not reached
+/// their end.
 pub fn run_command(
     command: Command,
     program: &str,
@@ -515,7 +705,8 @@ pub fn run_command(
 /// # Errors
 ///
 /// Returns an error when the program cannot start, stdin cannot be written, a pipe cannot be
-/// read, standard output holds more than its limit, or the process group exceeds the deadline.
+/// read, standard output holds more than its limit, or, once the deadline has passed, the program
+/// still runs or its pipes have not reached their end.
 pub fn run_command_limited(
     mut command: Command,
     program: &str,
@@ -577,31 +768,38 @@ pub fn run_command_limited(
     let mut status = None;
 
     loop {
+        // The clock is read before the look at the child, so a run is stopped only when the
+        // child still ran after the deadline had passed: read after it, a child that ended
+        // between the two reads would be stopped as a timeout.
+        let past = Instant::now() >= deadline;
         if status.is_none() {
             status = child
                 .try_wait()
                 .map_err(|error| anyhow!("{program}: waiting: {error}"))?;
         }
-        if let Some(exit_status) = status.as_ref() {
-            if stdout_reader.is_finished() && stderr_reader.is_finished() {
-                let (stdout, stderr) = join_readers(program, stdout_reader, stderr_reader)?;
-                return Ok(Output {
-                    code: exit_status.code(),
-                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
-                });
+        let read = stdout_reader.is_finished() && stderr_reader.is_finished();
+        match next(status.is_some(), read, past) {
+            Next::Answer => {
+                let stdout = joined(program, "stdout", stdout_reader)?;
+                let stderr = joined(program, "stderr", stderr_reader)?;
+                let code = status.and_then(|exit_status| exit_status.code());
+                let answer = answered(program, timeout, code, stdout, stderr);
+                if answer.as_ref().is_err_and(anyhow::Error::is::<TimedOut>) {
+                    // Past the deadline: stop what is left of the process group, as below.
+                    stop_process_group(&mut child, &mut status, program, timeout)?;
+                }
+                return answer;
             }
+            Next::Stop => break,
+            Next::Wait => thread::sleep(Duration::from_millis(10)),
         }
-        if Instant::now() >= deadline {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
     }
 
     stop_process_group(&mut child, &mut status, program, timeout)?;
-    // The deadline has passed, so the standard error reader stops at its next poll, and what it
-    // read is what the program wrote before it was stopped. The standard output reader is left
-    // to stop on its own: a stopped run's answer is never read.
+    // The deadline has passed, so the standard error reader ends at its next look, and what it
+    // read is what the program wrote before then, which can include what it wrote once asked to
+    // stop. The standard output reader is left to end on its own: a stopped run's answer is never
+    // read.
     let stderr = stderr_reader.join().map_or_else(
         |_| String::new(),
         |(bytes, _)| String::from_utf8_lossy(&bytes).into_owned(),
@@ -610,274 +808,4 @@ pub fn run_command_limited(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Every test runs with standard input closed.
-    fn run(program: &str, args: &[&str], timeout: Duration) -> Result<Output> {
-        run_with_stdin(program, args, &[], timeout)
-    }
-
-    #[test]
-    fn captures_stdout_and_exit_code() -> Result<()> {
-        let output = run(
-            "sh",
-            &["-c", "printf hello; exit 0"],
-            Duration::from_secs(5),
-        )?;
-        assert_eq!(output.stdout, "hello");
-        assert!(output.success());
-        Ok(())
-    }
-
-    #[test]
-    fn non_zero_exit_is_data_not_an_error() -> Result<()> {
-        let output = run(
-            "sh",
-            &["-c", "echo nope >&2; exit 3"],
-            Duration::from_secs(5),
-        )?;
-        assert_eq!(output.code, Some(3));
-        assert_eq!(output.stderr.trim(), "nope");
-        assert!(!output.success());
-        Ok(())
-    }
-
-    #[test]
-    fn missing_binary_is_named() {
-        let error = run("ctx-no-such-binary-7f3a", &[], Duration::from_secs(5)).err();
-        assert_eq!(
-            error.map(|value| value.to_string()),
-            Some("ctx-no-such-binary-7f3a: not found".to_owned())
-        );
-    }
-
-    #[test]
-    fn hung_process_is_killed_and_reported() {
-        let started = Instant::now();
-        let error = run("sleep", &["30"], Duration::from_secs(1)).err();
-        assert_eq!(
-            error.map(|value| value.to_string()),
-            Some("sleep: timed out after 1s".to_owned())
-        );
-        assert!(started.elapsed() < Duration::from_secs(10));
-    }
-
-    /// A run stopped at its deadline keeps what the program wrote on its standard error before
-    /// then, which is often the only sign of what it was waiting on.
-    #[test]
-    fn a_run_stopped_at_its_deadline_keeps_what_it_wrote_on_stderr() -> Result<()> {
-        let error = run(
-            "sh",
-            &["-c", "echo 'waiting on the tracker' >&2; exec sleep 30"],
-            Duration::from_secs(1),
-        )
-        .err()
-        .ok_or_else(|| anyhow!("a run past its deadline succeeded"))?;
-        let stopped = error
-            .downcast_ref::<TimedOut>()
-            .ok_or_else(|| anyhow!("not a timeout: {error:#}"))?;
-        assert_eq!(stopped.stderr(), "waiting on the tracker\n");
-        Ok(())
-    }
-
-    /// A standard error past its limit is no failure: the run keeps its last `stderr_limit`
-    /// bytes, where a failing program says why, less the part of the line the cut fell in, and
-    /// the program runs to its end. A kept end that holds no whole line is nothing.
-    #[test]
-    fn a_run_keeps_the_whole_lines_at_the_end_of_a_standard_error_past_its_limit() -> Result<()> {
-        let mut command = Command::new("sh");
-        command.args([
-            "-c",
-            "head -c 65536 /dev/zero | tr '\\0' x >&2; printf '\\nthe last line\\n' >&2; echo out; exit 3",
-        ]);
-        let output = run_command_limited(command, "sh", &[], Duration::from_secs(10), 1024, 64)?;
-        assert_eq!(output.code, Some(3));
-        assert_eq!(output.stdout, "out\n");
-        assert_eq!(output.stderr, "the last line\n");
-
-        let mut command = Command::new("sh");
-        command.args(["-c", "head -c 65536 /dev/zero | tr '\\0' x >&2; exit 3"]);
-        let output = run_command_limited(command, "sh", &[], Duration::from_secs(10), 1024, 64)?;
-        assert_eq!(output.stderr, "");
-
-        let mut command = Command::new("sh");
-        command.args([
-            "-c",
-            "head -c 65536 /dev/zero | tr '\\0' x >&2; printf '\\n' >&2; head -c 63 /dev/zero | tr '\\0' y >&2; printf '\\n' >&2; exit 3",
-        ]);
-        let output = run_command_limited(command, "sh", &[], Duration::from_secs(10), 1024, 64)?;
-        assert_eq!(
-            output.stderr,
-            format!("{}\n", "y".repeat(63)),
-            "a cut that falls at a line's start keeps that whole line"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn injected_reader_error_rejects_partial_stdout() -> Result<()> {
-        let error = checked_reader_output(
-            "ctx-source-example",
-            "stdout",
-            Err(std::io::Error::other("injected pipe failure")),
-        )
-        .err()
-        .ok_or_else(|| anyhow!("injected reader error unexpectedly succeeded"))?;
-        assert!(format!("{error:#}")
-            .contains("ctx-source-example: reading stdout: injected pipe failure"));
-        Ok(())
-    }
-
-    #[test]
-    fn timeout_is_enforced_when_a_descendant_holds_the_pipes() {
-        let started = Instant::now();
-        let output = run("sh", &["-c", "sleep 30 & wait"], Duration::from_secs(1));
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "took {:?}",
-            started.elapsed()
-        );
-        assert!(output.is_err() || output.is_ok_and(|value| !value.success()));
-    }
-
-    #[test]
-    fn timeout_is_not_extended_by_a_pipe_holder_outside_the_process_group() -> Result<()> {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let pid_file = std::env::temp_dir().join(format!(
-            "ctx-memory-proc-{}-{unique}.pid",
-            std::process::id()
-        ));
-        std::fs::File::create_new(&pid_file)?;
-        // The holder sleeps far longer than the one-second timeout, so the two outcomes are
-        // unmistakable: a timeout that fires returns in about a second, and one a pipe holder
-        // extended would wait the whole sleep. The bound sits between them with wide margin on
-        // each side, so neither a slow machine under load nor a longer kill path can confuse them.
-        let holder = Duration::from_secs(120);
-        let script = format!(
-            "setsid sh -c 'sleep {}' & echo $! > {}",
-            holder.as_secs(),
-            pid_file.display()
-        );
-
-        let started = Instant::now();
-        let output = run("sh", &["-c", &script], Duration::from_secs(1));
-        let elapsed = started.elapsed();
-        let pid = std::fs::read_to_string(&pid_file)?;
-        // Deterministic, not timing: the holder is still sleeping when `run` returns. A run that
-        // waited for the pipe to close would return only after the holder had exited, so finding
-        // it alive proves the timeout fired without waiting for the holder, whatever the load.
-        let holder_alive = std::process::Command::new("kill")
-            .args(["-0", pid.trim()])
-            .status()?
-            .success();
-        let process_group = format!("-{}", pid.trim());
-        let cleanup = std::process::Command::new("kill")
-            .args(["-KILL", "--", process_group.as_str()])
-            .status()?;
-        std::fs::remove_file(&pid_file)?;
-
-        assert!(cleanup.success());
-        assert!(output.is_err());
-        assert!(
-            holder_alive,
-            "the run returned only after the pipe holder had exited, so it waited for it"
-        );
-        assert!(
-            elapsed < Duration::from_secs(1) + holder / 4,
-            "a pipe holder outside the process group extended the one-second timeout to {elapsed:?}"
-        );
-        Ok(())
-    }
-
-    /// The wall-time bounds above are generous on purpose, so they prove only that a timeout is
-    /// not extended, not the deadline itself. This reads the deadline straight from the poll the
-    /// bounded runs are built on: a pipe with its write end open and no data never becomes
-    /// readable, so the poll runs to its deadline and no further. The upper bound is close enough
-    /// to the short deadline to catch a deadline computed seconds late, and far enough above it to
-    /// absorb scheduling under load; the lower bound catches a poll that gives up early.
-    #[test]
-    fn poll_waits_for_its_deadline_and_no_longer() {
-        let mut fds = [0 as std::os::fd::RawFd; 2];
-        assert_eq!(
-            unsafe { libc::pipe(fds.as_mut_ptr()) },
-            0,
-            "could not make a pipe"
-        );
-        let [read_end, write_end] = fds;
-        let deadline_in = Duration::from_millis(300);
-        let started = Instant::now();
-        let result = poll_until_ready(read_end, libc::POLLIN, Instant::now() + deadline_in);
-        let elapsed = started.elapsed();
-        unsafe {
-            libc::close(read_end);
-            libc::close(write_end);
-        }
-        assert!(
-            result.is_err(),
-            "the poll reported ready on a pipe with no data"
-        );
-        assert!(
-            elapsed >= deadline_in,
-            "the poll gave up {elapsed:?} in, before its {deadline_in:?} deadline"
-        );
-        assert!(
-            elapsed < deadline_in + Duration::from_secs(1),
-            "the poll ran {elapsed:?}, well past its {deadline_in:?} deadline: a deadline computed \
-             late would show here"
-        );
-    }
-
-    /// The deadline the bounded runs enforce is exactly the start plus the timeout, computed in
-    /// one place so this holds it without waiting: a deadline set even a little early or late is
-    /// caught here, which a wall-time bound on a real run cannot do without flaking.
-    #[test]
-    fn the_run_deadline_is_the_start_plus_the_timeout() {
-        let start = Instant::now();
-        for seconds in [0, 1, 2, 7, 3600] {
-            let timeout = Duration::from_secs(seconds);
-            assert_eq!(
-                run_deadline(start, timeout),
-                Some(start + timeout),
-                "the run deadline for a {timeout:?} timeout is not the start plus the timeout"
-            );
-        }
-        assert_eq!(
-            run_deadline(start, Duration::MAX),
-            None,
-            "a timeout too large to add to the start must have no deadline, not a wrapped one"
-        );
-    }
-
-    /// A program that stops reading its standard input is asked to stop before it is killed,
-    /// as a program past its limit is: a git asked to stop removes its lock files.
-    #[test]
-    fn a_stdin_error_asks_the_program_to_stop_first() -> Result<()> {
-        use anyhow::Context as _;
-
-        let dir = std::env::temp_dir().join(format!("ctx-proc-stdin-stop-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        let asked = dir.join("asked");
-        let script = format!(
-            "trap 'echo asked > \"{}\"; exit 0' TERM; exec 0<&-; sleep 30 & wait",
-            asked.display()
-        );
-        let stdin = vec![b'x'; 1 << 20];
-        let ran = run_with_stdin("sh", &["-c", &script], &stdin, Duration::from_secs(20));
-        let said = std::fs::read_to_string(&asked).unwrap_or_default();
-        std::fs::remove_dir_all(&dir)?;
-
-        let error = ran
-            .err()
-            .context("a write into a closed standard input succeeded")?;
-        assert!(format!("{error:#}").contains("writing stdin"), "{error:#}");
-        assert_eq!(
-            said.trim(),
-            "asked",
-            "the program was killed without being asked to stop"
-        );
-        Ok(())
-    }
-}
+mod tests;
