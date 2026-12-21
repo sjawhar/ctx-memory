@@ -32,7 +32,8 @@ Both run the `ctx` binary in an image that also holds `git` and the CA certifica
 | `CTX_DATA_DIR` | yes | yes | The data directory on the share. |
 | `CTX_STATE_DIR` | yes | yes | The container's own state directory, never on the share. |
 | `CTX_LEASE_BUCKET` | yes | yes | The Cloud Storage bucket the leases live in. Required on Cloud Run: two copies can run at once there, and the lease keeps one the only writer. |
-| `CTX_SERVER_AUDIENCE`, `CTX_SERVER_PRINCIPALS` | yes | | The audience every identity token at `--listen` must carry, and who may call it (`--audience`, `--allow-principal`). |
+| `CTX_SERVER_AUDIENCE`, `CTX_SERVER_PRINCIPALS` | yes | | The machine token audience and the verified email addresses or domains allowed at `--listen` (`--audience`, `--allow-principal`). |
+| `CTX_SERVER_MEMBER_AUDIENCE` | optional | | A second audience at `--listen`: the client ID of the Google Desktop app used by `ctx login` (`--member-audience`). On Cloud Run, configure the same ID as a custom audience and grant invoker access to the members allowed to call it. |
 | `CTX_SERVER_LOCAL_CALLER` | with `--local-listen` | | Who every request at `--local-listen` is, as `Name <email>` (`--local-caller`) ([One machine](#one-machine)). |
 | `CTX_EMBED_MODEL`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` | optional | optional | Meaning search with a Vertex AI embedding model. |
 | `CTX_SECRET_SLACK`, `CTX_SECRET_SLACK_APP`, `CTX_SECRET_GOOGLE`, `CTX_GITHUB_INSTALLATIONS` | | as configured | Each source's credential and settings ([sources.md](sources.md)). The Slack source reads direct messages only with a token that holds the direct-message scopes, which `ctx slack login` asks for only for a tree that sets `direct_messages = true`: set it in a checkout of the tree, update the live app from what `ctx slack manifest` prints there, and run `ctx slack login` there, before the fetch job's tree sets it ([sources.md](sources.md#turning-direct-messages-on)). |

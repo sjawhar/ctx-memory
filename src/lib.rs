@@ -23,6 +23,7 @@ pub mod lag;
 pub mod lease;
 pub mod ledger;
 pub mod marker;
+mod member_login;
 pub mod open;
 pub mod output;
 pub mod plugin;

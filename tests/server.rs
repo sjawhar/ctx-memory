@@ -435,9 +435,20 @@ fn lease_env(keys: &support::fake_http::FakeHttp) -> Result<Vec<(String, String)
 /// Starts a server whose ingress listener trusts the fixture key set, with the write lease
 /// every Cloud Run copy holds.
 fn ingress_server(tree: &std::path::Path, keys: &support::fake_http::FakeHttp) -> Result<Server> {
+    ingress_server_with_member_audience(tree, keys, None)
+}
+
+fn ingress_server_with_member_audience(
+    tree: &std::path::Path,
+    keys: &support::fake_http::FakeHttp,
+    audience: Option<&str>,
+) -> Result<Server> {
     keys.json("/certs", 200, support::JWKS)?;
     let certs = keys.url("/certs");
-    let lease = lease_env(keys)?;
+    let mut lease = lease_env(keys)?;
+    if let Some(audience) = audience {
+        lease.push(("CTX_SERVER_MEMBER_AUDIENCE".to_owned(), audience.to_owned()));
+    }
     Server::start_with_env(
         tree,
         &[
@@ -479,6 +490,71 @@ fn ingress_refuses_a_principal_outside_the_allow_list() -> Result<()> {
         "unexpected body: {}",
         reply.body
     );
+    Ok(())
+}
+
+const MEMBER_AUDIENCE: &str = "1234567890-fixture.apps.googleusercontent.com";
+
+#[test]
+fn ingress_rejects_the_wrong_member_audience() -> Result<()> {
+    let tree = fixture_tree("server-member-audience")?;
+    let keys = support::fake_http::FakeHttp::start()?;
+    let server = ingress_server_with_member_audience(&tree, &keys, Some(MEMBER_AUDIENCE))?;
+    let request = json!({ "argv": ["rules"] });
+    let post = |audience| {
+        let token = support::google_token(audience, "member@example.com")?;
+        server.post(
+            server.ingress_address()?,
+            "/v1/command",
+            &request,
+            &[("Authorization", &format!("Bearer {token}"))],
+        )
+    };
+    let wrong = post("1234567890-unrelated.apps.googleusercontent.com")?;
+    let member = post(MEMBER_AUDIENCE)?;
+    let machine = post(AUDIENCE)?;
+    drop(server);
+    remove_fixture(&tree)?;
+
+    assert_eq!(wrong.status, 401, "unexpected body: {}", wrong.body);
+    assert_eq!(member.status, 200, "unexpected body: {}", member.body);
+    assert_eq!(machine.status, 200, "unexpected body: {}", machine.body);
+    Ok(())
+}
+
+#[test]
+fn ingress_member_login_ignores_a_forged_login_header() -> Result<()> {
+    let tree = fixture_tree("server-member-forged-login")?;
+    let keys = support::fake_http::FakeHttp::start()?;
+    let mut server = ingress_server_with_member_audience(&tree, &keys, Some(MEMBER_AUDIENCE))?;
+    let address = server.ingress_address()?;
+    let request = json!({ "argv": ["rules"] });
+    let forged = ("Tailscale-User-Login", "other-member@example.com");
+    let anonymous = server.post(address, "/v1/command", &request, &[forged])?;
+    let token = support::google_token(MEMBER_AUDIENCE, "member@example.com")?;
+    let member = server.post(
+        address,
+        "/v1/command",
+        &request,
+        &[forged, ("Authorization", &format!("Bearer {token}"))],
+    )?;
+    let logs = server.stop_and_read_stdout()?;
+    drop(server);
+    remove_fixture(&tree)?;
+
+    assert_eq!(anonymous.status, 401, "unexpected body: {}", anonymous.body);
+    assert_eq!(member.status, 200, "unexpected body: {}", member.body);
+    let requests = request_lines(&logs)?;
+    assert!(
+        requests.iter().any(|line| {
+            line.get("command") == Some(&json!("rules"))
+                && line.get("caller") == Some(&json!("member@example.com"))
+        }),
+        "request log did not identify the signed member: {requests:?}"
+    );
+    assert!(requests
+        .iter()
+        .all(|line| line.get("caller") != Some(&json!("other-member@example.com"))));
     Ok(())
 }
 

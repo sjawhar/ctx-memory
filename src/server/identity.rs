@@ -212,25 +212,38 @@ struct Cached {
     keys: JwkSet,
 }
 
-/// Checks Google identity tokens for one audience, from the principals one server answers.
+/// Checks Google identity tokens against the configured audiences and allowed principals.
 pub struct Google {
     keys_url: String,
-    audience: String,
+    validation: Validation,
     allowed: Allowed,
     client: reqwest::Client,
     cached: Mutex<Option<Cached>>,
 }
 
 impl Google {
-    /// Prepares the checker for one audience, one key set location and one allow list.
+    /// Prepares the checker with the machine audience and optional member audience.
     ///
     /// # Errors
     ///
     /// Returns an error when the HTTP client cannot be built.
-    pub fn new(keys_url: String, audience: String, allowed: Allowed) -> Result<Self> {
+    pub fn new(
+        keys_url: String,
+        audience: &str,
+        member_audience: Option<&str>,
+        allowed: Allowed,
+    ) -> Result<Self> {
+        let mut validation = Validation::new(Algorithm::RS256);
+        if let Some(member) = member_audience {
+            validation.set_audience(&[audience, member]);
+        } else {
+            validation.set_audience(&[audience]);
+        }
+        validation.set_issuer(&GOOGLE_ISSUERS);
+        validation.set_required_spec_claims(&["exp", "aud", "iss"]);
         Ok(Self {
             keys_url,
-            audience,
+            validation,
             allowed,
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -265,12 +278,8 @@ impl Google {
             .kid
             .ok_or_else(|| anyhow!("the token names no signing key"))?;
         let key = self.key(&key_id).await?;
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_audience(&[self.audience.as_str()]);
-        validation.set_issuer(&GOOGLE_ISSUERS);
-        validation.set_required_spec_claims(&["exp", "aud", "iss"]);
-        let decoded =
-            decode::<Claims>(token, &key, &validation).context("checking the identity token")?;
+        let decoded = decode::<Claims>(token, &key, &self.validation)
+            .context("checking the identity token")?;
         let email = decoded
             .claims
             .email
