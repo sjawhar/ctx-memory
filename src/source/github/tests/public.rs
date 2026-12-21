@@ -224,6 +224,49 @@ fn a_public_backlog_cannot_spend_the_installed_repositorys_rest_budget() -> Resu
 }
 
 #[test]
+fn a_retry_spends_the_configured_repository_budget_but_leaves_other_reads() -> Result<()> {
+    let fake = fake_with(&[(UPSTREAM, public(UPSTREAM, 2002))]);
+    quiet(&fake, &installed());
+    quiet(&fake, &upstream());
+    let public_feed = issues_url(&api_base(), &upstream(), SINCE);
+    fake.unauthorized
+        .borrow_mut()
+        .insert(public_feed.clone(), 1);
+    let request = both()?;
+    let public_stream = stream_id(&upstream());
+    let installed_stream = stream_id(&installed());
+    std::fs::write(
+        request.state_dir.join(STATE_FILE),
+        serde_json::to_vec(&json!({"first": public_stream}))?,
+    )?;
+    let config = parse_config(&json!({
+        "installations": [1],
+        "public_repositories": [UPSTREAM],
+        "request_budget": 4,
+        "repository_request_budget": 2
+    }))?;
+    let outcome = run(&fake, &request, &config)?;
+
+    let installed = installed();
+    assert_eq!(
+        *fake.get_log.borrow(),
+        [
+            public_feed.clone(),
+            public_feed,
+            issues_url(&api_base(), &installed, SINCE),
+            head_url(&api_base(), &installed)
+        ]
+    );
+    assert!(stopped_of(&outcome, &public_stream)?);
+    assert!(!stopped_of(&outcome, &installed_stream)?);
+    assert_eq!(
+        cursor_of(&outcome, &installed_stream)?.as_deref(),
+        Some(WINDOW_END),
+    );
+    Ok(())
+}
+
+#[test]
 fn a_public_repository_is_read_with_the_first_installations_token() -> Result<()> {
     let fake = FakeGithub {
         repos: BTreeMap::from([(1, Vec::new()), (2, vec![installed()])]),

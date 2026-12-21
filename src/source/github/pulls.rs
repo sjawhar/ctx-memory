@@ -880,7 +880,8 @@ fn review_state(item: &ItemFacts, head: Option<&HeadFacts>, person: &str) -> Rev
         Some(MergeState::Mergeable) => return Review::State(ReviewDecision::Approved),
         Some(MergeState::Behind) => return Review::Waiting(Wait::BehindBase),
         Some(MergeState::Blocked) => {}
-        _ => return Review::Unknown,
+        Some(MergeState::Conflicting) => return Review::Waiting(Wait::MergeConflict),
+        None | Some(MergeState::NotComputed | MergeState::Other) => return Review::Unknown,
     }
     let changes_requested = head.reviews.iter().any(|review| {
         review.state == ReviewState::ChangesRequested
@@ -996,11 +997,12 @@ fn code_owner_kind(
     let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
         return waiting(Wait::NoHeadFacts);
     };
-    if matches!(
-        head.merge_state,
-        None | Some(MergeState::NotComputed | MergeState::Other)
-    ) {
-        return waiting(Wait::IncompleteFacts);
+    match head.merge_state {
+        Some(MergeState::Mergeable | MergeState::Behind | MergeState::Blocked) => {}
+        Some(MergeState::Conflicting) => return waiting(Wait::MergeConflict),
+        None | Some(MergeState::NotComputed | MergeState::Other) => {
+            return waiting(Wait::IncompleteFacts);
+        }
     }
     // A head GitHub reports no check on is complete when the branch's rules, all of them read,
     // require none: classic protection GitHub would not show could require one still missing.
