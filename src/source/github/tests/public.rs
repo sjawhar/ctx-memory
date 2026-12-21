@@ -7,7 +7,9 @@
 use super::super::public::{open_requests_with_api, OpenRequests};
 use super::super::seed_watch;
 use super::fixtures::*;
-use super::requests::{tasks, watch_file, PERSON};
+use super::requests::{
+    fact_head, feed, knows, labelled, owner_pull, rest_pull, tasks, watch_file, HEAD, PERSON,
+};
 
 const UPSTREAM: &str = "example-upstream/tasks";
 const HIDDEN: &str = "example-upstream/hidden";
@@ -146,6 +148,130 @@ fn a_repository_both_listed_and_installed_is_read_once() -> Result<()> {
         "a name an installation lists needs no read"
     );
     assert_eq!(outcome.records.len(), pointers(&outcome).len());
+    Ok(())
+}
+
+#[test]
+fn a_public_backlog_cannot_spend_the_installed_repositorys_rest_budget() -> Result<()> {
+    let fake = fake_with(&[(UPSTREAM, public(UPSTREAM, 2002))]);
+    feed(&fake, vec![rest_pull(58)]);
+    knows(
+        &fake,
+        58,
+        owner_pull(58),
+        Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+    );
+
+    let base = api_base();
+    let busy = upstream();
+    let first = issues_url(&base, &busy, SINCE);
+    let mut url = first.clone();
+    for number in 1..=600 {
+        let updated = at(SINCE)? + chrono::TimeDelta::seconds(i64::try_from(number)?);
+        let mut answer = page(vec![issue(number, &updated.to_rfc3339())]);
+        let next = format!("{first}&after={number}");
+        answer.next = Some(next.clone());
+        fake.page(&url, answer);
+        fake.page(&issue_comments_url(&base, &busy, number), page(Vec::new()));
+        url = next;
+    }
+    fake.page(&url, page(Vec::new()));
+
+    let request = both()?;
+    let public_stream = stream_id(&busy);
+    let installed_stream = stream_id(&installed());
+    // A previous run can leave the public repository first in the rotation.
+    std::fs::write(
+        request.state_dir.join(STATE_FILE),
+        serde_json::to_vec(&json!({"first": public_stream}))?,
+    )?;
+    let outcome = run(&fake, &request, &listing(&[UPSTREAM], true)?)?;
+
+    let saved: Value = serde_json::from_slice(&std::fs::read(request.state_dir.join(STATE_FILE))?)?;
+    assert!(
+        saved
+            .as_object()
+            .context("saved rotation state")?
+            .get("first")
+            .is_none(),
+        "{saved}"
+    );
+    assert_eq!(fake.get_log.borrow().first(), Some(&first));
+    assert_eq!(
+        cursor_of(&outcome, &installed_stream)?.as_deref(),
+        Some(WINDOW_END),
+        "the public backlog held the installed repository: {:?}",
+        naming(&outcome, &installed_stream)
+    );
+    assert!(!stopped_of(&outcome, &installed_stream)?);
+    assert_eq!(labelled(&outcome, "review-request").len(), 1);
+    assert!(stopped_of(&outcome, &public_stream)?);
+    let cursor = cursor_of(&outcome, &public_stream)?.context("public stream cursor")?;
+    assert!(
+        cursor.starts_with("feed=") && cursor.ends_with(CURSOR),
+        "{cursor}"
+    );
+    let paid = fake
+        .get_log
+        .borrow()
+        .iter()
+        .filter(|url| url.contains(UPSTREAM))
+        .count();
+    assert!(
+        (1..=200).contains(&paid),
+        "public repository spent {paid} REST requests"
+    );
+    assert!(logged_lines(&fake).iter().any(|line| {
+        line.contains("facts-unread")
+            && line.contains(&public_stream)
+            && line.contains("rest-budget")
+    }));
+    assert!(!logged_lines(&fake)
+        .iter()
+        .any(|line| { line.contains("facts-unread") && line.contains(&installed_stream) }));
+    Ok(())
+}
+
+#[test]
+fn a_retry_spends_the_configured_repository_budget_but_leaves_other_reads() -> Result<()> {
+    let fake = fake_with(&[(UPSTREAM, public(UPSTREAM, 2002))]);
+    quiet(&fake, &installed());
+    quiet(&fake, &upstream());
+    let public_feed = issues_url(&api_base(), &upstream(), SINCE);
+    fake.unauthorized
+        .borrow_mut()
+        .insert(public_feed.clone(), 1);
+    let request = both()?;
+    let public_stream = stream_id(&upstream());
+    let installed_stream = stream_id(&installed());
+    std::fs::write(
+        request.state_dir.join(STATE_FILE),
+        serde_json::to_vec(&json!({"first": public_stream}))?,
+    )?;
+    let config = parse_config(&json!({
+        "installations": [1],
+        "public_repositories": [UPSTREAM],
+        "request_budget": 4,
+        "repository_request_budget": 2
+    }))?;
+    let outcome = run(&fake, &request, &config)?;
+
+    let installed = installed();
+    assert_eq!(
+        *fake.get_log.borrow(),
+        [
+            public_feed.clone(),
+            public_feed,
+            issues_url(&api_base(), &installed, SINCE),
+            head_url(&api_base(), &installed)
+        ]
+    );
+    assert!(stopped_of(&outcome, &public_stream)?);
+    assert!(!stopped_of(&outcome, &installed_stream)?);
+    assert_eq!(
+        cursor_of(&outcome, &installed_stream)?.as_deref(),
+        Some(WINDOW_END),
+    );
     Ok(())
 }
 

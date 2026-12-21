@@ -548,7 +548,7 @@ fn deadline_of(
     Deadline::of(headers, arrived).map_err(|why| Box::new(bad_request(shared, route, &why)))
 }
 
-/// The caller of one write, or its `401`. The caller goes in `note` for the request log.
+/// Identifies a writer and checks its optional actor claim before any part of the write starts.
 async fn identify(
     listener: &Listener,
     route: &str,
@@ -560,6 +560,17 @@ async fn identify(
         .await
         .map_err(|error| Box::new(unauthorized(&listener.shared, route, &error)))?;
     note.caller(&caller);
+    let mut claims = headers.get_all(crate::protocol::ACTOR_HEADER).iter();
+    if let Some(claim) = claims.next() {
+        if claim.as_bytes() != caller.email.as_bytes() || claims.next().is_some() {
+            return Err(Box::new(not_written(
+                &listener.shared,
+                route,
+                StatusCode::FORBIDDEN,
+                "Ctx-Actor must be a single email matching the authenticated caller",
+            )));
+        }
+    }
     Ok(caller)
 }
 

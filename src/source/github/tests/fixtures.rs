@@ -549,6 +549,7 @@ pub(super) fn config(installations: Vec<u64>, budget: u32, floor: u32) -> Github
     GithubConfig {
         installations,
         request_budget: budget,
+        repo_budget: super::super::DEFAULT_REPOSITORY_REQUEST_BUDGET,
         rate_limit_floor: floor,
         exclude_repository_ids: Vec::new(),
         person_login: None,

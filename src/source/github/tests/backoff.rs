@@ -193,6 +193,36 @@ fn a_secondary_limit_with_no_rest_budget_stops_a_later_fact_limit() -> Result<()
 }
 
 #[test]
+fn a_secondary_limit_on_the_last_repository_request_pauses_before_the_next_repository() -> Result<()>
+{
+    let fake = FakeGithub::default();
+    fake.page(
+        "limited",
+        Page {
+            kind: PageKind::Throttled(Throttled {
+                status: 403,
+                retry_after: Some(Duration::from_secs(30)),
+                remaining: Some(4000),
+                resource: None,
+            }),
+            ..Page::default()
+        },
+    );
+    fake.page("next", page(Vec::new()));
+    let mut governor = fake.governor(10, 2000);
+    let mut reader = Reader::for_repository(&fake, 1, &mut governor, 1);
+    assert!(matches!(
+        reader.page("limited", 0, false)?,
+        Err(Stop::RepositoryBudget)
+    ));
+    assert_eq!(*fake.slept.borrow(), [Duration::from_secs(30)]);
+    let mut next = Reader::for_repository(&fake, 1, &mut governor, 1);
+    assert!(next.page("next", 0, false)?.is_ok());
+    assert_eq!(*fake.get_log.borrow(), ["limited", "next"]);
+    Ok(())
+}
+
+#[test]
 fn a_floor_blocked_refusal_still_stops_the_next_limit() -> Result<()> {
     let fake = FakeGithub::default();
     fake.page(

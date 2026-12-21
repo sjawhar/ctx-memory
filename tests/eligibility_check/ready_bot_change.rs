@@ -101,7 +101,7 @@ fn emulated_github(merge_states: &[&str]) -> Result<support::fake_http::FakeHttp
         200,
         &json!({"data": {"repository": {
             "i0": approved_head(&at, Some(first))?,
-            "i1": approved_head(&at, None)?,
+            "i1": approved_head(&at, Some("BLOCKED"))?,
         }}})
         .to_string(),
     )?;
@@ -221,15 +221,12 @@ fn fill_both(name: &str, api: &support::fake_http::FakeHttp) -> Result<String> {
 fn a_ready_change_of_a_bot_that_needs_the_person_is_expected_ready() -> Result<()> {
     let api = emulated_github(&["BLOCKED"])?;
     fill_both("ready-bot-change", &api)?;
-    // GitHub answers a merge state only when the query asks for it, and the emulated GitHub
-    // answers #1's whatever the query asks: so the run must have asked for #1's, and not for
-    // #2's, whose review decision is GitHub's own. GitHub worked #1's out, so the run read the
-    // heads once.
+    // Both changes can be ready, so the source checks both for conflicts in one head read.
     let asked: Vec<_> = head_reads(&api)?
         .into_iter()
         .map(|read| read.asked)
         .collect();
-    assert_eq!(asked, [vec![(1, true), (2, false)]]);
+    assert_eq!(asked, [vec![(1, true), (2, true)]]);
     Ok(())
 }
 
@@ -245,7 +242,7 @@ fn an_unknown_merge_state_is_asked_again_after_the_pause() -> Result<()> {
     let asked: Vec<_> = reads.iter().map(|read| read.asked.clone()).collect();
     assert_eq!(
         asked,
-        [vec![(1, true), (2, false)], vec![(1, true)]],
+        [vec![(1, true), (2, true)], vec![(1, true)]],
         "{printed}"
     );
     let [first, again] = reads.as_slice() else {

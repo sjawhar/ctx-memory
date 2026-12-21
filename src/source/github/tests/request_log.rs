@@ -12,7 +12,21 @@ use super::super::{RequestTo, RequestVerdict, Wait, Why};
 fn each_stop_waits_and_leaves_facts_unread_under_the_same_name() {
     for (stop, wait, reason) in [
         (Stop::Budget, Wait::RestBudget, UnreadReason::RestBudget),
-        (Stop::Truncated, Wait::RestBudget, UnreadReason::RestBudget),
+        (
+            Stop::RepositoryBudget,
+            Wait::RestBudget,
+            UnreadReason::RestBudget,
+        ),
+        (
+            Stop::Truncated { repository: false },
+            Wait::RestBudget,
+            UnreadReason::RestBudget,
+        ),
+        (
+            Stop::Truncated { repository: true },
+            Wait::RestBudget,
+            UnreadReason::RestBudget,
+        ),
         (
             Stop::RateLimit,
             Wait::RestRateLimit,

@@ -8,6 +8,7 @@ mod audit;
 pub mod command;
 pub mod context;
 pub mod identity;
+mod kubernetes;
 pub mod request_log;
 pub mod write;
 
@@ -45,7 +46,7 @@ pub use identity::{Caller, Via};
 /// Arguments of `ctx serve`.
 #[derive(clap::Args, Debug)]
 pub struct ServeArgs {
-    /// Address for Cloud Run ingress; callers present a Google identity token.
+    /// Address for Cloud Run ingress: Google identity tokens and opt-in Kubernetes sessions.
     #[arg(long, value_name = "ADDR")]
     pub listen: Option<SocketAddr>,
 
@@ -98,6 +99,9 @@ pub struct ServeArgs {
     /// Where Google publishes the keys that sign identity tokens.
     #[arg(long, default_value = identity::GOOGLE_KEYS_URL)]
     pub google_keys: String,
+
+    #[command(flatten)]
+    kubernetes: Box<kubernetes::Args>,
 
     /// Seconds between one pull of `main` and the next.
     #[arg(long, value_name = "SECONDS", default_value_t = 60)]
@@ -682,6 +686,7 @@ async fn run(
     // The tailnet tags and the local door are checked first, before this copy puts its clone
     // back, builds its index or binds a port.
     let tailnet_tags = tailnet_tags(arguments)?;
+    let kubernetes = arguments.kubernetes.verifier()?;
     let local = match arguments.local_listen {
         Some(address) => Some((address, local_caller(address, arguments)?)),
         None => None,
@@ -755,12 +760,8 @@ async fn run(
         let allowed = identity::Allowed::parse(&arguments.allow_principal).context(
             "--listen needs --allow-principal (CTX_SERVER_PRINCIPALS): who may call this server",
         )?;
-        let google = Arc::new(identity::Google::new(
-            arguments.google_keys.clone(),
-            audience,
-            allowed,
-        )?);
-        let identity = Identity::Google(google);
+        let google = identity::Google::new(arguments.google_keys.clone(), audience, allowed)?;
+        let identity = Identity::Ingress(Arc::new(identity::Ingress::new(google, kubernetes)));
         servers.push(serve_door(sink, "listen", address, identity, &shared, &stop).await?);
     }
 
@@ -1306,8 +1307,8 @@ async fn no_web_page(State(shared): State<Arc<Shared>>, request: Request, next: 
 /// How one listener identifies its callers.
 #[derive(Clone)]
 pub enum Identity {
-    /// Cloud Run ingress: a Google identity token for this server's audience.
-    Google(Arc<identity::Google>),
+    /// Ingress: bearer tokens from the configured identity providers.
+    Ingress(Arc<identity::Ingress>),
     /// The Tailscale sidecar on loopback: the login header it sets for a user device, and,
     /// when the deployment allows tags, a tagged node tailscaled names.
     Tailscale(Option<Arc<identity::TailnetTags>>),
@@ -1323,7 +1324,7 @@ impl Identity {
     /// The door of the request log this listener is.
     const fn door(&self) -> request_log::Door {
         match self {
-            Self::Google(_) => request_log::Door::IdentityToken,
+            Self::Ingress(_) => request_log::Door::IdentityToken,
             Self::Tailscale(_) => request_log::Door::Tailnet,
             Self::Local(_) => request_log::Door::Local,
         }
@@ -1345,7 +1346,7 @@ impl Listener {
     /// Returns an error when the request carries no identity this listener accepts.
     pub async fn caller(&self, headers: &HeaderMap) -> Result<Caller> {
         match &self.identity {
-            Identity::Google(google) => google.caller(headers).await,
+            Identity::Ingress(ingress) => ingress.caller(headers).await,
             Identity::Tailscale(tags) => identity::tailscale(headers, tags.as_deref()).await,
             Identity::Local(caller) => Ok(Caller::clone(caller)),
         }

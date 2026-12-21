@@ -1,5 +1,7 @@
 //! `ctx serve` answers read commands over HTTP with the output the local command prints.
 
+#[path = "server/session_identity.rs"]
+mod session_identity;
 mod support;
 
 use anyhow::{ensure, Context as _, Result};
@@ -1074,6 +1076,60 @@ fn ingress_with_wrong_audience_is_401() -> Result<()> {
 
     assert_eq!(reply.status, 401);
     Ok(())
+}
+
+#[test]
+fn session_identity_actor_claim_cannot_override_authenticated_author() -> Result<()> {
+    let tree = support::fixture_clone("server-actor-claim")?;
+    support::fetch_window(&tree)?;
+    let bare = support::remote_of(&tree)?;
+    let before = support::git(&bare, &["rev-parse", "refs/heads/main"])?;
+    let keys = support::fake_http::FakeHttp::start()?;
+    let server = ingress_server(&tree, &keys)?;
+    let token = support::google_token(AUDIENCE, "ada@example.com")?;
+    let bearer = format!("Bearer {token}");
+    let path = "decisions/signed.md";
+    let body = json!({"path": path, "content": support::cited_record()});
+    for claims in [
+        vec![("Ctx-Actor", "bea@example.com")],
+        vec![
+            ("Ctx-Actor", "ada@example.com"),
+            ("Ctx-Actor", "bea@example.com"),
+        ],
+    ] {
+        let mut headers = vec![("Authorization", bearer.as_str())];
+        headers.extend(claims);
+        let reply = server.post(
+            server.ingress_address()?,
+            "/v1/records/put",
+            &body,
+            &headers,
+        )?;
+        assert_eq!(reply.status, 403, "{}", reply.body);
+        assert_eq!(
+            support::git(&bare, &["rev-parse", "refs/heads/main"])?,
+            before
+        );
+        assert_eq!(support::git(&tree, &["rev-parse", "HEAD"])?, before);
+        assert!(!tree.join(path).exists());
+    }
+    let written = server.post(
+        server.ingress_address()?,
+        "/v1/records/put",
+        &body,
+        &[("Authorization", &bearer), ("Ctx-Actor", "ada@example.com")],
+    )?;
+    assert_eq!(written.status, 200, "{}", written.body);
+    assert_ne!(
+        support::git(&bare, &["rev-parse", "refs/heads/main"])?,
+        before
+    );
+    assert_eq!(
+        support::git(&bare, &["log", "-1", "--format=%ae"])?,
+        "ada@example.com"
+    );
+    drop(server);
+    remove_fixture(&tree)
 }
 
 #[test]
