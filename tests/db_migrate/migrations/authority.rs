@@ -23,24 +23,29 @@ fn a_preexisting_group_role_with_cluster_powers_is_refused() -> Result<()> {
     migrate::migrate_with(&admin, schema, &[], &[])?;
     editing_memberships(|| {
         admin.blocking(|client| {
-            for power in [
-                "SUPERUSER",
-                "BYPASSRLS",
-                "CREATEROLE",
-                "CREATEDB",
-                "REPLICATION",
+            for (change, reason) in [
+                ("ALTER ROLE ctx_syncer SUPERUSER", "has cluster privileges"),
+                ("ALTER ROLE ctx_syncer BYPASSRLS", "has cluster privileges"),
+                ("ALTER ROLE ctx_syncer CREATEROLE", "has cluster privileges"),
+                ("ALTER ROLE ctx_syncer CREATEDB", "has cluster privileges"),
+                (
+                    "ALTER ROLE ctx_syncer REPLICATION",
+                    "has cluster privileges",
+                ),
+                (
+                    "GRANT pg_read_all_data TO ctx_syncer",
+                    "belongs to another role",
+                ),
             ] {
                 // Cluster roles are shared by the other tests. Never commit these changes.
                 let mut transaction = client.transaction()?;
-                transaction.batch_execute(&format!("ALTER ROLE ctx_syncer {power}"))?;
+                transaction.batch_execute(change)?;
                 let error = transaction
                     .batch_execute(&roles.sql)
                     .err()
-                    .with_context(|| {
-                        format!("the roles migration accepted ctx_syncer with {power}")
-                    })?;
+                    .with_context(|| format!("the roles migration accepted {change}"))?;
                 assert!(
-                    format!("{error:#}").contains("ctx_syncer has cluster privileges"),
+                    format!("{error:#}").contains(&format!("ctx_syncer {reason}")),
                     "{error:#}"
                 );
             }

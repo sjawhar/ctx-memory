@@ -22,12 +22,12 @@
 -- ctx_restorer  what the end of a restore sets: the revision sequence, the marker and its page,
 --               the mirror's position, and the restoring flag it clears.
 --
--- Roles belong to the whole cluster. Keep an existing role only if it has no cluster
--- privileges, and prevent it from signing in.
+-- Roles belong to the whole cluster. Reuse only a role with no cluster privileges
+-- and no membership in another role. Prevent it from signing in.
 DO $$
 DECLARE
   candidate name;
-  existing pg_roles%ROWTYPE;
+  existing pg_catalog.pg_roles%ROWTYPE;
 BEGIN
   FOR candidate IN SELECT unnest(ARRAY[
     'ctx_writer', 'ctx_fetcher', 'ctx_syncer', 'ctx_reader', 'ctx_replayer', 'ctx_restorer'
@@ -42,10 +42,13 @@ BEGIN
         WHEN 'ctx_restorer' THEN CREATE ROLE ctx_restorer NOLOGIN;
       END CASE;
     EXCEPTION WHEN duplicate_object OR unique_violation THEN
-      SELECT * INTO STRICT existing FROM pg_roles WHERE rolname = candidate;
+      SELECT * INTO STRICT existing FROM pg_catalog.pg_roles WHERE rolname = candidate;
       IF existing.rolsuper OR existing.rolbypassrls OR existing.rolcreaterole
         OR existing.rolcreatedb OR existing.rolreplication THEN
         RAISE EXCEPTION '% has cluster privileges', candidate;
+      END IF;
+      IF EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member = existing.oid) THEN
+        RAISE EXCEPTION '% belongs to another role', candidate;
       END IF;
       IF existing.rolcanlogin THEN
         CASE candidate

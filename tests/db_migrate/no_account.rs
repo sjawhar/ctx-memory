@@ -88,7 +88,7 @@ fn lex(sql: &str) -> Lexed {
 }
 
 /// The migration string literals other than role names. None names a deployment account.
-const LITERALS: [&str; 10] = [
+const LITERALS: [&str; 11] = [
     "server",
     "reviewed",
     "entities",
@@ -99,6 +99,7 @@ const LITERALS: [&str; 10] = [
     "author_id",
     "public.ctx_simple",
     "% has cluster privileges",
+    "% belongs to another role",
 ];
 
 /// What in one migration's text could name an account, or gives a right to anything but the
