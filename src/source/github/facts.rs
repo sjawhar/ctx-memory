@@ -98,8 +98,8 @@ pub(super) struct Followed {
     pub(super) warnings: Vec<Warning>,
     pub(super) unread: Vec<Unread>,
     pub(super) requests: Vec<RequestLine>,
-    /// Whether the fact budget, or a fact query GitHub did not answer, left an item's facts
-    /// unread: it waits on the watch list for a later run, so its stream stopped short.
+    /// Whether a spent budget or an unanswered query left an item's facts unread, so its
+    /// stream stopped short and the watch list keeps the item for a later run.
     pub(super) held: bool,
 }
 

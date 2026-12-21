@@ -646,6 +646,7 @@ fn branch_rule_reads_do_not_exceed_the_paid_rest_budget() -> Result<()> {
     );
     assert!(labelled(&outcome, "review-request").is_empty());
     assert_eq!(watched_numbers(&first)?, vec![58]);
+    assert!(stopped_of(&outcome, "github:example-org/tasks")?);
     Ok(())
 }
 
@@ -684,6 +685,47 @@ fn a_busy_repository_reads_watched_readiness_even_while_its_backlog_continues() 
         let previous = request.cursors.insert(stream.clone(), next.clone());
         assert_ne!(previous.as_deref(), Some(next.as_str()));
     }
+    Ok(())
+}
+
+#[test]
+fn a_multi_page_feed_keeps_its_last_repository_slot_for_watched_readiness() -> Result<()> {
+    let fake = fake();
+    let first = issues_url(&api_base(), &tasks(), SINCE);
+    let second = format!("{first}&after=70");
+    let third = format!("{first}&after=71");
+    for (url, number, next) in [(&first, 70, &second), (&second, 71, &third)] {
+        let mut answer = page(vec![rest_issue(number, &[])]);
+        answer.next = Some(next.clone());
+        fake.page(url, answer);
+    }
+    fake.page(&third, page(vec![rest_issue(72, &[])]));
+    knows(
+        &fake,
+        58,
+        owner_pull(58),
+        Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+    );
+    let request = first_request()?;
+    let stream = stream_id(&tasks());
+    seed_watch(
+        &request.state_dir,
+        &BTreeMap::from([(stream.clone(), BTreeSet::from([58]))]),
+    )?;
+    let mut configured = ruled(60);
+    configured.repo_budget = 3;
+    let outcome = run(&fake, &request, &configured)?;
+
+    assert_eq!(
+        labelled(&outcome, "review-request").len(),
+        1,
+        "{:?}",
+        outcome.warnings
+    );
+    assert!(stopped_of(&outcome, &stream)?);
+    let sent = fake.get_log.borrow();
+    assert_eq!(sent.len(), 3);
+    assert!(!sent.contains(&third), "{sent:?}");
     Ok(())
 }
 

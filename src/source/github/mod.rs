@@ -666,11 +666,10 @@ fn mark_stream_state(
 }
 
 /// Emits a repository's stream. It stopped before it read to the window end when its reads
-/// stopped ([`Collected::stop`]: the run's budget, GitHub's rate limit or throttle), when the
-/// fact budget or an unanswered fact query left a watched item's facts for a later run
-/// ([`Collected::facts_left`]), or when it holds its cursor because its item facts cannot be
-/// read (`facts_held`). An item held past the window end is no stop: the stream read to the
-/// window's end.
+/// stopped ([`Collected::stop`]), when a spent budget or unanswered query left a watched item's
+/// facts for a later run ([`Collected::facts_left`]), or when it holds its cursor because its
+/// item facts cannot be read (`facts_held`). An item held past the window end is no stop: the
+/// stream read to the window's end.
 fn emit_repository(
     stream: &str,
     collected: Result<Collected>,

@@ -187,6 +187,15 @@ fn a_public_backlog_cannot_spend_the_installed_repositorys_rest_budget() -> Resu
     )?;
     let outcome = run(&fake, &request, &listing(&[UPSTREAM], true)?)?;
 
+    let saved: Value = serde_json::from_slice(&std::fs::read(request.state_dir.join(STATE_FILE))?)?;
+    assert!(
+        saved
+            .as_object()
+            .context("saved rotation state")?
+            .get("first")
+            .is_none(),
+        "{saved}"
+    );
     assert_eq!(fake.get_log.borrow().first(), Some(&first));
     assert_eq!(
         cursor_of(&outcome, &installed_stream)?.as_deref(),

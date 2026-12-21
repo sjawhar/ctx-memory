@@ -194,8 +194,8 @@ pub(super) struct HeadFacts {
     pub(super) reviews: Vec<HeadReview>,
     pub(super) required: Vec<RequiredCheck>,
     pub(super) complete: bool,
-    /// GitHub's `mergeStateStatus`. Computing it costs GitHub a trial merge, so only the head
-    /// read of a request GitHub gives no review decision asks for it ([`heads_query`]).
+    /// GitHub's `mergeStateStatus`. Computing it costs GitHub a trial merge, so only head
+    /// reads for requests that could be ready ask for it ([`heads_query`]).
     pub(super) merge_state: Option<MergeState>,
     /// GitHub reports no check and no status on the head (`statusCheckRollup` null or with no
     /// context), and every other fact of the head is read: the head has no required check

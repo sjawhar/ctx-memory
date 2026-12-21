@@ -38,8 +38,8 @@ pub(super) struct Collected {
     /// What became of each pending review request the stream's fact reads found.
     pub(super) requests: Vec<RequestLine>,
     pub(super) held: usize,
-    /// Whether the fact budget, or a fact query GitHub did not answer, left a watched item's
-    /// facts for a later run ([`super::facts::Followed::held`]).
+    /// Whether a spent budget or unanswered query left a watched item's facts for a later
+    /// run ([`super::facts::Followed::held`]).
     pub(super) facts_left: bool,
     pub(super) cursor: String,
     /// The issue `cursor` resumes after in its second, which a pattern names, so the cursor does
