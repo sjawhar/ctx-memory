@@ -22,6 +22,7 @@ pub struct Facts<'a> {
     pub stream: &'a str,
     pub author: Option<&'a str>,
     pub author_id: Option<&'a str>,
+    pub gmail_relay: Option<&'a crate::source::gmail::Relay>,
     /// Who wrote it, as the eligibility rule tells.
     pub author_kind: AuthorKind,
     pub title: Option<&'a str>,
@@ -36,6 +37,7 @@ impl<'a> Facts<'a> {
             stream: &message.stream,
             author: message.author.as_deref(),
             author_id: message.author_id.as_deref(),
+            gmail_relay: message.gmail_relay.as_ref(),
             author_kind: message.author_kind,
             title: message.title.as_deref(),
         }
@@ -49,6 +51,7 @@ impl<'a> Facts<'a> {
             stream: &cited.stream,
             author: cited.author.as_deref(),
             author_id: cited.author_id.as_deref(),
+            gmail_relay: cited.gmail_relay.as_ref(),
             author_kind: cited.author_kind,
             title: cited.title.as_deref(),
         }
@@ -98,24 +101,28 @@ fn colleague(facts: &Facts<'_>, config: &Config) -> bool {
         Some("slack") => facts
             .author_id
             .is_some_and(|id| tiers.slack_user_ids.iter().any(|known| known == id)),
-        Some("gmail") => facts.author.and_then(address).is_some_and(|address| {
-            address.rsplit_once('@').is_some_and(|(_, domain)| {
-                tiers
-                    .email_domains
-                    .iter()
-                    .any(|known| known.eq_ignore_ascii_case(domain))
-            })
-        }),
+        Some("gmail") => {
+            let matches_domain = |address: &str| {
+                address.rsplit_once('@').is_some_and(|(_, domain)| {
+                    tiers
+                        .email_domains
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(domain))
+                })
+            };
+            // Invariant: a message's tier is never higher than the one its `From` alone gives.
+            // Every header beyond `From` (X-Original-From, Reply-To, List-Post) is written by the
+            // sender, so a relay's original sender can only take tier 2 away: `From` must be a
+            // colleague's, and so must the original of a relay.
+            facts
+                .author
+                .and_then(crate::source::gmail::single_mailbox)
+                .as_deref()
+                .is_some_and(matches_domain)
+                && facts
+                    .gmail_relay
+                    .is_none_or(|relay| relay.original.as_deref().is_some_and(matches_domain))
+        }
         _ => false,
     }
-}
-
-/// The address in `Name <address>`, or the whole text when it is one.
-fn address(author: &str) -> Option<&str> {
-    let address = match (author.rfind('<'), author.rfind('>')) {
-        (Some(open), Some(close)) if open < close => author.get(open + 1..close)?,
-        _ => author,
-    }
-    .trim();
-    address.contains('@').then_some(address)
 }

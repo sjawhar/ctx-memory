@@ -168,6 +168,9 @@ pub struct Message {
     /// how a quote of it is tiered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// The original mailbox of list-distributed Gmail, if its headers identify one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gmail_relay: Option<crate::source::gmail::Relay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,6 +267,9 @@ pub struct Cited {
     /// The kind of the source that delivered it, as a message's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// The same list-distributed Gmail facts as a message carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gmail_relay: Option<crate::source::gmail::Relay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -527,13 +533,16 @@ fn message(
     cited: bool,
 ) -> Message {
     let record = &stored.record;
+    let kind = sources.kind(&stored.source);
+    let (author, gmail_relay) = source_author(kind, &record.raw, record.author.clone());
     Message {
         pointer: record.pointer.clone(),
         window: stored.window.clone(),
         ts: record.ts,
         stream: record.stream.clone(),
-        kind: sources.kind(&stored.source).map(str::to_owned),
-        author: record.author.clone(),
+        kind: kind.map(str::to_owned),
+        gmail_relay,
+        author,
         author_id: record.author_id.clone(),
         author_kind: eligibility.author_kind(record),
         title: record.title.clone(),
@@ -541,6 +550,21 @@ fn message(
         new,
         cited,
     }
+}
+
+/// A stored record's author and, for Gmail, its list relay ([`crate::source::gmail::relay`]).
+/// An older Gmail record whose `From` header name had another case was stored with no author,
+/// so its `From` is read from the stored message.
+fn source_author(
+    kind: Option<&str>,
+    raw: &serde_json::Value,
+    author: Option<String>,
+) -> (Option<String>, Option<crate::source::gmail::Relay>) {
+    if kind != Some("gmail") {
+        return (author, None);
+    }
+    let author = author.or_else(|| crate::source::gmail::header(raw, "From").map(str::to_owned));
+    (author, crate::source::gmail::relay(raw))
 }
 
 /// The context source's answer for the thread `input` names, read here, or `None` when the tree
@@ -778,18 +802,21 @@ fn cited_excerpts<'p>(
         };
         let record = stored.record;
         let verdict = eligibility.verdict(&record);
+        let kind = sources.kind(&stored.source);
+        let (author, gmail_relay) = source_author(kind, &record.raw, record.author);
         found.push((
             own_unit,
             Cited {
                 excerpt: excerpt(&record.text, quote.as_deref()),
                 eligible: verdict.kept(),
                 author_kind: verdict.author_kind,
-                kind: sources.kind(&stored.source).map(str::to_owned),
+                gmail_relay,
+                kind: kind.map(str::to_owned),
                 pointer,
                 cited_by,
                 ts: record.ts,
                 stream: record.stream,
-                author: record.author,
+                author,
                 author_id: record.author_id,
                 title: record.title,
             },

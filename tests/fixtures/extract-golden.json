@@ -13,12 +13,15 @@
     "metrics/daily-spend-2026-11-13.md": "---\ntype: metric\nstatus: current\ntitle: \"Daily spend 2026-11-13\"\nname: \"daily spend\"\nvalue: 120\nunit: \"USD\"\nas_of: 2026-11-13\nquotes:\n  - quote: \"Daily spend: 120 USD for November 13.\"\n    source: \"slack:C0EXAMPLE06/1794600000.000100\"\n    tier: 1\n---\nDaily spend: 120 USD.\n",
     "questions/launch-date.md": "---\ntype: question\nstatus: answered\ntitle: 'When does the widget release launch?'\nquestion: When does the widget release launch?\nrevisit_by: 2026-11-13\nowner: Kim Lee\nquotes:\n  - quote: \"Could someone confirm the launch date for the widget release?\"\n    source: \"slack:C0EXAMPLE01/1793000000.000100\"\n    tier: 1\n  - quote: \"The widget release launches on November 12\"\n    source: \"slack:C0EXAMPLE01/1793003600.000100\"\n    tier: 2\n---\nAsked in the release channel.\n\n## Changes\n\n- 2026-10-30 answered: \"The widget release launches on November 12\" (slack:C0EXAMPLE01/1793003600.000100)\n"
   },
-  "renderer_version": 2,
+  "renderer_version": 3,
   "thread": "slack:C0EXAMPLE01/1793000000.000100",
   "tiers": {
     "agent": 3,
     "calendar": 3,
     "mail colleague": 2,
+    "mail relay colleague": 2,
+    "mail relay outside": 1,
+    "mail relay unknown": 1,
     "slack colleague": 2,
     "slack other": 1,
     "transcript": 3

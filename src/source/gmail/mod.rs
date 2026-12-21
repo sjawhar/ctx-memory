@@ -20,6 +20,7 @@
 mod addresses;
 mod fetch;
 mod lists;
+mod relay;
 mod render;
 
 use anyhow::{bail, Context as _, Result};
@@ -37,7 +38,39 @@ use fetch::{
 use lists::ExcludedLists;
 pub(super) use lists::EXCLUDE_LIST_IDS_ENV;
 
+pub(crate) use relay::relay;
+pub use relay::Relay;
 pub use render::record_from_message;
+
+/// The single mailbox an address header names, or none when it names several or cannot be read.
+pub(crate) fn single_mailbox(header: &str) -> Option<String> {
+    let mut addresses = addresses::mailboxes(header).addresses.into_iter();
+    let address = addresses.next()?;
+    addresses.next().is_none().then_some(address)
+}
+
+/// The first value of a Gmail header ([`headers`]).
+pub(crate) fn header<'a>(raw: &'a Value, name: &str) -> Option<&'a str> {
+    headers(raw, name).next()
+}
+
+/// Every value of a Gmail header, in order, with its field name compared without regard to ASCII
+/// case.
+pub(crate) fn headers<'a: 'n, 'n>(
+    raw: &'a Value,
+    name: &'n str,
+) -> impl Iterator<Item = &'a str> + 'n {
+    raw.pointer("/payload/headers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(move |header| {
+            let key = header.get("name")?.as_str()?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| header.get("value").and_then(Value::as_str))
+                .flatten()
+        })
+}
 
 /// The operations this source's hello declares, for a fetch and a resolve alike.
 pub(super) const OPS: &[Op] = &[Op::Fetch, Op::Resolve];

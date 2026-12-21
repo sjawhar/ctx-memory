@@ -45,7 +45,7 @@
       "question": "When does it launch?",
       "first_source": {"pointer": "slack:C0EXAMPLE01/1793000000.000100", "quote": "confirm the launch date"},
       "quotes": [{"pointer": "slack:C0EXAMPLE01/1793000000.000100", "quote": "confirm the launch date"}],
-      "other_quotes": ["github:example-org/widgets#7"]
+      "other_quotes": ["github:example-org/widgets#7", "gmail:0000000000000001"]
     }
   ],
   "cited": [
@@ -58,6 +58,18 @@
       "author": "octocat",
       "author_kind": "person",
       "excerpt": "The launch waits on the build.",
+      "eligible": true
+    },
+    {
+      "pointer": "gmail:0000000000000001",
+      "cited_by": ["questions/launch-date.md"],
+      "ts": "2026-10-29T09:00:00Z",
+      "stream": "me",
+      "kind": "gmail",
+      "gmail_relay": {"original": "writer@outside.example"},
+      "author": "List <updates@example.com>",
+      "author_kind": "person",
+      "excerpt": "The build is ready.",
       "eligible": true
     }
   ],

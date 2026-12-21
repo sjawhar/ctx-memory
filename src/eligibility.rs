@@ -41,7 +41,7 @@ use sha2::{Digest as _, Sha256};
 use crate::config::{SourceConfig, TreeConfig};
 use crate::exclude::glob;
 use crate::record::Record;
-use crate::source::gmail::{notification_rule, NotificationRule};
+use crate::source::gmail::{header, notification_rule, NotificationRule};
 use crate::windows::{self, Window};
 use raw::GithubRaw;
 
@@ -876,21 +876,6 @@ fn is_commit(pointer: &str) -> bool {
             .next()
             .is_some_and(|repository| repository.contains('@'))
     })
-}
-
-/// A header of a mail the Gmail source stored whole, its name matched without regard to case.
-fn header<'a>(raw: &'a Value, name: &str) -> Option<&'a str> {
-    raw.pointer("/payload/headers")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|header| {
-            header
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|found| found.eq_ignore_ascii_case(name))
-        })?
-        .get("value")
-        .and_then(Value::as_str)
 }
 
 /// The byte a rule's fingerprint writes after each setting it reads. No UTF-8 text holds it, so

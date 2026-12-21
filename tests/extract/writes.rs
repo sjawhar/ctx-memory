@@ -519,6 +519,57 @@ fn a_gmail_thread_over_two_months_is_linked_from_its_newest_month() -> Result<()
     Ok(())
 }
 
+/// Extraction writes the outside sender's tier, not the list's configured domain.
+#[test]
+fn a_gmail_relay_writes_the_original_senders_tier() -> Result<()> {
+    use base64::Engine as _;
+
+    let mut world = World::new("extract-gmail-relay-tier")?;
+    let pointer = "gmail:0000000000000001";
+    let quote = "I will publish the release notes by November 6";
+    let message = json!({
+        "id": "0000000000000001",
+        "threadId": "cccccccccccccccc",
+        "internalDate": "1793350800000",
+        "payload": {
+            "mimeType": "text/plain",
+            "headers": [
+                {"name": "From", "value": "'Outside' via List <announcements@example.com>"},
+                {"name": "List-Id", "value": "<announcements.example.com>"},
+                {"name": "X-Original-From", "value": "Outside <outside@partner.example>"}
+            ],
+            "body": {"data": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(quote)}
+        }
+    });
+    let record = ctx_memory::source::gmail::record_from_message(&message)?;
+    world.window(W1, &[("gmail", serde_json::to_value(record)?)])?;
+    world.start()?;
+    world.model.answer(&json!({
+        "records": [],
+        "new_records": [{
+            "key": "publish-release-notes", "type": "commitment",
+            "title": "Publish the release notes",
+            "item": "Publish the release notes.",
+            "owner": "Outside", "owner_note": null, "date": "2026-11-06",
+            "waiting_on": [], "state": "open",
+            "quotes": [{"pointer": pointer, "quote": quote}]
+        }],
+        "dispositions": []
+    }))?;
+
+    let output = world.extract(&["--session", "test-run", pointer])?;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    assert_eq!(outcome(&output, pointer)?, "written");
+    let record = world.read(COMMITMENT)?;
+    assert!(
+        record.contains(&format!(
+            "  - quote: \"{quote}\"\n    source: \"{pointer}\"\n    tier: 1\n"
+        )),
+        "{record}"
+    );
+    Ok(())
+}
+
 /// A verdict applied a second time, after the ledger entry was lost, puts nothing: the record
 /// keeps the bytes the first write gave it, no commit is made, and the entry is `unchanged`.
 #[test]

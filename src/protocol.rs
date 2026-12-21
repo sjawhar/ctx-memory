@@ -46,8 +46,8 @@ use crate::{ledger, marker};
 ///   ([`ThreadStamp`]), and the server writes that thread's ledger entry ([`crate::ledger`]),
 ///   puts its `Ctx-Thread` and `Ctx-Extractor` trailers on the commit, and answers with the
 ///   entry ([`StampedChange`]); a stamped change may have no puts. `thread --unit` reads one
-///   thread's unit ([`crate::unit`]). Both are additions: what a client of protocol 5 sends means
-///   what it meant.
+///   thread's unit ([`crate::unit`]), including list-relayed Gmail's original sender for tiering.
+///   Both are additions: what a client of protocol 5 sends means what it meant.
 pub const VERSION: u32 = 6;
 
 /// The header in which a request names its deadline: the milliseconds its client will still

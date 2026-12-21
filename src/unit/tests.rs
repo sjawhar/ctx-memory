@@ -244,3 +244,612 @@ fn a_taken_context_access_leaves_withheld_behind() {
     assert!(matches!(access.take(), ContextAccess::Withheld));
     assert!(matches!(access, ContextAccess::Withheld));
 }
+
+/// A Gmail message's headers, named for what it shows; how the unit reads it ([`DIRECT`],
+/// [`UNKNOWN`] or the original mailbox of a relay); and the tier a quote of it takes when
+/// `example.com` is the colleague domain.
+type TierCase = (
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    &'static str,
+    u8,
+);
+
+/// A case the unit gives no `gmail_relay`: `From` is its author.
+const DIRECT: &str = "direct";
+
+/// A relay whose headers name no one original mailbox.
+const UNKNOWN: &str = "unknown relay";
+
+/// The case also cited from another thread.
+const OUTSIDE_RELAY: &str = "outside sender relayed by a colleague-domain list";
+
+/// The case stored as an older record was: its `From` header name in another case gave it no
+/// author. It is also cited from another thread.
+const STORED_WITHOUT_AUTHOR: &str = "older record whose fRoM header gave no author";
+
+/// Where a wrong reading of a case's headers could give its tier too, the headers are chosen so
+/// that the wrong reading gives the other tier: an outside list's `From`, or a colleague's
+/// mailbox first.
+const GMAIL_TIER_CASES: &[TierCase] = &[
+    (
+        OUTSIDE_RELAY,
+        &[
+            ("From", "'Outside' via List <announcements@example.com>"),
+            ("List-Id", "Announcements <announcements.example.com>"),
+            ("X-Original-From", "Outside <outside@partner.example>"),
+            ("Reply-To", "announcements@example.com"),
+        ],
+        "outside@partner.example",
+        1,
+    ),
+    (
+        "direct colleague",
+        &[("From", "Colleague <person@example.com>")],
+        DIRECT,
+        2,
+    ),
+    (
+        "colleague relayed by a colleague-domain list",
+        &[
+            ("From", "'Colleague' via List <announcements@example.com>"),
+            ("List-Id", "<announcements.example.com>"),
+            ("X-Original-From", "Colleague <person@example.com>"),
+            ("Reply-To", "outside@partner.example"),
+        ],
+        "person@example.com",
+        2,
+    ),
+    // This and the two outside-list cases below keep main's tier 1: their `From` is outside, and
+    // an outside sender could write the same X-Original-From, List-Post and Reply-To itself.
+    (
+        "colleague relayed by an outside list",
+        &[
+            ("From", "'Colleague' via List <updates@lists.example.net>"),
+            ("List-Id", "<updates.lists.example.net>"),
+            ("X-Original-From", "Colleague <person@example.com>"),
+        ],
+        "person@example.com",
+        1,
+    ),
+    (
+        "outside From that writes X-Original-From a colleague",
+        &[
+            ("From", "Vendor Billing <billing@vendor.example>"),
+            ("X-Original-From", "Boss <boss@example.com>"),
+        ],
+        "boss@example.com",
+        1,
+    ),
+    (
+        "outside From that is its own List-Post, Reply-To a colleague",
+        &[
+            ("From", "billing@vendor.example"),
+            ("List-Post", "<mailto:billing@vendor.example>"),
+            ("Reply-To", "Boss <boss@example.com>"),
+        ],
+        "boss@example.com",
+        1,
+    ),
+    (
+        "From is a colleague-domain list's List-Post, Reply-To a colleague",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("List-Post", "<mailto:announcements@example.com>"),
+            ("Reply-To", "Colleague <person@example.com>"),
+        ],
+        "person@example.com",
+        2,
+    ),
+    (
+        "From is List-Post, Reply-To an outside sender",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("Sender", "announcements+bounces@lists.example.net"),
+            ("List-Post", "<mailto:announcements@example.com>"),
+            ("Reply-To", "outside@partner.example"),
+        ],
+        "outside@partner.example",
+        1,
+    ),
+    (
+        "From is List-Post, no X-Original-From or Reply-To",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("List-Id", "<announcements.example.com>"),
+            ("List-Post", "<mailto:announcements@example.com>"),
+        ],
+        UNKNOWN,
+        1,
+    ),
+    (
+        "From is List-Post, Reply-To the list",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("List-Id", "<announcements.example.com>"),
+            ("List-Post", "<mailto:announcements@example.com>"),
+            ("Reply-To", "announcements@example.com"),
+        ],
+        UNKNOWN,
+        1,
+    ),
+    (
+        "From is List-Post, Reply-To the list's +owners address",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("List-Post", "<mailto:announcements@example.com>"),
+            ("Reply-To", "announcements+owners@example.com"),
+        ],
+        UNKNOWN,
+        1,
+    ),
+    (
+        "X-Original-From an outside sender, From a colleague",
+        &[
+            ("From", "Colleague <person@example.com>"),
+            ("X-Original-From", "outside@partner.example"),
+        ],
+        "outside@partner.example",
+        1,
+    ),
+    (
+        "lower-case list-post with MAILTO, Reply-To an outside sender",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("list-id", "<announcements.example.com>"),
+            ("list-post", "<MAILTO:announcements@example.com>"),
+            ("reply-to", "outside@partner.example"),
+        ],
+        "outside@partner.example",
+        1,
+    ),
+    (
+        "outside list's From is List-Post, lower-case reply-to a colleague",
+        &[
+            ("From", "List <updates@lists.example.net>"),
+            ("List-Post", "<mailto:updates@lists.example.net>"),
+            ("reply-to", "Colleague <person@example.com>"),
+        ],
+        "person@example.com",
+        1,
+    ),
+    (
+        "From is List-Post, two Reply-To mailboxes",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("List-Id", "<announcements.example.com>"),
+            ("List-Post", "<mailto:announcements@example.com>"),
+            ("Reply-To", "person@example.com, outside@partner.example"),
+        ],
+        UNKNOWN,
+        1,
+    ),
+    (
+        "mixed-case X-Original-From a colleague, outside list",
+        &[
+            ("From", "List <updates@lists.example.net>"),
+            ("lIsT-iD", "<updates.lists.example.net>"),
+            ("x-orIginal-frOm", "Colleague <PERSON@EXAMPLE.COM>"),
+        ],
+        "person@example.com",
+        1,
+    ),
+    (
+        "direct From with a second angle-addr",
+        &[("From", "<person@example.com> <outside@partner.example>")],
+        DIRECT,
+        1,
+    ),
+    (
+        "direct colleague From with an outside address in a comment",
+        &[(
+            "From",
+            "Colleague <person@example.com> (copy <someone@outside.example>)",
+        )],
+        DIRECT,
+        2,
+    ),
+    (
+        "X-Original-From with a second angle-addr",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("List-Post", "<mailto:announcements@example.com>"),
+            (
+                "X-Original-From",
+                "<person@example.com> <outside@partner.example>",
+            ),
+        ],
+        UNKNOWN,
+        1,
+    ),
+    (
+        "unusable X-Original-From does not fall back to a colleague Reply-To",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("List-Post", "<mailto:announcements@example.com>"),
+            (
+                "X-Original-From",
+                "outside@partner.example, person@example.com",
+            ),
+            ("Reply-To", "Colleague <person@example.com>"),
+        ],
+        UNKNOWN,
+        1,
+    ),
+    (
+        "list without X-Original-From or List-Post reads as direct",
+        &[
+            ("From", "List <alias@example.com>"),
+            ("Sender", "announcements+bounces@lists.example.net"),
+            ("Reply-To", "outside@partner.example"),
+        ],
+        DIRECT,
+        2,
+    ),
+    (
+        "colleague list post, From not rewritten, Reply-To an outside sender",
+        &[
+            ("From", "person@example.com"),
+            ("List-Id", "<updates.lists.example.net>"),
+            ("List-Post", "<mailto:updates@example.com>"),
+            ("Reply-To", "outside@partner.example"),
+        ],
+        DIRECT,
+        2,
+    ),
+    (
+        "colleague list post, From not rewritten",
+        &[
+            ("From", "person@example.com"),
+            ("List-Id", "<updates.lists.example.net>"),
+            ("List-Post", "<mailto:updates@example.com>"),
+        ],
+        DIRECT,
+        2,
+    ),
+    (
+        "List-Post holds comments and an https URL, then From as a percent-encoded mailto",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("List-Id", "<unrelated.lists.example.net>"),
+            (
+                "List-Post",
+                "(Post (here)) <https://lists.example.net/post> (web), \
+                 (mail) <mailto:announcements%40example.com?subject=hello>",
+            ),
+        ],
+        UNKNOWN,
+        1,
+    ),
+    (
+        "X-Original-From with a quoted local part",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("List-Post", "<mailto:announcements@example.com>"),
+            ("X-Original-From", "\"writer@alias\"@example.com"),
+        ],
+        "writer@alias@example.com",
+        2,
+    ),
+    (
+        "X-Original-From the colleague in From",
+        &[
+            ("From", "person@example.com"),
+            ("List-Id", "<updates.lists.example.net>"),
+            ("X-Original-From", "person@example.com"),
+        ],
+        "person@example.com",
+        2,
+    ),
+    (
+        "X-Original-From the list address",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("List-Post", "<mailto:announcements@example.com>"),
+            ("X-Original-From", "announcements@example.com"),
+        ],
+        UNKNOWN,
+        1,
+    ),
+    (
+        "X-Original-From quoting a colleague address in an outside local part",
+        &[
+            ("From", "List <announcements@example.com>"),
+            (
+                "X-Original-From",
+                "\"<person@example.com>\"@outside.example",
+            ),
+        ],
+        "<person@example.com>@outside.example",
+        1,
+    ),
+    (
+        "From is the List-Post address of a to= query",
+        &[
+            ("From", "announcements@example.com"),
+            ("List-Post", "<mailto:?to=announcements%40example.com>"),
+        ],
+        UNKNOWN,
+        1,
+    ),
+    (
+        "direct outside sender, Reply-To a colleague",
+        &[
+            ("From", "outside@partner.example"),
+            ("Reply-To", "person@example.com"),
+        ],
+        DIRECT,
+        1,
+    ),
+    (
+        "colleague relayed with a List-Post comment naming the colleague",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("X-Original-From", "person@example.com"),
+            (
+                "List-Post",
+                "<mailto:announcements@example.com> (Help: <mailto:person@example.com>)",
+            ),
+        ],
+        "person@example.com",
+        2,
+    ),
+    (
+        "direct From quoting a colleague address in an outside local part",
+        &[("From", "\"<person@example.com>\"@outside.example")],
+        DIRECT,
+        1,
+    ),
+    (
+        "direct From with two mailboxes, an outside one first",
+        &[("From", "outside@partner.example, person@example.com")],
+        DIRECT,
+        1,
+    ),
+    (
+        "direct From with two mailboxes, a colleague's first",
+        &[("From", "person@example.com, outside@partner.example")],
+        DIRECT,
+        1,
+    ),
+    (
+        "From with two mailboxes, one the List-Post address",
+        &[
+            ("From", "outside@partner.example, announcements@example.com"),
+            ("List-Post", "<mailto:announcements@example.com>"),
+            ("Reply-To", "person@example.com"),
+        ],
+        DIRECT,
+        1,
+    ),
+    (
+        "two X-Original-From fields, a colleague's first, Reply-To a colleague",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("List-Post", "<mailto:announcements@example.com>"),
+            ("X-Original-From", "person@example.com"),
+            ("X-Original-From", "outside@partner.example"),
+            ("Reply-To", "person@example.com"),
+        ],
+        UNKNOWN,
+        1,
+    ),
+    (
+        "From is List-Post, two Reply-To fields, a colleague's first",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("List-Post", "<mailto:announcements@example.com>"),
+            ("Reply-To", "person@example.com"),
+            ("Reply-To", "outside@partner.example"),
+        ],
+        UNKNOWN,
+        1,
+    ),
+    (
+        "From is the address of a second List-Post field",
+        &[
+            ("From", "List <announcements@example.com>"),
+            ("List-Post", "<mailto:other@lists.example.net>"),
+            ("List-Post", "<mailto:announcements@example.com>"),
+        ],
+        UNKNOWN,
+        1,
+    ),
+    (
+        "outside From in a second List-Post field, Reply-To a colleague",
+        &[
+            ("From", "outside@partner.example"),
+            ("List-Post", "<mailto:updates@lists.example.net>"),
+            ("List-Post", "<mailto:outside@partner.example>"),
+            ("Reply-To", "person@example.com"),
+        ],
+        UNKNOWN,
+        1,
+    ),
+    (
+        STORED_WITHOUT_AUTHOR,
+        &[("fRoM", "Person <person@example.com>")],
+        DIRECT,
+        2,
+    ),
+];
+
+/// A tree at `root` whose Gmail thread `cccccccccccccccc` holds one message of each of
+/// [`GMAIL_TIER_CASES`], its pointer the case's index, and whose record cites two messages of
+/// another thread: the [`OUTSIDE_RELAY`] case and the [`STORED_WITHOUT_AUTHOR`] case.
+fn gmail_tier_tree(root: &Path) -> Result<()> {
+    use serde_json::json;
+
+    let data = tree(root)?;
+    // `window` stores records under the source id `github`; here that source is Gmail.
+    std::fs::write(
+        root.join("ctx.toml"),
+        format!(
+            "version = 1\nid = \"unit\"\ndata_dir = \"{}\"\n\n[[sources]]\nid = \"github\"\n\
+             kind = \"gmail\"\n",
+            root.join("data").display()
+        ),
+    )?;
+    std::fs::write(
+        root.join("questions/fix.md"),
+        "---\ntype: question\nstatus: open\nquestion: Does the fix hold?\nsource: \
+         gmail:0000000000000000\n---\nThe reports are gmail:00000000000000ff and \
+         gmail:00000000000000fe.\n",
+    )?;
+    let make = |id: &str, thread: &str, headers: &[(&str, &str)]| {
+        let headers: Vec<_> = headers
+            .iter()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect();
+        crate::source::gmail::record_from_message(&json!({
+            "id": id,
+            "threadId": thread,
+            "internalDate": "1792944000000",
+            "payload": {"headers": headers, "body": {"data": "dGV4dA"}}
+        }))
+    };
+    let headers_of = |name: &str| {
+        GMAIL_TIER_CASES
+            .iter()
+            .find(|case| case.0 == name)
+            .map(|case| case.1)
+            .with_context(|| format!("the case {name}"))
+    };
+    let mut records = Vec::new();
+    for (index, (name, headers, ..)) in GMAIL_TIER_CASES.iter().enumerate() {
+        let mut record = make(&format!("{index:016x}"), "cccccccccccccccc", headers)?;
+        if *name == STORED_WITHOUT_AUTHOR {
+            record.author = None;
+        }
+        records.push(record);
+    }
+    records.push(make(
+        "00000000000000ff",
+        "dddddddddddddddd",
+        headers_of(OUTSIDE_RELAY)?,
+    )?);
+    let mut older = make(
+        "00000000000000fe",
+        "dddddddddddddddd",
+        headers_of(STORED_WITHOUT_AUTHOR)?,
+    )?;
+    older.author = None;
+    records.push(older);
+    window(&data, "20261025T130000Z-0000", 13, &records)
+}
+
+/// How the unit's JSON `wire`, as the extractor gets it, reads each message of `unit`, its
+/// deserialized copy, by pointer: `gmail_relay` as [`DIRECT`] when absent, [`UNKNOWN`] for `{}`,
+/// the mailbox for `{"original": …}` and nothing else; its tier; and the tier the same message
+/// takes with its `gmail_relay` taken out, which is the tier its `From` alone gives.
+fn message_reads<'a>(
+    wire: &'a serde_json::Value,
+    unit: &'a super::Unit,
+    config: &crate::extract_toml::Config,
+) -> Result<BTreeMap<&'a str, (&'a str, u8, u8)>> {
+    use crate::extract::tier::{tier, Facts};
+
+    wire.get("messages")
+        .and_then(serde_json::Value::as_array)
+        .context("the unit's messages")?
+        .iter()
+        .zip(&unit.messages)
+        .map(|(view, message)| -> Result<_> {
+            let relay = match view.get("gmail_relay") {
+                None => Some(DIRECT),
+                Some(relay) => match relay.as_object() {
+                    Some(object) if object.is_empty() => Some(UNKNOWN),
+                    Some(object) if object.len() == 1 => {
+                        object.get("original").and_then(serde_json::Value::as_str)
+                    }
+                    _ => None,
+                },
+            }
+            .unwrap_or("malformed gmail_relay");
+            let rank = tier(&Facts::of_message(message), config);
+            let mut plain = view.clone();
+            if let Some(object) = plain.as_object_mut() {
+                object.remove("gmail_relay");
+            }
+            let plain: super::Message = serde_json::from_value(plain)?;
+            let from_alone = tier(&Facts::of_message(&plain), config);
+            Ok((message.pointer.as_str(), (relay, rank, from_alone)))
+        })
+        .collect()
+}
+
+/// A stored Gmail relay is tiered by the original sender, not the list's address, and other
+/// mail by its `From`. The same rule applies when the mail is an excerpt cited from another
+/// thread.
+#[test]
+fn gmail_relay_tiers_follow_the_original_sender() -> Result<()> {
+    use crate::extract::tier::{tier, Facts};
+    use crate::extract_toml::Config;
+    use serde_json::json;
+
+    let root = scratch("gmail-relay-tiers")?;
+    let _remove = RemoveOnDrop(root.clone());
+    gmail_tier_tree(&root)?;
+    let context = Context::open_isolated(&root, &root.join("gmail-state"))?;
+    let unit = build(
+        &context,
+        "gmail:thread/cccccccccccccccc",
+        OPTIONS,
+        ContextAccess::Withheld,
+    )?;
+    let wire = serde_json::to_value(&unit)?;
+    let unit: super::Unit = serde_json::from_value(wire.clone())?;
+    let config = Config::from_json(&json!({"tiers": {"email_domains": ["example.com"]}}))?;
+    let read = message_reads(&wire, &unit, &config)?;
+    assert_eq!(read.len(), GMAIL_TIER_CASES.len(), "{read:?}");
+    // The invariant, over every case: no header but `From` raises a tier. A message never takes a
+    // tier above the one the same facts give with no relay, which is what its `From` alone gives.
+    let above: Vec<String> = GMAIL_TIER_CASES
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (name, ..))| {
+            let (_, rank, from_alone) = read.get(format!("gmail:{index:016x}").as_str())?;
+            (rank > from_alone).then(|| format!("{name}: tier {rank} above {from_alone}"))
+        })
+        .collect();
+    assert_eq!(above, Vec::<String>::new());
+    let wrong: Vec<String> = GMAIL_TIER_CASES
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (name, _, want_relay, want_tier))| {
+            match read.get(format!("gmail:{index:016x}").as_str()) {
+                Some((relay, rank, _)) if (*relay, *rank) == (*want_relay, *want_tier) => None,
+                Some((relay, rank, _)) => Some(format!(
+                    "{name}: {relay}, tier {rank}; want {want_relay}, tier {want_tier}"
+                )),
+                None => Some(format!("{name}: not in the unit")),
+            }
+        })
+        .collect();
+    assert_eq!(wrong, Vec::<String>::new());
+    let cited: BTreeMap<_, _> = unit
+        .cited
+        .iter()
+        .map(|cited| {
+            (
+                cited.pointer.as_str(),
+                tier(&Facts::of_cited(cited), &config),
+            )
+        })
+        .collect();
+    assert_eq!(
+        cited,
+        BTreeMap::from([("gmail:00000000000000fe", 2), ("gmail:00000000000000ff", 1)])
+    );
+    Ok(())
+}
+
+/// Removes a scratch directory when it goes out of scope, a failed assert's unwinding included.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        // A directory that cannot be removed is left for the temporary directory's own cleanup.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

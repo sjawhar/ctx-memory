@@ -24,7 +24,7 @@ pub(super) fn record_from_message_with_scheme(message: &Value, scheme: &str) -> 
     let id = required_string(message, "id", "Gmail message")?;
     let thread_id = required_string(message, "threadId", "Gmail message")?;
     let headers = gmail_headers(message);
-    let author = headers.get("From").cloned();
+    let author = super::header(message, "From").map(str::to_owned);
     let title = headers.get("Subject").cloned();
     Ok(Record {
         pointer: format!("{scheme}:{id}"),
