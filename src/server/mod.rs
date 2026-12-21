@@ -1877,12 +1877,8 @@ mod tests {
         ))
     }
 
-    /// [`serving`] for the routes the deadline tests send to, counting each request once the
-    /// request log has stamped its arrival, the moment its deadline counts from, and before the
-    /// web-page check or any handler runs: a test that waits on the count knows each counted
-    /// request's deadline is already running. The stack is [`super::router`]'s, built here so the
-    /// counter can sit inside the request log without a change to the server's own code: the
-    /// routes, the web-page check of the local door, the counter, the request log, the protocol.
+    /// [`serving`], counting each request as it reaches the server's real [`super::router`], in a
+    /// layer outside the request log: a test waits on the count to know its requests have arrived.
     fn serving_counted(
         shared: Arc<Shared>,
     ) -> Result<(
@@ -1890,49 +1886,21 @@ mod tests {
         tokio::runtime::Runtime,
         Arc<std::sync::atomic::AtomicUsize>,
     )> {
-        use axum::middleware::{from_fn_with_state, map_response};
-        use axum::routing::{get, post};
-
         let caller = super::identity::local("Ada <ada@example.com>")?;
-        let identity = super::Identity::Local(Arc::new(caller));
-        let door = identity.door();
         let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let router = axum::Router::new()
-            .route(protocol::COMMAND_ROUTE, post(super::command::command))
-            .route(protocol::PUT_ROUTE, post(super::write::put))
-            .route(protocol::MARKER_ROUTE, post(super::write::marker_advance))
-            .route(protocol::PAGE_ROUTE, post(super::write::marker_page))
-            .route(
-                protocol::SCOPED_CONTEXT_ROUTE,
-                get(super::context::scoped_context),
-            )
-            .with_state(super::Listener {
-                shared: Arc::clone(&shared),
-                identity,
-            })
-            .layer(from_fn_with_state(shared, super::no_web_page))
-            .layer(from_fn_with_state(Arc::clone(&arrivals), count_arrival))
-            .layer(from_fn_with_state(door, super::request_log::log))
-            .layer(map_response(super::name_protocol));
+        let router = super::router(shared, super::Identity::Local(Arc::new(caller))).layer(
+            axum::middleware::from_fn_with_state(Arc::clone(&arrivals), count_arrival),
+        );
         let (address, runtime) = serve(router)?;
         Ok((address, runtime, arrivals))
     }
 
-    /// Counts one request in `arrivals` and passes it on. It runs inside the request log, so it
-    /// requires the log's note, which carries the arrival stamp, to be on the request already.
+    /// Counts one request in `arrivals` and passes it on.
     async fn count_arrival(
         axum::extract::State(arrivals): axum::extract::State<Arc<std::sync::atomic::AtomicUsize>>,
         request: axum::extract::Request,
         next: axum::middleware::Next,
     ) -> axum::response::Response {
-        assert!(
-            request
-                .extensions()
-                .get::<super::request_log::Note>()
-                .and_then(super::request_log::Note::arrived)
-                .is_some(),
-            "a request was counted before the request log stamped its arrival"
-        );
         arrivals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         next.run(request).await
     }
@@ -2073,11 +2041,11 @@ mod tests {
     /// for the tree a holder keeps longer than the deadline `named` gives them, and a read and
     /// a context read that wait for an index build that ends after it, and answers each status.
     /// Each lock is held from the moment the server has counted every request of its group
-    /// ([`serving_counted`]), so a request a loaded machine sends late still waits: 2 s past
-    /// that moment, twice the 1 s deadline, when `named`; with no deadline, [`NO_DEADLINE_HOLD`]
-    /// on the tree, so a server that gave such requests a default of 30 s or less answers them
-    /// `504`. The requests have no client timeout: [`answered`] waits for them while the server
-    /// makes progress.
+    /// ([`serving_counted`]), so a request a loaded machine sends late still waits:
+    /// [`DEADLINE_HOLD`] past that moment when `named`; with no deadline, [`NO_DEADLINE_HOLD`] on
+    /// the tree, so a server that gave such requests a default of 30 s or less answers them `504`.
+    /// The requests have no client timeout: [`answered`] waits for them while the server makes
+    /// progress.
     fn waits_then_answers(label: &str, named: bool) -> Result<Answers> {
         let root =
             std::env::temp_dir().join(format!("ctx-deadline-{label}-{}", std::process::id()));
@@ -2092,9 +2060,9 @@ mod tests {
             )?)?);
             let (address, _runtime, arrivals) = serving_counted(Arc::clone(&shared))?;
             let deadline = || named.then(|| deadline_in(1));
-            let index_hold = std::time::Duration::from_secs(2);
+            let index_hold = DEADLINE_HOLD;
             let tree_hold = if named {
-                std::time::Duration::from_secs(2)
+                DEADLINE_HOLD
             } else {
                 NO_DEADLINE_HOLD
             };
@@ -2184,10 +2152,20 @@ mod tests {
         answers
     }
 
-    /// How long the no-deadline control holds the tree once its requests have arrived: past
-    /// 30 s, so it tells a request with no deadline from one a server gave a default of 30 s.
-    /// The command route's own default, [`crate::protocol::REQUEST_TIMEOUT`], is longer.
-    const NO_DEADLINE_HOLD: std::time::Duration = std::time::Duration::from_secs(31);
+    /// How long the no-deadline control holds the tree once its requests have arrived: 5 s past
+    /// 30 s, so it tells a request with no deadline from one a server gave a default of 30 s
+    /// with the same margin [`DEADLINE_HOLD`] leaves the named tests. The command route's own
+    /// default, [`crate::protocol::REQUEST_TIMEOUT`], is longer.
+    const NO_DEADLINE_HOLD: std::time::Duration = std::time::Duration::from_secs(35);
+
+    /// How long a deadline test holds each lock once its requests have been counted, against the
+    /// 1 s deadline they name. The count runs in a layer outside the request log, which stamps
+    /// the arrival a deadline counts from, in the same poll with no await between them; a 5 s
+    /// hold lets that one synchronous step be paused for up to 4 s before a request could reach
+    /// the lock with its deadline still running and be answered `200` where `504` is due. The
+    /// trade-off is chosen over counting after the stamp, which needs a seam in the server's own
+    /// code or a copy of `router()`'s stack that could drift from it.
+    const DEADLINE_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
 
     /// Waits until the server has counted `count` requests in `arrivals`, while it makes
     /// progress: another request counted, or a file under `root` changed
