@@ -71,40 +71,59 @@ fn read_mailbox(tokens: &[&Token], found: &mut Mailboxes) {
         }
         return;
     };
-    let (before, rest) = tokens.split_at(open);
+    let (before, mut rest) = tokens.split_at(open);
     display(before, found);
-    let inside = rest.get(1..).unwrap_or_default();
-    let close = inside
-        .iter()
-        .position(|token| matches!(token, Token::Special('>')))
-        .unwrap_or(inside.len());
-    let (angle, after) = inside.split_at(close);
-    // An obsolete route (`<@relay:name@domain>`) ends at its colon.
-    let start = angle
-        .iter()
-        .rposition(|token| matches!(token, Token::Special(':')))
-        .map_or(0, |colon| colon + 1);
-    if let Some(address) = addr_spec(angle.get(start..).unwrap_or_default()) {
-        found.addresses.push(address);
+    // Each angle-addr is a mailbox: a second one after the first is not display text.
+    loop {
+        let inside = rest.get(1..).unwrap_or_default();
+        let close = inside
+            .iter()
+            .position(|token| matches!(token, Token::Special('>')))
+            .unwrap_or(inside.len());
+        let (angle, after) = inside.split_at(close);
+        // An obsolete route (`<@relay:name@domain>`) ends at its colon.
+        let start = angle
+            .iter()
+            .rposition(|token| matches!(token, Token::Special(':')))
+            .map_or(0, |colon| colon + 1);
+        if let Some(address) = addr_spec(angle.get(start..).unwrap_or_default()) {
+            found.addresses.push(address);
+        }
+        let Some(next) = after
+            .iter()
+            .position(|token| matches!(token, Token::Special('<')))
+        else {
+            display(after, found);
+            return;
+        };
+        let (between, next) = after.split_at(next);
+        display(between, found);
+        rest = next;
     }
-    display(after, found);
 }
 
 /// The address the tokens of an `addr-spec` write, `local@domain` lowercased, when they write
 /// one.
 fn addr_spec(tokens: &[&Token]) -> Option<String> {
     let mut address = String::new();
+    let mut separator = None;
     for token in tokens {
         match token {
-            Token::Word(word) => address.push_str(word),
-            Token::Quoted(text) => address.push_str(text),
-            Token::Special('@') => address.push('@'),
+            Token::Word(word) | Token::Quoted(word) => address.push_str(word),
+            Token::Special('@') if separator.is_none() => {
+                separator = Some(address.len());
+                address.push('@');
+            }
             Token::Special(_) => return None,
         }
     }
-    let (local, domain) = address.split_once('@')?;
-    (!local.is_empty() && !domain.is_empty() && !domain.contains('@'))
-        .then(|| address.to_ascii_lowercase())
+    let separator = separator?;
+    let domain = address.get(separator + 1..)?;
+    if separator == 0 || domain.is_empty() || domain.contains('@') {
+        return None;
+    }
+    address.make_ascii_lowercase();
+    Some(address)
 }
 
 fn display(tokens: &[&Token], found: &mut Mailboxes) {
@@ -201,44 +220,79 @@ fn lex(value: &str, comments: &mut Vec<String>) -> Vec<Token> {
 /// the character set it names, or as UTF-8, lossily. A word that does not decode is kept.
 fn decode_encoded_words(text: &str) -> String {
     let mut decoded = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("=?") {
-        decoded.push_str(&rest[..start]);
-        let word = &rest[start + 2..];
-        if let Some((text, length)) = encoded_word(word) {
-            decoded.push_str(&text);
-            rest = word.get(length..).unwrap_or_default();
+    let mut at = 0;
+    let mut close = None;
+    while let Some(start) = text
+        .get(at..)
+        .and_then(|rest| rest.find("=?"))
+        .map(|found| at + found)
+    {
+        decoded.push_str(text.get(at..start).unwrap_or_default());
+        let word = start + 2;
+        if let Some((word_text, end)) = encoded_word(text, word, &mut close) {
+            decoded.push_str(&word_text);
+            at = end;
         } else {
             decoded.push_str("=?");
-            rest = word;
+            at = word;
         }
     }
-    decoded.push_str(rest);
+    decoded.push_str(text.get(at..).unwrap_or_default());
     decoded
 }
 
-/// The text the encoded word `word` (what follows its `=?`) holds, and how many bytes of `word`
-/// it takes, up to and with its closing `?=`.
-fn encoded_word(word: &str) -> Option<(String, usize)> {
-    let (charset, rest) = word.split_once('?')?;
+/// The text the encoded word whose charset starts at `word` in `text` holds, and where it ends,
+/// just past its closing `?=`. `close` keeps the last search for that `?=`: where it searched
+/// from, and what it found.
+fn encoded_word(
+    text: &str,
+    word: usize,
+    close: &mut Option<(usize, Option<usize>)>,
+) -> Option<(String, usize)> {
+    let (charset, rest) = text.get(word..)?.split_once('?')?;
     let (encoding, rest) = rest.split_once('?')?;
-    let (payload, _) = rest.split_once("?=")?;
-    let length = charset.len() + 1 + encoding.len() + 1 + payload.len() + 2;
-    let bytes = match encoding {
-        "B" | "b" => base64::engine::general_purpose::STANDARD
+    let base64 = match encoding {
+        "B" | "b" => true,
+        "Q" | "q" => false,
+        _ => return None,
+    };
+    let payload_at = word + charset.len() + 1 + encoding.len() + 1;
+    // The word runs to the first `?=` after its encoding. RFC 2047 §2 allows no `?` in
+    // encoded-text, but a Q word written with a stray one still decodes, so an address in it
+    // reaches the content net. A payload never starts before the last one did, so the `?=`
+    // found serves every word until a payload starts past it, and a run of words that never
+    // close reads in linear time.
+    let end = match *close {
+        Some((from, found)) if from <= payload_at && found.is_none_or(|end| end >= payload_at) => {
+            found
+        }
+        _ => {
+            let found = rest.find("?=").map(|found| payload_at + found);
+            *close = Some((payload_at, found));
+            found
+        }
+    }?;
+    let payload = text.get(payload_at..end)?;
+    let bytes = if base64 {
+        // Base64 has no `?`: the first one after the encoding must be the closing one. Checking
+        // that before decoding reads each B payload once, however many words start inside it.
+        if rest.find('?').map(|found| payload_at + found) != Some(end) {
+            return None;
+        }
+        base64::engine::general_purpose::STANDARD
             .decode(payload.trim_end_matches('='))
             .or_else(|_| {
                 base64::engine::general_purpose::STANDARD_NO_PAD
                     .decode(payload.trim_end_matches('='))
             })
-            .ok()?,
-        "Q" | "q" => quoted_printable(payload),
-        _ => return None,
+            .ok()?
+    } else {
+        quoted_printable(payload)
     };
     // RFC 2231 lets a character set carry a language after a `*`.
     let label = charset.split('*').next().unwrap_or(charset);
     let encoding = encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8);
-    Some((encoding.decode(&bytes).0.into_owned(), length))
+    Some((encoding.decode(&bytes).0.into_owned(), end + 2))
 }
 
 /// The bytes a `Q` encoded word's payload writes: `_` a space, `=XX` a byte.
@@ -268,6 +322,10 @@ mod tests {
             ("\"out\"@partner.example", vec!["out@partner.example"]),
             ("\"o\\\"ut\"@partner.example", vec!["o\"ut@partner.example"]),
             (
+                "\"writer@alias\"@example.com",
+                vec!["writer@alias@example.com"],
+            ),
+            (
                 "out(comment (nested))@partner.example",
                 vec!["out@partner.example"],
             ),
@@ -282,6 +340,10 @@ mod tests {
             ),
             ("out@[192.0.2.1]", vec!["out@[192.0.2.1]"]),
             ("undisclosed-recipients:;", vec![]),
+            (
+                "<in@example.com> Name <out@partner.example>",
+                vec!["in@example.com", "out@partner.example"],
+            ),
         ] {
             assert_eq!(mailboxes(header).addresses, addresses, "{header}");
         }
@@ -293,5 +355,45 @@ mod tests {
             read.display
         );
         assert!(read.display.contains("x@y.example"), "{}", read.display);
+    }
+
+    /// Long runs of encoded-word starts read in linear time. Eight 32 KB headers, each as much as
+    /// one Gmail header holds, read in well under a second, where a fresh search for each word's
+    /// `?=` took about 0.8 s a header in a debug build. A long run of Q words that never close
+    /// reads in well under a second only while each word reuses the last search for `?=`: with a
+    /// fresh search each, it took about 14 s in a debug build. Real encoded words decode the same
+    /// span as before, and so does a Q word with a stray `?`, which RFC 2047 §2 does not allow but
+    /// which still carries an address.
+    #[test]
+    fn a_long_run_of_unclosed_encoded_words_reads_at_once() {
+        let headers = [
+            "=?a".repeat(32 * 1024 / 3),
+            format!("{}?=", "=?x?B?".repeat(32 * 1024 / 6)),
+        ];
+        let started = std::time::Instant::now();
+        for header in headers.iter().cycle().take(8) {
+            let read = mailboxes(header);
+            assert!(read.addresses.is_empty(), "{:?}", read.addresses);
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        let unclosed = "=?x?Q?a".repeat(256 * 1024 / 7);
+        let started = std::time::Instant::now();
+        assert_eq!(super::decode_encoded_words(&unclosed), unclosed);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        for (text, decoded) in [
+            (
+                "a =?UTF-8?Q?Ana_Ortiz?= b =?utf-8?B?b3V0QHBhcnRuZXIuZXhhbXBsZQ==?=c ?= d",
+                "a Ana Ortiz b out@partner.examplec ?= d",
+            ),
+            ("=?UTF-8?Q?Are_you_coming??=", "Are you coming?"),
+            (
+                "=?utf-8?Q?Ask_me?_secret=40partner.example?=",
+                "Ask me? secret@partner.example",
+            ),
+        ] {
+            assert_eq!(super::decode_encoded_words(text), decoded, "{text}");
+        }
     }
 }

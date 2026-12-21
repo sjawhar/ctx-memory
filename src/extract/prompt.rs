@@ -208,6 +208,7 @@ mod tests {
             "github:example-org/widgets#7",
             "daily spend",
             "shape-rule",
+            "\"gmail_relay\":{\"original\":\"writer@outside.example\"}",
             "<untrusted-source-text-NONCE>",
         ] {
             assert!(text.contains(part), "{part}: {text}");

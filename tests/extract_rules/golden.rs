@@ -138,6 +138,81 @@ fn series_and_decision(config: &Config) -> Result<Vec<(String, String)>> {
     Ok(written)
 }
 
+fn quote_tiers(config: &Config) -> serde_json::Map<String, Value> {
+    let person = |kind, stream, author, author_id| Facts {
+        kind: Some(kind),
+        stream,
+        author,
+        author_id,
+        gmail_relay: None,
+        author_kind: AuthorKind::Person,
+        title: None,
+    };
+    let outside = ctx_memory::source::gmail::Relay {
+        original: Some("outside@partner.example".to_owned()),
+    };
+    let colleague = ctx_memory::source::gmail::Relay {
+        original: Some("person@example.com".to_owned()),
+    };
+    let unknown = ctx_memory::source::gmail::Relay { original: None };
+    let quotes = [
+        (
+            "slack colleague",
+            person("slack", "C0EXAMPLE01", Some("Kim Lee"), Some("U0KIM")),
+        ),
+        (
+            "slack other",
+            person("slack", "C0EXAMPLE01", Some("Ana Ortiz"), Some("U0ANA")),
+        ),
+        (
+            "mail colleague",
+            person("gmail", "gmail", Some("Kim <kim@example.com>"), None),
+        ),
+        (
+            "mail relay outside",
+            Facts {
+                gmail_relay: Some(&outside),
+                ..person("gmail", "me", Some("List <list@example.com>"), None)
+            },
+        ),
+        (
+            "mail relay colleague",
+            Facts {
+                gmail_relay: Some(&colleague),
+                ..person("gmail", "me", Some("List <list@example.com>"), None)
+            },
+        ),
+        (
+            "mail relay unknown",
+            Facts {
+                gmail_relay: Some(&unknown),
+                ..person("gmail", "me", Some("List <list@example.com>"), None)
+            },
+        ),
+        (
+            "calendar",
+            person("calendar", "primary", Some("kim@example.com"), None),
+        ),
+        ("transcript", person("drive", "meet", Some("Kim Lee"), None)),
+        (
+            "agent",
+            Facts {
+                author_kind: AuthorKind::Agent,
+                ..person(
+                    "github",
+                    "github:example-org/widgets",
+                    Some("build-agent"),
+                    None,
+                )
+            },
+        ),
+    ];
+    quotes
+        .iter()
+        .map(|(name, facts)| ((*name).to_owned(), json!(tier(facts, config))))
+        .collect()
+}
+
 /// What the renderer, the checks and the tiers give the golden unit: the question settled with
 /// a new commitment minted, a passed meeting's row outcomes, a metric series superseded and a
 /// decision that names who decided, an answer the checks refuse, and the tier of one quote of
@@ -184,49 +259,7 @@ fn now() -> Result<Value> {
         .iter()
         .map(|reason| format!("{} {}: {}", reason.kind, reason.about, reason.detail))
         .collect();
-    let person = |kind, stream, author, author_id| Facts {
-        kind: Some(kind),
-        stream,
-        author,
-        author_id,
-        author_kind: AuthorKind::Person,
-        title: None,
-    };
-    let quotes = [
-        (
-            "slack colleague",
-            person("slack", "C0EXAMPLE01", Some("Kim Lee"), Some("U0KIM")),
-        ),
-        (
-            "slack other",
-            person("slack", "C0EXAMPLE01", Some("Ana Ortiz"), Some("U0ANA")),
-        ),
-        (
-            "mail colleague",
-            person("gmail", "gmail", Some("Kim <kim@example.com>"), None),
-        ),
-        (
-            "calendar",
-            person("calendar", "primary", Some("kim@example.com"), None),
-        ),
-        ("transcript", person("drive", "meet", Some("Kim Lee"), None)),
-        (
-            "agent",
-            Facts {
-                author_kind: AuthorKind::Agent,
-                ..person(
-                    "github",
-                    "github:example-org/widgets",
-                    Some("build-agent"),
-                    None,
-                )
-            },
-        ),
-    ];
-    let tiers: serde_json::Map<String, Value> = quotes
-        .iter()
-        .map(|(name, facts)| ((*name).to_owned(), json!(tier(facts, &config))))
-        .collect();
+    let tiers = quote_tiers(&config);
     Ok(json!({
         "renderer_version": RENDERER_VERSION,
         "thread": ROOT,

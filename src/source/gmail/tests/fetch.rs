@@ -903,3 +903,18 @@ fn a_failure_part_way_through_the_history_leaves_the_cursor_alone() -> Result<()
     assert_eq!(stream_end(&messages), Some((StreamStatus::Error, None)));
     Ok(())
 }
+
+#[test]
+fn gmail_author_header_names_are_case_insensitive() -> Result<()> {
+    let message = with_header(
+        message("aaaaaaaaaaaaaaaa", "1792944000000", "dGV4dA"),
+        "fRoM",
+        "Person <person@example.com>",
+    );
+    let record = record_from_message(&message)?;
+    assert_eq!(
+        record.author.as_deref(),
+        Some("Person <person@example.com>")
+    );
+    Ok(())
+}

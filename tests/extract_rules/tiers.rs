@@ -34,6 +34,7 @@ fn facts<'a>(
         stream,
         author,
         author_id,
+        gmail_relay: None,
         author_kind: AuthorKind::Person,
         title: None,
     }
