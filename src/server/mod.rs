@@ -1870,6 +1870,43 @@ mod tests {
     pub(super) fn serving(
         shared: Arc<Shared>,
     ) -> Result<(std::net::SocketAddr, tokio::runtime::Runtime)> {
+        let caller = super::identity::local("Ada <ada@example.com>")?;
+        serve(super::router(
+            shared,
+            super::Identity::Local(Arc::new(caller)),
+        ))
+    }
+
+    /// [`serving`], counting each request as it reaches the server, before any handler runs: a
+    /// test waits on the count to know its requests have arrived.
+    fn serving_counted(
+        shared: Arc<Shared>,
+    ) -> Result<(
+        std::net::SocketAddr,
+        tokio::runtime::Runtime,
+        Arc<std::sync::atomic::AtomicUsize>,
+    )> {
+        let caller = super::identity::local("Ada <ada@example.com>")?;
+        let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let router = super::router(shared, super::Identity::Local(Arc::new(caller))).layer(
+            axum::middleware::from_fn_with_state(Arc::clone(&arrivals), count_arrival),
+        );
+        let (address, runtime) = serve(router)?;
+        Ok((address, runtime, arrivals))
+    }
+
+    /// Counts one request in `arrivals` and passes it on.
+    async fn count_arrival(
+        axum::extract::State(arrivals): axum::extract::State<Arc<std::sync::atomic::AtomicUsize>>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        arrivals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        next.run(request).await
+    }
+
+    /// Serves `router` on a loopback port, on a runtime of its own.
+    fn serve(router: axum::Router) -> Result<(std::net::SocketAddr, tokio::runtime::Runtime)> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1877,8 +1914,6 @@ mod tests {
         let bound = std::net::TcpListener::bind("127.0.0.1:0")?;
         bound.set_nonblocking(true)?;
         let address = bound.local_addr()?;
-        let caller = super::identity::local("Ada <ada@example.com>")?;
-        let router = super::router(shared, super::Identity::Local(Arc::new(caller)));
         let _guard = runtime.enter();
         let listener = tokio::net::TcpListener::from_std(bound)?;
         runtime.spawn(async move {
@@ -2005,8 +2040,12 @@ mod tests {
     /// Sends a read, a write, a context read, a marker advance and a page record that each wait
     /// for the tree a holder keeps longer than the deadline `named` gives them, and a read and
     /// a context read that wait for an index build that ends after it, and answers each status.
-    /// The requests have no client timeout: [`answered`] waits for them while the server makes
-    /// progress.
+    /// Each lock is held from the moment the server has counted every request of its group
+    /// ([`serving_counted`]), so a request a loaded machine sends late still waits: 2 s past
+    /// that moment, twice the 1 s deadline, when `named`; with no deadline, [`NO_DEADLINE_HOLD`]
+    /// on the tree, so a server that gave such requests a default of 30 s or less answers them
+    /// `504`. The requests have no client timeout: [`answered`] waits for them while the server
+    /// makes progress.
     fn waits_then_answers(label: &str, named: bool) -> Result<Answers> {
         let root =
             std::env::temp_dir().join(format!("ctx-deadline-{label}-{}", std::process::id()));
@@ -2019,8 +2058,14 @@ mod tests {
                 &tree,
                 &root.join("state"),
             )?)?);
-            let (address, _runtime) = serving(Arc::clone(&shared))?;
+            let (address, _runtime, arrivals) = serving_counted(Arc::clone(&shared))?;
             let deadline = || named.then(|| deadline_in(1));
+            let index_hold = std::time::Duration::from_secs(2);
+            let tree_hold = if named {
+                std::time::Duration::from_secs(2)
+            } else {
+                NO_DEADLINE_HOLD
+            };
 
             // A command and a context read wait for the index build past their deadlines.
             let waiting = vec![
@@ -2038,7 +2083,8 @@ mod tests {
                     send_untimed(address, "/v1/context?record=index.md", None, deadline()),
                 ),
             ];
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            arrived(&arrivals, 2)?;
+            std::thread::sleep(index_hold);
             shared.index_done();
             let mut answers = answered(waiting, &root)?;
 
@@ -2096,13 +2142,33 @@ mod tests {
                     ),
                 ),
             ];
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            arrived(&arrivals, 7)?;
+            std::thread::sleep(tree_hold);
             drop(holder);
             answers.extend(answered(waiting, &root)?);
             Ok(answers)
         })();
         std::fs::remove_dir_all(&root)?;
         answers
+    }
+
+    /// How long the no-deadline control holds the tree once its requests have arrived: past
+    /// 30 s, so it tells a request with no deadline from one a server gave a default of 30 s.
+    /// The command route's own default, [`crate::protocol::REQUEST_TIMEOUT`], is longer.
+    const NO_DEADLINE_HOLD: std::time::Duration = std::time::Duration::from_secs(31);
+
+    /// Waits until the server has counted `count` requests in `arrivals`, for at most 60 s.
+    fn arrived(arrivals: &std::sync::atomic::AtomicUsize, count: usize) -> Result<()> {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while arrivals.load(std::sync::atomic::Ordering::SeqCst) < count {
+            anyhow::ensure!(
+                std::time::Instant::now() < until,
+                "the server counted {} of {count} requests in 60 s",
+                arrivals.load(std::sync::atomic::Ordering::SeqCst)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Ok(())
     }
 
     /// Each request's answer, in order, waited for while the server makes progress: a file under
