@@ -1877,8 +1877,12 @@ mod tests {
         ))
     }
 
-    /// [`serving`], counting each request as it reaches the server, before any handler runs: a
-    /// test waits on the count to know its requests have arrived.
+    /// [`serving`] for the routes the deadline tests send to, counting each request once the
+    /// request log has stamped its arrival, the moment its deadline counts from, and before the
+    /// web-page check or any handler runs: a test that waits on the count knows each counted
+    /// request's deadline is already running. The stack is [`super::router`]'s, built here so the
+    /// counter can sit inside the request log without a change to the server's own code: the
+    /// routes, the web-page check of the local door, the counter, the request log, the protocol.
     fn serving_counted(
         shared: Arc<Shared>,
     ) -> Result<(
@@ -1886,21 +1890,49 @@ mod tests {
         tokio::runtime::Runtime,
         Arc<std::sync::atomic::AtomicUsize>,
     )> {
+        use axum::middleware::{from_fn_with_state, map_response};
+        use axum::routing::{get, post};
+
         let caller = super::identity::local("Ada <ada@example.com>")?;
+        let identity = super::Identity::Local(Arc::new(caller));
+        let door = identity.door();
         let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let router = super::router(shared, super::Identity::Local(Arc::new(caller))).layer(
-            axum::middleware::from_fn_with_state(Arc::clone(&arrivals), count_arrival),
-        );
+        let router = axum::Router::new()
+            .route(protocol::COMMAND_ROUTE, post(super::command::command))
+            .route(protocol::PUT_ROUTE, post(super::write::put))
+            .route(protocol::MARKER_ROUTE, post(super::write::marker_advance))
+            .route(protocol::PAGE_ROUTE, post(super::write::marker_page))
+            .route(
+                protocol::SCOPED_CONTEXT_ROUTE,
+                get(super::context::scoped_context),
+            )
+            .with_state(super::Listener {
+                shared: Arc::clone(&shared),
+                identity,
+            })
+            .layer(from_fn_with_state(shared, super::no_web_page))
+            .layer(from_fn_with_state(Arc::clone(&arrivals), count_arrival))
+            .layer(from_fn_with_state(door, super::request_log::log))
+            .layer(map_response(super::name_protocol));
         let (address, runtime) = serve(router)?;
         Ok((address, runtime, arrivals))
     }
 
-    /// Counts one request in `arrivals` and passes it on.
+    /// Counts one request in `arrivals` and passes it on. It runs inside the request log, so it
+    /// requires the log's note, which carries the arrival stamp, to be on the request already.
     async fn count_arrival(
         axum::extract::State(arrivals): axum::extract::State<Arc<std::sync::atomic::AtomicUsize>>,
         request: axum::extract::Request,
         next: axum::middleware::Next,
     ) -> axum::response::Response {
+        assert!(
+            request
+                .extensions()
+                .get::<super::request_log::Note>()
+                .and_then(super::request_log::Note::arrived)
+                .is_some(),
+            "a request was counted before the request log stamped its arrival"
+        );
         arrivals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         next.run(request).await
     }
@@ -2083,7 +2115,7 @@ mod tests {
                     send_untimed(address, "/v1/context?record=index.md", None, deadline()),
                 ),
             ];
-            arrived(&arrivals, 2)?;
+            arrived(&arrivals, 2, &root)?;
             std::thread::sleep(index_hold);
             shared.index_done();
             let mut answers = answered(waiting, &root)?;
@@ -2142,7 +2174,7 @@ mod tests {
                     ),
                 ),
             ];
-            arrived(&arrivals, 7)?;
+            arrived(&arrivals, 7, &root)?;
             std::thread::sleep(tree_hold);
             drop(holder);
             answers.extend(answered(waiting, &root)?);
@@ -2157,18 +2189,26 @@ mod tests {
     /// The command route's own default, [`crate::protocol::REQUEST_TIMEOUT`], is longer.
     const NO_DEADLINE_HOLD: std::time::Duration = std::time::Duration::from_secs(31);
 
-    /// Waits until the server has counted `count` requests in `arrivals`, for at most 60 s.
-    fn arrived(arrivals: &std::sync::atomic::AtomicUsize, count: usize) -> Result<()> {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while arrivals.load(std::sync::atomic::Ordering::SeqCst) < count {
-            anyhow::ensure!(
-                std::time::Instant::now() < until,
-                "the server counted {} of {count} requests in 60 s",
-                arrivals.load(std::sync::atomic::Ordering::SeqCst)
-            );
+    /// Waits until the server has counted `count` requests in `arrivals`, while it makes
+    /// progress: another request counted, or a file under `root` changed
+    /// ([`crate::progress::Progress`], with the count as its output). A request that never
+    /// arrives fails the test once nothing has moved for the progress module's idle limit.
+    fn arrived(
+        arrivals: &std::sync::atomic::AtomicUsize,
+        count: usize,
+        root: &std::path::Path,
+    ) -> Result<()> {
+        let mut progress = crate::progress::Progress::new(root);
+        loop {
+            let counted = arrivals.load(std::sync::atomic::Ordering::SeqCst);
+            if counted >= count {
+                return Ok(());
+            }
+            progress.check(counted).map_err(|stall| {
+                stall.context(format!("the server counted {counted} of {count} requests"))
+            })?;
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        Ok(())
     }
 
     /// Each request's answer, in order, waited for while the server makes progress: a file under

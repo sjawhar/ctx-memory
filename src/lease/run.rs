@@ -548,6 +548,58 @@ mod tests {
         Ok(())
     }
 
+    /// The program of a lease test, once it has printed `ready` ([`ready_child`]).
+    struct ReadyChild {
+        child: std::process::Child,
+        pid: libc::pid_t,
+        /// Each line of its standard output, as it comes.
+        observations: std::sync::mpsc::Receiver<std::io::Result<String>>,
+        /// The thread that reads them, which ends when the output closes.
+        reader: std::thread::JoinHandle<()>,
+    }
+
+    /// Starts `sh -c script` with `environment`, leading a process group of its own, and waits
+    /// for it to print `ready`. A child that is not ready within 60 s is killed, and the test
+    /// fails.
+    fn ready_child(script: &str, environment: &[(&str, &std::path::Path)]) -> Result<ReadyChild> {
+        use std::io::{BufRead as _, BufReader};
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        use anyhow::Context as _;
+
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .envs(environment.iter().copied())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let pid = super::child_pid(&child);
+        let stdout = child
+            .stdout
+            .take()
+            .context("the child's stdout is absent")?;
+        let (observed, observations) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let _ = observed.send(line);
+            }
+        });
+        let ready = observations.recv_timeout(std::time::Duration::from_secs(60));
+        if !matches!(&ready, Ok(Ok(line)) if line == "ready") {
+            super::kill_group(pid);
+            let _ = child.wait();
+            let _ = reader.join();
+            anyhow::bail!("the child was not ready: {ready:?}");
+        }
+        Ok(ReadyChild {
+            child,
+            pid,
+            observations,
+            reader,
+        })
+    }
+
     /// A lease last renewed 88 s ago leaves the program its 30 s grace and two polling intervals
     /// inside the 120 s takeover, so supervision stops it at once, with SIGTERM: the program's TERM
     /// handler says so and exits. The lease's clock stands still, so the renewal age is 88 s
@@ -557,13 +609,8 @@ mod tests {
     /// keep a broken supervisor from hanging the test.
     #[test]
     fn the_local_stop_deadline_fits_the_grace_inside_takeover() -> Result<()> {
-        use std::io::{BufRead as _, BufReader};
-        use std::os::unix::process::CommandExt as _;
-        use std::process::{Command, Stdio};
         use std::sync::{mpsc, Arc};
         use std::time::{Duration, Instant};
-
-        use anyhow::Context as _;
 
         use crate::lease::{Clock, Held, Lease, State};
 
@@ -580,32 +627,15 @@ mod tests {
             lost: None,
             released: false,
         })?;
-        let mut child = Command::new("sh")
-            .args([
-                "-c",
-                "trap 'printf \"term\\n\"; exit 0' TERM; printf 'ready\\n'; while :; do sleep 0.1; done",
-            ])
-            .stdout(Stdio::piped())
-            .process_group(0)
-            .spawn()?;
-        let pid = super::child_pid(&child);
-        let stdout = child
-            .stdout
-            .take()
-            .context("the child's stdout is absent")?;
-        let (observed, observations) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let _ = observed.send(line);
-            }
-        });
-        let ready = observations.recv_timeout(Duration::from_secs(60));
-        if !matches!(&ready, Ok(Ok(line)) if line == "ready") {
-            super::kill_group(pid);
-            let _ = child.wait();
-            let _ = reader.join();
-            anyhow::bail!("the child was not ready: {ready:?}");
-        }
+        let ReadyChild {
+            child,
+            pid,
+            observations,
+            reader,
+        } = ready_child(
+            "trap 'printf \"term\\n\"; exit 0' TERM; printf 'ready\\n'; while :; do sleep 0.1; done",
+            &[],
+        )?;
         let (send, receive) = mpsc::channel();
         let started = Instant::now();
         let supervisor = std::thread::spawn(move || -> Result<()> {
@@ -653,14 +683,11 @@ mod tests {
     /// left it (31 s to takeover, less two polls), and the full 30 s if it is never shortened.
     #[test]
     fn a_slow_poll_shortens_the_stop_grace_before_takeover() -> Result<()> {
-        use std::io::{BufRead as _, BufReader};
-        use std::os::unix::process::CommandExt as _;
-        use std::process::{Command, Stdio};
         use std::sync::atomic::{AtomicI64, Ordering};
         use std::sync::{mpsc, Arc};
         use std::time::Duration;
 
-        use anyhow::{ensure, Context as _};
+        use anyhow::ensure;
 
         use crate::lease::{Clock, Held, Lease, State};
 
@@ -680,32 +707,15 @@ mod tests {
             let _ = sampled.send(age);
             now + chrono::Duration::seconds(age)
         });
-        let mut child = Command::new("sh")
-            .args([
-                "-c",
-                "trap 'printf \"term\\n\"' TERM; printf 'ready\\n'; while :; do sleep 0.1; done",
-            ])
-            .stdout(Stdio::piped())
-            .process_group(0)
-            .spawn()?;
-        let pid = super::child_pid(&child);
-        let stdout = child
-            .stdout
-            .take()
-            .context("the child's stdout is absent")?;
-        let (observed, observations) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().take(2) {
-                let _ = observed.send(line);
-            }
-        });
-        let ready = observations.recv_timeout(Duration::from_secs(60));
-        if !matches!(&ready, Ok(Ok(line)) if line == "ready") {
-            super::kill_group(pid);
-            let _ = child.wait();
-            let _ = reader.join();
-            anyhow::bail!("the TERM-resistant child was not ready: {ready:?}");
-        }
+        let ReadyChild {
+            child,
+            pid,
+            observations,
+            reader,
+        } = ready_child(
+            "trap 'printf \"term\\n\"' TERM; printf 'ready\\n'; while :; do sleep 0.1; done",
+            &[],
+        )?;
         let (send, receive) = mpsc::channel();
         let supervisor = std::thread::spawn(move || -> Result<()> {
             let signals = Signals::block()?;
@@ -760,13 +770,8 @@ mod tests {
     /// The other waits only keep a broken supervisor from hanging the test.
     #[test]
     fn a_takeover_found_during_the_grace_ends_it() -> Result<()> {
-        use std::io::{BufRead as _, BufReader};
-        use std::os::unix::process::CommandExt as _;
-        use std::process::{Command, Stdio};
         use std::sync::{mpsc, Arc};
         use std::time::Duration;
-
-        use anyhow::Context as _;
 
         use crate::lease::{Clock, Held, Lease, State};
 
@@ -790,27 +795,15 @@ mod tests {
                 std::process::id()
             ));
             let _ = std::fs::remove_file(&go);
-            let mut child = Command::new("sh")
-                .args([
-                    "-c",
-                    "trap 'echo term; while [ ! -e \"$GO\" ]; do sleep 0.1; done; echo ledger-write; exit 0' TERM; echo ready; while :; do sleep 0.1; done",
-                ])
-                .env("GO", &go)
-                .stdout(Stdio::piped())
-                .process_group(0)
-                .spawn()?;
-            let pid = super::child_pid(&child);
-            let stdout = child
-                .stdout
-                .take()
-                .context("the child's stdout is absent")?;
-            let (observed, observations) = mpsc::channel();
-            let reader = std::thread::spawn(move || {
-                for line in BufReader::new(stdout).lines() {
-                    let _ = observed.send(line);
-                }
-            });
-            let ready = observations.recv_timeout(Duration::from_secs(60));
+            let ReadyChild {
+                child,
+                pid,
+                observations,
+                reader,
+            } = ready_child(
+                "trap 'echo term; while [ ! -e \"$GO\" ]; do sleep 0.1; done; echo ledger-write; exit 0' TERM; echo ready; while :; do sleep 0.1; done",
+                &[("GO", go.as_path())],
+            )?;
             let supervised = Arc::clone(&held);
             let supervisor = std::thread::spawn(move || -> Result<()> {
                 let signals = Signals::block()?;
@@ -844,10 +837,6 @@ mod tests {
                 .join()
                 .map_err(|_| anyhow::anyhow!("the child observer panicked"))?;
             let _ = std::fs::remove_file(&go);
-            anyhow::ensure!(
-                matches!(&ready, Ok(Ok(line)) if line == "ready"),
-                "the child was not ready: {ready:?}"
-            );
             anyhow::ensure!(
                 matches!(&terminated, Ok(Ok(line)) if line == "term"),
                 "the child was not sent SIGTERM at renewal age 88 s: {terminated:?}"

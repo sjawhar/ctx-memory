@@ -603,28 +603,45 @@ fn a_branch_with_no_upstream_is_refused_a_fast_forward() -> Result<()> {
 /// A fetch stopped at the bound while git holds a ref lock is asked to stop first, and git
 /// removes its lock, so the next fetch works. Killed outright, it would leave
 /// `refs/remotes/origin/main.lock`, and every later fetch would fail.
+///
+/// The bound is 2 s from the fetch's start, and a loaded machine can spend that before git
+/// reaches the ref update. Such a try stops nothing that holds a lock, so it tests nothing: the
+/// test tries again until a try's ref update is held when the bound strikes (the hook's `held`
+/// file), for up to [`FETCH_TRIES`] tries. The hook holds only while the test arms it, so the
+/// next fetch is never held.
 #[test]
 fn a_fetch_stopped_at_the_bound_leaves_no_lock() -> Result<()> {
     let (root, tree) = behind_a_newer_main("fetch-stopped-lock")?;
     let held = root.join("held");
+    let armed = root.join("armed");
+    std::fs::write(&armed, "")?;
     executable(
         &tree.join(".git/hooks/reference-transaction"),
         &format!(
-            "#!/bin/sh\nrefs=$(cat)\n[ \"$1\" = prepared ] || exit 0\ncase \"$refs\" in *' refs/remotes/'*) ;; *) exit 0 ;; esac\n[ -e '{held}' ] && exit 0\n: > '{held}'\nsleep 300\n",
+            "#!/bin/sh\nrefs=$(cat)\n[ \"$1\" = prepared ] || exit 0\ncase \"$refs\" in *' refs/remotes/'*) ;; *) exit 0 ;; esac\n[ -e '{armed}' ] || exit 0\n[ -e '{held}' ] && exit 0\n: > '{held}'\nsleep 300\n",
+            armed = armed.display(),
             held = held.display()
         ),
     )?;
     let mut stopped = Repo::open(&tree)?;
     stopped.network_timeout = Some(Duration::from_secs(2));
-    let fetched = stopped.fetch();
+    let mut tries = 0;
+    let fetched = loop {
+        tries += 1;
+        let fetched = stopped.fetch();
+        if held.exists() || tries == FETCH_TRIES {
+            break fetched;
+        }
+    };
+    let waited = held.exists();
+    std::fs::remove_file(&armed)?;
     let locks = locks_in(&tree.join(".git"))?;
     let again = Repo::open(&tree)?.fetch();
-    let waited = held.exists();
     std::fs::remove_dir_all(&root)?;
 
     assert!(
         waited,
-        "the hook never held the ref update, so this test checks nothing"
+        "in {tries} tries the bound always stopped the fetch before git reached the ref update, so this test checks nothing"
     );
     let error = fetched
         .err()
@@ -634,6 +651,10 @@ fn a_fetch_stopped_at_the_bound_leaves_no_lock() -> Result<()> {
     assert!(again.is_ok(), "the next fetch failed: {again:?}");
     Ok(())
 }
+
+/// How many fetches [`a_fetch_stopped_at_the_bound_leaves_no_lock`] tries before it decides
+/// git never reaches the ref update within the bound.
+const FETCH_TRIES: u32 = 30;
 
 /// A clone whose checkout does not finish is still marked as `ctx`'s own, because the mark is
 /// written before the checkout: the next start then puts it back the way the remote has it,
