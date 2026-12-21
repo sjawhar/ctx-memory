@@ -102,7 +102,7 @@ pub(super) enum PrivateChannels {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SlackConfig {
+pub(super) struct SlackConfig {
     workspace: String,
     #[serde(default)]
     channels: Vec<String>,
@@ -145,9 +145,8 @@ const fn default_thread_poll_days() -> u32 {
     DEFAULT_THREAD_POLL_DAYS
 }
 
-fn parse_config(value: &Value) -> Result<SlackConfig> {
-    let config: SlackConfig =
-        serde_json::from_value(value.clone()).context("parsing Slack source configuration")?;
+pub(super) fn parse_config(value: &Value) -> Result<SlackConfig> {
+    let config = SlackConfig::deserialize(value).context("parsing Slack source configuration")?;
     if config.workspace.is_empty() {
         bail!("Slack source workspace must not be empty");
     }

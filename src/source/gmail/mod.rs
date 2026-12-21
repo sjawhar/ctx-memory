@@ -119,7 +119,7 @@ impl Source for GmailSource {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GmailConfig {
+pub(super) struct GmailConfig {
     #[serde(default = "default_query")]
     query: String,
     /// List-IDs whose mail is never stored ([`lists`]).
@@ -177,8 +177,8 @@ fn default_query() -> String {
     DEFAULT_QUERY.to_owned()
 }
 
-fn parse_config(value: &Value) -> Result<GmailConfig> {
-    serde_json::from_value(value.clone()).context("parsing Gmail source configuration")
+pub(super) fn parse_config(value: &Value) -> Result<GmailConfig> {
+    GmailConfig::deserialize(value).context("parsing Gmail source configuration")
 }
 
 /// Checks that `stream` is the mailbox's one stream, whose cursor reads a bare RFC 3339 time as

@@ -316,7 +316,31 @@ pub fn github_schemes(sources: &[SourceConfig]) -> Result<Vec<String>> {
 /// Returns an error when the settings table cannot be represented as JSON.
 pub fn config_json(spec: &SourceConfig) -> Result<serde_json::Value> {
     serde_json::to_value(&spec.settings)
-        .with_context(|| format!("serializing source {} configuration", spec.id))
+        .with_context(|| format!("serializing {} source {} configuration", spec.kind, spec.id))
+}
+
+/// Checks settings with the built-in fetch parser, without opening the source. Only the
+/// external source program knows the schema for its own settings.
+pub(crate) fn validate_settings(spec: &SourceConfig) -> Result<()> {
+    let parsed = match spec.kind.as_str() {
+        "calendar" => calendar::parse_config(&config_json(spec)?).map(drop),
+        "drive" => drive::parse_config(&config_json(spec)?).map(drop),
+        "github" => github::parse_config(&config_json(spec)?).map(drop),
+        "gmail" => gmail::parse_config(&config_json(spec)?).map(drop),
+        "matrix" => matrix::parse_config(
+            &config_json(spec)?,
+            spec.scheme.as_deref().unwrap_or(matrix::SCHEME),
+        )
+        .map(drop),
+        "slack" => slack::parse_config(&config_json(spec)?).map(drop),
+        _ => return Ok(()),
+    };
+    parsed.with_context(|| {
+        format!(
+            "invalid settings in ctx.toml for {} source {}",
+            spec.kind, spec.id
+        )
+    })
 }
 
 /// Why a Matrix source's streams cannot be rewound ([`check_rewind_stream`]).

@@ -95,7 +95,7 @@ impl Source for DriveSource {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DriveConfig {
+pub(super) struct DriveConfig {
     /// Follow every change the credential can see.
     #[serde(default = "enabled")]
     changes: bool,
@@ -151,9 +151,8 @@ const fn default_export_bytes() -> usize {
     DEFAULT_EXPORT_BYTES
 }
 
-fn parse_config(value: &Value) -> Result<DriveConfig> {
-    let config: DriveConfig =
-        serde_json::from_value(value.clone()).context("parsing Drive source configuration")?;
+pub(super) fn parse_config(value: &Value) -> Result<DriveConfig> {
+    let config = DriveConfig::deserialize(value).context("parsing Drive source configuration")?;
     if config.meet_folder.trim().is_empty() {
         bail!("Drive source meet_folder must not be empty");
     }

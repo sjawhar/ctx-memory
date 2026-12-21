@@ -105,7 +105,7 @@ impl Source for CalendarSource {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CalendarConfig {
+pub(super) struct CalendarConfig {
     calendars: Vec<String>,
     /// Keys of the content net: an event whose text names one is never stored.
     #[serde(default)]
@@ -137,9 +137,9 @@ impl CalendarConfig {
     }
 }
 
-fn parse_config(value: &Value) -> Result<CalendarConfig> {
-    let config: CalendarConfig =
-        serde_json::from_value(value.clone()).context("parsing Calendar source configuration")?;
+pub(super) fn parse_config(value: &Value) -> Result<CalendarConfig> {
+    let config =
+        CalendarConfig::deserialize(value).context("parsing Calendar source configuration")?;
     if config.calendars.is_empty() {
         bail!("Calendar source calendars must not be empty");
     }

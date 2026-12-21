@@ -179,6 +179,8 @@ team = "ENG"
 
 Every source needs a unique `id` matching `[a-z0-9][a-z0-9_-]{0,62}` and a unique pointer scheme. Built-in kinds choose their own default schemes; an external kind needs `scheme`. A `kind = "github"` source may set `scheme` to a name of its own, and its pointers under that name keep GitHub's pointer grammar. Source-specific keys are passed unchanged as the request's `config` object.
 
+`ctx sweep` checks the settings of every built-in source in `ctx.toml` with the same parser as `ctx fetch`. An error names the source's `kind` and `id` and explains what the parser rejected. This check does not read source credentials or fetch-time environment variables, contact any source, or run external source programs. An external source's own settings are checked by that program, not by `ctx sweep`.
+
 ## Slack source
 
 The `slack` kind calls Slack's Web API with one user OAuth credential, named `slack`. In Google Cloud `CTX_SECRET_SLACK` names its Secret Manager secret; on a machine outside, `CTX_CREDENTIAL_SLACK_FILE` names a file holding it and `CTX_CREDENTIAL_SLACK` carries the value. The value is the JSON `ctx slack login` writes, `{"kind": "app", "access", "refresh", "expires", "client_id", "token_url", "team_id", "user_id"}`: a rotating user token of the ctx-memory Slack app. A credential an earlier build wrote with the Claude Code Slack app, `{access, refresh, expires, client_id, token_url, resource}` with no `kind`, is still read, and still refreshed as below.
