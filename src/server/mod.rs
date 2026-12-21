@@ -1946,16 +1946,45 @@ mod tests {
 
     /// Sends `body` to `route` at `address`, or a `GET` of `route` when there is no body, on a
     /// thread of its own, speaking this release's protocol as its client does and naming
-    /// `deadline` when it is given; the handle answers the status.
+    /// `deadline` when it is given; the handle answers the status. The client gives up after
+    /// 120 s.
     pub(super) fn send(
         address: std::net::SocketAddr,
         route: &'static str,
         body: Option<serde_json::Value>,
         deadline: Option<String>,
     ) -> std::thread::JoinHandle<Result<u16>> {
+        request(
+            address,
+            route,
+            body,
+            deadline,
+            Some(std::time::Duration::from_secs(120)),
+        )
+    }
+
+    /// [`send`] with no client timeout, for a caller that waits on the server's progress instead
+    /// ([`answered`]).
+    fn send_untimed(
+        address: std::net::SocketAddr,
+        route: &'static str,
+        body: Option<serde_json::Value>,
+        deadline: Option<String>,
+    ) -> std::thread::JoinHandle<Result<u16>> {
+        request(address, route, body, deadline, None)
+    }
+
+    /// [`send`], with a client that gives up after `timeout`, or never when it is none.
+    fn request(
+        address: std::net::SocketAddr,
+        route: &'static str,
+        body: Option<serde_json::Value>,
+        deadline: Option<String>,
+        timeout: Option<std::time::Duration>,
+    ) -> std::thread::JoinHandle<Result<u16>> {
         std::thread::spawn(move || {
             let client = reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(120))
+                .timeout(timeout)
                 .build()?;
             let url = format!("http://{address}{route}");
             let mut request = match body {
@@ -1976,6 +2005,8 @@ mod tests {
     /// Sends a read, a write, a context read, a marker advance and a page record that each wait
     /// for the tree a holder keeps longer than the deadline `named` gives them, and a read and
     /// a context read that wait for an index build that ends after it, and answers each status.
+    /// The requests have no client timeout: [`answered`] waits for them while the server makes
+    /// progress.
     fn waits_then_answers(label: &str, named: bool) -> Result<Answers> {
         let root =
             std::env::temp_dir().join(format!("ctx-deadline-{label}-{}", std::process::id()));
@@ -1990,69 +2021,122 @@ mod tests {
             )?)?);
             let (address, _runtime) = serving(Arc::clone(&shared))?;
             let deadline = || named.then(|| deadline_in(1));
-            let mut answers = Vec::new();
 
             // A command and a context read wait for the index build past their deadlines.
-            let read = send(
-                address,
-                "/v1/command",
-                Some(serde_json::json!({"argv": ["rules"]})),
-                deadline(),
-            );
-            let context = send(address, "/v1/context?record=index.md", None, deadline());
+            let waiting = vec![
+                (
+                    "a read waiting for the index",
+                    send_untimed(
+                        address,
+                        "/v1/command",
+                        Some(serde_json::json!({"argv": ["rules"]})),
+                        deadline(),
+                    ),
+                ),
+                (
+                    "a context read waiting for the index",
+                    send_untimed(address, "/v1/context?record=index.md", None, deadline()),
+                ),
+            ];
             std::thread::sleep(std::time::Duration::from_secs(2));
             shared.index_done();
-            answers.push(("a read waiting for the index", joined(read)?));
-            answers.push(("a context read waiting for the index", joined(context)?));
+            let mut answers = answered(waiting, &root)?;
 
             // A read, a write, a context read, a marker advance and a page record that wait for
             // the tree, which a holder keeps past their deadline.
             let holder = shared.tree()?;
-            let read = send(
-                address,
-                "/v1/command",
-                Some(serde_json::json!({"argv": ["rules"]})),
-                deadline(),
-            );
-            let write = send(
-                address,
-                "/v1/records/put",
-                Some(serde_json::json!({
-                    "content": "---\ntype: index\n---\n# Index, again\n",
-                    "path": "index.md",
-                    "session": "deadline",
-                })),
-                deadline(),
-            );
-            let context = send(address, "/v1/context?record=index.md", None, deadline());
             let window = "20260102T000000Z-0000";
-            let advance = send(
-                address,
-                "/v1/marker/advance",
-                Some(serde_json::json!({"window": window, "session": "deadline"})),
-                deadline(),
-            );
-            let page = send(
-                address,
-                "/v1/marker/page",
-                Some(serde_json::json!({
-                    "ends_at": "echo:C0EXAMPLE01/record",
-                    "session": "deadline",
-                    "window": window,
-                })),
-                deadline(),
-            );
+            let waiting = vec![
+                (
+                    "a read waiting for the tree",
+                    send_untimed(
+                        address,
+                        "/v1/command",
+                        Some(serde_json::json!({"argv": ["rules"]})),
+                        deadline(),
+                    ),
+                ),
+                (
+                    "a write waiting for the tree",
+                    send_untimed(
+                        address,
+                        "/v1/records/put",
+                        Some(serde_json::json!({
+                            "content": "---\ntype: index\n---\n# Index, again\n",
+                            "path": "index.md",
+                            "session": "deadline",
+                        })),
+                        deadline(),
+                    ),
+                ),
+                (
+                    "a context read waiting for the tree",
+                    send_untimed(address, "/v1/context?record=index.md", None, deadline()),
+                ),
+                (
+                    "a marker advance waiting for the tree",
+                    send_untimed(
+                        address,
+                        "/v1/marker/advance",
+                        Some(serde_json::json!({"window": window, "session": "deadline"})),
+                        deadline(),
+                    ),
+                ),
+                (
+                    "a page record waiting for the tree",
+                    send_untimed(
+                        address,
+                        "/v1/marker/page",
+                        Some(serde_json::json!({
+                            "ends_at": "echo:C0EXAMPLE01/record",
+                            "session": "deadline",
+                            "window": window,
+                        })),
+                        deadline(),
+                    ),
+                ),
+            ];
             std::thread::sleep(std::time::Duration::from_secs(2));
             drop(holder);
-            answers.push(("a read waiting for the tree", joined(read)?));
-            answers.push(("a write waiting for the tree", joined(write)?));
-            answers.push(("a context read waiting for the tree", joined(context)?));
-            answers.push(("a marker advance waiting for the tree", joined(advance)?));
-            answers.push(("a page record waiting for the tree", joined(page)?));
+            answers.extend(answered(waiting, &root)?);
             Ok(answers)
         })();
         std::fs::remove_dir_all(&root)?;
         answers
+    }
+
+    /// Each request's answer, in order, waited for while the server makes progress: a file under
+    /// `root` (the served tree, its remote and its state directory) created, removed, grown or
+    /// touched, or another of the requests answered ([`crate::progress::Progress`], with the
+    /// count of answered requests as its output). So a request that a loaded machine makes slow
+    /// is waited for, as a fixed client timeout did not, and one that hangs fails the test once
+    /// nothing has moved for the progress module's idle limit.
+    fn answered(
+        waiting: Vec<(&'static str, std::thread::JoinHandle<Result<u16>>)>,
+        root: &std::path::Path,
+    ) -> Result<Answers> {
+        let mut progress = crate::progress::Progress::new(root);
+        loop {
+            let done = waiting
+                .iter()
+                .filter(|(_, handle)| handle.is_finished())
+                .count();
+            if done == waiting.len() {
+                break;
+            }
+            progress.check(done).map_err(|stall| {
+                stall.context(format!(
+                    "waiting for {} of {} requests to be answered",
+                    waiting.len() - done,
+                    waiting.len()
+                ))
+            })?;
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        waiting
+            .into_iter()
+            .map(|(what, handle)| Ok((what, joined(handle)?)))
+            .collect()
     }
 
     /// What a request thread answered.
