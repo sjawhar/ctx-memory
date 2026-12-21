@@ -228,7 +228,7 @@ printf 'thread-trial: base %s, with %s and %s of %s\n' "$base" "$overlay_paths" 
 # rule that drops nothing another does not.
 extract_answer="$(env -u CTX_SERVER -u CTX_SERVER_AUDIENCE -u CTX_MEMORY -u CTX_MEMORY_REMOTE -u CTX_DATA_DIR \
     CTX_STATE_DIR="$scratch/overlay-rules-state" ctx --memory "$scratch/overlay-work" --json rules)" ||
-    fail "ctx rules failed on the overlay's tree"
+    fail "ctx rules failed on the overlay's tree: $extract_answer"
 extract_error="$(printf '%s' "$extract_answer" | jq -r '.data.extract_error // empty')"
 [ -z "$extract_error" ] || fail "the overlay's extract.toml does not parse: $extract_error"
 filter_rules="$(printf '%s' "$extract_answer" | jq '.data.extract.filter // [] | length')"
