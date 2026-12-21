@@ -41,6 +41,15 @@ def seconds_sum:
 # The shape of the record path a disposition or a note names.
 def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
 
+# Whether a line of the thread trial's settling map is `<record path><TAB><pointer>`, or, when
+# $joined is true, such a line with an optional third field `joined`, as trial/c3-private.txt's
+# lines may have.
+def settling_line($joined):
+	split("\t")
+	| (length == 2 or ($joined and length == 3 and .[2] == "joined"))
+	and (.[0] | record_path)
+	and (.[1] | test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$"));
+
 # The source-text wrappers a session wrote with nonce $nonce in the input text. An open tag is
 # `<untrusted-source-text-$nonce` and a close tag exactly `</untrusted-source-text-$nonce>`; each
 # close tag closes the last open tag not yet closed, as brackets do. `regions` are the closed

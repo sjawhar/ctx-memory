@@ -262,7 +262,7 @@ the model configuration used by `run-cycle.sh`:
 ```sh
 thread-trial.sh --tree-remote <url> --data <data-dir> --threads <pointers.txt> \
   --records <record-paths.txt> --c3-records <record-paths.txt> --c3-settling <map.tsv> \
-  --joined-records <record-paths.txt> \
+  --joined-records <record-paths.txt> --c3-expected <n> \
   --overlay-remote <url> --overlay-commit <commit> --filter-samples <path> \
   --windows-root /opt/ctx-memory-s1 --out <output-dir> \
   --lease-bucket <trial-lease-bucket> --principal <trial-account-email>
@@ -270,15 +270,18 @@ thread-trial.sh --tree-remote <url> --data <data-dir> --threads <pointers.txt> \
 
 Each input file has one pointer or record path per line, except the settling map, whose lines
 each contain a record path, a tab and a settling pointer. A record may have multiple pointers.
-The settling map and the joined records are required: without either, or with any argument the
-trial does not know, it refuses with exit status 2 before anything runs, so the reach stage and
-the C3 subset are never skipped while run B spends. The joined records file names the C3 records
-that only a join reaches, the reach control of the design: with the joins off, the reach stage
-must miss each one. Each must be a record of the settling map. An empty file names none: the
-control is then not run, the job log says `thread-trial: reach control not run: --joined-records
-names no record`, `summary.json` has `reach_control` `run` false, and the `C3 mechanical` line ends
+The settling map, the joined records and `--c3-expected` are required: without any of them, or with
+any argument the trial does not know, it refuses with exit status 2 before anything runs, so the
+reach stage and the C3 subset are never skipped while run B spends. The joined records file
+names the C3 records that only a join reaches, the reach control of the design: with the joins
+off, the reach stage must miss each one. Each must be a record of the settling map. The control
+also takes each record the overlay commit's `trial/c3-private.txt` marks `joined` (step 1). With
+none named by either file, the control is not run, the job log says `thread-trial: reach control
+not run: --joined-records names no record`, `summary.json` has `reach_control` `run` false, and
+the `C3 mechanical` line ends
 `reach control: not run`; the trial's exit does not change, so whoever reads C3 checks
-`reach_control.run` first. The map's record paths must match the C3 file when both are given.
+`reach_control.run` first. The map's record paths must match the C3 file when both are given,
+each with the private file's records merged in.
 The optional records file and the settling map add their threads to the replay. No run replays a
 thread with no stored message the eligibility rule keeps (`ctx thread --json`'s
 `stored_messages` is 0). For a thread whose stored messages the rule drops all
@@ -286,7 +289,8 @@ thread with no stored message the eligibility rule keeps (`ctx thread --json`'s
 has no eligible messages; not replayed`; for a thread the share holds no message of,
 `thread-trial: thread <key> has no stored message in the share; not replayed`. A run is one replay
 call, and the runner takes at most 1,000 pointers a call, so more trial threads than that stop the
-trial before any run.
+trial before any run. A record of the records file that the tree does not hold stops the trial,
+with `thread-trial: ctx refused the threads of record <path>: <ctx's answer>`.
 
 The trial runs its stages in this order, and each stage that can stop it does so before the
 stages that spend:
@@ -297,7 +301,21 @@ stages that spend:
    `--filter-samples` (a relative path in that commit) replace the base tree's in one commit on the
    base, and that commit is the base every run starts from. A commit the clone lacks, or one that
    lacks any of those paths, stops the trial. The job log has `thread-trial: base <commit>, with
-   <paths> of <overlay commit>`.
+   <paths> of <overlay commit>`. The commit must also hold `trial/c3-private.txt`, the C3 records
+   no public list may name: lines of the settling map's format, each with an optional third field
+   `joined` that marks its record as one only a join reaches; a line that starts with `#` is a
+   comment. The trial reads the file without overlaying it, and merges it before the reach stage:
+   its lines into the settling map, its records into the C3 records and the records list (each
+   when given), and each marked record into the reach control. The job log has `thread-trial:
+   trial/c3-private.txt of <overlay commit>: <n> C3 records, <n> settling pointers, <n> joined`. A
+   commit without the file, a line of another form, a line on a record the base tree does not
+   hold, or a record the public settling map already names stops the trial before any server
+   starts.
+   So does a merged settling map that does not hold exactly the `--c3-expected` C3 records, fewer
+   (a file that exists but leaves a row out) or more: `thread-trial: the settling map holds <n> C3
+   records with trial/c3-private.txt's, not the <n> --c3-expected names`. It names counts only.
+   The count is a whole number with no leading zero; 0 is an empty population, which the C3 table
+   reads as UNKNOWN, never as a pass.
 2. **The filter check.** ctx's own `rules` answer for the overlaid tree reads its `extract.toml`
    as TOML. A file that is not TOML stops the trial before any server starts, with `thread-trial:
    the overlay's extract.toml does not parse: <error>`. A file with no `[[filter]]` rule has
@@ -310,9 +328,11 @@ stages that spend:
    `thread-trial: filter check: <n> rule(s)`, and `ctx extract filter --check` runs on the
    overlay's `extract.toml` and samples; a failure prints `thread-trial: the filter check failed on
    the overlay; stopping before any run spends` and stops the trial before any server starts.
-3. **The reach stage**: for each settling pointer, `settling.tsv` (below) says whether the
-   extraction of run B reads it beside its record, from `ctx --json thread --unit <key> --replay`
-   on server A. A pointer reaches its record (`record` or `candidate`) when the unit of its thread
+3. **The reach stage**: it judges the C3 records of the merged settling map, which step 1 has
+   checked hold exactly `--c3-expected` records. For each settling pointer, `settling.tsv`
+   (below) says whether the extraction of run B reads it beside its record, from
+   `ctx --json thread --unit <key> --replay` on server A. A pointer reaches its record (`record`
+   or `candidate`) when the unit of its thread
    holds the record, given (it cites the thread) or found by a join, and the pointer among its
    messages, not cut by the cap; a pointer with no eligible message, such as a commit, reaches its
    record (`cited`) when the unit of a replayed thread of the record holds the record and the

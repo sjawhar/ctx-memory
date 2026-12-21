@@ -195,8 +195,8 @@ fn write_tree(base: &Path) -> Result<()> {
 
 /// The other repository the trial overlays on its base, as a clone of the tree at `base` in
 /// `overlay` whose branch `pr-5`, not `main`, holds the files the overlay names: a schema,
-/// extract.toml with a filter rule, the rule's samples, the ingest notes and rules.md. Returns
-/// that branch's commit.
+/// extract.toml with a filter rule, the rule's samples, the ingest notes and rules.md, and the
+/// private C3 rows the trial merges, here none. Returns that branch's commit.
 fn write_overlay(base: &Path, overlay: &Path) -> Result<String> {
     let cloned = Command::new("git")
         .args(["clone", "-q"])
@@ -212,6 +212,7 @@ fn write_overlay(base: &Path, overlay: &Path) -> Result<String> {
     git(overlay, &["checkout", "-q", "-b", "pr-5"])?;
     std::fs::create_dir_all(overlay.join("schemas"))?;
     std::fs::create_dir_all(overlay.join("samples"))?;
+    std::fs::create_dir_all(overlay.join("trial"))?;
     for (path, text) in [
         ("schemas/meeting.yaml", "type: object\n"),
         (
@@ -229,6 +230,7 @@ fn write_overlay(base: &Path, overlay: &Path) -> Result<String> {
             "---\ntype: note\ntitle: Ingest notes\n---\nRead every thread whole.\n",
         ),
         ("rules.md", "---\ntype: rules\n---\n# Rules\n\nThe overlay's rules.\n"),
+        ("trial/c3-private.txt", "# No private C3 row.\n"),
     ] {
         std::fs::write(overlay.join(path), text)?;
     }
@@ -376,10 +378,12 @@ impl Trial {
     fn run_with_settling(&self, override_map: Option<&str>) -> Result<Output> {
         let root = &self.root;
         let mut map = String::new();
+        let mut c3_expected = 0_usize;
         for line in std::fs::read_to_string(root.join("records.txt"))?.lines() {
             if !line.is_empty() {
                 map.push_str(line);
                 map.push_str("\techo:C0EXAMPLE01/reply\n");
+                c3_expected += 1;
             }
         }
         std::fs::write(root.join("settling.txt"), override_map.unwrap_or(&map))?;
@@ -400,6 +404,8 @@ impl Trial {
             .arg(root.join("settling.txt"))
             .arg("--joined-records")
             .arg(root.join("joined.txt"))
+            // The C3 records are the records list, which `--c3-records` names too.
+            .args(["--c3-expected", &c3_expected.to_string()])
             .arg("--overlay-remote")
             .arg(root.join("overlay"))
             .args(["--overlay-commit", &self.overlay_commit])

@@ -151,6 +151,38 @@ fn a_failed_rules_read_of_the_overlay_names_ctxs_error() -> Result<()> {
     Ok(())
 }
 
+/// The trial's stop lines print what they quote whole, under the `sh` it runs with: an
+/// extract.toml line holding `\c`, which dash's `echo` reads as "print nothing more", reaches
+/// the job log in ctx's parse error, and so does the text after it; a usage error quoting an
+/// argument with `\c` prints the argument whole too.
+#[test]
+fn a_stop_line_prints_a_quoted_backslash_c_whole() -> Result<()> {
+    let mut rig = Rig::new()?;
+    let overlay = rig.root.join("overlay");
+    std::fs::write(
+        overlay.join("extract.toml"),
+        "[meetings]\ntranscript_streams = [\"meet\"]\nzone = \"Pacific\\cTime after the backslash\"\n",
+    )?;
+    git(&overlay, &["commit", "-qam", "a zone with a backslash-c"])?;
+    rig.overlay_commit = git_output(&overlay, &["rev-parse", "HEAD"])?;
+    let out = rig.run(false, false)?;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    for whole in [
+        "zone = \"Pacific\\cTime after the backslash\"",
+        "invalid escape sequence",
+    ] {
+        assert!(stderr(&out).contains(whole), "{whole}: {}", stderr(&out));
+    }
+    assert!(!rig.root.join("server-8181").exists());
+    let out = rig
+        .command(false, false)?
+        .args(["--overlay-commit", "abc\\cdef"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("'abc\\cdef'"), "{}", stderr(&out));
+    Ok(())
+}
+
 /// The overlay puts the other repository's schemas, extract.toml, filter samples, ingest notes
 /// and rules.md, at the commit the trial names, in place of the base tree's, in one commit on
 /// the base, which every run starts from: a schema the base alone holds goes, a file the overlay
@@ -479,6 +511,299 @@ fn an_empty_joined_records_file_runs_no_reach_control_and_says_so() -> Result<()
         Some(&json!({"run": false, "named": 0, "reached": 0}))
     );
     assert!(stdout.contains(", reach control: not run\n"), "{stdout}");
+    Ok(())
+}
+
+/// The overlay commit's `trial/c3-private.txt` holds C3 rows that no file of this repository may
+/// name, in the settling map's line format, and the trial merges it before the reach stage: its
+/// records join the C3 records and the records list, its lines the settling map, and each record
+/// a line marks `joined` the reach control, beside the records `--joined-records` names. Here two
+/// synthetic records with three settling pointers: `decisions/private-a.md`, which only a join
+/// reaches, and `decisions/private-b.md`, which its own thread's unit holds. Marked, private-a
+/// passes the control, which then names 2 records, unmarked private-b not among them, and every
+/// list holds both; marked instead, private-b stops the trial before any run, as a joined record
+/// the joins-off reach reaches. `decisions/notes.md` is in `--records` and not in `--c3-records`:
+/// it stays a row of `records.tsv` and is no C3 record of `subset.tsv`.
+#[test]
+fn trial_c3_private_txt_is_merged_into_the_lists_and_its_joined_rows_into_the_reach_control(
+) -> Result<()> {
+    for marked in ["decisions/private-a.md", "decisions/private-b.md"] {
+        let rig = rig_with_two_private_rows(marked)?;
+        let out = rig.run(false, false)?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            stdout.contains(&format!(
+                "thread-trial: trial/c3-private.txt of {}: 2 C3 records, 3 settling pointers, 1 joined\n",
+                rig.overlay_commit
+            )),
+            "{stdout}"
+        );
+        let pairs: Vec<String> = std::fs::read_to_string(rig.root.join("out/settling.tsv"))?
+            .lines()
+            .skip(1)
+            .map(|line| line.split('\t').take(2).collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                "decisions/example.md echo:C0EXAMPLE01/reply",
+                "decisions/other.md echo:C0EXAMPLE02/reply",
+                "decisions/private-a.md echo:C0EXAMPLE02/reply",
+                "decisions/private-b.md echo:C0EXAMPLE01/reply",
+                "decisions/private-b.md echo:C0EXAMPLE02/reply",
+            ]
+        );
+        assert!(
+            stdout.contains("thread-trial: reach: 4 of 4 C3 records reach a settling message; with the joins off, 2 of 4\n"),
+            "{stdout}"
+        );
+        let reached = u8::from(marked == "decisions/private-b.md");
+        assert!(
+            stdout.contains(&format!(
+                "thread-trial: reach control: with the joins off, {reached} of 2 joined records reach a settling message\n"
+            )),
+            "{stdout}"
+        );
+        if reached == 1 {
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+            assert!(
+                stderr(&out).contains(
+                    "thread-trial: reach control: with the joins off, decisions/private-b.md reaches its settling message echo:C0EXAMPLE01/reply through thread echo:C0EXAMPLE01 (record); only a join may reach it"
+                ),
+                "{}",
+                stderr(&out)
+            );
+            assert!(!rig.root.join("runs").exists());
+            continue;
+        }
+        succeeded(&out)?;
+        assert_eq!(
+            rig.json("summary.json")?.get("reach_control"),
+            Some(&json!({"run": true, "named": 2, "reached": 0}))
+        );
+        let first_column = |file: &str| -> Result<Vec<String>> {
+            Ok(std::fs::read_to_string(rig.root.join("out").join(file))?
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split('\t').next().map(str::to_owned))
+                .collect())
+        };
+        assert_eq!(
+            first_column("records.tsv")?,
+            [
+                "decisions/example.md",
+                "decisions/other.md",
+                "decisions/notes.md",
+                "decisions/private-a.md",
+                "decisions/private-b.md",
+            ]
+        );
+        assert_eq!(
+            first_column("subset.tsv")?,
+            [
+                "decisions/example.md",
+                "decisions/other.md",
+                "decisions/private-a.md",
+                "decisions/private-b.md",
+            ]
+        );
+    }
+    Ok(())
+}
+
+/// The rig of the merge test above: `decisions/private-a.md`, `decisions/private-b.md` and
+/// `decisions/notes.md` committed to the base, notes in `--records` only, the two private records
+/// in the overlay's `trial/c3-private.txt` with three settling pointers (`marked` carrying
+/// `joined`), a public settling map and joined records of their own, and `--c3-expected 4`.
+fn rig_with_two_private_rows(marked: &str) -> Result<Rig> {
+    let mut rig = Rig::new()?;
+    let base = rig.root.join("base");
+    for name in ["private-a", "private-b", "notes"] {
+        std::fs::write(
+            base.join(format!("decisions/{name}.md")),
+            c3_text("question", "open", "echo:C0EXAMPLE01/old", "# Record"),
+        )?;
+    }
+    git(&base, &["add", "decisions"])?;
+    git(&base, &["commit", "-qm", "three more records"])?;
+    std::fs::write(
+        rig.root.join("records.txt"),
+        "decisions/example.md\ndecisions/other.md\ndecisions/notes.md\n",
+    )?;
+    rig.c3_expected = Some(4);
+    std::fs::write(
+        rig.root.join("settling.txt"),
+        "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE02/reply\n",
+    )?;
+    std::fs::write(rig.root.join("joined.txt"), "decisions/other.md\n")?;
+    std::fs::write(
+        rig.root.join("candidates"),
+        "echo:C0EXAMPLE02 decisions/other.md\necho:C0EXAMPLE02 decisions/private-a.md\n",
+    )?;
+    std::fs::write(rig.root.join("more-records"), "private-a private-b\n")?;
+    let mark = |record: &str| if record == marked { "\tjoined" } else { "" };
+    rig.overlay_private(Some(&format!(
+        "# Two synthetic rows.\n\
+         decisions/private-a.md\techo:C0EXAMPLE02/reply{}\n\
+         decisions/private-b.md\techo:C0EXAMPLE01/reply{}\n\
+         decisions/private-b.md\techo:C0EXAMPLE02/reply\n",
+        mark("decisions/private-a.md"),
+        mark("decisions/private-b.md"),
+    )))?;
+    Ok(rig)
+}
+
+/// The overlay commit must hold a readable `trial/c3-private.txt` that brings the settling map to
+/// exactly the `--c3-expected` C3 records: without one, with a line that is not
+/// `<record path><TAB><pointer>` with an optional `<TAB>joined`, with a line on a record the base
+/// tree does not hold, with a record the public settling map already names, with one that leaves
+/// rows out (only comments, against an expected 15) or with one that adds a record the count does
+/// not have, the trial stops before it starts a server or asks a model anything. Without
+/// `--c3-expected` it refuses with a usage error.
+#[test]
+fn the_trial_stops_before_any_request_without_a_readable_trial_c3_private_txt() -> Result<()> {
+    let public = "decisions/example.md\ndecisions/other.md\n";
+    for (text, expected, records, error) in [
+        (None, 2, public, "has no trial/c3-private.txt".to_owned()),
+        (
+            Some("# One row.\ndecisions/example.md\techo:C0EXAMPLE01/reply\tjoin-only\n"),
+            2,
+            public,
+            "trial/c3-private.txt line 2 is not \"<record path><TAB><pointer>\" with an optional \"<TAB>joined\"".to_owned(),
+        ),
+        (
+            Some("# Every private row is left out.\n"),
+            15,
+            public,
+            "the settling map holds 2 C3 records with trial/c3-private.txt's, not the 15 --c3-expected names; stopping before any server starts".to_owned(),
+        ),
+        (
+            Some("decisions/private-d.md\techo:C0EXAMPLE01/reply\n"),
+            2,
+            public,
+            "the settling map holds 3 C3 records with trial/c3-private.txt's, not the 2 --c3-expected names; stopping before any server starts".to_owned(),
+        ),
+        (
+            Some("decisions/nowhere.md\techo:C0EXAMPLE01/reply\n"),
+            3,
+            public,
+            "trial/c3-private.txt line 1 names a record the base tree does not hold".to_owned(),
+        ),
+        (
+            Some("decisions/other.md\techo:C0EXAMPLE02/reply\n"),
+            2,
+            public,
+            "trial/c3-private.txt names 1 record(s) a public list names too".to_owned(),
+        ),
+        (
+            Some("decisions/private-d.md\techo:C0EXAMPLE01/reply\n"),
+            3,
+            "decisions/example.md\ndecisions/other.md\ndecisions/private-d.md\n",
+            "trial/c3-private.txt names 1 record(s) a public list names too".to_owned(),
+        ),
+    ] {
+        let mut rig = Rig::new()?;
+        let base = rig.root.join("base");
+        std::fs::write(
+            base.join("decisions/private-d.md"),
+            c3_text("question", "open", "echo:C0EXAMPLE01/old", "# Record"),
+        )?;
+        git(&base, &["add", "decisions"])?;
+        git(&base, &["commit", "-qm", "a record no public list names"])?;
+        std::fs::write(rig.root.join("records.txt"), records)?;
+        rig.overlay_private(text)?;
+        rig.c3_expected = Some(expected);
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        let error = if text.is_none() {
+            format!("the overlay commit {} {error}", rig.overlay_commit)
+        } else {
+            error
+        };
+        assert!(stderr(&out).contains(&error), "{}", stderr(&out));
+        for started in ["server-8181", "runs", "extracts"] {
+            assert!(!rig.root.join(started).exists(), "{started}");
+        }
+    }
+    let mut rig = Rig::new()?;
+    rig.c3_expected = None;
+    let out = rig.run(false, false)?;
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--c3-expected <n>"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!rig.root.join("server-8181").exists());
+    // A count is a whole number without a leading zero: 0 is one (an empty population, which
+    // C3 reads as UNKNOWN), and letters and 015 are usage errors. An empty value is the missing
+    // flag above.
+    let rig = Rig::new()?;
+    for value in ["15x", "015"] {
+        let out = rig
+            .command(false, false)?
+            .args(["--c3-expected", value])
+            .output()?;
+        assert_eq!(out.status.code(), Some(2), "{value:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains(&format!(
+                "--c3-expected must be a whole number with no leading zero: '{value}'"
+            )),
+            "{value:?}: {}",
+            stderr(&out)
+        );
+    }
+    assert!(!rig.root.join("server-8181").exists());
+    Ok(())
+}
+
+/// A private row must name a record, a file of the base tree: a folder whose name looks like a
+/// record's stops the trial before any server starts, as a missing record does.
+#[test]
+fn a_private_row_on_a_folder_of_the_base_tree_stops_the_trial() -> Result<()> {
+    let mut rig = Rig::new()?;
+    let base = rig.root.join("base");
+    std::fs::create_dir_all(base.join("decisions/folder.md"))?;
+    std::fs::write(
+        base.join("decisions/folder.md/inner.md"),
+        c3_text("question", "open", "echo:C0EXAMPLE01/old", "# Record"),
+    )?;
+    git(&base, &["add", "decisions"])?;
+    git(&base, &["commit", "-qm", "a folder named like a record"])?;
+    rig.overlay_private(Some("decisions/folder.md\techo:C0EXAMPLE01/reply\n"))?;
+    rig.c3_expected = Some(3);
+    let out = rig.run(false, false)?;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out)
+            .contains("trial/c3-private.txt line 1 names a record the base tree does not hold"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!rig.root.join("server-8181").exists());
+    Ok(())
+}
+
+/// `ctx thread --record` refuses a record the tree does not hold, with its error on standard
+/// output. A record of the records list the tree lacks stops the trial, naming the record and
+/// ctx's answer, where the trial used to end with no line saying why.
+#[test]
+fn a_records_list_record_the_tree_lacks_stops_the_trial_named() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::write(
+        rig.root.join("records.txt"),
+        "decisions/example.md\ndecisions/other.md\ndecisions/nowhere.md\n",
+    )?;
+    let out = rig.run(false, false)?;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "thread-trial: ctx refused the threads of record decisions/nowhere.md: {\"version\":1,\"command\":\"thread\",\"error\":{\"message\":\"decisions/nowhere.md names no record of this tree\"}}"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!rig.root.join("runs").exists());
     Ok(())
 }
 

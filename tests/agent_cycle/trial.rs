@@ -215,10 +215,12 @@ mod driver {
     }
     /// The other repository's files the trial overlays on its base, as a repository of their own
     /// at `dir`, committed on `main`: the schemas, extract.toml, the filter samples, the ingest
-    /// notes and rules.md. Returns the commit.
+    /// notes and rules.md, and the private C3 rows the trial merges, here none. Returns the
+    /// commit.
     fn write_overlay(dir: &Path) -> Result<String> {
         std::fs::create_dir_all(dir.join("schemas"))?;
         std::fs::create_dir_all(dir.join("samples"))?;
+        std::fs::create_dir_all(dir.join("trial"))?;
         git(dir, &["init", "-q", "-b", "main"])?;
         git(dir, &["config", "user.email", "example-person@example.org"])?;
         git(dir, &["config", "user.name", "Example Person"])?;
@@ -228,6 +230,7 @@ mod driver {
             ("samples/filter.jsonl", "{\"pointer\":\"echo:C0EXAMPLE01/build\",\"stream\":\"C0EXAMPLE01\",\"text\":\"Build request: the farm\",\"expect\":\"drop\"}\n{\"pointer\":\"echo:C0EXAMPLE01/reply\",\"stream\":\"C0EXAMPLE01\",\"text\":\"Settled source\",\"expect\":\"keep\"}\n"),
             ("ingest-notes.md", "---\ntype: note\ntitle: Ingest notes\n---\nOverlay ingest notes.\n"),
             ("rules.md", "---\ntype: rules\ningest_notes: ingest-notes.md\n---\nOverlay rules.\n"),
+            ("trial/c3-private.txt", "# No private C3 row.\n"),
             ("README.md", "Not overlaid.\n"),
         ] {
             std::fs::write(dir.join(path), text)?;
@@ -239,6 +242,10 @@ mod driver {
     struct Rig {
         root: PathBuf,
         overlay_commit: String,
+        /// The `--c3-expected` the trial is given: how many C3 records its settling map holds
+        /// with the overlay's private rows merged in, 2 unless a test says otherwise; none
+        /// leaves the flag out.
+        c3_expected: Option<usize>,
     }
     impl Rig {
         fn new() -> Result<Self> {
@@ -275,6 +282,10 @@ mod driver {
             )?;
             std::fs::write(
                 root.join("records.txt"),
+                "decisions/example.md\ndecisions/other.md\n",
+            )?;
+            std::fs::write(
+                root.join("c3.txt"),
                 "decisions/example.md\ndecisions/other.md\n",
             )?;
             std::fs::write(
@@ -329,6 +340,7 @@ mod driver {
             Ok(Self {
                 root,
                 overlay_commit,
+                c3_expected: Some(2),
             })
         }
         /// The trial over this rig: `commit_c` makes run C extract every thread again, so it
@@ -407,7 +419,10 @@ mod driver {
                 cmd.arg("--c3-settling").arg(map);
             }
             if control {
-                cmd.arg("--c3-records").arg(self.root.join("records.txt"));
+                cmd.arg("--c3-records").arg(self.root.join("c3.txt"));
+            }
+            if let Some(expected) = self.c3_expected {
+                cmd.args(["--c3-expected", &expected.to_string()]);
             }
             if lease {
                 cmd.args([
@@ -435,6 +450,21 @@ mod driver {
                 .map(str::to_owned)
                 .collect()
         }
+        /// Commits `text` as the overlay's trial/c3-private.txt, or removes the file when `text`
+        /// is none, and makes that commit the one the trial overlays.
+        fn overlay_private(&mut self, text: Option<&str>) -> Result<()> {
+            let overlay = self.root.join("overlay");
+            match text {
+                Some(text) => {
+                    std::fs::write(overlay.join("trial/c3-private.txt"), text)?;
+                    git(&overlay, &["add", "trial"])?;
+                }
+                None => git(&overlay, &["rm", "-q", "trial/c3-private.txt"])?,
+            }
+            git(&overlay, &["commit", "-qm", "another c3-private.txt"])?;
+            self.overlay_commit = git_output(&overlay, &["rev-parse", "HEAD"])?;
+            Ok(())
+        }
     }
     impl Drop for Rig {
         fn drop(&mut self) {
@@ -453,7 +483,8 @@ mod driver {
     /// every pointer. `thread --record` answers `echo:C0EXAMPLE01` and the keys `record-keys`
     /// gives the record; with `record-keys-from-tree`, also the thread of each echo pointer the
     /// record cites in the served tree as it stands, as the real server reads citations from its
-    /// live tree.
+    /// live tree. A record the served tree does not hold is refused as the real `ctx` refuses it:
+    /// its error on standard output, exit 2.
     ///
     /// `thread --unit <key>` answers the unit the server's tree and data give: the thread's
     /// messages in the data's windows, less those `omitted` names (counted in `omitted`, plus the
@@ -538,6 +569,10 @@ thread)
  *--record*)
   # A test names more thread keys of a record in record-keys, one "<record> <key>" a line.
   eval "last=\${$#}"
+  if ! git --git-dir="$(cat "$TEST_ROOT/server-${CTX_SERVER##*:}")" cat-file -e "main:$last" 2>/dev/null; then
+   jq -nc --arg record "$last" '{version:1,command:"thread",error:{message:"\($record) names no record of this tree"}}'
+   exit 2
+  fi
   keys='["echo:C0EXAMPLE01"]'
   if [ -f "$TEST_ROOT/record-keys" ]; then
    keys=$(jq -Rnc --arg record "$last" '["echo:C0EXAMPLE01"] + [inputs|split(" ")|select(.[0]==$record)|.[1]]' < "$TEST_ROOT/record-keys")
@@ -610,7 +645,8 @@ delta)
 esac
 "#;
     /// What a thread writes when the shared stand-in extracts it, as `write-records <run> <key>
-    /// <force>`: thread `echo:C0EXAMPLE01` writes both records, each with its type in a status
+    /// <force>`: thread `echo:C0EXAMPLE01` writes both records, and each `decisions/<name>.md`
+    /// that `more-records` names (names separated by spaces), each with its type in a status
     /// settled for that type (as `b-<name>` says in run B and `subset-b-<name>` in run subset-B,
     /// and again with the words `second run` when `<force>` is true), in one commit with the
     /// trailer `Ctx-Thread: <key>` (`trailer-<run>` names another thread, or none when empty).
@@ -627,7 +663,9 @@ clone=$(mktemp -d "$TEST_ROOT/work.XXXXXX")
 git clone -q "$(cat "$TEST_ROOT/server-${CTX_SERVER##*:}")" "$clone"
 git -C "$clone" config user.email example-person@example.org
 git -C "$clone" config user.name 'Example Person'
-for name in example other; do
+names='example other'
+[ ! -f "$TEST_ROOT/more-records" ] || names="$names $(cat "$TEST_ROOT/more-records")"
+for name in $names; do
  case "$name" in other) source=echo:C0EXAMPLE09/x;; *) source=echo:C0EXAMPLE01/reply;; esac
  if [ "$run" = B ] && [ -f "$TEST_ROOT/b-$name" ]; then cp "$TEST_ROOT/b-$name" "$clone/decisions/$name.md"
  elif [ "$run" = subset-B ] && [ -f "$TEST_ROOT/subset-b-$name" ]; then cp "$TEST_ROOT/subset-b-$name" "$clone/decisions/$name.md"
@@ -920,6 +958,39 @@ exec /usr/bin/jq "$@"
         ensure!(!out.status.success(), "{stderr}");
         ensure!(
             stderr.contains("decisions/other.md cites echo:C0EXAMPLE01/missing"),
+            "{stderr}"
+        );
+        ensure!(!w_started(&rig), "run W started: {stderr}");
+        Ok(())
+    }
+
+    /// The windows control reads the sources of the C3 records trial/c3-private.txt adds too: a
+    /// private record that cites a source the share lacks stops the trial before run W, named,
+    /// as one of the public list's would.
+    #[test]
+    fn thread_trial_names_a_private_records_cited_source_it_cannot_read_before_run_w() -> Result<()>
+    {
+        let mut rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("base/decisions/private-c.md"),
+            c3_text("question", "open", "echo:C0EXAMPLE01/missing", "# Record"),
+        )?;
+        git(&rig.root.join("base"), &["add", "decisions"])?;
+        git(
+            &rig.root.join("base"),
+            &[
+                "commit",
+                "-qm",
+                "a private record citing a source the share lacks",
+            ],
+        )?;
+        rig.overlay_private(Some("decisions/private-c.md\techo:C0EXAMPLE01/reply\n"))?;
+        rig.c3_expected = Some(3);
+        let out = rig.run(false, false)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(!out.status.success(), "the trial passed: {stderr}");
+        ensure!(
+            stderr.contains("decisions/private-c.md cites echo:C0EXAMPLE01/missing"),
             "{stderr}"
         );
         ensure!(!w_started(&rig), "run W started: {stderr}");
@@ -2455,9 +2526,11 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    /// An empty settling map, which `--c3-expected 0` admits, gives C3 UNKNOWN, never a pass.
     #[test]
     fn c3_table_empty_population_is_unknown() -> Result<()> {
-        let rig = Rig::new()?;
+        let mut rig = Rig::new()?;
+        rig.c3_expected = Some(0);
         std::fs::write(rig.root.join("settling.txt"), "")?;
         let out = rig.command_with_control(false, false, false)?.output()?;
         succeeded(&out)?;
@@ -2470,7 +2543,8 @@ exec /usr/bin/jq "$@"
 
     #[test]
     fn c3_table_empty_population_does_not_hide_second_run_commits() -> Result<()> {
-        let rig = Rig::new()?;
+        let mut rig = Rig::new()?;
+        rig.c3_expected = Some(0);
         std::fs::write(rig.root.join("settling.txt"), "")?;
         let out = rig.command_with_control(true, false, false)?.output()?;
         succeeded(&out)?;
