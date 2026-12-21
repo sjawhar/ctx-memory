@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -71,6 +71,17 @@ pub fn serve<F>(name: &str, route: F) -> Result<SocketAddr>
 where
     F: Fn(&Recorded, &[u8]) -> Result<Response> + Send + Sync + 'static,
 {
+    serve_with_tls(name, None, route)
+}
+
+fn serve_with_tls<F>(
+    name: &str,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    route: F,
+) -> Result<SocketAddr>
+where
+    F: Fn(&Recorded, &[u8]) -> Result<Response> + Send + Sync + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").with_context(|| format!("binding {name}"))?;
     let address = listener.local_addr()?;
     let route = Arc::new(route);
@@ -78,19 +89,35 @@ where
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let route = Arc::clone(&route);
+            let tls = tls.clone();
             std::thread::spawn(move || {
-                let _ = exchange(stream, route.as_ref());
+                let _ = exchange(stream, tls, route.as_ref());
             });
         }
     });
     Ok(address)
 }
 
-fn exchange<F>(mut stream: TcpStream, route: &F) -> Result<()>
+fn exchange<F>(stream: TcpStream, tls: Option<Arc<rustls::ServerConfig>>, route: &F) -> Result<()>
 where
     F: Fn(&Recorded, &[u8]) -> Result<Response>,
 {
-    let Some((request, body)) = read_request(&stream)? else {
+    if let Some(tls) = tls {
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+        let mut stream = rustls::StreamOwned::new(rustls::ServerConnection::new(tls)?, stream);
+        answer_once(&mut stream, route)?;
+        stream.conn.send_close_notify();
+        stream.flush()?;
+        return Ok(());
+    }
+    answer_once(stream, route)
+}
+
+fn answer_once<F>(mut stream: impl Read + Write, route: &F) -> Result<()>
+where
+    F: Fn(&Recorded, &[u8]) -> Result<Response>,
+{
+    let Some((request, body)) = read_request(&mut stream)? else {
         return Ok(());
     };
     let response = route(&request, &body)?;
@@ -98,8 +125,8 @@ where
 }
 
 /// Reads one request, or `None` when the client closed the connection without sending one.
-fn read_request(stream: &TcpStream) -> Result<Option<(Recorded, Vec<u8>)>> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+fn read_request(stream: impl Read) -> Result<Option<(Recorded, Vec<u8>)>> {
+    let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
         return Ok(None);
@@ -140,10 +167,7 @@ fn read_request(stream: &TcpStream) -> Result<Option<(Recorded, Vec<u8>)>> {
 
 /// Reads the request body, which a client sends either with a length or, as git does, in
 /// chunks.
-fn read_body(
-    reader: &mut BufReader<TcpStream>,
-    headers: &HashMap<String, String>,
-) -> Result<Vec<u8>> {
+fn read_body(reader: &mut impl BufRead, headers: &HashMap<String, String>) -> Result<Vec<u8>> {
     if headers
         .get("transfer-encoding")
         .is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
@@ -180,7 +204,7 @@ fn read_body(
     Ok(body)
 }
 
-fn write_response(stream: &mut TcpStream, response: &Response) -> Result<()> {
+fn write_response(stream: &mut impl Write, response: &Response) -> Result<()> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\n",
         response.status,
@@ -257,9 +281,17 @@ impl FakeHttp {
     ///
     /// Returns an error when the port cannot be bound.
     pub fn start() -> Result<Self> {
+        Self::start_with_tls(None)
+    }
+
+    pub fn start_tls(config: rustls::ServerConfig) -> Result<Self> {
+        Self::start_with_tls(Some(Arc::new(config)))
+    }
+
+    fn start_with_tls(tls: Option<Arc<rustls::ServerConfig>>) -> Result<Self> {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let serving = Arc::clone(&shared);
-        let address = serve("the fake server", move |request, _| {
+        let address = serve_with_tls("the fake server", tls, move |request, _| {
             answer(&serving, request)
         })?;
         Ok(Self { address, shared })

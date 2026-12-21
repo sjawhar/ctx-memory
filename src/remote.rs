@@ -239,13 +239,26 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns an error when the base is not such an address, when `CTX_SERVER_AUDIENCE` names
-    /// another server, when the HTTP client cannot be built, or when an identity token is
-    /// asked for and cannot be minted.
+    /// Returns an error when the server or its credential configuration is invalid, when the
+    /// HTTP client cannot be built, or when the configured token cannot be read or minted.
     pub fn new(base: &str, session: Option<&str>) -> Result<Self> {
         let base = base.trim_end_matches('/');
-        let origin = origin(base)?;
-        let token = identity_token(&origin)?;
+        let token_file = std::env::var_os("CTX_SESSION_TOKEN_FILE");
+        let origin = if token_file.is_some() {
+            session_origin(base)?
+        } else {
+            origin(base)?
+        };
+        let token = if let Some(path) = &token_file {
+            Some(session_token(std::path::Path::new(path))?)
+        } else {
+            identity_token(&origin)?
+        };
+        let base = if token_file.is_some() {
+            origin.as_str()
+        } else {
+            base
+        };
         let mut speaks = reqwest::header::HeaderMap::new();
         speaks.insert(
             protocol::VERSION_HEADER,
@@ -256,7 +269,13 @@ impl Client {
             .timeout(timeout)
             .default_headers(speaks)
             .redirect(same_origin_redirects(origin.clone()));
-        if origin.starts_with("http://") {
+        if token_file.is_some() {
+            builder = builder.https_only(true).no_proxy();
+            if let Some(path) = std::env::var_os("CTX_SESSION_CA_FILE") {
+                builder =
+                    builder.tls_certs_only(credentials::ca_bundle(std::path::Path::new(&path))?);
+            }
+        } else if origin.starts_with("http://") {
             // Plain HTTP is taken only to loopback or over the tailnet, whose tunnel carries
             // it. A proxy from `HTTP_PROXY` or `ALL_PROXY` would carry the record and the
             // token outside that tunnel, unencrypted, so plain HTTP goes to the server direct.
@@ -1267,6 +1286,9 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
     let route = cli.command.remote();
     let user = UserConfig::load()?;
     let Some(base) = server_url(&user) else {
+        if route != Remote::Local && std::env::var_os("CTX_SESSION_TOKEN_FILE").is_some() {
+            bail!("CTX_SESSION_TOKEN_FILE requires an explicit HTTPS origin in CTX_SERVER");
+        }
         // Only a record write has no local meaning at all: a tree on one machine still moves
         // its own marker and shows its own records, and routes both to the server when one is
         // configured.
@@ -1856,6 +1878,36 @@ fn same_origin_redirects(origin: String) -> reqwest::redirect::Policy {
         }
         attempt.follow()
     })
+}
+
+/// Projected tokens go only to the HTTPS origin configured explicitly for the session.
+fn session_origin(base: &str) -> Result<String> {
+    for variable in ["CTX_SERVER_AUDIENCE", "CTX_IMPERSONATE_SA"] {
+        if std::env::var_os(variable).is_some() {
+            bail!("CTX_SESSION_TOKEN_FILE cannot be used with {variable}; unset {variable}");
+        }
+    }
+    if !std::env::var("CTX_SERVER").is_ok_and(|value| value.trim_end_matches('/') == base) {
+        bail!("CTX_SESSION_TOKEN_FILE requires an explicit HTTPS origin in CTX_SERVER");
+    }
+    let url = reqwest::Url::parse(base).context("CTX_SERVER is not a URL")?;
+    if !credentials::is_https_origin(&url) {
+        bail!("CTX_SESSION_TOKEN_FILE requires CTX_SERVER to be an HTTPS origin without credentials, a path, a query or a fragment");
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+fn session_token(path: &std::path::Path) -> Result<String> {
+    let mut token = std::fs::read_to_string(path).context("reading CTX_SESSION_TOKEN_FILE")?;
+    let trimmed = token.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_graphic()) {
+        bail!("CTX_SESSION_TOKEN_FILE must contain one nonempty bearer token");
+    }
+    // Projected files normally have no surrounding whitespace.
+    if trimmed.len() != token.len() {
+        token = trimmed.to_owned();
+    }
+    Ok(token)
 }
 
 /// The token this caller presents to the server at `origin`, in the order the deployment needs.

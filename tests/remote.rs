@@ -61,6 +61,8 @@ fn run_client(args: &[&str], input: Option<&str>, environment: &[(&str, &str)]) 
         "CTX_SERVER",
         "CTX_SERVER_AUDIENCE",
         "CTX_IMPERSONATE_SA",
+        "CTX_SESSION_TOKEN_FILE",
+        "CTX_SESSION_CA_FILE",
         "GCE_METADATA_HOST",
         "CTX_IAM_CREDENTIALS_URL",
         "CTX_SESSION",
@@ -518,6 +520,139 @@ fn a_guarded_puts_protocol_ask_is_sent_again_after_a_gateway_answer() -> Result<
     assert_eq!(server.hits("/v1/protocol")?, 2, "{}", client.stderr);
     assert_eq!(server.hits("/v1/records/put")?, 1, "{}", client.stderr);
     assert_eq!(client.stdout, "c0ffee decisions/cadence.md\n");
+    Ok(())
+}
+
+#[test]
+fn session_identity_refuses_http_and_google_mode_before_sending() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json("/v1/command", 200, &answered())?;
+    let metadata = metadata("must-not-be-minted")?;
+    let origin = server.url("");
+    let tree = support::fixture_tree("session-token-file")?;
+    let token = tree.join("token");
+    std::fs::write(&token, "projected-session-token\n")?;
+    let token = token.to_str().context("token file path")?;
+
+    let plain = search(&[("CTX_SERVER", &origin), ("CTX_SESSION_TOKEN_FILE", token)])?;
+    let ambiguous = search(&[
+        ("CTX_SERVER", "https://ctx.example.invalid"),
+        ("CTX_SESSION_TOKEN_FILE", token),
+        ("CTX_SERVER_AUDIENCE", "https://ctx.example.invalid"),
+        ("GCE_METADATA_HOST", &metadata.address().to_string()),
+        ("CTX_TEST_REQUEST_TIMEOUT_MS", "1000"),
+        ("CTX_TEST_RETRY_BUDGET_MS", "0"),
+    ])?;
+    // On an older client the impersonation setting alone is ignored, so bound
+    // the negative control's attempt to reach the test-only destination.
+    let impersonation = search(&[
+        ("CTX_SERVER", "https://ctx.example.invalid"),
+        ("CTX_SESSION_TOKEN_FILE", token),
+        ("CTX_IMPERSONATE_SA", "an-account@example.invalid"),
+        ("CTX_TEST_REQUEST_TIMEOUT_MS", "1000"),
+        ("CTX_TEST_RETRY_BUDGET_MS", "0"),
+    ])?;
+    let absent = run_client(
+        &["protocol"],
+        None,
+        &[
+            ("CTX_SERVER", ""),
+            ("CTX_SESSION_TOKEN_FILE", token),
+            ("XDG_CONFIG_HOME", tree.to_str().context("fixture path")?),
+        ],
+    )?;
+    support::remove_fixture(&tree)?;
+
+    for (reply, error) in [
+        (plain, "HTTPS"),
+        (ambiguous, "CTX_SERVER_AUDIENCE"),
+        (impersonation, "CTX_IMPERSONATE_SA"),
+        (absent, "CTX_SERVER"),
+    ] {
+        assert_ne!(reply.exit_code, 0, "unexpected success: {}", reply.stdout);
+        assert!(reply.stderr.contains(error), "{}", reply.stderr);
+        assert!(!reply.stderr.contains("projected-session-token"));
+    }
+    assert!(server.requests()?.is_empty(), "the client sent plain HTTP");
+    assert_eq!(metadata.hits(IDENTITY)?, 0, "the client minted a token");
+    Ok(())
+}
+
+#[test]
+fn session_identity_sends_fresh_file_only_to_its_trusted_https_origin() -> Result<()> {
+    use support::tls_fixture;
+
+    let server = FakeHttp::start_tls(tls_fixture::config()?)?;
+    server.json("/v1/command", 200, &answered())?;
+    let elsewhere = FakeHttp::start_tls(tls_fixture::config()?)?;
+    let proxy = FakeHttp::start()?;
+    let scratch = support::scratch("session-client-tls")?;
+    let ca = scratch.join("root.pem");
+    let wrong_ca = scratch.join("wrong.pem");
+    let token = scratch.join("token");
+    std::fs::write(&ca, tls_fixture::CA)?;
+    std::fs::write(&wrong_ca, tls_fixture::CERTIFICATE)?;
+    let origin = format!("https://{}", server.address());
+    let proxy_url = proxy.url("");
+    let client = |root: Option<&std::path::Path>| -> Result<Local> {
+        let mut environment = vec![
+            ("CTX_SERVER", origin.as_str()),
+            (
+                "CTX_SESSION_TOKEN_FILE",
+                token.to_str().context("token path")?,
+            ),
+            ("HTTPS_PROXY", proxy_url.as_str()),
+            ("https_proxy", proxy_url.as_str()),
+            ("CTX_TEST_REQUEST_TIMEOUT_MS", "1000"),
+            ("CTX_TEST_RETRY_BUDGET_MS", "0"),
+        ];
+        if let Some(root) = root {
+            environment.push(("CTX_SESSION_CA_FILE", root.to_str().context("CA path")?));
+        }
+        search(&environment)
+    };
+
+    std::fs::write(&token, "session-one\n")?;
+    let first = client(Some(&ca))?;
+    assert_eq!(first.exit_code, 0, "{}", first.stderr);
+    std::fs::write(&token, "session-two")?;
+    let second = client(Some(&ca))?;
+    assert_eq!(second.exit_code, 0, "{}", second.stderr);
+    let requests = server.requests()?;
+    let bearers: Vec<_> = requests
+        .iter()
+        .map(|request| request.headers.get("authorization").map(String::as_str))
+        .collect();
+    assert_eq!(
+        bearers,
+        [Some("Bearer session-one"), Some("Bearer session-two")]
+    );
+
+    assert_ne!(client(None)?.exit_code, 0);
+    assert_ne!(client(Some(&wrong_ca))?.exit_code, 0);
+    assert_eq!(server.hits("/v1/command")?, 2);
+
+    server.json_with_headers(
+        "/v1/command",
+        307,
+        &[(
+            "Location",
+            &format!("https://{}/v1/command", elsewhere.address()),
+        )],
+        "{}",
+    )?;
+    let redirect = client(Some(&ca))?;
+    assert_ne!(redirect.exit_code, 0);
+    assert!(
+        redirect.stderr.contains("another origin"),
+        "{}",
+        redirect.stderr
+    );
+    assert!(elsewhere.requests()?.is_empty());
+    assert!(
+        proxy.requests()?.is_empty(),
+        "the HTTPS proxy was contacted"
+    );
     Ok(())
 }
 
@@ -2525,7 +2660,9 @@ fn a_guarded_write_counts_timeouts_and_deferrals_against_one_budget() -> Result<
     let handing = json!({"error": "a server is handing its write lease over"}).to_string();
     server.held_json(route, HELD, 200, &committed)?;
     server.then_json_with_headers(route, 503, &[("Retry-After", "1")], &handing)?;
-    server.then_json_with_headers(route, 503, &[("Retry-After", "179")], &handing)?;
+    // Four seconds would fit a fresh six-second budget started after the first timeout.
+    // It does not fit the original budget after that timeout, its pause, and the first deferral.
+    server.then_json_with_headers(route, 503, &[("Retry-After", "4")], &handing)?;
     server.then_json(route, 200, &committed)?;
     let started = Instant::now();
     let client = run_client(
@@ -2542,7 +2679,7 @@ fn a_guarded_write_counts_timeouts_and_deferrals_against_one_budget() -> Result<
             ("CTX_SERVER", &server.url("")),
             SHORT_TIMEOUT,
             QUICK_PAUSE,
-            SHORT_BUDGET,
+            ("CTX_TEST_RETRY_BUDGET_MS", "6000"),
         ],
     )?;
     let took = started.elapsed();
@@ -2561,7 +2698,7 @@ fn a_guarded_write_counts_timeouts_and_deferrals_against_one_budget() -> Result<
             client.stderr
         );
     }
-    for words in [PAST_THE_BUDGET, "handing its write lease over"] {
+    for words in ["past the 6 s budget", "handing its write lease over"] {
         assert!(
             final_error(&client.stderr).contains(words),
             "the error does not say {words:?}: {}",

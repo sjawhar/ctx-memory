@@ -1,0 +1,411 @@
+use anyhow::{Context as _, Result};
+use serde_json::{json, Value};
+
+use super::{borrowed, lease_env, support, Server, AUDIENCE, PRINCIPALS};
+use support::{fake_http::FakeHttp, tls_fixture};
+
+#[path = "session_identity/real.rs"]
+mod real;
+
+const ISSUER: &str = "https://issuer.example.invalid";
+const POD_AUDIENCE: &str = "https://ctx.sessions.example.invalid";
+const REVIEW: &str = "/apis/authentication.k8s.io/v1/tokenreviews";
+const MARKER: &str = "ctx.example.com/access";
+const OWNER: &str = "session.example.com/owner";
+const SEARCH: &str = "/v1/command";
+const PUT: &str = "/v1/records/put";
+
+fn review(namespace: &str, pod: &str, uid: &str) -> Value {
+    json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "status": {
+        "authenticated": true, "audiences": [POD_AUDIENCE], "user": {
+            "username": format!("system:serviceaccount:{namespace}:session"),
+            "uid": "account-id", "groups": ["system:serviceaccounts", "system:authenticated"],
+            "extra": {"authentication.kubernetes.io/pod-name": [pod], "authentication.kubernetes.io/pod-uid": [uid]}
+        }
+    }})
+}
+
+fn pod_path(namespace: &str, name: &str) -> String {
+    format!("/api/v1/namespaces/{namespace}/pods/{name}")
+}
+
+fn pod(namespace: &str, name: &str, uid: &str, owner: &str) -> Value {
+    json!({"apiVersion": "v1", "kind": "Pod", "metadata": {
+        "namespace": namespace, "name": name, "uid": uid,
+        "labels": {MARKER: "session", OWNER: owner}
+    }, "spec": {"serviceAccountName": "session"}, "status": {"phase": "Running"}})
+}
+
+fn token(issuer: &str, audience: &str, expired: bool) -> Result<String> {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+    let now = chrono::Utc::now().timestamp();
+    let key = EncodingKey::from_rsa_pem(support::signing_key_pkcs1()?.as_bytes())?;
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(support::KEY_ID.to_owned());
+    Ok(jsonwebtoken::encode(
+        &header,
+        &json!({
+            "iss": issuer, "aud": [audience], "sub": "system:serviceaccount:team-a:session",
+            "iat": now - 600, "nbf": now - 600, "exp": if expired {now - 120} else {now + 3600},
+            "kubernetes.io": {"namespace": "unverified", "pod": {"name":"ignore-me", "uid":"ignore-me"}},
+        }),
+        &key,
+    )?)
+}
+
+fn start(
+    tree: &std::path::Path,
+    google: &FakeHttp,
+    api: &str,
+    issuer: &str,
+    ca: &str,
+) -> Result<Server> {
+    google.json("/certs", 200, support::JWKS)?;
+    let mut env = lease_env(google)?;
+    env.extend(
+        [
+            ("CTX_SERVER_KUBE_API", api),
+            ("CTX_SERVER_KUBE_ISSUER", issuer),
+            ("CTX_SERVER_KUBE_AUDIENCE", POD_AUDIENCE),
+            ("CTX_SERVER_KUBE_NAMESPACES", "team-a,team-b"),
+            ("CTX_SERVER_KUBE_SERVICE_ACCOUNT", "session"),
+            ("CTX_SERVER_KUBE_MARKER_LABEL", MARKER),
+            ("CTX_SERVER_KUBE_MARKER_VALUE", "session"),
+            ("CTX_SERVER_KUBE_OWNER_LABEL", OWNER),
+            ("CTX_SERVER_KUBE_OWNER_DOMAIN", "example.com"),
+            ("CTX_SERVER_KUBE_CA_FILE", ca),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned())),
+    );
+    Server::start_with_env(
+        tree,
+        &[
+            "--listen",
+            "127.0.0.1:0",
+            "--audience",
+            AUDIENCE,
+            "--allow-principal",
+            PRINCIPALS,
+            "--google-keys",
+            &google.url("/certs"),
+        ],
+        &borrowed(&env),
+    )
+}
+
+#[test]
+fn session_identity_authenticates_both_namespaces_and_checks_live_pods() -> Result<()> {
+    let tree = support::fixture_clone("session-owners")?;
+    support::fetch_window(&tree)?;
+    let bare = support::remote_of(&tree)?;
+    let metadata = FakeHttp::start()?;
+    let api = FakeHttp::start_tls(tls_fixture::config()?)?;
+    let ca = tree.parent().context("fixture root")?.join("ca.pem");
+    std::fs::write(&ca, tls_fixture::CA)?;
+    let server = start(
+        &tree,
+        &metadata,
+        &format!("https://{}", api.address()),
+        ISSUER,
+        ca.to_str().context("CA path")?,
+    )?;
+    let addr = server.ingress_address()?;
+    let good_token = token(ISSUER, POD_AUDIENCE, false)?;
+    let bearer = format!("Bearer {good_token}");
+    let authorization = ("Authorization", bearer.as_str());
+    let forged = ("Tailscale-User-Login", "forged@example.com");
+    let headers = [authorization, forged];
+    let read = json!({"argv": ["search", "cadence"]});
+    let review_ok = review("team-a", "worker-a", "uid-a");
+    let a_path = pod_path("team-a", "worker-a");
+    let a_pod = pod("team-a", "worker-a", "uid-a", "ada");
+    api.json(REVIEW, 201, &review_ok.to_string())?;
+    api.json(&a_path, 200, &a_pod.to_string())?;
+    let put_a = json!({"path": "decisions/first.md", "content": support::cited_record()});
+    let initial = support::git(&bare, &["rev-parse", "refs/heads/main"])?;
+    let mismatch = server.post(
+        addr,
+        PUT,
+        &put_a,
+        &[authorization, ("Ctx-Actor", "bea@example.com")],
+    )?;
+    assert_eq!(mismatch.status, 403, "{}", mismatch.body);
+    assert_eq!(
+        support::git(&bare, &["rev-parse", "refs/heads/main"])?,
+        initial
+    );
+    assert_eq!(support::git(&tree, &["rev-parse", "HEAD"])?, initial);
+    assert!(!tree.join("decisions/first.md").exists());
+
+    for (namespace, name, uid, owner, path) in [
+        ("team-a", "worker-a", "uid-a", "ada", "decisions/first.md"),
+        ("team-b", "worker-b", "uid-b", "bea", "decisions/second.md"),
+    ] {
+        api.json(REVIEW, 201, &review(namespace, name, uid).to_string())?;
+        api.json(
+            &pod_path(namespace, name),
+            200,
+            &pod(namespace, name, uid, owner).to_string(),
+        )?;
+        let reply = server.post(
+            addr,
+            PUT,
+            &json!({"path": path, "content": support::cited_record()}),
+            &headers,
+        )?;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let searched = server.post(addr, SEARCH, &read, &headers)?;
+        assert_eq!(searched.status, 200, "{}", searched.body);
+        assert!(
+            searched.text("stdout")?.contains("Keep the echo cadence"),
+            "{}",
+            searched.body
+        );
+        assert_eq!(
+            support::git(&bare, &["log", "-1", "--format=%an <%ae>", "--", path])?,
+            format!("{owner} <{owner}@example.com>")
+        );
+    }
+
+    assert_reviewer_exchange(&api, &metadata, &good_token, &a_path)?;
+    assert_kubernetes_refusals(&server, &api, &metadata, &good_token)?;
+    assert_legacy_doors(&server, &bearer)
+}
+
+fn assert_reviewer_exchange(
+    api: &FakeHttp,
+    metadata: &FakeHttp,
+    good_token: &str,
+    a_path: &str,
+) -> Result<()> {
+    let requests = api.requests()?;
+    let b_path = pod_path("team-b", "worker-b");
+    assert_eq!(
+        requests.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        [REVIEW, a_path, REVIEW, a_path, REVIEW, a_path, REVIEW, &b_path, REVIEW, &b_path],
+    );
+    for request in &requests {
+        assert_eq!(
+            request.headers.get("authorization").map(String::as_str),
+            Some("Bearer ya29.server")
+        );
+        if request.path == REVIEW {
+            assert_eq!(request.method, "POST");
+            assert_eq!(
+                serde_json::from_str::<Value>(&request.body)?,
+                json!({"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview",
+                    "spec":{"token":good_token,"audiences":[POD_AUDIENCE]}}),
+            );
+        } else {
+            assert_eq!(request.method, "GET");
+        }
+    }
+    let request = metadata
+        .requests()?
+        .into_iter()
+        .find(|r| r.target.contains("scopes="))
+        .context("reviewer metadata token scopes")?;
+    assert!(request.target.contains("cloud-platform") && request.target.contains("userinfo.email"));
+    assert_eq!(
+        request.headers.get("metadata-flavor").map(String::as_str),
+        Some("Google")
+    );
+    Ok(())
+}
+
+type Deny<'a> = dyn Fn(&str, &str, Option<&Value>, Option<(u16, &Value)>) -> Result<()> + 'a;
+
+fn assert_kubernetes_refusals(
+    server: &Server,
+    api: &FakeHttp,
+    metadata: &FakeHttp,
+    good_token: &str,
+) -> Result<()> {
+    let addr = server.ingress_address()?;
+    let read = json!({"argv":["rules"]});
+    let review_ok = review("team-a", "worker-a", "uid-a");
+    let a_path = pod_path("team-a", "worker-a");
+    let a_pod = pod("team-a", "worker-a", "uid-a", "ada");
+    let deny = |label: &str,
+                bad: &str,
+                review_reply: Option<&Value>,
+                pod_reply: Option<(u16, &Value)>|
+     -> Result<()> {
+        api.json(REVIEW, 201, &review_reply.unwrap_or(&review_ok).to_string())?;
+        let (status, pod) = pod_reply.unwrap_or((200, &a_pod));
+        api.json(&a_path, status, &pod.to_string())?;
+        let before = (api.hits(REVIEW)?, api.hits(&a_path)?, api.requests()?.len());
+        let reply = server.post(
+            addr,
+            SEARCH,
+            &read,
+            &[
+                ("Authorization", &format!("Bearer {bad}")),
+                ("Tailscale-User-Login", "forged@example.com"),
+            ],
+        )?;
+        assert_eq!(reply.status, 401, "{label}: {}", reply.body);
+        assert!(
+            !reply.body.to_string().contains(bad),
+            "{label}: token echoed in refusal"
+        );
+        let reviews = usize::from(review_reply.is_some() || pod_reply.is_some());
+        let pods = usize::from(pod_reply.is_some());
+        assert_eq!(api.hits(REVIEW)? - before.0, reviews, "{label}");
+        assert_eq!(api.hits(&a_path)? - before.1, pods, "{label}");
+        assert_eq!(
+            api.requests()?.len() - before.2,
+            reviews + pods,
+            "{label}: unexpected request"
+        );
+        assert_eq!(
+            metadata.hits("/certs")?,
+            0,
+            "{label}: Kubernetes failure fell back to Google"
+        );
+        Ok(())
+    };
+    assert_review_refusals(&deny, good_token, &review_ok)?;
+    assert_pod_refusals(&deny, good_token, &a_pod)
+}
+
+fn assert_review_refusals(deny: &Deny<'_>, good_token: &str, review: &Value) -> Result<()> {
+    deny(
+        "expired",
+        &token(ISSUER, POD_AUDIENCE, true)?,
+        Some(&json!({"status":{"authenticated":false,"error":"token has expired"}})),
+        None,
+    )?;
+    deny(
+        "wrong issuer",
+        &token("https://other.example.invalid", POD_AUDIENCE, false)?,
+        None,
+        None,
+    )?;
+    deny(
+        "wrong audience",
+        &token(ISSUER, "some-other-service", false)?,
+        Some(&json!({"status":{"authenticated":false}})),
+        None,
+    )?;
+    for (label, pointer, value) in [
+        ("no explicit audience", "/status/audiences", json!([])),
+        (
+            "wrong returned audience",
+            "/status/audiences",
+            json!(["another-service"]),
+        ),
+        (
+            "wrong namespace",
+            "/status/user/username",
+            json!("system:serviceaccount:another-team:session"),
+        ),
+        (
+            "wrong subject",
+            "/status/user/username",
+            json!("system:serviceaccount:team-a:another-account"),
+        ),
+        ("unbound", "/status/user/extra", json!({})),
+        (
+            "ambiguous pod name",
+            "/status/user/extra/authentication.kubernetes.io~1pod-name",
+            json!(["worker-a", "worker-b"]),
+        ),
+        (
+            "ambiguous pod UID",
+            "/status/user/extra/authentication.kubernetes.io~1pod-uid",
+            json!(["uid-a", "uid-b"]),
+        ),
+        (
+            "pod name path traversal",
+            "/status/user/extra/authentication.kubernetes.io~1pod-name",
+            json!(["../worker-a"]),
+        ),
+    ] {
+        let altered = change_fields(review, [(pointer, value)])?;
+        deny(label, good_token, Some(&altered), None)?;
+    }
+    Ok(())
+}
+
+fn assert_pod_refusals(deny: &Deny<'_>, token: &str, pod: &Value) -> Result<()> {
+    deny(
+        "deleted before lookup",
+        token,
+        None,
+        Some((404, &json!({"kind":"Status","reason":"NotFound"}))),
+    )?;
+    for (label, pointer, value) in [
+        ("replaced before lookup", "/metadata/uid", json!("new-uid")),
+        (
+            "not marked",
+            "/metadata/labels/ctx.example.com~1access",
+            json!("ordinary"),
+        ),
+        (
+            "bad owner",
+            "/metadata/labels/session.example.com~1owner",
+            json!("ada@other.example"),
+        ),
+        (
+            "wrong live pod service account",
+            "/spec/serviceAccountName",
+            json!("default"),
+        ),
+        ("pod has completed", "/status/phase", json!("Succeeded")),
+    ] {
+        let altered = change_fields(pod, [(pointer, value)])?;
+        deny(label, token, None, Some((200, &altered)))?;
+    }
+    let mut terminating = pod.clone();
+    let metadata = terminating
+        .get_mut("metadata")
+        .and_then(Value::as_object_mut)
+        .context("fixture pod metadata")?;
+    let _ = metadata.insert(
+        "deletionTimestamp".to_owned(),
+        json!("2020-01-01T00:00:00Z"),
+    );
+    deny("terminating", token, None, Some((200, &terminating)))
+}
+
+fn change_fields<const N: usize>(value: &Value, fields: [(&str, Value); N]) -> Result<Value> {
+    let mut altered = value.clone();
+    for (pointer, value) in fields {
+        *altered
+            .pointer_mut(pointer)
+            .with_context(|| format!("missing control field {pointer}"))? = value;
+    }
+    Ok(altered)
+}
+
+fn assert_legacy_doors(server: &Server, pod_bearer: &str) -> Result<()> {
+    let addr = server.ingress_address()?;
+    let read = json!({"argv":["rules"]});
+    for (email, status) in [
+        ("allowed@example.com", 200),
+        ("not-allowed@example.net", 401),
+    ] {
+        let google = support::google_token(AUDIENCE, email)?;
+        let reply = server.post(
+            addr,
+            SEARCH,
+            &read,
+            &[
+                ("Authorization", &format!("Bearer {google}")),
+                ("X-Ctx-Protocol", "4"),
+            ],
+        )?;
+        assert_eq!(reply.status, status, "{}", reply.body);
+    }
+    assert_eq!(server.command(&["rules"])?.status, 200);
+    let pod = server.post(
+        server.tailnet_address()?,
+        SEARCH,
+        &read,
+        &[("Authorization", pod_bearer)],
+    )?;
+    assert_eq!(pod.status, 401, "{}", pod.body);
+    Ok(())
+}

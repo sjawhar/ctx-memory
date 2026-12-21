@@ -1,8 +1,8 @@
 //! Who called the server, and how they proved it.
 //!
-//! Three ports, three rules. Cloud Run ingress carries a Google identity token, which is checked
-//! against Google's published keys for the audience this server was given; a header is never
-//! trusted there. The loopback port behind the Tailscale sidecar carries the login header
+//! Three ports, three rules. Cloud Run ingress checks a Google identity token against Google's
+//! keys or a session token against the configured Kubernetes API. It trusts no identity header.
+//! The loopback port behind the Tailscale sidecar carries the login header
 //! Tailscale Serve sets for a signed-in user device and strips for a tagged one. A tagged node
 //! is identified, when the deployment allows its tag, by asking tailscaled's local API who the
 //! address in `X-Forwarded-For` is: Tailscale Serve overwrites that header with the tailnet
@@ -23,11 +23,13 @@ use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
+use super::kubernetes;
+
 /// Where Google publishes the keys that sign identity tokens.
 pub const GOOGLE_KEYS_URL: &str = "https://www.googleapis.com/oauth2/v3/certs";
 
 /// The issuer values Google puts in an identity token.
-const GOOGLE_ISSUERS: [&str; 2] = ["https://accounts.google.com", "accounts.google.com"];
+pub(super) const GOOGLE_ISSUERS: [&str; 2] = ["https://accounts.google.com", "accounts.google.com"];
 
 /// The header Tailscale Serve sets for a signed-in user device.
 pub const TAILSCALE_LOGIN_HEADER: &str = "Tailscale-User-Login";
@@ -56,6 +58,8 @@ pub struct Caller {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Via {
     GoogleToken,
+    /// A projected Kubernetes token for a Pod whose protected label names its owner.
+    KubernetesSession,
     Tailscale,
     /// A tagged tailnet node, by a tag the deployment allows; tailscaled named its tags.
     TailscaleTag,
@@ -219,6 +223,7 @@ pub struct Google {
     allowed: Allowed,
     client: reqwest::Client,
     cached: Mutex<Option<Cached>>,
+    kubernetes: Option<kubernetes::Verifier>,
 }
 
 impl Google {
@@ -237,7 +242,13 @@ impl Google {
                 .build()
                 .context("building the identity HTTP client")?,
             cached: Mutex::new(None),
+            kubernetes: None,
         })
+    }
+
+    pub(super) fn with_kubernetes(mut self, verifier: Option<kubernetes::Verifier>) -> Self {
+        self.kubernetes = verifier;
+        self
     }
 
     /// Identifies the caller of a request that carries a Google identity token.
@@ -257,6 +268,14 @@ impl Google {
             .strip_prefix("Bearer ")
             .ok_or_else(|| anyhow!("the Authorization header is not a bearer token"))?
             .trim();
+        if let Some(kubernetes) = &self.kubernetes {
+            if headers.get_all(AUTHORIZATION).iter().nth(1).is_some() {
+                bail!("the request carries more than one Authorization header");
+            }
+            if kubernetes.selects(token)? {
+                return kubernetes.caller(token).await;
+            }
+        }
         let header = decode_header(token).context("reading the token header")?;
         if header.alg != Algorithm::RS256 {
             bail!("identity tokens must be signed with RS256");

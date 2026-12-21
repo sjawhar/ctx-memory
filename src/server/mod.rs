@@ -8,6 +8,7 @@ mod audit;
 pub mod command;
 pub mod context;
 pub mod identity;
+mod kubernetes;
 pub mod request_log;
 pub mod write;
 
@@ -45,7 +46,7 @@ pub use identity::{Caller, Via};
 /// Arguments of `ctx serve`.
 #[derive(clap::Args, Debug)]
 pub struct ServeArgs {
-    /// Address for Cloud Run ingress; callers present a Google identity token.
+    /// Address for Cloud Run ingress: Google identity tokens and opt-in Kubernetes sessions.
     #[arg(long, value_name = "ADDR")]
     pub listen: Option<SocketAddr>,
 
@@ -98,6 +99,9 @@ pub struct ServeArgs {
     /// Where Google publishes the keys that sign identity tokens.
     #[arg(long, default_value = identity::GOOGLE_KEYS_URL)]
     pub google_keys: String,
+
+    #[command(flatten)]
+    kubernetes: Box<kubernetes::Args>,
 
     /// Seconds between one pull of `main` and the next.
     #[arg(long, value_name = "SECONDS", default_value_t = 60)]
@@ -682,6 +686,7 @@ async fn run(
     // The tailnet tags and the local door are checked first, before this copy puts its clone
     // back, builds its index or binds a port.
     let tailnet_tags = tailnet_tags(arguments)?;
+    let kubernetes = arguments.kubernetes.verifier()?;
     let local = match arguments.local_listen {
         Some(address) => Some((address, local_caller(address, arguments)?)),
         None => None,
@@ -755,11 +760,9 @@ async fn run(
         let allowed = identity::Allowed::parse(&arguments.allow_principal).context(
             "--listen needs --allow-principal (CTX_SERVER_PRINCIPALS): who may call this server",
         )?;
-        let google = Arc::new(identity::Google::new(
-            arguments.google_keys.clone(),
-            audience,
-            allowed,
-        )?);
+        let google = identity::Google::new(arguments.google_keys.clone(), audience, allowed)?
+            .with_kubernetes(kubernetes);
+        let google = Arc::new(google);
         let identity = Identity::Google(google);
         servers.push(serve_door(sink, "listen", address, identity, &shared, &stop).await?);
     }
