@@ -757,6 +757,33 @@ fn the_trial_stops_before_any_request_without_a_readable_trial_c3_private_txt() 
     Ok(())
 }
 
+/// A private row must name a record, a file of the base tree: a folder whose name looks like a
+/// record's stops the trial before any server starts, as a missing record does.
+#[test]
+fn a_private_row_on_a_folder_of_the_base_tree_stops_the_trial() -> Result<()> {
+    let mut rig = Rig::new()?;
+    let base = rig.root.join("base");
+    std::fs::create_dir_all(base.join("decisions/folder.md"))?;
+    std::fs::write(
+        base.join("decisions/folder.md/inner.md"),
+        c3_text("question", "open", "echo:C0EXAMPLE01/old", "# Record"),
+    )?;
+    git(&base, &["add", "decisions"])?;
+    git(&base, &["commit", "-qm", "a folder named like a record"])?;
+    rig.overlay_private(Some("decisions/folder.md\techo:C0EXAMPLE01/reply\n"))?;
+    rig.c3_expected = Some(3);
+    let out = rig.run(false, false)?;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out)
+            .contains("trial/c3-private.txt line 1 names a record the base tree does not hold"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!rig.root.join("server-8181").exists());
+    Ok(())
+}
+
 /// `ctx thread --record` refuses a record the tree does not hold, with its error on standard
 /// output. A record of the records list the tree lacks stops the trial, naming the record and
 /// ctx's answer, where the trial used to end with no line saying why.

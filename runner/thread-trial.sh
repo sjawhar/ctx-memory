@@ -249,7 +249,8 @@ while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in '' | '#'*) continue ;; esac
     map_line "$line" true ||
         fail "trial/c3-private.txt line $line_no is not \"<record path><TAB><pointer>\" with an optional \"<TAB>joined\""
-    git --git-dir="$scratch/tree.git" cat-file -e "$base:${line%%"$tab"*}" 2>/dev/null ||
+    # A record is a file (a blob) of the base tree; a folder named like one is not.
+    [ "$(git --git-dir="$scratch/tree.git" cat-file -t "$base:${line%%"$tab"*}" 2>/dev/null)" = blob ] ||
         fail "trial/c3-private.txt line $line_no names a record the base tree does not hold"
     printf '%s\n' "$line" | cut -f1,2 >>"$scratch/private-map"
     case "$line" in *"${tab}joined") printf '%s\n' "${line%%"$tab"*}" >>"$scratch/private-joined" ;; esac
