@@ -462,8 +462,13 @@ mod driver {
     /// candidates, each pointer a given record names outside the thread as a cited excerpt, and
     /// the thread's ledger entry.
     ///
-    /// `extract filter --check` notes the files it checks in `filter-checked` and fails while
-    /// `filter-fails` exists. `extract release <key>` writes the thread's `released` entry in the
+    /// `rules` with `CTX_MEMORY_REMOTE` clones it, as the real one does; with none, it answers
+    /// with the real `ctx`'s local rules answer for the extract.toml of the tree at `--memory`,
+    /// read in a tree of its own beside it (that file, rules.md, the schemas and a minimal
+    /// ctx.toml, which the rig's base tree lacks), so the trial's filter stage reads the file as
+    /// ctx parses it. `extract filter --check`
+    /// notes the files it checks in `filter-checked` and fails while `filter-fails` exists.
+    /// `extract release <key>` writes the thread's `released` entry in the
     /// server's ledger. `extract --replay --session <execution> --first <K> <key>` runs the
     /// shared stand-in, [`EXTRACT_STAND_IN`], with [`WRITE_RECORDS`] as its writer.
     const CTX: &str = r#"#!/bin/sh
@@ -473,7 +478,13 @@ if [ "${1-}" = --memory ]; then memory="$2";shift 2;fi
 [ "${1-}" != --json ] || shift
 case "$1" in
 lease) while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;;
-rules) git clone -q "$CTX_MEMORY_REMOTE" "$memory";echo '{"data":{}}' ;;
+rules)
+ if [ -n "${CTX_MEMORY_REMOTE-}" ]; then git clone -q "$CTX_MEMORY_REMOTE" "$memory"; echo '{"data":{}}'; exit 0; fi
+ tree="$TEST_ROOT/rules-tree"
+ rm -rf "$tree" && mkdir -p "$tree" && printf 'version = 1\nid = "trial-rules"\n' > "$tree/ctx.toml"
+ cp -R "$memory/extract.toml" "$memory/rules.md" "$memory/schemas" "$tree/"
+ exec env -u CTX_SERVER -u CTX_SERVER_AUDIENCE -u CTX_MEMORY -u CTX_MEMORY_REMOTE -u CTX_DATA_DIR \
+  CTX_STATE_DIR="$TEST_ROOT/rules-state" "$TEST_CTX_BIN" --memory "$tree" --json rules ;;
 serve)
  case "$*" in *8182*) slot=8182;;*) slot=8181;;esac
  if [ -n "$(ls -A "$CTX_STATE_DIR" 2>/dev/null)" ]; then echo "$slot kept" >> "$TEST_ROOT/server-starts"; else echo "$slot empty" >> "$TEST_ROOT/server-starts"; fi

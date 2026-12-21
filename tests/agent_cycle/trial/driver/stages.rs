@@ -96,6 +96,61 @@ fn a_failing_filter_check_stops_the_trial_before_any_run() -> Result<()> {
     Ok(())
 }
 
+/// The filter stage counts an extract.toml's rules as ctx parses the file: a `[[filter]]` header
+/// with a comment after it is still a rule, so the check runs on it.
+#[test]
+fn a_filter_rule_whose_header_carries_a_comment_is_still_checked() -> Result<()> {
+    let rig = Rig::new()?;
+    let overlay = rig.root.join("overlay");
+    std::fs::write(
+        overlay.join("extract.toml"),
+        "[meetings]\ntranscript_streams = [\"meet\"]\n\n[[filter]] # the farm's build requests\n\
+         name = \"build requests\"\nchannel = \"C0EXAMPLE01\"\npattern = \"^Build request:\"\n",
+    )?;
+    git(&overlay, &["commit", "-qam", "a commented rule header"])?;
+    let commented = git_output(&overlay, &["rev-parse", "HEAD"])?;
+    let out = rig
+        .command(false, false)?
+        .args(["--overlay-commit", &commented])
+        .output()?;
+    succeeded(&out)?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("thread-trial: filter check: 1 rule(s)\n"),
+        "{stdout}"
+    );
+    assert!(rig.root.join("filter-checked").exists(), "{stdout}");
+    Ok(())
+}
+
+/// When ctx's own `rules` answer for the overlaid tree fails, as it does when the user
+/// configuration names a server, the trial stops before any server starts and names ctx's error,
+/// which `ctx --json rules` prints on its standard output, not only that the read failed.
+#[test]
+fn a_failed_rules_read_of_the_overlay_names_ctxs_error() -> Result<()> {
+    let rig = Rig::new()?;
+    let config = rig.root.join("user-config");
+    std::fs::create_dir_all(config.join("ctx"))?;
+    std::fs::write(
+        config.join("ctx/config.toml"),
+        "server = \"http://127.0.0.1:9\"\n",
+    )?;
+    let out = rig
+        .command(false, false)?
+        .env("XDG_CONFIG_HOME", &config)
+        .output()?;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "thread-trial: ctx rules failed on the overlay's tree: {\"version\":1,\"command\":\"rules\",\"error\":{\"message\":\"--memory (or CTX_MEMORY) names the tree"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!rig.root.join("server-8181").exists());
+    Ok(())
+}
+
 /// The overlay puts the other repository's schemas, extract.toml, filter samples, ingest notes
 /// and rules.md, at the commit the trial names, in place of the base tree's, in one commit on
 /// the base, which every run starts from: a schema the base alone holds goes, a file the overlay

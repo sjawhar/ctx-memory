@@ -7,8 +7,8 @@ export LC_ALL=C
 # run-cycle.sh checks before each session.
 umask 022
 
-fail() { echo "thread-trial: $*" >&2; exit 1; }
-usage() { echo "thread-trial: $*" >&2; exit 2; }
+fail() { printf 'thread-trial: %s\n' "$*" >&2; exit 1; }
+usage() { printf 'thread-trial: %s\n' "$*" >&2; exit 2; }
 remote='' data='' threads='' records='' c3='' settling='' joined='' out='' bucket='' principal=''
 overlay_remote='' overlay_commit='' samples=''
 windows_root=/opt/ctx-memory-s1
@@ -220,11 +220,31 @@ if ! git -C "$scratch/overlay-work" diff --cached --quiet; then
 fi
 base="$(git --git-dir="$scratch/tree.git" rev-parse refs/heads/main)"
 printf 'thread-trial: base %s, with %s and %s of %s\n' "$base" "$overlay_paths" "$samples" "$overlay_commit"
-# The filter check, on the overlay's extract.toml and samples, before any server starts or any
-# run spends: every must-drop sample dropped, every must-keep one kept, and no rule that drops
-# nothing another does not.
-if ! ctx extract filter --check "$scratch/overlay-work/extract.toml" --samples "$scratch/overlay-work/$samples"; then
-    fail 'the filter check failed on the overlay; stopping before any run spends'
+# The filter stage, on the overlay's extract.toml and samples, before any server starts or any
+# run spends. ctx's own rules answer for the overlaid tree gives its extract.toml as TOML: a file
+# that is not TOML stops the trial. A file with no [[filter]] rule has nothing for the check to
+# judge, and its must-drop samples alone would fail it, so the trial says so and runs no check on
+# them; otherwise the check runs: every must-drop sample dropped, every must-keep one kept, and no
+# rule that drops nothing another does not.
+extract_answer="$(env -u CTX_SERVER -u CTX_SERVER_AUDIENCE -u CTX_MEMORY -u CTX_MEMORY_REMOTE -u CTX_DATA_DIR \
+    CTX_STATE_DIR="$scratch/overlay-rules-state" ctx --memory "$scratch/overlay-work" --json rules)" ||
+    fail "ctx rules failed on the overlay's tree: $extract_answer"
+extract_error="$(printf '%s' "$extract_answer" | jq -r '.data.extract_error // empty')"
+[ -z "$extract_error" ] || fail "the overlay's extract.toml does not parse: $extract_error"
+filter_rules="$(printf '%s' "$extract_answer" | jq '.data.extract.filter // [] | length')"
+if [ "$filter_rules" -eq 0 ]; then
+    # With no rule there is nothing to judge, but thread --unit still reads the file as the thread
+    # ingest's settings and refuses one it cannot (a key its type does not know, a zone that is no
+    # IANA name): a check given no samples reads it as that and judges nothing.
+    if ! settings_error="$(ctx extract filter --check "$scratch/overlay-work/extract.toml" --samples /dev/null 2>&1 >/dev/null)"; then
+        fail "the overlay's extract.toml is not the thread ingest's settings: $settings_error"
+    fi
+    echo 'thread-trial: no filter rule'
+else
+    printf 'thread-trial: filter check: %s rule(s)\n' "$filter_rules"
+    if ! ctx extract filter --check "$scratch/overlay-work/extract.toml" --samples "$scratch/overlay-work/$samples"; then
+        fail 'the filter check failed on the overlay; stopping before any run spends'
+    fi
 fi
 git clone -q "$scratch/tree.git" "$scratch/inspect"
 
