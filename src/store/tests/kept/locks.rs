@@ -124,6 +124,39 @@ fn hold_write_lock(
     Ok(holder)
 }
 
+/// [`hold_write_lock`], holding the lock until the test sends on the returned sender, or for
+/// [`HOLD_CAP`], whichever comes first. The holder answers whether the test let it go (`true`)
+/// or the cap ran out with the lock still held (`false`): a step that ends while the holder
+/// answers `true` ended while the writer held the lock, whatever a loaded machine did to time.
+fn hold_write_lock_until_released(
+    path: &Path,
+) -> Result<(
+    std::thread::JoinHandle<Result<bool>>,
+    std::sync::mpsc::Sender<()>,
+)> {
+    let (taken, wait) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let path = path.to_path_buf();
+    let holder = std::thread::spawn(move || -> Result<bool> {
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        taken
+            .send(())
+            .context("telling the test the lock is held")?;
+        let let_go = released.recv_timeout(HOLD_CAP).is_ok();
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO source_metadata(source, verbatim) VALUES ('held', 0); COMMIT",
+        )?;
+        Ok(let_go)
+    });
+    wait.recv().context("the holder took no lock")?;
+    Ok((holder, release))
+}
+
+/// The longest [`hold_write_lock_until_released`] holds the lock: far past the store's five
+/// seconds, so a store that waited for the writer instead of giving up is told apart.
+const HOLD_CAP: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The store `label` under `root`, holding the share's windows, with one more window it has not
 /// read yet, so loading it again writes.
 fn with_unread_window(root: &Path, label: &str) -> Result<Store> {
@@ -180,37 +213,43 @@ fn a_load_waits_for_another_writer_that_lets_go() -> Result<()> {
 /// as the writer holds the lock: in the server, a command that loads the index holds the tree
 /// lock while it waits, and every request behind it would wait too. A read of a noted message
 /// takes no write lock, and answers while the writer holds it.
+///
+/// The writer holds the lock until the test lets it go ([`hold_write_lock_until_released`]), so
+/// no wall-clock window decides the test: the load must fail as locked while the writer still
+/// holds the lock, after waiting at least about five seconds, on a connection whose busy timeout
+/// is the store's five seconds; and the read must answer while the writer still holds it. A
+/// loaded machine only stretches the wait, which no upper bound on wall time now reads.
 #[test]
 fn a_load_gives_up_on_a_long_writer_after_five_seconds_and_a_read_does_not_wait() -> Result<()> {
     let root = scratch("kept-locked")?;
     let store = with_unread_window(&root, "ruled")?;
     let data = DataDir::new(root.join("data"));
     let path = root.join("ruled").join("store.sqlite3");
-    let held_for = std::time::Duration::from_secs(8);
 
-    let holder = hold_write_lock(&path, held_for)?;
+    let (holder, release) = hold_write_lock_until_released(&path)?;
     let started = std::time::Instant::now();
     let loaded = store.read_share(&data, &kept(&[])?);
     let load_waited = started.elapsed();
-    let held = holder
+    let _ = release.send(());
+    let held_through_load = holder
         .join()
         .map_err(|_| anyhow::anyhow!("the holder panicked"))?;
+    let busy_timeout: i64 = store
+        .conn
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
 
     let noted = tables(&store)?.1;
-    let holder = hold_write_lock(&path, held_for)?;
-    let started = std::time::Instant::now();
+    let (holder, release) = hold_write_lock_until_released(&path)?;
     let read = store
         .get(&pointer(BOT)?)
         .map(|found| found.map(|found| found.text));
-    let read_took = started.elapsed();
-    let reheld = holder
+    let _ = release.send(());
+    let held_through_read = holder
         .join()
         .map_err(|_| anyhow::anyhow!("the holder panicked"))?;
     drop(store);
     remove_scratch(&root)?;
 
-    held?;
-    reheld?;
     let refused = loaded.err().map(|error| format!("{error:#}"));
     assert!(
         refused
@@ -219,9 +258,21 @@ fn a_load_gives_up_on_a_long_writer_after_five_seconds_and_a_read_does_not_wait(
         "the load did not give up on the writer: {refused:?} after {load_waited:?}"
     );
     assert!(
-        load_waited >= std::time::Duration::from_millis(4_500)
-            && load_waited < std::time::Duration::from_millis(7_000),
-        "the load waited {load_waited:?}, not about five seconds"
+        held_through_load?,
+        "the load ended only once the writer let go, {load_waited:?} on"
+    );
+    assert!(
+        load_waited >= std::time::Duration::from_millis(4_500),
+        "the load gave up after {load_waited:?}, before about five seconds"
+    );
+    assert_eq!(
+        busy_timeout,
+        i64::try_from(crate::store::BUSY_TIMEOUT.as_millis())?,
+        "the store's connection waits {busy_timeout} ms for another writer"
+    );
+    assert_eq!(
+        crate::store::BUSY_TIMEOUT,
+        std::time::Duration::from_secs(5)
     );
     assert!(
         noted.contains(&BOT.to_owned()),
@@ -229,8 +280,8 @@ fn a_load_gives_up_on_a_long_writer_after_five_seconds_and_a_read_does_not_wait(
     );
     assert_eq!(read?.as_deref(), Some("lint passed on every target"));
     assert!(
-        read_took < std::time::Duration::from_secs(2),
-        "the read waited for the writer, {read_took:?}"
+        held_through_read?,
+        "the read answered only once the writer let go"
     );
     Ok(())
 }

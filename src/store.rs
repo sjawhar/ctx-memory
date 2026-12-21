@@ -83,10 +83,13 @@ const REPLAY_READERS: usize = 4;
 const REPLAY_AHEAD: usize = 8;
 
 /// How long a writer waits for another connection's write lock before it fails: SQLite's own
-/// default, five seconds. It is short on purpose. In `ctx serve` a command that loads the index
-/// holds the server's tree lock while it waits, and every other request waits behind that lock;
-/// failing after five seconds gives the tree lock back, where a longer wait would hold up every
-/// request for as long as another writer kept the index locked.
+/// default busy timeout, 5,000 ms of planned sleeps between tries. SQLite counts the sleeps it
+/// plans, not the time that passes, so on a starved machine, where each sleep overruns, the
+/// wait can take longer in wall time; it still ends while the other writer holds the lock. It is
+/// short on purpose. In `ctx serve` a command that loads the index holds the server's tree lock
+/// while it waits, and every other request waits behind that lock; failing after the busy
+/// timeout gives the tree lock back, where a longer wait would hold up every request for as
+/// long as another writer kept the index locked.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many bytes of `records.jsonl` a rebuild holds read at one time, the one it stores
