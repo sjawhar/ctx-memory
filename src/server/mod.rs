@@ -760,10 +760,8 @@ async fn run(
         let allowed = identity::Allowed::parse(&arguments.allow_principal).context(
             "--listen needs --allow-principal (CTX_SERVER_PRINCIPALS): who may call this server",
         )?;
-        let google = identity::Google::new(arguments.google_keys.clone(), audience, allowed)?
-            .with_kubernetes(kubernetes);
-        let google = Arc::new(google);
-        let identity = Identity::Google(google);
+        let google = identity::Google::new(arguments.google_keys.clone(), audience, allowed)?;
+        let identity = Identity::Ingress(Arc::new(identity::Ingress::new(google, kubernetes)));
         servers.push(serve_door(sink, "listen", address, identity, &shared, &stop).await?);
     }
 
@@ -1309,8 +1307,8 @@ async fn no_web_page(State(shared): State<Arc<Shared>>, request: Request, next: 
 /// How one listener identifies its callers.
 #[derive(Clone)]
 pub enum Identity {
-    /// Cloud Run ingress: a Google identity token for this server's audience.
-    Google(Arc<identity::Google>),
+    /// Ingress: bearer tokens from the configured identity providers.
+    Ingress(Arc<identity::Ingress>),
     /// The Tailscale sidecar on loopback: the login header it sets for a user device, and,
     /// when the deployment allows tags, a tagged node tailscaled names.
     Tailscale(Option<Arc<identity::TailnetTags>>),
@@ -1326,7 +1324,7 @@ impl Identity {
     /// The door of the request log this listener is.
     const fn door(&self) -> request_log::Door {
         match self {
-            Self::Google(_) => request_log::Door::IdentityToken,
+            Self::Ingress(_) => request_log::Door::IdentityToken,
             Self::Tailscale(_) => request_log::Door::Tailnet,
             Self::Local(_) => request_log::Door::Local,
         }
@@ -1348,7 +1346,7 @@ impl Listener {
     /// Returns an error when the request carries no identity this listener accepts.
     pub async fn caller(&self, headers: &HeaderMap) -> Result<Caller> {
         match &self.identity {
-            Identity::Google(google) => google.caller(headers).await,
+            Identity::Ingress(ingress) => ingress.caller(headers).await,
             Identity::Tailscale(tags) => identity::tailscale(headers, tags.as_deref()).await,
             Identity::Local(caller) => Ok(Caller::clone(caller)),
         }

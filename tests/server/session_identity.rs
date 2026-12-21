@@ -122,6 +122,9 @@ fn session_identity_authenticates_both_namespaces_and_checks_live_pods() -> Resu
     let a_pod = pod("team-a", "worker-a", "uid-a", "ada");
     api.json(REVIEW, 201, &review_ok.to_string())?;
     api.json(&a_path, 200, &a_pod.to_string())?;
+    let duplicate = server.post(addr, SEARCH, &read, &[authorization, authorization])?;
+    assert_eq!(duplicate.status, 401, "{}", duplicate.body);
+    assert_eq!(api.hits(REVIEW)?, 0, "duplicate reached TokenReview");
     let put_a = json!({"path": "decisions/first.md", "content": support::cited_record()});
     let initial = support::git(&bare, &["rev-parse", "refs/heads/main"])?;
     let mismatch = server.post(

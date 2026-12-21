@@ -210,6 +210,44 @@ pub fn tags(entries: &[String]) -> Result<Vec<String>> {
     Ok(tags)
 }
 
+/// Verifies the bearer at the ingress listener against the configured issuer.
+pub struct Ingress {
+    google: Google,
+    kubernetes: Option<kubernetes::Verifier>,
+}
+
+impl Ingress {
+    pub(super) const fn new(google: Google, kubernetes: Option<kubernetes::Verifier>) -> Self {
+        Self { google, kubernetes }
+    }
+
+    pub(super) async fn caller(&self, headers: &HeaderMap) -> Result<Caller> {
+        let Some(kubernetes) = &self.kubernetes else {
+            return self.google.caller(headers).await;
+        };
+        if headers.get_all(AUTHORIZATION).iter().nth(1).is_some() {
+            bail!("the request carries more than one Authorization header");
+        }
+        let token = bearer(headers)?;
+        if kubernetes.selects(token)? {
+            return kubernetes.caller(token).await;
+        }
+        self.google.verify_token(token).await
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Result<&str> {
+    let authorization = headers
+        .get(AUTHORIZATION)
+        .ok_or_else(|| anyhow!("no Authorization header"))?
+        .to_str()
+        .context("the Authorization header is not text")?;
+    Ok(authorization
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| anyhow!("the Authorization header is not a bearer token"))?
+        .trim())
+}
+
 /// One key set, with the moment it was fetched.
 struct Cached {
     fetched: Instant,
@@ -223,7 +261,6 @@ pub struct Google {
     allowed: Allowed,
     client: reqwest::Client,
     cached: Mutex<Option<Cached>>,
-    kubernetes: Option<kubernetes::Verifier>,
 }
 
 impl Google {
@@ -242,13 +279,7 @@ impl Google {
                 .build()
                 .context("building the identity HTTP client")?,
             cached: Mutex::new(None),
-            kubernetes: None,
         })
-    }
-
-    pub(super) fn with_kubernetes(mut self, verifier: Option<kubernetes::Verifier>) -> Self {
-        self.kubernetes = verifier;
-        self
     }
 
     /// Identifies the caller of a request that carries a Google identity token.
@@ -259,23 +290,10 @@ impl Google {
     /// meant for another audience, expired, carries no verified email, or names an account
     /// this server does not answer.
     pub async fn caller(&self, headers: &HeaderMap) -> Result<Caller> {
-        let authorization = headers
-            .get(AUTHORIZATION)
-            .ok_or_else(|| anyhow!("no Authorization header"))?
-            .to_str()
-            .context("the Authorization header is not text")?;
-        let token = authorization
-            .strip_prefix("Bearer ")
-            .ok_or_else(|| anyhow!("the Authorization header is not a bearer token"))?
-            .trim();
-        if let Some(kubernetes) = &self.kubernetes {
-            if headers.get_all(AUTHORIZATION).iter().nth(1).is_some() {
-                bail!("the request carries more than one Authorization header");
-            }
-            if kubernetes.selects(token)? {
-                return kubernetes.caller(token).await;
-            }
-        }
+        self.verify_token(bearer(headers)?).await
+    }
+
+    async fn verify_token(&self, token: &str) -> Result<Caller> {
         let header = decode_header(token).context("reading the token header")?;
         if header.alg != Algorithm::RS256 {
             bail!("identity tokens must be signed with RS256");
