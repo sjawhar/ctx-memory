@@ -219,7 +219,7 @@ A client waits 120 seconds for each answer, and names the milliseconds it will s
 
 ### Kubernetes sessions
 
-Set `CTX_SERVER=https://ctx.sessions.example.com` and `CTX_SESSION_TOKEN_FILE=/var/run/ctx-session/token` in a session pod. Mount a projected service-account token bound to that pod, with the audience the ctx server expects. The client reads the file for each command, sends the token only over HTTPS to that origin, and uses no proxy. Unset `CTX_SERVER_AUDIENCE` and `CTX_IMPERSONATE_SA` in the client. For a private relay CA, set `CTX_SESSION_CA_FILE` to its PEM certificate bundle; only that bundle is trusted in this mode.
+Set `CTX_SERVER=https://ctx.sessions.example.com` and `CTX_SESSION_TOKEN_FILE=/var/run/ctx-session/token` in a session pod. Mount a projected service-account token bound to that pod, with the audience the ctx server expects. The client reads the file for each request, including retries. If it cannot read a valid token, it sends nothing. It uses HTTPS only to the configured origin, with no proxy or redirects. Unset `CTX_SERVER_AUDIENCE` and `CTX_IMPERSONATE_SA` in the client. For a private relay CA, set `CTX_SESSION_CA_FILE` to its PEM certificate bundle; only that bundle is trusted in this mode.
 
 Enable this mode on the server's existing `--listen` listener. Keep its Google audience and principal list. Set these server variables (`ctx serve --help` lists the equivalent flags):
 

@@ -230,7 +230,13 @@ impl Ingress {
         }
         let token = bearer(headers)?;
         if kubernetes.selects(token)? {
-            return kubernetes.caller(token).await;
+            return kubernetes.caller(token).await.map_err(|cause| {
+                eprintln!(
+                    "checking Kubernetes session identity: {}",
+                    crate::redact::one_line(&format!("{cause:#}"))
+                );
+                anyhow!("Kubernetes session authentication failed")
+            });
         }
         self.google.verify_token(token).await
     }

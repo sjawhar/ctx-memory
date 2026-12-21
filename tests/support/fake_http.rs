@@ -74,7 +74,7 @@ where
     serve_with_tls(name, None, route)
 }
 
-fn serve_with_tls<F>(
+pub fn serve_with_tls<F>(
     name: &str,
     tls: Option<Arc<rustls::ServerConfig>>,
     route: F,

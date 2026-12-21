@@ -73,12 +73,17 @@ pub fn flags_of(argv: &[String]) -> impl Iterator<Item = &String> {
 pub struct Client {
     base: String,
     http: reqwest::blocking::Client,
-    token: Option<String>,
+    token: Option<Bearer>,
     session: Option<String>,
     /// How long the client waits for each answer: its request timeout ([`request_timeout`]).
     timeout: Duration,
     /// How it sends again a request that is safe to send again.
     retry: Retry,
+}
+
+enum Bearer {
+    Minted(String),
+    Projected(std::path::PathBuf),
 }
 
 /// How long, from when a client is built, it goes on sending again a request that is safe to
@@ -250,9 +255,11 @@ impl Client {
             origin(base)?
         };
         let token = if let Some(path) = &token_file {
-            Some(session_token(std::path::Path::new(path))?)
+            let path = std::path::PathBuf::from(path);
+            session_token(&path)?;
+            Some(Bearer::Projected(path))
         } else {
-            identity_token(&origin)?
+            identity_token(&origin)?.map(Bearer::Minted)
         };
         let base = if token_file.is_some() {
             origin.as_str()
@@ -268,9 +275,12 @@ impl Client {
         let mut builder = reqwest::blocking::Client::builder()
             .timeout(timeout)
             .default_headers(speaks)
-            .redirect(same_origin_redirects(origin.clone()));
+            .redirect(same_origin_redirects(origin.clone(), token_file.is_none()));
         if token_file.is_some() {
-            builder = builder.https_only(true).no_proxy();
+            builder = builder
+                .https_only(true)
+                .no_proxy()
+                .retry(reqwest::retry::never());
             if let Some(path) = std::env::var_os("CTX_SESSION_CA_FILE") {
                 builder =
                     builder.tls_certs_only(credentials::ca_bundle(std::path::Path::new(&path))?);
@@ -353,7 +363,7 @@ impl Client {
         let url = format!("{}{path}", self.base);
         let mut pauses = self.retry.pauses();
         loop {
-            let (why, cause) = match self.carrying(self.http.get(url.as_str())).send() {
+            let (why, cause) = match self.carrying(self.http.get(url.as_str()))?.send() {
                 Ok(response) => {
                     let status = response.status();
                     let named = response
@@ -399,7 +409,7 @@ impl Client {
 
     /// A `GET` of `path` on the server, carrying the caller's identity token, session and
     /// deadline ([`Client::carrying`]).
-    fn get(&self, path: &str) -> reqwest::blocking::RequestBuilder {
+    fn get(&self, path: &str) -> Result<reqwest::blocking::RequestBuilder> {
         self.carrying(self.http.get(format!("{}{path}", self.base)))
     }
 
@@ -411,17 +421,19 @@ impl Client {
     fn carrying(
         &self,
         mut request: reqwest::blocking::RequestBuilder,
-    ) -> reqwest::blocking::RequestBuilder {
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
+    ) -> Result<reqwest::blocking::RequestBuilder> {
+        match &self.token {
+            Some(Bearer::Minted(token)) => request = request.bearer_auth(token),
+            Some(Bearer::Projected(path)) => request = request.bearer_auth(session_token(path)?),
+            None => {}
         }
         if let Some(session) = &self.session {
             request = request.header(session_id::HEADER, session);
         }
-        request.header(
+        Ok(request.header(
             protocol::DEADLINE_HEADER,
             self.timeout.as_millis().to_string(),
-        )
+        ))
     }
 
     /// Runs one command on the server and returns what it printed. `drafts` are the files on
@@ -732,7 +744,7 @@ impl Client {
                 Some(("tracked", record)),
             ),
         };
-        let mut request = self.get(&path).query(&[
+        let mut request = self.get(&path)?.query(&[
             ("max_subjects", limits.max_subjects.to_string()),
             ("seconds", limits.seconds.to_string()),
         ]);
@@ -862,7 +874,7 @@ impl Client {
         let mut pauses = self.retry.pauses();
         let mut resent = false;
         loop {
-            let (why, pause, deferred, cause) = match self.send(&url, body) {
+            let (why, pause, deferred, cause) = match self.send(&url, body)? {
                 Sent::Answer {
                     status,
                     pause: Some(pause),
@@ -958,7 +970,7 @@ impl Client {
         read_with: &str,
     ) -> Result<(reqwest::StatusCode, Option<Duration>, Value)> {
         let url = format!("{}{path}", self.base);
-        let (what, detail, (cause, status)) = match self.send(&url, body) {
+        let (what, detail, (cause, status)) = match self.send(&url, body)? {
             Sent::Answer {
                 status,
                 pause: None,
@@ -1005,25 +1017,27 @@ impl Client {
     }
 
     /// Sends one `POST` of `body` to `url` and reads what came of it.
-    fn send(&self, url: &str, body: &impl Serialize) -> Sent {
-        match self.carrying(self.http.post(url).json(body)).send() {
-            Ok(response) => {
-                let status = response.status();
-                let pause = deferral_pause(&response);
-                match response.text() {
-                    Ok(text) => Sent::Answer {
-                        status,
-                        pause,
-                        text,
-                    },
-                    // A failure while reading a body whose status had arrived lost the answer,
-                    // whatever kind of error reqwest names for it.
-                    Err(failure) => Sent::Lost(failure),
+    fn send(&self, url: &str, body: &impl Serialize) -> Result<Sent> {
+        Ok(
+            match self.carrying(self.http.post(url).json(body))?.send() {
+                Ok(response) => {
+                    let status = response.status();
+                    let pause = deferral_pause(&response);
+                    match response.text() {
+                        Ok(text) => Sent::Answer {
+                            status,
+                            pause,
+                            text,
+                        },
+                        // A failure while reading a body whose status had arrived lost the answer,
+                        // whatever kind of error reqwest names for it.
+                        Err(failure) => Sent::Lost(failure),
+                    }
                 }
-            }
-            Err(failure) if unanswered(&failure) => Sent::Lost(failure),
-            Err(failure) => Sent::Failed(failure),
-        }
+                Err(failure) if unanswered(&failure) => Sent::Lost(failure),
+                Err(failure) => Sent::Failed(failure),
+            },
+        )
     }
 }
 
@@ -1863,7 +1877,7 @@ fn origin(base: &str) -> Result<String> {
 /// The token and the record a request carries are meant for that server alone. An answer that
 /// redirects elsewhere — another host, another port, or HTTP for HTTPS — is refused, so the
 /// request is not sent there at all, with its token or without it.
-fn same_origin_redirects(origin: String) -> reqwest::redirect::Policy {
+fn same_origin_redirects(origin: String, follow_same_origin: bool) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
         let next = attempt.url().origin().ascii_serialization();
         if next != origin {
@@ -1872,6 +1886,9 @@ fn same_origin_redirects(origin: String) -> reqwest::redirect::Policy {
                  records only to {origin}"
             );
             return attempt.error(why);
+        }
+        if !follow_same_origin {
+            return attempt.error("a Kubernetes session request does not follow redirects");
         }
         if attempt.previous().len() >= 10 {
             return attempt.error("the server redirected more than 10 times");

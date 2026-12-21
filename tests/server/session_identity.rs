@@ -249,6 +249,13 @@ fn assert_kubernetes_refusals(
             ],
         )?;
         assert_eq!(reply.status, 401, "{label}: {}", reply.body);
+        if review_reply.is_some() || pod_reply.is_some() {
+            assert_eq!(
+                reply.text("error")?,
+                "Kubernetes session authentication failed",
+                "{label}: caller received verifier details"
+            );
+        }
         assert!(
             !reply.body.to_string().contains(bad),
             "{label}: token echoed in refusal"

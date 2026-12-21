@@ -656,6 +656,71 @@ fn session_identity_sends_fresh_file_only_to_its_trusted_https_origin() -> Resul
     Ok(())
 }
 
+#[test]
+fn session_identity_reloads_the_projected_token_on_retry() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    use support::{fake_http, tls_fixture};
+
+    let scratch = support::scratch("session-token-retry")?;
+    let ca = scratch.join("root.pem");
+    std::fs::write(&ca, tls_fixture::CA)?;
+    for replacement in ["session-two", "invalid token"] {
+        let token = scratch.join("token");
+        std::fs::write(&token, "session-one")?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let projected = token.clone();
+        let server = fake_http::serve_with_tls(
+            "session-token-retry",
+            Some(tls_fixture::config()?.into()),
+            move |request, _| {
+                let mut requests = captured.lock().expect("request lock");
+                requests.push(request.clone());
+                if requests.len() == 1 {
+                    let next = projected.with_extension("new");
+                    std::fs::write(&next, replacement)?;
+                    std::fs::rename(next, &projected)?;
+                    Ok(fake_http::Response::json(503, "{}").header("Retry-After", "1"))
+                } else {
+                    Ok(fake_http::Response::json(200, answered()))
+                }
+            },
+        )?;
+        let result = search(&[
+            ("CTX_SERVER", &format!("https://{server}")),
+            (
+                "CTX_SESSION_TOKEN_FILE",
+                token.to_str().context("token path")?,
+            ),
+            ("CTX_SESSION_CA_FILE", ca.to_str().context("CA path")?),
+            ("CTX_TEST_REQUEST_TIMEOUT_MS", "2000"),
+            ("CTX_TEST_RETRY_BUDGET_MS", "6000"),
+        ])?;
+        let requests = requests.lock().expect("request lock");
+        let bearers: Vec<_> = requests
+            .iter()
+            .map(|request| request.headers.get("authorization").map(String::as_str))
+            .collect();
+        if replacement == "session-two" {
+            assert_eq!(result.exit_code, 0, "{}", result.stderr);
+            assert_eq!(
+                bearers,
+                [Some("Bearer session-one"), Some("Bearer session-two")]
+            );
+            assert_eq!(requests[0].body, requests[1].body);
+        } else {
+            assert_ne!(result.exit_code, 0);
+            assert_eq!(bearers, [Some("Bearer session-one")]);
+            assert!(
+                result.stderr.contains("CTX_SESSION_TOKEN_FILE"),
+                "{}",
+                result.stderr
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A token says which server it is for, and the server that receives one minted for another
 /// could call that one as the caller. So a `CTX_SERVER_AUDIENCE` that names another server is
 /// refused before a token is minted or a request is sent.
