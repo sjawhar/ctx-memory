@@ -31,7 +31,8 @@ use crate::tree::instruction_file;
 /// write it accepted answers 500, which a caller and a probe both read as "come back", and
 /// which no retry of the same request makes worse. A copy that lost the write lease part-way
 /// through answers 503, as one that never held it does. A remote that kept failing the push
-/// on its own side is waited out: 503 with `Retry-After`, which the client sends again.
+/// on its own side, or that did not take it within its time limit, is waited out: 503 with
+/// `Retry-After`, which the client sends again.
 pub(super) enum ApplyError {
     /// The request cannot be applied, whatever the server's state is.
     Caller(anyhow::Error),
@@ -43,13 +44,14 @@ pub(super) enum ApplyError {
     /// nobody can say yet whether the commit landed; why. 503, not 500: the follow loop
     /// settles it.
     Unknown(String),
-    /// Every push the write made ([`publish`]) failed on the remote's side, and the remote,
-    /// asked after the last, does not hold the commit; why. Nothing was published, so the
-    /// same write sent again is applied once at most.
+    /// Every push the write made ([`publish`]) failed on the remote's side or was stopped at its
+    /// time limit, and the remote, asked after the last, does not hold the commit; why. Nothing
+    /// was published, so the same write sent again is applied once at most.
     RemoteFailed(String),
 }
 
-/// How many times, in all, a write makes again a push that failed on the remote's side.
+/// How many times, in all, a write makes again a push that failed on the remote's side or was
+/// stopped at its time limit without landing.
 ///
 /// A remote whose backend failed for a moment takes the next push; one that is down for
 /// minutes is waited out by the client, which sends the write again after the `Retry-After`
@@ -885,7 +887,8 @@ fn commit_message(change: &Change, paths: &[String], session: &str) -> String {
 /// write does: the clone returns to where the write found it. If the commit did land, the
 /// clone's next pull takes it back, so neither answer loses it.
 ///
-/// A push that failed on the remote's side, after which the remote does not hold the commit,
+/// A push that failed on the remote's side or was stopped at its time limit, after which the
+/// remote does not hold the commit,
 /// is made again after [`PUSH_PAUSE`], while the write has [`Retries`] left, each a line on
 /// standard error. Each is the same push of the same commit: nothing in the clone changes
 /// between them. Each asks the remote again what it holds, as every push does: a remote that
@@ -896,7 +899,7 @@ fn publish(
     repo: &Repo,
     retries: &mut Retries,
 ) -> Result<Option<String>, ApplyError> {
-    // Why the push before this one failed on the remote's side, when this one is a retry.
+    // Why the push before this one did not land, when this one is a retry.
     let mut failed: Option<String> = None;
     loop {
         shared.hold_lease().map_err(ApplyError::Unheld)?;

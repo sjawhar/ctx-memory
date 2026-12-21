@@ -1397,7 +1397,7 @@ mod tests {
     use std::future::IntoFuture as _;
     use std::sync::Arc;
 
-    use anyhow::Result;
+    use anyhow::{Context as _, Result};
     use axum::extract::State;
     use serde_json::{json, Value};
 
@@ -2034,18 +2034,90 @@ mod tests {
         })
     }
 
+    /// [`send_untimed`] for a write, sent again as the client sends a write the server defers
+    /// (`crate::remote`'s `answer_write`): after the pause a `503` with `Retry-After` asks for
+    /// ([`crate::remote::deferral_pause`]), while the time since the first try and that pause stay
+    /// within [`crate::remote::DEFERRAL_BOUND`]. The handle answers the last status. A `503` is
+    /// answered only for one of two reasons, each matched by the start of its error: the
+    /// deferral of a push the remote did not take ([`REMOTE_DID_NOT_TAKE`], with `Retry-After`),
+    /// or a push whose outcome nobody can tell ([`OUTCOME_UNKNOWN`], with none, which the client
+    /// does not send again). Any other `503` is an error, since a client that took it for one of
+    /// those could hide another fault.
+    fn send_write_untimed(
+        address: std::net::SocketAddr,
+        route: &'static str,
+        body: serde_json::Value,
+        deadline: Option<String>,
+    ) -> std::thread::JoinHandle<Result<u16>> {
+        std::thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(None::<std::time::Duration>)
+                .build()?;
+            let url = format!("http://{address}{route}");
+            let started = std::time::Instant::now();
+            loop {
+                let mut request = client
+                    .post(&url)
+                    .json(&body)
+                    .header("X-Ctx-Protocol", crate::protocol::VERSION.to_string());
+                if let Some(deadline) = &deadline {
+                    request = request.header("X-Ctx-Deadline-Ms", deadline.clone());
+                }
+                let response = request.send()?;
+                let status = response.status().as_u16();
+                let pause = crate::remote::deferral_pause(&response);
+                if status != 503 {
+                    return Ok(status);
+                }
+                let answer: serde_json::Value = response.json()?;
+                let error = answer
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                match pause {
+                    None if error.starts_with(OUTCOME_UNKNOWN) => return Ok(status),
+                    Some(pause) if error.starts_with(REMOTE_DID_NOT_TAKE) => {
+                        if started.elapsed().saturating_add(pause) > crate::remote::DEFERRAL_BOUND {
+                            return Ok(status);
+                        }
+                        std::thread::sleep(pause);
+                    }
+                    _ => anyhow::bail!(
+                        "the write was answered 503 for another reason, with Retry-After \
+                         {pause:?}: {answer}"
+                    ),
+                }
+            }
+        })
+    }
+
+    /// How the error of a write deferred for a push the remote did not take starts: what
+    /// `git::Repo::push` says when the remote does not hold the commit.
+    const REMOTE_DID_NOT_TAKE: &str = "the remote does not hold the commit";
+
+    /// How the error of a write whose push nobody can tell the outcome of starts
+    /// (`server::write::answer_write`).
+    const OUTCOME_UNKNOWN: &str = "the write's outcome is unknown";
+
     /// What each request of [`waits_then_answers`] was answered, as `(what, status)`.
     type Answers = Vec<(&'static str, u16)>;
 
-    /// Sends a read, a write, a context read, a marker advance and a page record that each wait
-    /// for the tree a holder keeps longer than the deadline `named` gives them, and a read and
-    /// a context read that wait for an index build that ends after it, and answers each status.
-    /// Each lock is held from the moment the server has counted every request of its group
-    /// ([`serving_counted`]), so a request a loaded machine sends late still waits:
-    /// [`DEADLINE_HOLD`] past that moment when `named`; with no deadline, [`NO_DEADLINE_HOLD`] on
-    /// the tree, so a server that gave such requests a default of 30 s or less answers them `504`.
-    /// The requests have no client timeout: [`answered`] waits for them while the server makes
-    /// progress.
+    /// Sends a read, a context read, a marker advance and a page record that each wait for the
+    /// tree a holder keeps longer than the deadline `named` gives them, then a write that does the
+    /// same, and a read and a context read that wait for an index build that ends after it, and
+    /// answers each status. Each lock is held from the moment the server has counted every
+    /// request of its group ([`serving_counted`]), so a request a loaded machine sends late still
+    /// waits: [`DEADLINE_HOLD`] past that moment when `named`; with no deadline,
+    /// [`NO_DEADLINE_HOLD`] on the tree, so a server that gave such requests a default of 30 s or
+    /// less answers them `504`. The requests have no client timeout: [`answered`] waits for them
+    /// while the server makes progress. The write is sent again while the server defers it, as
+    /// the client does ([`send_write_untimed`]).
+    ///
+    /// The write waits for the tree in a group of its own, after the others: once it has the
+    /// tree, a write on a loaded machine can hold it for minutes, behind git's limits for its
+    /// push and its fetch, and a read queued behind it would reach the command route's own
+    /// default ([`crate::protocol::REQUEST_TIMEOUT`], 120 s) and be answered `504`, which is not
+    /// the default this test exists to catch.
     fn waits_then_answers(label: &str, named: bool) -> Result<Answers> {
         let root =
             std::env::temp_dir().join(format!("ctx-deadline-{label}-{}", std::process::id()));
@@ -2088,8 +2160,8 @@ mod tests {
             shared.index_done();
             let mut answers = answered(waiting, &root)?;
 
-            // A read, a write, a context read, a marker advance and a page record that wait for
-            // the tree, which a holder keeps past their deadline.
+            // A read, a context read, a marker advance and a page record that wait for the tree,
+            // which a holder keeps past their deadline.
             let holder = shared.tree()?;
             let window = "20260102T000000Z-0000";
             let waiting = vec![
@@ -2099,19 +2171,6 @@ mod tests {
                         address,
                         "/v1/command",
                         Some(serde_json::json!({"argv": ["rules"]})),
-                        deadline(),
-                    ),
-                ),
-                (
-                    "a write waiting for the tree",
-                    send_untimed(
-                        address,
-                        "/v1/records/put",
-                        Some(serde_json::json!({
-                            "content": "---\ntype: index\n---\n# Index, again\n",
-                            "path": "index.md",
-                            "session": "deadline",
-                        })),
                         deadline(),
                     ),
                 ),
@@ -2142,6 +2201,26 @@ mod tests {
                     ),
                 ),
             ];
+            arrived(&arrivals, 6, &root)?;
+            std::thread::sleep(tree_hold);
+            drop(holder);
+            answers.extend(answered(waiting, &root)?);
+
+            // A write that waits for the tree, which a holder keeps past its deadline.
+            let holder = shared.tree()?;
+            let waiting = vec![(
+                "a write waiting for the tree",
+                send_write_untimed(
+                    address,
+                    "/v1/records/put",
+                    serde_json::json!({
+                        "content": "---\ntype: index\n---\n# Index, again\n",
+                        "path": "index.md",
+                        "session": "deadline",
+                    }),
+                    deadline(),
+                ),
+            )];
             arrived(&arrivals, 7, &root)?;
             std::thread::sleep(tree_hold);
             drop(holder);
@@ -2241,10 +2320,10 @@ mod tests {
                 ("a read waiting for the index", 504),
                 ("a context read waiting for the index", 504),
                 ("a read waiting for the tree", 504),
-                ("a write waiting for the tree", 504),
                 ("a context read waiting for the tree", 504),
                 ("a marker advance waiting for the tree", 504),
                 ("a page record waiting for the tree", 504),
+                ("a write waiting for the tree", 504),
             ]
         );
         Ok(())
@@ -2324,19 +2403,40 @@ mod tests {
     /// Control: the same requests with no deadline are served as before, once the build ends
     /// and the tree is free. The marker routes reach their own check of the window, which this
     /// tree does not hold, and answer it `400`: served, not dropped.
+    ///
+    /// The write is the one request that also pushes, and on a machine loaded far enough a push
+    /// to the local remote, and the look at the remote after it, can outlast their time limit
+    /// (`git::NETWORK_TIMEOUT`). The server then answers `503`: deferred with `Retry-After` when
+    /// the remote does not hold the commit, or with none when the look failed too and the outcome
+    /// is unknown. Both are correct answers about a slow remote, not this test's subject, and
+    /// `server_write`'s `stopped_push` module covers each:
+    /// `a_push_stopped_before_it_landed_is_deferred_and_put_back` and
+    /// `a_push_stopped_whose_remote_cannot_be_read_is_unknown_and_not_deferred`. So the write is
+    /// sent as the client sends it ([`send_write_untimed`]), and ends in `200`, in that deferral
+    /// once the client would stop sending it again, or in the unknown outcome, each `503` matched
+    /// by its reason; never in `504`, a default deadline this test exists to catch, never in
+    /// `500`, and never in another `503`.
     #[test]
     fn a_request_with_no_deadline_is_served_as_before() -> Result<()> {
         let answers = waits_then_answers("none", false)?;
+        let write = answers
+            .iter()
+            .find_map(|&(what, status)| (what == "a write waiting for the tree").then_some(status))
+            .context("the write has no answer")?;
+        assert!(
+            matches!(write, 200 | 503),
+            "the write was answered {write}, neither 200 nor a slow remote's 503: {answers:?}"
+        );
         assert_eq!(
             answers,
             [
                 ("a read waiting for the index", 200),
                 ("a context read waiting for the index", 200),
                 ("a read waiting for the tree", 200),
-                ("a write waiting for the tree", 200),
                 ("a context read waiting for the tree", 200),
                 ("a marker advance waiting for the tree", 400),
                 ("a page record waiting for the tree", 400),
+                ("a write waiting for the tree", write),
             ]
         );
         Ok(())

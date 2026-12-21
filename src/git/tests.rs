@@ -338,7 +338,9 @@ fn a_clone_from_a_remote_that_never_answers_is_stopped() -> Result<()> {
 }
 
 /// A push the remote holds open is stopped at its bound, so a write under the lease
-/// cannot land after another copy has taken the lease over.
+/// cannot land after another copy has taken the lease over. The remote, asked after, does not
+/// hold the commit, so the same push may land when it is made again: [`Push::RemoteFailed`],
+/// which a write makes again or defers to its client, never a failure it answers `500`.
 #[test]
 fn a_push_the_remote_holds_open_is_stopped() -> Result<()> {
     let root = scratch("push-held")?;
@@ -380,10 +382,12 @@ fn a_push_the_remote_holds_open_is_stopped() -> Result<()> {
     let landed = output(&tree, &["ls-remote", "--heads", remote])?;
     std::fs::remove_dir_all(&root)?;
 
-    let error = pushed
-        .err()
-        .context("a push the remote held open succeeded")?;
-    assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+    let why = match pushed {
+        Ok(Push::RemoteFailed(why)) => why,
+        other => anyhow::bail!("a push the remote held open ended as {other:?}"),
+    };
+    assert!(why.contains("timed out"), "{why}");
+    assert!(why.contains("the remote does not hold the commit"), "{why}");
     assert!(
         landed.is_empty(),
         "the push landed on the remote despite being stopped: {landed}"

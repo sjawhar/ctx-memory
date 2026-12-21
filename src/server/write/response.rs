@@ -117,13 +117,13 @@ pub(super) fn failure_line(route: &str, status: StatusCode, reason: &str) -> Str
 }
 
 /// What every line about a deferred write starts with: one deferred by a rollout's handover,
-/// or by a remote that kept failing its push. It is not [`WRITE_FAILED`]: the write did not
-/// happen, but the caller is told when to ask again and this server is not at fault, so an
-/// alert on failed writes does not match it.
+/// or by a remote that kept failing its push or did not take it in time. It is not
+/// [`WRITE_FAILED`]: the write did not happen, but the caller is told when to ask again and
+/// this server is not at fault, so an alert on failed writes does not match it.
 const WRITE_DEFERRED: &str = "write deferred: ";
 
 /// The seconds a caller is asked to wait, in `Retry-After`, before it sends again a write whose
-/// pushes the remote kept failing on its own side.
+/// pushes the remote kept failing on its own side or did not take within their time limit.
 ///
 /// The client sends a deferred write again until 180 seconds have passed since its first try,
 /// requests included, so at this pause it tries up to five more times, each with the server's
@@ -140,10 +140,12 @@ pub(super) fn deferred(shared: &Shared, route: &str, message: &str, pause: u64) 
     defer(shared, route, &why, message, pause)
 }
 
-/// Every push of the write failed on the remote's side and the remote does not hold the
-/// commit, so nothing was published and the clone is back where the write found it. The
-/// answer is `503` with `Retry-After` of [`REMOTE_PAUSE`] seconds, and the line on standard
-/// error is `write deferred: <route> 503 the remote failed … <reason>`.
+/// Every push of the write failed on the remote's side or was stopped at its time limit, and
+/// the remote does not hold the commit, so nothing was published and the clone is back where
+/// the write found it. The answer is `503` with `Retry-After` of [`REMOTE_PAUSE`] seconds, and
+/// the line on standard error is `write deferred: <route> 503 the remote failed … <reason>`,
+/// where the reason says which: what git printed for the push, or `timed out`. The line keeps
+/// its words for a push stopped at its limit too, since an alert matches `the remote failed`.
 pub(super) fn remote_failed(shared: &Shared, route: &str, message: &str) -> Response {
     let why =
         format!("the remote failed every push on its own side; ask again in {REMOTE_PAUSE} s");

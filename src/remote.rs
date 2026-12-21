@@ -780,13 +780,13 @@ impl Client {
     ///
     /// A server copy that a rollout just started answers a write `503` with `Retry-After` until
     /// it takes the write lease over from the copy it replaces, and any copy answers so when the
-    /// remote kept failing the write's push on its own side. It sends that header only for a
-    /// write that published nothing: from the lease check it makes before the write has changed
-    /// anything, or once it has put its clone back and seen that the remote does not hold the
-    /// commit. So the write is sent again after that pause and is applied once at most. The
-    /// pauses add up to at most [`DEFERRAL_BOUND`]: a pause that would take it past that is not
-    /// waited, and the write fails, saying why. Each try still has the client's own request
-    /// timeout.
+    /// remote kept failing the write's push on its own side or did not take it within its time
+    /// limit. It sends that header only for a write that published nothing: from the lease check
+    /// it makes before the write has changed anything, or once it has put its clone back and
+    /// seen that the remote does not hold the commit. So the write is sent again after that pause
+    /// and is applied once at most. The pauses add up to at most [`DEFERRAL_BOUND`]: a pause that
+    /// would take it past that is not waited, and the write fails, saying why. Each try still has
+    /// the client's own request timeout.
     fn answer_write(
         &self,
         path: &str,
@@ -1096,8 +1096,8 @@ fn reads_of<'a>(paths: impl Iterator<Item = &'a str>) -> String {
 /// The longest a write that is not safe to send again ([`Resend::Never`]) waits in all for a
 /// server copy that defers it while it takes the write lease over: more than the 120 seconds a
 /// takeover can take, with room for the old copy to stop. A write safe to send again waits
-/// within its budget instead ([`Retry`]).
-const DEFERRAL_BOUND: Duration = Duration::from_secs(180);
+/// within its budget instead ([`Retry`]). The server's deadline tests follow the same rule.
+pub(crate) const DEFERRAL_BOUND: Duration = Duration::from_secs(180);
 
 /// What a stale-record refusal adds to its reason when its write was sent again after no answer
 /// or a gateway's answer: an earlier send may have been carried out, and be the change the
@@ -1110,7 +1110,7 @@ const EARLIER_SEND: &str = "; an earlier send of this write got no answer or a g
 /// seconds, at least 1 so the client never sends again at once. Any other answer is not a
 /// deferral, a `503` with no `Retry-After` among them: that one may be an outcome the server
 /// cannot tell, which a second send of a write not safe to send again could write twice.
-fn deferral_pause(response: &reqwest::blocking::Response) -> Option<Duration> {
+pub(crate) fn deferral_pause(response: &reqwest::blocking::Response) -> Option<Duration> {
     if response.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE {
         return None;
     }
