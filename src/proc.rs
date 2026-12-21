@@ -228,21 +228,25 @@ enum Past {
 /// the end of a credential that no redaction knows by its end alone. A failure drops the pipe, so
 /// a writer that goes on writing gets `EPIPE` rather than filling this process's memory. What it
 /// read comes back beside how the read ended, also when it failed, so a run stopped at its
-/// deadline still shows what the program wrote before then.
+/// deadline still shows what the program wrote before then. When the deadline passes it first
+/// reads what the pipe already holds ([`read_what_is_held`]), so a line written before the
+/// deadline is kept even when this thread only looks after it.
 fn read_pipe_until<R>(mut pipe: R, deadline: Instant, limit: usize, past: Past) -> PipeRead
 where
     R: Read + AsRawFd,
 {
     let descriptor = pipe.as_raw_fd();
-    let mut buffer = Vec::new();
-    let mut cut_in_a_line = false;
+    let mut kept = Kept::new(limit, past);
     let mut chunk = [0_u8; 8_192];
     let read = loop {
         if let Err(error) = poll_until_ready(descriptor, libc::POLLIN | libc::POLLHUP, deadline) {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                break read_what_is_held(&mut pipe, &mut kept).and(Err(error));
+            }
             break Err(error);
         }
         if Instant::now() >= deadline {
-            break Err(deadline_error());
+            break read_what_is_held(&mut pipe, &mut kept).and(Err(deadline_error()));
         }
         let bytes_read = match pipe.read(&mut chunk) {
             Ok(0) => break Ok(()),
@@ -254,30 +258,98 @@ where
                 "pipe returned more bytes than the read buffer can hold",
             ));
         };
-        let past_limit = buffer.len().saturating_add(bytes.len()) > limit;
-        if past_limit && matches!(past, Past::Fail) {
-            break Err(std::io::Error::other(format!(
-                "output exceeds {limit} bytes"
-            )));
-        }
-        buffer.extend_from_slice(bytes);
-        if past_limit {
-            let excess = buffer.len().saturating_sub(limit);
-            cut_in_a_line = excess
-                .checked_sub(1)
-                .and_then(|last| buffer.get(last))
-                .is_some_and(|&byte| byte != b'\n');
-            buffer.drain(..excess);
+        if let Err(error) = kept.take(bytes) {
+            break Err(error);
         }
     };
-    if cut_in_a_line {
-        let first_line_end = buffer
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(buffer.len(), |newline| newline.saturating_add(1));
-        buffer.drain(..first_line_end);
+    (kept.finish(), read)
+}
+
+/// What a pipe reader holds of what it read: all of it, or for [`Past::KeepEnd`] past `limit`,
+/// the last `limit` bytes.
+struct Kept {
+    buffer: Vec<u8>,
+    cut_in_a_line: bool,
+    limit: usize,
+    past: Past,
+}
+
+impl Kept {
+    fn new(limit: usize, past: Past) -> Self {
+        Self {
+            buffer: Vec::new(),
+            cut_in_a_line: false,
+            limit,
+            past,
+        }
     }
-    (buffer, read)
+
+    /// Keeps `bytes`, or fails for [`Past::Fail`] once they take it past its limit.
+    fn take(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let past_limit = self.buffer.len().saturating_add(bytes.len()) > self.limit;
+        if past_limit && matches!(self.past, Past::Fail) {
+            return Err(std::io::Error::other(format!(
+                "output exceeds {} bytes",
+                self.limit
+            )));
+        }
+        self.buffer.extend_from_slice(bytes);
+        if past_limit {
+            let excess = self.buffer.len().saturating_sub(self.limit);
+            self.cut_in_a_line = excess
+                .checked_sub(1)
+                .and_then(|last| self.buffer.get(last))
+                .is_some_and(|&byte| byte != b'\n');
+            self.buffer.drain(..excess);
+        }
+        Ok(())
+    }
+
+    /// What it kept, less the part of the line a cut fell in.
+    fn finish(mut self) -> Vec<u8> {
+        if self.cut_in_a_line {
+            let first_line_end = self
+                .buffer
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(self.buffer.len(), |newline| newline.saturating_add(1));
+            self.buffer.drain(..first_line_end);
+        }
+        self.buffer
+    }
+}
+
+/// Reads what `pipe` holds at this moment (`FIONREAD`), without waiting for more: those bytes
+/// were written before now, and so, at a deadline, before it. A writer that goes on writing adds
+/// nothing to what this reads.
+fn read_what_is_held<R>(pipe: &mut R, kept: &mut Kept) -> std::io::Result<()>
+where
+    R: Read + AsRawFd,
+{
+    let mut held: libc::c_int = 0;
+    // `held` is a valid int for `FIONREAD` to fill, and the descriptor is the open pipe.
+    if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &raw mut held) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut left = usize::try_from(held).unwrap_or(0);
+    let mut chunk = [0_u8; 8_192];
+    while left > 0 {
+        let Some(room) = chunk.get_mut(..left.min(8_192)) else {
+            break;
+        };
+        let count = pipe.read(room)?;
+        if count == 0 {
+            break;
+        }
+        let Some(bytes) = room.get(..count) else {
+            return Err(std::io::Error::other(
+                "pipe returned more bytes than the read buffer can hold",
+            ));
+        };
+        kept.take(bytes)?;
+        left = left.saturating_sub(count);
+    }
+    Ok(())
 }
 
 /// What a pipe reader read, and how its read ended.
@@ -332,21 +404,44 @@ where
     Ok(())
 }
 
-fn join_reader(program: &str, stream: &str, reader: JoinHandle<PipeRead>) -> Result<Vec<u8>> {
-    let (bytes, read) = reader
+/// The read a reader thread ended with.
+fn joined(program: &str, stream: &str, reader: JoinHandle<PipeRead>) -> Result<PipeRead> {
+    reader
         .join()
-        .map_err(|_| anyhow!("{program}: {stream} reader failed"))?;
-    checked_reader_output(program, stream, read.map(|()| bytes))
+        .map_err(|_| anyhow!("{program}: {stream} reader failed"))
 }
 
-fn join_readers(
+/// What a run whose child has ended answers once both readers have finished: its output, or
+/// [`TimedOut`] with the standard error read so far when either reader stopped at the deadline.
+/// A reader stops at the deadline only once it has passed, so such a run went past it however
+/// the child then ended: a shell left writing to a pipe its stopped reader dropped dies of
+/// `SIGPIPE`, and the run can see that exit before it looks at the deadline itself.
+fn answered(
     program: &str,
-    stdout_reader: JoinHandle<PipeRead>,
-    stderr_reader: JoinHandle<PipeRead>,
-) -> Result<(Vec<u8>, Vec<u8>)> {
-    let stdout = join_reader(program, "stdout", stdout_reader)?;
-    let stderr = join_reader(program, "stderr", stderr_reader)?;
-    Ok((stdout, stderr))
+    timeout: Duration,
+    code: Option<i32>,
+    stdout: PipeRead,
+    stderr: PipeRead,
+) -> Result<Output> {
+    let at_deadline = |read: &std::io::Result<()>| {
+        read.as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+    };
+    let ((stdout, stdout_read), (stderr, stderr_read)) = (stdout, stderr);
+    if at_deadline(&stdout_read) || at_deadline(&stderr_read) {
+        return Err(timeout_error(
+            program,
+            timeout,
+            String::from_utf8_lossy(&stderr).into_owned(),
+        ));
+    }
+    let stdout = checked_reader_output(program, "stdout", stdout_read.map(|()| stdout))?;
+    let stderr = checked_reader_output(program, "stderr", stderr_read.map(|()| stderr))?;
+    Ok(Output {
+        code,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
 }
 
 /// How long a run past its limit has, once asked to stop (SIGTERM), before it is killed. git
@@ -582,14 +677,16 @@ pub fn run_command_limited(
                 .try_wait()
                 .map_err(|error| anyhow!("{program}: waiting: {error}"))?;
         }
-        if let Some(exit_status) = status.as_ref() {
+        if let Some(exit_status) = status {
             if stdout_reader.is_finished() && stderr_reader.is_finished() {
-                let (stdout, stderr) = join_readers(program, stdout_reader, stderr_reader)?;
-                return Ok(Output {
-                    code: exit_status.code(),
-                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
-                });
+                let stdout = joined(program, "stdout", stdout_reader)?;
+                let stderr = joined(program, "stderr", stderr_reader)?;
+                let answer = answered(program, timeout, exit_status.code(), stdout, stderr);
+                if answer.as_ref().is_err_and(anyhow::Error::is::<TimedOut>) {
+                    // Past the deadline: stop what is left of the process group, as below.
+                    stop_process_group(&mut child, &mut status, program, timeout)?;
+                }
+                return answer;
             }
         }
         if Instant::now() >= deadline {
@@ -665,19 +762,105 @@ mod tests {
 
     /// A run stopped at its deadline keeps what the program wrote on its standard error before
     /// then, which is often the only sign of what it was waiting on.
+    ///
+    /// The program writes its line and then a marker file, and sleeps past the deadline. A run
+    /// whose deadline struck before the program wrote the marker, as on a loaded machine where the
+    /// shell starts late, tests nothing, so the test tries again with the deadline doubled, for up
+    /// to [`STDERR_TRIES`] tries. The first try whose program wrote the marker wrote its line
+    /// before the deadline, and must keep it. Every try is stopped at its deadline.
     #[test]
     fn a_run_stopped_at_its_deadline_keeps_what_it_wrote_on_stderr() -> Result<()> {
-        let error = run(
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let marker = std::env::temp_dir().join(format!(
+            "ctx-memory-proc-stderr-{}-{unique}",
+            std::process::id()
+        ));
+        let script = format!(
+            "echo 'waiting on the tracker' >&2; : > '{}'; exec sleep 120",
+            marker.display()
+        );
+        let mut timeout = Duration::from_secs(1);
+        for _ in 0..STDERR_TRIES {
+            let error = run("sh", &["-c", &script], timeout)
+                .err()
+                .ok_or_else(|| anyhow!("a run past its deadline succeeded"))?;
+            let stopped = error
+                .downcast_ref::<TimedOut>()
+                .ok_or_else(|| anyhow!("not a timeout: {error:#}"))?;
+            if marker.exists() {
+                std::fs::remove_file(&marker)?;
+                assert_eq!(
+                    stopped.stderr(),
+                    "waiting on the tracker\n",
+                    "a run stopped {timeout:?} in, after the program wrote its line"
+                );
+                return Ok(());
+            }
+            timeout = timeout.saturating_mul(2);
+        }
+        Err(anyhow!(
+            "in {STDERR_TRIES} tries, the last with a deadline of {:?}, the program never wrote its \
+             line before the deadline, so this test checks nothing",
+            timeout / 2
+        ))
+    }
+
+    /// How many runs [`a_run_stopped_at_its_deadline_keeps_what_it_wrote_on_stderr`] tries, each
+    /// with twice the deadline of the one before, from one second: up to 16 s.
+    const STDERR_TRIES: u32 = 5;
+
+    /// A run whose child ended after a reader stopped at the deadline went past its deadline,
+    /// and answers [`TimedOut`] with the standard error read so far, not the reader's deadline
+    /// as a read failure. On a loaded machine a shell whose stopped reader dropped its pipe dies
+    /// of `SIGPIPE` when it writes, and the run sees that exit before it sees the deadline.
+    #[test]
+    fn a_child_that_ends_after_its_readers_stopped_at_the_deadline_is_a_timeout() -> Result<()> {
+        for (stdout_read, stderr_read) in [
+            (Err(deadline_error()), Err(deadline_error())),
+            (Err(deadline_error()), Ok(())),
+            (Ok(()), Err(deadline_error())),
+        ] {
+            let error = answered(
+                "sh",
+                Duration::from_secs(1),
+                None,
+                (Vec::new(), stdout_read),
+                (b"waiting on the tracker\n".to_vec(), stderr_read),
+            )
+            .err()
+            .ok_or_else(|| anyhow!("a run whose reader stopped at the deadline answered"))?;
+            let stopped = error
+                .downcast_ref::<TimedOut>()
+                .ok_or_else(|| anyhow!("not a timeout: {error:#}"))?;
+            assert_eq!(stopped.stderr(), "waiting on the tracker\n");
+        }
+        // Control: readers that read to the end answer the child's output.
+        let output = answered(
             "sh",
-            &["-c", "echo 'waiting on the tracker' >&2; exec sleep 30"],
             Duration::from_secs(1),
-        )
-        .err()
-        .ok_or_else(|| anyhow!("a run past its deadline succeeded"))?;
-        let stopped = error
-            .downcast_ref::<TimedOut>()
-            .ok_or_else(|| anyhow!("not a timeout: {error:#}"))?;
-        assert_eq!(stopped.stderr(), "waiting on the tracker\n");
+            Some(0),
+            (b"out\n".to_vec(), Ok(())),
+            (Vec::new(), Ok(())),
+        )?;
+        assert_eq!((output.code, output.stdout.as_str()), (Some(0), "out\n"));
+        Ok(())
+    }
+
+    /// A reader that looks only after its deadline still keeps what the pipe held by then: a
+    /// line the program wrote before the deadline is not lost when the reader thread runs late.
+    #[test]
+    fn a_reader_late_to_its_deadline_keeps_what_the_pipe_already_holds() -> Result<()> {
+        let (read_end, mut write_end) = std::io::pipe()?;
+        write_end.write_all(b"waiting on the tracker\n")?;
+        let (bytes, read) = read_pipe_until(read_end, Instant::now(), 1024, Past::KeepEnd);
+        drop(write_end);
+        assert_eq!(String::from_utf8_lossy(&bytes), "waiting on the tracker\n");
+        assert!(
+            read.is_err_and(|error| error.kind() == std::io::ErrorKind::TimedOut),
+            "the read did not end on its deadline"
+        );
         Ok(())
     }
 
