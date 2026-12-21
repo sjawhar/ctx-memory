@@ -276,6 +276,15 @@ pub enum Command {
     Extract(ExtractArgs),
     /// Serve read commands and record writes over HTTP.
     Serve(server::ServeArgs),
+    /// Sign in to a remote ctx server with a Google Desktop app.
+    Login {
+        /// Use this loopback port, for example when forwarding it over SSH.
+        #[arg(long)]
+        callback_port: Option<u16>,
+        /// Paste the browser's full loopback redirect URL instead of listening for it.
+        #[arg(long)]
+        paste: bool,
+    },
     /// Print the protocol version this ctx speaks to a server and, when a server is configured,
     /// the one that server speaks (0 for a server older than the version header).
     Protocol,
@@ -627,6 +636,7 @@ impl Command {
             Self::Extract(_) => "extract".to_owned(),
             Self::Serve(_) => "serve".to_owned(),
             Self::Settle(_) => "settle".to_owned(),
+            Self::Login { .. } => "login".to_owned(),
             Self::Protocol => "protocol".to_owned(),
             Self::External(arguments) => arguments
                 .first()
@@ -735,6 +745,7 @@ impl Command {
             | Self::Cursor { .. }
             | Self::State { .. }
             | Self::Slack { .. }
+            | Self::Login { .. }
             // `lease run` takes a lease and runs a program on this machine.
             | Self::Lease { .. }
             | Self::Extract(_)
@@ -997,6 +1008,14 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
     if let Command::External(arguments) = &cli.command {
         let environment = PluginEnv::resolve(&GlobalArgs::from(cli))?;
         return run_external(arguments, &environment).map(|never| match never {});
+    }
+
+    if let Command::Login {
+        callback_port,
+        paste,
+    } = &cli.command
+    {
+        return crate::member_login::run(sink, cli.json, *callback_port, *paste);
     }
 
     // `slack login` and `slack manifest` read the tree's `ctx.toml` for the scopes its Slack
@@ -1262,6 +1281,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         Command::Lease { .. } => Err(anyhow!("lease run is dispatched before the tree commands")),
         Command::Extract(_) => Err(anyhow!("extract is dispatched before the tree commands")),
         Command::Serve(_) => Err(anyhow!("serve is dispatched before the tree commands")),
+        Command::Login { .. } => Err(anyhow!("login is dispatched before the tree commands")),
         Command::Protocol => Err(anyhow!("protocol is dispatched before the tree commands")),
         Command::External(_) => Err(anyhow!("external command dispatch failed")),
     }

@@ -81,9 +81,18 @@ pub struct ServeArgs {
     #[arg(long, env = "CTX_SERVER_LOCAL_CALLER", value_name = "AUTHOR")]
     pub local_caller: Option<String>,
 
-    /// The audience every Google identity token must carry.
+    /// The audience of a Google identity token for the serving origin.
     #[arg(long, env = "CTX_SERVER_AUDIENCE")]
     pub audience: Option<String>,
+
+    /// Also accept a Google identity token issued to a dedicated Desktop OAuth client.
+    #[arg(
+        long,
+        env = "CTX_SERVER_MEMBER_AUDIENCE",
+        value_name = "CLIENT_ID",
+        requires = "listen"
+    )]
+    pub member_audience: Option<String>,
 
     /// Who may call the ingress listener: an account email, or `@domain` for every account in
     /// one domain. Repeat the flag, or separate the entries with commas.
@@ -746,8 +755,11 @@ async fn run(
     if let Some(address) = arguments.listen {
         let audience = arguments
             .audience
-            .clone()
+            .as_deref()
             .ok_or_else(|| anyhow!("--listen needs --audience (CTX_SERVER_AUDIENCE)"))?;
+        if let Some(member) = &arguments.member_audience {
+            crate::member_login::validate_client_id(member).context("--member-audience")?;
+        }
         // Anyone with a Google account can mint a token for any audience, so the audience
         // says which server a caller meant, not who the caller is. Cloud Run's invoker check
         // is declared in another repository and cannot be read from here, so this copy keeps
@@ -758,6 +770,7 @@ async fn run(
         let google = Arc::new(identity::Google::new(
             arguments.google_keys.clone(),
             audience,
+            arguments.member_audience.as_deref(),
             allowed,
         )?);
         let identity = Identity::Google(google);

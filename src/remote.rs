@@ -1862,8 +1862,8 @@ fn same_origin_redirects(origin: String) -> reqwest::redirect::Policy {
 ///
 /// A Kubernetes pod runs as a Kubernetes service account Cloud Run does not accept, so it
 /// impersonates a Google service account; anything else inside Google Cloud asks the metadata
-/// server directly; a dev box sends no token and is identified by its Tailscale login, or, at a
-/// server's `--local-listen`, is that server's one `--local-caller`.
+/// server directly. A member signs in with `ctx login`; without either token configuration
+/// the server identifies the caller at its tailnet or local listener.
 ///
 /// `CTX_SERVER_AUDIENCE` asks for a token, and must name the origin the token is sent to: a
 /// token says which server it is for, and one minted for another server would let the server
@@ -1873,7 +1873,7 @@ fn identity_token(origin: &str) -> Result<Option<String>> {
         .ok()
         .filter(|value| !value.trim().is_empty())
     else {
-        return Ok(None);
+        return crate::member_login::identity_token(origin);
     };
     if audience.trim().trim_end_matches('/') != origin {
         bail!(
