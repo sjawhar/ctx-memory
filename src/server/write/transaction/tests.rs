@@ -34,23 +34,23 @@ fn the_findings_cache_reuses_only_the_matching_commit() -> Result<()> {
     Ok(())
 }
 
-/// A push that did not land is made again only while the write has retries left and the
-/// request will still be inside [`super::RETRY_DEADLINE`] once [`super::PUSH_PAUSE`] has passed:
-/// a write that would only wait out the pause and then be deferred is deferred at once, without
-/// holding the writer lock through the pause. A push stopped at git's 25 s limit is almost always
-/// such a write.
+/// A pull or push that did not go through is made again only while the write has retries left
+/// and the request will still be inside [`super::retries::RETRY_DEADLINE`] once
+/// [`super::retries::RETRY_PAUSE`] has passed: a write that would only wait out the pause and
+/// then be deferred is deferred at once, without holding the writer lock through the pause. A
+/// push stopped at git's 25 s limit is almost always such a write.
 #[test]
 fn a_push_is_made_again_only_if_the_retry_would_start_inside_the_window() -> Result<()> {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let after = |seconds| {
         started
-            .checked_add(std::time::Duration::from_secs(seconds))
+            .checked_add(Duration::from_secs(seconds))
             .context("the clock cannot go that far ahead")
     };
     for (seconds, made, expected) in [
         (0, 0, true),
         (0, 1, true),
-        (0, super::PUSH_RETRIES, false),
+        (0, super::retries::RETRIES, false),
         // 25 s in, the retry would start 27 s in, and 27 s in, 29 s in: inside the 30 s window.
         (25, 0, true),
         (27, 0, true),
@@ -59,12 +59,28 @@ fn a_push_is_made_again_only_if_the_retry_would_start_inside_the_window() -> Res
         (29, 0, false),
         (31, 0, false),
     ] {
-        let retries = super::Retries { started, made };
+        let retries = super::retries::Retries { started, made };
         assert_eq!(
             retries.another(after(seconds)?),
             expected,
             "{seconds} s in, {made} retries made"
         );
+    }
+    Ok(())
+}
+
+/// A retry the pause admitted is checked again right before it starts, after the pause and,
+/// for a push, the lease check: a thread that woke late, or a slow lease read, can take the
+/// write past [`super::retries::RETRY_DEADLINE`], and then the retry is not made.
+#[test]
+fn a_retry_that_would_start_past_the_window_is_not_made() -> Result<()> {
+    let started = Instant::now();
+    let retries = super::retries::Retries { started, made: 1 };
+    for (seconds, expected) in [(0, true), (29, true), (30, false), (31, false)] {
+        let now = started
+            .checked_add(Duration::from_secs(seconds))
+            .context("the clock cannot go that far ahead")?;
+        assert_eq!(retries.inside(now), expected, "{seconds} s in");
     }
     Ok(())
 }
@@ -119,8 +135,32 @@ fn executable(path: &std::path::Path, script: &str) -> Result<()> {
     Ok(())
 }
 
+/// The git time limit for the test whose fetches all end by the limit: room for a loaded
+/// machine, and still far short of the 120 s a held fetch sleeps.
+const ROOMY_BOUND: Duration = Duration::from_secs(10);
+
+/// Runs `checks` with git limits of 10, 20 and then 40 s until a try checks what its test is for
+/// (`Ok(true)`). A try in which a fetch that had to finish was stopped at its limit, as a loaded
+/// machine can make one, checks nothing (`Ok(false)`), so it is made again with the limit
+/// doubled; any other wrong outcome fails at once (`Err`). Only when every try checked nothing
+/// does the test fail, saying so.
+fn with_growing_limits(mut checks: impl FnMut(Duration) -> Result<bool>) -> Result<()> {
+    let mut limits = Vec::new();
+    for seconds in [10, 20, 40] {
+        let limit = Duration::from_secs(seconds);
+        if checks(limit)? {
+            return Ok(());
+        }
+        limits.push(limit);
+    }
+    anyhow::bail!(
+        "at limits of {limits:?} a fetch that had to finish was stopped each time, so this test \
+         checked nothing"
+    )
+}
+
 /// A clone one commit behind its remote, whose fetches run `upload_pack`'s script, with a git
-/// time limit of 2 s for each call to the remote.
+/// time limit of its own for each call to the remote.
 struct Behind {
     /// Holds the remote, the clone, the script and any file the script reads.
     root: std::path::PathBuf,
@@ -132,9 +172,14 @@ struct Behind {
 }
 
 impl Behind {
-    /// Builds it under a fresh directory named for `label`. `upload_pack` is given that
-    /// directory and answers the script that serves each of the clone's fetches.
-    fn new(label: &str, upload_pack: impl Fn(&std::path::Path) -> String) -> Result<Self> {
+    /// Builds it under a fresh directory named for `label`, with git time limit `limit`.
+    /// `upload_pack` is given that directory and answers the script that serves each of the
+    /// clone's fetches.
+    fn new(
+        label: &str,
+        limit: Duration,
+        upload_pack: impl Fn(&std::path::Path) -> String,
+    ) -> Result<Self> {
         let root = std::env::temp_dir().join(format!("ctx-pull-{label}-{}", std::process::id()));
         if root.exists() {
             std::fs::remove_dir_all(&root)?;
@@ -167,7 +212,7 @@ impl Behind {
         let script = script.to_str().context("the script path is not UTF-8")?;
         git(&tree, &["config", "remote.origin.uploadpack", script])?;
         Ok(Self {
-            repo: crate::git::Repo::open(&tree)?.with_network_timeout(Duration::from_secs(2)),
+            repo: crate::git::Repo::open(&tree)?.with_network_timeout(limit),
             head: git(&tree, &["rev-parse", "HEAD"])?,
             newest: git(&seed, &["rev-parse", "HEAD"])?,
             root,
@@ -199,52 +244,64 @@ fn named(error: &super::ApplyError) -> String {
 }
 
 /// A write's first pull whose fetch the remote held open past git's time limit has written
-/// nothing, here or on the remote, so it is made again inside the retry window, as a push that
-/// did not land is: the fetch after it takes the remote's newest commit.
+/// nothing, here or on the remote, so it is made again, as a push that did not land is: the fetch
+/// after it takes the remote's newest commit. The retry window does not decide this test, which
+/// `a_push_is_made_again_only_if_the_retry_would_start_inside_the_window` tests: the write's
+/// clock starts as the held fetch is stopped, so a slow stop leaves the window open. A try whose
+/// retried fetch was stopped too, at a limit that a loaded machine outran, checks nothing.
 #[test]
 fn a_pull_whose_fetch_is_stopped_is_made_again_inside_the_window() -> Result<()> {
-    let behind = Behind::new("held-once", |root| {
-        format!(
-            "#!/bin/sh\nif [ -e '{0}/hold' ]; then rm '{0}/hold'; exec sleep 120; fi\n\
-             exec git-upload-pack \"$@\"\n",
-            root.display()
-        )
-    })?;
-    std::fs::write(behind.root.join("hold"), "")?;
-    let mut retries = super::Retries {
-        started: Instant::now(),
-        made: 0,
-    };
-    let pulled = super::pull(&behind.repo, &mut retries);
-
-    if let Err(error) = &pulled {
-        anyhow::bail!("the pull ended as {}", named(error));
-    }
-    assert!(
-        !behind.root.join("hold").exists(),
-        "no fetch was held, so this test checks nothing"
-    );
-    assert_eq!(retries.made, 1, "the pull was not made again exactly once");
-    assert_eq!(
-        behind.now_at()?,
-        behind.newest,
-        "the clone did not take the remote's commit"
-    );
-    Ok(())
+    with_growing_limits(|limit| {
+        let behind = Behind::new("held-once", limit, |root| {
+            format!(
+                "#!/bin/sh\nif [ -e '{0}/hold' ]; then rm '{0}/hold'; exec sleep 120; fi\n\
+                 exec git-upload-pack \"$@\"\n",
+                root.display()
+            )
+        })?;
+        std::fs::write(behind.root.join("hold"), "")?;
+        let mut retries = super::retries::Retries {
+            started: Instant::now()
+                .checked_add(limit)
+                .context("the clock cannot go that far ahead")?,
+            made: 0,
+        };
+        let pulled = super::pull(&behind.repo, &mut retries);
+        anyhow::ensure!(
+            !behind.root.join("hold").exists(),
+            "no fetch was held, so this test checks nothing"
+        );
+        match &pulled {
+            Ok(()) => {}
+            Err(super::ApplyError::FetchStopped(why))
+                if retries.made >= 1 && why.contains("timed out") =>
+            {
+                return Ok(false);
+            }
+            Err(error) => anyhow::bail!("the pull ended as {}", named(error)),
+        }
+        anyhow::ensure!(retries.made >= 1, "the pull was not made again");
+        anyhow::ensure!(
+            behind.now_at()? == behind.newest,
+            "the clone did not take the remote's commit"
+        );
+        Ok(true)
+    })
 }
 
 /// A first pull whose fetch is stopped once the retry window will have passed is deferred to
-/// the client, as a push that did not land is, and the clone stays where it was.
+/// the client, as a push that did not land is, and the clone stays where it was. Every fetch is
+/// held, so a limit that a loaded machine outruns changes nothing here.
 #[test]
 fn a_pull_whose_fetch_is_stopped_past_the_window_is_deferred() -> Result<()> {
-    let behind = Behind::new("held-late", |root| {
+    let behind = Behind::new("held-late", ROOMY_BOUND, |root| {
         format!(
             "#!/bin/sh\nif [ -e '{}/hold' ]; then exec sleep 120; fi\nexec git-upload-pack \"$@\"\n",
             root.display()
         )
     })?;
     std::fs::write(behind.root.join("hold"), "")?;
-    let mut retries = super::Retries {
+    let mut retries = super::retries::Retries {
         started: Instant::now()
             .checked_sub(Duration::from_secs(29))
             .context("the clock cannot go back 29 s")?,
@@ -264,25 +321,34 @@ fn a_pull_whose_fetch_is_stopped_past_the_window_is_deferred() -> Result<()> {
 }
 
 /// A first pull that fails for any reason but git's time limit stays the server's failure, as
-/// it was: only a stopped fetch is known to have written nothing anywhere.
+/// it was: only a stopped fetch is known to have written nothing anywhere. A try in which the
+/// refusing fetch itself was stopped at its limit, before it could refuse, checks nothing.
 #[test]
 fn a_pull_that_fails_otherwise_is_the_servers_failure() -> Result<()> {
-    let behind = Behind::new("refused", |_| {
-        "#!/bin/sh\necho 'the remote refused' >&2\nexit 1\n".to_owned()
-    })?;
-    let mut retries = super::Retries {
-        started: Instant::now(),
-        made: 0,
-    };
-    let pulled = super::pull(&behind.repo, &mut retries);
-
-    match &pulled {
-        Err(super::ApplyError::Server(_)) => {}
-        Err(error) => anyhow::bail!("the pull ended as {}", named(error)),
-        Ok(()) => anyhow::bail!("a pull the remote refused succeeded"),
-    }
-    assert_eq!(retries.made, 0, "a refused pull was made again");
-    Ok(())
+    with_growing_limits(|limit| {
+        let behind = Behind::new("refused", limit, |_| {
+            "#!/bin/sh\necho 'the remote refused' >&2\nexit 1\n".to_owned()
+        })?;
+        let mut retries = super::retries::Retries {
+            started: Instant::now(),
+            made: 0,
+        };
+        let pulled = super::pull(&behind.repo, &mut retries);
+        match &pulled {
+            Err(super::ApplyError::Server(error))
+                if format!("{error:#}").contains("the remote refused") =>
+            {
+                if retries.made > 0 {
+                    // A fetch before the refusing one was stopped at its limit and made again.
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            Err(super::ApplyError::FetchStopped(why)) if why.contains("timed out") => Ok(false),
+            Err(error) => anyhow::bail!("the pull ended as {}", named(error)),
+            Ok(()) => anyhow::bail!("a pull the remote refused succeeded"),
+        }
+    })
 }
 
 /// A delete in a change removes a record, so one that expects `absent` is the caller's

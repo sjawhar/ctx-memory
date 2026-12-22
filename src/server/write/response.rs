@@ -144,31 +144,35 @@ pub(super) fn deferred(shared: &Shared, route: &str, message: &str, pause: u64) 
 
 /// Every push of the write failed on the remote's side or was stopped at its time limit, and
 /// the remote does not hold the commit, so nothing was published and the clone is back where
-/// the write found it. The answer is `503` with `Retry-After` of [`REMOTE_PAUSE`] seconds, and
-/// the line on standard error is `write deferred: <route> 503 the remote failed every push on its
-/// own side or did not take it within git's 25 s limit; … <reason>`, where the reason says which:
-/// what git printed for the push, or `timed out`. It starts `the remote failed ` in both cases,
-/// since an alert matches those words.
+/// the write found it. The line on standard error is `write deferred: <route> 503 the remote
+/// failed every push on its own side or did not take it within git's 25 s limit; … <reason>`,
+/// where the reason says which: what git printed for the push, or `timed out`
+/// ([`remote_deferral`]).
 pub(super) fn remote_failed(shared: &Shared, route: &str, message: &str) -> Response {
-    let why = format!(
-        "the remote failed every push on its own side or did not take it within git's {} s \
-         limit; ask again in {REMOTE_PAUSE} s",
-        crate::git::NETWORK_TIMEOUT.as_secs()
-    );
-    defer(shared, route, &why, message, REMOTE_PAUSE)
+    remote_deferral(
+        shared,
+        route,
+        "every push on its own side or did not take it",
+        message,
+    )
 }
 
 /// The write's first pull had its fetch stopped at git's time limit for a call to the remote
-/// each time it was made, so the write has written nothing, here or on the remote. The answer is
-/// `503` with `Retry-After` of [`REMOTE_PAUSE`] seconds, and the line on standard error is
-/// `write deferred: <route> 503 the remote failed to answer the write's fetch within git's 25 s
-/// limit; … <reason>`. It starts `the remote failed ` as [`remote_failed`]'s line does, so the
-/// alert on a remote that does not take a write matches it too: the same remote, slow or down,
-/// and the same remedy.
+/// each time it was made, so the write has written nothing, here or on the remote. The line on
+/// standard error is `write deferred: <route> 503 the remote failed to answer the write's fetch
+/// within git's 25 s limit; … <reason>` ([`remote_deferral`]).
 pub(super) fn fetch_stopped(shared: &Shared, route: &str, message: &str) -> Response {
+    remote_deferral(shared, route, "to answer the write's fetch", message)
+}
+
+/// A write deferred because the remote did not take it, or did not answer it, in time: `503`
+/// with `Retry-After` of [`REMOTE_PAUSE`] seconds, and a `write deferred:` line whose reason is
+/// `the remote failed <failed> within git's 25 s limit; ask again in 30 s: <message>`. Every such
+/// reason starts `the remote failed `, the words the alert on a remote that does not take a
+/// write matches: the same remote, slow or down, and the same remedy.
+fn remote_deferral(shared: &Shared, route: &str, failed: &str, message: &str) -> Response {
     let why = format!(
-        "the remote failed to answer the write's fetch within git's {} s limit; ask again in \
-         {REMOTE_PAUSE} s",
+        "the remote failed {failed} within git's {} s limit; ask again in {REMOTE_PAUSE} s",
         crate::git::NETWORK_TIMEOUT.as_secs()
     );
     defer(shared, route, &why, message, REMOTE_PAUSE)

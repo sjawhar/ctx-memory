@@ -71,6 +71,15 @@ impl std::error::Error for Held {}
 /// limit, as a commit has none: stopped part way it would leave the clone half changed.
 pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(25);
 
+/// Whether `error` is a call to the remote that [`NETWORK_TIMEOUT`] stopped, rather than one
+/// the remote or git answered with a failure: a fetch or a push whose effect on the remote
+/// nobody saw. A stopped push may have landed, so [`Repo::push`] asks the remote before it calls
+/// it anything; a stopped fetch changed nothing in the clone.
+#[must_use]
+pub fn stopped_at_its_limit(error: &anyhow::Error) -> bool {
+    error.is::<proc::TimedOut>()
+}
+
 /// How long a first clone may take. It carries the whole history, and no lease waits on it.
 const CLONE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -1011,7 +1020,7 @@ impl Repo {
                     push_failure::on_the_remotes_side(output.code, &output.stderr),
                 ),
                 Err(stopped) => {
-                    let at_its_limit = stopped.is::<proc::TimedOut>();
+                    let at_its_limit = stopped_at_its_limit(&stopped);
                     (stopped, at_its_limit)
                 }
             };
