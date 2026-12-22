@@ -611,30 +611,18 @@ fn read_repositories<C: GithubApi + ?Sized>(
                 collect_repo(repo, request, hold.exclusion, kept, facts, &mut reader)
             })
         };
-        let stopped = request_stop(&result, reader.stop_reason(), matches!(facts, Facts::Held));
-        log_request_counts(
-            out,
-            &stream,
-            reader.rest_counts,
-            reader.graphql_items,
-            stopped,
-        );
-        if blocked.is_some() {
-            state.unsettle(&stream);
-            let stopped =
-                result.inspect(|stopped| state.note_skip(&stream, &stopped.cursor, stopped.skip));
-            emit_repository(&stream, stopped, false, out)?;
-            continue;
-        }
+        let counts = (reader.rest_counts, reader.graphql_items);
         let collected = match result {
             Err(error) if !pass.public_ids.contains(&repo.id) => {
                 match error.downcast::<RepositoryReadMissing>() {
                     Ok(error) => {
                         state.unsettle(&stream);
-                        missing
-                            .entry(*installation)
-                            .or_default()
-                            .push((repo.id, stream, error));
+                        missing.entry(*installation).or_default().push(MissingRead {
+                            id: repo.id,
+                            stream,
+                            error,
+                            counts,
+                        });
                         continue;
                     }
                     Err(error) => Err(error),
@@ -642,25 +630,24 @@ fn read_repositories<C: GithubApi + ?Sized>(
             }
             result => result,
         };
-        let collected = if let Some(reason) = reader.stop_reason() {
-            restore_watched(facts, &stream, &watched);
-            held_after_limit(hold, repo, kept, reason, collected.ok())
-        } else {
-            collected
+        let limited = reader.stop_reason();
+        let collected = match (blocked, limited) {
+            (None, Some(reason)) => {
+                restore_watched(facts, &stream, &watched);
+                held_after_limit(hold, repo, kept, reason, collected.ok())
+            }
+            _ => collected,
         };
-        if head.is_some() {
+        let facts_held = blocked.is_none() && matches!(facts, Facts::Held);
+        let stopped = request_stop(&collected, limited, facts_held);
+        log_request_counts(out, &stream, counts.0, counts.1, stopped);
+        if head.is_some() && blocked.is_none() {
             let collected = collected?;
-            emit_unchanged(out, state, &stream, collected, matches!(facts, Facts::Held))?;
+            emit_unchanged(out, state, &stream, collected, facts_held)?;
             continue;
         }
-        mark_stream_state(
-            state,
-            &stream,
-            &collected,
-            matches!(facts, Facts::Held),
-            &mut first_stopped,
-        );
-        emit_repository(&stream, collected, matches!(facts, Facts::Held), out)?;
+        mark_stream_state(state, &stream, &collected, facts_held, &mut first_stopped);
+        emit_repository(&stream, collected, facts_held, out)?;
     }
     finish_missing_reads(missing, api, governor, state, facts, out)?;
     Ok(first_stopped)
@@ -687,16 +674,14 @@ fn request_stop(
     blocked: Option<UnreadReason>,
     facts_held: bool,
 ) -> Option<&'static str> {
-    if let Some(reason) = blocked {
-        return Some(reason.name());
-    }
-    match result {
-        Ok(read) => read
-            .stop
+    let Ok(read) = result else {
+        return Some("repository-error");
+    };
+    blocked.map(UnreadReason::name).or_else(|| {
+        read.stop
             .map(Stop::count_reason)
-            .or_else(|| (read.facts_left || facts_held).then_some("facts-unread")),
-        Err(_) => Some("repository-error"),
-    }
+            .or_else(|| (read.facts_left || facts_held).then_some("facts-unread"))
+    })
 }
 
 fn log_request_counts(
@@ -714,7 +699,14 @@ fn log_request_counts(
     });
 }
 
-type MissingReads = BTreeMap<u64, Vec<(u64, String, RepositoryReadMissing)>>;
+type MissingReads = BTreeMap<u64, Vec<MissingRead>>;
+
+struct MissingRead {
+    id: u64,
+    stream: String,
+    error: RepositoryReadMissing,
+    counts: (RestCounts, u32),
+}
 
 /// Recheck an installation once, after its other reads. A 404 alone does not prove absence.
 fn finish_missing_reads<C: GithubApi + ?Sized>(
@@ -733,8 +725,21 @@ fn finish_missing_reads<C: GithubApi + ?Sized>(
             )),
             Err(error) => Err(error.context("reading the repository list again failed")),
         };
-        for (id, stream, error) in failures {
-            if absent.as_ref().is_ok_and(|absent| absent(id)) {
+        for MissingRead {
+            id,
+            stream,
+            error,
+            counts: (rest, graphql_items),
+        } in failures
+        {
+            let retired = absent.as_ref().is_ok_and(|absent| absent(id));
+            let stopped = if retired {
+                "repository-retired"
+            } else {
+                "repository-error"
+            };
+            log_request_counts(out, &stream, rest, graphql_items, Some(stopped));
+            if retired {
                 state.forget(&stream);
                 if let Some(facts) = facts.run() {
                     facts.watch.forget_stream(&stream);
