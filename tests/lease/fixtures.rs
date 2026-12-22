@@ -81,8 +81,12 @@ pub(super) fn reads(storage: &FakeGcs) -> Result<usize> {
 }
 
 /// The text of `/proc/<pid>/<file>`, or none once the process is gone. A process that goes
-/// between the open and the read fails the read with ESRCH, not ENOENT.
+/// between the open and the read fails the read with ESRCH, not ENOENT. A `pid` that is not a
+/// number is refused: an empty one would read `/proc//<file>`, which is the system's own file.
 pub(super) fn proc_file(pid: &str, file: &str) -> Result<Option<String>> {
+    if !is_pid(pid) {
+        bail!("{pid:?} is not a process id");
+    }
     match std::fs::read_to_string(format!("/proc/{pid}/{file}")) {
         Ok(text) => Ok(Some(text)),
         Err(error)
@@ -136,6 +140,21 @@ pub(super) fn wait_for(path: &Path, seconds: u64) -> Result<()> {
         &format!("{} did not appear", path.display()),
         || Ok(path.exists()),
     )
+}
+
+/// Waits until the file at `path` holds a whole pid line, as `echo $$ > pid` writes it, for at
+/// most `seconds`. The shell creates the file before it writes the pid, so a file that exists
+/// may still be empty, and a program killed in between leaves it empty for good.
+pub(super) fn wait_for_pid(path: &Path, seconds: u64) -> Result<()> {
+    wait_until(seconds, &format!("{} holds no pid", path.display()), || {
+        Ok(std::fs::read_to_string(path)
+            .is_ok_and(|text| text.strip_suffix('\n').is_some_and(is_pid)))
+    })
+}
+
+/// Whether `text` is a process id: one digit or more, and nothing else.
+fn is_pid(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 pub(super) fn remove(dir: &Path) -> Result<()> {
