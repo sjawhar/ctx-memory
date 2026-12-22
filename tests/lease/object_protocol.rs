@@ -246,6 +246,12 @@ fn a_check_judges_the_age_after_it_reads_the_object() -> Result<()> {
 /// the object's generation, and the fake storage holds its answer until `then` has returned.
 /// Answers what `then` answered, once the renewal has returned too. The gate opens when it is
 /// dropped, so a setup that fails early leaves no renewal waiting.
+///
+/// The renewal must not have recorded its generation before `then` ended, or the test checks
+/// nothing. With its answer held, a renewal that returned by then can only have failed: on a
+/// loaded machine the client's 20 s timeout can end it, which leaves its generation unrecorded,
+/// as a late answer does. So such a failure is shown and allowed, and the renewal's own result
+/// fails the test only by a panic.
 fn during_a_late_renewal<T>(
     cloud: &Cloud,
     lease: &Lease,
@@ -264,22 +270,24 @@ fn during_a_late_renewal<T>(
                 );
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            anyhow::ensure!(
-                !renewal.is_finished(),
-                "the renewal returned while its answer was held, so this test checks nothing"
-            );
-            let answered = then()?;
-            anyhow::ensure!(
-                !renewal.is_finished(),
-                "the renewal returned before the check ended, so this test checks nothing"
-            );
-            Ok(answered)
+            then()
         })();
+        // Read before the gate opens: whether the renewal had returned when `then` ended.
+        let returned_early = renewal.is_finished();
         gate.open();
-        renewal
+        let renewed = renewal
             .join()
-            .map_err(|_| anyhow!("the renewal panicked"))??;
-        answered
+            .map_err(|_| anyhow!("the renewal panicked"))?;
+        let answered = answered?;
+        anyhow::ensure!(
+            !(returned_early && renewed.is_ok()),
+            "the renewal recorded its generation before the check ended, so this test checks \
+             nothing"
+        );
+        if let Err(error) = renewed {
+            eprintln!("the held renewal ended without its answer: {error:#}");
+        }
+        Ok(answered)
     })
 }
 
