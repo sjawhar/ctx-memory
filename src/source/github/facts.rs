@@ -142,7 +142,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             continue;
         }
         let items = reader
-            .graphql_fact(&items_query(repo, chunk), &mut facts.budget)
+            .graphql_items(&items_query(repo, chunk), &mut facts.budget)
             .and_then(|answer| parse_items(&answer, chunk));
         let mut items = match items {
             Ok(items) => items,

@@ -19,7 +19,7 @@ use crate::record::Record;
 use crate::source::Warning;
 
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
-use super::events::{RequestLine, Unread, UnreadReason};
+use super::events::{RequestLine, RestCounts, Unread, UnreadReason};
 use super::facts::{follow_items, merge_facts, Facts, FactsBudget, Followed};
 use super::pulls::Wait;
 use super::records::{
@@ -1051,20 +1051,24 @@ pub(super) struct Reader<'r, C: ?Sized> {
     pub(super) installation: u64,
     governor: &'r mut Governor,
     repository_budget: Option<u32>,
+    pub(super) rest_counts: RestCounts,
+    pub(super) graphql_items: u32,
 }
 
 impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
-    pub(super) const fn new(api: &'r C, installation: u64, governor: &'r mut Governor) -> Self {
+    pub(super) fn new(api: &'r C, installation: u64, governor: &'r mut Governor) -> Self {
         Self {
             api,
             installation,
             governor,
             repository_budget: None,
+            rest_counts: RestCounts::default(),
+            graphql_items: 0,
         }
     }
 
     /// A fetch collects one repository per reader, including its feed, follow-ups and REST facts.
-    pub(super) const fn for_repository(
+    pub(super) fn for_repository(
         api: &'r C,
         installation: u64,
         governor: &'r mut Governor,
@@ -1153,7 +1157,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
 
     /// Sends a pre-pass query under the run's shared secondary-limit state.
     pub(super) fn graphql(&mut self, request: &Value) -> Result<Value> {
-        self.graphql_retry(request, None)
+        self.graphql_retry(request, None, false)
     }
 
     /// Charges each fact query immediately before sending it.
@@ -1162,13 +1166,22 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         request: &Value,
         budget: &mut FactsBudget,
     ) -> Result<Value> {
-        self.graphql_retry(request, Some(budget))
+        self.graphql_retry(request, Some(budget), false)
+    }
+
+    pub(super) fn graphql_items(
+        &mut self,
+        request: &Value,
+        budget: &mut FactsBudget,
+    ) -> Result<Value> {
+        self.graphql_retry(request, Some(budget), true)
     }
 
     fn graphql_retry(
         &mut self,
         request: &Value,
         mut budget: Option<&mut FactsBudget>,
+        item_query: bool,
     ) -> Result<Value> {
         let mut retried = false;
         let mut read_again = false;
@@ -1180,6 +1193,9 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 if !budget.spend() {
                     return Err(anyhow::Error::new(FactBudgetExhausted));
                 }
+            }
+            if item_query {
+                self.graphql_items += 1;
             }
             match self.api.graphql(self.installation, request) {
                 Ok(answer) => return Ok(answer),
@@ -1381,6 +1397,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             self.governor.charge();
             if let Some(left) = &mut self.repository_budget {
                 *left = left.saturating_sub(1);
+                self.rest_counts.charge(url);
             }
             let refusal = match self.api.get(self.installation, url) {
                 Ok(page) => {
@@ -1737,6 +1754,15 @@ impl From<Stop> for Wait {
 }
 
 impl Stop {
+    pub(super) const fn count_reason(self) -> &'static str {
+        match self {
+            Self::Budget | Self::Truncated { repository: false } => "run-budget",
+            Self::RepositoryBudget | Self::Truncated { repository: true } => "repository-budget",
+            Self::RateLimit => "rest-rate-limit",
+            Self::Throttled => "rest-throttled",
+        }
+    }
+
     /// Says why `stream` stopped, and where the next fetch continues: from `resume` when the
     /// run moved the feed on, or from the cursor it was given otherwise.
     fn warning(self, stream: &str, resume: Option<&str>) -> String {

@@ -1,9 +1,10 @@
 //! What the GitHub source reports beside its warnings, one JSON object a line on standard
 //! error: each pending review request with its verdict (`{"event":"review-request", …}`), each
 //! set of facts a run left unread under the eligibility rule (`{"event":"facts-unread", …}`),
-//! and each stream retired after a complete installation listing no longer contains it
-//! (`{"event":"repository-retired", …}`). A reader such as `scripts/eligibility-check`
-//! decides by these lines alone, never by a warning's words.
+//! each stream retired after a complete installation listing no longer contains it
+//! (`{"event":"repository-retired", …}`), and the requests charged to each repository
+//! (`{"event":"request-counts", …}`).
+//! `scripts/eligibility-check` reads the structured eligibility lines, not warning text.
 
 use std::borrow::Cow;
 
@@ -265,6 +266,71 @@ pub struct RequestLine {
     pub checks: Vec<String>,
 }
 
+/// Paid REST requests for one stream, partitioned by endpoint. Zero counts are omitted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RestCounts {
+    #[serde(skip_serializing_if = "zero")]
+    issue_feed: u32,
+    #[serde(skip_serializing_if = "zero")]
+    issue_comments: u32,
+    #[serde(skip_serializing_if = "zero")]
+    reviews: u32,
+    #[serde(skip_serializing_if = "zero")]
+    review_comments: u32,
+    #[serde(skip_serializing_if = "zero")]
+    branch_rules: u32,
+    #[serde(skip_serializing_if = "zero")]
+    commit_status: u32,
+    #[serde(skip_serializing_if = "zero")]
+    commits: u32,
+    #[serde(skip_serializing_if = "zero")]
+    compare: u32,
+    #[serde(skip_serializing_if = "zero")]
+    other: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes the field by reference.
+fn zero(count: &u32) -> bool {
+    *count == 0
+}
+
+impl RestCounts {
+    /// Pagination links can name the same repository by numeric ID rather than owner and name.
+    pub(super) fn charge(&mut self, url: &str) {
+        let path = url
+            .split_once("://")
+            .and_then(|(_, authority)| authority.split_once('/'))
+            .map_or("", |(_, path)| path);
+        let mut parts = path.split('?').next().unwrap_or_default().split('/');
+        let count = loop {
+            let skip = match parts.next() {
+                Some("repos") => 2,
+                Some("repositories") => 1,
+                Some(_) => continue,
+                None => break &mut self.other,
+            };
+            let mut route = parts.clone().skip(skip);
+            let endpoint = (route.next(), route.next(), route.next());
+            if route.next().is_some() {
+                continue;
+            }
+            match endpoint {
+                (Some("issues"), None, None) => break &mut self.issue_feed,
+                (Some("issues"), Some(_), Some("comments")) => break &mut self.issue_comments,
+                (Some("pulls"), Some(_), Some("reviews")) => break &mut self.reviews,
+                (Some("pulls"), Some(_), Some("comments")) => break &mut self.review_comments,
+                (Some("rules"), Some("branches"), Some(_)) => break &mut self.branch_rules,
+                (Some("commits"), Some(_), Some("status")) => break &mut self.commit_status,
+                (Some("commits"), _, _) => break &mut self.commits,
+                (Some("compare"), _, _) => break &mut self.compare,
+                _ => {}
+            }
+        };
+        *count += 1;
+    }
+}
+
 /// One line the source logs to standard error.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
@@ -276,6 +342,14 @@ pub enum Event {
     /// A complete installation listing no longer includes the repository.
     RepositoryRetired {
         stream: String,
+    },
+    /// Attempts charged to the REST and GraphQL fact budgets for a repository.
+    RequestCounts {
+        stream: String,
+        rest: RestCounts,
+        #[serde(rename = "graphql-items")]
+        graphql_items: u32,
+        stopped: Option<&'static str>,
     },
 }
 
@@ -292,6 +366,7 @@ impl Event {
             Self::FactsUnread(_) => "facts-unread",
             Self::ReviewRequest(_) => "review-request",
             Self::RepositoryRetired { .. } => "repository-retired",
+            Self::RequestCounts { .. } => "request-counts",
         }
     }
 }

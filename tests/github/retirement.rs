@@ -102,6 +102,24 @@ fn race(
     Ok((api, root, before, output))
 }
 
+fn assert_count_disposition(stderr: &str, stream: &str, stopped: &str) {
+    let lines = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| {
+            line.get("event").and_then(Value::as_str) == Some("request-counts")
+                && line.get("stream").and_then(Value::as_str) == Some(stream)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lines,
+        vec![
+            json!({"event":"request-counts","stream":stream,"rest":{"issue-feed":1},
+            "graphql-items":0,"stopped":stopped})
+        ],
+    );
+}
+
 #[test]
 fn retirement_does_not_fail_the_fetch_or_advance_the_gone_cursor() -> Result<()> {
     let remaining = listed(&[git_repo(2, "example-org/healthy")]);
@@ -136,6 +154,8 @@ fn retirement_does_not_fail_the_fetch_or_advance_the_gone_cursor() -> Result<()>
             .any(|line| line.contains("retired") && line.contains("github:example-org/gone")),
         "{stderr}"
     );
+    assert_count_disposition(&stderr, "github:example-org/gone", "repository-retired");
+    assert_count_disposition(&stderr, "github:example-org/gone-too", "repository-retired");
     let after = read(&root, "cursors.json")?;
     assert_eq!(after.pointer(GONE), before.pointer(GONE));
     assert_eq!(after.pointer(ALSO_GONE), before.pointer(ALSO_GONE));
@@ -175,6 +195,7 @@ fn retirement_requires_absence_by_repository_id_not_name() -> Result<()> {
                 && line.contains("still lists repository ID 1")),
         "{stderr}"
     );
+    assert_count_disposition(&stderr, "github:example-org/gone", "repository-error");
     assert_eq!(
         read(&root, "cursors.json")?.pointer(GONE),
         before.pointer(GONE)
