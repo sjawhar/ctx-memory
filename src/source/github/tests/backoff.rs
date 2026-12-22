@@ -596,7 +596,9 @@ fn unread_events(fake: &FakeGithub) -> Vec<Unread> {
         .iter()
         .filter_map(|event| match event {
             Event::FactsUnread(unread) => Some(unread.clone()),
-            Event::ReviewRequest(_) | Event::RepositoryRetired { .. } => None,
+            Event::ReviewRequest(_)
+            | Event::RepositoryRetired { .. }
+            | Event::RequestCounts { .. } => None,
         })
         .collect()
 }

@@ -52,7 +52,9 @@ use collect::{
 };
 pub(crate) use cursor_state::rewind_cursor;
 use cursor_state::{Position, State};
-pub use events::{Event, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
+pub use events::{
+    Event, RequestLine, RequestTo, RequestVerdict, RestCounts, Unread, UnreadReason, Why,
+};
 use facts::{follow_items, Facts, FactsBudget, FactsRun, Followed};
 use planning::{declared_list_ids, hold_unreached, plan, Planned};
 pub(crate) use public::open_requests_in_run;
@@ -527,6 +529,9 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         &mut facts,
         out,
     )?;
+    for stream in &unreached {
+        log_request_counts(out, stream, RestCounts::default(), 0);
+    }
     hold_unreached(request, &exclusion, unreached, &mut state, out.sink)?;
     state.first = first_stopped.or(unplanned);
     finish_source_run(
@@ -573,6 +578,7 @@ fn read_repositories<C: GithubApi + ?Sized>(
         let kept = state.skip(&stream, request.cursors.get(&stream).map(String::as_str));
         let mut reader = Reader::for_repository(api, *installation, governor, pass.repo_budget);
         if let Some(reason) = reader.stop_reason() {
+            log_request_counts(out, &stream, reader.rest_counts, reader.graphql_items);
             state.unsettle(&stream);
             let stopped = held_after_limit(hold, repo, kept, reason, None)
                 .inspect(|stopped| state.note_skip(&stream, &stopped.cursor, stopped.skip));
@@ -582,6 +588,7 @@ fn read_repositories<C: GithubApi + ?Sized>(
         let watched = watched_items(facts, &stream);
         if let Some(head) = pass.unchanged.get(&stream) {
             let collected = unchanged_stream(head.clone(), request, facts.run(), repo, &mut reader);
+            log_request_counts(out, &stream, reader.rest_counts, reader.graphql_items);
             let collected = if let Some(reason) = reader.stop_reason() {
                 restore_watched(facts, &stream, &watched);
                 held_after_limit(hold, repo, kept, reason, Some(collected))?
@@ -603,9 +610,10 @@ fn read_repositories<C: GithubApi + ?Sized>(
             api.read_tokens_again()
                 .inspect(|()| reading = Some(*installation))
         };
-        let collected = match fresh
-            .and_then(|()| collect_repo(repo, request, hold.exclusion, kept, facts, &mut reader))
-        {
+        let result = fresh
+            .and_then(|()| collect_repo(repo, request, hold.exclusion, kept, facts, &mut reader));
+        log_request_counts(out, &stream, reader.rest_counts, reader.graphql_items);
+        let collected = match result {
             Err(error) if !pass.public_ids.contains(&repo.id) => {
                 match error.downcast::<RepositoryReadMissing>() {
                     Ok(error) => {
@@ -638,6 +646,14 @@ fn read_repositories<C: GithubApi + ?Sized>(
     }
     finish_missing_reads(missing, api, governor, state, facts, out)?;
     Ok(first_stopped)
+}
+
+fn log_request_counts(out: &mut Out<'_>, stream: &str, rest: RestCounts, graphql_items: u32) {
+    (out.log)(Event::RequestCounts {
+        stream: stream.to_owned(),
+        rest,
+        graphql_items,
+    });
 }
 
 type MissingReads = BTreeMap<u64, Vec<(u64, String, RepositoryReadMissing)>>;

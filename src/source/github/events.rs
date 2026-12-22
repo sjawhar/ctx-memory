@@ -1,9 +1,9 @@
 //! What the GitHub source reports beside its warnings, one JSON object a line on standard
 //! error: each pending review request with its verdict (`{"event":"review-request", …}`), each
 //! set of facts a run left unread under the eligibility rule (`{"event":"facts-unread", …}`),
-//! and each stream retired after a complete installation listing no longer contains it
-//! (`{"event":"repository-retired", …}`). A reader such as `scripts/eligibility-check`
-//! decides by these lines alone, never by a warning's words.
+//! each stream retired after a complete installation listing no longer contains it
+//! (`{"event":"repository-retired", …}`), and the requests charged to each repository
+//! (`{"event":"request-counts", …}`).
 
 use std::borrow::Cow;
 
@@ -265,6 +265,69 @@ pub struct RequestLine {
     pub checks: Vec<String>,
 }
 
+/// Paid REST requests for one stream, partitioned by endpoint. Zero counts are omitted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RestCounts {
+    #[serde(skip_serializing_if = "zero")]
+    issue_feed: u32,
+    #[serde(skip_serializing_if = "zero")]
+    issue_comments: u32,
+    #[serde(skip_serializing_if = "zero")]
+    reviews: u32,
+    #[serde(skip_serializing_if = "zero")]
+    review_comments: u32,
+    #[serde(skip_serializing_if = "zero")]
+    branch_rules: u32,
+    #[serde(skip_serializing_if = "zero")]
+    commit_status: u32,
+    #[serde(skip_serializing_if = "zero")]
+    commits: u32,
+    #[serde(skip_serializing_if = "zero")]
+    compare: u32,
+    #[serde(skip_serializing_if = "zero")]
+    other: u32,
+}
+
+fn zero(count: &u32) -> bool {
+    *count == 0
+}
+
+impl RestCounts {
+    /// Pagination links can name the same repository by numeric ID rather than owner and name.
+    pub(super) fn charge(&mut self, url: &str) {
+        let path = url
+            .split_once("://")
+            .and_then(|(_, authority)| authority.split_once('/'))
+            .map_or("", |(_, path)| path);
+        let mut parts = path.split('?').next().unwrap_or_default().split('/');
+        match parts.next() {
+            Some("repos") => {
+                parts.nth(1);
+            }
+            Some("repositories") => {
+                parts.next();
+            }
+            _ => {
+                self.other += 1;
+                return;
+            }
+        }
+        let count = match (parts.next(), parts.next(), parts.next()) {
+            (Some("issues"), None, None) => &mut self.issue_feed,
+            (Some("issues"), Some(_), Some("comments")) => &mut self.issue_comments,
+            (Some("pulls"), Some(_), Some("reviews")) => &mut self.reviews,
+            (Some("pulls"), Some(_), Some("comments")) => &mut self.review_comments,
+            (Some("rules"), Some("branches"), Some(_)) => &mut self.branch_rules,
+            (Some("commits"), Some(_), Some("status")) => &mut self.commit_status,
+            (Some("commits"), _, _) => &mut self.commits,
+            (Some("compare"), _, _) => &mut self.compare,
+            _ => &mut self.other,
+        };
+        *count += 1;
+    }
+}
+
 /// One line the source logs to standard error.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
@@ -276,6 +339,12 @@ pub enum Event {
     /// A complete installation listing no longer includes the repository.
     RepositoryRetired {
         stream: String,
+    },
+    /// Attempts charged to the REST and GraphQL item budgets for a repository.
+    RequestCounts {
+        stream: String,
+        rest: RestCounts,
+        graphql_items: u32,
     },
 }
 
@@ -292,6 +361,7 @@ impl Event {
             Self::FactsUnread(_) => "facts-unread",
             Self::ReviewRequest(_) => "review-request",
             Self::RepositoryRetired { .. } => "repository-retired",
+            Self::RequestCounts { .. } => "request-counts",
         }
     }
 }

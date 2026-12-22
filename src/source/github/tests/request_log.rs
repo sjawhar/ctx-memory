@@ -317,7 +317,9 @@ fn unread_lines(fake: &FakeGithub) -> Vec<Unread> {
         .iter()
         .filter_map(|event| match event {
             Event::FactsUnread(unread) => Some(unread.clone()),
-            Event::ReviewRequest(_) | Event::RepositoryRetired { .. } => None,
+            Event::ReviewRequest(_)
+            | Event::RepositoryRetired { .. }
+            | Event::RequestCounts { .. } => None,
         })
         .collect()
 }
@@ -371,6 +373,72 @@ fn a_facts_unread_line_names_its_stream_reason_count_and_retry() {
         Event::FactsUnread(uncounted).line(),
         r#"{"event":"facts-unread","stream":null,"reason":"unread-watch-list","count":null,"retryable":false}"#
     );
+}
+
+fn request_counts(fake: &FakeGithub) -> Result<Vec<Value>> {
+    let events = fake
+        .logged
+        .borrow()
+        .iter()
+        .map(|event| serde_json::from_str::<Value>(&event.line()))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(events
+        .into_iter()
+        .filter(|event| event["event"] == "request-counts")
+        .collect())
+}
+
+#[test]
+fn request_counts_include_retries_and_exclude_unsent_pages() -> Result<()> {
+    let fake = fake();
+    feed(&fake, vec![rest_pull(58)]);
+    knows(
+        &fake,
+        58,
+        fact_pull(58, "OPEN", Vec::new(), Vec::new()),
+        None,
+    );
+    fake.unauthorized
+        .borrow_mut()
+        .insert(issues_url(&api_base(), &tasks(), SINCE), 1);
+    fake.fact_unauthorized.replace(1);
+    let mut config = ruled(60);
+    config.request_budget = 5;
+    run(&fake, &first_request()?, &config)?;
+
+    let lines = request_counts(&fake)?;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["stream"], "github:example-org/tasks");
+    assert_eq!(
+        lines[0]["rest"],
+        json!({"issue-feed": 2, "issue-comments": 1, "reviews": 1, "review-comments": 1})
+    );
+    assert_eq!(lines[0]["graphql_items"], 2);
+    assert_eq!(fake.get_log.borrow().len(), 5);
+    Ok(())
+}
+
+#[test]
+fn a_failed_stream_still_logs_the_requests_it_spent() -> Result<()> {
+    let fake = fake();
+    let url = issues_url(&api_base(), &tasks(), SINCE);
+    fake.failures
+        .borrow_mut()
+        .insert(url, "503 Service Unavailable".to_owned());
+    let outcome = run(&fake, &first_request()?, &ruled(60))?;
+    assert_eq!(
+        outcome
+            .streams
+            .get("github:example-org/tasks")
+            .context("repository result")?
+            .status,
+        StreamStatus::Error
+    );
+    let lines = request_counts(&fake)?;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["rest"], json!({"issue-feed": 1}));
+    assert_eq!(lines[0]["graphql_items"], 0);
+    Ok(())
 }
 
 #[test]
