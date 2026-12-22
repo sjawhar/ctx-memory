@@ -530,7 +530,13 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         out,
     )?;
     for stream in &unreached {
-        log_request_counts(out, stream, RestCounts::default(), 0);
+        log_request_counts(
+            out,
+            stream,
+            RestCounts::default(),
+            0,
+            Some("repository-unreached"),
+        );
     }
     hold_unreached(request, &exclusion, unreached, &mut state, out.sink)?;
     state.first = first_stopped.or(unplanned);
@@ -605,7 +611,14 @@ fn read_repositories<C: GithubApi + ?Sized>(
                 collect_repo(repo, request, hold.exclusion, kept, facts, &mut reader)
             })
         };
-        log_request_counts(out, &stream, reader.rest_counts, reader.graphql_items);
+        let stopped = request_stop(&result, reader.stop_reason(), matches!(facts, Facts::Held));
+        log_request_counts(
+            out,
+            &stream,
+            reader.rest_counts,
+            reader.graphql_items,
+            stopped,
+        );
         if blocked.is_some() {
             state.unsettle(&stream);
             let stopped =
@@ -637,13 +650,7 @@ fn read_repositories<C: GithubApi + ?Sized>(
         };
         if head.is_some() {
             let collected = collected?;
-            if collected.stop.is_some() {
-                state.unsettle(&stream);
-            } else {
-                state.settle(&stream, &collected.cursor);
-            }
-            state.note_skip(&stream, &collected.cursor, collected.skip);
-            emit_repository(&stream, Ok(collected), matches!(facts, Facts::Held), out)?;
+            emit_unchanged(out, state, &stream, collected, matches!(facts, Facts::Held))?;
             continue;
         }
         mark_stream_state(
@@ -659,11 +666,51 @@ fn read_repositories<C: GithubApi + ?Sized>(
     Ok(first_stopped)
 }
 
-fn log_request_counts(out: &mut Out<'_>, stream: &str, rest: RestCounts, graphql_items: u32) {
+fn emit_unchanged(
+    out: &mut Out<'_>,
+    state: &mut State,
+    stream: &str,
+    collected: Collected,
+    facts_held: bool,
+) -> Result<()> {
+    if collected.stop.is_some() {
+        state.unsettle(stream);
+    } else {
+        state.settle(stream, &collected.cursor);
+    }
+    state.note_skip(stream, &collected.cursor, collected.skip);
+    emit_repository(stream, Ok(collected), facts_held, out)
+}
+
+fn request_stop(
+    result: &Result<Collected>,
+    blocked: Option<UnreadReason>,
+    facts_held: bool,
+) -> Option<&'static str> {
+    if let Some(reason) = blocked {
+        return Some(reason.name());
+    }
+    match result {
+        Ok(read) => read
+            .stop
+            .map(Stop::count_reason)
+            .or_else(|| (read.facts_left || facts_held).then_some("facts-unread")),
+        Err(_) => Some("repository-error"),
+    }
+}
+
+fn log_request_counts(
+    out: &mut Out<'_>,
+    stream: &str,
+    rest: RestCounts,
+    graphql_items: u32,
+    stopped: Option<&'static str>,
+) {
     (out.log)(Event::RequestCounts {
         stream: stream.to_owned(),
         rest,
         graphql_items,
+        stopped,
     });
 }
 

@@ -4,6 +4,7 @@
 //! each stream retired after a complete installation listing no longer contains it
 //! (`{"event":"repository-retired", …}`), and the requests charged to each repository
 //! (`{"event":"request-counts", …}`).
+//! `scripts/eligibility-check` reads the structured eligibility lines, not warning text.
 
 use std::borrow::Cow;
 
@@ -342,11 +343,13 @@ pub enum Event {
     RepositoryRetired {
         stream: String,
     },
-    /// Attempts charged to the REST and GraphQL item budgets for a repository.
+    /// Attempts charged to the REST and GraphQL fact budgets for a repository.
     RequestCounts {
         stream: String,
         rest: RestCounts,
+        #[serde(rename = "graphql-items")]
         graphql_items: u32,
+        stopped: Option<&'static str>,
     },
 }
 

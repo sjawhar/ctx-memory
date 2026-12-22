@@ -1754,6 +1754,15 @@ impl From<Stop> for Wait {
 }
 
 impl Stop {
+    pub(super) const fn count_reason(self) -> &'static str {
+        match self {
+            Self::Budget | Self::Truncated { repository: false } => "run-budget",
+            Self::RepositoryBudget | Self::Truncated { repository: true } => "repository-budget",
+            Self::RateLimit => "rest-rate-limit",
+            Self::Throttled => "rest-throttled",
+        }
+    }
+
     /// Says why `stream` stopped, and where the next fetch continues: from `resume` when the
     /// run moved the feed on, or from the cursor it was given otherwise.
     fn warning(self, stream: &str, resume: Option<&str>) -> String {

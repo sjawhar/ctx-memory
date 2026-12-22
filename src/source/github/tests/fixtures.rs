@@ -531,6 +531,11 @@ pub(super) fn run_declaring(
     let request_enum = Request::Fetch(request.request.clone());
     let mut session = Session::new(&request_enum, &schemes);
     let mut governor = api.governor(config.request_budget, config.rate_limit_floor);
+    let offsets = (
+        api.get_log.borrow().len(),
+        api.graphql_log.borrow().len(),
+        api.logged.borrow().len(),
+    );
     let run = fetch_with_api(
         request,
         config,
@@ -543,7 +548,59 @@ pub(super) fn run_declaring(
         },
         &mut governor,
     );
-    Ok(session.finish(run))
+    let completed = run.is_ok();
+    let outcome = session.finish(run);
+    if completed {
+        assert_request_counts(api, offsets, &outcome)?;
+    }
+    Ok(outcome)
+}
+
+fn assert_request_counts(
+    api: &FakeGithub,
+    (rest_offset, graphql_offset, event_offset): (usize, usize, usize),
+    outcome: &SourceOutcome,
+) -> Result<()> {
+    let mut streams = Vec::new();
+    let mut rest = BTreeMap::<String, u32>::new();
+    let mut items = 0_u64;
+    for event in api.logged.borrow().iter().skip(event_offset) {
+        if let Event::RequestCounts {
+            stream,
+            rest: counts,
+            graphql_items,
+            ..
+        } = event
+        {
+            streams.push(stream.clone());
+            let counts: BTreeMap<String, u32> =
+                serde_json::from_value(serde_json::to_value(counts)?)?;
+            for (endpoint, count) in counts {
+                *rest.entry(endpoint).or_default() += count;
+            }
+            items += u64::from(*graphql_items);
+        }
+    }
+    streams.sort();
+    assert_eq!(streams, outcome.streams.keys().cloned().collect::<Vec<_>>());
+    let mut sent = super::super::RestCounts::default();
+    for url in api.get_log.borrow().iter().skip(rest_offset) {
+        sent.charge(url);
+    }
+    assert_eq!(serde_json::to_value(rest)?, serde_json::to_value(sent)?);
+    let item_queries = api
+        .graphql_log
+        .borrow()
+        .iter()
+        .skip(graphql_offset)
+        .filter(|value| {
+            value["query"]
+                .as_str()
+                .is_some_and(|query| query.contains("issueOrPullRequest"))
+        })
+        .count();
+    assert_eq!(items, u64::try_from(item_queries)?);
+    Ok(())
 }
 
 pub(super) fn config(installations: Vec<u64>, budget: u32, floor: u32) -> GithubConfig {

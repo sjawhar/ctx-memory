@@ -412,11 +412,11 @@ fn request_counts_include_retries_and_exclude_unsent_pages() -> Result<()> {
             json!({
                 "event": "request-counts", "stream": "github:example-org/tasks",
                 "rest": {"issue-feed": 2, "issue-comments": 1, "reviews": 1, "review-comments": 1},
-                "graphql_items": 2
+                "graphql-items": 2, "stopped": "facts-unread"
             }),
             json!({
                 "event": "request-counts", "stream": "github:example-org/z-second",
-                "rest": {}, "graphql_items": 0
+                "rest": {}, "graphql-items": 0, "stopped": "run-budget"
             }),
         ]
     );
@@ -462,7 +462,7 @@ fn a_failed_stream_still_logs_the_requests_it_spent() -> Result<()> {
         request_counts(&fake)?,
         vec![json!({
             "event": "request-counts", "stream": "github:example-org/tasks",
-            "rest": {"issue-feed": 1}, "graphql_items": 0
+            "rest": {"issue-feed": 1}, "graphql-items": 0, "stopped": "repository-error"
         })]
     );
     Ok(())
