@@ -387,10 +387,12 @@ The comment spool is part of the private `CTX_DATA_DIR/sources/<source-id>/state
 
 Saving the spool does not mark its comments as published. If a fetch stops after saving the spool but before publishing its window, the next fetch still has the old cursor and can emit the saved comments. If it stops after publishing but before advancing the cursor, the published window lets the fetch index suppress unchanged record versions when it resumes.
 
-Before enabling repository mode, run both modes on independent data copies with the same input cursors and window ends. In each tree, select only the GitHub source. Use a private scratch directory and set `CTX_DATA_DIR` and `CTX_STATE_DIR` to the copy and its own scratch state. Unset the production lease and remote server settings. Run the same release for both arms:
+Before enabling repository mode, run both modes on independent data copies with the same input cursors and window ends. Use only the GitHub source and the same release for both arms. Set `tree` and `data` to that arm's copies, `scratch` to a fresh private directory, and `end` to the common window end. Use read-only GitHub credentials.
 
 ```sh
-CTX_GITHUB_COMMENT_CAPTURE="$scratch/comment-feed.json" \
+env -u CTX_LEASE_BUCKET -u CTX_MEMORY_REMOTE -u CTX_SERVER \
+  CTX_DATA_DIR="$data" CTX_STATE_DIR="$scratch/state" \
+  CTX_GITHUB_COMMENT_CAPTURE="$scratch/comment-feed.json" \
   ctx --memory "$tree" fetch --source github --window-end "$end" \
   2>"$scratch/fetch.stderr"
 ```
