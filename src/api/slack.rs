@@ -196,7 +196,6 @@ impl<'a> SlackClient<'a> {
         let url = format!("{}/{method}", self.api);
         let mut rate_retries = 0;
         let mut retry = client::ReadRetry::default();
-        let mut first_failure = None;
         loop {
             self.count(method, |counted| counted.sent += 1);
             let reply = match self.pace {
@@ -241,11 +240,9 @@ impl<'a> SlackClient<'a> {
                 }
                 Err(error) => return Err(error),
             };
-            let Some(wait) = retry.delay(retry_after) else {
-                return Err(first_failure.unwrap_or(error));
-            };
-            first_failure.get_or_insert(error);
-            thread::sleep(wait);
+            retry
+                .after_failure(error, retry_after, true, |_, wait, _| thread::sleep(wait))
+                .map_err(client::StopRetry::failure)?;
         }
     }
 

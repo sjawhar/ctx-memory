@@ -19,7 +19,7 @@ use reqwest::StatusCode;
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::api::client::{self, CutShort, Gateway, JsonReply, NoAnswer, ReadRetry};
+use crate::api::client::{self, CutShort, Gateway, JsonReply, ReadRetry};
 use crate::credentials::{self, Secret};
 use crate::redact::one_line;
 
@@ -1253,14 +1253,14 @@ fn read_json(url: &str, token: &str, headers: &[(&str, String)]) -> Result<JsonR
 /// Retry state for one GitHub read. The caller sends and charges each attempt.
 #[derive(Default)]
 pub(crate) struct RetryRead {
-    policy: ReadRetry,
-    first: Option<anyhow::Error>,
+    policy: ReadRetry<anyhow::Error>,
+    saw_gateway: bool,
 }
 
 impl RetryRead {
     pub(crate) fn original(&mut self, error: anyhow::Error) -> anyhow::Error {
         if client::transient(&error).is_some() {
-            self.first.take().unwrap_or(error)
+            self.policy.original(error)
         } else {
             error
         }
@@ -1270,31 +1270,31 @@ impl RetryRead {
         let Some(retry_after) = client::transient(&error) else {
             return Err(error);
         };
+        self.saw_gateway |= error.is::<Gateway>();
         let attempt = self.policy.attempt();
-        let Some(wait) = self.policy.delay(retry_after) else {
-            let error = self.original(error);
-            return Err(
-                if error.is::<NoAnswer>() && attempt == ReadRetry::ATTEMPTS {
-                    error.context(format!("GitHub gave no answer in {attempt} tries"))
-                } else {
-                    error
-                },
-            );
-        };
-        if !allowed {
-            return Ok(false);
+        let result =
+            self.policy
+                .after_failure(error, retry_after, allowed, |attempt, wait, error| {
+                    eprintln!(
+                        "{}",
+                        one_line(&format!(
+                            "github: try {attempt} of {} failed, trying again in {} ms: {error:#}",
+                            ReadRetry::<anyhow::Error>::ATTEMPTS,
+                            wait.as_millis()
+                        ))
+                    );
+                    std::thread::sleep(wait);
+                });
+        match result {
+            Ok(()) => Ok(true),
+            Err(client::StopRetry::Blocked(_)) => Ok(false),
+            Err(client::StopRetry::Limit(error))
+                if !self.saw_gateway && attempt == ReadRetry::<anyhow::Error>::ATTEMPTS =>
+            {
+                Err(error.context(format!("GitHub gave no answer in {attempt} tries")))
+            }
+            Err(client::StopRetry::Limit(error)) => Err(error),
         }
-        eprintln!(
-            "{}",
-            one_line(&format!(
-                "github: try {attempt} of {} failed, trying again in {} ms: {error:#}",
-                ReadRetry::ATTEMPTS,
-                wait.as_millis()
-            ))
-        );
-        self.first.get_or_insert(error);
-        std::thread::sleep(wait);
-        Ok(true)
     }
 }
 

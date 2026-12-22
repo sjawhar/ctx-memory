@@ -140,18 +140,15 @@ impl MatrixClient {
     /// Returns an error when the request gets no answer or its body is not JSON.
     pub fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Reply> {
         let url = format!("{}{path}", self.base);
-        let (status, headers, body) = if path == "/_matrix/client/v3/sync"
-            && query.iter().any(|(name, _)| *name == "since")
-        {
-            // Incremental sync can acknowledge to-device messages. It is not a plain read.
-            client::get_json(&url, self.token.expose(), query)?
-        } else {
+        let (status, headers, body) = if can_repeat_read(path, query) {
             client::finish_read_json(client::get_read_json_answer(
                 &url,
                 self.token.expose(),
                 query,
                 &[],
             )?)?
+        } else {
+            client::get_json(&url, self.token.expose(), query)?
         };
         let reply = Reply {
             status: status.as_u16(),
@@ -166,6 +163,11 @@ impl MatrixClient {
         }
         Ok(reply)
     }
+}
+
+/// Incremental sync can acknowledge to-device messages. It is not a plain read.
+pub(crate) fn can_repeat_read(path: &str, query: &[(&str, String)]) -> bool {
+    path != "/_matrix/client/v3/sync" || !query.iter().any(|(name, _)| *name == "since")
 }
 
 /// The base URL of the homeserver at `url`, without a trailing `/`.

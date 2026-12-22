@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use crate::api::client::{self, NoAnswer};
-use crate::api::matrix::{encode, MatrixClient, Reply};
+use crate::api::matrix::{can_repeat_read, encode, MatrixClient, Reply};
 
 use super::records::MESSAGE_TYPES;
 use super::rooms::Facts;
@@ -123,9 +123,7 @@ impl<'c> Reader<'c> {
     fn send(&mut self, path: &str, query: &[(&str, String)], charged: bool) -> Step<Reply> {
         let mut rate_tries = 0;
         let mut retry = client::ReadRetry::default();
-        let mut first_failure: Option<anyhow::Error> = None;
-        let read_only =
-            path != "/_matrix/client/v3/sync" || !query.iter().any(|(name, _)| *name == "since");
+        let read_only = can_repeat_read(path, query);
         loop {
             if let Some(stop) = self.stopped {
                 return Ok(Err(stop));
@@ -142,14 +140,13 @@ impl<'c> Reader<'c> {
                 Err(error) => {
                     let unanswered = error.is::<NoAnswer>();
                     let error = if let Some(hint) = client::transient(&error) {
-                        if read_only && (!charged || self.budget != Some(0)) {
-                            if let Some(wait) = retry.delay(hint) {
-                                first_failure.get_or_insert(error);
-                                std::thread::sleep(wait);
-                                continue;
-                            }
+                        let allowed = read_only && (!charged || self.budget != Some(0));
+                        match retry.after_failure(error, hint, allowed, |_, wait, _| {
+                            std::thread::sleep(wait);
+                        }) {
+                            Ok(()) => continue,
+                            Err(stop) => stop.failure(),
                         }
-                        first_failure.unwrap_or(error)
                     } else {
                         error
                     };

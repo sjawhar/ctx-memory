@@ -474,7 +474,6 @@ where
     let mut rate_wait = RETRY_FIRST_PAUSE;
     let mut rate_attempt = 1;
     let mut retry = client::ReadRetry::default();
-    let mut first_failure = None;
     loop {
         let (failure, retry_after) = match request() {
             Ok((status, headers, body)) => {
@@ -506,11 +505,10 @@ where
                 (Err(error), hint)
             }
         };
-        let Some(wait) = retry.delay(retry_after) else {
-            return first_failure.unwrap_or(failure);
-        };
-        first_failure.get_or_insert(failure);
-        pause(wait);
+        if let Err(stop) = retry.after_failure(failure, retry_after, true, |_, wait, _| pause(wait))
+        {
+            return stop.failure();
+        }
     }
 }
 

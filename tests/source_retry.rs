@@ -1,5 +1,6 @@
 //! Source reads against a loopback server that fails before serving a valid reply.
 
+use std::path::Path;
 use std::process::{Command, Output};
 
 use anyhow::Result;
@@ -10,9 +11,24 @@ mod support;
 use support::{fake_http::FakeHttp, scratch};
 
 fn fetch(config: &str, credential: (&str, &str), api: &FakeHttp) -> Result<Output> {
-    let root = scratch("source-retry")?;
+    fetch_at(
+        scratch("source-retry")?.as_ref(),
+        config,
+        credential,
+        api,
+        "2026-10-27T00:00:00Z",
+    )
+}
+
+fn fetch_at(
+    root: &Path,
+    config: &str,
+    credential: (&str, &str),
+    api: &FakeHttp,
+    window_end: &str,
+) -> Result<Output> {
     let tree = root.join("tree");
-    std::fs::create_dir(&tree)?;
+    std::fs::create_dir_all(&tree)?;
     std::fs::write(
         tree.join("ctx.toml"),
         format!("version = 1\nid = \"example\"\n\n[[sources]]\n{config}"),
@@ -21,7 +37,7 @@ fn fetch(config: &str, credential: (&str, &str), api: &FakeHttp) -> Result<Outpu
     command
         .arg("--memory")
         .arg(&tree)
-        .args(["fetch", "--window-end", "2026-10-27T00:00:00Z"])
+        .args(["fetch", "--window-end", window_end])
         .env("CTX_STATE_DIR", root.join("state"))
         .env("CTX_DATA_DIR", root.join("data"))
         .env("CTX_GOOGLE_API_BASE", api.url(""))
@@ -53,6 +69,46 @@ fn transient_matrix_gateway_page_with_non_json_body_is_retried() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(api.hits(path)?, 2);
+    Ok(())
+}
+
+#[test]
+fn transient_matrix_incremental_sync_is_not_replayed_but_full_sync_is() -> Result<()> {
+    let api = FakeHttp::start()?;
+    api.json(
+        "/_matrix/client/v3/joined_rooms",
+        200,
+        r#"{"joined_rooms":[]}"#,
+    )?;
+    let path = "/_matrix/client/v3/sync";
+    api.json(path, 200, r#"{"next_batch":"held"}"#)?;
+    let root = scratch("matrix-sync-retry")?;
+    let config = format!(
+        "id = \"matrix\"\nkind = \"matrix\"\nhomeserver = {:?}\nsync = \"incremental\"\n",
+        api.url("")
+    );
+    let credential = ("CTX_CREDENTIAL_MATRIX", "matrix-test-token");
+    let run = |window_end| fetch_at(root.as_ref(), &config, credential, &api, window_end);
+    let first = run("2026-10-27T00:00:00Z")?;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    api.json(path, 503, "incremental unavailable")?;
+    api.then_json(path, 503, "full unavailable")?;
+    api.then_json(path, 200, r#"{"next_batch":"next"}"#)?;
+    let second = run("2026-10-27T00:15:00Z")?;
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(second.status.success(), "{stderr}");
+    let has_since: Vec<_> = api
+        .requests()?
+        .into_iter()
+        .filter(|request| request.path == path)
+        .map(|request| request.target.contains("since=held"))
+        .collect();
+    assert_eq!(has_since, [false, true, false, false], "{stderr}");
     Ok(())
 }
 
