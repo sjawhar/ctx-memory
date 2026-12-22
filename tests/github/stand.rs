@@ -36,6 +36,7 @@ pub(super) enum CommentPageFault {
     MalformedLink,
     ShortIntermediate,
     EmptyContinuation,
+    Unavailable,
 }
 
 #[derive(Default)]
@@ -198,6 +199,7 @@ impl Stand {
     ) -> Result<Response> {
         let mut response = repo_comments(&repo.comments, url, query, "issue_url", "issues");
         match self.comment_fault {
+            Some(CommentPageFault::Unavailable) => return Ok(Response::json(503, "{}")),
             Some(CommentPageFault::MalformedLink) => {
                 response = response.header("link", r#"<not-an-offset>; rel="next""#);
             }

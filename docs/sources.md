@@ -389,6 +389,8 @@ Alert on `comment-scan-limit` if the deployment uses repository comment reads. F
 
 Before enabling repository mode, run both modes on independent data copies with the same input cursors and window ends. Use only the GitHub source and the same release for both arms. Set `tree` and `data` to that arm's copies, `scratch` to a fresh private directory, and `end` to the common window end. Use read-only GitHub credentials.
 
+Only `ctx fetch` can write a capture. `ctx source run` refuses `CTX_GITHUB_COMMENT_CAPTURE` for a GitHub source. Set the variable to a new file path in an existing directory that supports hard links. The fetch checks the path and directory before it reads GitHub.
+
 ```sh
 env -u CTX_LEASE_BUCKET -u CTX_MEMORY_REMOTE -u CTX_SERVER \
   CTX_DATA_DIR="$data" CTX_STATE_DIR="$scratch/state" \
@@ -397,7 +399,9 @@ env -u CTX_LEASE_BUCKET -u CTX_MEMORY_REMOTE -u CTX_SERVER \
   2>"$scratch/fetch.stderr"
 ```
 
-The fetch writes the capture file (it refuses to overwrite an existing file). The item arm records its issue feed; the repository arm also records its targeted parent replies and the comments it uses. The capture can contain private GitHub content. Do not put it in a repository, shared log, or production data directory. Put both files beside each published manifest on the copies. Run `scripts/github-comment-parity --repository github:example-org/tasks --window ITEM_WINDOW,REPOSITORY_WINDOW`. The script checks published eligible records and the request counts of unlisted repositories. It reports the named repositories' paid REST totals. It refuses windows with missing telemetry or an unfinished stream. To claim equality, replay the same source responses; separate live reads can legitimately see different edits.
+If the process crashes, it can leave private (`0600`) temporary files such as `.comment-feed.json.*.tmp` or `.comment-feed.json.*.lnk`. After confirming the fetch stopped, delete those temporary files by hand.
+
+The fetch publishes the capture only after it has published the window and saved the cursor updates, with no source errors. A failed fetch does not create or replace a capture. The fetch refuses to overwrite an existing file. The item arm records its issue feed; the repository arm also records its targeted parent replies and the comments it uses. The capture can contain private GitHub content. Do not put it in a repository, shared log, or production data directory. Put both files beside each published manifest on the copies. Run `scripts/github-comment-parity --repository github:example-org/tasks --window ITEM_WINDOW,REPOSITORY_WINDOW`. The script checks published eligible records and the request counts of unlisted repositories. It reports the named repositories' paid REST totals. It refuses windows with missing telemetry or an unfinished stream. To claim equality, replay the same source responses; separate live reads can legitimately see different edits.
 
 For an edit whose parent did not move, supply an item-mode witness as the third window and name the comment with `--unlisted-parent-edit WINDOW_END=POINTER`. Replay the same responses with only the captured parent added to the item feed inside that window. Enable capture for the witness as well. The comparator checks the three captures, including parents that were listed but not published, and requires the comment's update time to be later than its creation time. It rejects any other new record or any missing or changed baseline record.
 

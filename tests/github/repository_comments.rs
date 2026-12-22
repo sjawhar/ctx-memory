@@ -7,7 +7,7 @@ use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use super::fixtures::{ctx_fetch_in, scratch, Scratch};
-use super::stand::{CommentPageFault, Stand, StandRepo};
+use super::stand::{CommentPageFault, Served, Stand, StandRepo};
 
 const END: &str = "2026-10-27T00:00:00Z";
 const UPDATED: &str = "2026-10-26T12:00:00Z";
@@ -395,5 +395,170 @@ fn replay_after_publication_and_before_cursor_save_does_not_duplicate_a_comment(
     );
     let replay = root.join("data/windows/20261027T000000Z-0001");
     assert!(!std::fs::read_to_string(replay.join("records.jsonl"))?.contains("#58/comment/1"));
+    Ok(())
+}
+
+fn capture_stand(comment_fault: Option<CommentPageFault>) -> Result<Served> {
+    Stand {
+        repos: vec![StandRepo {
+            id: 17,
+            owner: "example-org".to_owned(),
+            name: "tasks".to_owned(),
+            issues: vec![pull(58, UPDATED, "automation[bot]")],
+            comments: [(58, vec![comment(1, "human", "Captured comment")])].into(),
+            ..StandRepo::default()
+        }],
+        facts: [(("example-org/tasks".to_owned(), 58), item_facts(58))].into(),
+        comment_fault,
+        ..Stand::default()
+    }
+    .serve()
+}
+
+#[test]
+fn invalid_capture_requests_are_refused_before_reading_github() -> Result<()> {
+    if !super::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let stand = capture_stand(None)?;
+    let root = scratch("capture-preflight")?;
+    let capture = root.join("comment-feed.json");
+    let path = capture.to_str().context("capture path is UTF-8")?;
+    let settings = format!("{SETTINGS}repository_comment_reads = [\"example-org/tasks\"]\n");
+    let missing = root.join("missing").join("comment-feed.json");
+    let invalid = ctx_fetch_in(
+        stand.address,
+        &root,
+        &settings,
+        END,
+        &[],
+        &[(
+            "CTX_GITHUB_COMMENT_CAPTURE",
+            missing.to_str().context("capture path is UTF-8")?,
+        )],
+    )?;
+    let stderr = String::from_utf8(invalid.stderr)?;
+    assert!(!invalid.status.success(), "{stderr}");
+    assert!(
+        !root.join("data/cursors.json").try_exists()?,
+        "an invalid capture path moved the cursors"
+    );
+    assert!(
+        stderr.contains("checking the GitHub comment capture directory"),
+        "{stderr}"
+    );
+
+    let direct = Command::new(env!("CARGO_BIN_EXE_ctx"))
+        .arg("--memory")
+        .arg(root.join("tree"))
+        .args(["source", "run", "github"])
+        .env("CTX_GITHUB_COMMENT_CAPTURE", path)
+        .env("CTX_GITHUB_API", format!("http://{}", stand.address))
+        .env_remove("CTX_SERVER")
+        .output()?;
+    let stderr = String::from_utf8(direct.stderr)?;
+    assert!(
+        !direct.status.success()
+            && stderr.contains("CTX_GITHUB_COMMENT_CAPTURE is only supported by ctx fetch"),
+        "{stderr}"
+    );
+    assert!(!capture.try_exists()?);
+    let fixture = stand
+        .stand
+        .lock()
+        .map_err(|_| anyhow::anyhow!("fixture lock poisoned"))?;
+    assert!(
+        fixture.arrivals.is_empty(),
+        "a refused capture request spent GitHub requests"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_capture_appears_only_after_a_successful_fetch_and_never_overwrites() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !super::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let stand = capture_stand(Some(CommentPageFault::Unavailable))?;
+    let root = scratch("capture-on-success")?;
+    let capture = root.join("comment-feed.json");
+    let path = capture.to_str().context("capture path is UTF-8")?;
+    let settings = format!("{SETTINGS}repository_comment_reads = [\"example-org/tasks\"]\n");
+
+    let fetch = || {
+        ctx_fetch_in(
+            stand.address,
+            &root,
+            &settings,
+            END,
+            &[],
+            &[("CTX_GITHUB_COMMENT_CAPTURE", path)],
+        )
+    };
+    let failed = fetch()?;
+    let stderr = String::from_utf8(failed.stderr)?;
+    assert!(
+        !failed.status.success() && stderr.contains("503"),
+        "{stderr}"
+    );
+    assert!(
+        !capture.try_exists()?,
+        "the failed fetch left a capture file"
+    );
+
+    stand
+        .stand
+        .lock()
+        .map_err(|_| anyhow::anyhow!("fixture lock poisoned"))?
+        .comment_fault = None;
+    let succeeded = fetch()?;
+    ensure!(
+        succeeded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&succeeded.stderr)
+    );
+    let contents = std::fs::read(&capture)?;
+    let evidence: Value = serde_json::from_slice(&contents)?;
+    assert!(evidence
+        .pointer("/comments/github:example-org~1tasks#58~1comment~11")
+        .is_some());
+    assert_eq!(
+        std::fs::metadata(&capture)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    let refused = fetch()?;
+    let stderr = String::from_utf8(refused.stderr)?;
+    assert!(
+        !refused.status.success() && stderr.contains("GitHub comment capture already exists"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(&capture)?, contents);
+
+    // Another writer can create the destination after the preflight check.
+    std::fs::remove_file(&capture)?;
+    let destination = capture.clone();
+    stand
+        .stand
+        .lock()
+        .map_err(|_| anyhow::anyhow!("fixture lock poisoned"))?
+        .changes
+        .push((
+            "/installation/repositories".to_owned(),
+            Box::new(move |_| {
+                drop(std::fs::write(destination, b"other writer"));
+            }),
+        ));
+    let raced = fetch()?;
+    let stderr = String::from_utf8(raced.stderr)?;
+    assert!(
+        !raced.status.success()
+            && stderr.contains("publishing new private file")
+            && stderr.contains("File exists"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(capture)?, b"other writer");
     Ok(())
 }
