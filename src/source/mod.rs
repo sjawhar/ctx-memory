@@ -206,9 +206,19 @@ pub trait Source {
 #[derive(Default)]
 pub(crate) struct FetchRun {
     github: github::RunLimit,
+    github_capture: Option<std::sync::Arc<github::capture::Capture>>,
 }
 
 impl FetchRun {
+    pub(crate) fn with_github_capture(
+        github_capture: Option<std::sync::Arc<github::capture::Capture>>,
+    ) -> Self {
+        Self {
+            github_capture,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn owns(kind: &str) -> bool {
         kind == "github"
     }
@@ -230,7 +240,12 @@ impl FetchRun {
         request: &Request,
         sink: &mut dyn FnMut(Message) -> Result<()>,
     ) -> Result<()> {
-        github::run_with_limit(request, sink, &mut self.github)
+        github::run_with_limit(
+            request,
+            sink,
+            &mut self.github,
+            self.github_capture.as_deref(),
+        )
     }
 }
 

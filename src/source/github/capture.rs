@@ -2,9 +2,10 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
+use std::path::PathBuf;
+use std::sync::Mutex;
 
-use anyhow::{Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -28,36 +29,65 @@ struct Evidence {
     comments: BTreeMap<String, Value>,
 }
 
+pub(crate) struct Capture {
+    path: PathBuf,
+    evidence: Mutex<Option<Evidence>>,
+}
+
+impl Capture {
+    pub(crate) fn from_env() -> Result<Option<Self>> {
+        let Some(path) = std::env::var_os(FILE_ENV).map(PathBuf::from) else {
+            return Ok(None);
+        };
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => bail!("GitHub comment capture already exists: {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("checking the GitHub comment capture path"),
+        }
+        Ok(Some(Self {
+            path,
+            evidence: Mutex::new(None),
+        }))
+    }
+
+    pub(crate) fn publish(&self) -> Result<()> {
+        let Some(evidence) = self
+            .evidence
+            .lock()
+            .map_err(|_| anyhow!("GitHub capture lock poisoned"))?
+            .take()
+        else {
+            return Ok(());
+        };
+        crate::atomic::create_private(&self.path, |file| {
+            serde_json::to_writer(file, &evidence).context("writing GitHub comment capture")
+        })
+    }
+}
+
 pub(super) fn run<C: GithubApi>(
     api: &C,
     scheme: &str,
+    output: Option<&Capture>,
     fetch: impl FnOnce(&Recording<'_, C>) -> Result<()>,
 ) -> Result<()> {
-    let file = std::env::var_os(FILE_ENV).map(open_file).transpose()?;
     let capture = Recording {
         api,
         scheme,
-        evidence: file.as_ref().map(|_| RefCell::new(Evidence::default())),
+        evidence: output.map(|_| RefCell::new(Evidence::default())),
     };
     fetch(&capture)?;
-    if let Some((file, evidence)) = file.zip(capture.evidence) {
-        serde_json::to_writer(file, &evidence.into_inner())
-            .context("writing GitHub comment capture")?;
+    if let Some((output, evidence)) = output.zip(capture.evidence) {
+        let mut saved = output
+            .evidence
+            .lock()
+            .map_err(|_| anyhow!("GitHub capture lock poisoned"))?;
+        if saved.is_some() {
+            bail!("GitHub comment capture needs a single GitHub source");
+        }
+        *saved = Some(evidence.into_inner());
     }
     Ok(())
-}
-
-fn open_file(path: std::ffi::OsString) -> Result<std::fs::File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options
-        .open(path)
-        .context("creating a new private GitHub comment capture")
 }
 
 pub(super) struct Recording<'a, C> {

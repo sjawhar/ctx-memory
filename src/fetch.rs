@@ -75,7 +75,8 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let state = context.state()?;
     let data = context.data()?;
     validate_selection(&context.config.sources, &options.only)?;
-    let mut source_run = source::FetchRun::default();
+    let capture = source::github::capture::Capture::from_env()?.map(std::sync::Arc::new);
+    let mut source_run = source::FetchRun::with_github_capture(capture.clone());
     let exclusion = Exclusion::configured(&context.config)?;
     seed::requested(context, data, options, &mut source_run, &exclusion)?;
     let eligibility = Eligibility::configured(&context.config)?;
@@ -165,6 +166,9 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let keeping = Instant::now();
     keep_index(index, data, lease.as_ref());
     parts.keep = keeping.elapsed().as_secs_f64();
+    if let Some(capture) = capture.filter(|_| collected.errored.is_empty()) {
+        capture.publish()?;
+    }
     let published_in = publishing.elapsed();
     release_the_lease(lease);
     parts.report(indexed, sourced, published_in, started);

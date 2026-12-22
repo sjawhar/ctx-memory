@@ -397,3 +397,94 @@ fn replay_after_publication_and_before_cursor_save_does_not_duplicate_a_comment(
     assert!(!std::fs::read_to_string(replay.join("records.jsonl"))?.contains("#58/comment/1"));
     Ok(())
 }
+
+#[test]
+fn a_capture_appears_only_after_a_successful_fetch_and_never_overwrites() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !super::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let stand = Stand {
+        repos: vec![StandRepo {
+            id: 17,
+            owner: "example-org".to_owned(),
+            name: "tasks".to_owned(),
+            issues: vec![pull(58, UPDATED, "automation[bot]")],
+            comments: [(58, vec![comment(1, "human", "Captured comment")])].into(),
+            ..StandRepo::default()
+        }],
+        facts: [(("example-org/tasks".to_owned(), 58), item_facts(58))].into(),
+        comment_fault: Some(CommentPageFault::Unavailable),
+        ..Stand::default()
+    }
+    .serve()?;
+    let root = scratch("capture-on-success")?;
+    let capture = root.join("comment-feed.json");
+    let path = capture.to_str().context("capture path is UTF-8")?;
+    let settings = format!("{SETTINGS}repository_comment_reads = [\"example-org/tasks\"]\n");
+    let fetch = || {
+        ctx_fetch_in(
+            stand.address,
+            &root,
+            &settings,
+            END,
+            &[],
+            &[("CTX_GITHUB_COMMENT_CAPTURE", path)],
+        )
+    };
+    let failed = fetch()?;
+    let stderr = String::from_utf8(failed.stderr)?;
+    assert!(
+        !failed.status.success() && stderr.contains("503"),
+        "{stderr}"
+    );
+    assert!(
+        !capture.try_exists()?,
+        "the failed fetch left a capture file"
+    );
+
+    stand
+        .stand
+        .lock()
+        .map_err(|_| anyhow::anyhow!("fixture lock poisoned"))?
+        .comment_fault = None;
+    let succeeded = fetch()?;
+    ensure!(
+        succeeded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&succeeded.stderr)
+    );
+    let contents = std::fs::read(&capture)?;
+    let evidence: Value = serde_json::from_slice(&contents)?;
+    assert!(evidence
+        .pointer("/comments/github:example-org~1tasks#58~1comment~11")
+        .is_some());
+    assert_eq!(
+        std::fs::metadata(&capture)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    let refused = fetch()?;
+    assert!(!refused.status.success());
+    assert_eq!(std::fs::read(&capture)?, contents);
+
+    // Another writer can create the destination after the preflight check.
+    std::fs::remove_file(&capture)?;
+    let destination = capture.clone();
+    stand
+        .stand
+        .lock()
+        .map_err(|_| anyhow::anyhow!("fixture lock poisoned"))?
+        .changes
+        .push((
+            "/installation/repositories".to_owned(),
+            Box::new(move |_| {
+                drop(std::fs::write(destination, b"other writer"));
+            }),
+        ));
+    let raced = fetch()?;
+    assert!(!raced.status.success());
+    assert_eq!(std::fs::read(capture)?, b"other writer");
+    Ok(())
+}

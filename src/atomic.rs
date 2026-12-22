@@ -76,6 +76,29 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     replace(path, bytes, 0o600)
 }
 
+/// Writes a private file without replacing an existing destination. The complete file becomes
+/// visible in one operation, even if another writer created the destination in the meantime.
+pub(crate) fn create_private(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<()> {
+    let (temporary, mut file) = open_temporary(path, 0o600)?;
+    let staged = write(&mut file).and_then(|()| file.sync_all().context("syncing private capture"));
+    drop(file);
+    let published = staged.and_then(|()| {
+        fs::hard_link(&temporary, path)
+            .with_context(|| format!("publishing new private file {}", path.display()))
+    });
+    published.map_err(|error| cleanup_temporary(&temporary, error))?;
+    if let Err(error) = fs::remove_file(&temporary) {
+        eprintln!(
+            "warning: removing temporary {} after publication: {error}",
+            temporary.display()
+        );
+    }
+    Ok(())
+}
+
 fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let parent = path
         .parent()
