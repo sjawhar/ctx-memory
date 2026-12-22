@@ -9,6 +9,7 @@ mod prepass;
 mod public;
 mod pulls;
 mod records;
+mod repository_comments;
 mod request_log;
 mod requests;
 mod since;

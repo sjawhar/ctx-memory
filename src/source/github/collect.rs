@@ -18,6 +18,7 @@ use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::Warning;
 
+use super::comments::{self, Comments, Kind as CommentKind};
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
 use super::events::{RequestLine, RestCounts, Unread, UnreadReason};
 use super::facts::{follow_items, merge_facts, Facts, FactsBudget, Followed};
@@ -112,26 +113,34 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     let ruled = !matches!(facts, Facts::Off);
     let held = matches!(facts, Facts::Held).then_some(&given);
 
-    // Phase one: the issues feed carries both issues and pull requests, the oldest change first.
-    // It stops early when the budget is no more than its open issues' own follow-ups will cost,
-    // so a feed longer than the budget still leaves the run issues it can finish. GitHub pages
-    // it by key (see `issues_url`), so following its next link skips nothing that changes
-    // meanwhile; an issue that does is listed again, and the reserve and the issues the run
-    // finishes both take it once, at its newest copy (`open_issues`).
-    // A watched request needs a REST rules read even when the issue feed is still busy.
-    // Keep one slot when the repository cap, not the whole-run budget, limits this feed.
+    // Watched requests may need a REST rules read even while the feed is busy.
     let watching = facts
         .run()
         .is_some_and(|facts| facts.watch.items(&stream).next().is_some());
-    let watch_reserve = u32::from(watching && reader.repository_limited());
-    let reserve = |items: &[Value]| feed_reserve(items, position).max(watch_reserve);
-    let (listed, feed_stop) = if exclusion.covers(&format!("{scheme}:{repository}#")) {
-        (Vec::new(), None)
-    } else {
-        let feed = issues_url(&base, repo, &rfc3339(position.resume));
-        reader.drain(feed, &reserve, Paging::Forward)?
-    };
+    let (listed, feed_stop) = read_feed(repo, scheme, exclusion, position, watching, reader)?;
     let (issues, relisted) = finishable(listed, position, feed_stop.is_some());
+    let (bulk, extra) = match prepare_comments(
+        reader, repo, request, exclusion, position, &issues, feed_stop,
+    )
+    .unwrap_or_else(|error| {
+        collected
+            .warnings
+            .push(Warning::new(format!("{stream}: {error:#}")));
+        Err(Stop::CommentCoverage)
+    }) {
+        Ok(prepared) => prepared,
+        Err(stop) => {
+            return Ok(stopped(
+                collected,
+                &given,
+                None,
+                position.reading.clone(),
+                stop,
+                &stream,
+            )
+            .finish(held, ruled, &stream));
+        }
+    };
     for item in &issues {
         push_built(&mut collected, issue_built(item, repo, scheme, window_end));
     }
@@ -141,46 +150,30 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             || reader
                 .repository_budget
                 .is_some_and(|left| follow_up_cost(&issues) >= left));
-    let mut read_facts =
-        |reader: &mut Reader<'_, C>| read_listed_facts(repo, request, &issues, facts, reader);
+    let mut read_facts = |reader: &mut Reader<'_, C>| {
+        read_listed_facts(repo, request, &issues, &extra, facts, reader)
+    };
     let early = facts_first.then(|| read_facts(reader)).flatten();
 
-    // Phase two: each issue's comments, reviews and review comments, one issue after another
-    // in the order `finishable` gives, so a run that stops has finished a prefix of it. They
-    // are read from where the stream is stored through: an issue the last run did not finish
-    // can have comments anywhere after it.
-    let mut finished = 0_usize;
-    let mut stop = feed_stop;
-    if matches!(feed_stop, None | Some(Stop::Truncated { .. })) {
-        for item in &issues {
-            let halt = follow_issue(
-                item,
-                repo,
-                scheme,
-                position.stored,
-                window_end,
-                reader,
-                &mut collected,
-            )?;
-            if halt.is_some() {
-                stop = halt;
-                break;
-            }
-            finished += 1;
-        }
-    }
+    let batch = FollowBatch {
+        repo,
+        request,
+        position,
+        issues: &issues,
+        extra: &extra,
+    };
+    let (mut stop, mut finished) = batch.read(bulk, feed_stop, reader, &mut collected)?;
     collected.warnings.extend(
         relisted_warning(issues.get(..finished).unwrap_or_default(), &relisted).map(Warning::new),
     );
     // Under the eligibility rule, the facts of each issue listed, and of each the watch list
     // holds, become review-request and assigned records.
     if let Some(followed) = early.or_else(|| read_facts(reader)) {
-        merge_facts(&mut collected.records, repo, scheme, &followed.facts);
-        collected.records.extend(followed.records);
-        collected.warnings.extend(followed.warnings);
-        collected.unread.extend(followed.unread);
-        collected.requests.extend(followed.requests);
-        collected.facts_left = followed.held;
+        collected.add_facts(repo, scheme, followed);
+        if !extra.is_empty() && collected.facts_left {
+            stop.get_or_insert(Stop::CommentCoverage);
+            finished = 0;
+        }
     }
     if let Some(stop) = stop {
         // The feed resumes after the last issue the run finished. An issue changed after the
@@ -219,26 +212,272 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     Ok(collected.finish(held, ruled, &stream))
 }
 
+type PreparedComments = (Option<Comments>, Vec<Value>);
+
+impl Collected {
+    fn add_facts(&mut self, repo: &Repo, scheme: &str, followed: Followed) {
+        merge_facts(&mut self.records, repo, scheme, &followed.facts);
+        self.records.extend(followed.records);
+        self.warnings.extend(followed.warnings);
+        self.unread.extend(followed.unread);
+        self.requests.extend(followed.requests);
+        self.facts_left = followed.held;
+    }
+}
+
+fn prepare_comments<C: GithubApi + ?Sized>(
+    reader: &mut Reader<'_, C>,
+    repo: &Repo,
+    request: &FetchRequest,
+    exclusion: &Exclusion,
+    position: &Position,
+    issues: &[Value],
+    feed_stop: Option<Stop>,
+) -> Result<Result<PreparedComments, Stop>> {
+    let scheme = &request.source.scheme;
+    if !reader.repository_comments
+        || exclusion.covers(&format!("{scheme}:{}/{}#", repo.owner, repo.name))
+        || !matches!(feed_stop, None | Some(Stop::Truncated { .. }))
+    {
+        return Ok(Ok((None, Vec::new())));
+    }
+    match comments::read(
+        reader,
+        repo,
+        position.stored,
+        request.window_end,
+        scheme,
+        exclusion,
+    )? {
+        comments::Read::Complete(read) => {
+            Ok(read_parents(repo, issues, &read, reader)?.map(|extra| (Some(read), extra)))
+        }
+        comments::Read::Fallback { second, count } => {
+            reader.comment_fallback = Some((second, count));
+            Ok(Ok((None, Vec::new())))
+        }
+        comments::Read::Stopped(stop) => Ok(Err(stop)),
+    }
+}
+
+fn read_parents<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    issues: &[Value],
+    comments: &Comments,
+    reader: &mut Reader<'_, C>,
+) -> Result<Result<Vec<Value>, Stop>> {
+    let listed: BTreeSet<_> = issues
+        .iter()
+        .filter_map(|item| item.get("number").and_then(Value::as_u64))
+        .collect();
+    let base = api_base();
+    let mut extra = Vec::new();
+    for number in comments
+        .items
+        .keys()
+        .filter(|number| !listed.contains(number))
+    {
+        let url = format!("{base}/repos/{}/{}/issues/{number}", repo.owner, repo.name);
+        let page = match reader.page(&url, 0, true)? {
+            Ok(page) => page,
+            Err(stop) => return Ok(Err(stop)),
+        };
+        let mut items = page.items.into_iter();
+        let Some(parent) = items.next() else {
+            return Ok(Err(Stop::CommentCoverage));
+        };
+        if page.kind != PageKind::Items
+            || items.next().is_some()
+            || page.next.is_some()
+            || feed_key(&parent).is_none_or(|(_, found)| found != *number)
+        {
+            return Ok(Err(Stop::CommentCoverage));
+        }
+        extra.push(parent);
+    }
+    Ok(Ok(extra))
+}
+
+fn follow_batched_issue<C: GithubApi + ?Sized>(
+    item: &Value,
+    repo: &Repo,
+    scheme: &str,
+    end: DateTime<Utc>,
+    reader: &mut Reader<'_, C>,
+    collected: &mut Collected,
+    comments: &mut Comments,
+) -> Result<Option<Stop>> {
+    let Some(number) = item.get("number").and_then(Value::as_u64) else {
+        return Ok(None);
+    };
+    if let Some(rows) = comments.items.remove(&number) {
+        publish_batched_comments(number, &rows, repo, scheme, end, collected);
+    }
+    if item.get("pull_request").is_some() {
+        let (reviews, stop) = reader.drain(
+            pull_reviews_url(&api_base(), repo, number),
+            &no_reserve,
+            Paging::Forward,
+        )?;
+        for review in &reviews {
+            push_built(collected, review_built(review, repo, scheme, number, end));
+        }
+        return Ok(stop);
+    }
+    Ok(None)
+}
+
+fn publish_batched_comments(
+    number: u64,
+    rows: &[(CommentKind, Value)],
+    repo: &Repo,
+    scheme: &str,
+    end: DateTime<Utc>,
+    collected: &mut Collected,
+) {
+    for (kind, row) in rows {
+        let built = match kind {
+            CommentKind::Issue => comment_built(row, repo, scheme, number, end),
+            CommentKind::Inline => review_comment_built(row, repo, scheme, number, end),
+        };
+        push_built(collected, built);
+    }
+}
+
+fn read_feed<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    scheme: &str,
+    exclusion: &Exclusion,
+    position: &Position,
+    watching: bool,
+    reader: &mut Reader<'_, C>,
+) -> Result<(Vec<Value>, Option<Stop>)> {
+    if exclusion.covers(&format!("{scheme}:{}/{}#", repo.owner, repo.name)) {
+        return Ok((Vec::new(), None));
+    }
+    let watch_reserve = u32::from(watching && reader.repository_limited());
+    let repository_comments = reader.repository_comments;
+    // The keyset feed can stop early to leave room for follow-ups without skipping an item
+    // that edits itself while the pages are read. See `finishable` for the last second.
+    let reserve =
+        |items: &[Value]| feed_reserve(items, position, repository_comments).max(watch_reserve);
+    let feed = issues_url(&api_base(), repo, &rfc3339(position.resume));
+    reader.drain(feed, &reserve, Paging::Forward)
+}
+
+struct FollowBatch<'a> {
+    repo: &'a Repo,
+    request: &'a FetchRequest,
+    position: &'a Position,
+    issues: &'a [Value],
+    extra: &'a [Value],
+}
+
+impl FollowBatch<'_> {
+    fn read<C: GithubApi + ?Sized>(
+        self,
+        mut bulk: Option<Comments>,
+        mut stop: Option<Stop>,
+        reader: &mut Reader<'_, C>,
+        collected: &mut Collected,
+    ) -> Result<(Option<Stop>, usize)> {
+        let scheme = &self.request.source.scheme;
+        let end = self.request.window_end;
+        let mut finished = 0;
+        // Finish a prefix of the main issue feed in its original order.
+        if matches!(stop, None | Some(Stop::Truncated { .. })) {
+            for item in self.issues {
+                let halt = if let Some(read) = &mut bulk {
+                    follow_batched_issue(item, self.repo, scheme, end, reader, collected, read)?
+                } else {
+                    follow_issue(
+                        item,
+                        self.repo,
+                        scheme,
+                        self.position.stored,
+                        end,
+                        reader,
+                        collected,
+                    )?
+                };
+                if halt.is_some() {
+                    stop = halt;
+                    break;
+                }
+                finished += 1;
+            }
+        }
+        if let Some(read) = bulk.filter(|_| stop.is_none()) {
+            for parent in self.extra {
+                if let Some(number) = parent.get("number").and_then(Value::as_u64) {
+                    if let Some(rows) = read.items.get(&number) {
+                        publish_batched_comments(number, rows, self.repo, scheme, end, collected);
+                    }
+                }
+            }
+        }
+        if reader.comment_fallback.is_some() || (!self.extra.is_empty() && stop.is_some()) {
+            stop.get_or_insert(Stop::CommentCoverage);
+            finished = 0;
+        }
+        Ok((stop, finished))
+    }
+}
+
 fn read_listed_facts<C: GithubApi + ?Sized>(
     repo: &Repo,
     request: &FetchRequest,
     issues: &[Value],
+    extra: &[Value],
     facts: &mut Facts<'_>,
     reader: &mut Reader<'_, C>,
 ) -> Option<Followed> {
     let facts = facts.run()?;
     let numbers: Vec<_> = issues
         .iter()
+        .chain(extra)
         .filter_map(|item| item.get("number").and_then(Value::as_u64))
         .collect();
-    Some(follow_items(
+    let stream = stream_id(repo);
+    let watched: BTreeSet<_> = if extra.is_empty() {
+        BTreeSet::new()
+    } else {
+        facts.watch.items(&stream).collect()
+    };
+    let mut followed = follow_items(
         repo,
         &request.source.scheme,
         &numbers,
         facts,
         request.window_end,
         reader,
-    ))
+    );
+    // Looking up an unlisted comment's parent does not add a new assignment or review-request
+    // record by itself. Such a record still comes from the issue feed or the existing watch.
+    let metadata_only: BTreeSet<_> = extra
+        .iter()
+        .filter_map(|item| item.get("number").and_then(Value::as_u64))
+        .filter(|number| !watched.contains(number))
+        .collect();
+    if !metadata_only.is_empty() {
+        let normal_item = |pointer: &str| {
+            pointer
+                .split_once('#')
+                .and_then(|(_, tail)| tail.split('/').next()?.parse::<u64>().ok())
+                .is_none_or(|number| !metadata_only.contains(&number))
+        };
+        followed
+            .records
+            .retain(|record| normal_item(&record.pointer));
+        followed
+            .requests
+            .retain(|request| normal_item(&request.item));
+        for number in metadata_only {
+            facts.watch.forget(&stream, number);
+            followed.held |= !followed.facts.contains_key(&number);
+        }
+    }
+    Some(followed)
 }
 
 /// What a run needs to hold a stream it stopped reading ([`held_after_limit`]): its request, the
@@ -345,12 +584,19 @@ fn feed_key(item: &Value) -> Option<FeedKey> {
 /// could finish none of it (see `finishable`), so the feed lists on until a later second or
 /// the end of the listing appears. An issue the feed listed twice is one issue, in the second
 /// of its newest copy, as the run finishes it.
-fn feed_reserve(items: &[Value], position: &Position) -> u32 {
+fn feed_reserve(items: &[Value], position: &Position, repository_comments: bool) -> u32 {
     let (open, _) = open_issues(items, position);
     let first = open.iter().map(|((time, _), _)| *time).min();
     let last = open.iter().map(|((time, _), _)| *time).max();
     if first == last {
         return 0;
+    }
+    if repository_comments {
+        let reviews = open
+            .iter()
+            .filter(|(_, item)| item.get("pull_request").is_some())
+            .count();
+        return 2_u32.saturating_add(u32::try_from(reviews).unwrap_or(u32::MAX));
     }
     follow_up_cost(open.into_iter().map(|(_, item)| item))
 }
@@ -1053,6 +1299,8 @@ pub(super) struct Reader<'r, C: ?Sized> {
     repository_budget: Option<u32>,
     pub(super) rest_counts: RestCounts,
     pub(super) graphql_items: u32,
+    pub(super) repository_comments: bool,
+    pub(super) comment_fallback: Option<(DateTime<Utc>, usize)>,
 }
 
 impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
@@ -1064,6 +1312,8 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             repository_budget: None,
             rest_counts: RestCounts::default(),
             graphql_items: 0,
+            repository_comments: false,
+            comment_fallback: None,
         }
     }
 
@@ -1740,6 +1990,7 @@ pub(super) enum Stop {
     },
     RateLimit,
     Throttled,
+    CommentCoverage,
 }
 
 /// What a request waits on when a stream's stop leaves its facts unread.
@@ -1749,6 +2000,7 @@ impl From<Stop> for Wait {
             Stop::Budget | Stop::RepositoryBudget | Stop::Truncated { .. } => Self::RestBudget,
             Stop::RateLimit => Self::RestRateLimit,
             Stop::Throttled => Self::RestThrottled,
+            Stop::CommentCoverage => Self::IncompleteFacts,
         }
     }
 }
@@ -1760,6 +2012,7 @@ impl Stop {
             Self::RepositoryBudget | Self::Truncated { repository: true } => "repository-budget",
             Self::RateLimit => "rest-rate-limit",
             Self::Throttled => "rest-throttled",
+            Self::CommentCoverage => "comment-coverage",
         }
     }
 
@@ -1777,6 +2030,9 @@ impl Stop {
             }
             Self::RateLimit => "GitHub's remaining rate limit is low",
             Self::Throttled => "GitHub refused the request to protect its rate limit",
+            Self::CommentCoverage => {
+                "repository-comment-coverage-incomplete: GitHub did not establish comment coverage"
+            }
         };
         resume.map_or_else(
             || format!("{stream}: {why}; its cursor is held for the next fetch"),

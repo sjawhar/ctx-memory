@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Compare GitHub fetch windows from independent, read-only-source trials.
+
+Run both modes from independent copies of the same pre-window data and tree,
+using the same --window-end, source configuration (except comment mode), and
+read-only credentials. Run the item-mode witness with the same input plus the
+missing parent's authoritative item added to its issue-feed response. Never use
+production data directories as the fetch output. This verifier reads only the
+published results; it never opens a network connection or writes either copy.
+"""
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+
+COMMENT = re.compile(r"[^:]+:[^/#]+/[^/#]+#[0-9]+/(?:comment|review-comment)/[0-9]+\Z")
+
+
+def load_window(directory, source):
+    manifest = json.loads((directory / "manifest.json").read_text())
+    section = manifest["sources"][source]
+    if section["status"] != "ok" or not section["streams"]:
+        raise ValueError(f"{manifest['window_end']}: UNKNOWN: GitHub failed or enumerated no streams")
+    cursors = {}
+    for stream, status in section["streams"].items():
+        if status["status"] != "ok" or not status["cursor_next"]:
+            raise ValueError(f"{manifest['window_end']}: UNKNOWN: incomplete GitHub stream")
+        cursors[stream] = (status["cursor_used"], status["cursor_next"])
+    records = {}
+    parents = set()
+    for line in (directory / "records.jsonl").read_text().splitlines():
+        entry = json.loads(line)
+        if entry["source"] != source:
+            continue
+        record = entry["record"]
+        pointer = record["pointer"]
+        if re.fullmatch(r"[^:]+:[^/#]+/[^/#]+#[0-9]+", pointer):
+            parents.add(pointer)
+        if not record.get("context", False):
+            # Retain all distinct stored versions, not just the last row of a pointer.
+            records.setdefault(pointer, set()).add(
+                json.dumps(record, sort_keys=True, separators=(",", ":"))
+            )
+    return manifest["window_end"], records, parents, cursors
+
+
+def parse_pair(text):
+    paths = text.split(",")
+    if len(paths) not in (2, 3):
+        raise argparse.ArgumentTypeError("use ITEM_WINDOW,REPOSITORY_WINDOW[,ITEM_WITNESS_WINDOW]")
+    return tuple(map(Path, paths))
+
+
+def repair_key(text):
+    stamp, sep, pointer = text.partition("=")
+    if not sep or not stamp or not COMMENT.fullmatch(pointer):
+        raise argparse.ArgumentTypeError("use WINDOW_END=GITHUB_COMMENT_POINTER")
+    return stamp, pointer
+
+
+def compare(pairs, named_repairs, source):
+    seen = set()
+    seen_repairs = set()
+    common = 0
+    for paths in pairs:
+        end, old, old_parents, cursors = load_window(paths[0], source)
+        right_end, new, _, new_cursors = load_window(paths[1], source)
+        if end != right_end or end in seen or paths[0].samefile(paths[1]):
+            raise ValueError("window ends must match on distinct copies, and each end must occur once")
+        if cursors != new_cursors:
+            raise ValueError(f"{end}: the arms used different input cursors or proposed different end cursors")
+        seen.add(end)
+        witness = witness_parents = None
+        if len(paths) == 3:
+            witness_end, witness, witness_parents, witness_cursors = load_window(paths[2], source)
+            if witness_end != end or cursors != witness_cursors or any(p.samefile(paths[2]) for p in paths[:2]):
+                raise ValueError("targeted legacy witness needs its own copy and the same window end")
+        old_only = old.keys() - new.keys()
+        different = {pointer for pointer in old.keys() & new.keys() if old[pointer] != new[pointer]}
+        if old_only or different:
+            raise ValueError(f"{end}: {len(old_only)} item-only pointers, {len(different)} with different content")
+        common += len(old)
+        for pointer in new.keys() - old.keys():
+            key = (end, pointer)
+            parent = pointer.rsplit("/", 2)[0]
+            if (key not in named_repairs or parent in old_parents or witness is None
+                    or parent not in witness_parents or witness.get(pointer) != new[pointer]):
+                raise ValueError(f"{end}: unproved repository-only record (pointer omitted)")
+            seen_repairs.add(key)
+    if seen_repairs != named_repairs:
+        raise ValueError("a named repair was not reproduced")
+    if common == 0:
+        raise ValueError("UNKNOWN: no common eligible records were compared")
+    print(f"Compared {len(seen)} windows, {common} common eligible pointers, {len(seen_repairs)} witnessed repairs, 0 unexplained differences")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--window", action="append", type=parse_pair, required=True)
+    parser.add_argument("--unlisted-parent-edit", action="append", type=repair_key, default=[])
+    parser.add_argument("--source", default="github")
+    args = parser.parse_args()
+    try:
+        compare(args.window, set(args.unlisted_parent_edit), args.source)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"GitHub parity: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -242,6 +242,26 @@ impl Stand {
         };
         Ok(match rest {
             ["issues"] => feed_page(&repo.issues, &url, &query),
+            ["issues", "comments"] => {
+                repo_comments(&repo.comments, &url, &query, "issue_url", "issues")
+            }
+            ["pulls", "comments"] => repo_comments(
+                &repo.review_comments,
+                &url,
+                &query,
+                "pull_request_url",
+                "pulls",
+            ),
+            ["issues", number] => {
+                let parent = repo
+                    .issues
+                    .iter()
+                    .find(|item| item.get("number").and_then(Value::as_u64) == number.parse().ok());
+                parent.map_or_else(
+                    || Response::json(404, "{}"),
+                    |item| Response::json(200, item.to_string()),
+                )
+            }
             ["issues", n, "comments"] => comments(&repo.comments, n, false),
             ["pulls", n, "comments"] => comments(&repo.review_comments, n, true),
             ["pulls", n, "reviews"] => {
@@ -324,4 +344,29 @@ impl Stand {
         }
         Ok(json!({"data":nodes}))
     }
+}
+
+fn repo_comments(
+    groups: &BTreeMap<u64, Vec<Value>>,
+    url: &str,
+    query: &[(String, String)],
+    parent_field: &str,
+    collection: &str,
+) -> Response {
+    let root = url.rsplitn(3, '/').nth(2).unwrap_or_default();
+    let rows: Vec<_> = groups
+        .iter()
+        .flat_map(|(number, rows)| {
+            rows.iter().cloned().map(move |mut row| {
+                if let Some(object) = row.as_object_mut() {
+                    object.insert(
+                        parent_field.to_owned(),
+                        json!(format!("{root}/{collection}/{number}")),
+                    );
+                }
+                row
+            })
+        })
+        .collect();
+    offset_page(&rows, url, query, true)
 }

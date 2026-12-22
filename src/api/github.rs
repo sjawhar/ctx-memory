@@ -650,6 +650,8 @@ pub struct Page {
     pub next: Option<String>,
     /// The `rel="last"` URL from the `Link` header, which a listing paged by page number names.
     pub last: Option<String>,
+    /// This reply was not a complete array listing, even if it named no next page.
+    pub incomplete_listing: bool,
     /// How many entries a comparison or combined-status response holds.
     pub total: Option<u64>,
     /// What GitHub answered: the page, or a refusal.
@@ -1072,7 +1074,10 @@ impl GithubClient {
         if status == StatusCode::CONFLICT {
             // "Git Repository is empty." — the repository holds no commits yet, so the listing
             // is empty and the stream stays healthy.
-            return Ok(rated());
+            return Ok(Page {
+                incomplete_listing: true,
+                ..rated()
+            });
         }
         if throttled(status, &headers)
             || (status == StatusCode::FORBIDDEN && secondary_message(&body))
@@ -1105,10 +1110,18 @@ impl GithubClient {
             total,
             combined_status,
         } = page_payload(&body, url)?;
+        let next = link(&headers, "next");
+        let incomplete_listing = !body.is_array()
+            || headers.get_all("link").iter().any(|value| {
+                value
+                    .to_str()
+                    .map_or(true, |value| value.contains("next") && next.is_none())
+            });
         Ok(Page {
             items,
-            next: link(&headers, "next"),
+            next,
             last: link(&headers, "last"),
+            incomplete_listing,
             total,
             combined_status,
             kind: PageKind::Items,
@@ -1232,6 +1245,19 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
             items: items.clone(),
             total: Some(total),
             combined_status: true,
+        });
+    }
+    // `GET /issues/{number}` provides the same fields as an entry in the issues listing.
+    if url.rsplit_once('/').is_some_and(|(path, number)| {
+        path.ends_with("/issues")
+            && number
+                .parse::<u64>()
+                .is_ok_and(|number| body.get("number").and_then(Value::as_u64) == Some(number))
+    }) {
+        return Ok(Payload {
+            items: vec![body.clone()],
+            total: None,
+            combined_status: false,
         });
     }
     bail!("GitHub answered an unrecognized page body, to GET {url}")

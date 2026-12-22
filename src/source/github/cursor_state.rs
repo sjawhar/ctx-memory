@@ -44,6 +44,8 @@ pub(super) struct State {
     /// ([`Skip`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) skips: BTreeMap<String, Skip>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) comment_holds: BTreeMap<String, (DateTime<Utc>, u32)>,
 }
 
 /// Where in its cursor's second a stream resumes, past what the cursor says: after `after`, the
@@ -109,6 +111,7 @@ impl State {
         self.unsettle(stream);
         self.ids.remove(stream);
         self.skips.remove(stream);
+        self.comment_holds.remove(stream);
     }
 
     /// Forgets every stream this run did not plan, such as a repository the app has left.
@@ -117,6 +120,8 @@ impl State {
         self.settled.retain(|stream, _| planned.contains(&**stream));
         self.ids.retain(|stream, _| planned.contains(&**stream));
         self.skips.retain(|stream, _| planned.contains(&**stream));
+        self.comment_holds
+            .retain(|stream, _| planned.contains(&**stream));
     }
 
     /// The issue a run given `cursor` for `stream` resumes after, when this state keeps one

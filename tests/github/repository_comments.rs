@@ -1,0 +1,166 @@
+//! Compare the published windows of both GitHub modes and a targeted item-mode witness.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use anyhow::{ensure, Context as _, Result};
+use serde_json::{json, Value};
+
+use super::fixtures::{ctx_fetch_until, scratch, Scratch};
+use super::stand::{Stand, StandRepo};
+
+const END: &str = "2026-10-27T00:00:00Z";
+const UPDATED: &str = "2026-10-26T12:00:00Z";
+const OLD: &str = "2026-10-01T12:00:00Z";
+const SETTINGS: &str = "person_login = \"example-person\"\nagent_logins = [\"*-agent\"]\n";
+const REPAIR: &str = "github:example-org/tasks#60/review-comment/4";
+
+fn pull(number: u64, updated: &str, login: &str) -> Value {
+    json!({"number": number, "id": number, "state":"open", "title":"A change", "body":"Draft text",
+        "updated_at":updated, "user":{"id": number, "login":login}, "pull_request": {},
+        "html_url":format!("https://example.invalid/pull/{number}")})
+}
+
+fn comment(id: u64, login: &str, body: &str) -> Value {
+    json!({"id":id, "body":body, "user":{"login":login,"id":id},
+        "updated_at":UPDATED, "created_at":OLD})
+}
+
+fn item_facts(number: u64) -> Value {
+    let page = json!({"hasNextPage":false,"hasPreviousPage":false});
+    let person = json!({"__typename":"User","login":"example-person"});
+    let actor = json!({"__typename":"User","login":"example-reviewer"});
+    let requested = json!({"__typename":"ReviewRequestedEvent","requestedReviewer":person,
+        "createdAt":UPDATED,"actor":actor});
+    let assignment = json!({"__typename":"AssignedEvent","assignee":person,
+        "createdAt":UPDATED,"actor":actor});
+    let selected = number == 58;
+    json!({"__typename":"PullRequest","number":number,"state":"OPEN","title":"A change",
+        "url":format!("https://example.invalid/pull/{number}"),"isDraft":false,
+        "headRefOid":"1111111111111111111111111111111111111111","baseRefName":"main","reviewDecision":"REVIEW_REQUIRED",
+        "assignees":{"pageInfo":page,"nodes":selected.then_some(vec![person.clone()]).unwrap_or_default()},
+        "reviewRequests":{"pageInfo":page,"nodes":selected.then_some(vec![json!({"asCodeOwner":false,"requestedReviewer":person})]).unwrap_or_default()},
+        "timelineItems":{"pageInfo":page,"nodes":selected.then_some(vec![requested, assignment]).unwrap_or_default()}})
+}
+
+fn publish(label: &str, repository_mode: bool, witness: bool) -> Result<(Scratch, Output)> {
+    let mut reply = comment(3, "human", "A reply on the diff");
+    if let Some(fields) = reply.as_object_mut() {
+        fields.insert("in_reply_to_id".to_owned(), json!(77));
+    }
+    let stand = Stand {
+        repos: vec![StandRepo {
+            id: 17,
+            owner: "example-org".to_owned(),
+            name: "tasks".to_owned(),
+            issues: vec![
+                pull(58, UPDATED, "automation[bot]"),
+                pull(59, UPDATED, "automation[bot]"),
+                pull(60, if witness { UPDATED } else { OLD }, "human"),
+            ],
+            comments: [(
+                58,
+                vec![
+                    comment(1, "human", "Human feedback"),
+                    comment(2, "automation[bot]", "Edited for @example-person"),
+                ],
+            )]
+            .into(),
+            review_comments: [
+                (58, vec![reply]),
+                (
+                    60,
+                    vec![comment(
+                        4,
+                        "automation[bot]",
+                        "Edited inline for @example-person",
+                    )],
+                ),
+            ]
+            .into(),
+            ..StandRepo::default()
+        }],
+        facts: (58..=60)
+            .map(|n| (("example-org/tasks".to_owned(), n), item_facts(n)))
+            .collect(),
+        ..Stand::default()
+    }
+    .serve()?;
+    let root = scratch(label)?;
+    let mut settings = SETTINGS.to_owned();
+    if repository_mode {
+        settings.push_str(
+            "comment_reads = \"repository\"\ncomment_repositories = [\"example-org/tasks\"]\n",
+        );
+    }
+    let output = ctx_fetch_until(stand.address, &root, &settings, END, &[])?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok((root, output))
+}
+
+fn compare(old: &Path, candidate: &Path, witness: Option<&Path>) -> Result<Output> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut paths = format!("{},{}", old.display(), candidate.display());
+    let mut command = Command::new(root.join("scripts/github-comment-parity"));
+    if let Some(witness) = witness {
+        use std::fmt::Write as _;
+        write!(paths, ",{}", witness.display())?;
+        command.args(["--unlisted-parent-edit", &format!("{END}={REPAIR}")]);
+    }
+    command
+        .args(["--window", &paths])
+        .output()
+        .context("running comment parity harness")
+}
+
+#[test]
+fn comment_modes_publish_equal_content_except_for_the_proved_unlisted_parent_edit() -> Result<()> {
+    if !super::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let window = "data/windows/20261027T000000Z-0000";
+    let (old, _) = publish("comment-parity-item", false, false)?;
+    let (candidate, report) = publish("comment-parity-repository", true, false)?;
+    let (witness, _) = publish("comment-parity-witness", false, true)?;
+    let (old, candidate, witness) = (
+        old.join(window),
+        candidate.join(window),
+        witness.join(window),
+    );
+    let losing_control = compare(&old, &candidate, None)?;
+    assert!(!losing_control.status.success());
+    let refused = String::from_utf8_lossy(&losing_control.stderr);
+    assert!(refused.contains("unproved repository-only"), "{refused}");
+    let observed = compare(&old, &candidate, Some(&witness))?;
+    assert!(
+        observed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&observed.stderr)
+    );
+    let records = std::fs::read_to_string(candidate.join("records.jsonl"))?;
+    for expected in [
+        "#58/comment/1",
+        "#58/comment/2",
+        "#58/review-comment/3",
+        REPAIR,
+        "#58/assigned/",
+        "#58/review-request/",
+    ] {
+        assert!(records.contains(expected), "missing {expected}");
+    }
+    let report = String::from_utf8(report.stderr)?;
+    assert!(report.contains("\"comment-parent\":1"), "{report}");
+    assert!(
+        report.contains("\"repository-issue-comments\":1"),
+        "{report}"
+    );
+    assert!(
+        report.contains("\"repository-review-comments\":1"),
+        "{report}"
+    );
+    Ok(())
+}

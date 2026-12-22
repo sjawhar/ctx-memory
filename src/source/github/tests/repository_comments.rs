@@ -1,0 +1,254 @@
+use super::fixtures::*;
+use super::requests::{fake, feed, first_request, rest_pull, tasks};
+
+const FIRST: &str = "2026-09-30T23%3A59%3A59Z";
+const SECOND: &str = "2026-10-25T09%3A59%3A59Z";
+const TIE: &str = "2026-10-25T10:00:00Z";
+
+fn listing_url(kind: &str, since: &str) -> String {
+    format!("{}/repos/example-org/tasks/{kind}/comments?sort=updated&direction=asc&since={since}&per_page=100", api_base())
+}
+
+fn row(id: u64, time: &str, kind: &str, parent: u64) -> Value {
+    let mut row = comment(id, time);
+    let (field, collection) = if kind == "issues" {
+        ("issue_url", "issues")
+    } else {
+        ("pull_request_url", "pulls")
+    };
+    if let Some(fields) = row.as_object_mut() {
+        fields.insert(
+            field.to_owned(),
+            json!(format!(
+                "{}/repos/example-org/tasks/{collection}/{parent}",
+                api_base()
+            )),
+        );
+    }
+    row
+}
+
+fn mode(budget: u32) -> Result<GithubConfig> {
+    parse_config(
+        &json!({"installations":[1], "request_budget": budget, "comment_reads":"repository",
+        "comment_repositories":["example-org/tasks"]}),
+    )
+}
+
+fn subject() -> FakeGithub {
+    let fake = fake();
+    feed(&fake, vec![rest_pull(58)]);
+    fake.page(&head_url(&api_base(), &tasks()), page(Vec::new()));
+    fake.page(&listing_url("pulls", FIRST), page(Vec::new()));
+    fake
+}
+
+#[test]
+fn a_comment_moved_by_an_edit_does_not_hide_the_next_row() -> Result<()> {
+    let fake = subject();
+    let first = listing_url("issues", FIRST);
+    let mut opening = page(vec![
+        row(1, "2026-10-25T09:00:00Z", "issues", 58),
+        row(2, TIE, "issues", 58),
+    ]);
+    let offset = format!("{first}&page=2");
+    opening.next = Some(offset.clone());
+    fake.page(&first, opening);
+    // Editing row 2 after the opening page shifts untouched row 3 onto that earlier page.
+    let edited = row(2, "2026-10-25T11:00:00Z", "issues", 58);
+    fake.page(&offset, page(vec![edited.clone()]));
+    let untouched = row(3, TIE, "issues", 58);
+    fake.page(
+        &listing_url("issues", SECOND),
+        page(vec![untouched, edited]),
+    );
+    let outcome = run(&fake, &first_request()?, &mode(20)?)?;
+    assert!(pointers(&outcome).contains("github:example-org/tasks#58/comment/3"));
+    assert!(pointers(&outcome).contains("github:example-org/tasks#58/comment/2"));
+    assert!(!fake.get_log.borrow().contains(&offset));
+    assert!(!stopped_of(&outcome, &stream_id(&tasks()))?);
+    Ok(())
+}
+
+#[test]
+fn subsequent_reads_replay_the_stored_second() -> Result<()> {
+    let fake = subject();
+    let second = "2026-10-01T00:00:00Z";
+    fake.page(
+        &listing_url("issues", FIRST),
+        page(vec![
+            row(3, "2026-09-30T23:59:59Z", "issues", 58),
+            row(1, second, "issues", 58),
+            row(2, second, "issues", 58),
+        ]),
+    );
+    let outcome = run(&fake, &first_request()?, &mode(20)?)?;
+    let pointers = pointers(&outcome);
+    assert!(pointers.contains("github:example-org/tasks#58/comment/1"));
+    assert!(pointers.contains("github:example-org/tasks#58/comment/2"));
+    assert!(!pointers.contains("github:example-org/tasks#58/comment/3"));
+    Ok(())
+}
+
+fn paged_subject() -> FakeGithub {
+    let fake = subject();
+    let first = listing_url("issues", FIRST);
+    let mut opening = page(vec![
+        row(1, "2026-10-25T09:00:00Z", "issues", 58),
+        row(2, TIE, "issues", 58),
+    ]);
+    opening.next = Some(format!("{first}&page=2"));
+    fake.page(&first, opening);
+    fake
+}
+
+fn assert_cursor_held(fake: &FakeGithub, budget: u32) -> Result<()> {
+    let stream = stream_id(&tasks());
+    let outcome = run(fake, &first_request()?, &mode(budget)?)?;
+    assert!(stopped_of(&outcome, &stream)?);
+    assert_eq!(cursor_of(&outcome, &stream)?.as_deref(), Some(CURSOR));
+    Ok(())
+}
+
+#[test]
+fn budget_cuts_keep_the_cursor_before_unread_comments() -> Result<()> {
+    let fake = paged_subject();
+    let next = listing_url("issues", SECOND);
+    fake.page(&next, page(vec![row(2, TIE, "issues", 58)]));
+    assert_cursor_held(&fake, 2)?;
+    assert!(!fake.get_log.borrow().contains(&next));
+    Ok(())
+}
+
+#[test]
+fn missing_or_failed_continuations_keep_the_cursor_before_unread_comments() -> Result<()> {
+    let next = listing_url("issues", SECOND);
+    for reply in [
+        Page {
+            kind: PageKind::Missing,
+            ..Page::default()
+        },
+        page(Vec::new()),
+    ] {
+        let fake = paged_subject();
+        fake.page(&next, reply);
+        assert_cursor_held(&fake, 20)?;
+        assert!(fake.get_log.borrow().contains(&next));
+    }
+    let fake = paged_subject();
+    fake.failures
+        .borrow_mut()
+        .insert(next.clone(), "503 Service Unavailable".to_owned());
+    assert_cursor_held(&fake, 20)?;
+    assert!(fake.get_log.borrow().contains(&next));
+    Ok(())
+}
+
+#[test]
+fn an_overfull_second_falls_back_without_skipping_comments() -> Result<()> {
+    let fake = subject();
+    let first = listing_url("issues", FIRST);
+    let mut opening = page((1..=100).map(|id| row(id, TIE, "issues", 58)).collect());
+    opening.next = Some(format!("{first}&page=2"));
+    fake.page(&first, opening.clone());
+    fake.page(&listing_url("issues", SECOND), opening);
+    let legacy = issue_comments_url(&api_base(), &tasks(), 58);
+    let second = format!("{legacy}&page=2");
+    let mut whole = page((1..=100).map(|id| comment(id, TIE)).collect());
+    whole.next = Some(second.clone());
+    whole.last = Some(second.clone());
+    fake.page(&legacy, whole.clone());
+    fake.page(&format!("{legacy}&since={FIRST}"), whole);
+    fake.page(&second, page(vec![comment(101, TIE)]));
+    let outcome = run(&fake, &first_request()?, &mode(30)?)?;
+    assert!(pointers(&outcome).contains("github:example-org/tasks#58/comment/101"));
+    assert!(fake
+        .logged
+        .borrow()
+        .iter()
+        .any(|event| event.line().contains("repository-comment-fallback")));
+    // The item fallback cannot prove an unlisted parent did not also contribute to this second.
+    assert_eq!(
+        cursor_of(&outcome, &stream_id(&tasks()))?.as_deref(),
+        Some(CURSOR)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stable_overfull_second_requires_two_complete_reads() -> Result<()> {
+    let fake = subject();
+    let mut full = page((1..=100).map(|id| row(id, TIE, "issues", 58)).collect());
+    let first = listing_url("issues", FIRST);
+    let tie = listing_url("issues", SECOND);
+    let next = format!("{tie}&page=2");
+    full.next = Some(next.clone());
+    fake.page(&first, full.clone());
+    fake.page(&tie, full);
+    fake.page(&next, page(vec![row(101, TIE, "issues", 58)]));
+    fake.page(
+        &listing_url("issues", "2026-10-25T10%3A00%3A00Z"),
+        page(Vec::new()),
+    );
+    let outcome = run(&fake, &first_request()?, &mode(30)?)?;
+    assert_eq!(
+        fake.get_log
+            .borrow()
+            .iter()
+            .filter(|url| **url == next)
+            .count(),
+        2
+    );
+    assert!(pointers(&outcome).contains("github:example-org/tasks#58/comment/101"));
+    assert!(!stopped_of(&outcome, &stream_id(&tasks()))?);
+    Ok(())
+}
+
+#[test]
+fn quiet_allowlisted_repository_finds_an_edit_without_a_parent_feed_change() -> Result<()> {
+    let fake = fake();
+    let repo = tasks();
+    quiet(&fake, &repo);
+    fake.changed(&repo, "2026-10-20T00:00:00Z");
+    let old = config(vec![1], 600, 2000);
+    let first_window = || -> Result<TestRequest> {
+        let request = first_request()?;
+        let first = run(&fake, &request, &old)?;
+        next_request(&request, &first)
+    };
+    let old_next = first_window()?;
+    let unselected_next = first_window()?;
+    let repository_next = first_window()?;
+    let cursor_query = "2026-10-26T23%3A59%3A59Z";
+    fake.page(
+        &issues_url(&api_base(), &repo, WINDOW_END),
+        page(Vec::new()),
+    );
+    fake.page(&listing_url("issues", cursor_query), page(Vec::new()));
+    fake.page(
+        &listing_url("pulls", cursor_query),
+        page(vec![row(888, "2026-10-27T00:05:00Z", "pulls", 58)]),
+    );
+    let parent = format!("{}/repos/example-org/tasks/issues/58", api_base());
+    fake.page(&parent, page(vec![rest_pull(58)]));
+    fake.get_log.borrow_mut().clear();
+    let old_result = run(&fake, &old_next, &old)?;
+    assert!(!pointers(&old_result).contains("github:example-org/tasks#58/review-comment/888"));
+    let old_reads = fake.get_log.take();
+    let unselected = parse_config(&json!({"installations":[1], "comment_reads":"repository",
+        "comment_repositories":["example-org/another"]}))?;
+    run(&fake, &unselected_next, &unselected)?;
+    assert_eq!(fake.get_log.take(), old_reads);
+
+    let result = run(&fake, &repository_next, &mode(30)?)?;
+    assert!(pointers(&result).contains("github:example-org/tasks#58/review-comment/888"));
+    assert_eq!(
+        fake.get_log
+            .borrow()
+            .iter()
+            .filter(|url| **url == parent)
+            .count(),
+        1
+    );
+    Ok(())
+}

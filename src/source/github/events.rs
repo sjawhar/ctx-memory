@@ -279,6 +279,12 @@ pub struct RestCounts {
     #[serde(skip_serializing_if = "zero")]
     review_comments: u32,
     #[serde(skip_serializing_if = "zero")]
+    repository_issue_comments: u32,
+    #[serde(skip_serializing_if = "zero")]
+    repository_review_comments: u32,
+    #[serde(skip_serializing_if = "zero")]
+    comment_parent: u32,
+    #[serde(skip_serializing_if = "zero")]
     branch_rules: u32,
     #[serde(skip_serializing_if = "zero")]
     commit_status: u32,
@@ -320,6 +326,15 @@ impl RestCounts {
                 (Some("issues"), Some(_), Some("comments")) => break &mut self.issue_comments,
                 (Some("pulls"), Some(_), Some("reviews")) => break &mut self.reviews,
                 (Some("pulls"), Some(_), Some("comments")) => break &mut self.review_comments,
+                (Some("issues"), Some("comments"), None) => {
+                    break &mut self.repository_issue_comments
+                }
+                (Some("pulls"), Some("comments"), None) => {
+                    break &mut self.repository_review_comments
+                }
+                (Some("issues"), Some(number), None) if number.parse::<u64>().is_ok() => {
+                    break &mut self.comment_parent;
+                }
                 (Some("rules"), Some("branches"), Some(_)) => break &mut self.branch_rules,
                 (Some("commits"), Some(_), Some("status")) => break &mut self.commit_status,
                 (Some("commits"), _, _) => break &mut self.commits,
@@ -351,6 +366,13 @@ pub enum Event {
         graphql_items: u32,
         stopped: Option<&'static str>,
     },
+    /// Item reads could not certify coverage of an overloaded comment second.
+    RepositoryCommentFallback {
+        stream: String,
+        second: String,
+        count_at_least: usize,
+        runs_held: u32,
+    },
 }
 
 impl Event {
@@ -367,6 +389,7 @@ impl Event {
             Self::ReviewRequest(_) => "review-request",
             Self::RepositoryRetired { .. } => "repository-retired",
             Self::RequestCounts { .. } => "request-counts",
+            Self::RepositoryCommentFallback { .. } => "repository-comment-fallback",
         }
     }
 }
