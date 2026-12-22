@@ -13,7 +13,7 @@ use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
-use crate::api::client::NoAnswer;
+use crate::api::client::{self, NoAnswer};
 use crate::api::matrix::{encode, MatrixClient, Reply};
 
 use super::records::MESSAGE_TYPES;
@@ -118,10 +118,14 @@ impl<'c> Reader<'c> {
         self.stopped
     }
 
-    /// Sends `GET path` until the homeserver answers it with something other than a rate
-    /// limit. `charged` requests count against the budget, each try before it is sent.
+    /// Sends `GET path`, repeating read-only requests for transient failures and applying
+    /// the homeserver's rate limit. Each charged attempt counts before it is sent.
     fn send(&mut self, path: &str, query: &[(&str, String)], charged: bool) -> Step<Reply> {
-        let mut tries = 0;
+        let mut rate_tries = 0;
+        let mut retry = client::ReadRetry::default();
+        let mut first_failure: Option<anyhow::Error> = None;
+        let read_only =
+            path != "/_matrix/client/v3/sync" || !query.iter().any(|(name, _)| *name == "since");
         loop {
             if let Some(stop) = self.stopped {
                 return Ok(Err(stop));
@@ -133,13 +137,25 @@ impl<'c> Reader<'c> {
                     None => {}
                 }
             }
-            tries += 1;
             let reply = match self.client.get(path, query) {
                 Ok(reply) => reply,
                 Err(error) => {
+                    let unanswered = error.is::<NoAnswer>();
+                    let error = if let Some(hint) = client::transient(&error) {
+                        if read_only && (!charged || self.budget != Some(0)) {
+                            if let Some(wait) = retry.delay(hint) {
+                                first_failure.get_or_insert(error);
+                                std::thread::sleep(wait);
+                                continue;
+                            }
+                        }
+                        first_failure.unwrap_or(error)
+                    } else {
+                        error
+                    };
                     // A request the budget does not cover — the room listing, the `/sync` —
                     // is a step before any room's read, which its caller gets past without it.
-                    if charged && error.downcast_ref::<NoAnswer>().is_some() {
+                    if charged && unanswered {
                         self.stopped = Some(Stop::NoAnswer);
                     }
                     return Err(error);
@@ -148,8 +164,9 @@ impl<'c> Reader<'c> {
             if !reply.is_rate_limited() {
                 return Ok(Ok(reply));
             }
+            rate_tries += 1;
             let wait = reply.retry_after.unwrap_or(DEFAULT_WAIT);
-            if tries >= RATE_LIMIT_TRIES || wait > LONGEST_WAIT {
+            if rate_tries >= RATE_LIMIT_TRIES || wait > LONGEST_WAIT {
                 return Ok(Err(self.stop(Stop::Throttled)));
             }
             std::thread::sleep(wait);

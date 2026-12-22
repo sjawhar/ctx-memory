@@ -61,12 +61,19 @@ fn feed_path(name: &str) -> String {
 }
 
 /// Runs `ctx fetch` once, as the fetch job does, against the GitHub at `api`.
-fn fetch(api: &FakeHttp, root: &Path) -> Result<Output> {
+fn fetch_configured(
+    api: &FakeHttp,
+    root: &Path,
+    budgets: &str,
+    window_end: &str,
+) -> Result<Output> {
     let tree = root.join("tree");
     std::fs::create_dir_all(&tree).with_context(|| format!("creating {}", tree.display()))?;
     std::fs::write(
         tree.join("ctx.toml"),
-        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nscheme = \"github\"\ninstallations = [1000002]\n",
+        format!(
+            "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nscheme = \"github\"\ninstallations = [1000002]\n{budgets}"
+        ),
     )?;
     let credential = json!({
         "app_id": "1234567",
@@ -77,7 +84,7 @@ fn fetch(api: &FakeHttp, root: &Path) -> Result<Output> {
     command
         .arg("--memory")
         .arg(&tree)
-        .args(["fetch", "--window-end", WINDOW_END])
+        .args(["fetch", "--window-end", window_end])
         .env("CTX_STATE_DIR", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("CTX_GITHUB_API", api.url(""))
@@ -99,6 +106,14 @@ fn fetch(api: &FakeHttp, root: &Path) -> Result<Output> {
     }
     let output = command.output().context("running ctx fetch")?;
     Ok(output)
+}
+
+fn fetch_with_budget(api: &FakeHttp, root: &Path, budgets: &str) -> Result<Output> {
+    fetch_configured(api, root, budgets, WINDOW_END)
+}
+
+fn fetch(api: &FakeHttp, root: &Path) -> Result<Output> {
+    fetch_with_budget(api, root, "")
 }
 
 /// The lines of standard error that say a GitHub read is being tried again.
@@ -214,6 +229,133 @@ fn a_read_that_never_gets_an_answer_errors_its_stream_with_the_cause_in_the_job_
             .last()
             .is_some_and(|line| line.contains("try 2 of 3")),
         "{retries:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn transient_503_counts_toward_both_github_budgets() -> Result<()> {
+    for (scope, budgets) in [
+        ("repository", "repository_request_budget = 2\n"),
+        ("run", "request_budget = 2\n"),
+    ] {
+        let api = FakeHttp::start()?;
+        let name = github_with_one_repository(&api, 250)?;
+        let path = feed_path(&name);
+        api.json(&path, 503, r#"{"message":"temporarily unavailable"}"#)?;
+        api.then_json(&path, 200, "[]")?;
+
+        let output = fetch_with_budget(&api, &scratch(&format!("transient-{scope}"))?, budgets)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{scope}: {stderr}");
+        assert_eq!(api.hits(&path)?, 2, "{scope}");
+        assert_eq!(
+            api.hits(&format!("/repos/{OWNER}/{name}/commits"))?,
+            0,
+            "{scope}"
+        );
+        let counts = stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|line| {
+                line.get("event").and_then(serde_json::Value::as_str) == Some("request-counts")
+            })
+            .with_context(|| format!("no request counts: {stderr}"))?;
+        assert_eq!(
+            counts.get("rest"),
+            Some(&json!({"issue-feed": 2})),
+            "{counts}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn transient_three_503s_fail_with_the_first_upstream_error() -> Result<()> {
+    let api = FakeHttp::start()?;
+    let name = github_with_one_repository(&api, 250)?;
+    let path = feed_path(&name);
+    api.json(&path, 503, r#"{"message":"original upstream failure"}"#)?;
+    api.then_json(&path, 503, r#"{"message":"still unavailable"}"#)?;
+    api.then_json(&path, 503, "not JSON")?;
+    api.then_json(&path, 200, "[]")?;
+    let output = fetch(&api, &scratch("transient-exhausted")?)?;
+    assert_eq!(api.hits(&path)?, 3);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.lines().any(|line| line.starts_with("ctx fetch:")
+            && line.contains("GitHub answered 503 Service Unavailable original upstream failure")),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn transient_503_then_forbidden_or_not_found_stops_without_another_try() -> Result<()> {
+    for status in [403, 404] {
+        let api = FakeHttp::start()?;
+        let name = github_with_one_repository(&api, 250)?;
+        let path = feed_path(&name);
+        api.json(&path, 503, "upstream unavailable")?;
+        api.then_json(&path, status, r#"{"message":"refused"}"#)?;
+        api.then_json(&path, 200, "[]")?;
+        let output = fetch(&api, &scratch(&format!("transient-refused-{status}"))?)?;
+        assert_eq!(api.hits(&path)?, 2, "status {status}");
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.lines().any(|line| line.starts_with("ctx fetch:")
+                && line.contains(&format!("GitHub answered {status}"))),
+            "{stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn transient_graphql_prepass_retries_the_same_query() -> Result<()> {
+    let api = FakeHttp::start()?;
+    let root = scratch("transient-graphql")?;
+    let name = github_with_one_repository(&api, 250)?;
+    let path = feed_path(&name);
+    api.json(&path, 200, "[]")?;
+    assert!(fetch(&api, &root)?.status.success());
+    api.json("/graphql", 503, "unavailable")?;
+    api.then_json(
+        "/graphql",
+        200,
+        &json!({"data":{"r0":{
+            "pushedAt":null, "defaultBranchRef":null, "issues":{"nodes":[]},
+            "pullRequests":{"nodes":[]},
+        }}})
+        .to_string(),
+    )?;
+    let output = fetch_configured(&api, &root, "", "2026-10-27T00:15:00Z")?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let queries: Vec<_> = api
+        .requests()?
+        .into_iter()
+        .filter(|r| r.path == "/graphql")
+        .collect();
+    let [first, second] = queries.as_slice() else {
+        anyhow::bail!(
+            "expected two GraphQL queries, got {}: {stderr}",
+            queries.len()
+        );
+    };
+    assert_eq!(first.method, "POST");
+    assert_eq!(first.body, second.body);
+    let request: serde_json::Value = serde_json::from_str(&first.body)?;
+    assert!(request
+        .get("query")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|query| query.starts_with("query(")));
+    assert_eq!(
+        api.hits(&path)?,
+        1,
+        "GraphQL recovery should avoid a second REST read"
     );
     Ok(())
 }

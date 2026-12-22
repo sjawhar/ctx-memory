@@ -191,44 +191,83 @@ impl<'a> SlackClient<'a> {
         }
     }
 
-    /// The response body whether or not Slack said `ok`. A rate-limited answer, a `429`
-    /// whatever its body holds or `ratelimited` in the body, is waited out and the call sent
-    /// again, at most twice: for the `Retry-After` it names, else five seconds, in a fetch, and
-    /// for five seconds in a live resolve. A call still rate-limited after that, or asked to
-    /// wait longer than a minute, fails with Slack's `ratelimited`.
+    /// Reads one Web API response, waiting out rate limits and, for fetches, transient errors.
     fn call_raw(&self, method: &str, params: &[(&str, String)]) -> Result<Value> {
         let url = format!("{}/{method}", self.api);
-        let mut retries = 0;
+        let mut rate_retries = 0;
+        let mut retry = client::ReadRetry::default();
+        let mut first_failure = None;
         loop {
             self.count(method, |counted| counted.sent += 1);
-            let (status, headers, body) = client::get_json_answer(&url, self.token, params)
-                .with_context(|| format!("slack {method}"))?;
-            let limited = status == StatusCode::TOO_MANY_REQUESTS
-                || body
-                    .as_ref()
-                    .is_ok_and(|body| slack_error(body) == Some("ratelimited"));
-            if !limited {
-                return body.with_context(|| format!("slack {method}"));
+            let reply = match self.pace {
+                Pace::Fetch => client::get_read_json_answer(&url, self.token, params, &[]),
+                Pace::LiveResolve => client::get_json_answer(&url, self.token, params),
             }
-            self.count(method, |counted| counted.rate_limited += 1);
-            let limited = SlackFailure::new(method, "ratelimited");
-            if retries == RATE_LIMIT_RETRIES {
-                return Err(limited.into());
-            }
-            let wait = match self.pace {
-                Pace::Fetch => retry_after(&headers).unwrap_or(DEFAULT_RETRY_AFTER),
-                Pace::LiveResolve => DEFAULT_RETRY_AFTER,
+            .with_context(|| format!("slack {method}"));
+
+            let (error, retry_after) = match reply {
+                Ok((status, headers, body)) => {
+                    let code = body.as_ref().ok().and_then(slack_error);
+                    if status == StatusCode::TOO_MANY_REQUESTS || code == Some("ratelimited") {
+                        self.wait_for_rate_limit(method, &headers, rate_retries)?;
+                        rate_retries += 1;
+                        continue;
+                    }
+                    let slack_transient = !status.is_client_error()
+                        && matches!(
+                            code,
+                            Some("internal_error" | "service_unavailable" | "team_added_to_org")
+                        )
+                        && body.as_ref().is_ok_and(|body| !is_ok(body));
+                    if !matches!(self.pace, Pace::Fetch)
+                        || !(client::is_gateway(status) || slack_transient)
+                    {
+                        return body.with_context(|| format!("slack {method}"));
+                    }
+                    let error = match body {
+                        Ok(body) => slack_error(&body).map_or_else(
+                            || anyhow!("slack {method}: HTTP {status}"),
+                            |code| SlackFailure::new(method, code).into(),
+                        ),
+                        Err(error) => error.context(format!("slack {method}")),
+                    };
+                    (error, client::retry_after(&headers).unwrap_or_default())
+                }
+                Err(error) if matches!(self.pace, Pace::Fetch) => {
+                    let Some(hint) = client::transient(&error) else {
+                        return Err(error);
+                    };
+                    (error, hint)
+                }
+                Err(error) => return Err(error),
             };
-            if wait > LONGEST_RETRY_AFTER {
-                return Err(anyhow::Error::new(limited).context(format!(
-                    "Slack asked to wait {} s before the next call, longer than the {} s a call waits",
-                    wait.as_secs(),
-                    LONGEST_RETRY_AFTER.as_secs()
-                )));
-            }
+            let Some(wait) = retry.delay(retry_after) else {
+                return Err(first_failure.unwrap_or(error));
+            };
+            first_failure.get_or_insert(error);
             thread::sleep(wait);
-            retries += 1;
         }
+    }
+
+    fn wait_for_rate_limit(&self, method: &str, headers: &HeaderMap, retries: u32) -> Result<()> {
+        self.count(method, |counted| counted.rate_limited += 1);
+        let limited = SlackFailure::new(method, "ratelimited");
+        if retries == RATE_LIMIT_RETRIES {
+            return Err(limited.into());
+        }
+        let wait = match self.pace {
+            Pace::Fetch => retry_after(headers).unwrap_or(DEFAULT_RETRY_AFTER),
+            Pace::LiveResolve => DEFAULT_RETRY_AFTER,
+        };
+        if wait > LONGEST_RETRY_AFTER {
+            return Err(anyhow::Error::new(limited).context(format!(
+                "Slack asked to wait {} s before the next call, longer than the {} s a call waits",
+                wait.as_secs(),
+                LONGEST_RETRY_AFTER.as_secs()
+            )));
+        }
+        thread::sleep(wait);
+        Ok(())
     }
 
     /// Call a Slack Web API method; `ok: false` is an error naming Slack's error code. A

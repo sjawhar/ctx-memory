@@ -5,6 +5,7 @@
 //! limit or a `Link` header without a second request.
 
 use std::fmt::Write as _;
+use std::hash::{BuildHasher as _, RandomState};
 use std::io::Read as _;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -17,6 +18,95 @@ use serde_json::Value;
 
 /// One HTTP round trip may take this long before the client gives up.
 const TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Three attempts of up to eight seconds each, plus up to five seconds of waits.
+const READ_TIMEOUT: Duration = Duration::from_secs(8);
+const READ_WAIT_LIMIT: Duration = Duration::from_secs(5);
+
+/// One transient retry allowance per logical read. Callers own the send loop so they can
+/// charge each attempt and apply their existing rate-limit and credential rules.
+#[derive(Default)]
+pub(crate) struct ReadRetry {
+    retries: u32,
+    waited: Duration,
+}
+
+impl ReadRetry {
+    pub(crate) const ATTEMPTS: u32 = 3;
+
+    pub(crate) const fn attempt(&self) -> u32 {
+        self.retries + 1
+    }
+
+    pub(crate) fn delay(&mut self, minimum_wait: Duration) -> Option<Duration> {
+        if self.attempt() >= Self::ATTEMPTS {
+            return None;
+        }
+        let base = 200 << self.retries;
+        let jitter = RandomState::new().hash_one(()) % base;
+        let delay = Duration::from_millis(base + jitter).max(minimum_wait);
+        if delay > READ_WAIT_LIMIT.saturating_sub(self.waited) {
+            return None;
+        }
+        self.waited += delay;
+        self.retries += 1;
+        Some(delay)
+    }
+}
+
+pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(
+        date.signed_duration_since(chrono::Utc::now())
+            .to_std()
+            .unwrap_or_default(),
+    )
+}
+
+pub(crate) const fn is_gateway(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 502..=504)
+}
+
+/// A gateway failure retains the provider's original error text, even when its body
+/// isn't JSON or ended early.
+#[derive(Debug)]
+pub(crate) struct Gateway {
+    pub(crate) retry_after: Option<Duration>,
+    error: anyhow::Error,
+}
+
+impl std::fmt::Display for Gateway {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:#}", self.error)
+    }
+}
+
+impl std::error::Error for Gateway {}
+
+pub(crate) fn gateway_error(headers: &HeaderMap, error: anyhow::Error) -> anyhow::Error {
+    Gateway {
+        retry_after: retry_after(headers),
+        error,
+    }
+    .into()
+}
+
+/// The minimum wait for a transient error, or `None` for an error that is not transient.
+pub(crate) fn transient(error: &anyhow::Error) -> Option<Duration> {
+    if let Some(gateway) = error.downcast_ref::<Gateway>() {
+        Some(gateway.retry_after.unwrap_or_default())
+    } else {
+        error.is::<NoAnswer>().then_some(Duration::ZERO)
+    }
+}
 
 /// A status, response headers, and a parsed JSON body.
 pub type JsonReply = (StatusCode, HeaderMap, Value);
@@ -100,6 +190,30 @@ pub fn get_json_answer(url: &str, bearer: &str, query: &[(&str, String)]) -> Res
     json_answer(send(request, "GET", url)?, "GET", Answer::Data)
 }
 
+pub(crate) fn get_read_json_answer(
+    url: &str,
+    bearer: &str,
+    query: &[(&str, String)],
+    headers: &[(&str, String)],
+) -> Result<JsonAnswer> {
+    let mut request = authorized(read_client()?.get(url), bearer).query(query);
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    json_answer(send_read(request, "GET", url)?, "GET", Answer::Data)
+}
+
+pub(crate) fn finish_read_json((status, headers, body): JsonAnswer) -> Result<JsonReply> {
+    let body = body.map_err(|error| {
+        if is_gateway(status) {
+            gateway_error(&headers, error)
+        } else {
+            error
+        }
+    })?;
+    Ok((status, headers, body))
+}
+
 /// `GET url` returning at most `limit` bytes of a success and `error_limit` bytes of any other
 /// answer, and whether the body was longer than that.
 ///
@@ -113,8 +227,8 @@ pub fn get_bytes(
     limit: usize,
     error_limit: usize,
 ) -> Result<(StatusCode, HeaderMap, Vec<u8>, bool)> {
-    let request = authorized(client()?.get(url), bearer).query(query);
-    let response = send(request, "GET", url)?;
+    let request = authorized(read_client()?.get(url), bearer).query(query);
+    let response = send_read(request, "GET", url)?;
     let status = response.status();
     let headers = response.headers().clone();
     let limit = if status.is_success() {
@@ -128,10 +242,17 @@ pub fn get_bytes(
         .take(ceiling)
         .read_to_end(&mut bytes)
         .map_err(|error| {
-            no_answer(
-                &error,
-                &format!("reading the body of GET {}", without_query(url)),
-            )
+            let request = format!("reading the body of GET {}", without_query(url));
+            if status.is_success() {
+                no_answer(&error, &request)
+            } else {
+                let error = anyhow!("{status}: {}, {request}", root_cause(&error));
+                if is_gateway(status) {
+                    gateway_error(&headers, error)
+                } else {
+                    error
+                }
+            }
         })?;
     let truncated = bytes.len() > limit;
     bytes.truncate(limit);
@@ -184,6 +305,16 @@ pub fn post_json(url: &str, bearer: &str, body: &Value) -> Result<JsonReply> {
     json_reply(send(request, "POST", url)?, "POST", Answer::Data)
 }
 
+/// Sends one JSON POST that the caller knows is read-only, such as a GraphQL query.
+pub(crate) fn post_read_json(url: &str, bearer: &str, body: &Value) -> Result<JsonReply> {
+    let request = authorized(read_client()?.post(url), bearer).json(body);
+    finish_read_json(json_answer(
+        send_read(request, "POST", url)?,
+        "POST",
+        Answer::Data,
+    )?)
+}
+
 /// Percent-encodes `value` for a URL path segment or query value, so every byte outside
 /// RFC 3986's unreserved set arrives as data. A raw `+`, `&`, `#`, `/`, `@`, or space would
 /// otherwise change the shape of the URL — GitHub answers `404` for a branch such as
@@ -227,6 +358,12 @@ fn send(request: RequestBuilder, method: &str, url: &str) -> Result<Response> {
     })
 }
 
+fn send_read(request: RequestBuilder, method: &str, url: &str) -> Result<Response> {
+    // The per-request timeout covers headers and body together. The blocking client
+    // default only limits each blocking wait.
+    send(request.timeout(READ_TIMEOUT), method, url)
+}
+
 /// A [`NoAnswer`] for `error`, which happened while doing `what`.
 fn no_answer(error: &(dyn std::error::Error + 'static), what: &str) -> anyhow::Error {
     anyhow::Error::new(NoAnswer(format!("{}, {what}", root_cause(error))))
@@ -258,6 +395,21 @@ static CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
         .build()
         .map_err(|error| error.to_string())
 });
+
+static READ_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
+    Client::builder()
+        // A retry must pass through the caller's request budget, not happen inside reqwest.
+        .retry(reqwest::retry::never())
+        .user_agent(concat!("ctx-memory/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| error.to_string())
+});
+
+fn read_client() -> Result<&'static Client> {
+    READ_CLIENT
+        .as_ref()
+        .map_err(|error| anyhow!("building the HTTP read client: {error}"))
+}
 
 fn client() -> Result<&'static Client> {
     CLIENT

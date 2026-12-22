@@ -11,8 +11,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::api::github::{
-    api_base, retry_after_if_allowed, Listing, Page, PageKind, Repo, RepositoryRead, Throttled,
-    Unauthorized,
+    api_base, Listing, Page, PageKind, Repo, RepositoryRead, RetryRead, Throttled, Unauthorized,
 };
 use crate::exclude::Exclusion;
 use crate::record::Record;
@@ -1185,6 +1184,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     ) -> Result<Value> {
         let mut retried = false;
         let mut read_again = false;
+        let mut retry = RetryRead::default();
         loop {
             if self.globally_stopped() {
                 bail!("GitHub reads stopped after a secondary rate limit");
@@ -1213,7 +1213,11 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 }
                 Err(error) => {
                     let Some(refusal) = error.downcast_ref::<Throttled>() else {
-                        return Err(error);
+                        let allowed = budget.as_ref().is_none_or(|budget| budget.0 > 0);
+                        if retry.again(error, allowed)? {
+                            continue;
+                        }
+                        return Err(anyhow::Error::new(FactBudgetExhausted));
                     };
                     if refusal.remaining != Some(0)
                         && budget.as_ref().is_some_and(|budget| budget.0 == 0)
@@ -1369,10 +1373,9 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     /// `404`, and a comparison whose diff GitHub cannot generate, is an error unless
     /// `missing_ok`, when the caller gets that page.
     ///
-    /// Each attempt counts against the budget before it is sent. A request that got no answer
-    /// can be sent again under [`retry_after_if_allowed`]. A first token-secret [`Unauthorized`] can be
-    /// retried after reloading. If only the repository cap prevents a retry, the stream keeps
-    /// its finished prefix and defers the request.
+    /// Each attempt counts against both budgets before it is sent, including transient
+    /// retries and a retry after reloading an unauthorized token. If only the repository
+    /// cap prevents a retry, the stream keeps its finished prefix and defers the request.
     pub(super) fn page(
         &mut self,
         url: &str,
@@ -1390,7 +1393,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 return Ok(Err(Stop::Truncated { repository: true }));
             }
         }
-        let mut attempt = 1;
+        let mut retry = RetryRead::default();
         let mut read_again = false;
         let mut retried = false;
         let page = loop {
@@ -1420,7 +1423,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                     refusal
                 }
                 Err(error) if self.governor.budget == 0 => {
-                    return Err(error);
+                    return Err(retry.original(error));
                 }
                 Err(error) if !read_again && error.is::<Unauthorized>() => {
                     if self.repository_budget == Some(0) {
@@ -1436,10 +1439,9 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                     return Err(error.context("GitHub refused the newest token too, after the token secret was read again"));
                 }
                 Err(error) => {
-                    if !retry_after_if_allowed(error, attempt, self.repository_budget != Some(0))? {
+                    if !retry.again(error, self.repository_budget != Some(0))? {
                         return Ok(Err(Stop::RepositoryBudget));
                     }
-                    attempt += 1;
                     continue;
                 }
             };
@@ -1864,7 +1866,7 @@ pub(super) struct Governor {
     limited: Limited,
     /// Sleeps out the run's rate-limit waits and its merge-state pause: `std::thread::sleep` in
     /// a run. A test's governor records them instead, so the test reads which were taken without
-    /// a clock. The pause before an unanswered read is sent again ([`retry_after`]) is not one.
+    /// a clock. This does not include pauses for transient read failures.
     sleep: Box<dyn FnMut(Duration)>,
 }
 
