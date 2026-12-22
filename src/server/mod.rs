@@ -2022,17 +2022,31 @@ mod tests {
             let client = reqwest::blocking::Client::builder()
                 .timeout(timeout)
                 .build()?;
-            let url = format!("http://{address}{route}");
-            let mut request = match body {
-                Some(body) => client.post(url).json(&body),
-                None => client.get(url),
-            };
-            request = request.header("X-Ctx-Protocol", crate::protocol::VERSION.to_string());
-            if let Some(deadline) = deadline {
-                request = request.header("X-Ctx-Deadline-Ms", deadline);
-            }
+            let request = built(&client, address, route, body.as_ref(), deadline.as_deref());
             Ok(request.send()?.status().as_u16())
         })
+    }
+
+    /// The request a deadline test sends: a `POST` of `body` to `route` at `address`, or a `GET`
+    /// of it when there is no body, speaking this release's protocol as its client does and naming
+    /// `deadline` when it is given.
+    fn built(
+        client: &reqwest::blocking::Client,
+        address: std::net::SocketAddr,
+        route: &str,
+        body: Option<&serde_json::Value>,
+        deadline: Option<&str>,
+    ) -> reqwest::blocking::RequestBuilder {
+        let url = format!("http://{address}{route}");
+        let mut request = match body {
+            Some(body) => client.post(url).json(body),
+            None => client.get(url),
+        };
+        request = request.header("X-Ctx-Protocol", crate::protocol::VERSION.to_string());
+        if let Some(deadline) = deadline {
+            request = request.header("X-Ctx-Deadline-Ms", deadline);
+        }
+        request
     }
 
     /// [`send_untimed`] for a write, sent again as the client sends a write the server defers
@@ -2040,10 +2054,11 @@ mod tests {
     /// ([`crate::remote::deferral_pause`]), while the time since the first try and that pause stay
     /// within [`crate::remote::DEFERRAL_BOUND`]. The handle answers the last status. A `503` is
     /// answered only for one of two reasons, each matched by the start of its error: the
-    /// deferral of a push the remote did not take ([`REMOTE_DID_NOT_TAKE`], with `Retry-After`),
-    /// or a push whose outcome nobody can tell ([`OUTCOME_UNKNOWN`], with none, which the client
-    /// does not send again). Any other `503` is an error, since a client that took it for one of
-    /// those could hide another fault.
+    /// deferral of a push the remote did not take ([`REMOTE_DID_NOT_TAKE`], with a `Retry-After`
+    /// the client reads), or a push whose outcome nobody can tell ([`OUTCOME_UNKNOWN`], with no
+    /// `Retry-After` header at all, which the client does not send again). Any other `503` is an
+    /// error, one with a `Retry-After` that does not parse among them, since a client that took it
+    /// for one of those could hide another fault.
     fn send_write_untimed(
         address: std::net::SocketAddr,
         route: &'static str,
@@ -2054,38 +2069,34 @@ mod tests {
             let client = reqwest::blocking::Client::builder()
                 .timeout(None::<std::time::Duration>)
                 .build()?;
-            let url = format!("http://{address}{route}");
             let started = std::time::Instant::now();
             loop {
-                let mut request = client
-                    .post(&url)
-                    .json(&body)
-                    .header("X-Ctx-Protocol", crate::protocol::VERSION.to_string());
-                if let Some(deadline) = &deadline {
-                    request = request.header("X-Ctx-Deadline-Ms", deadline.clone());
-                }
+                let request = built(&client, address, route, Some(&body), deadline.as_deref());
                 let response = request.send()?;
                 let status = response.status().as_u16();
-                let pause = crate::remote::deferral_pause(&response);
                 if status != 503 {
                     return Ok(status);
                 }
+                let asked = response
+                    .headers()
+                    .contains_key(reqwest::header::RETRY_AFTER);
+                let pause = crate::remote::deferral_pause(&response);
                 let answer: serde_json::Value = response.json()?;
                 let error = answer
                     .get("error")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default();
-                match pause {
-                    None if error.starts_with(OUTCOME_UNKNOWN) => return Ok(status),
-                    Some(pause) if error.starts_with(REMOTE_DID_NOT_TAKE) => {
+                match (asked, pause) {
+                    (false, _) if error.starts_with(OUTCOME_UNKNOWN) => return Ok(status),
+                    (true, Some(pause)) if error.starts_with(REMOTE_DID_NOT_TAKE) => {
                         if started.elapsed().saturating_add(pause) > crate::remote::DEFERRAL_BOUND {
                             return Ok(status);
                         }
                         std::thread::sleep(pause);
                     }
                     _ => anyhow::bail!(
-                        "the write was answered 503 for another reason, with Retry-After \
-                         {pause:?}: {answer}"
+                        "the write was answered 503 for another reason (a Retry-After header: \
+                         {asked}, read as {pause:?}): {answer}"
                     ),
                 }
             }
