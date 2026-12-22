@@ -12,6 +12,11 @@ use ctx_memory::lease::Lease;
 use crate::fixtures::{frozen, process_state, remove, running, wait_for_pid, Cloud, BUCKET};
 use crate::support::{binary, scratch};
 
+/// How long, in seconds, a `ctx lease run` may take to take its lease, start its program and
+/// have it write its pid. It usually takes a second; under a 5% CPU quota with 16 busy
+/// processes beside it, one start took over 30 s. The wait ends as soon as the pid is written.
+const STARTED: u64 = 120;
+
 /// `ctx lease run <arguments…>` started in `dir` with `environment` added, its streams captured.
 fn lease_run(dir: &Path, arguments: &[&str], environment: &[(String, String)]) -> Command {
     let mut command = binary();
@@ -192,7 +197,7 @@ fn lease_run_forwards_sigterm_to_the_program() -> Result<()> {
     .spawn()?;
 
     let signalled = (|| -> Result<()> {
-        wait_for_pid(&dir.join("pid"), 30)?;
+        wait_for_pid(&dir.join("pid"), STARTED)?;
         let status = Command::new("kill")
             .args(["-TERM", &child.id().to_string()])
             .status()?;
@@ -256,7 +261,7 @@ fn lease_run_stops_descendants_before_releasing_a_signalled_programs_lease() -> 
         &cloud.environment(),
     )
     .spawn()?;
-    wait_for_pid(&dir.join("pid"), 30)?;
+    wait_for_pid(&dir.join("pid"), STARTED)?;
     let descendant = std::fs::read_to_string(dir.join("descendant"))?;
     assert!(
         running(&descendant)?,
@@ -304,7 +309,7 @@ fn an_unleased_program_still_waits_between_polls_after_the_renewal_interval() ->
         &[],
     )
     .spawn()?;
-    wait_for_pid(&dir.join("pid"), 30)?;
+    wait_for_pid(&dir.join("pid"), STARTED)?;
     let pid = child.id().to_string();
     assert!(
         process_state(&pid)?.is_some(),
@@ -372,7 +377,7 @@ fn lease_run_stops_the_program_when_the_lease_is_lost() -> Result<()> {
     .spawn()?;
 
     let taken = (|| -> Result<Lease> {
-        wait_for_pid(&dir.join("pid"), 30)?;
+        wait_for_pid(&dir.join("pid"), STARTED)?;
         Lease::acquire_with(
             BUCKET,
             "ingest",
@@ -458,7 +463,7 @@ fn a_taken_over_lease_kills_the_program_before_its_term_trap_writes() -> Result<
     )
     .spawn()?;
     let signalled = (|| -> Result<()> {
-        wait_for_pid(&control_dir.join("pid"), 30)?;
+        wait_for_pid(&control_dir.join("pid"), STARTED)?;
         let status = Command::new("kill")
             .args(["-TERM", &control.id().to_string()])
             .status()?;
@@ -493,7 +498,7 @@ fn a_taken_over_lease_kills_the_program_before_its_term_trap_writes() -> Result<
     )
     .spawn()?;
     let taken = (|| -> Result<Lease> {
-        wait_for_pid(&dir.join("pid"), 30)?;
+        wait_for_pid(&dir.join("pid"), STARTED)?;
         Lease::acquire_with(
             BUCKET,
             "ingest",
@@ -577,7 +582,7 @@ fn slow_ownership_reads_do_not_postpone_the_local_stop_deadline() -> Result<()> 
         &environment,
     )
     .spawn()?;
-    wait_for_pid(&dir.join("pid"), 30)?;
+    wait_for_pid(&dir.join("pid"), STARTED)?;
     let started = Instant::now();
     let control_started = Instant::now();
     let control = reqwest::blocking::Client::new()
