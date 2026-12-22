@@ -43,12 +43,23 @@ pub(super) struct Comments {
 
 pub(super) enum Read {
     Complete(Comments),
-    Stopped(Stop),
-    /// An overloaded second the repository listings could not certify.
-    Fallback {
-        second: DateTime<Utc>,
-        count: usize,
-    },
+    Stopped(Hold, Stop),
+    Fallback(Hold),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Hold {
+    pub(super) second: DateTime<Utc>,
+    pub(super) fallback_count: Option<usize>,
+}
+
+impl Hold {
+    pub(super) const fn at(second: DateTime<Utc>) -> Self {
+        Self {
+            second,
+            fallback_count: None,
+        }
+    }
 }
 
 pub(super) fn read<C: GithubApi + ?Sized>(
@@ -70,14 +81,14 @@ pub(super) fn read<C: GithubApi + ?Sized>(
         let mut continuation = false;
         loop {
             let Some(url) = url(&endpoint, lower) else {
-                return Ok(Read::Stopped(Stop::CommentCoverage));
+                return Ok(Read::Stopped(Hold::at(lower), Stop::CommentCoverage));
             };
             let page = match read_page(reader, &url, lower, kind, &path, &numeric_path)? {
                 Ok(page) => page,
-                Err(stop) => return Ok(Read::Stopped(stop)),
+                Err(stop) => return Ok(Read::Stopped(Hold::at(lower), stop)),
             };
             if continuation && page.rows.is_empty() {
-                return Ok(Read::Stopped(Stop::CommentCoverage));
+                return Ok(Read::Stopped(Hold::at(lower), Stop::CommentCoverage));
             }
             let Some(boundary) = page.boundary(end) else {
                 found.add(
@@ -112,18 +123,13 @@ pub(super) fn read<C: GithubApi + ?Sized>(
             let rows = match verify_second(reader, &url, lower, kind, &path, &numeric_path) {
                 Ok(Ok(Some(rows))) => rows,
                 Ok(Ok(None) | Err(Stop::CommentCoverage)) => {
-                    return Ok(Read::Fallback {
+                    return Ok(Read::Fallback(Hold {
                         second: lower,
-                        count,
-                    });
+                        fallback_count: Some(count),
+                    }));
                 }
-                Ok(Err(stop)) => return Ok(Read::Stopped(stop)),
-                Err(_) => {
-                    return Ok(Read::Fallback {
-                        second: lower,
-                        count,
-                    })
-                }
+                Ok(Err(stop)) => return Ok(Read::Stopped(Hold::at(lower), stop)),
+                Err(error) => return Err(error),
             };
             found.add(
                 rows.into_values().filter(|row| row.time == lower),
@@ -134,7 +140,7 @@ pub(super) fn read<C: GithubApi + ?Sized>(
                 end,
             );
             let Some(after) = lower.checked_add_signed(TimeDelta::seconds(1)) else {
-                return Ok(Read::Stopped(Stop::CommentCoverage));
+                return Ok(Read::Stopped(Hold::at(lower), Stop::CommentCoverage));
             };
             if after > end {
                 break;
@@ -257,8 +263,27 @@ fn read_page<C: GithubApi + ?Sized>(
             value,
         });
     }
-    if (rows.is_empty() && page.next.is_some())
-        || (page.next.is_none() && page.last.is_some_and(|last| last != url))
+    let Some(current) = offset(url, url, path, numeric_path, kind) else {
+        return Ok(Err(Stop::CommentCoverage));
+    };
+    let next = page
+        .next
+        .as_deref()
+        .map(|link| offset(url, link, path, numeric_path, kind));
+    let last = page
+        .last
+        .as_deref()
+        .map(|link| offset(url, link, path, numeric_path, kind));
+    if next.is_some_and(|next| next != current.checked_add(1) || rows.is_empty())
+        || last.is_some_and(|last| {
+            last.is_none_or(|last| {
+                if next.is_some() {
+                    last <= current
+                } else {
+                    last != current
+                }
+            })
+        })
     {
         return Ok(Err(Stop::CommentCoverage));
     }
@@ -266,6 +291,38 @@ fn read_page<C: GithubApi + ?Sized>(
         rows,
         next: page.next,
     }))
+}
+
+fn offset(request: &str, link: &str, path: &str, numeric_path: &str, kind: Kind) -> Option<u32> {
+    let (endpoint, _) = link.split_once('?')?;
+    let link = reqwest::Url::parse(link).ok()?;
+    let tail = endpoint
+        .strip_prefix(path)
+        .or_else(|| endpoint.strip_prefix(numeric_path))?;
+    let (collection, resource) = tail.strip_prefix('/')?.split_once('/')?;
+    if collection != kind.path() || resource != "comments" || link.fragment().is_some() {
+        return None;
+    }
+    let request = reqwest::Url::parse(request).ok()?;
+    let mut page = None;
+    let mut remaining = request
+        .query_pairs()
+        .filter(|(key, _)| key != "page")
+        .collect::<Vec<_>>();
+    for (key, value) in link.query_pairs() {
+        if key == "page" {
+            if page.is_some() {
+                return None;
+            }
+            page = Some(value.parse::<u32>().ok().filter(|&n| n > 0)?);
+        } else {
+            let index = remaining
+                .iter()
+                .position(|(name, expected)| *name == key && *expected == value)?;
+            remaining.swap_remove(index);
+        }
+    }
+    remaining.is_empty().then_some(page.unwrap_or(1))
 }
 
 /// A second in the past cannot gain a comment: edits move their update time later. For each
@@ -306,6 +363,9 @@ fn second_pass<C: GithubApi + ?Sized>(
             Err(stop) => return Ok(Err(stop)),
         };
         let full = u64::try_from(page.rows.len()) == Ok(PAGE_SIZE);
+        if page.next.is_some() && !full {
+            return Ok(Err(Stop::CommentCoverage));
+        }
         for row in page.rows {
             if row.time > second {
                 return Ok(Ok(rows));
@@ -314,17 +374,8 @@ fn second_pass<C: GithubApi + ?Sized>(
                 return Ok(Err(Stop::CommentCoverage));
             }
         }
-        let Some(next) = page.next else {
+        if page.next.is_none() {
             return Ok(Ok(rows));
-        };
-        if !full
-            || !next.split_once('?').is_some_and(|(_, query)| {
-                query.split('&').any(|p| {
-                    p.strip_prefix("page=").and_then(|n| n.parse::<u32>().ok()) == Some(next_page)
-                })
-            })
-        {
-            return Ok(Err(Stop::CommentCoverage));
         }
         // Follow only the expected offset of this same endpoint and filter, not an arbitrary URL.
         request = format!("{url}&page={next_page}");

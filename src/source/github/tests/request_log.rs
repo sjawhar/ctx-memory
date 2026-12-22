@@ -320,6 +320,7 @@ fn unread_lines(fake: &FakeGithub) -> Vec<Unread> {
             Event::ReviewRequest(_)
             | Event::RepositoryRetired { .. }
             | Event::RepositoryCommentFallback { .. }
+            | Event::RepositoryCommentSecondHeld { .. }
             | Event::RequestCounts { .. } => None,
         })
         .collect()

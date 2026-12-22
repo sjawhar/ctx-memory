@@ -230,17 +230,7 @@ pub(super) struct GithubConfig {
     #[serde(default)]
     public_repositories: Vec<public::Named>,
     #[serde(default)]
-    comment_reads: CommentReads,
-    #[serde(default)]
-    comment_repositories: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-enum CommentReads {
-    #[default]
-    Item,
-    Repository,
+    repository_comment_reads: Vec<String>,
 }
 
 /// What the source does under the eligibility rule: whose review requests and assignments it
@@ -252,12 +242,11 @@ pub(super) struct SourceRule {
 
 impl GithubConfig {
     fn reads_repository_comments(&self, repo: &Repo) -> bool {
-        self.comment_reads == CommentReads::Repository
-            && self.comment_repositories.iter().any(|entry| {
-                entry.split_once('/').is_some_and(|(owner, name)| {
-                    owner.eq_ignore_ascii_case(&repo.owner) && name.eq_ignore_ascii_case(&repo.name)
-                })
+        self.repository_comment_reads.iter().any(|entry| {
+            entry.split_once('/').is_some_and(|(owner, name)| {
+                owner.eq_ignore_ascii_case(&repo.owner) && name.eq_ignore_ascii_case(&repo.name)
             })
+        })
     }
 
     /// The eligibility rule this source runs under, when `person_login` names a person.
@@ -306,19 +295,15 @@ pub(super) fn parse_config(value: &Value) -> Result<GithubConfig> {
             agent_logins: Vec::new(),
             facts_query_budget: DEFAULT_FACTS_QUERIES,
             public_repositories: Vec::new(),
-            comment_reads: CommentReads::Item,
-            comment_repositories: Vec::new(),
+            repository_comment_reads: Vec::new(),
         });
     }
     let config = GithubConfig::deserialize(value).context("parsing GitHub source configuration")?;
     if config.repo_budget == 0 {
         bail!("repository_request_budget must be at least 1");
     }
-    for entry in &config.comment_repositories {
-        public::Named::parse(entry).context("parsing comment_repositories")?;
-    }
-    if config.comment_reads == CommentReads::Repository && config.comment_repositories.is_empty() {
-        bail!("comment_reads = \"repository\" needs a nonempty comment_repositories allowlist");
+    for entry in &config.repository_comment_reads {
+        public::Named::parse(entry).context("parsing repository_comment_reads")?;
     }
     Ok(config)
 }
@@ -615,12 +600,16 @@ fn read_repositories<C: GithubApi + ?Sized>(
         let stream = stream_id(repo);
         let kept = state.skip(&stream, request.cursors.get(&stream).map(String::as_str));
         let mut reader = Reader::for_repository(api, *installation, governor, pass.repo_budget);
-        reader.repository_comments = pass.config.reads_repository_comments(repo);
+        let comment_mode = if pass.config.reads_repository_comments(repo) {
+            collect::CommentMode::Repository
+        } else {
+            collect::CommentMode::Item
+        };
         let blocked = reader.stop_reason();
         let head = pass
             .unchanged
             .get(&stream)
-            .filter(|_| !reader.repository_comments);
+            .filter(|_| comment_mode == collect::CommentMode::Item);
         let watched = if blocked.is_none() {
             watched_items(facts, &stream)
         } else {
@@ -644,7 +633,15 @@ fn read_repositories<C: GithubApi + ?Sized>(
                     .inspect(|()| reading = Some(*installation))
             };
             fresh.and_then(|()| {
-                collect_repo(repo, request, hold.exclusion, kept, facts, &mut reader)
+                collect_repo(
+                    repo,
+                    request,
+                    hold.exclusion,
+                    kept,
+                    facts,
+                    &mut reader,
+                    comment_mode,
+                )
             })
         };
         let counts = (reader.rest_counts, reader.graphql_items);
@@ -675,7 +672,15 @@ fn read_repositories<C: GithubApi + ?Sized>(
             _ => collected,
         };
         let facts_held = blocked.is_none() && matches!(facts, Facts::Held);
-        note_comment_hold(state, &stream, reader.comment_fallback, &collected, out);
+        state.note_comment_coverage(
+            &stream,
+            comment_mode,
+            collected
+                .as_ref()
+                .ok()
+                .map(|result| result.comment_coverage),
+            out.log,
+        );
         let stopped = request_stop(&collected, limited, facts_held);
         log_request_counts(out, &stream, counts.0, counts.1, stopped);
         if head.is_some() && blocked.is_none() {
@@ -688,42 +693,6 @@ fn read_repositories<C: GithubApi + ?Sized>(
     }
     finish_missing_reads(missing, api, governor, state, facts, out)?;
     Ok(first_stopped)
-}
-
-fn note_comment_hold(
-    state: &mut State,
-    stream: &str,
-    fallback: Option<(chrono::DateTime<chrono::Utc>, usize)>,
-    result: &Result<Collected>,
-    out: &mut Out<'_>,
-) {
-    if let Some((second, count_at_least)) = fallback {
-        let held = state
-            .comment_holds
-            .entry(stream.to_owned())
-            .or_insert((second, 0));
-        if held.0 != second {
-            *held = (second, 0);
-        }
-        held.1 = held.1.saturating_add(1);
-        if held.1 > 3 {
-            eprintln!(
-                "github: repository-comment-second-held: {stream} at {second}, held for {} fetches",
-                held.1
-            );
-        }
-        (out.log)(Event::RepositoryCommentFallback {
-            stream: stream.to_owned(),
-            second: cursor_state::rfc3339(second),
-            count_at_least,
-            runs_held: held.1,
-        });
-    } else if result
-        .as_ref()
-        .is_ok_and(|collected| collected.stop.is_none() && !collected.facts_left)
-    {
-        state.comment_holds.remove(stream);
-    }
 }
 
 fn emit_unchanged(
@@ -1005,7 +974,7 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
         follow_items(
             repo,
             &request.source.scheme,
-            &[],
+            facts::ItemReads::default(),
             facts,
             request.window_end,
             reader,

@@ -103,6 +103,12 @@ pub(super) struct Followed {
     pub(super) held: bool,
 }
 
+#[derive(Default)]
+pub(super) struct ItemReads<'a> {
+    pub(super) active: &'a [u64],
+    pub(super) parents: &'a [u64],
+}
+
 /// Reads the facts of `numbers`, then of each item the watch list holds for the repository
 /// that `numbers` leaves out, [`ITEMS_PER_QUERY`] a query, and the head of each pull request
 /// that waits on the person alone as code owner. Each query costs one unit of the run's
@@ -114,7 +120,7 @@ pub(super) struct Followed {
 pub(super) fn follow_items<C: GithubApi + ?Sized>(
     repo: &Repo,
     scheme: &str,
-    numbers: &[u64],
+    reads: ItemReads<'_>,
     facts: &mut FactsRun<'_>,
     window_end: DateTime<Utc>,
     reader: &mut Reader<'_, C>,
@@ -124,10 +130,16 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     let people = &rule.people;
     let person = people.person();
     let mut gaps = BTreeMap::new();
-    let mut asked: Vec<u64> = numbers
+    let active: BTreeSet<u64> = reads
+        .active
         .iter()
         .copied()
         .chain(facts.watch.items(&stream))
+        .collect();
+    let mut asked: Vec<u64> = active
+        .iter()
+        .copied()
+        .chain(reads.parents.iter().copied())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -137,7 +149,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     let mut unanswered = 0_usize;
     for chunk in asked.chunks(ITEMS_PER_QUERY) {
         if reader.globally_stopped() {
-            hold_chunk(facts, &stream, chunk, false);
+            hold_chunk(facts, &stream, chunk, &active, false);
             *gaps.entry(UnreadReason::RestThrottled).or_default() += chunk.len();
             continue;
         }
@@ -148,7 +160,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             Ok(items) => items,
             Err(error) => {
                 let exhausted = error.is::<FactBudgetExhausted>();
-                hold_chunk(facts, &stream, chunk, exhausted);
+                hold_chunk(facts, &stream, chunk, &active, exhausted);
                 if exhausted {
                     unread += chunk.len();
                 } else {
@@ -157,6 +169,12 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
                 continue;
             }
         };
+        // A repaired parent shares the item query, but is not a new review/assignment candidate.
+        for (number, item) in chunk.iter().zip(&mut items) {
+            if !active.contains(number) && item.take().is_none() {
+                unanswered += 1;
+            }
+        }
         read_branch_rules(repo, &mut items, facts, reader, &mut followed);
         let wanted: Vec<_> = items
             .iter()
@@ -187,6 +205,9 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
         };
         reread_uncomputed_merge_states(reader, repo, &mut heads, &mut facts.budget);
         for (number, item) in chunk.iter().zip(items) {
+            if !active.contains(number) {
+                continue;
+            }
             let Some(mut item) = item else {
                 facts.watch.forget(&stream, *number);
                 continue;
@@ -225,12 +246,18 @@ fn prioritize_resume(asked: &mut [u64], stream: &str, watch: &Watch) {
     }
 }
 
-fn hold_chunk(facts: &mut FactsRun<'_>, stream: &str, chunk: &[u64], exhausted: bool) {
-    for number in chunk {
+fn hold_chunk(
+    facts: &mut FactsRun<'_>,
+    stream: &str,
+    chunk: &[u64],
+    active: &BTreeSet<u64>,
+    exhausted: bool,
+) {
+    for number in chunk.iter().filter(|number| active.contains(number)) {
         facts.watch.keep(stream, *number);
     }
     if exhausted {
-        if let Some(number) = chunk.first() {
+        if let Some(number) = chunk.iter().find(|number| active.contains(number)) {
             facts
                 .first_unread
                 .get_or_insert_with(|| (stream.to_owned(), *number));

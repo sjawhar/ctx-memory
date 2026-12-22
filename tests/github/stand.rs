@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context as _, Result};
 use serde_json::{json, Map, Value};
 
 use super::fixtures::{
@@ -28,6 +28,40 @@ pub(super) struct Stand {
     pub(super) rendezvous: Option<(PathBuf, PathBuf, PathBuf)>,
     pub(super) hold_first_for_overlap: bool,
     pub(super) paged_repositories: bool,
+    pub(super) comment_feed_evidence: Option<CommentFeedEvidence>,
+    pub(super) repository_comment_link: Option<String>,
+}
+
+#[derive(Default, serde::Serialize)]
+pub(super) struct CommentFeedEvidence {
+    feed: BTreeMap<String, Value>,
+    parents: BTreeMap<String, Value>,
+}
+
+impl CommentFeedEvidence {
+    fn record(&mut self, path: &str, response: &Response) -> Result<()> {
+        if response.status != 200 {
+            return Ok(());
+        }
+        let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+        match parts.as_slice() {
+            ["repos", owner, repo, "issues"] => {
+                for row in serde_json::from_slice::<Vec<Value>>(&response.body)? {
+                    let number = row["number"].as_u64().context("issue feed number")?;
+                    self.feed
+                        .insert(format!("github:{owner}/{repo}#{number}"), row);
+                }
+            }
+            ["repos", owner, repo, "issues", number] => {
+                self.parents.insert(
+                    format!("github:{owner}/{repo}#{number}"),
+                    serde_json::from_slice(&response.body)?,
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 #[derive(Default)]
 pub(super) struct StandRepo {
@@ -108,6 +142,9 @@ impl Stand {
                 } else {
                     stand.answer(request)?
                 };
+                if let Some(evidence) = &mut stand.comment_feed_evidence {
+                    evidence.record(&request.path, &response)?;
+                }
                 let index = stand.arrivals.len();
                 stand.arrivals.push(Arrival {
                     target: request.target.clone(),
@@ -243,7 +280,12 @@ impl Stand {
         Ok(match rest {
             ["issues"] => feed_page(&repo.issues, &url, &query),
             ["issues", "comments"] => {
-                repo_comments(&repo.comments, &url, &query, "issue_url", "issues")
+                let response = repo_comments(&repo.comments, &url, &query, "issue_url", "issues");
+                if let Some(link) = &self.repository_comment_link {
+                    response.header("link", link)
+                } else {
+                    response
+                }
             }
             ["pulls", "comments"] => repo_comments(
                 &repo.review_comments,

@@ -45,7 +45,13 @@ pub(super) struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) skips: BTreeMap<String, Skip>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) comment_holds: BTreeMap<String, (DateTime<Utc>, u32)>,
+    pub(super) comment_holds: BTreeMap<String, CommentHold>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct CommentHold {
+    second: DateTime<Utc>,
+    runs: u32,
 }
 
 /// Where in its cursor's second a stream resumes, past what the cursor says: after `after`, the
@@ -122,6 +128,57 @@ impl State {
         self.skips.retain(|stream, _| planned.contains(&**stream));
         self.comment_holds
             .retain(|stream, _| planned.contains(&**stream));
+    }
+
+    pub(super) fn note_comment_coverage(
+        &mut self,
+        stream: &str,
+        mode: super::collect::CommentMode,
+        coverage: Option<super::collect::CommentCoverage>,
+        log: &mut dyn FnMut(super::Event),
+    ) {
+        use super::collect::{CommentCoverage, CommentMode};
+        if mode == CommentMode::Item || matches!(coverage, Some(CommentCoverage::Complete)) {
+            self.comment_holds.remove(stream);
+            return;
+        }
+        let fallback = match coverage {
+            Some(CommentCoverage::Held(held)) => {
+                let state = self
+                    .comment_holds
+                    .entry(stream.to_owned())
+                    .or_insert(CommentHold {
+                        second: held.second,
+                        runs: 0,
+                    });
+                if state.second != held.second {
+                    *state = CommentHold {
+                        second: held.second,
+                        runs: 0,
+                    };
+                }
+                held.fallback_count
+            }
+            _ => None,
+        };
+        if let Some(held) = self.comment_holds.get_mut(stream) {
+            held.runs = held.runs.saturating_add(1);
+            if let Some(count_at_least) = fallback {
+                log(super::Event::RepositoryCommentFallback {
+                    stream: stream.to_owned(),
+                    second: rfc3339(held.second),
+                    count_at_least,
+                    runs_held: held.runs,
+                });
+            }
+            if held.runs > 3 {
+                log(super::Event::RepositoryCommentSecondHeld {
+                    stream: stream.to_owned(),
+                    second: rfc3339(held.second),
+                    runs_held: held.runs,
+                });
+            }
+        }
     }
 
     /// The issue a run given `cursor` for `stream` resumes after, when this state keeps one

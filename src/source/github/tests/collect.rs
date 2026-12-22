@@ -947,6 +947,7 @@ fn a_retryable_error_at_the_repository_cap_keeps_the_finished_prefix() -> Result
         configured.repo_budget = 3;
         let outcome = run(&fake, &request, &configured)?;
         assert!(stopped_of(&outcome, &stream)?);
+        assert_eq!(stop_label(&fake, &stream)?, Some("repository-budget"));
         assert_eq!(
             cursor_of(&outcome, &stream)?.as_deref(),
             Some("feed=2026-10-25T10:00:00Z,issue=1@2026-10-01T00:00:00Z")
@@ -1114,6 +1115,10 @@ fn stops_when_rate_limit_remaining_is_low() -> Result<()> {
 
     // The second page was never asked, because the rate limit had fallen under the floor.
     assert_eq!(fake.get_log.borrow().len(), 1);
+    assert_eq!(
+        stop_label(&fake, &stream_id(&subject))?,
+        Some("rest-rate-limit")
+    );
     assert_eq!(
         cursor_of(&outcome, &stream_id(&subject))?.as_deref(),
         Some(CURSOR)

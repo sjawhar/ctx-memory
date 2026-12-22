@@ -7,7 +7,7 @@ use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use super::fixtures::{ctx_fetch_until, scratch, Scratch};
-use super::stand::{Stand, StandRepo};
+use super::stand::{CommentFeedEvidence, Stand, StandRepo};
 
 const END: &str = "2026-10-27T00:00:00Z";
 const UPDATED: &str = "2026-10-26T12:00:00Z";
@@ -43,10 +43,25 @@ fn item_facts(number: u64) -> Value {
         "timelineItems":{"pageInfo":page,"nodes":selected.then_some(vec![requested, assignment]).unwrap_or_default()}})
 }
 
-fn publish(label: &str, repository_mode: bool, witness: bool) -> Result<(Scratch, Output)> {
+fn publish(
+    label: &str,
+    repository_mode: bool,
+    witness: bool,
+    link: Option<&str>,
+) -> Result<(Scratch, Output)> {
     let mut reply = comment(3, "human", "A reply on the diff");
     if let Some(fields) = reply.as_object_mut() {
         fields.insert("in_reply_to_id".to_owned(), json!(77));
+    }
+    let mut discussion = vec![
+        comment(1, "human", "Human feedback"),
+        comment(2, "automation[bot]", "Edited for @example-person"),
+    ];
+    if link.is_some() {
+        // A later row cannot prove the cutoff if the page's metadata is malformed.
+        let mut later = comment(5, "human", "Outside the fetch window");
+        later["updated_at"] = json!("2026-10-27T00:01:00Z");
+        discussion.push(later);
     }
     let stand = Stand {
         repos: vec![StandRepo {
@@ -58,14 +73,7 @@ fn publish(label: &str, repository_mode: bool, witness: bool) -> Result<(Scratch
                 pull(59, UPDATED, "automation[bot]"),
                 pull(60, if witness { UPDATED } else { OLD }, "human"),
             ],
-            comments: [(
-                58,
-                vec![
-                    comment(1, "human", "Human feedback"),
-                    comment(2, "automation[bot]", "Edited for @example-person"),
-                ],
-            )]
-            .into(),
+            comments: [(58, discussion)].into(),
             review_comments: [
                 (58, vec![reply]),
                 (
@@ -83,15 +91,15 @@ fn publish(label: &str, repository_mode: bool, witness: bool) -> Result<(Scratch
         facts: (58..=60)
             .map(|n| (("example-org/tasks".to_owned(), n), item_facts(n)))
             .collect(),
+        comment_feed_evidence: Some(CommentFeedEvidence::default()),
+        repository_comment_link: link.map(str::to_owned),
         ..Stand::default()
     }
     .serve()?;
     let root = scratch(label)?;
     let mut settings = SETTINGS.to_owned();
     if repository_mode {
-        settings.push_str(
-            "comment_reads = \"repository\"\ncomment_repositories = [\"example-org/tasks\"]\n",
-        );
+        settings.push_str("repository_comment_reads = [\"example-org/tasks\"]\n");
     }
     let output = ctx_fetch_until(stand.address, &root, &settings, END, &[])?;
     ensure!(
@@ -99,6 +107,19 @@ fn publish(label: &str, repository_mode: bool, witness: bool) -> Result<(Scratch
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let window = root.join("data/windows/20261027T000000Z-0000");
+    let captured = stand
+        .stand
+        .lock()
+        .map_err(|_| anyhow::anyhow!("fixture lock poisoned"))?;
+    let evidence = captured
+        .comment_feed_evidence
+        .as_ref()
+        .context("recording issue feed and parent lookup")?;
+    std::fs::write(
+        window.join("comment-feed.json"),
+        serde_json::to_vec(evidence)?,
+    )?;
     Ok((root, output))
 }
 
@@ -123,9 +144,9 @@ fn comment_modes_publish_equal_content_except_for_the_proved_unlisted_parent_edi
         return Ok(());
     }
     let window = "data/windows/20261027T000000Z-0000";
-    let (old, _) = publish("comment-parity-item", false, false)?;
-    let (candidate, report) = publish("comment-parity-repository", true, false)?;
-    let (witness, _) = publish("comment-parity-witness", false, true)?;
+    let (old, _) = publish("comment-parity-item", false, false, None)?;
+    let (candidate, report) = publish("comment-parity-repository", true, false, None)?;
+    let (witness, _) = publish("comment-parity-witness", false, true, None)?;
     let (old, candidate, witness) = (
         old.join(window),
         candidate.join(window),
@@ -141,6 +162,20 @@ fn comment_modes_publish_equal_content_except_for_the_proved_unlisted_parent_edi
         "{}",
         String::from_utf8_lossy(&observed.stderr)
     );
+    // Presence in the captured feed must defeat the repair claim even when the
+    // window has no published record for that parent.
+    let witness_capture: Value =
+        serde_json::from_slice(&std::fs::read(witness.join("comment-feed.json"))?)?;
+    let old_capture = old.join("comment-feed.json");
+    let original = std::fs::read(&old_capture)?;
+    let mut listed: Value = serde_json::from_slice(&original)?;
+    listed["feed"]["github:example-org/tasks#60"] =
+        witness_capture["feed"]["github:example-org/tasks#60"].clone();
+    std::fs::write(&old_capture, serde_json::to_vec(&listed)?)?;
+    let listed_control = compare(&old, &candidate, Some(&witness))?;
+    assert!(!listed_control.status.success());
+    assert!(String::from_utf8_lossy(&listed_control.stderr).contains("captured feed"));
+    std::fs::write(&old_capture, original)?;
     let records = std::fs::read_to_string(candidate.join("records.jsonl"))?;
     for expected in [
         "#58/comment/1",
@@ -161,6 +196,29 @@ fn comment_modes_publish_equal_content_except_for_the_proved_unlisted_parent_edi
     assert!(
         report.contains("\"repository-review-comments\":1"),
         "{report}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_malformed_repository_comment_link_holds_the_stream() -> Result<()> {
+    if !super::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let (_, result) = publish(
+        "comment-bad-link",
+        true,
+        false,
+        Some(r#"<not-an-offset>; rel="next""#),
+    )?;
+    let stderr = String::from_utf8(result.stderr)?;
+    assert!(
+        stderr.contains("repository-comment-coverage-incomplete"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(r#""stopped":"comment-coverage""#),
+        "{stderr}"
     );
     Ok(())
 }

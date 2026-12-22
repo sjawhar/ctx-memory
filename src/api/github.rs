@@ -1111,12 +1111,7 @@ impl GithubClient {
             combined_status,
         } = page_payload(&body, url)?;
         let next = link(&headers, "next");
-        let incomplete_listing = !body.is_array()
-            || headers.get_all("link").iter().any(|value| {
-                value
-                    .to_str()
-                    .map_or(true, |value| value.contains("next") && next.is_none())
-            });
+        let incomplete_listing = !body.is_array() || invalid_listing_links(&headers);
         Ok(Page {
             items,
             next,
@@ -1368,6 +1363,36 @@ fn diff_unavailable(body: &Value) -> bool {
                 error.get("field").and_then(Value::as_str) == Some("diff")
                     && error.get("code").and_then(Value::as_str) == Some("not_available")
             })
+        })
+}
+
+fn invalid_listing_links(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all("link").iter();
+    let Some(header) = values.next() else {
+        return false;
+    };
+    let Ok(links) = header.to_str() else {
+        return true;
+    };
+    let mut relations = std::collections::BTreeSet::new();
+    values.next().is_some()
+        || links.split(',').any(|entry| {
+            let Some((target, parameters)) = entry.trim().split_once('>') else {
+                return true;
+            };
+            let Some(target) = target.strip_prefix('<') else {
+                return true;
+            };
+            let Some(relation) = parameters
+                .split(';')
+                .map(str::trim)
+                .find_map(|parameter| parameter.strip_prefix("rel=\"")?.strip_suffix('"'))
+            else {
+                return true;
+            };
+            !matches!(relation, "first" | "prev" | "next" | "last")
+                || reqwest::Url::parse(target).is_err()
+                || !relations.insert(relation)
         })
 }
 

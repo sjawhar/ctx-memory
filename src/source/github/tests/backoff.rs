@@ -352,7 +352,10 @@ fn facts_after_stop(stopped: bool, budget: u32) -> Result<FactObservation> {
     let followed = follow_items(
         &subject,
         "github",
-        &numbers,
+        super::super::facts::ItemReads {
+            active: &numbers,
+            parents: &[],
+        },
         &mut facts,
         at(WINDOW_END)?,
         &mut reader,
@@ -599,6 +602,7 @@ fn unread_events(fake: &FakeGithub) -> Vec<Unread> {
             Event::ReviewRequest(_)
             | Event::RepositoryRetired { .. }
             | Event::RepositoryCommentFallback { .. }
+            | Event::RepositoryCommentSecondHeld { .. }
             | Event::RequestCounts { .. } => None,
         })
         .collect()

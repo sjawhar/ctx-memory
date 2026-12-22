@@ -29,10 +29,8 @@ fn row(id: u64, time: &str, kind: &str, parent: u64) -> Value {
 }
 
 fn mode(budget: u32) -> Result<GithubConfig> {
-    parse_config(
-        &json!({"installations":[1], "request_budget": budget, "comment_reads":"repository",
-        "comment_repositories":["example-org/tasks"]}),
-    )
+    parse_config(&json!({"installations":[1], "request_budget": budget,
+            "repository_comment_reads":["example-org/tasks"]}))
 }
 
 fn subject() -> FakeGithub {
@@ -151,7 +149,16 @@ fn an_overfull_second_falls_back_without_skipping_comments() -> Result<()> {
     let mut opening = page((1..=100).map(|id| row(id, TIE, "issues", 58)).collect());
     opening.next = Some(format!("{first}&page=2"));
     fake.page(&first, opening.clone());
-    fake.page(&listing_url("issues", SECOND), opening);
+    let tie = listing_url("issues", SECOND);
+    opening.next = Some(format!("{tie}&page=2"));
+    fake.page(&tie, opening);
+    fake.page(
+        &format!("{tie}&page=2"),
+        Page {
+            kind: PageKind::Missing,
+            ..Page::default()
+        },
+    );
     let legacy = issue_comments_url(&api_base(), &tasks(), 58);
     let second = format!("{legacy}&page=2");
     let mut whole = page((1..=100).map(|id| comment(id, TIE)).collect());
@@ -182,8 +189,9 @@ fn a_stable_overfull_second_requires_two_complete_reads() -> Result<()> {
     let first = listing_url("issues", FIRST);
     let tie = listing_url("issues", SECOND);
     let next = format!("{tie}&page=2");
-    full.next = Some(next.clone());
+    full.next = Some(format!("{first}&page=2"));
     fake.page(&first, full.clone());
+    full.next = Some(next.clone());
     fake.page(&tie, full);
     fake.page(&next, page(vec![row(101, TIE, "issues", 58)]));
     fake.page(
@@ -235,8 +243,8 @@ fn quiet_allowlisted_repository_finds_an_edit_without_a_parent_feed_change() -> 
     let old_result = run(&fake, &old_next, &old)?;
     assert!(!pointers(&old_result).contains("github:example-org/tasks#58/review-comment/888"));
     let old_reads = fake.get_log.take();
-    let unselected = parse_config(&json!({"installations":[1], "comment_reads":"repository",
-        "comment_repositories":["example-org/another"]}))?;
+    let unselected = parse_config(&json!({"installations":[1],
+        "repository_comment_reads":["example-org/another"]}))?;
     run(&fake, &unselected_next, &unselected)?;
     assert_eq!(fake.get_log.take(), old_reads);
 
@@ -250,5 +258,101 @@ fn quiet_allowlisted_repository_finds_an_edit_without_a_parent_feed_change() -> 
             .count(),
         1
     );
+    Ok(())
+}
+
+#[test]
+fn an_unlisted_parents_metadata_does_not_start_readiness_or_a_watch() -> Result<()> {
+    use super::requests::{knows, owner_pull, PERSON};
+
+    let fake = fake();
+    feed(&fake, Vec::new());
+    fake.page(&listing_url("issues", FIRST), page(Vec::new()));
+    fake.page(
+        &listing_url("pulls", FIRST),
+        page(vec![row(101, TIE, "pulls", 60)]),
+    );
+    fake.page(
+        &format!("{}/repos/example-org/tasks/issues/60", api_base()),
+        page(vec![rest_pull(60)]),
+    );
+    knows(&fake, 60, owner_pull(60), None);
+    let mut config = mode(30)?;
+    config.person_login = Some(PERSON.to_owned());
+    let request = first_request()?;
+    let outcome = run(&fake, &request, &config)?;
+    assert!(pointers(&outcome).contains("github:example-org/tasks#60/review-comment/101"));
+    assert_eq!(
+        *fake.get_log.borrow(),
+        [
+            issues_url(&api_base(), &tasks(), SINCE),
+            listing_url("issues", FIRST),
+            listing_url("pulls", FIRST),
+            format!("{}/repos/example-org/tasks/issues/60", api_base()),
+        ],
+        "repair-only parents must not read branch rules, statuses or submitted reviews",
+    );
+    assert!(super::requests::take_logged_lines(&fake).is_empty());
+    assert!(super::requests::watched_numbers(&request)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_repository_allowlist_is_the_only_comment_setting() -> Result<()> {
+    let configured = parse_config(&json!({"repository_comment_reads":["Example-Org/Tasks"]}))?;
+    assert!(configured.reads_repository_comments(&tasks()));
+    assert!(!parse_config(&json!({}))?.reads_repository_comments(&tasks()));
+    assert!(parse_config(&json!({"comment_reads":"repository"})).is_err());
+    Ok(())
+}
+
+#[test]
+fn the_fourth_continuation_hold_warns_and_a_complete_scan_resets_it() -> Result<()> {
+    let fake = paged_subject();
+    let request = first_request()?;
+    let next = listing_url("issues", SECOND);
+    fake.page(
+        &next,
+        Page {
+            kind: PageKind::Missing,
+            ..Page::default()
+        },
+    );
+    let configured = mode(30)?;
+    for attempt in 1..=4 {
+        fake.logged.borrow_mut().clear();
+        let outcome = run(&fake, &request, &configured)?;
+        assert!(stopped_of(&outcome, &stream_id(&tasks()))?);
+        let count = fake
+            .logged
+            .borrow()
+            .iter()
+            .filter_map(|event| match event {
+                super::super::Event::RepositoryCommentSecondHeld { runs_held, .. } => {
+                    Some(*runs_held)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(count, if attempt == 4 { vec![4] } else { Vec::new() });
+    }
+    fake.page(&next, page(vec![row(2, TIE, "issues", 58)]));
+    let outcome = run(&fake, &request, &configured)?;
+    assert!(!stopped_of(&outcome, &stream_id(&tasks()))?);
+    fake.page(
+        &next,
+        Page {
+            kind: PageKind::Missing,
+            ..Page::default()
+        },
+    );
+    fake.logged.borrow_mut().clear();
+    let outcome = run(&fake, &request, &configured)?;
+    assert!(stopped_of(&outcome, &stream_id(&tasks()))?);
+    assert!(!fake
+        .logged
+        .borrow()
+        .iter()
+        .any(|event| event.line().contains("repository-comment-second-held")));
     Ok(())
 }

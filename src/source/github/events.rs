@@ -366,6 +366,12 @@ pub enum Event {
         graphql_items: u32,
         stopped: Option<&'static str>,
     },
+    /// The same second could not be certified after more than three fetches.
+    RepositoryCommentSecondHeld {
+        stream: String,
+        second: String,
+        runs_held: u32,
+    },
     /// Item reads could not certify coverage of an overloaded comment second.
     RepositoryCommentFallback {
         stream: String,
@@ -390,6 +396,7 @@ impl Event {
             Self::RepositoryRetired { .. } => "repository-retired",
             Self::RequestCounts { .. } => "request-counts",
             Self::RepositoryCommentFallback { .. } => "repository-comment-fallback",
+            Self::RepositoryCommentSecondHeld { .. } => "repository-comment-second-held",
         }
     }
 }
