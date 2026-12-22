@@ -4,19 +4,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{Context as _, Result};
 use chrono::{DateTime, Duration, Utc};
 use ctx_memory::lease::{self, Clock, Lease};
 use serde_json::{json, Value};
 
-use crate::fixtures::{frozen, reads, Cloud, BUCKET};
-use crate::support::fake_gcs::Recorded;
-
-fn at(text: &str) -> Result<DateTime<Utc>> {
-    Ok(DateTime::parse_from_rfc3339(text)
-        .with_context(|| format!("parsing {text}"))?
-        .with_timezone(&Utc))
-}
+use crate::fixtures::{at, by_hand, frozen, last_precondition, message, reads, Cloud, BUCKET};
 
 /// A clock a test moves forward, so a holder can see time pass without the test waiting.
 fn movable(start: DateTime<Utc>) -> (Clock, Arc<Mutex<DateTime<Utc>>>) {
@@ -24,19 +17,6 @@ fn movable(start: DateTime<Utc>) -> (Clock, Arc<Mutex<DateTime<Utc>>>) {
     let reading = Arc::clone(&now);
     let clock = Clock::from_fn(move || *reading.lock().unwrap_or_else(PoisonError::into_inner));
     (clock, now)
-}
-
-fn message(error: &anyhow::Error) -> String {
-    format!("{error:#}")
-}
-
-/// The `ifGenerationMatch` of the last write the fake storage received.
-fn last_precondition(writes: &[Recorded]) -> Result<String> {
-    writes
-        .last()
-        .and_then(|write| write.parameter("ifGenerationMatch"))
-        .map(str::to_owned)
-        .ok_or_else(|| anyhow!("no write carried a precondition"))
 }
 
 #[test]
@@ -155,7 +135,7 @@ fn a_renewal_moves_the_generation_and_keeps_the_lease() -> Result<()> {
     let start = at("2026-10-27T12:00:00Z")?;
     let (clock, now) = movable(start);
 
-    let lease = Lease::acquire_with(BUCKET, "fetch", "fetch@one", clock)?;
+    let lease = by_hand("fetch", "fetch@one", clock)?;
     let (first, _) = cloud.held_by("fetch")?;
     *now.lock().unwrap_or_else(PoisonError::into_inner) = start + Duration::seconds(95);
     lease.renew()?;
@@ -185,7 +165,7 @@ fn a_holder_that_cannot_renew_stops_before_the_takeover_window() -> Result<()> {
     let start = at("2026-10-27T12:00:00Z")?;
     let (clock, now) = movable(start);
 
-    let lease = Lease::acquire_with(BUCKET, "server", "server@one", clock)?;
+    let lease = by_hand("server", "server@one", clock)?;
     lease.check()?;
     *now.lock().unwrap_or_else(PoisonError::into_inner) = start + Duration::seconds(95);
     let stale = lease.check();
@@ -199,6 +179,49 @@ fn a_holder_that_cannot_renew_stops_before_the_takeover_window() -> Result<()> {
         refused.contains("renew"),
         "the holder does not say why it stopped: {refused}"
     );
+    Ok(())
+}
+
+/// An acquisition judges the age once its requests have answered, as a check does. The renewal
+/// time it writes is read before its first request, and the requests take as long as Cloud
+/// Storage takes: an acquisition that answered Ok 125 s after that time let its caller write at
+/// once (the server's `hold_lease` checks nothing after it), while another copy could take the
+/// lease over at that same moment.
+#[test]
+fn an_acquisition_judges_the_age_after_its_requests() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let cloud = Cloud::start()?;
+    let start = at("2026-10-27T12:00:00Z")?;
+    let late = start + Duration::seconds(125);
+    let storage = Arc::clone(&cloud.storage);
+    // Once the acquisition's write has reached Cloud Storage, the clock reads `late`: time
+    // passes while it answers.
+    let clock = Clock::from_fn(move || {
+        let written = storage
+            .requests()
+            .unwrap_or_default()
+            .iter()
+            .any(|request| request.method == "POST");
+        if written {
+            late
+        } else {
+            start
+        }
+    });
+
+    let taken = by_hand("server", "server@one", clock);
+
+    // At that same moment another copy finds the object 125 s old and takes it over.
+    let other = by_hand("server", "server@two", frozen(late))
+        .context("another copy could not take the lease over, so this test checks nothing")?;
+    drop(other);
+    let refused = message(&taken.err().context(
+        "an acquisition answered Ok 125 s after the renewal time it wrote, while another copy \
+         took the lease over",
+    )?);
+    assert!(refused.contains("too late to write under"), "{refused}");
     Ok(())
 }
 
@@ -226,7 +249,7 @@ fn a_check_judges_the_age_after_it_reads_the_object() -> Result<()> {
         }
     });
 
-    let lease = Lease::acquire_with(BUCKET, "server", "server@one", clock)?;
+    let lease = by_hand("server", "server@one", clock)?;
     taken.store(reads(&cloud.storage)?, Ordering::SeqCst);
     let checked = lease.check();
 
@@ -261,6 +284,49 @@ fn a_released_lease_is_free_at_once() -> Result<()> {
         1,
         "the release did not delete the lease object"
     );
+    Ok(())
+}
+
+/// A lease taken with [`Lease::acquire_with`], as every production caller takes one, renews
+/// itself in the background every 30 s. Its first renewal lands no sooner than 25 s after the
+/// acquisition returns (the renewal thread starts its wait just before that), over the
+/// acquisition's generation, and well inside the 120 s takeover window.
+#[test]
+fn a_lease_taken_with_acquire_with_renews_itself_every_30_seconds() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let cloud = Cloud::start()?;
+    let lease = Lease::acquire_with(
+        BUCKET,
+        "server",
+        "server@one",
+        frozen(at("2026-10-27T12:00:00Z")?),
+    )?;
+    let acquired = std::time::Instant::now();
+    let (taken, _) = cloud.held_by("server")?;
+    let before = cloud.storage.writes()?.len();
+
+    while cloud.storage.writes()?.len() == before {
+        anyhow::ensure!(
+            acquired.elapsed() < std::time::Duration::from_secs(120),
+            "the lease did not renew itself within 120 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    let renewed = acquired.elapsed();
+    anyhow::ensure!(
+        renewed >= std::time::Duration::from_secs(25),
+        "the lease renewed itself {renewed:?} after it was taken, sooner than every 30 s"
+    );
+    let writes = cloud.storage.writes()?;
+    assert_eq!(
+        last_precondition(writes.get(before..).unwrap_or_default())?,
+        taken.to_string(),
+        "the background write was not a renewal over the acquisition's generation"
+    );
+    lease.check()?;
     Ok(())
 }
 
