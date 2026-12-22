@@ -405,15 +405,19 @@ fn fetch_continues_after_slack_thread_not_found() -> Result<()> {
     let stderr = fetch_with_reply_failure("thread_not_found", true)?;
     if let Some(stderr) = stderr {
         let parent = slack_ts(at("2026-10-25T17:00:00Z")?);
-        let events: Vec<_> = stderr
+        let events = stderr
             .lines()
             .filter(|line| line.contains("slack-thread-gone"))
-            .collect();
+            .map(|line| {
+                serde_json::from_str::<Value>(line)
+                    .with_context(|| format!("parsing event: {line}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
         assert_eq!(
             events,
-            [format!(
-                "ctx fetch: slack-thread-gone channel={HEALTHY} ts={parent}"
-            )],
+            [
+                json!({"event": "slack-thread-gone", "source": "work-chat", "channel": HEALTHY, "ts": parent})
+            ],
             "{stderr}"
         );
     }
@@ -450,7 +454,7 @@ fn fetch_with_reply_failure(error: &str, should_advance: bool) -> Result<Option<
     let root = scratch("slack-reply-failure-cli")?;
     std::fs::write(
         root.join("ctx.toml"),
-        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"slack\"\nkind = \"slack\"\nworkspace = \"example\"\n",
+        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"work-chat\"\nkind = \"slack\"\nworkspace = \"example\"\n",
     )?;
     std::env::set_var("CTX_STATE_DIR", root.join("state"));
     std::env::set_var("CTX_DATA_DIR", root.join("data"));
@@ -465,7 +469,7 @@ fn fetch_with_reply_failure(error: &str, should_advance: bool) -> Result<Option<
 
     let path = root.to_str().context("test tree path")?;
     let fetch = |end| run_cli(path, &["fetch", "--window-end", end]);
-    let stream = format!("/data/sources/slack/streams/{HEALTHY}");
+    let stream = format!("/data/sources/work-chat/streams/{HEALTHY}");
     let (code, initial) = fetch(first)?;
     assert_eq!(code, 0, "{initial}");
     assert_eq!(
@@ -499,7 +503,7 @@ fn fetch_with_reply_failure(error: &str, should_advance: bool) -> Result<Option<
         assert_eq!(stream["records"], 2);
         assert_eq!(
             after.pointer("/data/cursors/advanced"),
-            Some(&json!([{"source": "slack", "stream": HEALTHY, "cursor": second}]))
+            Some(&json!([{"source": "work-chat", "stream": HEALTHY, "cursor": second}]))
         );
         let store = crate::store::Store::load(
             &crate::config::DataDir::new(root.join("data")),
