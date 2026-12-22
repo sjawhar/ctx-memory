@@ -157,6 +157,42 @@ fn window_id(output: &Output) -> Result<String> {
         .context("fetch output includes its completed window")
 }
 
+#[test]
+fn a_fetch_without_github_selected_ignores_the_capture_path() -> Result<()> {
+    use std::io::Write as _;
+
+    let root = scratch("unselected-github-capture")?;
+    let tree = tree(&root)?;
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(tree.join("ctx.toml"))?,
+        "\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\""
+    )?;
+    let request = root.join("echo-request.json");
+    let capture = root.join("missing").join("comment-feed.json");
+    let output = command(&tree, &root.join("state"))?
+        .args([
+            "fetch",
+            "--source",
+            "echo",
+            "--window-end",
+            "2026-10-25T18:00:00Z",
+        ])
+        .env("ECHO_REQUEST_OUT", &request)
+        .env("CTX_GITHUB_COMMENT_CAPTURE", &capture)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(request.is_file(), "the selected source did not run");
+    assert!(!capture.try_exists()?);
+    window_id(&output)?;
+    Ok(())
+}
+
 /// Waits until `path` exists. A fetch starts `ctx`, loads the tree and starts its source
 /// before the source writes anything, and on a loaded machine that takes seconds: two
 /// seconds, which this waited once, failed every run under load.
