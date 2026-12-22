@@ -5,8 +5,11 @@ name: images
 # the version and each archive's SHA-256 from the release's SHA256SUMS, after this workflow has
 # checked that each archive is the release workflow's attested build of that tag.
 #
-# release.yml calls it for each `v*` tag once the release exists. Run by hand (workflow_dispatch,
-# from main), it publishes the images of a release that already exists, from main's Dockerfiles.
+# release.yml calls this workflow at each `v*` tag once the release exists. If a push fails,
+# rerun the failed jobs of that release. To rebuild both images from an existing release tag,
+# run `gh workflow run images.yml --ref v0.4.27 -f tag=v0.4.27` with that release's tag in
+# both places. Consumers that require attestations from the release tag cannot use images
+# published from `main`.
 # Each image is tagged with the release's version, and `latest` names the images of the
 # repository's latest release, so publishing an older release never moves `latest` back. A pull
 # request that changes the images builds and checks both against the latest release and pushes
@@ -69,8 +72,8 @@ jobs:
             tag="$latest_tag"
             publish=false
           else
-            # A run by hand publishes main's Dockerfiles, and the release workflow its tag's; a run
-            # on any other branch would publish images no review has seen.
+            # A manual run may use main's Dockerfiles or the release tag's. Consumers that
+            # check the attestation's source ref need the run at the release tag.
             case "$REF" in
               refs/heads/main | "refs/tags/$TAG") ;;
               *) echo "images are published from main or from the release's own tag, not $REF" >&2; exit 1 ;;
