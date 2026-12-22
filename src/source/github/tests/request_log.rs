@@ -390,31 +390,55 @@ fn request_counts(fake: &FakeGithub) -> Result<Vec<Value>> {
 
 #[test]
 fn request_counts_include_retries_and_exclude_unsent_pages() -> Result<()> {
-    let fake = fake();
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![tasks(), repo("example-org", "z-second")])]),
+        ..fake()
+    };
     feed(&fake, vec![rest_pull(58)]);
-    knows(
-        &fake,
-        58,
-        fact_pull(58, "OPEN", Vec::new(), Vec::new()),
-        None,
-    );
+    knows(&fake, 58, owner_pull(58), None);
     fake.unauthorized
         .borrow_mut()
         .insert(issues_url(&api_base(), &tasks(), SINCE), 1);
     fake.fact_unauthorized.replace(1);
     let mut config = ruled(60);
     config.request_budget = 5;
-    run(&fake, &first_request()?, &config)?;
+    let outcome = run(&fake, &first_request()?, &config)?;
+    assert!(stopped_of(&outcome, "github:example-org/tasks")?);
+    assert!(stopped_of(&outcome, "github:example-org/z-second")?);
 
     assert_eq!(
         request_counts(&fake)?,
-        vec![json!({
-            "event": "request-counts", "stream": "github:example-org/tasks",
-            "rest": {"issue-feed": 2, "issue-comments": 1, "reviews": 1, "review-comments": 1},
-            "graphql_items": 2
-        })]
+        vec![
+            json!({
+                "event": "request-counts", "stream": "github:example-org/tasks",
+                "rest": {"issue-feed": 2, "issue-comments": 1, "reviews": 1, "review-comments": 1},
+                "graphql_items": 2
+            }),
+            json!({
+                "event": "request-counts", "stream": "github:example-org/z-second",
+                "rest": {}, "graphql_items": 0
+            }),
+        ]
     );
     assert_eq!(fake.get_log.borrow().len(), 5);
+    Ok(())
+}
+
+#[test]
+fn counts_follow_prefixed_and_numeric_repository_urls() -> Result<()> {
+    let mut rest = super::super::RestCounts::default();
+    for url in [
+        "https://example.invalid/api/v3/repos/example-org/tasks/issues?per_page=100",
+        "https://example.invalid/api/v3/repositories/41/issues?after=abc",
+        "https://example.invalid/api/v3/repositories/41/issues/7/comments?page=2",
+        "https://example.invalid/api/v3/repositories/41/other",
+    ] {
+        rest.charge(url);
+    }
+    assert_eq!(
+        serde_json::to_value(rest)?,
+        json!({"issue-feed":2,"issue-comments":1,"other":1})
+    );
     Ok(())
 }
 

@@ -577,42 +577,42 @@ fn read_repositories<C: GithubApi + ?Sized>(
         let stream = stream_id(repo);
         let kept = state.skip(&stream, request.cursors.get(&stream).map(String::as_str));
         let mut reader = Reader::for_repository(api, *installation, governor, pass.repo_budget);
-        if let Some(reason) = reader.stop_reason() {
-            log_request_counts(out, &stream, reader.rest_counts, reader.graphql_items);
+        let blocked = reader.stop_reason();
+        let head = pass.unchanged.get(&stream);
+        let watched = if blocked.is_none() {
+            watched_items(facts, &stream)
+        } else {
+            Vec::new()
+        };
+        let result = if let Some(reason) = blocked {
+            held_after_limit(hold, repo, kept, reason, None)
+        } else if let Some(head) = head {
+            Ok(unchanged_stream(
+                head.clone(),
+                request,
+                facts.run(),
+                repo,
+                &mut reader,
+            ))
+        } else {
+            let fresh = if reading == Some(*installation) {
+                Ok(())
+            } else {
+                api.read_tokens_again()
+                    .inspect(|()| reading = Some(*installation))
+            };
+            fresh.and_then(|()| {
+                collect_repo(repo, request, hold.exclusion, kept, facts, &mut reader)
+            })
+        };
+        log_request_counts(out, &stream, reader.rest_counts, reader.graphql_items);
+        if blocked.is_some() {
             state.unsettle(&stream);
-            let stopped = held_after_limit(hold, repo, kept, reason, None)
-                .inspect(|stopped| state.note_skip(&stream, &stopped.cursor, stopped.skip));
+            let stopped =
+                result.inspect(|stopped| state.note_skip(&stream, &stopped.cursor, stopped.skip));
             emit_repository(&stream, stopped, false, out)?;
             continue;
         }
-        let watched = watched_items(facts, &stream);
-        if let Some(head) = pass.unchanged.get(&stream) {
-            let collected = unchanged_stream(head.clone(), request, facts.run(), repo, &mut reader);
-            log_request_counts(out, &stream, reader.rest_counts, reader.graphql_items);
-            let collected = if let Some(reason) = reader.stop_reason() {
-                restore_watched(facts, &stream, &watched);
-                held_after_limit(hold, repo, kept, reason, Some(collected))?
-            } else {
-                collected
-            };
-            if collected.stop.is_some() {
-                state.unsettle(&stream);
-            } else {
-                state.settle(&stream, &collected.cursor);
-            }
-            state.note_skip(&stream, &collected.cursor, collected.skip);
-            emit_repository(&stream, Ok(collected), matches!(facts, Facts::Held), out)?;
-            continue;
-        }
-        let fresh = if reading == Some(*installation) {
-            Ok(())
-        } else {
-            api.read_tokens_again()
-                .inspect(|()| reading = Some(*installation))
-        };
-        let result = fresh
-            .and_then(|()| collect_repo(repo, request, hold.exclusion, kept, facts, &mut reader));
-        log_request_counts(out, &stream, reader.rest_counts, reader.graphql_items);
         let collected = match result {
             Err(error) if !pass.public_ids.contains(&repo.id) => {
                 match error.downcast::<RepositoryReadMissing>() {
@@ -635,6 +635,17 @@ fn read_repositories<C: GithubApi + ?Sized>(
         } else {
             collected
         };
+        if head.is_some() {
+            let collected = collected?;
+            if collected.stop.is_some() {
+                state.unsettle(&stream);
+            } else {
+                state.settle(&stream, &collected.cursor);
+            }
+            state.note_skip(&stream, &collected.cursor, collected.skip);
+            emit_repository(&stream, Ok(collected), matches!(facts, Facts::Held), out)?;
+            continue;
+        }
         mark_stream_state(
             state,
             &stream,

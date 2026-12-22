@@ -302,28 +302,29 @@ impl RestCounts {
             .and_then(|(_, authority)| authority.split_once('/'))
             .map_or("", |(_, path)| path);
         let mut parts = path.split('?').next().unwrap_or_default().split('/');
-        match parts.next() {
-            Some("repos") => {
-                parts.nth(1);
+        let count = loop {
+            let skip = match parts.next() {
+                Some("repos") => 2,
+                Some("repositories") => 1,
+                Some(_) => continue,
+                None => break &mut self.other,
+            };
+            let mut route = parts.clone().skip(skip);
+            let endpoint = (route.next(), route.next(), route.next());
+            if route.next().is_some() {
+                continue;
             }
-            Some("repositories") => {
-                parts.next();
+            match endpoint {
+                (Some("issues"), None, None) => break &mut self.issue_feed,
+                (Some("issues"), Some(_), Some("comments")) => break &mut self.issue_comments,
+                (Some("pulls"), Some(_), Some("reviews")) => break &mut self.reviews,
+                (Some("pulls"), Some(_), Some("comments")) => break &mut self.review_comments,
+                (Some("rules"), Some("branches"), Some(_)) => break &mut self.branch_rules,
+                (Some("commits"), Some(_), Some("status")) => break &mut self.commit_status,
+                (Some("commits"), _, _) => break &mut self.commits,
+                (Some("compare"), _, _) => break &mut self.compare,
+                _ => {}
             }
-            _ => {
-                self.other += 1;
-                return;
-            }
-        }
-        let count = match (parts.next(), parts.next(), parts.next()) {
-            (Some("issues"), None, None) => &mut self.issue_feed,
-            (Some("issues"), Some(_), Some("comments")) => &mut self.issue_comments,
-            (Some("pulls"), Some(_), Some("reviews")) => &mut self.reviews,
-            (Some("pulls"), Some(_), Some("comments")) => &mut self.review_comments,
-            (Some("rules"), Some("branches"), Some(_)) => &mut self.branch_rules,
-            (Some("commits"), Some(_), Some("status")) => &mut self.commit_status,
-            (Some("commits"), _, _) => &mut self.commits,
-            (Some("compare"), _, _) => &mut self.compare,
-            _ => &mut self.other,
         };
         *count += 1;
     }
