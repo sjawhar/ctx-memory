@@ -95,7 +95,7 @@ impl From<&Cli> for GlobalArgs {
 pub enum Command {
     /// Print the tree rules page.
     Rules,
-    /// Report missing links, stale items, and missing provenance.
+    /// Check built-in source settings and report missing links, stale items, and missing provenance.
     Sweep,
     /// Search the tree, ranking direct sources ahead of summaries.
     Search {
@@ -1204,6 +1204,10 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
     match command {
         Command::Rules => run_rules(run),
         Command::Sweep => {
+            for spec in &run.context.config.sources {
+                source::validate_settings(spec)?;
+            }
+            Eligibility::configured(&run.context.config)?;
             let findings = sweep::run(&run.context.tree)?;
             run.emit("sweep", &findings, sweep::print)?;
             Ok(if findings.structural_clean() {

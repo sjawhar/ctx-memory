@@ -190,7 +190,7 @@ impl GithubApi for GithubClient {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GithubConfig {
+pub(super) struct GithubConfig {
     /// Installation ids to read; when empty the environment names them.
     #[serde(default)]
     installations: Vec<u64>,
@@ -268,7 +268,7 @@ const fn default_facts_queries() -> u32 {
     DEFAULT_FACTS_QUERIES
 }
 
-fn parse_config(value: &Value) -> Result<GithubConfig> {
+pub(super) fn parse_config(value: &Value) -> Result<GithubConfig> {
     if value.is_null() {
         return Ok(GithubConfig {
             installations: Vec::new(),
@@ -282,8 +282,7 @@ fn parse_config(value: &Value) -> Result<GithubConfig> {
             public_repositories: Vec::new(),
         });
     }
-    let config: GithubConfig =
-        serde_json::from_value(value.clone()).context("parsing GitHub source configuration")?;
+    let config = GithubConfig::deserialize(value).context("parsing GitHub source configuration")?;
     if config.repo_budget == 0 {
         bail!("repository_request_budget must be at least 1");
     }

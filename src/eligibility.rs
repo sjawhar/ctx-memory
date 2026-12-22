@@ -341,7 +341,7 @@ impl Eligibility {
             };
             let named = rule
                 .people()
-                .with_context(|| format!("source {}", source.id))?;
+                .with_context(|| format!("github source {}", source.id))?;
             people.insert(crate::source::scheme(source)?, named);
         }
         let mut named = people.values();
@@ -609,14 +609,14 @@ impl Scheme {
 /// Returns an error when the source's configuration cannot be read, or it asks for the
 /// eligible-only rule and the tree has not exactly one GitHub source with a person.
 fn mail_rule(source: &SourceConfig, person: Option<&People>) -> Result<Option<MailRule>> {
-    let rule = notification_rule(source).with_context(|| format!("source {}", source.id))?;
+    let rule = notification_rule(source).with_context(|| format!("gmail source {}", source.id))?;
     if rule != NotificationRule::EligibleOnly {
         return Ok(None);
     }
     let Some(people) = person else {
         bail!(
             concat!(
-                "source {}: github_notification_rule = \"eligible-only\" needs ",
+                "gmail source {}: github_notification_rule = \"eligible-only\" needs ",
                 "exactly one github source with person_login"
             ),
             source.id

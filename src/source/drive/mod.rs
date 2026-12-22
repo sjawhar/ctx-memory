@@ -152,8 +152,7 @@ const fn default_export_bytes() -> usize {
 }
 
 fn parse_config(value: &Value) -> Result<DriveConfig> {
-    let config: DriveConfig =
-        serde_json::from_value(value.clone()).context("parsing Drive source configuration")?;
+    let config = DriveConfig::deserialize(value).context("parsing Drive source configuration")?;
     if config.meet_folder.trim().is_empty() {
         bail!("Drive source meet_folder must not be empty");
     }
@@ -168,6 +167,10 @@ fn parse_config(value: &Value) -> Result<DriveConfig> {
         }
     }
     Ok(config)
+}
+
+pub(super) fn validate_config(value: &Value) -> Result<()> {
+    ContentNet::validate_settings(&parse_config(value)?.net_lists())
 }
 
 /// Whether `drive` has the shape of a shared drive's id: letters, digits, underscores and dashes.

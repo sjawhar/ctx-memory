@@ -138,8 +138,8 @@ impl CalendarConfig {
 }
 
 fn parse_config(value: &Value) -> Result<CalendarConfig> {
-    let config: CalendarConfig =
-        serde_json::from_value(value.clone()).context("parsing Calendar source configuration")?;
+    let config =
+        CalendarConfig::deserialize(value).context("parsing Calendar source configuration")?;
     if config.calendars.is_empty() {
         bail!("Calendar source calendars must not be empty");
     }
@@ -153,6 +153,10 @@ fn parse_config(value: &Value) -> Result<CalendarConfig> {
         }
     }
     Ok(config)
+}
+
+pub(super) fn validate_config(value: &Value) -> Result<()> {
+    ContentNet::validate_settings(&parse_config(value)?.net_lists())
 }
 
 /// Checks that `stream` has the shape of a calendar id. A calendar's cursor reads a bare RFC 3339

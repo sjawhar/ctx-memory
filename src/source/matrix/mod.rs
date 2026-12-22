@@ -29,7 +29,7 @@ pub(super) const OPS: &[Op] = &[Op::Fetch, Op::Resolve];
 
 /// The pointer scheme a Matrix source's records use. Its pointers hold the `!` and `$` of
 /// Matrix ids, which only this scheme's parser reads.
-const SCHEME: &str = "matrix";
+pub(super) const SCHEME: &str = "matrix";
 /// How many requests one fetch may spend reading rooms before it leaves the rest for the next.
 const DEFAULT_REQUEST_BUDGET: u32 = 1000;
 
@@ -54,14 +54,12 @@ impl Source for MatrixSource {
     fn run(&self, request: &Request, sink: &mut dyn FnMut(Message) -> Result<()>) -> Result<()> {
         match request {
             Request::Fetch(request) => {
-                let config = parse_config(&request.config, &request.source.scheme)?;
-                let selection = Selection::new(&config.rooms, &config.exclude_rooms)?;
+                let (config, selection) = parse_config(&request.config, &request.source.scheme)?;
                 let client = MatrixClient::load(&config.homeserver)?;
                 fetch::run(request, &config, &selection, &client, sink)
             }
             Request::Resolve(request) => {
-                let config = parse_config(&request.config, &request.source.scheme)?;
-                let selection = Selection::new(&config.rooms, &config.exclude_rooms)?;
+                let (config, selection) = parse_config(&request.config, &request.source.scheme)?;
                 sink(Message::Hello {
                     protocol: PROTOCOL_VERSION,
                     scheme: request.source.scheme.clone(),
@@ -118,16 +116,20 @@ const fn default_budget() -> u32 {
     DEFAULT_REQUEST_BUDGET
 }
 
-fn parse_config(value: &Value, scheme: &str) -> Result<MatrixConfig> {
+fn parse_config(value: &Value, scheme: &str) -> Result<(MatrixConfig, Selection)> {
     if scheme != SCHEME {
         bail!(
             "a matrix source's pointers use the `{SCHEME}` scheme, whose parser reads Matrix ids; remove `scheme = \"{scheme}\"` from its configuration"
         );
     }
-    let config: MatrixConfig =
-        serde_json::from_value(value.clone()).context("parsing Matrix source configuration")?;
+    let config = MatrixConfig::deserialize(value).context("parsing Matrix source configuration")?;
     homeserver_base(&config.homeserver)?;
-    Ok(config)
+    let selection = Selection::new(&config.rooms, &config.exclude_rooms)?;
+    Ok((config, selection))
+}
+
+pub(super) fn validate_config(value: &Value, scheme: &str) -> Result<()> {
+    parse_config(value, scheme).map(drop)
 }
 
 #[cfg(test)]

@@ -194,15 +194,7 @@ pub struct SourceConfig {
 /// Returns the pointer scheme assigned to a built-in source kind.
 #[must_use]
 pub fn default_scheme(kind: &str) -> Option<&'static str> {
-    match kind {
-        "slack" => Some("slack"),
-        "gmail" => Some("gmail"),
-        "drive" => Some("drive"),
-        "calendar" => Some("gcal"),
-        "github" => Some("github"),
-        "matrix" => Some("matrix"),
-        _ => None,
-    }
+    crate::source::builtin_scheme(kind)
 }
 
 impl TreeConfig {

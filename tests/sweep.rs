@@ -16,6 +16,8 @@ use serde_json::Value;
 mod ingest_notes;
 #[path = "sweep/ownership.rs"]
 mod ownership;
+#[path = "sweep/source_settings.rs"]
+mod source_settings;
 
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
 

@@ -178,7 +178,13 @@ fn default_query() -> String {
 }
 
 fn parse_config(value: &Value) -> Result<GmailConfig> {
-    serde_json::from_value(value.clone()).context("parsing Gmail source configuration")
+    GmailConfig::deserialize(value).context("parsing Gmail source configuration")
+}
+
+pub(super) fn validate_config(value: &Value) -> Result<()> {
+    let config = parse_config(value)?;
+    excluded_lists(&config, None)?;
+    ContentNet::validate_settings(&config.net_lists())
 }
 
 /// Checks that `stream` is the mailbox's one stream, whose cursor reads a bare RFC 3339 time as
@@ -202,17 +208,19 @@ pub fn notification_rule(source: &SourceConfig) -> Result<NotificationRule> {
     Ok(settings.github_notification_rule)
 }
 
+fn excluded_lists(config: &GmailConfig, environment: Option<&str>) -> Result<ExcludedLists> {
+    ExcludedLists::from_parts(&config.exclude_list_ids, environment)
+        .context("reading Gmail exclude_list_ids")
+}
+
 /// The mail this source never stores, by its list, its text and its addresses: the
 /// configuration's `exclude_list_ids` and the content net's lists, and what
 /// [`EXCLUDE_LIST_IDS_ENV`] and the net's variables add, read in the environment of the process
 /// that runs the source, the fetch or the server, and never a caller's. Refused while
 /// `--content-net` did not turn the settings on.
 fn withheld(config: &GmailConfig) -> Result<Withheld> {
-    let lists = ExcludedLists::from_parts(
-        &config.exclude_list_ids,
-        super::environment(EXCLUDE_LIST_IDS_ENV)?.as_deref(),
-    )
-    .context("reading the Gmail source's excluded List-IDs")?;
+    let environment = super::environment(EXCLUDE_LIST_IDS_ENV)?;
+    let lists = excluded_lists(config, environment.as_deref())?;
     if !lists.is_empty() {
         super::content_net::require("exclude_list_ids or CTX_GMAIL_EXCLUDE_LIST_IDS")?;
     }

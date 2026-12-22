@@ -182,15 +182,20 @@ impl NetSetting {
 impl std::fmt::Display for NetSetting {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::Keys => "reading the excluded keys",
-            Self::Terms => "reading the excluded terms",
-            Self::Repositories => "reading the excluded repositories",
-            Self::Addresses => "reading the excluded addresses",
+            Self::Keys => "reading exclude_keys",
+            Self::Terms => "reading exclude_terms",
+            Self::Repositories => "reading exclude_repositories",
+            Self::Addresses => "reading exclude_emails",
         })
     }
 }
 
 impl ContentNet {
+    /// Checks the lists from the file without deployment additions or the fetch switch.
+    pub(super) fn validate_settings(lists: &NetLists<'_>) -> Result<()> {
+        Self::build(lists, &|_| Ok(None)).map(drop)
+    }
+
     /// The net `lists` make with what [`EXCLUDE_KEYS_ENV`], [`EXCLUDE_TERMS_ENV`],
     /// [`EXCLUDE_REPOSITORIES_ENV`] and [`EXCLUDE_EMAILS_ENV`] add, in the environment of the
     /// process that runs the source, never a caller's.
