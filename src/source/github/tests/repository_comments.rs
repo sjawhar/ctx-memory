@@ -836,3 +836,55 @@ fn a_second_that_cannot_fit_the_request_budget_is_named_and_held() -> Result<()>
         && warning.message.contains("one comment second")));
     Ok(())
 }
+
+#[test]
+fn raising_the_request_budgets_finishes_the_scan_from_the_same_cursor() -> Result<()> {
+    let fake = paged_subject();
+    for (since, minute) in [(SECOND, 0_u64), ("2026-10-25T10%3A00%3A59Z", 1)] {
+        let url = listing_url("issues", since);
+        let mut reply = page(vec![
+            row(
+                minute + 2,
+                &format!("2026-10-25T10:{minute:02}:00Z"),
+                "issues",
+                58,
+            ),
+            row(
+                minute + 3,
+                &format!("2026-10-25T10:{:02}:00Z", minute + 1),
+                "issues",
+                58,
+            ),
+        ]);
+        reply.next = Some(format!("{url}&page=2"));
+        fake.page(&url, reply);
+    }
+    let tail = listing_url("issues", "2026-10-25T10%3A01%3A59Z");
+    fake.page(
+        &tail,
+        page(vec![row(4, "2026-10-25T10:02:00Z", "issues", 58)]),
+    );
+    let request = first_request()?;
+    let stream = stream_id(&tasks());
+    let mut constrained = mode(4)?;
+    constrained.repo_budget = 4;
+    let stopped = run(&fake, &request, &constrained)?;
+    assert!(stopped_of(&stopped, &stream)?);
+    assert_eq!(cursor_of(&stopped, &stream)?.as_deref(), Some(CURSOR));
+    assert_eq!(stop_label(&fake, &stream)?, Some("comment-scan-limit"));
+    assert!(!fake.get_log.borrow().contains(&tail));
+
+    fake.logged.borrow_mut().clear();
+    let mut larger = mode(12)?;
+    larger.repo_budget = 12;
+    let finished = run(&fake, &request, &larger)?;
+    assert!(!stopped_of(&finished, &stream)?);
+    assert_eq!(cursor_of(&finished, &stream)?.as_deref(), Some(WINDOW_END));
+    assert_eq!(stop_label(&fake, &stream)?, None);
+    assert!(fake.get_log.borrow().contains(&tail));
+    let pointers = pointers(&finished);
+    for id in 1..=4 {
+        assert!(pointers.contains(&format!("github:example-org/tasks#58/comment/{id}")));
+    }
+    Ok(())
+}
