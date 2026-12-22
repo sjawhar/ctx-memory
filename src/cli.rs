@@ -1408,6 +1408,14 @@ fn run_source(run: &mut Run<'_, '_>, id: &str, op: SourceOperation) -> Result<Ou
         .iter()
         .find(|source| source.id == id)
         .ok_or_else(|| anyhow!("source {id} is not configured"))?;
+    if spec.kind == "github" {
+        let capture = source::github::capture::FILE_ENV;
+        if std::env::var_os(capture).is_some() {
+            return Err(anyhow!(
+                "{capture} is only supported by ctx fetch, not ctx source run"
+            ));
+        }
+    }
     if matches!(op, SourceOperation::Fetch) && spec.kind == "slack" {
         return Err(anyhow!(
             concat!(

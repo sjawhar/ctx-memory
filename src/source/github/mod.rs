@@ -21,7 +21,7 @@
 
 mod activity;
 mod api;
-mod capture;
+pub(crate) mod capture;
 mod collect;
 mod comments;
 mod cursor_state;
@@ -107,7 +107,7 @@ impl Default for GithubSource {
 
 impl Source for GithubSource {
     fn run(&self, request: &Request, sink: &mut dyn FnMut(Message) -> Result<()>) -> Result<()> {
-        run_with_limit(request, sink, &mut RunLimit::default())
+        run_with_limit(request, sink, &mut RunLimit::default(), None)
     }
 }
 
@@ -115,6 +115,7 @@ pub(crate) fn run_with_limit(
     request: &Request,
     sink: &mut dyn FnMut(Message) -> Result<()>,
     limit: &mut RunLimit,
+    capture: Option<&mut capture::Capture>,
 ) -> Result<()> {
     match request {
         Request::Fetch(request) => {
@@ -123,7 +124,7 @@ pub(crate) fn run_with_limit(
             let excluded = excluded(&config)?;
             let client = GithubClient::load(&credentials::Config::new())?;
             limit.govern(config.request_budget, config.rate_limit_floor, |governor| {
-                capture::run(&client, &request.source.scheme, |api| {
+                capture::run(&client, &request.source.scheme, capture, |api| {
                     fetch_with_api(
                         request,
                         &config,

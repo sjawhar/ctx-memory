@@ -18,7 +18,7 @@ use super::{source_exclude, Span};
 pub(super) fn run_sources(
     prepared: &[(Prepared<'_>, Span)],
     schemes: &crate::pointer::Schemes,
-    source_run: source::FetchRun,
+    source_run: &mut source::FetchRun,
 ) -> Result<Vec<(SourceRun, Duration)>> {
     let mut lanes: BTreeMap<&str, Vec<(usize, &Prepared<'_>)>> = BTreeMap::new();
     for (index, (source, _)) in prepared.iter().enumerate() {
@@ -42,7 +42,7 @@ pub(super) fn run_sources(
                     for &(index, source) in lane {
                         let started = Instant::now();
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            run_prepared(source, schemes, run.as_mut())
+                            run_prepared(source, schemes, run.as_deref_mut())
                         }))
                         .map_err(|panic| source_panic(&source.spec.id, &*panic))?;
                         results.push((index, result, started.elapsed()));
