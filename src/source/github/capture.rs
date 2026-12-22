@@ -9,9 +9,9 @@ use anyhow::{Context as _, Result};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{GithubApi, Listing, Page, Repo, RepositoryRead};
+use super::GithubApi;
 use crate::api::client::RetryRun;
-use crate::api::github::Throttled;
+use crate::api::github::{Listing, Page, Repo, RepositoryRead, Throttled};
 
 const FILE_ENV: &str = "CTX_GITHUB_COMMENT_CAPTURE";
 
