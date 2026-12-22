@@ -406,14 +406,14 @@ fn request_counts_include_retries_and_exclude_unsent_pages() -> Result<()> {
     config.request_budget = 5;
     run(&fake, &first_request()?, &config)?;
 
-    let lines = request_counts(&fake)?;
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(lines[0]["stream"], "github:example-org/tasks");
     assert_eq!(
-        lines[0]["rest"],
-        json!({"issue-feed": 2, "issue-comments": 1, "reviews": 1, "review-comments": 1})
+        request_counts(&fake)?,
+        vec![json!({
+            "event": "request-counts", "stream": "github:example-org/tasks",
+            "rest": {"issue-feed": 2, "issue-comments": 1, "reviews": 1, "review-comments": 1},
+            "graphql_items": 2
+        })]
     );
-    assert_eq!(lines[0]["graphql_items"], 2);
     assert_eq!(fake.get_log.borrow().len(), 5);
     Ok(())
 }
@@ -434,10 +434,13 @@ fn a_failed_stream_still_logs_the_requests_it_spent() -> Result<()> {
             .status,
         StreamStatus::Error
     );
-    let lines = request_counts(&fake)?;
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(lines[0]["rest"], json!({"issue-feed": 1}));
-    assert_eq!(lines[0]["graphql_items"], 0);
+    assert_eq!(
+        request_counts(&fake)?,
+        vec![json!({
+            "event": "request-counts", "stream": "github:example-org/tasks",
+            "rest": {"issue-feed": 1}, "graphql_items": 0
+        })]
+    );
     Ok(())
 }
 

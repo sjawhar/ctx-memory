@@ -289,6 +289,7 @@ pub struct RestCounts {
     other: u32,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes the field by reference.
 fn zero(count: &u32) -> bool {
     *count == 0
 }
