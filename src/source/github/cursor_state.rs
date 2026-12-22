@@ -105,6 +105,12 @@ impl State {
         self.settled.remove(stream);
     }
 
+    pub(super) fn forget(&mut self, stream: &str) {
+        self.unsettle(stream);
+        self.ids.remove(stream);
+        self.skips.remove(stream);
+    }
+
     /// Forgets every stream this run did not plan, such as a repository the app has left.
     pub(super) fn retain(&mut self, streams: &[String]) {
         let planned: BTreeSet<&str> = streams.iter().map(String::as_str).collect();

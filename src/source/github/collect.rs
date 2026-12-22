@@ -3,6 +3,7 @@
 use std::borrow::Borrow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
@@ -124,16 +125,12 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         .is_some_and(|facts| facts.watch.items(&stream).next().is_some());
     let watch_reserve = u32::from(watching && reader.repository_limited());
     let reserve = |items: &[Value]| feed_reserve(items, position).max(watch_reserve);
-    let (listed, feed_stop) =
-        if exclusion.covers(&format!("{scheme}:{}/{}#", repo.owner, repo.name)) {
-            (Vec::new(), None)
-        } else {
-            reader.drain(
-                issues_url(&base, repo, &rfc3339(position.resume)),
-                &reserve,
-                Paging::Forward,
-            )?
-        };
+    let (listed, feed_stop) = if exclusion.covers(&format!("{scheme}:{repository}#")) {
+        (Vec::new(), None)
+    } else {
+        let feed = issues_url(&base, repo, &rfc3339(position.resume));
+        reader.drain(feed, &reserve, Paging::Forward)?
+    };
     let (issues, relisted) = finishable(listed, position, feed_stop.is_some());
     for item in &issues {
         push_built(&mut collected, issue_built(item, repo, scheme, window_end));
@@ -1456,11 +1453,8 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             retried = true;
         };
         match page.kind {
-            // GitHub refused the pace, so the rest of this listing waits for the next fetch.
             PageKind::Throttled(_) => Ok(Err(Stop::Throttled)),
-            PageKind::Missing if !missing_ok => {
-                bail!("GitHub answered 404 Not Found, to GET {url}")
-            }
+            PageKind::Missing if !missing_ok => Err(RepositoryReadMissing(url.to_owned()).into()),
             PageKind::DiffUnavailable if !missing_ok => {
                 bail!("GitHub answered 422, it cannot generate the comparison's diff, to GET {url}")
             }
@@ -1468,6 +1462,18 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         }
     }
 }
+
+/// A 404 from a repository read whose caller does not accept a missing resource.
+#[derive(Debug)]
+pub(super) struct RepositoryReadMissing(String);
+
+impl fmt::Display for RepositoryReadMissing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "GitHub answered 404 Not Found, to GET {}", self.0)
+    }
+}
+
+impl std::error::Error for RepositoryReadMissing {}
 
 /// How a listing's pages are followed, which decides whether an item can slip between two
 /// page requests while GitHub changes the listing.

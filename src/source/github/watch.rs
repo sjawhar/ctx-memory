@@ -73,6 +73,10 @@ impl Watch {
         }
     }
 
+    pub(super) fn forget_stream(&mut self, stream: &str) {
+        self.file.items.remove(stream);
+    }
+
     pub(super) fn retain_streams(&mut self, streams: &[String]) {
         let planned: BTreeSet<&str> = streams.iter().map(String::as_str).collect();
         self.file

@@ -155,6 +155,51 @@ fn a_stream_end_read_to_its_end_unless_it_says_it_stopped() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn retirement_ends_a_planned_stream_without_a_cursor_or_result() -> Result<()> {
+    let request = request()?;
+    let schemes = Schemes::new(["echo".to_owned()]);
+    let mut session = Session::new(&request, &schemes);
+    session.accept(hello())?;
+    let line = r#"{"type":"stream_retired","stream":"C0EXAMPLE01"}"#;
+    let retired: Message = serde_json::from_str(line)?;
+    assert_eq!(serde_json::to_string(&retired)?, line);
+    session.accept(retired)?;
+    let outcome = session.finish(Ok(()));
+    assert!(!outcome.has_errors(), "{outcome:?}");
+    assert!(outcome.streams.is_empty(), "{outcome:?}");
+    Ok(())
+}
+
+#[test]
+fn retirement_rejects_an_already_ended_stream_or_one_that_emitted_records() -> Result<()> {
+    let request = request()?;
+    let schemes = Schemes::new(["echo".to_owned()]);
+    let retired: Message =
+        serde_json::from_str(r#"{"type":"stream_retired","stream":"C0EXAMPLE01"}"#)?;
+    for prior in [
+        Message::StreamEnd {
+            stream: "C0EXAMPLE01".to_owned(),
+            status: StreamStatus::Ok,
+            cursor: Some("cursor".to_owned()),
+            error: None,
+            stopped: false,
+        },
+        retired.clone(),
+        Message::Record(Box::new(record()?)),
+    ] {
+        let mut session = Session::new(&request, &schemes);
+        session.accept(hello())?;
+        session.accept(prior)?;
+        let error = session
+            .accept(retired.clone())
+            .err()
+            .context("invalid retirement accepted")?;
+        assert!(session.finish(Err(error)).has_errors());
+    }
+    Ok(())
+}
+
 /// Every answer quotes a record's pointer whole, so a source may not name one, or a
 /// thread, longer than `MAX_POINTER_BYTES`.
 #[test]

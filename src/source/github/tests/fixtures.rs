@@ -282,6 +282,7 @@ impl GithubApi for FakeGithub {
         Ok(Some(Listing {
             repos: self.repos.get(&installation).cloned().unwrap_or_default(),
             without_id: 0,
+            complete: true,
         }))
     }
 

@@ -1,8 +1,9 @@
 //! What the GitHub source reports beside its warnings, one JSON object a line on standard
-//! error: each pending review request with its verdict (`{"event":"review-request", …}`), and
-//! under the eligibility rule each set of facts a run left unread
-//! (`{"event":"facts-unread", …}`). A reader such as `scripts/eligibility-check` decides by
-//! these lines alone, never by a warning's words.
+//! error: each pending review request with its verdict (`{"event":"review-request", …}`), each
+//! set of facts a run left unread under the eligibility rule (`{"event":"facts-unread", …}`),
+//! and each stream retired after a complete installation listing no longer contains it
+//! (`{"event":"repository-retired", …}`). A reader such as `scripts/eligibility-check`
+//! decides by these lines alone, never by a warning's words.
 
 use std::borrow::Cow;
 
@@ -272,6 +273,10 @@ pub enum Event {
     /// The record of a pending review request, which the source stores only when the request
     /// needs the person.
     ReviewRequest(RequestLine),
+    /// A complete installation listing no longer includes the repository.
+    RepositoryRetired {
+        stream: String,
+    },
 }
 
 impl Event {
@@ -286,6 +291,7 @@ impl Event {
         match self {
             Self::FactsUnread(_) => "facts-unread",
             Self::ReviewRequest(_) => "review-request",
+            Self::RepositoryRetired { .. } => "repository-retired",
         }
     }
 }

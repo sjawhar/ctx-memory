@@ -25,6 +25,8 @@ pub(super) struct Listed {
     /// The repositories to read, each with the installation whose token reads it, in listing
     /// order, the public repositories last.
     pub(super) repos: Vec<(u64, Repo)>,
+    /// IDs explicitly configured as public, even if an installation also lists them.
+    public_ids: BTreeSet<u64>,
     /// The streams of the repositories the deployment excludes, by id or by a pointer pattern
     /// that names each of their pointers ([`Patterns::exclude_whole`]), as GitHub names them
     /// now.
@@ -109,6 +111,7 @@ pub(super) fn list_repositories<C: GithubApi + ?Sized>(
 ) -> Result<Listed> {
     let mut listed = Listed {
         repos: Vec::new(),
+        public_ids: BTreeSet::new(),
         withheld: BTreeSet::new(),
         any_throttled: false,
         warnings: Vec::new(),
@@ -160,12 +163,18 @@ pub(super) fn list_repositories<C: GithubApi + ?Sized>(
     if let Some(&first) = installations.first() {
         for named in public {
             match public::resolve(first, named, &listed, excluded, patterns, api, governor)? {
-                public::Public::Listed(..) | public::Public::Withheld => {}
+                public::Public::Listed(_, repo) => {
+                    listed.public_ids.insert(repo.id);
+                }
+                public::Public::Withheld => {}
                 public::Public::Excluded(repo) => withhold(&mut listed, excluded, &repo),
                 public::Public::Covered(repo) => {
                     listed.withheld.insert(stream_id(&repo));
                 }
-                public::Public::Read(repo) => listed.repos.push((first, repo)),
+                public::Public::Read(repo) => {
+                    listed.public_ids.insert(repo.id);
+                    listed.repos.push((first, repo));
+                }
                 public::Public::Unreadable(gap, warning) => {
                     listed.warnings.push(warning);
                     listed.unread.push(gap);
@@ -218,6 +227,7 @@ fn warn(sink: &mut dyn FnMut(Message) -> Result<()>, warnings: Vec<Warning>) -> 
 /// hello that plans it and the warnings of the listings and of the state are sent.
 pub(super) struct Planned {
     pub(super) repos: Vec<(u64, Repo)>,
+    pub(super) public_ids: BTreeSet<u64>,
     pub(super) withheld: BTreeSet<String>,
     pub(super) any_throttled: bool,
     pub(super) listing_unread: Vec<Unread>,
@@ -243,6 +253,7 @@ pub(super) fn plan<C: GithubApi + ?Sized>(
     let patterns = Patterns::new(request)?;
     let Listed {
         repos,
+        public_ids,
         withheld,
         any_throttled,
         warnings: listing_warnings,
@@ -273,6 +284,7 @@ pub(super) fn plan<C: GithubApi + ?Sized>(
     warn(sink, warnings)?;
     Ok(Planned {
         repos,
+        public_ids,
         withheld,
         any_throttled,
         listing_unread,
