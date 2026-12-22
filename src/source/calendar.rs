@@ -105,7 +105,7 @@ impl Source for CalendarSource {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CalendarConfig {
+struct CalendarConfig {
     calendars: Vec<String>,
     /// Keys of the content net: an event whose text names one is never stored.
     #[serde(default)]
@@ -137,7 +137,7 @@ impl CalendarConfig {
     }
 }
 
-pub(super) fn parse_config(value: &Value) -> Result<CalendarConfig> {
+fn parse_config(value: &Value) -> Result<CalendarConfig> {
     let config =
         CalendarConfig::deserialize(value).context("parsing Calendar source configuration")?;
     if config.calendars.is_empty() {
@@ -153,6 +153,10 @@ pub(super) fn parse_config(value: &Value) -> Result<CalendarConfig> {
         }
     }
     Ok(config)
+}
+
+pub(super) fn validate_config(value: &Value) -> Result<()> {
+    ContentNet::validate_settings(&parse_config(value)?.net_lists())
 }
 
 /// Checks that `stream` has the shape of a calendar id. A calendar's cursor reads a bare RFC 3339

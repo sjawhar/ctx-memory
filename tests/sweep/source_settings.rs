@@ -16,7 +16,7 @@ fn sweep(sources: &str) -> Result<std::process::Output> {
     output
 }
 
-fn rejects_unknown_setting(kind: &str, settings: &str, key: &str) -> Result<()> {
+fn rejects_setting(kind: &str, settings: &str, key: &str, reason: &str) -> Result<()> {
     let output = sweep(&format!(
         "[[sources]]\nid = \"example-feed\"\nkind = {kind:?}\n{settings}\n"
     ))?;
@@ -26,11 +26,12 @@ fn rejects_unknown_setting(kind: &str, settings: &str, key: &str) -> Result<()> 
         error.contains(kind) && error.contains("example-feed"),
         "{error}"
     );
-    assert!(
-        error.contains("unknown field") && error.contains(key),
-        "{error}"
-    );
+    assert!(error.contains(reason) && error.contains(key), "{error}");
     Ok(())
+}
+
+fn rejects_unknown_setting(kind: &str, settings: &str, key: &str) -> Result<()> {
+    rejects_setting(kind, settings, key, "unknown field")
 }
 
 #[test]
@@ -121,6 +122,76 @@ request_budget = "many"
 }
 
 #[test]
+fn rejects_malformed_slack_exclusion_key() -> Result<()> {
+    rejects_setting(
+        "slack",
+        "workspace = \"example\"\nexclude_keys = [\"synth\"]",
+        "exclude_keys",
+        "not a project key",
+    )
+}
+
+#[test]
+fn rejects_too_short_slack_exclusion_term() -> Result<()> {
+    rejects_setting(
+        "slack",
+        "workspace = \"example\"\nexclude_terms = [\"ab\"]",
+        "exclude_terms",
+        "not a term",
+    )
+}
+
+#[test]
+fn rejects_malformed_drive_exclusion_repository() -> Result<()> {
+    rejects_setting(
+        "drive",
+        "exclude_repositories = [\"busy\"]",
+        "exclude_repositories",
+        "not a repository",
+    )
+}
+
+#[test]
+fn rejects_malformed_calendar_exclusion_key() -> Result<()> {
+    rejects_setting(
+        "calendar",
+        "calendars = [\"primary\"]\nexclude_keys = [\"SYNTH-1\"]",
+        "exclude_keys",
+        "not a project key",
+    )
+}
+
+#[test]
+fn rejects_malformed_gmail_list_id() -> Result<()> {
+    rejects_setting(
+        "gmail",
+        "exclude_list_ids = [\"busy\"]",
+        "List-ID",
+        "not a List-ID",
+    )
+}
+
+#[test]
+fn rejects_empty_github_person_login() -> Result<()> {
+    rejects_setting(
+        "github",
+        "person_login = \"\"",
+        "person_login",
+        "must not be empty",
+    )
+}
+
+#[test]
+fn rejects_gmail_eligible_only_without_a_github_person() -> Result<()> {
+    rejects_setting(
+        "gmail",
+        "github_notification_rule = \"eligible-only\"",
+        "github_notification_rule",
+        "needs exactly one github source with person_login",
+    )
+}
+
+#[test]
 fn accepts_every_builtin_and_opaque_external_settings() -> Result<()> {
     let output = sweep(
         r#"
@@ -128,17 +199,20 @@ fn accepts_every_builtin_and_opaque_external_settings() -> Result<()> {
 id = "reviews"
 kind = "github"
 request_budget = 750
+person_login = "example-user"
 
 [[sources]]
 id = "chat"
 kind = "slack"
 workspace = "example"
 exclude_terms = ["irrelevant conversation"]
+exclude_keys = ["SYNTH"]
 
 [[sources]]
 id = "mail"
 kind = "gmail"
 query = "in:inbox"
+github_notification_rule = "eligible-only"
 
 [[sources]]
 id = "files"

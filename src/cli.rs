@@ -1207,6 +1207,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
             for spec in &run.context.config.sources {
                 source::validate_settings(spec)?;
             }
+            Eligibility::configured(&run.context.config)?;
             let findings = sweep::run(&run.context.tree)?;
             run.emit("sweep", &findings, sweep::print)?;
             Ok(if findings.structural_clean() {

@@ -243,13 +243,13 @@ fn builtin(kind: &str) -> Option<Builtin> {
     Some(match kind {
         "calendar" => Builtin {
             open: || Box::new(CalendarSource::new()),
-            validate: |value, _| calendar::parse_config(value).map(drop),
+            validate: |value, _| calendar::validate_config(value),
             scheme: "gcal",
             ops: calendar::OPS,
         },
         "drive" => Builtin {
             open: || Box::new(DriveSource::new()),
-            validate: |value, _| drive::parse_config(value).map(drop),
+            validate: |value, _| drive::validate_config(value),
             scheme: "drive",
             ops: drive::OPS,
         },
@@ -261,7 +261,7 @@ fn builtin(kind: &str) -> Option<Builtin> {
         },
         "gmail" => Builtin {
             open: || Box::new(GmailSource::new()),
-            validate: |value, _| gmail::parse_config(value).map(drop),
+            validate: |value, _| gmail::validate_config(value),
             scheme: "gmail",
             ops: gmail::OPS,
         },
@@ -273,7 +273,7 @@ fn builtin(kind: &str) -> Option<Builtin> {
         },
         "slack" => Builtin {
             open: || Box::new(SlackSource::new()),
-            validate: |value, _| slack::parse_config(value).map(drop),
+            validate: |value, _| slack::validate_config(value),
             scheme: "slack",
             ops: slack::OPS,
         },

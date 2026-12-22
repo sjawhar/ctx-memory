@@ -102,7 +102,7 @@ pub(super) enum PrivateChannels {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct SlackConfig {
+struct SlackConfig {
     workspace: String,
     #[serde(default)]
     channels: Vec<String>,
@@ -145,12 +145,16 @@ const fn default_thread_poll_days() -> u32 {
     DEFAULT_THREAD_POLL_DAYS
 }
 
-pub(super) fn parse_config(value: &Value) -> Result<SlackConfig> {
+fn parse_config(value: &Value) -> Result<SlackConfig> {
     let config = SlackConfig::deserialize(value).context("parsing Slack source configuration")?;
     if config.workspace.is_empty() {
         bail!("Slack source workspace must not be empty");
     }
     Ok(config)
+}
+
+pub(super) fn validate_config(value: &Value) -> Result<()> {
+    ContentNet::validate_settings(&parse_config(value)?.exclusions.net_lists())
 }
 
 /// Checks that `stream` is a Slack conversation id a source with this configuration can read

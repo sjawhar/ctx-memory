@@ -95,7 +95,7 @@ impl Source for DriveSource {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct DriveConfig {
+struct DriveConfig {
     /// Follow every change the credential can see.
     #[serde(default = "enabled")]
     changes: bool,
@@ -151,7 +151,7 @@ const fn default_export_bytes() -> usize {
     DEFAULT_EXPORT_BYTES
 }
 
-pub(super) fn parse_config(value: &Value) -> Result<DriveConfig> {
+fn parse_config(value: &Value) -> Result<DriveConfig> {
     let config = DriveConfig::deserialize(value).context("parsing Drive source configuration")?;
     if config.meet_folder.trim().is_empty() {
         bail!("Drive source meet_folder must not be empty");
@@ -167,6 +167,10 @@ pub(super) fn parse_config(value: &Value) -> Result<DriveConfig> {
         }
     }
     Ok(config)
+}
+
+pub(super) fn validate_config(value: &Value) -> Result<()> {
+    ContentNet::validate_settings(&parse_config(value)?.net_lists())
 }
 
 /// Whether `drive` has the shape of a shared drive's id: letters, digits, underscores and dashes.
