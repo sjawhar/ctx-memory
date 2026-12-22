@@ -88,14 +88,17 @@ struct Retries {
 }
 
 impl Retries {
-    /// Whether a push that did not land is to be made again: the write has retries left, and
-    /// the request will still have been in the server less than [`RETRY_DEADLINE`] once
+    /// Whether a push that did not land at `now` is to be made again: the write has retries left,
+    /// and the request will still have been in the server less than [`RETRY_DEADLINE`] once
     /// [`PUSH_PAUSE`] has passed. A write that would only wait out the pause and then be deferred
     /// is deferred at once, so it does not hold the writer lock through the pause: a push stopped
     /// at git's 25 s limit is nearly always such a write.
-    fn another(&self) -> bool {
+    fn another(&self, now: Instant) -> bool {
         self.made < PUSH_RETRIES
-            && self.started.elapsed().saturating_add(PUSH_PAUSE) < RETRY_DEADLINE
+            && now
+                .saturating_duration_since(self.started)
+                .saturating_add(PUSH_PAUSE)
+                < RETRY_DEADLINE
     }
 }
 
@@ -928,7 +931,7 @@ fn publish(
             Push::Pushed => return Ok(None),
             Push::Rejected(why) => return Ok(Some(why)),
             Push::Unknown(why) => return Err(ApplyError::Unknown(why)),
-            Push::RemoteFailed(why) if retries.another() => {
+            Push::RemoteFailed(why) if retries.another(Instant::now()) => {
                 retries.made += 1;
                 failed = Some(why);
                 std::thread::sleep(PUSH_PAUSE);
