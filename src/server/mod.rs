@@ -2162,74 +2162,107 @@ mod tests {
             let mut answers = answered(waiting, &root)?;
 
             // A read, a context read, a marker advance and a page record that wait for the tree,
-            // which a holder keeps past their deadline.
-            let holder = shared.tree()?;
-            let window = "20260102T000000Z-0000";
-            let waiting = vec![
-                (
-                    "a read waiting for the tree",
-                    send_untimed(
-                        address,
-                        "/v1/command",
-                        Some(serde_json::json!({"argv": ["rules"]})),
-                        deadline(),
-                    ),
-                ),
-                (
-                    "a context read waiting for the tree",
-                    send_untimed(address, "/v1/context?record=index.md", None, deadline()),
-                ),
-                (
-                    "a marker advance waiting for the tree",
-                    send_untimed(
-                        address,
-                        "/v1/marker/advance",
-                        Some(serde_json::json!({"window": window, "session": "deadline"})),
-                        deadline(),
-                    ),
-                ),
-                (
-                    "a page record waiting for the tree",
-                    send_untimed(
-                        address,
-                        "/v1/marker/page",
-                        Some(serde_json::json!({
-                            "ends_at": "echo:C0EXAMPLE01/record",
-                            "session": "deadline",
-                            "window": window,
-                        })),
-                        deadline(),
-                    ),
-                ),
-            ];
-            arrived(&arrivals, 6, &root)?;
-            std::thread::sleep(tree_hold);
-            drop(holder);
-            answers.extend(answered(waiting, &root)?);
-
-            // A write that waits for the tree, which a holder keeps past its deadline.
-            let holder = shared.tree()?;
-            let waiting = vec![(
-                "a write waiting for the tree",
-                send_write_untimed(
-                    address,
-                    "/v1/records/put",
-                    serde_json::json!({
-                        "content": "---\ntype: index\n---\n# Index, again\n",
-                        "path": "index.md",
-                        "session": "deadline",
-                    }),
-                    deadline(),
-                ),
-            )];
-            arrived(&arrivals, 7, &root)?;
-            std::thread::sleep(tree_hold);
-            drop(holder);
-            answers.extend(answered(waiting, &root)?);
+            // then a write that does, each group under a holder that keeps it past their deadline.
+            let readers = || waiting_for_the_tree(address, &deadline);
+            answers.extend(held_while(
+                &shared, &arrivals, 6, tree_hold, &root, readers,
+            )?);
+            let writer = || write_waiting_for_the_tree(address, &deadline);
+            answers.extend(held_while(&shared, &arrivals, 7, tree_hold, &root, writer)?);
             Ok(answers)
         })();
         std::fs::remove_dir_all(&root)?;
         answers
+    }
+
+    /// Requests on their own threads, each named for the answers it is checked against.
+    type Waiting = Vec<(&'static str, std::thread::JoinHandle<Result<u16>>)>;
+
+    /// Sends a read, a context read, a marker advance and a page record to `address`, each naming
+    /// the deadline `deadline` gives, for [`waits_then_answers`]'s first group on the tree.
+    fn waiting_for_the_tree(
+        address: std::net::SocketAddr,
+        deadline: &impl Fn() -> Option<String>,
+    ) -> Waiting {
+        let window = "20260102T000000Z-0000";
+        vec![
+            (
+                "a read waiting for the tree",
+                send_untimed(
+                    address,
+                    "/v1/command",
+                    Some(serde_json::json!({"argv": ["rules"]})),
+                    deadline(),
+                ),
+            ),
+            (
+                "a context read waiting for the tree",
+                send_untimed(address, "/v1/context?record=index.md", None, deadline()),
+            ),
+            (
+                "a marker advance waiting for the tree",
+                send_untimed(
+                    address,
+                    "/v1/marker/advance",
+                    Some(serde_json::json!({"window": window, "session": "deadline"})),
+                    deadline(),
+                ),
+            ),
+            (
+                "a page record waiting for the tree",
+                send_untimed(
+                    address,
+                    "/v1/marker/page",
+                    Some(serde_json::json!({
+                        "ends_at": "echo:C0EXAMPLE01/record",
+                        "session": "deadline",
+                        "window": window,
+                    })),
+                    deadline(),
+                ),
+            ),
+        ]
+    }
+
+    /// Sends a write to `address`, naming the deadline `deadline` gives, sent again while the
+    /// server defers it ([`send_write_untimed`]), for [`waits_then_answers`]'s second group on the
+    /// tree.
+    fn write_waiting_for_the_tree(
+        address: std::net::SocketAddr,
+        deadline: &impl Fn() -> Option<String>,
+    ) -> Waiting {
+        vec![(
+            "a write waiting for the tree",
+            send_write_untimed(
+                address,
+                "/v1/records/put",
+                serde_json::json!({
+                    "content": "---\ntype: index\n---\n# Index, again\n",
+                    "path": "index.md",
+                    "session": "deadline",
+                }),
+                deadline(),
+            ),
+        )]
+    }
+
+    /// Holds the tree while the requests `send` makes wait for it: from before they are sent until
+    /// the server has counted `count` requests in all, then `hold` past that moment. Answers each
+    /// of them ([`answered`]).
+    fn held_while(
+        shared: &Shared,
+        arrivals: &std::sync::atomic::AtomicUsize,
+        count: usize,
+        hold: std::time::Duration,
+        root: &std::path::Path,
+        send: impl FnOnce() -> Waiting,
+    ) -> Result<Answers> {
+        let holder = shared.tree()?;
+        let waiting = send();
+        arrived(arrivals, count, root)?;
+        std::thread::sleep(hold);
+        drop(holder);
+        answered(waiting, root)
     }
 
     /// How long the no-deadline control holds the tree once its requests have arrived: 5 s past
