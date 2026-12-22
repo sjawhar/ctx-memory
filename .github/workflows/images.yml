@@ -226,7 +226,7 @@ jobs:
           repo="ghcr.io/${GITHUB_REPOSITORY,,}/$IMAGE"
           printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           docker tag "$LOCAL" "$repo:$VERSION"
-          docker push --quiet "$repo:$VERSION"
+          docker push "$repo:$VERSION"
           # The digest is the registry's for the version tag. The local image, the one the smoke
           # test ran, must be what was pushed there, because the attestation below names that
           # digest.
