@@ -33,6 +33,40 @@ fn the_findings_cache_reuses_only_the_matching_commit() -> Result<()> {
     Ok(())
 }
 
+/// A push that did not land is made again only while the write has retries left and the
+/// request will still be inside [`super::RETRY_DEADLINE`] once [`super::PUSH_PAUSE`] has passed:
+/// a write that would only wait out the pause and then be deferred is deferred at once, without
+/// holding the writer lock through the pause. A push stopped at git's 25 s limit is almost always
+/// such a write.
+#[test]
+fn a_push_is_made_again_only_if_the_retry_would_start_inside_the_window() -> Result<()> {
+    let ago = |seconds| {
+        std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(seconds))
+            .context("the clock cannot go back that far")
+    };
+    for (started, made, expected) in [
+        (ago(0)?, 0, true),
+        (ago(0)?, 1, true),
+        (ago(0)?, super::PUSH_RETRIES, false),
+        // 25 s in, the retry would start about 27 s in: inside the 30 s window, with 3 s to spare
+        // for a loaded machine between building `started` and the check.
+        (ago(25)?, 0, true),
+        // 29 s in, the pause alone would take it past the window.
+        (ago(29)?, 0, false),
+        (ago(31)?, 0, false),
+    ] {
+        let retries = super::Retries { started, made };
+        assert_eq!(
+            retries.another(),
+            expected,
+            "{:?} in, {made} retries made",
+            started.elapsed()
+        );
+    }
+    Ok(())
+}
+
 /// A delete in a change removes a record, so one that expects `absent` is the caller's
 /// error, refused before the tree is touched. Control: the same change with the record's
 /// hash is taken, and a put in it that expects `absent` is too.

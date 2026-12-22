@@ -143,12 +143,16 @@ pub(super) fn deferred(shared: &Shared, route: &str, message: &str, pause: u64) 
 /// Every push of the write failed on the remote's side or was stopped at its time limit, and
 /// the remote does not hold the commit, so nothing was published and the clone is back where
 /// the write found it. The answer is `503` with `Retry-After` of [`REMOTE_PAUSE`] seconds, and
-/// the line on standard error is `write deferred: <route> 503 the remote failed … <reason>`,
-/// where the reason says which: what git printed for the push, or `timed out`. The line keeps
-/// its words for a push stopped at its limit too, since an alert matches `the remote failed`.
+/// the line on standard error is `write deferred: <route> 503 the remote failed every push on its
+/// own side or did not take it within git's 25 s limit; … <reason>`, where the reason says which:
+/// what git printed for the push, or `timed out`. It starts `the remote failed ` in both cases,
+/// since an alert matches those words.
 pub(super) fn remote_failed(shared: &Shared, route: &str, message: &str) -> Response {
-    let why =
-        format!("the remote failed every push on its own side; ask again in {REMOTE_PAUSE} s");
+    let why = format!(
+        "the remote failed every push on its own side or did not take it within git's {} s \
+         limit; ask again in {REMOTE_PAUSE} s",
+        crate::git::NETWORK_TIMEOUT.as_secs()
+    );
     defer(shared, route, &why, message, REMOTE_PAUSE)
 }
 

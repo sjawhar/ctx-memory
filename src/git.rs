@@ -972,8 +972,8 @@ impl Repo {
     /// - a remote that could not be asked: [`Push::Unknown`];
     /// - a remote that does not hold `HEAD`, after a push that failed on its side
     ///   (`git::push_failure` reads that from what git printed) or was stopped at its time limit:
-    ///   [`Push::RemoteFailed`], and the same push may land when it is made again, since this one
-    ///   published nothing;
+    ///   [`Push::RemoteFailed`], and the same push may land when it is made again, since the
+    ///   remote did not hold it when asked;
     /// - anything else did not take the push, and is an error.
     ///
     /// A caller is never told a published write failed.
@@ -1209,8 +1209,8 @@ pub enum Push {
     /// why.
     Unknown(String),
     /// The push failed on the remote's side or was stopped at its time limit, and the remote,
-    /// asked afterwards, does not hold the commit and has not moved on; why. The push published
-    /// nothing, so the same push may land when it is made again.
+    /// asked afterwards, does not hold the commit and has not moved on; why. The remote did not
+    /// hold the push when asked, so the same push may land when it is made again.
     RemoteFailed(String),
 }
 

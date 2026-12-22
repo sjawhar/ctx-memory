@@ -73,9 +73,10 @@ const PUSH_PAUSE: Duration = Duration::from_secs(2);
 /// check before each push reads Cloud Storage, so a retry is not bounded by its own count.
 /// Instead a push is made again only when the request has been in the server less than this,
 /// the identification of its caller and its waits for the index and the tree included, checked
-/// right before the push, after the pause and the lease check. A retry's push and its fetch
-/// then end within 30 + 26 + 26 = 82 seconds of the request reaching the server, inside the
-/// client's 120. A remote that fails fast, as the one that refused with `(failure)` did, is
+/// right before the push, after the pause and the lease check; a write that would fail that check
+/// once the pause is over is deferred before the pause ([`Retries::another`]). A retry's push and
+/// its fetch then end within 30 + 26 + 26 = 82 seconds of the request reaching the server, inside
+/// the client's 120. A remote that fails fast, as the one that refused with `(failure)` did, is
 /// retried; a write that got there slowly is deferred to the client at once.
 const RETRY_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -84,6 +85,18 @@ const RETRY_DEADLINE: Duration = Duration::from_secs(30);
 struct Retries {
     started: Instant,
     made: u32,
+}
+
+impl Retries {
+    /// Whether a push that did not land is to be made again: the write has retries left, and
+    /// the request will still have been in the server less than [`RETRY_DEADLINE`] once
+    /// [`PUSH_PAUSE`] has passed. A write that would only wait out the pause and then be deferred
+    /// is deferred at once, so it does not hold the writer lock through the pause: a push stopped
+    /// at git's 25 s limit is nearly always such a write.
+    fn another(&self) -> bool {
+        self.made < PUSH_RETRIES
+            && self.started.elapsed().saturating_add(PUSH_PAUSE) < RETRY_DEADLINE
+    }
 }
 
 impl From<anyhow::Error> for ApplyError {
@@ -888,12 +901,12 @@ fn commit_message(change: &Change, paths: &[String], session: &str) -> String {
 /// clone's next pull takes it back, so neither answer loses it.
 ///
 /// A push that failed on the remote's side or was stopped at its time limit, after which the
-/// remote does not hold the commit,
-/// is made again after [`PUSH_PAUSE`], while the write has [`Retries`] left, each a line on
-/// standard error. Each is the same push of the same commit: nothing in the clone changes
-/// between them. Each asks the remote again what it holds, as every push does: a remote that
-/// took the commit after all answers the push as one it already holds, or git refuses it and
-/// [`Repo::push`] finds the commit on the remote, and either is [`Push::Pushed`].
+/// remote does not hold the commit, is made again after [`PUSH_PAUSE`] while the write has
+/// [`Retries`] left ([`Retries::another`]), each a line on standard error. Each is the same push
+/// of the same commit: nothing in the clone changes between them. Each asks the remote again what
+/// it holds, as every push does: a remote that took the commit after all answers the push as one
+/// it already holds, or git refuses it and [`Repo::push`] finds the commit on the remote, and
+/// either is [`Push::Pushed`].
 fn publish(
     shared: &Shared,
     repo: &Repo,
@@ -915,7 +928,7 @@ fn publish(
             Push::Pushed => return Ok(None),
             Push::Rejected(why) => return Ok(Some(why)),
             Push::Unknown(why) => return Err(ApplyError::Unknown(why)),
-            Push::RemoteFailed(why) if retries.made < PUSH_RETRIES => {
+            Push::RemoteFailed(why) if retries.another() => {
                 retries.made += 1;
                 failed = Some(why);
                 std::thread::sleep(PUSH_PAUSE);
