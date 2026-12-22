@@ -242,11 +242,47 @@ fn a_check_judges_the_age_after_it_reads_the_object() -> Result<()> {
     Ok(())
 }
 
+/// Runs `then` while `lease`'s renewal is under way: the renewal's write has landed and moved
+/// the object's generation, and the fake storage holds its answer until `then` has returned.
+/// Answers what `then` answered, once the renewal has returned too. The gate opens when it is
+/// dropped, so a setup that fails early leaves no renewal waiting.
+fn during_a_late_renewal<T>(
+    cloud: &Cloud,
+    lease: &Lease,
+    then: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let (before, _) = cloud.held_by("server")?;
+    let gate = cloud.storage.gate_next_write_answer()?;
+    std::thread::scope(|scope| -> Result<T> {
+        let renewal = scope.spawn(|| lease.renew());
+        let answered = (|| -> Result<T> {
+            let waited = std::time::Instant::now();
+            while cloud.storage.generation("server")? == Some(before) {
+                anyhow::ensure!(
+                    waited.elapsed() < std::time::Duration::from_secs(30),
+                    "the renewal never reached the storage"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            anyhow::ensure!(
+                !renewal.is_finished(),
+                "the renewal returned while its answer was held, so this test checks nothing"
+            );
+            then()
+        })();
+        gate.open();
+        renewal
+            .join()
+            .map_err(|_| anyhow!("the renewal panicked"))??;
+        answered
+    })
+}
+
 /// A renewal's write moves the object's generation before the holder hears the new one. A
 /// check that read the object in that gap saw a generation newer than the one this copy had
 /// recorded and called the lease taken over, so the server gave a live lease up and refused
-/// writes until it could take it again. A check now waits for a renewal under way, so it
-/// compares the object with the generation that renewal got.
+/// writes until it could take it again. A check now reads the object's holder: a newer
+/// generation in this copy's exact name is this copy's own write, and the check takes it.
 #[test]
 fn a_check_during_a_renewal_whose_answer_is_late_keeps_the_lease() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
@@ -259,39 +295,16 @@ fn a_check_during_a_renewal_whose_answer_is_late_keeps_the_lease() -> Result<()>
         "server@one",
         frozen(at("2026-10-27T12:00:00Z")?),
     )?;
-    let (before, _) = cloud.held_by("server")?;
-    cloud
-        .storage
-        .hold_write_answers(std::time::Duration::from_secs(3))?;
-    let checked = std::thread::scope(|scope| -> Result<Result<()>> {
-        let renewal = scope.spawn(|| lease.renew());
-        // The renewal's write has landed; its answer is still held.
-        let waited = std::time::Instant::now();
-        while cloud.storage.generation("server")? == Some(before) {
-            anyhow::ensure!(
-                waited.elapsed() < std::time::Duration::from_secs(30),
-                "the renewal never reached the storage"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        anyhow::ensure!(
-            !renewal.is_finished(),
-            "the renewal's answer came before the check, so this test checks nothing"
-        );
-        let checked = lease.check();
-        renewal
-            .join()
-            .map_err(|_| anyhow!("the renewal panicked"))??;
-        Ok(checked)
-    })?;
+
+    let checked = during_a_late_renewal(&cloud, &lease, || Ok(lease.check()))?;
 
     checked.context("a check during this copy's own renewal called the lease taken over")?;
     Ok(())
 }
 
 /// The control for [`a_check_during_a_renewal_whose_answer_is_late_keeps_the_lease`]: another
-/// copy that takes the lease over while this copy's renewal waits for its answer still fails
-/// this copy's check, which compares the object with the generation the renewal got.
+/// copy that takes the lease over while this copy's renewal waits for its answer writes the
+/// object in its own name, and this copy's check still says the lease was taken over.
 #[test]
 fn a_takeover_during_a_renewal_whose_answer_is_late_still_fails_the_check() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
@@ -300,22 +313,10 @@ fn a_takeover_during_a_renewal_whose_answer_is_late_still_fails_the_check() -> R
     let cloud = Cloud::start()?;
     let start = at("2026-10-27T12:00:00Z")?;
     let lease = Lease::acquire_with(BUCKET, "server", "server@one", frozen(start))?;
-    let (before, _) = cloud.held_by("server")?;
-    cloud
-        .storage
-        .hold_write_answers(std::time::Duration::from_secs(3))?;
-    let checked = std::thread::scope(|scope| -> Result<Result<()>> {
-        let renewal = scope.spawn(|| lease.renew());
-        let waited = std::time::Instant::now();
-        while cloud.storage.generation("server")? == Some(before) {
-            anyhow::ensure!(
-                waited.elapsed() < std::time::Duration::from_secs(30),
-                "the renewal never reached the storage"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+
+    let checked = during_a_late_renewal(&cloud, &lease, || {
         // Another copy, whose clock is past the takeover window, takes the lease while the
-        // renewal's answer is held; its own answer is held too.
+        // renewal's answer is held.
         let other = Lease::acquire_with(
             BUCKET,
             "server",
@@ -323,9 +324,6 @@ fn a_takeover_during_a_renewal_whose_answer_is_late_still_fails_the_check() -> R
             frozen(start + Duration::seconds(121)),
         )?;
         let checked = lease.check();
-        renewal
-            .join()
-            .map_err(|_| anyhow!("the renewal panicked"))??;
         drop(other);
         Ok(checked)
     })?;
@@ -379,13 +377,67 @@ fn a_check_after_a_renewal_whose_answer_was_lost_keeps_the_lease() -> Result<()>
     lease
         .check()
         .context("a check after this copy's own lost renewal called the lease taken over")?;
+    let before = cloud.storage.writes()?.len();
     lease.renew()?;
 
+    // One write, over the lost write's generation: a check that passed without recording it
+    // would leave the renewal to write over the old one, be refused, and only then recover.
     let writes = cloud.storage.writes()?;
+    let renewal = writes.get(before..).unwrap_or_default();
     assert_eq!(
-        last_precondition(&writes)?,
+        renewal.len(),
+        1,
+        "the renewal after the check wrote {} times",
+        renewal.len()
+    );
+    assert_eq!(
+        last_precondition(renewal)?,
         lost.to_string(),
         "the next renewal did not write over the generation the check took"
+    );
+    Ok(())
+}
+
+/// The age a check judges after it reads the object's holder is the age when those reads end:
+/// they take as long as Cloud Storage takes, and a check that took this copy's own write after
+/// a holder crossed the line while it read would let a push follow.
+#[test]
+fn a_check_that_takes_its_own_write_judges_the_age_after_reading_it() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let cloud = Cloud::start()?;
+    let start = at("2026-10-27T12:00:00Z")?;
+    let storage = Arc::clone(&cloud.storage);
+    let first = Arc::new(AtomicUsize::new(usize::MAX));
+    let seen = Arc::clone(&first);
+    // Ninety-five seconds pass once Cloud Storage has answered the check's own read of the
+    // generation, while the check reads the object's holder.
+    let clock = Clock::from_fn(move || {
+        let answered = reads(&storage).unwrap_or_default();
+        if answered > seen.load(Ordering::SeqCst) {
+            start + Duration::seconds(95)
+        } else {
+            start
+        }
+    });
+    let lease = Lease::acquire_with(BUCKET, "server", "server@one", clock)?;
+    cloud.storage.drop_write_answers(1)?;
+    anyhow::ensure!(
+        lease.renew().is_err(),
+        "the renewal's answer was not lost, so this test checks nothing"
+    );
+    first.store(reads(&cloud.storage)? + 1, Ordering::SeqCst);
+
+    let checked = lease.check();
+
+    let refused =
+        message(&checked.err().context(
+            "a check took its own write for a holder that crossed the line while it read",
+        )?);
+    assert!(
+        refused.contains("renew"),
+        "the holder does not say why it stopped: {refused}"
     );
     Ok(())
 }

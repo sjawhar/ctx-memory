@@ -336,6 +336,9 @@ impl Lease {
             // A renewal of this copy's whose write landed but whose answer is late or lost left
             // the object a generation on, in this copy's name: that write is this copy's to take.
             Some(current) if self.held.own_write_newer_than(held_after)? == Some(current) => {
+                // Those reads take as long as Cloud Storage takes, so the age and the loss are
+                // judged again after them, as after the read above.
+                self.check_local(reserve)?;
                 let mut state = self.held.state()?;
                 state.generation = state.generation.max(current);
                 Ok(())
