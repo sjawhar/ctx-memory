@@ -113,7 +113,7 @@ pub(crate) fn run_with_limit(
     request: &Request,
     sink: &mut dyn FnMut(Message) -> Result<()>,
     limit: &mut RunLimit,
-    capture: Option<&capture::Capture>,
+    capture: Option<&mut capture::Capture>,
 ) -> Result<()> {
     match request {
         Request::Fetch(request) => {

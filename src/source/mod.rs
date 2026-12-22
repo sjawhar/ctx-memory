@@ -202,21 +202,26 @@ pub trait Source {
     fn run(&self, request: &Request, sink: &mut dyn FnMut(Message) -> Result<()>) -> Result<()>;
 }
 
-/// State owned by one fetch and moved to its GitHub source lane after seeding.
+/// State owned by one fetch and borrowed by its GitHub source lane after seeding.
 #[derive(Default)]
 pub(crate) struct FetchRun {
     github: github::RunLimit,
-    github_capture: Option<std::sync::Arc<github::capture::Capture>>,
+    github_capture: Option<github::capture::Capture>,
 }
 
 impl FetchRun {
-    pub(crate) fn with_github_capture(
-        github_capture: Option<std::sync::Arc<github::capture::Capture>>,
-    ) -> Self {
+    pub(crate) fn with_github_capture(github_capture: Option<github::capture::Capture>) -> Self {
         Self {
             github_capture,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn publish_github_capture(self) -> Result<()> {
+        if let Some(capture) = self.github_capture {
+            capture.publish()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn owns(kind: &str) -> bool {
@@ -244,7 +249,7 @@ impl FetchRun {
             request,
             sink,
             &mut self.github,
-            self.github_capture.as_deref(),
+            self.github_capture.as_mut(),
         )
     }
 }

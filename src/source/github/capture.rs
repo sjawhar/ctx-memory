@@ -3,9 +3,8 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
-use anyhow::{anyhow, bail, Context as _, Result};
+use anyhow::{bail, Context as _, Result};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -31,7 +30,7 @@ struct Evidence {
 
 pub(crate) struct Capture {
     path: PathBuf,
-    evidence: Mutex<Option<Evidence>>,
+    evidence: Option<Evidence>,
 }
 
 impl Capture {
@@ -46,17 +45,12 @@ impl Capture {
         }
         Ok(Some(Self {
             path,
-            evidence: Mutex::new(None),
+            evidence: None,
         }))
     }
 
-    pub(crate) fn publish(&self) -> Result<()> {
-        let Some(evidence) = self
-            .evidence
-            .lock()
-            .map_err(|_| anyhow!("GitHub capture lock poisoned"))?
-            .take()
-        else {
+    pub(in crate::source) fn publish(self) -> Result<()> {
+        let Some(evidence) = self.evidence else {
             return Ok(());
         };
         crate::atomic::create_private(&self.path, |file| {
@@ -68,24 +62,20 @@ impl Capture {
 pub(super) fn run<C: GithubApi>(
     api: &C,
     scheme: &str,
-    output: Option<&Capture>,
+    output: Option<&mut Capture>,
     fetch: impl FnOnce(&Recording<'_, C>) -> Result<()>,
 ) -> Result<()> {
     let capture = Recording {
         api,
         scheme,
-        evidence: output.map(|_| RefCell::new(Evidence::default())),
+        evidence: output.is_some().then(|| RefCell::new(Evidence::default())),
     };
     fetch(&capture)?;
     if let Some((output, evidence)) = output.zip(capture.evidence) {
-        let mut saved = output
-            .evidence
-            .lock()
-            .map_err(|_| anyhow!("GitHub capture lock poisoned"))?;
-        if saved.is_some() {
+        if output.evidence.is_some() {
             bail!("GitHub comment capture needs a single GitHub source");
         }
-        *saved = Some(evidence.into_inner());
+        output.evidence = Some(evidence.into_inner());
     }
     Ok(())
 }

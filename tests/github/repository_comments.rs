@@ -466,7 +466,11 @@ fn a_capture_appears_only_after_a_successful_fetch_and_never_overwrites() -> Res
     );
 
     let refused = fetch()?;
-    assert!(!refused.status.success());
+    let stderr = String::from_utf8(refused.stderr)?;
+    assert!(
+        !refused.status.success() && stderr.contains("GitHub comment capture already exists"),
+        "{stderr}"
+    );
     assert_eq!(std::fs::read(&capture)?, contents);
 
     // Another writer can create the destination after the preflight check.
@@ -484,7 +488,13 @@ fn a_capture_appears_only_after_a_successful_fetch_and_never_overwrites() -> Res
             }),
         ));
     let raced = fetch()?;
-    assert!(!raced.status.success());
+    let stderr = String::from_utf8(raced.stderr)?;
+    assert!(
+        !raced.status.success()
+            && stderr.contains("publishing new private file")
+            && stderr.contains("File exists"),
+        "{stderr}"
+    );
     assert_eq!(std::fs::read(capture)?, b"other writer");
     Ok(())
 }
