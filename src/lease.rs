@@ -94,11 +94,23 @@ impl std::fmt::Debug for Clock {
     }
 }
 
-/// A held lease. It is renewed in the background until it is released or dropped.
+/// A held lease. It is renewed in the background until it is released or dropped, unless it
+/// was taken with [`Renewal::ByHand`].
 #[derive(Debug)]
 pub struct Lease {
     held: Arc<Held>,
     renewal: Option<JoinHandle<()>>,
+}
+
+/// How a taken lease is renewed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Renewal {
+    /// A background thread renews it every `interval`: every 30 seconds for a lease taken with
+    /// [`Lease::acquire`] or [`Lease::acquire_with`].
+    Every(Wait),
+    /// No background thread: only [`Lease::renew`] renews it. For a test that drives each
+    /// renewal itself, so that a slow machine adds none in the middle.
+    ByHand,
 }
 
 /// Everything the holder and its renewal thread share.
@@ -249,12 +261,34 @@ impl Lease {
         Self::acquire_with(bucket, object, holder, Clock::system())
     }
 
-    /// Takes the lease, reading "now" from `clock`.
+    /// Takes the lease, reading "now" from `clock`, and renews it in the background every 30
+    /// seconds.
     ///
     /// # Errors
     ///
     /// As [`Lease::acquire`].
     pub fn acquire_with(bucket: &str, object: &str, holder: &str, clock: Clock) -> Result<Self> {
+        Self::acquire_with_renewal(
+            bucket,
+            object,
+            holder,
+            clock,
+            Renewal::Every(Wait::from_secs(RENEW.unsigned_abs())),
+        )
+    }
+
+    /// Takes the lease as [`Lease::acquire_with`] does, renewed as `renewal` says.
+    ///
+    /// # Errors
+    ///
+    /// As [`Lease::acquire`].
+    pub fn acquire_with_renewal(
+        bucket: &str,
+        object: &str,
+        holder: &str,
+        clock: Clock,
+        renewal: Renewal,
+    ) -> Result<Self> {
         let held = Arc::new(Held::new(bucket, object, holder, clock)?);
         // Two leases in one name would each take the other's writes as their own. So the name
         // is reserved before any request, and stays reserved until the lease has been given up
@@ -273,11 +307,8 @@ impl Lease {
             }
             holding.push(Arc::clone(&held));
         }
-        match Self::take(&held) {
-            Ok(renewal) => Ok(Self {
-                held,
-                renewal: Some(renewal),
-            }),
+        match Self::take(&held, renewal) {
+            Ok(renewal) => Ok(Self { held, renewal }),
             Err(error) => {
                 unregister(&held);
                 Err(error)
@@ -285,8 +316,9 @@ impl Lease {
         }
     }
 
-    /// Takes the lease whose name `held` reserved, and starts its renewal.
-    fn take(held: &Arc<Held>) -> Result<std::thread::JoinHandle<()>> {
+    /// Takes the lease whose name `held` reserved, and starts its renewal unless `renewal` says
+    /// it is renewed by hand.
+    fn take(held: &Arc<Held>, renewal: Renewal) -> Result<Option<JoinHandle<()>>> {
         let object = &held.object;
         let now = held.clock.now();
         // The generation is read before the content, never after: a content read that is newer
@@ -352,10 +384,14 @@ impl Lease {
             lost: None,
             released: false,
         })?;
+        let Renewal::Every(interval) = renewal else {
+            return Ok(None);
+        };
         let renewing = Arc::clone(held);
         std::thread::Builder::new()
             .name(format!("ctx-lease-{object}"))
-            .spawn(move || renew_until_stopped(&renewing))
+            .spawn(move || renew_until_stopped(&renewing, interval))
+            .map(Some)
             .with_context(|| format!("starting the renewal of the {object} lease"))
     }
 
@@ -611,10 +647,10 @@ static NONCE: LazyLock<String> = LazyLock::new(|| {
     format!("{:016x}", hasher.finish())
 });
 
-/// Renews every 30 seconds until the lease is released, dropped, or lost.
-fn renew_until_stopped(held: &Held) {
+/// Renews every `interval` until the lease is released, dropped, or lost.
+fn renew_until_stopped(held: &Held, interval: Wait) {
     loop {
-        match held.sleep_until_renewal() {
+        match held.sleep_until_renewal(interval) {
             Ok(true) | Err(_) => return,
             Ok(false) => {}
         }
@@ -687,19 +723,15 @@ impl Held {
         (age, left)
     }
 
-    /// Waits for the next renewal, and reports whether the lease is stopping instead.
-    fn sleep_until_renewal(&self) -> Result<bool> {
+    /// Waits `interval` for the next renewal, and reports whether the lease is stopping instead.
+    fn sleep_until_renewal(&self, interval: Wait) -> Result<bool> {
         let stopping = self
             .stopping
             .lock()
             .map_err(|_| anyhow!("the {} lease state was poisoned", self.object))?;
         let (stopping, _) = self
             .wake
-            .wait_timeout_while(
-                stopping,
-                Wait::from_secs(RENEW.unsigned_abs()),
-                |stopping| !*stopping,
-            )
+            .wait_timeout_while(stopping, interval, |stopping| !*stopping)
             .map_err(|_| anyhow!("the {} lease state was poisoned", self.object))?;
         Ok(*stopping)
     }

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{anyhow, Context as _, Result};
 use chrono::{DateTime, Duration, Utc};
-use ctx_memory::lease::{self, Clock, Lease};
+use ctx_memory::lease::{self, Clock, Lease, Renewal};
 use serde_json::{json, Value};
 
 use crate::fixtures::{frozen, reads, Cloud, BUCKET};
@@ -28,6 +28,13 @@ fn movable(start: DateTime<Utc>) -> (Clock, Arc<Mutex<DateTime<Utc>>>) {
 
 fn message(error: &anyhow::Error) -> String {
     format!("{error:#}")
+}
+
+/// Takes `object`'s lease as `holder`, with no background renewal: these tests drive every
+/// renewal themselves, and a background one, due after 30 s of real time, would land in the
+/// middle of a test that a starved machine has slowed past 30 s.
+fn by_hand(object: &str, holder: &str, clock: Clock) -> Result<Lease> {
+    Lease::acquire_with_renewal(BUCKET, object, holder, clock, Renewal::ByHand)
 }
 
 /// The `ifGenerationMatch` of the last write the fake storage received.
@@ -155,7 +162,7 @@ fn a_renewal_moves_the_generation_and_keeps_the_lease() -> Result<()> {
     let start = at("2026-10-27T12:00:00Z")?;
     let (clock, now) = movable(start);
 
-    let lease = Lease::acquire_with(BUCKET, "fetch", "fetch@one", clock)?;
+    let lease = by_hand("fetch", "fetch@one", clock)?;
     let (first, _) = cloud.held_by("fetch")?;
     *now.lock().unwrap_or_else(PoisonError::into_inner) = start + Duration::seconds(95);
     lease.renew()?;
@@ -185,7 +192,7 @@ fn a_holder_that_cannot_renew_stops_before_the_takeover_window() -> Result<()> {
     let start = at("2026-10-27T12:00:00Z")?;
     let (clock, now) = movable(start);
 
-    let lease = Lease::acquire_with(BUCKET, "server", "server@one", clock)?;
+    let lease = by_hand("server", "server@one", clock)?;
     lease.check()?;
     *now.lock().unwrap_or_else(PoisonError::into_inner) = start + Duration::seconds(95);
     let stale = lease.check();
@@ -226,7 +233,7 @@ fn a_check_judges_the_age_after_it_reads_the_object() -> Result<()> {
         }
     });
 
-    let lease = Lease::acquire_with(BUCKET, "server", "server@one", clock)?;
+    let lease = by_hand("server", "server@one", clock)?;
     taken.store(reads(&cloud.storage)?, Ordering::SeqCst);
     let checked = lease.check();
 
@@ -302,12 +309,7 @@ fn a_check_during_a_renewal_whose_answer_is_late_keeps_the_lease() -> Result<()>
         return Ok(());
     }
     let cloud = Cloud::start()?;
-    let lease = Lease::acquire_with(
-        BUCKET,
-        "server",
-        "server@one",
-        frozen(at("2026-10-27T12:00:00Z")?),
-    )?;
+    let lease = by_hand("server", "server@one", frozen(at("2026-10-27T12:00:00Z")?))?;
 
     let checked = during_a_late_renewal(&cloud, &lease, || Ok(lease.check()))?;
 
@@ -325,13 +327,12 @@ fn a_takeover_during_a_renewal_whose_answer_is_late_still_fails_the_check() -> R
     }
     let cloud = Cloud::start()?;
     let start = at("2026-10-27T12:00:00Z")?;
-    let lease = Lease::acquire_with(BUCKET, "server", "server@one", frozen(start))?;
+    let lease = by_hand("server", "server@one", frozen(start))?;
 
     let checked = during_a_late_renewal(&cloud, &lease, || {
         // Another copy, whose clock is past the takeover window, takes the lease while the
         // renewal's answer is held.
-        let other = Lease::acquire_with(
-            BUCKET,
+        let other = by_hand(
             "server",
             "server@two",
             frozen(start + Duration::seconds(121)),
@@ -357,7 +358,7 @@ fn a_takeover_during_a_renewal_whose_answer_is_late_still_fails_the_check() -> R
 /// to that renewal's write dropped: the object moves on in this copy's name while this copy
 /// still records the generation before. Answers the lease and the generation the object holds.
 fn lease_with_a_lost_renewal(cloud: &Cloud, start: DateTime<Utc>) -> Result<(Lease, i64)> {
-    let lease = Lease::acquire_with(BUCKET, "server", "server@one", frozen(start))?;
+    let lease = by_hand("server", "server@one", frozen(start))?;
     let (before, _) = cloud.held_by("server")?;
     cloud.storage.drop_write_answers(1)?;
     let renewed = lease.renew();
@@ -436,7 +437,7 @@ fn a_check_that_takes_its_own_write_judges_the_age_after_reading_it() -> Result<
             *reading.lock().unwrap_or_else(PoisonError::into_inner)
         }
     });
-    let lease = Lease::acquire_with(BUCKET, "server", "server@one", clock)?;
+    let lease = by_hand("server", "server@one", clock)?;
     // A renewal at 30 s whose write lands and whose answer is lost.
     *base.lock().unwrap_or_else(PoisonError::into_inner) = start + Duration::seconds(30);
     cloud.storage.drop_write_answers(1)?;
@@ -452,7 +453,7 @@ fn a_check_that_takes_its_own_write_judges_the_age_after_reading_it() -> Result<
 
     let checked = lease.check();
     // At that same moment another copy finds the lost write 130 s old and takes the lease.
-    let other = Lease::acquire_with(BUCKET, "server", "server@two", frozen(late))
+    let other = by_hand("server", "server@two", frozen(late))
         .context("another copy could not take the lease over, so this test checks nothing")?;
     drop(other);
 
@@ -508,7 +509,7 @@ fn a_check_keeps_the_lease_when_its_own_renewal_lands_while_it_reads() -> Result
         }
         now
     });
-    let lease = Lease::acquire_with(BUCKET, "server", "server@one", clock)?;
+    let lease = by_hand("server", "server@one", clock)?;
     *base.lock().unwrap_or_else(PoisonError::into_inner) = start + Duration::seconds(30);
     cloud.storage.drop_write_answers(1)?;
     anyhow::ensure!(
@@ -565,8 +566,7 @@ fn a_takeover_after_a_lost_renewal_answer_still_fails_the_check_and_the_renewal(
     let cloud = Cloud::start()?;
     let start = at("2026-10-27T12:00:00Z")?;
     let (lease, _) = lease_with_a_lost_renewal(&cloud, start)?;
-    let other = Lease::acquire_with(
-        BUCKET,
+    let other = by_hand(
         "server",
         "server@two",
         frozen(start + Duration::seconds(121)),
@@ -600,7 +600,7 @@ fn an_older_object_in_this_copys_name_is_not_taken() -> Result<()> {
     }
     let cloud = Cloud::start()?;
     let start = at("2026-10-27T12:00:00Z")?;
-    let lease = Lease::acquire_with(BUCKET, "server", "server@one", frozen(start))?;
+    let lease = by_hand("server", "server@one", frozen(start))?;
     let (first, held) = cloud.held_by("server")?;
     lease.renew()?;
     cloud.storage.plant("server", first, &held)?;
@@ -668,6 +668,49 @@ fn a_released_lease_is_free_at_once() -> Result<()> {
     Ok(())
 }
 
+/// A lease taken with [`Lease::acquire_with`], as every production caller takes one, renews
+/// itself in the background every 30 s. Its first renewal lands no sooner than 25 s after the
+/// acquisition returns (the renewal thread starts its wait just before that), over the
+/// acquisition's generation, and well inside the 120 s takeover window.
+#[test]
+fn a_lease_taken_with_acquire_with_renews_itself_every_30_seconds() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let cloud = Cloud::start()?;
+    let lease = Lease::acquire_with(
+        BUCKET,
+        "server",
+        "server@one",
+        frozen(at("2026-10-27T12:00:00Z")?),
+    )?;
+    let acquired = std::time::Instant::now();
+    let (taken, _) = cloud.held_by("server")?;
+    let before = cloud.storage.writes()?.len();
+
+    while cloud.storage.writes()?.len() == before {
+        anyhow::ensure!(
+            acquired.elapsed() < std::time::Duration::from_secs(120),
+            "the lease did not renew itself within 120 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    let renewed = acquired.elapsed();
+    anyhow::ensure!(
+        renewed >= std::time::Duration::from_secs(25),
+        "the lease renewed itself {renewed:?} after it was taken, sooner than every 30 s"
+    );
+    let writes = cloud.storage.writes()?;
+    assert_eq!(
+        last_precondition(writes.get(before..).unwrap_or_default())?,
+        taken.to_string(),
+        "the background write was not a renewal over the acquisition's generation"
+    );
+    lease.check()?;
+    Ok(())
+}
+
 /// A release after a renewal whose answer was lost met the object a generation on, in this
 /// copy's own name: its removal at the generation it recorded was refused, so the object
 /// stayed and the next copy waited out the takeover window. The release now finds its own
@@ -705,8 +748,7 @@ fn a_release_after_a_takeover_leaves_the_other_copys_lease() -> Result<()> {
     let cloud = Cloud::start()?;
     let start = at("2026-10-27T12:00:00Z")?;
     let (lease, _) = lease_with_a_lost_renewal(&cloud, start)?;
-    let other = Lease::acquire_with(
-        BUCKET,
+    let other = by_hand(
         "server",
         "server@two",
         frozen(start + Duration::seconds(121)),
@@ -736,12 +778,12 @@ fn an_acquisition_whose_answer_was_lost_takes_its_own_write() -> Result<()> {
     let start = at("2026-10-27T12:00:00Z")?;
     cloud.storage.drop_write_answers(1)?;
 
-    let lease = Lease::acquire_with(BUCKET, "server", "server@one", frozen(start))
+    let lease = by_hand("server", "server@one", frozen(start))
         .context("an acquisition whose answer was lost failed though its write landed")?;
 
     let (landed, held) = cloud.held_by("server")?;
     assert_eq!(held.get("holder"), Some(&json!("server@one")));
-    let other = Lease::acquire_with(BUCKET, "server", "server@two", frozen(start));
+    let other = by_hand("server", "server@two", frozen(start));
     let refused = message(
         &other
             .err()
@@ -772,14 +814,14 @@ fn an_acquisition_takes_back_a_lease_its_name_gave_up_without_freeing() -> Resul
     }
     let cloud = Cloud::start()?;
     let start = at("2026-10-27T12:00:00Z")?;
-    let first = Lease::acquire_with(BUCKET, "server", "server@one", frozen(start))?;
+    let first = by_hand("server", "server@one", frozen(start))?;
     let (forsaken, _) = cloud.held_by("server")?;
     first.forsake();
     let later = start + Duration::seconds(60);
 
-    let other = Lease::acquire_with(BUCKET, "server", "server@two", frozen(later));
+    let other = by_hand("server", "server@two", frozen(later));
     let before = cloud.storage.writes()?.len();
-    let lease = Lease::acquire_with(BUCKET, "server", "server@one", frozen(later))
+    let lease = by_hand("server", "server@one", frozen(later))
         .context("a name could not take back a lease it gave up without freeing")?;
 
     let refused = message(
@@ -808,11 +850,11 @@ fn a_second_lease_in_one_name_is_refused_while_the_first_lives() -> Result<()> {
     }
     let _cloud = Cloud::start()?;
     let start = at("2026-10-27T12:00:00Z")?;
-    let first = Lease::acquire_with(BUCKET, "server", "server@one", frozen(start))?;
+    let first = by_hand("server", "server@one", frozen(start))?;
     // Past the takeover window by the second's clock, so only the name can refuse it.
     let later = start + Duration::seconds(121);
 
-    let second = Lease::acquire_with(BUCKET, "server", "server@one", frozen(later));
+    let second = by_hand("server", "server@one", frozen(later));
 
     let refused = message(
         &second
@@ -823,7 +865,7 @@ fn a_second_lease_in_one_name_is_refused_while_the_first_lives() -> Result<()> {
     first.renew()?;
     first.check()?;
     first.release()?;
-    let again = Lease::acquire_with(BUCKET, "server", "server@one", frozen(later))
+    let again = by_hand("server", "server@one", frozen(later))
         .context("a name whose lease was released could not take it again")?;
     again.check()?;
     Ok(())
@@ -858,10 +900,8 @@ fn a_second_acquisition_in_one_name_is_refused_while_the_first_waits_for_its_ans
     let gate = cloud.storage.gate_next_write_answer()?;
 
     let (first, second, waiting) = std::thread::scope(|scope| -> Result<_> {
-        let first =
-            scope.spawn(|| Lease::acquire_with(BUCKET, "server", "server@one", frozen(start)));
-        let second = applied(&cloud, None)
-            .map(|()| Lease::acquire_with(BUCKET, "server", "server@one", frozen(start)));
+        let first = scope.spawn(|| by_hand("server", "server@one", frozen(start)));
+        let second = applied(&cloud, None).map(|()| by_hand("server", "server@one", frozen(start)));
         let waiting = !first.is_finished();
         gate.open();
         let first = first
@@ -893,14 +933,14 @@ fn a_name_stays_reserved_until_its_release_has_finished() -> Result<()> {
     }
     let cloud = Cloud::start()?;
     let start = at("2026-10-27T12:00:00Z")?;
-    let first = Lease::acquire_with(BUCKET, "server", "server@one", frozen(start))?;
+    let first = by_hand("server", "server@one", frozen(start))?;
     let before = cloud.storage.generation("server")?;
     let gate = cloud.storage.gate_next_write_answer()?;
 
     let (released, second, waiting) = std::thread::scope(|scope| -> Result<_> {
         let release = scope.spawn(|| first.release());
-        let second = applied(&cloud, before)
-            .map(|()| Lease::acquire_with(BUCKET, "server", "server@one", frozen(start)));
+        let second =
+            applied(&cloud, before).map(|()| by_hand("server", "server@one", frozen(start)));
         let waiting = !release.is_finished();
         gate.open();
         let released = release
@@ -920,7 +960,7 @@ fn a_name_stays_reserved_until_its_release_has_finished() -> Result<()> {
             .context("a lease was taken in a name whose release had not finished")?,
     );
     assert!(refused.contains("already holds"), "{refused}");
-    let again = Lease::acquire_with(BUCKET, "server", "server@one", frozen(start))
+    let again = by_hand("server", "server@one", frozen(start))
         .context("a name whose release had finished could not take the lease again")?;
     again.check()?;
     Ok(())
