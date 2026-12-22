@@ -71,6 +71,10 @@ impl SlackFailure {
             code: code.to_owned(),
         }
     }
+
+    pub(crate) fn is_thread_not_found(&self) -> bool {
+        self.method == "conversations.replies" && self.code == "thread_not_found"
+    }
 }
 
 impl std::fmt::Display for SlackFailure {

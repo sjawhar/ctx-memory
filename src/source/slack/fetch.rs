@@ -938,11 +938,7 @@ fn fetch_thread_replies<C: SlackApi + ?Sized>(
     parent: &str,
 ) -> Result<Vec<Value>> {
     match api.thread_messages(channel, parent) {
-        Err(error)
-            if slack_failure(&error).is_some_and(|failure| {
-                failure.method == "conversations.replies" && failure.code == "thread_not_found"
-            }) =>
-        {
+        Err(error) if slack_failure(&error).is_some_and(SlackFailure::is_thread_not_found) => {
             log(&format!(
                 "ctx fetch: slack-thread-gone channel={channel} ts={parent}"
             ));
