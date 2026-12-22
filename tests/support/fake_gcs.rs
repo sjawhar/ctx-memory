@@ -65,6 +65,12 @@ struct Shared {
     generations: i64,
     /// The answer every later request of a method gets, whatever it asks.
     refusals: HashMap<String, (u16, String)>,
+    /// How long the answer to each later write is held back after the write is applied, as a
+    /// slow network holds it: the object has its new generation before the writer hears so.
+    write_answers_held: Option<std::time::Duration>,
+    /// How many later writes are applied and then answered with nothing: the connection
+    /// closes, as a network reset or a client's timeout leaves a writer that never heard.
+    write_answers_dropped: usize,
 }
 
 /// A loopback Cloud Storage JSON API holding objects in memory.
@@ -84,11 +90,29 @@ impl FakeGcs {
         let serving = Arc::clone(&shared);
         let address = fake_http::serve("the fake storage API", move |request, _| {
             let recorded = Recorded::from_http(request);
-            let mut state = serving
-                .lock()
-                .map_err(|_| anyhow!("the fake storage API's state was poisoned"))?;
-            state.requests.push(recorded.clone());
-            Ok(route(&mut state, &recorded))
+            let (response, held, dropped) = {
+                let mut state = serving
+                    .lock()
+                    .map_err(|_| anyhow!("the fake storage API's state was poisoned"))?;
+                state.requests.push(recorded.clone());
+                let writing = recorded.method == "POST";
+                let held = state.write_answers_held.filter(|_| writing);
+                let response = route(&mut state, &recorded);
+                let dropped = writing && state.write_answers_dropped > 0;
+                if dropped {
+                    state.write_answers_dropped -= 1;
+                }
+                (response, held, dropped)
+            };
+            // Held outside the lock, so other requests are answered meanwhile.
+            if let Some(held) = held {
+                std::thread::sleep(held);
+            }
+            if dropped {
+                // An error closes the connection without an answer.
+                return Err(anyhow!("the fake storage API dropped a write's answer"));
+            }
+            Ok(response)
         })?;
         Ok(Self { address, shared })
     }
@@ -163,6 +187,58 @@ impl FakeGcs {
             .refusals
             .insert(method.to_owned(), (status, message.to_owned()));
         Ok(())
+    }
+
+    /// Holds back the answer to every later write for `held` after the write is applied, so
+    /// the object has its new generation while its writer still waits to hear it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state is poisoned.
+    pub fn hold_write_answers(&self, held: std::time::Duration) -> Result<()> {
+        self.lock()?.write_answers_held = Some(held);
+        Ok(())
+    }
+
+    /// Applies the next `count` writes and answers each with nothing, closing the connection,
+    /// so the object has its new generation and its writer never hears it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state is poisoned.
+    pub fn drop_write_answers(&self, count: usize) -> Result<()> {
+        self.lock()?.write_answers_dropped = count;
+        Ok(())
+    }
+
+    /// Puts `content` in the object `name` at `generation`, as no client could: a test plants
+    /// an object to see how a holder reads it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state is poisoned.
+    pub fn plant(&self, name: &str, generation: i64, content: &Value) -> Result<()> {
+        self.lock()?.objects.insert(
+            name.to_owned(),
+            Object {
+                generation,
+                content: content.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    /// The generation of one object, or `None` when it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state is poisoned.
+    pub fn generation(&self, name: &str) -> Result<Option<i64>> {
+        Ok(self
+            .lock()?
+            .objects
+            .get(name)
+            .map(|object| object.generation))
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Shared>> {

@@ -315,7 +315,9 @@ impl Lease {
     ///
     /// The age of the last renewal is judged when the check ends, after Cloud Storage has
     /// answered: that read takes as long as it takes, and an age sampled before it could pass
-    /// a holder that crossed the line while it waited.
+    /// a holder that crossed the line while it waited. An object newer than what this copy
+    /// holds and in its exact name is this copy's own write whose answer it has not recorded,
+    /// late or lost, and the check takes its generation ([`Held::own_write_newer_than`]).
     ///
     /// # Errors
     ///
@@ -327,10 +329,17 @@ impl Lease {
         let held_before = self.check_local(reserve)?;
         let current = self.held.generation()?;
         let held_after = self.check_local(reserve)?;
-        // The renewal thread may have moved the generation while Cloud Storage answered; both
-        // the generation before the read and the one after it are this copy's.
+        // The renewal thread may have recorded a new generation while Cloud Storage answered;
+        // both the generation before the read and the one after it are this copy's.
         match current {
             Some(current) if current == held_before || current == held_after => Ok(()),
+            // A renewal of this copy's whose write landed but whose answer is late or lost left
+            // the object a generation on, in this copy's name: that write is this copy's to take.
+            Some(current) if self.held.own_write_newer_than(held_after)? == Some(current) => {
+                let mut state = self.held.state()?;
+                state.generation = state.generation.max(current);
+                Ok(())
+            }
             Some(current) => bail!(
                 "the {} lease was taken over: it is at generation {current}, not the {held_after} this copy holds",
                 self.held.object
@@ -622,12 +631,24 @@ impl Held {
         let now = self.clock.now();
         match self.write(generation, now)? {
             Wrote::Generation(generation) => {
-                let mut state = self.state()?;
-                state.generation = generation;
-                state.renewed_at = now;
+                self.recorded(generation, now)?;
                 Ok(())
             }
             Wrote::Refused(detail) => {
+                // A refusal can come from this copy's own earlier write, whose answer was lost:
+                // the object is then a generation on, in this copy's name. The renewal writes
+                // again once, over that generation, so a wrong reading is refused in turn.
+                let detail = match self.own_write_newer_than(generation) {
+                    Ok(Some(own)) => match self.write(own, now)? {
+                        Wrote::Generation(generation) => {
+                            self.recorded(generation, now)?;
+                            return Ok(());
+                        }
+                        Wrote::Refused(again) => again,
+                    },
+                    Ok(None) => detail,
+                    Err(unread) => format!("{detail}; reading the object failed too: {unread:#}"),
+                };
                 let reason = format!("it was taken over ({detail})");
                 self.state()?.lost = Some(reason.clone());
                 bail!(
@@ -636,6 +657,33 @@ impl Held {
                 );
             }
         }
+    }
+
+    /// Records a renewal's write: the generation it got and the time it wrote.
+    fn recorded(&self, generation: i64, now: DateTime<Utc>) -> Result<()> {
+        let mut state = self.state()?;
+        state.generation = generation;
+        state.renewed_at = now;
+        Ok(())
+    }
+
+    /// The object's generation when it is newer than `held` and the object carries this copy's
+    /// exact holder name: a write of this copy's whose answer it never recorded, since every
+    /// other copy writes in a name of its own ([`holder_name`]). `None` for any other object.
+    /// The generation is read before the content, as [`Lease::acquire_with`] reads them: a
+    /// content newer than the generation read is another write, and a takeover's names its own
+    /// holder.
+    fn own_write_newer_than(&self, held: i64) -> Result<Option<i64>> {
+        let Some(generation) = self.generation()? else {
+            return Ok(None);
+        };
+        if generation <= held {
+            return Ok(None);
+        }
+        let Some(written) = self.written()? else {
+            return Ok(None);
+        };
+        Ok((written.holder == self.holder).then_some(generation))
     }
 
     /// The generation of the lease object, or `None` when no copy holds it.
