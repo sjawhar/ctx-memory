@@ -156,29 +156,28 @@ pub(super) fn read<C: GithubApi + ?Sized>(
             continuation = false;
         }
     }
-    for rows in found.items.values_mut() {
-        rows.retain(|(kind, row)| {
-            row.get("id")
-                .and_then(Value::as_u64)
-                .is_some_and(|id| !found.late.contains(&(*kind, id)))
-        });
-        let key = |(kind, row): &(Kind, Value)| (*kind, row.get("id").and_then(Value::as_u64));
-        rows.sort_unstable_by(|left, right| {
-            key(left).cmp(&key(right)).then_with(|| {
-                right
-                    .1
-                    .get("updated_at")
-                    .and_then(Value::as_str)
-                    .cmp(&left.1.get("updated_at").and_then(Value::as_str))
-            })
-        });
-        rows.dedup_by_key(|row| key(row));
-    }
-    found.items.retain(|_, rows| !rows.is_empty());
+    found.keep_latest();
     Ok(Read::Complete(found))
 }
 
 impl Comments {
+    fn keep_latest(&mut self) {
+        for rows in self.items.values_mut() {
+            let key = |(kind, row): &(Kind, Value)| (*kind, row.get("id").and_then(Value::as_u64));
+            rows.retain(|row| {
+                let (kind, id) = key(row);
+                id.is_some_and(|id| !self.late.contains(&(kind, id)))
+            });
+            rows.sort_unstable_by(|left, right| {
+                key(left).cmp(&key(right)).then_with(|| {
+                    item_time(&right.1, "updated_at").cmp(&item_time(&left.1, "updated_at"))
+                })
+            });
+            rows.dedup_by_key(|row| key(row));
+        }
+        self.items.retain(|_, rows| !rows.is_empty());
+    }
+
     pub(super) fn held(&self) -> usize {
         self.late.len()
     }
