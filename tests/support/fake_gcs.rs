@@ -96,7 +96,7 @@ impl FakeGcs {
                     .map_err(|_| anyhow!("the fake storage API's state was poisoned"))?;
                 state.requests.push(recorded.clone());
                 let writing = recorded.method == "POST";
-                let gate = if writing {
+                let gate = if writing || recorded.method == "DELETE" {
                     state.write_gate.take()
                 } else {
                     None
@@ -193,8 +193,9 @@ impl FakeGcs {
         Ok(())
     }
 
-    /// Holds the answer to the next write, once that write is applied, until the returned gate
-    /// is opened or dropped: the object has its new generation while its writer waits to hear.
+    /// Holds the answer to the next write or removal, once it is applied, until the returned
+    /// gate is opened or dropped: the object has its new generation, or is gone, while its
+    /// writer waits to hear.
     ///
     /// # Errors
     ///

@@ -722,44 +722,78 @@ fn a_release_after_a_takeover_leaves_the_other_copys_lease() -> Result<()> {
     Ok(())
 }
 
-/// An acquisition whose write landed but whose answer was lost left the object in this copy's
-/// own name, renewed moments before, and the same name's next acquisition waited out the
-/// takeover window as if another copy held it. It now takes its own write at once, over that
-/// write's generation; another name is still refused.
+/// An acquisition whose write landed but whose answer was lost failed, and left the object in
+/// this copy's own name, renewed moments before, so the next run waited out the takeover window
+/// as if another copy held it. The acquisition now reads the object again when its write gets
+/// no answer, and takes the write it finds in its own exact name; another name is still
+/// refused.
 #[test]
-fn an_acquisition_after_one_whose_answer_was_lost_takes_its_own_write() -> Result<()> {
+fn an_acquisition_whose_answer_was_lost_takes_its_own_write() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
     let cloud = Cloud::start()?;
     let start = at("2026-10-27T12:00:00Z")?;
     cloud.storage.drop_write_answers(1)?;
-    let first = Lease::acquire_with(BUCKET, "server", "server@one", frozen(start));
-    let (lost, held) = cloud.held_by("server")?;
-    anyhow::ensure!(
-        first.is_err() && held.get("holder") == Some(&json!("server@one")),
-        "the acquisition's answer was not lost after its write landed, so this test checks \
-         nothing: {:?}, {held}",
-        first.as_ref().err().map(message)
-    );
 
-    let other = Lease::acquire_with(BUCKET, "server", "server@two", frozen(start));
-    let before = cloud.storage.writes()?.len();
     let lease = Lease::acquire_with(BUCKET, "server", "server@one", frozen(start))
-        .context("an acquisition after this copy's own lost acquisition did not take its write")?;
+        .context("an acquisition whose answer was lost failed though its write landed")?;
+
+    let (landed, held) = cloud.held_by("server")?;
+    assert_eq!(held.get("holder"), Some(&json!("server@one")));
+    let other = Lease::acquire_with(BUCKET, "server", "server@two", frozen(start));
+    let refused = message(
+        &other
+            .err()
+            .context("another copy took a lease this copy took moments ago")?,
+    );
+    assert!(refused.contains("server@one"), "{refused}");
+    lease.check()?;
+    let before = cloud.storage.writes()?.len();
+    lease.renew()?;
+    let writes = cloud.storage.writes()?;
+    assert_eq!(
+        last_precondition(writes.get(before..).unwrap_or_default())?,
+        landed.to_string(),
+        "the acquisition did not hold the generation its unanswered write got"
+    );
+    Ok(())
+}
+
+/// A server whose check fails gives its handle up without freeing the object (`forsake`), and
+/// its next write takes the lease again in the same name. That acquisition found the object
+/// in its own name, renewed less than 120 s before, and refused it as another copy's, so
+/// writes stopped until the takeover window passed. It now takes the object back at once,
+/// over its generation, while another name is still refused.
+#[test]
+fn an_acquisition_takes_back_a_lease_its_name_gave_up_without_freeing() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let cloud = Cloud::start()?;
+    let start = at("2026-10-27T12:00:00Z")?;
+    let first = Lease::acquire_with(BUCKET, "server", "server@one", frozen(start))?;
+    let (forsaken, _) = cloud.held_by("server")?;
+    first.forsake();
+    let later = start + Duration::seconds(60);
+
+    let other = Lease::acquire_with(BUCKET, "server", "server@two", frozen(later));
+    let before = cloud.storage.writes()?.len();
+    let lease = Lease::acquire_with(BUCKET, "server", "server@one", frozen(later))
+        .context("a name could not take back a lease it gave up without freeing")?;
 
     let refused = message(
         &other
             .err()
-            .context("another copy took a lease this copy's lost acquisition wrote moments ago")?,
+            .context("another copy took a lease renewed 60 s before")?,
     );
     assert!(refused.contains("server@one"), "{refused}");
     lease.check()?;
     let writes = cloud.storage.writes()?;
     assert_eq!(
         last_precondition(writes.get(before..).unwrap_or_default())?,
-        lost.to_string(),
-        "the acquisition did not write over its own lost write's generation"
+        forsaken.to_string(),
+        "the acquisition did not write over the given-up lease's generation"
     );
     Ok(())
 }
@@ -791,6 +825,103 @@ fn a_second_lease_in_one_name_is_refused_while_the_first_lives() -> Result<()> {
     first.release()?;
     let again = Lease::acquire_with(BUCKET, "server", "server@one", frozen(later))
         .context("a name whose lease was released could not take it again")?;
+    again.check()?;
+    Ok(())
+}
+
+/// Waits until the `server` object's generation is no longer `before`: a gated write or removal
+/// has been applied while its answer is held.
+fn applied(cloud: &Cloud, before: Option<i64>) -> Result<()> {
+    let waited = std::time::Instant::now();
+    while cloud.storage.generation("server")? == before {
+        anyhow::ensure!(
+            waited.elapsed() < std::time::Duration::from_secs(30),
+            "the gated request never reached the storage"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// A name is reserved from before an acquisition's first request. Before, two acquisitions in
+/// one name could both find no lease of this process in it: the first wrote and waited for its
+/// answer, the second found that write in its own name and took it, and both then held the
+/// lease, each taking the other's writes as its own.
+#[test]
+fn a_second_acquisition_in_one_name_is_refused_while_the_first_waits_for_its_answer() -> Result<()>
+{
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let cloud = Cloud::start()?;
+    let start = at("2026-10-27T12:00:00Z")?;
+    let gate = cloud.storage.gate_next_write_answer()?;
+
+    let (first, second, waiting) = std::thread::scope(|scope| -> Result<_> {
+        let first =
+            scope.spawn(|| Lease::acquire_with(BUCKET, "server", "server@one", frozen(start)));
+        let second = applied(&cloud, None)
+            .map(|()| Lease::acquire_with(BUCKET, "server", "server@one", frozen(start)));
+        let waiting = !first.is_finished();
+        gate.open();
+        let first = first
+            .join()
+            .map_err(|_| anyhow!("the first acquisition panicked"))?;
+        Ok((first, second?, waiting))
+    })?;
+
+    let first = first.context("the first acquisition failed")?;
+    anyhow::ensure!(
+        waiting,
+        "the first acquisition returned before the second was made, so this test checks nothing"
+    );
+    let refused = message(&second.err().context(
+        "a second acquisition in one name was taken while the first waited for its answer",
+    )?);
+    assert!(refused.contains("already holds"), "{refused}");
+    first.check()?;
+    Ok(())
+}
+
+/// A name stays reserved until its lease's release has finished. Before, the release gave the
+/// name back first: a lease taken in it meanwhile could find the object in its own name and
+/// take it, and the release could then remove that lease's object as its own write.
+#[test]
+fn a_name_stays_reserved_until_its_release_has_finished() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let cloud = Cloud::start()?;
+    let start = at("2026-10-27T12:00:00Z")?;
+    let first = Lease::acquire_with(BUCKET, "server", "server@one", frozen(start))?;
+    let before = cloud.storage.generation("server")?;
+    let gate = cloud.storage.gate_next_write_answer()?;
+
+    let (released, second, waiting) = std::thread::scope(|scope| -> Result<_> {
+        let release = scope.spawn(|| first.release());
+        let second = applied(&cloud, before)
+            .map(|()| Lease::acquire_with(BUCKET, "server", "server@one", frozen(start)));
+        let waiting = !release.is_finished();
+        gate.open();
+        let released = release
+            .join()
+            .map_err(|_| anyhow!("the release panicked"))?;
+        Ok((released, second?, waiting))
+    })?;
+
+    released?;
+    anyhow::ensure!(
+        waiting,
+        "the release returned before the second acquisition was made, so this test checks nothing"
+    );
+    let refused = message(
+        &second
+            .err()
+            .context("a lease was taken in a name whose release had not finished")?,
+    );
+    assert!(refused.contains("already holds"), "{refused}");
+    let again = Lease::acquire_with(BUCKET, "server", "server@one", frozen(start))
+        .context("a name whose release had finished could not take the lease again")?;
     again.check()?;
     Ok(())
 }

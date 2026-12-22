@@ -232,16 +232,19 @@ impl std::error::Error for TakenOver {}
 impl Lease {
     /// Takes the lease named `object` in `bucket`, or reports who holds it.
     ///
-    /// An object in this copy's exact holder name that no live lease of this process holds is
-    /// this copy's own write: an acquisition whose answer was lost, or a lease this copy gave
-    /// up without freeing ([`Lease::forsake`]). It is taken at once, with that generation as the
-    /// precondition, rather than waited out as another copy's.
+    /// The name `holder` is reserved for this lease from before the first request until the
+    /// lease has been given up, so this process never has two leases in one name. An object in
+    /// this copy's exact name is then this copy's own write: an earlier acquisition whose
+    /// answer was lost, or a lease this copy gave up without freeing ([`Lease::forsake`]). It
+    /// is taken at once, with that generation as the precondition, rather than waited out as
+    /// another copy's. When this acquisition's own write gets no answer, the object is read
+    /// again, and a newer generation in this copy's exact name is taken as that write.
     ///
     /// # Errors
     ///
     /// Returns an error when another copy holds a lease it still renews, when this process
-    /// already holds a live lease of `object` in the name `holder`, when Cloud Storage cannot
-    /// be reached, or when another copy wins the same takeover.
+    /// already has a lease of `object` in the name `holder` that it has not given up, when
+    /// Cloud Storage cannot be reached, or when another copy wins the same takeover.
     pub fn acquire(bucket: &str, object: &str, holder: &str) -> Result<Self> {
         Self::acquire_with(bucket, object, holder, Clock::system())
     }
@@ -253,22 +256,38 @@ impl Lease {
     /// As [`Lease::acquire`].
     pub fn acquire_with(bucket: &str, object: &str, holder: &str, clock: Clock) -> Result<Self> {
         let held = Arc::new(Held::new(bucket, object, holder, clock)?);
-        // Two live leases in one name would each take the other's writes as their own, so a
-        // second one is refused while the first is neither lost nor given up.
-        let alive = HOLDING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|other| {
-                other.object == held.object
+        // Two leases in one name would each take the other's writes as their own. So the name
+        // is reserved before any request, and stays reserved until the lease has been given up
+        // (`Drop`): a second lease in it is refused meanwhile, whatever state the first is in.
+        {
+            let mut holding = HOLDING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let reserved = holding.iter().any(|other| {
+                other.bucket == held.bucket
+                    && other.object == held.object
                     && other.holder == held.holder
-                    && other
-                        .state()
-                        .is_ok_and(|state| state.lost.is_none() && !state.released)
             });
-        if alive {
-            bail!("this process already holds the {object} lease in the name {holder}");
+            if reserved {
+                bail!("this process already holds the {object} lease in the name {holder}");
+            }
+            holding.push(Arc::clone(&held));
         }
+        match Self::take(&held) {
+            Ok(renewal) => Ok(Self {
+                held,
+                renewal: Some(renewal),
+            }),
+            Err(error) => {
+                unregister(&held);
+                Err(error)
+            }
+        }
+    }
+
+    /// Takes the lease whose name `held` reserved, and starts its renewal.
+    fn take(held: &Arc<Held>) -> Result<std::thread::JoinHandle<()>> {
+        let object = &held.object;
         let now = held.clock.now();
         // The generation is read before the content, never after: a content read that is newer
         // than the generation already read makes this copy's precondition fail, which refuses
@@ -284,29 +303,48 @@ impl Lease {
                 (generation, Some(written))
             }
         };
-        if let Some(written) = &previous {
-            if written.holder == held.holder {
-                held.took_own_write("the acquisition", None, expected);
-            } else {
-                let age = now - written.renewed_at;
-                if age < Duration::seconds(TAKEOVER) {
-                    return Err(HeldElsewhere {
-                        object: object.to_owned(),
-                        holder: written.holder.clone(),
-                        age,
-                    }
-                    .into());
+        let own = previous
+            .as_ref()
+            .is_some_and(|written| written.holder == held.holder);
+        if let Some(written) = previous.filter(|_| !own) {
+            let age = now - written.renewed_at;
+            if age < Duration::seconds(TAKEOVER) {
+                return Err(HeldElsewhere {
+                    object: object.clone(),
+                    holder: written.holder,
+                    age,
                 }
+                .into());
             }
         }
-        let generation = match held.write(expected, now)? {
-            Wrote::Generation(generation) => generation,
-            Wrote::Refused(detail) => {
+        let generation = match held.write(expected, now) {
+            Ok(Wrote::Generation(generation)) => {
+                if own {
+                    held.took_own_write("the acquisition", None, expected);
+                }
+                generation
+            }
+            Ok(Wrote::Refused(detail)) => {
                 return Err(ChangedWhileTaken(format!(
                     "another copy took the {object} lease first: {detail}"
                 ))
                 .into())
             }
+            // A write whose answer never came may still have landed: the object is then newer
+            // than this call read, in this copy's exact name, and so this call's own write,
+            // since the name is reserved and no other process writes in it.
+            Err(unanswered) => match held.own_write_newer_than(expected) {
+                Ok(Some(landed)) => {
+                    held.took_own_write("the acquisition", None, landed);
+                    landed
+                }
+                Ok(None) => return Err(unanswered),
+                Err(unread) => {
+                    return Err(unanswered.context(format!(
+                        "reading the {object} lease object after that failed too: {unread:#}"
+                    )))
+                }
+            },
         };
         held.set(State {
             generation,
@@ -314,18 +352,11 @@ impl Lease {
             lost: None,
             released: false,
         })?;
-        let renewing = Arc::clone(&held);
-        let renewal = std::thread::Builder::new()
+        let renewing = Arc::clone(held);
+        std::thread::Builder::new()
             .name(format!("ctx-lease-{object}"))
             .spawn(move || renew_until_stopped(&renewing))
-            .with_context(|| format!("starting the renewal of the {object} lease"))?;
-        if let Ok(mut holding) = HOLDING.lock() {
-            holding.push(Arc::clone(&held));
-        }
-        Ok(Self {
-            held,
-            renewal: Some(renewal),
-        })
+            .with_context(|| format!("starting the renewal of the {object} lease"))
     }
 
     /// The name this copy holds the lease under.
@@ -475,9 +506,6 @@ impl Lease {
         if let Some(renewal) = self.renewal.take() {
             let _ = renewal.join();
         }
-        if let Ok(mut holding) = HOLDING.lock() {
-            holding.retain(|other| !Arc::ptr_eq(other, &self.held));
-        }
     }
 }
 
@@ -494,7 +522,19 @@ impl Drop for Lease {
                 one_line(&format!("{error:#}"))
             );
         }
+        // The name is given back only now: a lease taken in it while this one still freed the
+        // object would find the object in its own name and take it, and this free would then
+        // remove that lease's object as its own write.
+        unregister(&self.held);
     }
+}
+
+/// Gives back the name `held` reserved ([`Lease::acquire_with`]).
+fn unregister(held: &Arc<Held>) {
+    HOLDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|other| !Arc::ptr_eq(other, held));
 }
 
 /// Takes the lease of one role when this deployment leases at all.
@@ -513,8 +553,9 @@ pub fn for_role(role: &str) -> Result<Option<Lease>> {
     Lease::acquire(&bucket, role, &holder_name(role)).map(Some)
 }
 
-/// The leases this process holds, from the moment each is taken until it is stopped, so code
-/// that may act only as a role's holder can ask ([`holds`]).
+/// The leases this process holds, each from the moment an acquisition reserves its name until
+/// the lease has been given up, so code that may act only as a role's holder can ask
+/// ([`holds`]), and a second lease in one name is refused ([`Lease::acquire_with`]).
 static HOLDING: Mutex<Vec<Arc<Held>>> = Mutex::new(Vec::new());
 
 /// Whether this process holds `role`'s lease now: it took it, has not given it up, has not lost
@@ -686,16 +727,14 @@ impl Held {
                 // the object is then a generation on, in this copy's name. The renewal writes
                 // again once, over that generation, so a wrong reading is refused in turn.
                 let detail = match self.own_write_newer_than(generation) {
-                    Ok(Some(own)) => {
-                        self.took_own_write("the renewal", Some(generation), own);
-                        match self.write(own, now)? {
-                            Wrote::Generation(generation) => {
-                                self.recorded(generation, now)?;
-                                return Ok(());
-                            }
-                            Wrote::Refused(again) => again,
+                    Ok(Some(own)) => match self.write(own, now)? {
+                        Wrote::Generation(written) => {
+                            self.took_own_write("the renewal", Some(generation), own);
+                            self.recorded(written, now)?;
+                            return Ok(());
                         }
-                    }
+                        Wrote::Refused(again) => again,
+                    },
                     Ok(None) => detail,
                     Err(unread) => format!("{detail}; reading the object failed too: {unread:#}"),
                 };
@@ -717,28 +756,30 @@ impl Held {
         Ok(())
     }
 
-    /// Says on standard error, in one line, that `path` took generation `own`: a write in this
-    /// copy's exact name that it had not recorded, after `recorded` (`None` for an acquisition,
-    /// which recorded nothing). Without the line a lost answer would leave no trace.
-    fn took_own_write(&self, path: &str, recorded: Option<i64>, own: i64) {
-        let recorded = recorded.map_or_else(
+    /// Says on standard error, in one line, that `path` took generation `own`, an object in this
+    /// copy's exact name at a generation this handle did not hold: a write whose answer never
+    /// came, or a lease this process gave up without freeing. `held` is the generation the
+    /// handle held (`None` for an acquisition). Said once the take has landed. Without the line
+    /// a lost answer would leave no trace.
+    fn took_own_write(&self, path: &str, held: Option<i64>, own: i64) {
+        let held = held.map_or_else(
             || "none".to_owned(),
             |generation| format!("generation {generation}"),
         );
         eprintln!(
-            "the {} lease: {path} took generation {own}, written in this copy's name ({}) but not recorded; it had recorded {recorded}",
-            self.object, self.holder
+            "the {} lease: {path} took generation {own} in this copy's name ({}); it held {held}",
+            self.object,
+            one_line(&self.holder)
         );
     }
 
     /// The object's generation when it is newer than `held` and the object carries this copy's
     /// exact holder name: a write of this copy's whose answer it never recorded, since every
-    /// other process writes in a name of its own ([`holder_name`]) and this process holds at
-    /// most one live lease of an object in one name ([`Lease::acquire_with`]). `None` for any
-    /// other object.
-    /// The generation is read before the content, as [`Lease::acquire_with`] reads them: a
-    /// content newer than the generation read is another write, and a takeover's names its own
-    /// holder.
+    /// other process writes in a name of its own ([`holder_name`]) and this process reserves
+    /// each name for one lease at a time ([`Lease::acquire_with`]). `None` for any other
+    /// object. The generation is read before the content, as [`Lease::acquire_with`] reads
+    /// them: a content newer than the generation read is another write, and a takeover's names
+    /// its own holder.
     fn own_write_newer_than(&self, held: i64) -> Result<Option<i64>> {
         let Some(generation) = self.generation()? else {
             return Ok(None);
@@ -853,10 +894,12 @@ impl Held {
         }
         match self.own_write_newer_than(generation)? {
             Some(own) => {
-                self.took_own_write("the release", Some(generation), own);
                 // Refused again, the object has moved on to another copy's write since the
                 // read, and is left alone.
-                self.delete(own).map(|_| ())
+                if !self.delete(own)? {
+                    self.took_own_write("the release", Some(generation), own);
+                }
+                Ok(())
             }
             None => Ok(()),
         }
