@@ -5,7 +5,7 @@ pub(super) use std::collections::{BTreeMap, BTreeSet};
 pub(super) use std::path::PathBuf;
 use std::rc::Rc;
 pub(super) use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) use anyhow::{anyhow, Context as _, Result};
 pub(super) use chrono::{DateTime, Utc};
@@ -91,6 +91,7 @@ fn scratch_in(parent: &std::path::Path, next: &AtomicUsize) -> Result<Scratch> {
 
 #[derive(Default)]
 pub(super) struct FakeGithub {
+    pub(super) transient_retries: crate::api::client::RetryRun,
     pub(super) repos: BTreeMap<u64, Vec<Repo>>,
     pub(super) pages: RefCell<BTreeMap<String, Page>>,
     pub(super) installations_called: RefCell<Vec<u64>>,
@@ -270,6 +271,10 @@ pub(super) fn is_fact_query(request: &Value) -> bool {
 }
 
 impl GithubApi for FakeGithub {
+    fn transient_retries(&self) -> &crate::api::client::RetryRun {
+        &self.transient_retries
+    }
+
     fn repositories(
         &self,
         installation: u64,
@@ -286,7 +291,7 @@ impl GithubApi for FakeGithub {
         }))
     }
 
-    fn get(&self, installation: u64, url: &str) -> Result<Page> {
+    fn get(&self, installation: u64, url: &str, _: Instant) -> Result<Page> {
         self.get_log.borrow_mut().push(url.to_owned());
         self.reads.borrow_mut().push((installation, url.to_owned()));
         if let Some(left) = self
@@ -346,7 +351,13 @@ impl GithubApi for FakeGithub {
         Err(anyhow!("no fake page for {url}"))
     }
 
-    fn repository(&self, installation: u64, owner: &str, name: &str) -> Result<RepositoryRead> {
+    fn repository(
+        &self,
+        installation: u64,
+        owner: &str,
+        name: &str,
+        _: Instant,
+    ) -> Result<RepositoryRead> {
         let full_name = format!("{owner}/{name}");
         self.public_reads
             .borrow_mut()
@@ -379,7 +390,7 @@ impl GithubApi for FakeGithub {
         })
     }
 
-    fn graphql(&self, _installation: u64, request: &Value) -> Result<Value> {
+    fn graphql(&self, _installation: u64, request: &Value, _: Instant) -> Result<Value> {
         self.graphql_log.borrow_mut().push(request.clone());
         if is_fact_query(request) {
             let ordinal = self.fact_queries();

@@ -816,26 +816,14 @@ fn a_read_that_gets_no_answer_is_not_sent_again_past_the_budget() -> Result<()> 
     ]))?;
     let outcome = run(&fake, &request, &config(vec![1], 1, 2000))?;
 
-    // One request was sent in all: the first repository's feed, once. It errored that stream,
-    // and the second repository was held by the spent budget, not read.
+    // Only the first repository's feed was attempted. Neither cursor moves when the run
+    // cannot afford the retry or the second repository's first request.
     assert_eq!(*fake.get_log.borrow(), vec![feed]);
-    let failed = outcome
-        .streams
-        .get(&stream_id(&first))
-        .context("the first repository has a stream result")?;
-    assert_eq!(failed.status, StreamStatus::Error);
-    assert!(
-        failed
-            .error
-            .as_deref()
-            .is_some_and(|error| error.starts_with("connection closed before message completed")),
-        "{:?}",
-        failed.error
-    );
-    assert_ne!(
-        outcome.streams.get(&stream_id(&second)).map(|s| s.status),
-        Some(StreamStatus::Error)
-    );
+    for repo in [&first, &second] {
+        let stream = stream_id(repo);
+        assert!(stopped_of(&outcome, &stream)?);
+        assert_eq!(cursor_of(&outcome, &stream)?.as_deref(), Some(CURSOR));
+    }
     Ok(())
 }
 

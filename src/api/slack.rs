@@ -110,6 +110,7 @@ pub struct SlackClient<'a> {
     token: &'a str,
     api: &'a str,
     pace: Pace,
+    transient_retries: client::RetryRun,
     /// What each method cost so far, retries included.
     calls: RefCell<BTreeMap<String, MethodCalls>>,
 }
@@ -160,6 +161,7 @@ impl<'a> SlackClient<'a> {
             token,
             api,
             pace: Pace::Fetch,
+            transient_retries: client::RetryRun::new(),
             calls: RefCell::new(BTreeMap::new()),
         }
     }
@@ -199,7 +201,9 @@ impl<'a> SlackClient<'a> {
         loop {
             self.count(method, |counted| counted.sent += 1);
             let reply = match self.pace {
-                Pace::Fetch => client::get_read_json_answer(&url, self.token, params, &[]),
+                Pace::Fetch => {
+                    client::get_read_json_answer(&url, self.token, params, &[], retry.deadline())
+                }
                 Pace::LiveResolve => client::get_json_answer(&url, self.token, params),
             }
             .with_context(|| format!("slack {method}"));
@@ -241,7 +245,13 @@ impl<'a> SlackClient<'a> {
                 Err(error) => return Err(error),
             };
             retry
-                .after_failure(error, retry_after, true, |_, wait, _| thread::sleep(wait))
+                .after_failure(
+                    &self.transient_retries,
+                    error,
+                    retry_after,
+                    true,
+                    |_, wait, _| thread::sleep(wait),
+                )
                 .map_err(client::StopRetry::failure)?;
         }
     }

@@ -139,6 +139,19 @@ impl MatrixClient {
     ///
     /// Returns an error when the request gets no answer or its body is not JSON.
     pub fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Reply> {
+        self.get_until(
+            path,
+            query,
+            std::time::Instant::now() + client::READ_DEADLINE,
+        )
+    }
+
+    pub(crate) fn get_until(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        deadline: std::time::Instant,
+    ) -> Result<Reply> {
         let url = format!("{}{path}", self.base);
         let (status, headers, body) = if can_repeat_read(path, query) {
             client::finish_read_json(client::get_read_json_answer(
@@ -146,6 +159,7 @@ impl MatrixClient {
                 self.token.expose(),
                 query,
                 &[],
+                deadline,
             )?)?
         } else {
             client::get_json(&url, self.token.expose(), query)?

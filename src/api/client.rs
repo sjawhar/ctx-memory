@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
@@ -16,13 +16,7 @@ use reqwest::StatusCode;
 use serde_json::Value;
 
 mod retry;
-pub(crate) use retry::{ReadRetry, StopRetry};
-
-/// One HTTP round trip may take this long before the client gives up.
-const TIMEOUT: Duration = Duration::from_secs(90);
-
-/// Three attempts of up to eight seconds each, plus up to five seconds of waits.
-const READ_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) use retry::{ReadRetry, RetryRun, StopRetry, READ_DEADLINE};
 
 pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let value = headers
@@ -165,12 +159,17 @@ pub(crate) fn get_read_json_answer(
     bearer: &str,
     query: &[(&str, String)],
     headers: &[(&str, String)],
+    deadline: Instant,
 ) -> Result<JsonAnswer> {
     let mut request = authorized(read_client()?.get(url), bearer).query(query);
     for (name, value) in headers {
         request = request.header(*name, value);
     }
-    json_answer(send_read(request, "GET", url)?, "GET", Answer::Data)
+    json_answer(
+        send_read(request, "GET", url, deadline)?,
+        "GET",
+        Answer::Data,
+    )
 }
 
 pub(crate) fn finish_read_json((status, headers, body): JsonAnswer) -> Result<JsonReply> {
@@ -197,8 +196,26 @@ pub fn get_bytes(
     limit: usize,
     error_limit: usize,
 ) -> Result<(StatusCode, HeaderMap, Vec<u8>, bool)> {
+    get_read_bytes(
+        url,
+        bearer,
+        query,
+        limit,
+        error_limit,
+        Instant::now() + READ_DEADLINE,
+    )
+}
+
+pub(crate) fn get_read_bytes(
+    url: &str,
+    bearer: &str,
+    query: &[(&str, String)],
+    limit: usize,
+    error_limit: usize,
+    deadline: Instant,
+) -> Result<(StatusCode, HeaderMap, Vec<u8>, bool)> {
     let request = authorized(read_client()?.get(url), bearer).query(query);
-    let response = send_read(request, "GET", url)?;
+    let response = send_read(request, "GET", url, deadline)?;
     let status = response.status();
     let headers = response.headers().clone();
     let limit = if status.is_success() {
@@ -276,10 +293,15 @@ pub fn post_json(url: &str, bearer: &str, body: &Value) -> Result<JsonReply> {
 }
 
 /// Sends one JSON POST that the caller knows is read-only, such as a GraphQL query.
-pub(crate) fn post_read_json(url: &str, bearer: &str, body: &Value) -> Result<JsonReply> {
+pub(crate) fn post_read_json(
+    url: &str,
+    bearer: &str,
+    body: &Value,
+    deadline: Instant,
+) -> Result<JsonReply> {
     let request = authorized(read_client()?.post(url), bearer).json(body);
     finish_read_json(json_answer(
-        send_read(request, "POST", url)?,
+        send_read(request, "POST", url, deadline)?,
         "POST",
         Answer::Data,
     )?)
@@ -328,10 +350,22 @@ fn send(request: RequestBuilder, method: &str, url: &str) -> Result<Response> {
     })
 }
 
-fn send_read(request: RequestBuilder, method: &str, url: &str) -> Result<Response> {
-    // The per-request timeout covers headers and body together. The blocking client
-    // default only limits each blocking wait.
-    send(request.timeout(READ_TIMEOUT), method, url)
+fn send_read(
+    request: RequestBuilder,
+    method: &str,
+    url: &str,
+    deadline: Instant,
+) -> Result<Response> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(NoAnswer(format!(
+            "HTTP read deadline expired, on {method} {}",
+            without_query(url)
+        ))
+        .into());
+    }
+    // Reqwest's per-request timeout covers headers and body together.
+    send(request.timeout(remaining), method, url)
 }
 
 /// A [`NoAnswer`] for `error`, which happened while doing `what`.
@@ -360,7 +394,7 @@ fn without_query(url: &str) -> &str {
 /// One client, so connections and the TLS session cache are shared by every call.
 static CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
     Client::builder()
-        .timeout(TIMEOUT)
+        .timeout(READ_DEADLINE)
         .user_agent(concat!("ctx-memory/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| error.to_string())
@@ -368,6 +402,7 @@ static CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
 
 static READ_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
     Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         // A retry must pass through the caller's request budget, not happen inside reqwest.
         .retry(reqwest::retry::never())
         .user_agent(concat!("ctx-memory/", env!("CARGO_PKG_VERSION")))

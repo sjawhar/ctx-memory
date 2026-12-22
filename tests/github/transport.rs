@@ -271,6 +271,68 @@ fn transient_503_counts_toward_both_github_budgets() -> Result<()> {
 }
 
 #[test]
+fn transient_503_on_the_last_run_request_stops_without_failing() -> Result<()> {
+    let api = FakeHttp::start()?;
+    let name = github_with_one_repository(&api, 250)?;
+    let path = feed_path(&name);
+    api.json(&path, 503, r#"{"message":"temporarily unavailable"}"#)?;
+    api.then_json(&path, 200, "[]")?;
+    let output = fetch_with_budget(
+        &api,
+        &scratch("transient-last-paid")?,
+        "request_budget = 1\n",
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(api.hits(&path)?, 1);
+    let counts = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|line| {
+            line.get("event").and_then(serde_json::Value::as_str) == Some("request-counts")
+        })
+        .with_context(|| format!("no request counts: {stderr}"))?;
+    assert_eq!(
+        counts.get("rest"),
+        Some(&json!({"issue-feed": 1})),
+        "{counts}"
+    );
+    assert_eq!(
+        counts.get("stopped"),
+        Some(&json!("run-budget")),
+        "{counts}"
+    );
+    Ok(())
+}
+
+#[test]
+fn transient_public_discovery_does_not_reset_retries_after_rate_limit() -> Result<()> {
+    let api = FakeHttp::start()?;
+    let name = github_with_one_repository(&api, 250)?;
+    api.json(&feed_path(&name), 200, "[]")?;
+    let path = "/repos/example-upstream/tasks";
+    api.json(path, 503, r#"{"message":"first upstream failure"}"#)?;
+    api.then_json(path, 503, r#"{"message":"another upstream failure"}"#)?;
+    api.then_json_with_headers(path, 429, &[("Retry-After", "0")], "{}")?;
+    api.then_json(path, 503, r#"{"message":"still unavailable"}"#)?;
+    api.then_json(path, 404, r#"{"message":"not found"}"#)?;
+    let output = fetch_with_budget(
+        &api,
+        &scratch("transient-discovery-limit")?,
+        "public_repositories = [\"example-upstream/tasks\"]\n",
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(api.hits(path)?, 4, "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("ctx fetch:") && line.contains("first upstream failure")),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
 fn transient_three_503s_fail_with_the_first_upstream_error() -> Result<()> {
     let api = FakeHttp::start()?;
     let name = github_with_one_repository(&api, 250)?;

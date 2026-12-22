@@ -101,6 +101,7 @@ pub(super) struct Reader<'c> {
     client: &'c MatrixClient,
     /// Requests left; `None` for a resolve, which reads a few events and counts none.
     budget: Option<u32>,
+    transient_retries: client::RetryRun,
     stopped: Option<Stop>,
 }
 
@@ -109,6 +110,7 @@ impl<'c> Reader<'c> {
         Self {
             client,
             budget,
+            transient_retries: client::RetryRun::new(),
             stopped: None,
         }
     }
@@ -135,16 +137,28 @@ impl<'c> Reader<'c> {
                     None => {}
                 }
             }
-            let reply = match self.client.get(path, query) {
+            let reply = match self.client.get_until(path, query, retry.deadline()) {
                 Ok(reply) => reply,
                 Err(error) => {
                     let unanswered = error.is::<NoAnswer>();
-                    let error = if let Some(hint) = client::transient(&error) {
-                        let allowed = read_only && (!charged || self.budget != Some(0));
-                        match retry.after_failure(error, hint, allowed, |_, wait, _| {
-                            std::thread::sleep(wait);
-                        }) {
+                    let error = if let Some(hint) = client::transient(&error).filter(|_| read_only)
+                    {
+                        let allowed = !charged || self.budget != Some(0);
+                        match retry.after_failure(
+                            &self.transient_retries,
+                            error,
+                            hint,
+                            allowed,
+                            |_, wait, _| {
+                                std::thread::sleep(wait);
+                            },
+                        ) {
                             Ok(()) => continue,
+                            Err(client::StopRetry::Blocked(_))
+                                if charged && self.budget == Some(0) =>
+                            {
+                                return Ok(Err(self.stop(Stop::Budget)));
+                            }
                             Err(stop) => stop.failure(),
                         }
                     } else {

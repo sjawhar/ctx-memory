@@ -138,6 +138,7 @@ pub(crate) fn run_with_limit(
 
 /// What the source needs from GitHub, so a test can supply its own.
 trait GithubApi {
+    fn transient_retries(&self) -> &crate::api::client::RetryRun;
     /// Gets a read-only token for `installation`, minted or read from the token secret, and
     /// lists the repositories it covers, or `None` when GitHub refused that to protect a rate
     /// limit.
@@ -148,12 +149,23 @@ trait GithubApi {
     ) -> Result<Option<Listing>>;
     /// `GET url` with `installation`'s token. With a token secret, a `401` is an error carrying
     /// [`crate::api::github::Unauthorized`].
-    fn get(&self, installation: u64, url: &str) -> Result<Page>;
+    fn get(&self, installation: u64, url: &str, deadline: std::time::Instant) -> Result<Page>;
     /// Posts one GraphQL request with `installation`'s token and returns GitHub's answer.
-    fn graphql(&self, installation: u64, request: &Value) -> Result<Value>;
+    fn graphql(
+        &self,
+        installation: u64,
+        request: &Value,
+        deadline: std::time::Instant,
+    ) -> Result<Value>;
     /// Reads the repository `owner/name` with `installation`'s token, as a repository
     /// `public_repositories` names is read.
-    fn repository(&self, installation: u64, owner: &str, name: &str) -> Result<RepositoryRead>;
+    fn repository(
+        &self,
+        installation: u64,
+        owner: &str,
+        name: &str,
+        deadline: std::time::Instant,
+    ) -> Result<RepositoryRead>;
     /// Reads the token secret again, after GitHub refused one of its tokens; with an app key,
     /// does nothing.
     fn read_tokens_again(&self) -> Result<()>;
@@ -163,6 +175,10 @@ trait GithubApi {
 }
 
 impl GithubApi for GithubClient {
+    fn transient_retries(&self) -> &crate::api::client::RetryRun {
+        &self.transient_retries
+    }
+
     fn repositories(
         &self,
         installation: u64,
@@ -171,16 +187,27 @@ impl GithubApi for GithubClient {
         Self::repositories(self, installation, on_limit)
     }
 
-    fn get(&self, installation: u64, url: &str) -> Result<Page> {
-        self.get_page(installation, url)
+    fn get(&self, installation: u64, url: &str, deadline: std::time::Instant) -> Result<Page> {
+        self.get_page_until(installation, url, deadline)
     }
 
-    fn graphql(&self, installation: u64, request: &Value) -> Result<Value> {
-        Self::graphql(self, installation, request)
+    fn graphql(
+        &self,
+        installation: u64,
+        request: &Value,
+        deadline: std::time::Instant,
+    ) -> Result<Value> {
+        self.graphql_until(installation, request, deadline)
     }
 
-    fn repository(&self, installation: u64, owner: &str, name: &str) -> Result<RepositoryRead> {
-        Self::repository(self, installation, owner, name)
+    fn repository(
+        &self,
+        installation: u64,
+        owner: &str,
+        name: &str,
+        deadline: std::time::Instant,
+    ) -> Result<RepositoryRead> {
+        self.repository_until(installation, owner, name, deadline)
     }
 
     fn read_tokens_again(&self) -> Result<()> {

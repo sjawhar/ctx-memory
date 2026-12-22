@@ -35,6 +35,7 @@ fn fetch_at(
     )?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_ctx"));
     command
+        .arg("--json")
         .arg("--memory")
         .arg(&tree)
         .args(["fetch", "--window-end", window_end])
@@ -113,12 +114,21 @@ fn transient_matrix_incremental_sync_is_not_replayed_but_full_sync_is() -> Resul
 }
 
 #[test]
-fn transient_slack_timeout_retries_the_read() -> Result<()> {
+fn transient_policy_preserves_a_twelve_second_reply() -> Result<()> {
+    slow_slack_reply(12)
+}
+
+#[test]
+fn transient_policy_preserves_a_sixty_second_reply() -> Result<()> {
+    slow_slack_reply(60)
+}
+
+fn slow_slack_reply(seconds: u64) -> Result<()> {
     let api = FakeHttp::start()?;
     let path = "/conversations.history";
     api.held_json(
         path,
-        std::time::Duration::from_secs(9),
+        std::time::Duration::from_secs(seconds),
         200,
         r#"{"ok":true,"messages":[1]}"#,
     )?;
@@ -127,9 +137,26 @@ fn transient_slack_timeout_retries_the_read() -> Result<()> {
     let client = ctx_memory::api::slack::SlackClient::with_api("test-token", &base);
     assert_eq!(
         client.call("conversations.history", &[])?,
-        json!({"ok":true,"messages":[]})
+        json!({"ok":true,"messages":[1]})
     );
-    assert_eq!(api.hits(path)?, 2);
+    assert_eq!(api.hits(path)?, 1);
+    Ok(())
+}
+
+#[test]
+fn transient_retry_exhaustion_disables_later_retries_for_the_same_source() -> Result<()> {
+    let api = FakeHttp::start()?;
+    let first = "/conversations.info";
+    let second = "/conversations.history";
+    api.json(first, 503, "unavailable")?;
+    api.json(second, 503, "still unavailable")?;
+    api.then_json(second, 200, r#"{"ok":true,"messages":[]}"#)?;
+    let base = api.url("");
+    let client = ctx_memory::api::slack::SlackClient::with_api("test-token", &base);
+    assert!(client.call("conversations.info", &[]).is_err());
+    assert_eq!(api.hits(first)?, 3);
+    assert!(client.call("conversations.history", &[]).is_err());
+    assert_eq!(api.hits(second)?, 1);
     Ok(())
 }
 
@@ -163,6 +190,27 @@ fn transient_slack_service_unavailable_honors_retry_after() -> Result<()> {
 }
 
 #[test]
+fn transient_slack_honors_an_http_date_retry_after() -> Result<()> {
+    let api = FakeHttp::start()?;
+    let path = "/conversations.history";
+    let start = std::time::Instant::now();
+    let date = (chrono::Utc::now() + chrono::TimeDelta::seconds(3))
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+    api.json_with_headers(path, 503, &[("Retry-After", &date)], "unavailable")?;
+    api.then_json(path, 200, r#"{"ok":true,"messages":[]}"#)?;
+    let base = api.url("");
+    let client = ctx_memory::api::slack::SlackClient::with_api("test-token", &base);
+    assert_eq!(
+        client.call("conversations.history", &[])?,
+        json!({"ok":true,"messages":[]})
+    );
+    assert!(start.elapsed() >= std::time::Duration::from_secs(2));
+    assert_eq!(api.hits(path)?, 2);
+    Ok(())
+}
+
+#[test]
 fn transient_calendar_gateway_page_with_non_json_body_is_retried() -> Result<()> {
     let api = FakeHttp::start()?;
     let path = "/calendar/v3/calendars/primary/events";
@@ -179,5 +227,59 @@ fn transient_calendar_gateway_page_with_non_json_body_is_retried() -> Result<()>
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(api.hits(path)?, 2);
+    Ok(())
+}
+
+#[test]
+fn transient_calendar_backend_error_is_retried() -> Result<()> {
+    let api = FakeHttp::start()?;
+    let path = "/calendar/v3/calendars/primary/events";
+    api.json(
+        path,
+        500,
+        r#"{"error":{"code":500,"message":"Backend Error","errors":[{"reason":"backendError"}]}}"#,
+    )?;
+    api.then_json(path, 200, r#"{"items":[],"nextSyncToken":"next"}"#)?;
+    let output = fetch(
+        "id = \"calendar\"\nkind = \"calendar\"\ncalendars = [\"primary\"]\n",
+        ("CTX_CREDENTIAL_GOOGLE", "ya29.calendar-test"),
+        &api,
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(api.hits(path)?, 2);
+    Ok(())
+}
+
+#[test]
+fn transient_matrix_gateway_on_the_last_room_request_stops_without_failing() -> Result<()> {
+    let api = FakeHttp::start()?;
+    api.json(
+        "/_matrix/client/v3/joined_rooms",
+        200,
+        r#"{"joined_rooms":["!room:example.org"]}"#,
+    )?;
+    let path = "/_matrix/client/v3/rooms/%21room%3Aexample.org/state/m.room.name";
+    api.json(path, 503, "unavailable")?;
+    api.then_json(path, 200, r#"{"name":"Room"}"#)?;
+    let output = fetch(
+        &format!(
+            "id = \"matrix\"\nkind = \"matrix\"\nhomeserver = {:?}\nsync = \"off\"\nrequest_budget = 1\n",
+            api.url("")
+        ),
+        ("CTX_CREDENTIAL_MATRIX", "matrix-test-token"),
+        &api,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(api.hits(path)?, 1);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        report.pointer("/data/sources/matrix/streams/!room:example.org/cursor_next"),
+        Some(&json!("2026-10-26T00:00:00Z"))
+    );
     Ok(())
 }

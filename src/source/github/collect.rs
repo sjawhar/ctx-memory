@@ -10,6 +10,7 @@ use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use crate::api::client::{transient, Gateway};
 use crate::api::github::{
     api_base, Listing, Page, PageKind, Repo, RepositoryRead, RetryRead, Throttled, Unauthorized,
 };
@@ -1145,8 +1146,20 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     }
 
     pub(super) fn repository(&mut self, owner: &str, name: &str) -> Result<RepositoryRead> {
+        let mut retry = RetryRead::default();
         Ok(self
-            .discovery(|api, installation, _| api.repository(installation, owner, name))?
+            .discovery(|api, installation, _| loop {
+                match api.repository(installation, owner, name, retry.deadline()) {
+                    Ok(read) => return Ok(read),
+                    Err(error) => match retry.again(api.transient_retries(), error, true) {
+                        Ok(_) => {}
+                        Err(error) if error.is::<Gateway>() => {
+                            return Ok(RepositoryRead::Unanswered(error.to_string()));
+                        }
+                        Err(error) => return Err(error),
+                    },
+                }
+            })?
             .unwrap_or_else(|| {
                 RepositoryRead::Unanswered(
                     "GitHub refused the read to protect its rate limit".to_owned(),
@@ -1197,7 +1210,10 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             if item_query {
                 self.graphql_items += 1;
             }
-            match self.api.graphql(self.installation, request) {
+            match self
+                .api
+                .graphql(self.installation, request, retry.deadline())
+            {
                 Ok(answer) => return Ok(answer),
                 Err(error) if error.downcast_ref::<Unauthorized>().is_some() => {
                     if read_again {
@@ -1214,7 +1230,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 Err(error) => {
                     let Some(refusal) = error.downcast_ref::<Throttled>() else {
                         let allowed = budget.as_ref().is_none_or(|budget| budget.0 > 0);
-                        if retry.again(error, allowed)? {
+                        if retry.again(self.api.transient_retries(), error, allowed)? {
                             continue;
                         }
                         return Err(anyhow::Error::new(FactBudgetExhausted));
@@ -1402,7 +1418,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 *left = left.saturating_sub(1);
                 self.rest_counts.charge(url);
             }
-            let refusal = match self.api.get(self.installation, url) {
+            let refusal = match self.api.get(self.installation, url, retry.deadline()) {
                 Ok(page) => {
                     if let PageKind::Throttled(refusal) = page.kind {
                         self.governor.observe_rate(
@@ -1422,8 +1438,8 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                         .observe_rate(self.installation, REST_RESOURCE, refusal.remaining);
                     refusal
                 }
-                Err(error) if self.governor.budget == 0 => {
-                    return Err(retry.original(error));
+                Err(error) if self.governor.budget == 0 && transient(&error).is_none() => {
+                    return Err(error);
                 }
                 Err(error) if !read_again && error.is::<Unauthorized>() => {
                     if self.repository_budget == Some(0) {
@@ -1439,8 +1455,10 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                     return Err(error.context("GitHub refused the newest token too, after the token secret was read again"));
                 }
                 Err(error) => {
-                    if !retry.again(error, self.repository_budget != Some(0))? {
-                        return Ok(Err(Stop::RepositoryBudget));
+                    let stop = self.rest_blocked();
+                    retry.again(self.api.transient_retries(), error, stop.is_none())?;
+                    if let Some(stop) = stop {
+                        return Ok(Err(stop));
                     }
                     continue;
                 }

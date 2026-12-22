@@ -148,6 +148,7 @@ impl Token {
 pub struct Google {
     base: String,
     token: String,
+    transient_retries: client::RetryRun,
 }
 
 /// The items of every page of a list call, with the last page's envelope.
@@ -177,6 +178,7 @@ impl Google {
         Ok(Self {
             base: api_base(),
             token: cached_token()?,
+            transient_retries: client::RetryRun::new(),
         })
     }
 
@@ -191,8 +193,9 @@ impl Google {
     pub fn reply(&self, path: &str, query: &[(&str, String)]) -> Result<(u16, Value)> {
         let url = format!("{}/{}", self.base, path.trim_start_matches('/'));
         with_retries(
-            || {
-                client::get_read_json_answer(&url, &self.token, query, &[])
+            &self.transient_retries,
+            |deadline| {
+                client::get_read_json_answer(&url, &self.token, query, &[], deadline)
                     .with_context(|| format!("calling Google {path}"))
                     .map(|(status, headers, body)| {
                         (
@@ -265,10 +268,17 @@ impl Google {
         // The cap is on the text a record keeps, not on Google's error reply, whose reason says
         // whether a refusal is about the file: a reply cut at a short cap reads as no refusal.
         let (status, error) = with_retries(
-            || {
-                let (status, headers, bytes, truncated) =
-                    client::get_bytes(&url, &self.token, query, limit, ERROR_REPLY_BYTES)
-                        .with_context(|| format!("reading Google {path}"))?;
+            &self.transient_retries,
+            |deadline| {
+                let (status, headers, bytes, truncated) = client::get_read_bytes(
+                    &url,
+                    &self.token,
+                    query,
+                    limit,
+                    ERROR_REPLY_BYTES,
+                    deadline,
+                )
+                .with_context(|| format!("reading Google {path}"))?;
                 if status.is_success() {
                     body = Some((bytes, truncated));
                     return Ok((status, headers, Ok(Value::Null)));
@@ -466,49 +476,52 @@ fn rate_limited(status: u16, body: &Value) -> bool {
 }
 
 /// Sends each read under the transient policy and the existing quota wait.
-fn with_retries<F, S>(mut request: F, mut pause: S) -> Result<(u16, Value)>
+/// Keeps Google's quota and 5xx schedule, independently of unanswered reads.
+fn with_retries<F, S>(run: &client::RetryRun, mut request: F, mut pause: S) -> Result<(u16, Value)>
 where
-    F: FnMut() -> Result<client::JsonAnswer>,
+    F: FnMut(std::time::Instant) -> Result<client::JsonAnswer>,
     S: FnMut(Duration),
 {
     let mut rate_wait = RETRY_FIRST_PAUSE;
     let mut rate_attempt = 1;
     let mut retry = client::ReadRetry::default();
     loop {
-        let (failure, retry_after) = match request() {
+        let error = match request(retry.deadline()) {
             Ok((status, headers, body)) => {
                 let hint = client::retry_after(&headers);
-                if status.as_u16() == 429
+                let server_error = status.is_server_error();
+                let quota = status.as_u16() == 429
                     || body
                         .as_ref()
-                        .is_ok_and(|body| rate_limited(status.as_u16(), body))
-                {
-                    let wait = hint.unwrap_or(rate_wait);
-                    if rate_attempt >= RETRY_ATTEMPTS || wait > RETRY_MAX_PAUSE {
-                        return Ok((status.as_u16(), body?));
-                    }
-                    pause(wait);
-                    rate_wait = rate_wait.saturating_mul(2).min(RETRY_MAX_PAUSE);
-                    rate_attempt += 1;
-                    continue;
+                        .is_ok_and(|body| rate_limited(status.as_u16(), body));
+                if !quota && (!server_error || run.exhausted()) {
+                    return Ok((status.as_u16(), body?));
                 }
-                let reply = body.map(|body| (status.as_u16(), body));
-                if !client::is_gateway(status) {
-                    return reply;
-                }
-                (reply, hint.unwrap_or_default())
-            }
-            Err(error) => {
-                let Some(hint) = client::transient(&error) else {
-                    return Err(error);
+                let wait = if server_error {
+                    hint.unwrap_or_default().max(rate_wait)
+                } else {
+                    hint.unwrap_or(rate_wait)
                 };
-                (Err(error), hint)
+                if rate_attempt >= RETRY_ATTEMPTS || wait > RETRY_MAX_PAUSE {
+                    if server_error {
+                        run.exhaust();
+                    }
+                    return Ok((status.as_u16(), body?));
+                }
+                pause(wait);
+                rate_wait = rate_wait.saturating_mul(2).min(RETRY_MAX_PAUSE);
+                rate_attempt += 1;
+                retry.restart_deadline();
+                continue;
             }
+            Err(error) => error,
         };
-        if let Err(stop) = retry.after_failure(failure, retry_after, true, |_, wait, _| pause(wait))
-        {
-            return stop.failure();
-        }
+        let Some(hint) = client::transient(&error) else {
+            return Err(error);
+        };
+        retry
+            .after_failure(run, error, hint, true, |_, wait, _| pause(wait))
+            .map_err(client::StopRetry::failure)?;
     }
 }
 
@@ -746,7 +759,8 @@ mod tests {
         .into_iter();
         let mut pauses = Vec::new();
         let (status, body) = with_retries(
-            || {
+            &client::RetryRun::new(),
+            |_| {
                 let (status, body) = replies
                     .next()
                     .ok_or_else(|| anyhow!("the fake caller ran out of replies"))?;
@@ -766,7 +780,8 @@ mod tests {
         let mut calls = 0_u32;
         let mut pauses = Vec::new();
         let (status, _body) = with_retries(
-            || {
+            &client::RetryRun::new(),
+            |_| {
                 calls += 1;
                 reply(404, json!({"error": {"message": "Not Found"}}))
             },
@@ -783,7 +798,8 @@ mod tests {
     fn a_back_off_pause_never_passes_its_cap() -> Result<()> {
         let mut pauses = Vec::new();
         let (_status, _body) = with_retries(
-            || reply(429, json!({"error": {"message": "Too Many Requests"}})),
+            &client::RetryRun::new(),
+            |_| reply(429, json!({"error": {"message": "Too Many Requests"}})),
             |wait| pauses.push(wait),
         )?;
 
@@ -801,7 +817,8 @@ mod tests {
         let mut calls = 0_u32;
         let mut pauses = Vec::new();
         let (status, _body) = with_retries(
-            || {
+            &client::RetryRun::new(),
+            |_| {
                 calls += 1;
                 reply(429, json!({"error": {"message": "Too Many Requests"}}))
             },
