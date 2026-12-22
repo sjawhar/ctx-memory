@@ -16,6 +16,8 @@ use serde_json::Value;
 mod ingest_notes;
 #[path = "sweep/ownership.rs"]
 mod ownership;
+#[path = "sweep/source_settings.rs"]
+mod source_settings;
 
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -1088,121 +1090,6 @@ fn clean_sweep_summary_says_no_findings() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("no findings"));
-    Ok(())
-}
-
-fn sweep_with_sources(label: &str, sources: &str) -> Result<std::process::Output> {
-    let root = test_root(label)?;
-    write(
-        &root,
-        "ctx.toml",
-        &format!("version = 1\nid = \"sweep-sources\"\n{sources}"),
-    )?;
-    write(&root, "rules.md", "---\ntype: rules\n---\n# Rules\n")?;
-    let root_text = root.to_str().context("test tree path is not valid UTF-8")?;
-    let output = run_ctx(root_text, &["sweep"]);
-    remove_test_root(&root)?;
-    output
-}
-
-#[test]
-fn sweep_source_settings_rejects_a_misspelled_key() -> Result<()> {
-    let output = sweep_with_sources(
-        "source-unknown-key",
-        "[[sources]]\nid = \"review-feed\"\nkind = \"github\"\nrequest_budgett = 750\n",
-    )?;
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "sweep accepted request_budgett");
-    assert!(
-        error.contains("github") && error.contains("review-feed"),
-        "{error}"
-    );
-    assert!(
-        error.contains("unknown field") && error.contains("request_budgett"),
-        "{error}"
-    );
-    Ok(())
-}
-
-#[test]
-fn sweep_source_settings_rejects_a_wrong_type_in_a_later_source() -> Result<()> {
-    let output = sweep_with_sources(
-        "source-wrong-type",
-        r#"
-[[sources]]
-id = "mail"
-kind = "gmail"
-
-[[sources]]
-id = "review-feed"
-kind = "github"
-request_budget = "many"
-"#,
-    )?;
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success(),
-        "sweep accepted a string request budget"
-    );
-    assert!(
-        error.contains("github") && error.contains("review-feed"),
-        "{error}"
-    );
-    assert!(
-        error.contains("invalid type") && error.contains("expected u32"),
-        "{error}"
-    );
-    Ok(())
-}
-
-#[test]
-fn sweep_source_settings_accepts_every_builtin_and_opaque_external_settings() -> Result<()> {
-    let output = sweep_with_sources(
-        "source-valid-settings",
-        r#"
-[[sources]]
-id = "reviews"
-kind = "github"
-request_budget = 750
-
-[[sources]]
-id = "chat"
-kind = "slack"
-workspace = "example"
-exclude_terms = ["irrelevant conversation"]
-
-[[sources]]
-id = "mail"
-kind = "gmail"
-query = "in:inbox"
-
-[[sources]]
-id = "files"
-kind = "drive"
-shared_drives = ["0AExampleSharedDrive"]
-
-[[sources]]
-id = "events"
-kind = "calendar"
-calendars = ["primary"]
-
-[[sources]]
-id = "rooms"
-kind = "matrix"
-homeserver = "https://matrix.example.invalid"
-
-[[sources]]
-id = "external"
-kind = "sweep-test-no-such-executable"
-scheme = "example"
-custom = { nested = ["opaque"] }
-"#,
-    )?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     Ok(())
 }
 

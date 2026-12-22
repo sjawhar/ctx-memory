@@ -54,14 +54,12 @@ impl Source for MatrixSource {
     fn run(&self, request: &Request, sink: &mut dyn FnMut(Message) -> Result<()>) -> Result<()> {
         match request {
             Request::Fetch(request) => {
-                let config = parse_config(&request.config, &request.source.scheme)?;
-                let selection = Selection::new(&config.rooms, &config.exclude_rooms)?;
+                let (config, selection) = parse_config(&request.config, &request.source.scheme)?;
                 let client = MatrixClient::load(&config.homeserver)?;
                 fetch::run(request, &config, &selection, &client, sink)
             }
             Request::Resolve(request) => {
-                let config = parse_config(&request.config, &request.source.scheme)?;
-                let selection = Selection::new(&config.rooms, &config.exclude_rooms)?;
+                let (config, selection) = parse_config(&request.config, &request.source.scheme)?;
                 sink(Message::Hello {
                     protocol: PROTOCOL_VERSION,
                     scheme: request.source.scheme.clone(),
@@ -98,7 +96,7 @@ enum SyncMode {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct MatrixConfig {
+struct MatrixConfig {
     /// The homeserver's base URL.
     homeserver: String,
     /// The rooms to read, by id, alias or name; empty reads every joined room.
@@ -118,7 +116,7 @@ const fn default_budget() -> u32 {
     DEFAULT_REQUEST_BUDGET
 }
 
-pub(super) fn parse_config(value: &Value, scheme: &str) -> Result<MatrixConfig> {
+fn parse_config(value: &Value, scheme: &str) -> Result<(MatrixConfig, Selection)> {
     if scheme != SCHEME {
         bail!(
             "a matrix source's pointers use the `{SCHEME}` scheme, whose parser reads Matrix ids; remove `scheme = \"{scheme}\"` from its configuration"
@@ -126,7 +124,12 @@ pub(super) fn parse_config(value: &Value, scheme: &str) -> Result<MatrixConfig> 
     }
     let config = MatrixConfig::deserialize(value).context("parsing Matrix source configuration")?;
     homeserver_base(&config.homeserver)?;
-    Ok(config)
+    let selection = Selection::new(&config.rooms, &config.exclude_rooms)?;
+    Ok((config, selection))
+}
+
+pub(super) fn validate_config(value: &Value, scheme: &str) -> Result<()> {
+    parse_config(value, scheme).map(drop)
 }
 
 #[cfg(test)]

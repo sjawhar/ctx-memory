@@ -232,40 +232,78 @@ impl FetchRun {
     }
 }
 
+struct Builtin {
+    open: fn() -> Box<dyn Source>,
+    validate: fn(&serde_json::Value, &str) -> Result<()>,
+    scheme: &'static str,
+    ops: &'static [Op],
+}
+
+fn builtin(kind: &str) -> Option<Builtin> {
+    Some(match kind {
+        "calendar" => Builtin {
+            open: || Box::new(CalendarSource::new()),
+            validate: |value, _| calendar::parse_config(value).map(drop),
+            scheme: "gcal",
+            ops: calendar::OPS,
+        },
+        "drive" => Builtin {
+            open: || Box::new(DriveSource::new()),
+            validate: |value, _| drive::parse_config(value).map(drop),
+            scheme: "drive",
+            ops: drive::OPS,
+        },
+        "github" => Builtin {
+            open: || Box::new(GithubSource::new()),
+            validate: |value, _| github::parse_config(value).map(drop),
+            scheme: "github",
+            ops: github::OPS,
+        },
+        "gmail" => Builtin {
+            open: || Box::new(GmailSource::new()),
+            validate: |value, _| gmail::parse_config(value).map(drop),
+            scheme: "gmail",
+            ops: gmail::OPS,
+        },
+        "matrix" => Builtin {
+            open: || Box::new(MatrixSource::new()),
+            validate: matrix::validate_config,
+            scheme: matrix::SCHEME,
+            ops: matrix::OPS,
+        },
+        "slack" => Builtin {
+            open: || Box::new(SlackSource::new()),
+            validate: |value, _| slack::parse_config(value).map(drop),
+            scheme: "slack",
+            ops: slack::OPS,
+        },
+        _ => return None,
+    })
+}
+
+pub(crate) fn builtin_scheme(kind: &str) -> Option<&'static str> {
+    builtin(kind).map(|source| source.scheme)
+}
+
 /// Opens the source implementation configured by `spec`.
 ///
 /// # Errors
 ///
 /// Returns an error when an external executable is not available on `PATH`.
 pub fn open(spec: &SourceConfig, scheme: &str) -> Result<Box<dyn Source>> {
-    match spec.kind.as_str() {
-        "slack" => Ok::<Box<dyn Source>, anyhow::Error>(Box::new(SlackSource::new())),
-        "gmail" => Ok::<Box<dyn Source>, anyhow::Error>(Box::new(GmailSource::new())),
-        "drive" => Ok::<Box<dyn Source>, anyhow::Error>(Box::new(DriveSource::new())),
-        "calendar" => Ok::<Box<dyn Source>, anyhow::Error>(Box::new(CalendarSource::new())),
-        "github" => Ok::<Box<dyn Source>, anyhow::Error>(Box::new(GithubSource::new())),
-        "matrix" => Ok::<Box<dyn Source>, anyhow::Error>(Box::new(MatrixSource::new())),
-        _ => {
-            let external = External::find(&spec.kind)?.with_timeout_secs(spec.timeout_secs);
-            Ok::<Box<dyn Source>, anyhow::Error>(Box::new(external))
-        }
+    if let Some(source) = builtin(&spec.kind) {
+        return Ok((source.open)());
     }
-    .with_context(|| format!("opening source {} for scheme {scheme}", spec.id))
+    let external = External::find(&spec.kind)
+        .with_context(|| format!("opening source {} for scheme {scheme}", spec.id))?;
+    Ok(Box::new(external.with_timeout_secs(spec.timeout_secs)))
 }
 
 /// The operations a built-in source declares in its hello, by kind: the same declaration its
 /// fetch and its resolve send. `None` for any other kind, whose source declares its own.
 #[must_use]
 pub(crate) fn builtin_ops(kind: &str) -> Option<&'static [Op]> {
-    match kind {
-        "slack" => Some(slack::OPS),
-        "gmail" => Some(gmail::OPS),
-        "drive" => Some(drive::OPS),
-        "calendar" => Some(calendar::OPS),
-        "github" => Some(github::OPS),
-        "matrix" => Some(matrix::OPS),
-        _ => None,
-    }
+    builtin(kind).map(|source| source.ops)
 }
 
 /// Resolves the pointer scheme assigned to a configured source.
@@ -322,20 +360,11 @@ pub fn config_json(spec: &SourceConfig) -> Result<serde_json::Value> {
 /// Checks settings with the built-in fetch parser, without opening the source. Only the
 /// external source program knows the schema for its own settings.
 pub(crate) fn validate_settings(spec: &SourceConfig) -> Result<()> {
-    let parsed = match spec.kind.as_str() {
-        "calendar" => calendar::parse_config(&config_json(spec)?).map(drop),
-        "drive" => drive::parse_config(&config_json(spec)?).map(drop),
-        "github" => github::parse_config(&config_json(spec)?).map(drop),
-        "gmail" => gmail::parse_config(&config_json(spec)?).map(drop),
-        "matrix" => matrix::parse_config(
-            &config_json(spec)?,
-            spec.scheme.as_deref().unwrap_or(matrix::SCHEME),
-        )
-        .map(drop),
-        "slack" => slack::parse_config(&config_json(spec)?).map(drop),
-        _ => return Ok(()),
+    let Some(source) = builtin(&spec.kind) else {
+        return Ok(());
     };
-    parsed.with_context(|| {
+    let scheme = spec.scheme.as_deref().unwrap_or(source.scheme);
+    (source.validate)(&config_json(spec)?, scheme).with_context(|| {
         format!(
             "invalid settings in ctx.toml for {} source {}",
             spec.kind, spec.id

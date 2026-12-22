@@ -179,7 +179,7 @@ team = "ENG"
 
 Every source needs a unique `id` matching `[a-z0-9][a-z0-9_-]{0,62}` and a unique pointer scheme. Built-in kinds choose their own default schemes; an external kind needs `scheme`. A `kind = "github"` source may set `scheme` to a name of its own, and its pointers under that name keep GitHub's pointer grammar. Source-specific keys are passed unchanged as the request's `config` object.
 
-`ctx sweep` checks the settings of every built-in source in `ctx.toml` with the same parser as `ctx fetch`. An error names the source's `kind` and `id` and explains what the parser rejected. This check does not read source credentials or fetch-time environment variables, contact any source, or run external source programs. An external source's own settings are checked by that program, not by `ctx sweep`.
+`ctx sweep` runs each built-in source's settings parser, the same parser `ctx fetch` uses. An error names the source's `kind` and `id` and explains what the parser rejected. The check does not test fetch setup: it does not load credentials, read fetch-time environment variables, contact sources, or run external source programs. Each external program checks its own settings when it runs.
 
 ## Slack source
 
