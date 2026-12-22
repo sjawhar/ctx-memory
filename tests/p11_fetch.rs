@@ -158,7 +158,7 @@ fn window_id(output: &Output) -> Result<String> {
 }
 
 #[test]
-fn a_fetch_without_github_selected_ignores_the_capture_path() -> Result<()> {
+fn a_capture_path_is_checked_only_when_a_github_source_is_selected() -> Result<()> {
     use std::io::Write as _;
 
     let root = scratch("unselected-github-capture")?;
@@ -167,10 +167,33 @@ fn a_fetch_without_github_selected_ignores_the_capture_path() -> Result<()> {
         fs::OpenOptions::new()
             .append(true)
             .open(tree.join("ctx.toml"))?,
-        "\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\""
+        "\n[[sources]]\nid = \"work\"\nkind = \"github\"\nperson_login = \"example-person\""
     )?;
     let request = root.join("echo-request.json");
     let capture = root.join("missing").join("comment-feed.json");
+    let with_github = command(&tree, &root.join("state"))?
+        .args([
+            "fetch",
+            "--source",
+            "echo",
+            "--source",
+            "work",
+            "--window-end",
+            "2026-10-25T18:00:00Z",
+        ])
+        .env("ECHO_REQUEST_OUT", &request)
+        .env("CTX_GITHUB_COMMENT_CAPTURE", &capture)
+        .env("CTX_GITHUB_API", "http://127.0.0.1:1")
+        .env("CTX_CREDENTIAL_GITHUB_APP", "{}")
+        .output()?;
+    let stderr = String::from_utf8(with_github.stderr)?;
+    assert!(
+        !with_github.status.success()
+            && stderr.contains("checking the GitHub comment capture directory"),
+        "{stderr}"
+    );
+    assert!(!request.try_exists()?, "echo ran before capture preflight");
+
     let output = command(&tree, &root.join("state"))?
         .args([
             "fetch",
@@ -188,6 +211,37 @@ fn a_fetch_without_github_selected_ignores_the_capture_path() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(request.is_file(), "the selected source did not run");
+    assert!(!capture.try_exists()?);
+    window_id(&output)?;
+    Ok(())
+}
+
+#[test]
+fn a_non_github_source_named_github_ignores_the_capture_path() -> Result<()> {
+    let root = scratch("echo-named-github")?;
+    let tree = tree(&root)?;
+    let config = tree.join("ctx.toml");
+    let settings = fs::read_to_string(&config)?.replacen("id = \"echo\"", "id = \"github\"", 1);
+    fs::write(config, settings)?;
+    let request = root.join("echo-request.json");
+    let capture = root.join("missing").join("comment-feed.json");
+    let output = command(&tree, &root.join("state"))?
+        .args([
+            "fetch",
+            "--source",
+            "github",
+            "--window-end",
+            "2026-10-25T18:00:00Z",
+        ])
+        .env("ECHO_REQUEST_OUT", &request)
+        .env("CTX_GITHUB_COMMENT_CAPTURE", &capture)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(request.is_file(), "the selected echo source did not run");
     assert!(!capture.try_exists()?);
     window_id(&output)?;
     Ok(())

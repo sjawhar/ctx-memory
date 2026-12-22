@@ -6,7 +6,7 @@ use std::process::{Command, Output};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
-use super::fixtures::{ctx_fetch_in, scratch, Scratch};
+use super::fixtures::{ctx_fetch_in, ctx_fetch_source, scratch, Scratch};
 use super::stand::{CommentPageFault, Served, Stand, StandRepo};
 
 const END: &str = "2026-10-27T00:00:00Z";
@@ -504,12 +504,13 @@ fn a_capture_appears_only_after_a_successful_fetch_and_never_overwrites() -> Res
     let settings = format!("{SETTINGS}repository_comment_reads = [\"example-org/tasks\"]\n");
 
     let fetch = || {
-        ctx_fetch_in(
+        ctx_fetch_source(
             stand.address,
             &root,
+            "work",
             &settings,
             END,
-            &[],
+            &["--source", "work"],
             &[("CTX_GITHUB_COMMENT_CAPTURE", path)],
         )
     };

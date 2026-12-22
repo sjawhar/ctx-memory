@@ -820,7 +820,7 @@ fn github_capture(
 ) -> Result<Option<source::github::capture::Capture>> {
     if sources
         .iter()
-        .any(|spec| spec.kind == "github" && options.selects_source(&spec.id))
+        .any(|spec| source::FetchRun::owns(&spec.kind) && options.selects_source(&spec.id))
     {
         source::github::capture::Capture::from_env()
     } else {
