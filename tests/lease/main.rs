@@ -14,5 +14,7 @@ mod fixtures;
 #[cfg(target_os = "linux")]
 mod force_kill;
 mod object_protocol;
+mod one_name;
+mod own_write;
 mod run_command;
 mod server_integration;

@@ -641,6 +641,7 @@ mod tests {
         let supervisor = std::thread::spawn(move || -> Result<()> {
             let signals = Signals::block()?;
             let lease = Lease {
+                _reservation: crate::lease::reservation::Reservation::unregistered(&held),
                 held,
                 renewal: None,
             };
@@ -719,8 +720,10 @@ mod tests {
         let (send, receive) = mpsc::channel();
         let supervisor = std::thread::spawn(move || -> Result<()> {
             let signals = Signals::block()?;
+            let held = Arc::new(held);
             let lease = Lease {
-                held: Arc::new(held),
+                _reservation: crate::lease::reservation::Reservation::unregistered(&held),
+                held,
                 renewal: None,
             };
             let ended = super::supervise(child, Some(&lease), &signals);
@@ -808,6 +811,7 @@ mod tests {
             let supervisor = std::thread::spawn(move || -> Result<()> {
                 let signals = Signals::block()?;
                 let lease = Lease {
+                    _reservation: crate::lease::reservation::Reservation::unregistered(&supervised),
                     held: supervised,
                     renewal: None,
                 };

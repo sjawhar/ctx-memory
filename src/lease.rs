@@ -51,6 +51,7 @@ use serde_json::json;
 use crate::credentials;
 use crate::redact::one_line;
 
+mod reservation;
 mod run;
 pub use run::{run, run_with};
 
@@ -100,14 +101,19 @@ impl std::fmt::Debug for Clock {
 pub struct Lease {
     held: Arc<Held>,
     renewal: Option<JoinHandle<()>>,
+    /// Held only to be dropped, after [`Lease`]'s own drop has freed the object, which gives the
+    /// name back only then: a lease taken in the name while this one still freed the object
+    /// would find the object in its own name and take it, and this free would then remove that
+    /// lease's object as its own write.
+    _reservation: reservation::Reservation,
 }
 
 /// How a taken lease is renewed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Renewal {
-    /// A background thread renews it every `interval`: every 30 seconds for a lease taken with
+    /// A background thread renews it every 30 seconds, as for a lease taken with
     /// [`Lease::acquire`] or [`Lease::acquire_with`].
-    Every(Wait),
+    Background,
     /// No background thread: only [`Lease::renew`] renews it. For a test that drives each
     /// renewal itself, so that a slow machine adds none in the middle.
     ByHand,
@@ -268,13 +274,7 @@ impl Lease {
     ///
     /// As [`Lease::acquire`].
     pub fn acquire_with(bucket: &str, object: &str, holder: &str, clock: Clock) -> Result<Self> {
-        Self::acquire_with_renewal(
-            bucket,
-            object,
-            holder,
-            clock,
-            Renewal::Every(Wait::from_secs(RENEW.unsigned_abs())),
-        )
+        Self::acquire_with_renewal(bucket, object, holder, clock, Renewal::Background)
     }
 
     /// Takes the lease as [`Lease::acquire_with`] does, renewed as `renewal` says.
@@ -290,30 +290,16 @@ impl Lease {
         renewal: Renewal,
     ) -> Result<Self> {
         let held = Arc::new(Held::new(bucket, object, holder, clock)?);
-        // Two leases in one name would each take the other's writes as their own. So the name
-        // is reserved before any request, and stays reserved until the lease has been given up
-        // (`Drop`): a second lease in it is refused meanwhile, whatever state the first is in.
-        {
-            let mut holding = HOLDING
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let reserved = holding.iter().any(|other| {
-                other.bucket == held.bucket
-                    && other.object == held.object
-                    && other.holder == held.holder
-            });
-            if reserved {
-                bail!("this process already holds the {object} lease in the name {holder}");
-            }
-            holding.push(Arc::clone(&held));
-        }
-        match Self::take(&held, renewal) {
-            Ok(renewal) => Ok(Self { held, renewal }),
-            Err(error) => {
-                unregister(&held);
-                Err(error)
-            }
-        }
+        // Reserved before any request and given back when the reservation drops: if the
+        // acquisition fails or its clock panics, at once; once taken, only after the lease's
+        // object is freed.
+        let reservation = reservation::Reservation::take(&held)?;
+        let renewal = Self::take(&held, renewal)?;
+        Ok(Self {
+            held,
+            renewal,
+            _reservation: reservation,
+        })
     }
 
     /// Takes the lease whose name `held` reserved, and starts its renewal unless `renewal` says
@@ -384,13 +370,26 @@ impl Lease {
             lost: None,
             released: false,
         })?;
-        let Renewal::Every(interval) = renewal else {
+        // The requests above take as long as Cloud Storage takes, and the renewal time written
+        // was read before them. Judged as a check judges it, a lease already too old to write
+        // under is refused here; the next acquisition in this name takes the object back at once.
+        {
+            let state = held.state()?;
+            let (age, left) = held.renewal_age(&state);
+            if left <= Wait::from_secs(RENEW.unsigned_abs()) {
+                bail!(
+                    "the {object} lease was taken {} seconds after the renewal time it wrote, too late to write under",
+                    age.num_seconds()
+                );
+            }
+        }
+        if renewal == Renewal::ByHand {
             return Ok(None);
-        };
+        }
         let renewing = Arc::clone(held);
         std::thread::Builder::new()
             .name(format!("ctx-lease-{object}"))
-            .spawn(move || renew_until_stopped(&renewing, interval))
+            .spawn(move || renew_until_stopped(&renewing))
             .map(Some)
             .with_context(|| format!("starting the renewal of the {object} lease"))
     }
@@ -558,19 +557,7 @@ impl Drop for Lease {
                 one_line(&format!("{error:#}"))
             );
         }
-        // The name is given back only now: a lease taken in it while this one still freed the
-        // object would find the object in its own name and take it, and this free would then
-        // remove that lease's object as its own write.
-        unregister(&self.held);
     }
-}
-
-/// Gives back the name `held` reserved ([`Lease::acquire_with`]).
-fn unregister(held: &Arc<Held>) {
-    HOLDING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|other| !Arc::ptr_eq(other, held));
 }
 
 /// Takes the lease of one role when this deployment leases at all.
@@ -589,26 +576,19 @@ pub fn for_role(role: &str) -> Result<Option<Lease>> {
     Lease::acquire(&bucket, role, &holder_name(role)).map(Some)
 }
 
-/// The leases this process holds, each from the moment an acquisition reserves its name until
-/// the lease has been given up, so code that may act only as a role's holder can ask
-/// ([`holds`]), and a second lease in one name is refused ([`Lease::acquire_with`]).
-static HOLDING: Mutex<Vec<Arc<Held>>> = Mutex::new(Vec::new());
-
 /// Whether this process holds `role`'s lease now: it took it, has not given it up, has not lost
 /// it to a takeover, and renewed it recently enough that no other copy may take it over yet (the
 /// rule [`Lease::check`] applies). Without `CTX_LEASE_BUCKET` no process holds any lease. This
 /// answers from what this copy knows; [`Lease::check`] also asks Cloud Storage.
 #[must_use]
 pub fn holds(role: &str) -> bool {
-    HOLDING.lock().is_ok_and(|holding| {
-        holding.iter().any(|held| {
-            held.object == role
-                && held.state().is_ok_and(|state| {
-                    state.lost.is_none()
-                        && !state.released
-                        && held.clock.now() - state.renewed_at < Duration::seconds(TAKEOVER - RENEW)
-                })
-        })
+    reservation::any(|held| {
+        held.object == role
+            && held.state().is_ok_and(|state| {
+                state.lost.is_none()
+                    && !state.released
+                    && held.clock.now() - state.renewed_at < Duration::seconds(TAKEOVER - RENEW)
+            })
     })
 }
 
@@ -647,10 +627,10 @@ static NONCE: LazyLock<String> = LazyLock::new(|| {
     format!("{:016x}", hasher.finish())
 });
 
-/// Renews every `interval` until the lease is released, dropped, or lost.
-fn renew_until_stopped(held: &Held, interval: Wait) {
+/// Renews every 30 seconds until the lease is released, dropped, or lost.
+fn renew_until_stopped(held: &Held) {
     loop {
-        match held.sleep_until_renewal(interval) {
+        match held.sleep_until_renewal() {
             Ok(true) | Err(_) => return,
             Ok(false) => {}
         }
@@ -723,15 +703,19 @@ impl Held {
         (age, left)
     }
 
-    /// Waits `interval` for the next renewal, and reports whether the lease is stopping instead.
-    fn sleep_until_renewal(&self, interval: Wait) -> Result<bool> {
+    /// Waits for the next renewal, and reports whether the lease is stopping instead.
+    fn sleep_until_renewal(&self) -> Result<bool> {
         let stopping = self
             .stopping
             .lock()
             .map_err(|_| anyhow!("the {} lease state was poisoned", self.object))?;
         let (stopping, _) = self
             .wake
-            .wait_timeout_while(stopping, interval, |stopping| !*stopping)
+            .wait_timeout_while(
+                stopping,
+                Wait::from_secs(RENEW.unsigned_abs()),
+                |stopping| !*stopping,
+            )
             .map_err(|_| anyhow!("the {} lease state was poisoned", self.object))?;
         Ok(*stopping)
     }

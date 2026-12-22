@@ -1,5 +1,6 @@
 //! The fake Cloud Storage, its bucket and the frozen clock that more than one lease check uses,
-//! and the waits and process readings the `ctx lease run` tests share.
+//! the ways the lease tests take a lease and read what it wrote, and the waits and process
+//! readings the `ctx lease run` tests share.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -7,10 +8,10 @@ use std::time::{Duration as Wait, Instant};
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, Utc};
-use ctx_memory::lease::Clock;
+use ctx_memory::lease::{Clock, Lease, Renewal};
 use serde_json::{json, Value};
 
-use crate::support::fake_gcs::FakeGcs;
+use crate::support::fake_gcs::{FakeGcs, Recorded};
 use crate::support::fake_http::FakeHttp;
 
 /// The bucket every test leases from.
@@ -159,4 +160,46 @@ fn is_pid(text: &str) -> bool {
 
 pub(super) fn remove(dir: &Path) -> Result<()> {
     std::fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))
+}
+
+/// The instant an RFC 3339 `text` names.
+pub(super) fn at(text: &str) -> Result<DateTime<Utc>> {
+    Ok(DateTime::parse_from_rfc3339(text)
+        .with_context(|| format!("parsing {text}"))?
+        .with_timezone(&Utc))
+}
+
+/// `error` with its causes, on one line.
+pub(super) fn message(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+/// Takes `object`'s lease as `holder`, with no background renewal: these tests drive every
+/// renewal themselves, and a background one, due after 30 s of real time, would land in the
+/// middle of a test that a starved machine has slowed past 30 s.
+pub(super) fn by_hand(object: &str, holder: &str, clock: Clock) -> Result<Lease> {
+    Lease::acquire_with_renewal(BUCKET, object, holder, clock, Renewal::ByHand)
+}
+
+/// The `ifGenerationMatch` of the last write the fake storage received.
+pub(super) fn last_precondition(writes: &[Recorded]) -> Result<String> {
+    writes
+        .last()
+        .and_then(|write| write.parameter("ifGenerationMatch"))
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("no write carried a precondition"))
+}
+
+/// Waits until the `server` object's generation is no longer `before`: a gated write or removal
+/// has been applied while its answer is held.
+pub(super) fn applied(cloud: &Cloud, before: Option<i64>) -> Result<()> {
+    let waited = Instant::now();
+    while cloud.storage.generation("server")? == before {
+        anyhow::ensure!(
+            waited.elapsed() < Wait::from_secs(30),
+            "the gated request never reached the storage"
+        );
+        std::thread::sleep(Wait::from_millis(10));
+    }
+    Ok(())
 }
