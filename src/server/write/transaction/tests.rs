@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 
@@ -65,6 +66,222 @@ fn a_push_is_made_again_only_if_the_retry_would_start_inside_the_window() -> Res
             "{seconds} s in, {made} retries made"
         );
     }
+    Ok(())
+}
+
+/// Runs git in `directory` as a fixture author, and returns its trimmed standard output.
+fn git(directory: &std::path::Path, arguments: &[&str]) -> Result<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(arguments)
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git {} failed: {}",
+        arguments.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Writes an executable script from a child process. A child another test thread forks holds
+/// a copy of every file this process has open until it execs, so a script this process wrote
+/// itself could still be open for writing when git runs it, which then fails with "Text file
+/// busy". Only the short-lived `sh` below holds this one open.
+fn executable(path: &std::path::Path, script: &str) -> Result<()> {
+    let mut writer = std::process::Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    std::io::Write::write_all(
+        &mut writer
+            .stdin
+            .take()
+            .context("the writer has no standard input")?,
+        script.as_bytes(),
+    )?;
+    let status = writer.wait()?;
+    anyhow::ensure!(
+        status.success(),
+        "writing {} failed: {status}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// A clone one commit behind its remote, whose fetches run `upload_pack`'s script, with a git
+/// time limit of 2 s for each call to the remote.
+struct Behind {
+    /// Holds the remote, the clone, the script and any file the script reads.
+    root: std::path::PathBuf,
+    repo: crate::git::Repo,
+    /// The clone's commit, which the remote has moved on from.
+    head: String,
+    /// The remote's newest commit.
+    newest: String,
+}
+
+impl Behind {
+    /// Builds it under a fresh directory named for `label`. `upload_pack` is given that
+    /// directory and answers the script that serves each of the clone's fetches.
+    fn new(label: &str, upload_pack: impl Fn(&std::path::Path) -> String) -> Result<Self> {
+        let root = std::env::temp_dir().join(format!("ctx-pull-{label}-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root)?;
+        }
+        std::fs::create_dir_all(&root)?;
+        git(
+            &root,
+            &[
+                "init",
+                "--quiet",
+                "--bare",
+                "--initial-branch=main",
+                "remote.git",
+            ],
+        )?;
+        git(&root, &["clone", "--quiet", "remote.git", "seed"])?;
+        let seed = root.join("seed");
+        std::fs::write(seed.join("rules.md"), "# Rules\n")?;
+        git(&seed, &["add", "rules.md"])?;
+        git(&seed, &["commit", "--quiet", "--message", "rules"])?;
+        git(&seed, &["push", "--quiet", "origin", "HEAD:main"])?;
+        git(&root, &["clone", "--quiet", "remote.git", "tree"])?;
+        std::fs::write(seed.join("index.md"), "# Index\n")?;
+        git(&seed, &["add", "index.md"])?;
+        git(&seed, &["commit", "--quiet", "--message", "index"])?;
+        git(&seed, &["push", "--quiet", "origin", "HEAD:main"])?;
+        let tree = root.join("tree");
+        let script = root.join("upload-pack");
+        executable(&script, &upload_pack(&root))?;
+        let script = script.to_str().context("the script path is not UTF-8")?;
+        git(&tree, &["config", "remote.origin.uploadpack", script])?;
+        Ok(Self {
+            repo: crate::git::Repo::open(&tree)?.with_network_timeout(Duration::from_secs(2)),
+            head: git(&tree, &["rev-parse", "HEAD"])?,
+            newest: git(&seed, &["rev-parse", "HEAD"])?,
+            root,
+        })
+    }
+
+    /// Where the clone stands now.
+    fn now_at(&self) -> Result<String> {
+        git(&self.root.join("tree"), &["rev-parse", "HEAD"])
+    }
+}
+
+impl Drop for Behind {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Names an [`super::ApplyError`] for a failure message.
+fn named(error: &super::ApplyError) -> String {
+    match error {
+        super::ApplyError::Caller(error) => format!("Caller({error:#})"),
+        super::ApplyError::Server(error) => format!("Server({error:#})"),
+        super::ApplyError::Unheld(error) => format!("Unheld({error:#})"),
+        super::ApplyError::Unknown(why) => format!("Unknown({why})"),
+        super::ApplyError::RemoteFailed(why) => format!("RemoteFailed({why})"),
+        super::ApplyError::FetchStopped(why) => format!("FetchStopped({why})"),
+    }
+}
+
+/// A write's first pull whose fetch the remote held open past git's time limit has written
+/// nothing, here or on the remote, so it is made again inside the retry window, as a push that
+/// did not land is: the fetch after it takes the remote's newest commit.
+#[test]
+fn a_pull_whose_fetch_is_stopped_is_made_again_inside_the_window() -> Result<()> {
+    let behind = Behind::new("held-once", |root| {
+        format!(
+            "#!/bin/sh\nif [ -e '{0}/hold' ]; then rm '{0}/hold'; exec sleep 120; fi\n\
+             exec git-upload-pack \"$@\"\n",
+            root.display()
+        )
+    })?;
+    std::fs::write(behind.root.join("hold"), "")?;
+    let mut retries = super::Retries {
+        started: Instant::now(),
+        made: 0,
+    };
+    let pulled = super::pull(&behind.repo, &mut retries);
+
+    if let Err(error) = &pulled {
+        anyhow::bail!("the pull ended as {}", named(error));
+    }
+    assert!(
+        !behind.root.join("hold").exists(),
+        "no fetch was held, so this test checks nothing"
+    );
+    assert_eq!(retries.made, 1, "the pull was not made again exactly once");
+    assert_eq!(
+        behind.now_at()?,
+        behind.newest,
+        "the clone did not take the remote's commit"
+    );
+    Ok(())
+}
+
+/// A first pull whose fetch is stopped once the retry window will have passed is deferred to
+/// the client, as a push that did not land is, and the clone stays where it was.
+#[test]
+fn a_pull_whose_fetch_is_stopped_past_the_window_is_deferred() -> Result<()> {
+    let behind = Behind::new("held-late", |root| {
+        format!(
+            "#!/bin/sh\nif [ -e '{}/hold' ]; then exec sleep 120; fi\nexec git-upload-pack \"$@\"\n",
+            root.display()
+        )
+    })?;
+    std::fs::write(behind.root.join("hold"), "")?;
+    let mut retries = super::Retries {
+        started: Instant::now()
+            .checked_sub(Duration::from_secs(29))
+            .context("the clock cannot go back 29 s")?,
+        made: 0,
+    };
+    let pulled = super::pull(&behind.repo, &mut retries);
+
+    let why = match &pulled {
+        Err(super::ApplyError::FetchStopped(why)) => why.clone(),
+        Err(error) => anyhow::bail!("the pull ended as {}", named(error)),
+        Ok(()) => anyhow::bail!("a pull whose fetch was held open succeeded"),
+    };
+    assert!(why.contains("timed out"), "{why}");
+    assert_eq!(retries.made, 0, "a pull past the window was made again");
+    assert_eq!(behind.now_at()?, behind.head, "the clone moved");
+    Ok(())
+}
+
+/// A first pull that fails for any reason but git's time limit stays the server's failure, as
+/// it was: only a stopped fetch is known to have written nothing anywhere.
+#[test]
+fn a_pull_that_fails_otherwise_is_the_servers_failure() -> Result<()> {
+    let behind = Behind::new("refused", |_| {
+        "#!/bin/sh\necho 'the remote refused' >&2\nexit 1\n".to_owned()
+    })?;
+    let mut retries = super::Retries {
+        started: Instant::now(),
+        made: 0,
+    };
+    let pulled = super::pull(&behind.repo, &mut retries);
+
+    match &pulled {
+        Err(super::ApplyError::Server(_)) => {}
+        Err(error) => anyhow::bail!("the pull ended as {}", named(error)),
+        Ok(()) => anyhow::bail!("a pull the remote refused succeeded"),
+    }
+    assert_eq!(retries.made, 0, "a refused pull was made again");
     Ok(())
 }
 

@@ -255,6 +255,17 @@ impl std::fmt::Display for NotARepository {
 
 impl std::error::Error for NotARepository {}
 
+#[cfg(test)]
+impl Repo {
+    /// This repository with `timeout` for each call to the remote, in place of
+    /// [`NETWORK_TIMEOUT`], for a test elsewhere in the crate that holds a fetch open.
+    #[must_use]
+    pub(crate) fn with_network_timeout(mut self, timeout: Duration) -> Self {
+        self.network_timeout = Some(timeout);
+        self
+    }
+}
+
 impl Repo {
     /// Opens the repository rooted at `root`, with no credential for its remote.
     ///

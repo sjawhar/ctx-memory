@@ -341,6 +341,13 @@ fn a_clone_from_a_remote_that_never_answers_is_stopped() -> Result<()> {
 /// cannot land after another copy has taken the lease over. The remote, asked after, does not
 /// hold the commit, so the same push may land when it is made again: [`Push::RemoteFailed`],
 /// which a write makes again or defers to its client, never a failure it answers `500`.
+///
+/// The bound covers the push and the fetch that asks the remote after it. On a loaded machine
+/// that fetch can outlast the bound too, and the outcome is then [`Push::Unknown`], a correct
+/// answer but not the one tested, so such a try checks nothing: the test tries again with the
+/// bound doubled, 10, 20 and then 40 s, and fails saying it checked nothing only when every try
+/// was unknown. Every try must still leave the remote without the commit and end within its
+/// bound plus 60 s, far short of the hook's 300 s.
 #[test]
 fn a_push_the_remote_holds_open_is_stopped() -> Result<()> {
     let root = scratch("push-held")?;
@@ -371,33 +378,55 @@ fn a_push_the_remote_holds_open_is_stopped() -> Result<()> {
     git(&tree, &["branch", "--quiet", "--move", "main"])?;
 
     let mut repo = Repo::open(&tree)?;
-    let timeout = Duration::from_secs(2);
-    repo.network_timeout = Some(timeout);
-    let started = Instant::now();
-    let pushed = repo.push();
-    let elapsed = started.elapsed();
-    // Deterministic, not timing: the remote never took the push. The pre-receive hook holds
-    // receive-pack open until long past the bound, so a push stopped at the bound updates no ref,
-    // while one the remote let through would have landed `main`.
-    let landed = output(&tree, &["ls-remote", "--heads", remote])?;
+    let mut timeout = Duration::from_secs(10);
+    let mut unknown = Vec::new();
+    let mut tries = Vec::new();
+    for _ in 0..HELD_PUSH_TRIES {
+        repo.network_timeout = Some(timeout);
+        let started = Instant::now();
+        let pushed = repo.push();
+        let elapsed = started.elapsed();
+        // Deterministic, not timing: the remote never took the push. The pre-receive hook holds
+        // receive-pack open until long past the bound, so a push stopped at the bound updates no
+        // ref, while one the remote let through would have landed `main`.
+        let landed = output(&tree, &["ls-remote", "--heads", remote])?;
+        let ended_unknown = matches!(pushed, Ok(Push::Unknown(_)));
+        tries.push((timeout, pushed, elapsed, landed));
+        if !ended_unknown {
+            break;
+        }
+        timeout = timeout.saturating_mul(2);
+    }
     std::fs::remove_dir_all(&root)?;
 
-    let why = match pushed {
-        Ok(Push::RemoteFailed(why)) => why,
-        other => anyhow::bail!("a push the remote held open ended as {other:?}"),
-    };
-    assert!(why.contains("timed out"), "{why}");
-    assert!(why.contains("the remote does not hold the commit"), "{why}");
-    assert!(
-        landed.is_empty(),
-        "the push landed on the remote despite being stopped: {landed}"
-    );
-    assert!(
-        elapsed < timeout + held / 5,
-        "the remote held the push open past its {timeout:?} bound, to {elapsed:?}"
-    );
-    Ok(())
+    for (timeout, pushed, elapsed, landed) in tries {
+        assert!(
+            landed.is_empty(),
+            "the push landed on the remote despite being stopped at {timeout:?}: {landed}"
+        );
+        assert!(
+            elapsed < timeout + held / 5,
+            "the remote held the push open past its {timeout:?} bound, to {elapsed:?}"
+        );
+        match pushed {
+            Ok(Push::RemoteFailed(why)) => {
+                assert!(why.contains("timed out"), "{why}");
+                assert!(why.contains("the remote does not hold the commit"), "{why}");
+                return Ok(());
+            }
+            Ok(Push::Unknown(why)) => unknown.push(format!("{timeout:?}: {why}")),
+            other => anyhow::bail!("a push the remote held open ended as {other:?}"),
+        }
+    }
+    anyhow::bail!(
+        "in {HELD_PUSH_TRIES} tries the look at the remote after the stopped push timed out too, \
+         so this test checked nothing: {unknown:?}"
+    )
 }
+
+/// How many tries [`a_push_the_remote_holds_open_is_stopped`] makes, each with the bound of
+/// the one before doubled, from 10 s.
+const HELD_PUSH_TRIES: u32 = 3;
 
 /// A branch that has an upstream whose ref git cannot resolve — here the remote-tracking
 /// ref is gone — was read as having none, so `unpublished` named none of the commits the
