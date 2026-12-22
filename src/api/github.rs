@@ -650,6 +650,8 @@ pub struct Page {
     pub next: Option<String>,
     /// The `rel="last"` URL from the `Link` header, which a listing paged by page number names.
     pub last: Option<String>,
+    /// This reply was not a complete array listing, even if it named no next page.
+    pub incomplete_listing: bool,
     /// How many entries a comparison or combined-status response holds.
     pub total: Option<u64>,
     /// What GitHub answered: the page, or a refusal.
@@ -1072,7 +1074,10 @@ impl GithubClient {
         if status == StatusCode::CONFLICT {
             // "Git Repository is empty." — the repository holds no commits yet, so the listing
             // is empty and the stream stays healthy.
-            return Ok(rated());
+            return Ok(Page {
+                incomplete_listing: true,
+                ..rated()
+            });
         }
         if throttled(status, &headers)
             || (status == StatusCode::FORBIDDEN && secondary_message(&body))
@@ -1105,10 +1110,13 @@ impl GithubClient {
             total,
             combined_status,
         } = page_payload(&body, url)?;
+        let next = link(&headers, "next");
+        let incomplete_listing = !body.is_array() || invalid_listing_links(&headers);
         Ok(Page {
             items,
-            next: link(&headers, "next"),
+            next,
             last: link(&headers, "last"),
+            incomplete_listing,
             total,
             combined_status,
             kind: PageKind::Items,
@@ -1234,6 +1242,19 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
             combined_status: true,
         });
     }
+    // `GET /issues/{number}` provides the same fields as an entry in the issues listing.
+    if url.rsplit_once('/').is_some_and(|(path, number)| {
+        path.ends_with("/issues")
+            && number
+                .parse::<u64>()
+                .is_ok_and(|number| body.get("number").and_then(Value::as_u64) == Some(number))
+    }) {
+        return Ok(Payload {
+            items: vec![body.clone()],
+            total: None,
+            combined_status: false,
+        });
+    }
     bail!("GitHub answered an unrecognized page body, to GET {url}")
 }
 
@@ -1342,6 +1363,36 @@ fn diff_unavailable(body: &Value) -> bool {
                 error.get("field").and_then(Value::as_str) == Some("diff")
                     && error.get("code").and_then(Value::as_str) == Some("not_available")
             })
+        })
+}
+
+fn invalid_listing_links(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all("link").iter();
+    let Some(header) = values.next() else {
+        return false;
+    };
+    let Ok(links) = header.to_str() else {
+        return true;
+    };
+    let mut relations = std::collections::BTreeSet::new();
+    values.next().is_some()
+        || links.split(',').any(|entry| {
+            let Some((target, parameters)) = entry.trim().split_once('>') else {
+                return true;
+            };
+            let Some(target) = target.strip_prefix('<') else {
+                return true;
+            };
+            let Some(relation) = parameters
+                .split(';')
+                .map(str::trim)
+                .find_map(|parameter| parameter.strip_prefix("rel=\"")?.strip_suffix('"'))
+            else {
+                return true;
+            };
+            !matches!(relation, "first" | "prev" | "next" | "last")
+                || reqwest::Url::parse(target).is_err()
+                || !relations.insert(relation)
         })
 }
 

@@ -569,10 +569,24 @@ fn assert_request_counts(
             stream,
             rest: counts,
             graphql_items,
-            ..
+            stopped,
         } = event
         {
             streams.push(stream.clone());
+            let outcome = outcome
+                .streams
+                .get(stream)
+                .context("count event names a fetch stream")?;
+            assert_eq!(
+                stopped.is_none(),
+                outcome.status == StreamStatus::Ok && !outcome.stopped,
+                "{stream}"
+            );
+            assert_eq!(
+                *stopped == Some("repository-error"),
+                outcome.status == StreamStatus::Error,
+                "{stream}"
+            );
             let counts: BTreeMap<String, u32> =
                 serde_json::from_value(serde_json::to_value(counts)?)?;
             for (endpoint, count) in counts {
@@ -603,6 +617,19 @@ fn assert_request_counts(
     Ok(())
 }
 
+pub(super) fn stop_label(fake: &FakeGithub, expected: &str) -> Result<Option<&'static str>> {
+    let lines = fake.logged.borrow();
+    lines
+        .iter()
+        .find_map(|event| match event {
+            Event::RequestCounts {
+                stream, stopped, ..
+            } if stream == expected => Some(*stopped),
+            _ => None,
+        })
+        .context("missing request-counts line")
+}
+
 pub(super) fn config(installations: Vec<u64>, budget: u32, floor: u32) -> GithubConfig {
     GithubConfig {
         installations,
@@ -614,6 +641,7 @@ pub(super) fn config(installations: Vec<u64>, budget: u32, floor: u32) -> Github
         agent_logins: Vec::new(),
         facts_query_budget: 60,
         public_repositories: Vec::new(),
+        repository_comment_reads: Vec::new(),
     }
 }
 

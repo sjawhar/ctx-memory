@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 use super::pulls::Wait;
+use super::{Collected, Out, Stop};
 
 /// Why facts the eligibility rule needs were left unread, as a `facts-unread` line and the
 /// warning beside it name it. The variants run in the order of their names, so a run warns of
@@ -23,6 +24,10 @@ pub enum UnreadReason {
     /// A list the facts hold was cut short, or GitHub answered without a field the query
     /// asked for.
     IncompleteFacts,
+    /// A repository comment scan lacked coverage and must be retried.
+    CommentCoverage,
+    /// The repository comment scan spent the available REST budget.
+    CommentScanLimit,
     /// GitHub listed repositories without an id, which the run does not read.
     MissingRepositoryId,
     /// The head the run read is not the pull request's head.
@@ -59,6 +64,8 @@ impl UnreadReason {
     pub const fn name(self) -> &'static str {
         match self {
             Self::IncompleteFacts => "incomplete-facts",
+            Self::CommentCoverage => "comment-coverage",
+            Self::CommentScanLimit => "comment-scan-limit",
             Self::UnreadBranchRules => "unread-branch-rules",
             Self::UnreadGate => "unread-gate",
             Self::UnreadRequiredStatuses => "unread-required-statuses",
@@ -82,7 +89,10 @@ impl UnreadReason {
     /// on the next run.
     #[must_use]
     pub const fn retryable(self) -> bool {
-        matches!(self, Self::GraphqlBudget | Self::RestBudget)
+        matches!(
+            self,
+            Self::GraphqlBudget | Self::RestBudget | Self::CommentCoverage | Self::CommentScanLimit
+        )
     }
 }
 
@@ -279,6 +289,12 @@ pub struct RestCounts {
     #[serde(skip_serializing_if = "zero")]
     review_comments: u32,
     #[serde(skip_serializing_if = "zero")]
+    repository_issue_comments: u32,
+    #[serde(skip_serializing_if = "zero")]
+    repository_review_comments: u32,
+    #[serde(skip_serializing_if = "zero")]
+    comment_parent: u32,
+    #[serde(skip_serializing_if = "zero")]
     branch_rules: u32,
     #[serde(skip_serializing_if = "zero")]
     commit_status: u32,
@@ -320,6 +336,15 @@ impl RestCounts {
                 (Some("issues"), Some(_), Some("comments")) => break &mut self.issue_comments,
                 (Some("pulls"), Some(_), Some("reviews")) => break &mut self.reviews,
                 (Some("pulls"), Some(_), Some("comments")) => break &mut self.review_comments,
+                (Some("issues"), Some("comments"), None) => {
+                    break &mut self.repository_issue_comments
+                }
+                (Some("pulls"), Some("comments"), None) => {
+                    break &mut self.repository_review_comments
+                }
+                (Some("issues"), Some(number), None) if number.parse::<u64>().is_ok() => {
+                    break &mut self.comment_parent;
+                }
                 (Some("rules"), Some("branches"), Some(_)) => break &mut self.branch_rules,
                 (Some("commits"), Some(_), Some("status")) => break &mut self.commit_status,
                 (Some("commits"), _, _) => break &mut self.commits,
@@ -351,6 +376,28 @@ pub enum Event {
         graphql_items: u32,
         stopped: Option<&'static str>,
     },
+    /// The comment scan hit a paid REST limit before certifying the window.
+    CommentScanLimit {
+        stream: String,
+        requests: u32,
+        scope: &'static str,
+        #[serde(rename = "single-second")]
+        single_second: bool,
+        retryable: bool,
+    },
+    /// The same second could not be certified after more than three fetches.
+    RepositoryCommentSecondHeld {
+        stream: String,
+        second: String,
+        runs_held: u32,
+    },
+    /// Item reads could not certify coverage of an overloaded comment second.
+    RepositoryCommentFallback {
+        stream: String,
+        second: String,
+        count_at_least: usize,
+        runs_held: u32,
+    },
 }
 
 impl Event {
@@ -367,6 +414,59 @@ impl Event {
             Self::ReviewRequest(_) => "review-request",
             Self::RepositoryRetired { .. } => "repository-retired",
             Self::RequestCounts { .. } => "request-counts",
+            Self::RepositoryCommentFallback { .. } => "repository-comment-fallback",
+            Self::RepositoryCommentSecondHeld { .. } => "repository-comment-second-held",
+            Self::CommentScanLimit { .. } => "comment-scan-limit",
         }
     }
+}
+
+pub(super) fn log_comment_scan_limit(
+    out: &mut Out<'_>,
+    stream: &str,
+    result: &anyhow::Result<Collected>,
+) {
+    if let Some(Stop::CommentScanLimit {
+        repository,
+        requests,
+        single_second,
+    }) = result.as_ref().ok().and_then(|read| read.stop)
+    {
+        (out.log)(Event::CommentScanLimit {
+            stream: stream.to_owned(),
+            requests,
+            scope: if repository { "repository" } else { "run" },
+            single_second,
+            retryable: true,
+        });
+    }
+}
+
+pub(super) fn request_stop(
+    result: &anyhow::Result<Collected>,
+    blocked: Option<UnreadReason>,
+    facts_held: bool,
+) -> Option<&'static str> {
+    let Ok(read) = result else {
+        return Some("repository-error");
+    };
+    blocked.map(UnreadReason::name).or_else(|| {
+        read.stop
+            .map(Stop::count_reason)
+            .or_else(|| (read.facts_left || facts_held).then_some("facts-unread"))
+    })
+}
+
+pub(super) fn log_request_counts(
+    out: &mut Out<'_>,
+    stream: &str,
+    (rest, graphql_items): (RestCounts, u32),
+    stopped: Option<&'static str>,
+) {
+    (out.log)(Event::RequestCounts {
+        stream: stream.to_owned(),
+        rest,
+        graphql_items,
+        stopped,
+    });
 }
