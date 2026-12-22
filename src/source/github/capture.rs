@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::{GithubApi, Listing, Page, Repo, RepositoryRead};
 use crate::api::github::Throttled;
 
-const FILE_ENV: &str = "CTX_GITHUB_COMMENT_CAPTURE";
+pub(crate) const FILE_ENV: &str = "CTX_GITHUB_COMMENT_CAPTURE";
 
 #[derive(Clone, Copy)]
 pub(super) enum Part {
@@ -43,6 +43,8 @@ impl Capture {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("checking the GitHub comment capture path"),
         }
+        crate::atomic::check_private_create(&path)
+            .context("checking the GitHub comment capture directory")?;
         Ok(Some(Self {
             path,
             evidence: None,
@@ -65,6 +67,12 @@ pub(super) fn run<C: GithubApi>(
     output: Option<&mut Capture>,
     fetch: impl FnOnce(&Recording<'_, C>) -> Result<()>,
 ) -> Result<()> {
+    if output
+        .as_ref()
+        .is_some_and(|output| output.evidence.is_some())
+    {
+        bail!("GitHub comment capture needs a single GitHub source");
+    }
     let capture = Recording {
         api,
         scheme,
@@ -72,9 +80,6 @@ pub(super) fn run<C: GithubApi>(
     };
     fetch(&capture)?;
     if let Some((output, evidence)) = output.zip(capture.evidence) {
-        if output.evidence.is_some() {
-            bail!("GitHub comment capture needs a single GitHub source");
-        }
         output.evidence = Some(evidence.into_inner());
     }
     Ok(())
