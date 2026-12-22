@@ -66,7 +66,10 @@ fn publish(
             .insert("updated_at".to_owned(), json!("2026-10-27T00:01:00Z"));
         discussion.push(later);
     }
-    if matches!(fault, Some(CommentPageFault::ShortIntermediate)) {
+    if matches!(
+        fault,
+        Some(CommentPageFault::ShortIntermediate | CommentPageFault::EmptyContinuation)
+    ) {
         discussion.extend((10..211).map(|id| comment(id, "human", "A tied comment")));
     }
     let stand = Stand {
@@ -329,5 +332,28 @@ fn parity_refusal_controls(old: &Path, candidate: &Path, witness: &Path) -> Resu
     assert!(String::from_utf8_lossy(&mismatch.stderr)
         .contains("unlisted repository made different requests"));
     std::fs::write(&path, original)?;
+    Ok(())
+}
+
+#[test]
+fn two_empty_required_pages_do_not_prove_an_overfull_second() -> Result<()> {
+    if !super::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let (root, result) = publish(
+        "comment-empty-offset",
+        true,
+        false,
+        Some(CommentPageFault::EmptyContinuation),
+    )?;
+    let window = root.join("data/windows/20261027T000000Z-0000");
+    let manifest: Value = serde_json::from_slice(&std::fs::read(window.join("manifest.json"))?)?;
+    assert_cursor_held(&manifest)?;
+    let records = std::fs::read_to_string(window.join("records.jsonl"))?;
+    assert!(
+        records.contains("#58/comment/210"),
+        "item fallback must recover the last row"
+    );
+    assert!(String::from_utf8(result.stderr)?.contains("\"event\":\"repository-comment-fallback\""));
     Ok(())
 }

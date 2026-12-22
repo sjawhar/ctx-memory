@@ -36,6 +36,7 @@ pub(super) struct Stand {
 pub(super) enum CommentPageFault {
     MalformedLink,
     ShortIntermediate,
+    EmptyContinuation,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -263,6 +264,9 @@ impl Stand {
         match self.comment_fault {
             Some(CommentPageFault::MalformedLink) => {
                 response = response.header("link", r#"<not-an-offset>; rel="next""#);
+            }
+            Some(CommentPageFault::EmptyContinuation) if param(query, "page") == Some("2") => {
+                response = Response::json(200, "[]");
             }
             Some(CommentPageFault::ShortIntermediate) if param(query, "page") == Some("2") => {
                 let mut rows: Vec<Value> = serde_json::from_slice(&response.body)?;

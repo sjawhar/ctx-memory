@@ -618,3 +618,58 @@ fn assert_retryable_hold(page: Page) -> Result<()> {
     )));
     Ok(())
 }
+
+#[test]
+fn a_quiet_repository_still_reads_its_issue_feed_on_overload_fallback() -> Result<()> {
+    let fake = fake();
+    let repo = tasks();
+    quiet(&fake, &repo);
+    fake.changed(&repo, "2026-10-20T00:00:00Z");
+    let request = first_request()?;
+    let first = run(&fake, &request, &config(vec![1], 600, 2000))?;
+    let request = next_request(&request, &first)?;
+    let since = "2026-10-26T23%3A59%3A59Z";
+    let tie = "2026-10-27T00:00:00Z";
+    let bulk = listing_url("issues", since);
+    let bulk_next = format!("{bulk}&page=2");
+    let mut opening = page((1..=100).map(|id| row(id, tie, "issues", 58)).collect());
+    opening.next = Some(bulk_next.clone());
+    fake.page(&bulk, opening);
+    fake.page(
+        &bulk_next,
+        Page {
+            kind: PageKind::Missing,
+            ..Page::default()
+        },
+    );
+
+    let base = api_base();
+    let feed = issues_url(&base, &repo, WINDOW_END);
+    let mut item = rest_pull(58);
+    item.as_object_mut()
+        .context("pull fixture")?
+        .insert("updated_at".to_owned(), json!(tie));
+    fake.page(&feed, page(vec![item]));
+    let single = issue_comments_url(&base, &repo, 58);
+    fake.page(
+        &format!("{single}&since={since}"),
+        page(vec![comment(101, tie)]),
+    );
+    fake.page(
+        &super::super::records::pull_reviews_url(&base, &repo, 58),
+        page(Vec::new()),
+    );
+    fake.page(
+        &format!(
+            "{}&since={since}",
+            super::super::records::pull_review_comments_url(&base, &repo, 58)
+        ),
+        page(Vec::new()),
+    );
+    fake.get_log.borrow_mut().clear();
+    let outcome = run(&fake, &request, &mode(30)?)?;
+    assert!(stopped_of(&outcome, &stream_id(&repo))?);
+    assert!(pointers(&outcome).contains("github:example-org/tasks#58/comment/101"));
+    assert!(fake.get_log.borrow().contains(&feed));
+    Ok(())
+}

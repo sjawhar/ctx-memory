@@ -53,6 +53,7 @@ use collect::{
 };
 pub(crate) use cursor_state::rewind_cursor;
 use cursor_state::{Position, State};
+use events::{log_request_counts, request_stop};
 pub use events::{
     Event, RequestLine, RequestTo, RequestVerdict, RestCounts, Unread, UnreadReason, Why,
 };
@@ -681,16 +682,13 @@ fn read_repositories<C: GithubApi + ?Sized>(
             _ => collected,
         };
         let facts_held = blocked.is_none() && matches!(facts, Facts::Held);
-        state.note_comment_coverage(
+        state.note_comment_coverage(&stream, comment_mode, collected.as_ref().ok(), out.log);
+        log_request_counts(
+            out,
             &stream,
-            comment_mode,
-            collected
-                .as_ref()
-                .ok()
-                .map(|result| result.comment_coverage),
-            out.log,
+            counts,
+            request_stop(&collected, limited, facts_held),
         );
-        log_final_counts(out, &stream, counts, &collected, limited, facts_held);
         if head.is_some() && blocked.is_none() {
             let collected = collected?;
             emit_unchanged(out, state, &stream, collected, facts_held)?;
@@ -717,53 +715,6 @@ fn emit_unchanged(
     }
     state.note_skip(stream, &collected.cursor, collected.skip);
     emit_repository(stream, Ok(collected), facts_held, out)
-}
-
-fn log_final_counts(
-    out: &mut Out<'_>,
-    stream: &str,
-    counts: (RestCounts, u32),
-    result: &Result<Collected>,
-    limit: Option<UnreadReason>,
-    facts_held: bool,
-) {
-    log_request_counts(
-        out,
-        stream,
-        counts.0,
-        counts.1,
-        request_stop(result, limit, facts_held),
-    );
-}
-
-fn request_stop(
-    result: &Result<Collected>,
-    blocked: Option<UnreadReason>,
-    facts_held: bool,
-) -> Option<&'static str> {
-    let Ok(read) = result else {
-        return Some("repository-error");
-    };
-    blocked.map(UnreadReason::name).or_else(|| {
-        read.stop
-            .map(Stop::count_reason)
-            .or_else(|| (read.facts_left || facts_held).then_some("facts-unread"))
-    })
-}
-
-fn log_request_counts(
-    out: &mut Out<'_>,
-    stream: &str,
-    rest: RestCounts,
-    graphql_items: u32,
-    stopped: Option<&'static str>,
-) {
-    (out.log)(Event::RequestCounts {
-        stream: stream.to_owned(),
-        rest,
-        graphql_items,
-        stopped,
-    });
 }
 
 type MissingReads = BTreeMap<u64, Vec<MissingRead>>;
@@ -805,7 +756,7 @@ fn finish_missing_reads<C: GithubApi + ?Sized>(
             } else {
                 "repository-error"
             };
-            log_request_counts(out, &stream, rest, graphql_items, Some(stopped));
+            log_request_counts(out, &stream, (rest, graphql_items), Some(stopped));
             if retired {
                 state.forget(&stream);
                 if let Some(facts) = facts.run() {

@@ -387,6 +387,9 @@ fn second_pass<C: GithubApi + ?Sized>(
             Ok(page) => page,
             Err(stop) => return Ok(Err(stop)),
         };
+        if next_page > 2 && page.rows.is_empty() {
+            return Ok(Err(Stop::CommentCoverage));
+        }
         let full = u64::try_from(page.rows.len()) == Ok(PAGE_SIZE);
         if page.next.is_some() && !full {
             return Ok(Err(Stop::CommentCoverage));

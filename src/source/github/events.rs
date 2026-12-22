@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 use super::pulls::Wait;
+use super::{Collected, Out, Stop};
 
 /// Why facts the eligibility rule needs were left unread, as a `facts-unread` line and the
 /// warning beside it name it. The variants run in the order of their names, so a run warns of
@@ -405,4 +406,33 @@ impl Event {
             Self::RepositoryCommentSecondHeld { .. } => "repository-comment-second-held",
         }
     }
+}
+
+pub(super) fn request_stop(
+    result: &anyhow::Result<Collected>,
+    blocked: Option<UnreadReason>,
+    facts_held: bool,
+) -> Option<&'static str> {
+    let Ok(read) = result else {
+        return Some("repository-error");
+    };
+    blocked.map(UnreadReason::name).or_else(|| {
+        read.stop
+            .map(Stop::count_reason)
+            .or_else(|| (read.facts_left || facts_held).then_some("facts-unread"))
+    })
+}
+
+pub(super) fn log_request_counts(
+    out: &mut Out<'_>,
+    stream: &str,
+    (rest, graphql_items): (RestCounts, u32),
+    stopped: Option<&'static str>,
+) {
+    (out.log)(Event::RequestCounts {
+        stream: stream.to_owned(),
+        rest,
+        graphql_items,
+        stopped,
+    });
 }

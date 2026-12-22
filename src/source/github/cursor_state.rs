@@ -156,10 +156,11 @@ impl State {
         &mut self,
         stream: &str,
         mode: super::collect::CommentMode<'_>,
-        coverage: Option<super::collect::CommentCoverage>,
+        collected: Option<&super::collect::Collected>,
         log: &mut dyn FnMut(super::Event),
     ) {
         use super::collect::{CommentCoverage, CommentMode};
+        let coverage = collected.map(|result| result.comment_coverage);
         if mode == CommentMode::Item {
             self.comment_parents.remove(stream);
         }

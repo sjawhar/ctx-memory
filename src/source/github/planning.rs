@@ -319,7 +319,12 @@ pub(super) fn hold_unreached(
         } else {
             "repository-error"
         };
-        super::log_request_counts(out, &stream, super::RestCounts::default(), 0, Some(stopped));
+        super::log_request_counts(
+            out,
+            &stream,
+            (super::RestCounts::default(), 0),
+            Some(stopped),
+        );
         let given = match given {
             Ok(given) => given,
             Err(error) => {

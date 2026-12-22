@@ -123,16 +123,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     let watching = facts
         .run()
         .is_some_and(|facts| facts.watch.items(&stream).next().is_some());
-    let (listed, feed_stop) = read_feed(
-        repo,
-        scheme,
-        exclusion,
-        position,
-        watching,
-        reader,
-        comment_mode,
-    )?;
-    let (issues, relisted) = finishable(listed, position, feed_stop.is_some());
+    let (mut listed, mut feed_stop) = read_feed(repo, &window, position, watching, reader)?;
     let bulk = match prepare_comments(reader, repo, &window, position, feed_stop, &mut collected)? {
         Ok(prepared) => prepared,
         Err(stop) => {
@@ -147,6 +138,14 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             .finish(held, ruled, &stream));
         }
     };
+    if comment_mode.is_quiet() && matches!(collected.comment_coverage, CommentCoverage::Held(_)) {
+        let item_window = RepoWindow {
+            comment_mode: CommentMode::Item,
+            ..window
+        };
+        (listed, feed_stop) = read_feed(repo, &item_window, position, watching, reader)?;
+    }
+    let (issues, relisted) = finishable(listed, position, feed_stop.is_some());
     for item in &issues {
         push_built(&mut collected, issue_built(item, repo, scheme, window_end));
     }
@@ -235,6 +234,12 @@ pub(super) enum CommentMode<'a> {
 enum CommentSource {
     Item,
     Repository(Comments),
+}
+
+impl CommentMode<'_> {
+    fn is_quiet(self) -> bool {
+        matches!(self, Self::Repository { unchanged: Some(_) })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -349,20 +354,21 @@ fn publish_batched_comments(
 
 fn read_feed<C: GithubApi + ?Sized>(
     repo: &Repo,
-    scheme: &str,
-    exclusion: &Exclusion,
+    window: &RepoWindow<'_>,
     position: &Position,
     watching: bool,
     reader: &mut Reader<'_, C>,
-    comment_mode: CommentMode<'_>,
 ) -> Result<(Vec<Value>, Option<Stop>)> {
-    if matches!(comment_mode, CommentMode::Repository { unchanged: Some(_) })
-        || exclusion.covers(&format!("{scheme}:{}/{}#", repo.owner, repo.name))
+    let scheme = &window.request.source.scheme;
+    if window.comment_mode.is_quiet()
+        || window
+            .exclusion
+            .covers(&format!("{scheme}:{}/{}#", repo.owner, repo.name))
     {
         return Ok((Vec::new(), None));
     }
     let watch_reserve = u32::from(watching && reader.repository_limited());
-    let repository_comments = comment_mode != CommentMode::Item;
+    let repository_comments = window.comment_mode != CommentMode::Item;
     // The keyset feed can stop early to leave room for follow-ups without skipping an item
     // that edits itself while the pages are read. See `finishable` for the last second.
     let reserve =
