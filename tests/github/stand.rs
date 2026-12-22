@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context as _, Result};
 use serde_json::{json, Map, Value};
 
 use super::fixtures::{
@@ -28,7 +28,16 @@ pub(super) struct Stand {
     pub(super) rendezvous: Option<(PathBuf, PathBuf, PathBuf)>,
     pub(super) hold_first_for_overlap: bool,
     pub(super) paged_repositories: bool,
+    pub(super) comment_fault: Option<CommentPageFault>,
 }
+
+#[derive(Clone, Copy)]
+pub(super) enum CommentPageFault {
+    MalformedLink,
+    ShortIntermediate,
+    EmptyContinuation,
+}
+
 #[derive(Default)]
 pub(super) struct StandRepo {
     pub(super) owner: String,
@@ -181,6 +190,35 @@ impl Stand {
         })
     }
 
+    fn discussion_page(
+        &self,
+        repo: &StandRepo,
+        url: &str,
+        query: &[(String, String)],
+    ) -> Result<Response> {
+        let mut response = repo_comments(&repo.comments, url, query, "issue_url", "issues");
+        match self.comment_fault {
+            Some(CommentPageFault::MalformedLink) => {
+                response = response.header("link", r#"<not-an-offset>; rel="next""#);
+            }
+            Some(CommentPageFault::EmptyContinuation) if param(query, "page") == Some("2") => {
+                response = Response::json(200, "[]");
+            }
+            Some(CommentPageFault::ShortIntermediate) if param(query, "page") == Some("2") => {
+                let mut rows: Vec<Value> = serde_json::from_slice(&response.body)?;
+                rows.truncate(1);
+                let row = rows
+                    .first_mut()
+                    .and_then(Value::as_object_mut)
+                    .context("expected a row in the second comment page")?;
+                row.insert("updated_at".to_owned(), json!("2026-10-27T00:01:00Z"));
+                response.body = serde_json::to_vec(&rows)?;
+            }
+            _ => {}
+        }
+        Ok(response)
+    }
+
     fn answer(&self, request: &Recorded) -> Result<Response> {
         if request.path == "/app/installations/1000002/access_tokens" {
             return Ok(Response::json(
@@ -242,6 +280,24 @@ impl Stand {
         };
         Ok(match rest {
             ["issues"] => feed_page(&repo.issues, &url, &query),
+            ["issues", "comments"] => self.discussion_page(repo, &url, &query)?,
+            ["pulls", "comments"] => repo_comments(
+                &repo.review_comments,
+                &url,
+                &query,
+                "pull_request_url",
+                "pulls",
+            ),
+            ["issues", number] => {
+                let parent = repo
+                    .issues
+                    .iter()
+                    .find(|item| item.get("number").and_then(Value::as_u64) == number.parse().ok());
+                parent.map_or_else(
+                    || Response::json(404, "{}"),
+                    |item| Response::json(200, item.to_string()),
+                )
+            }
             ["issues", n, "comments"] => comments(&repo.comments, n, false),
             ["pulls", n, "comments"] => comments(&repo.review_comments, n, true),
             ["pulls", n, "reviews"] => {
@@ -324,4 +380,29 @@ impl Stand {
         }
         Ok(json!({"data":nodes}))
     }
+}
+
+fn repo_comments(
+    groups: &BTreeMap<u64, Vec<Value>>,
+    url: &str,
+    query: &[(String, String)],
+    parent_field: &str,
+    collection: &str,
+) -> Response {
+    let root = url.rsplitn(3, '/').nth(2).unwrap_or_default();
+    let rows: Vec<_> = groups
+        .iter()
+        .flat_map(|(number, rows)| {
+            rows.iter().cloned().map(move |mut row| {
+                if let Some(object) = row.as_object_mut() {
+                    object.insert(
+                        parent_field.to_owned(),
+                        json!(format!("{root}/{collection}/{number}")),
+                    );
+                }
+                row
+            })
+        })
+        .collect();
+    offset_page(&rows, url, query, true)
 }

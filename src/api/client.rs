@@ -366,7 +366,7 @@ impl std::error::Error for DeadlineExpired {}
 pub(crate) fn expired_before_send<T>(reply: &Result<T>) -> bool {
     reply
         .as_ref()
-        .is_err_and(|error| error.is::<DeadlineExpired>())
+        .is_err_and(anyhow::Error::is::<DeadlineExpired>)
 }
 
 fn send_read(

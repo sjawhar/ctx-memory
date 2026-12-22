@@ -204,8 +204,13 @@ fn a_public_backlog_cannot_spend_the_installed_repositorys_rest_budget() -> Resu
         naming(&outcome, &installed_stream)
     );
     assert!(!stopped_of(&outcome, &installed_stream)?);
+    assert_eq!(stop_label(&fake, &installed_stream)?, None);
     assert_eq!(labelled(&outcome, "review-request").len(), 1);
     assert!(stopped_of(&outcome, &public_stream)?);
+    assert_eq!(
+        stop_label(&fake, &public_stream)?,
+        Some("repository-budget")
+    );
     let cursor = cursor_of(&outcome, &public_stream)?.context("public stream cursor")?;
     assert!(
         cursor.starts_with("feed=") && cursor.ends_with(CURSOR),

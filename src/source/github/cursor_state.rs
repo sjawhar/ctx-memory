@@ -44,6 +44,33 @@ pub(super) struct State {
     /// ([`Skip`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) skips: BTreeMap<String, Skip>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) comment_holds: BTreeMap<String, CommentHold>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) comment_parents: BTreeMap<String, CommentParents>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct CommentHold {
+    second: DateTime<Utc>,
+    runs: u32,
+}
+
+/// Confirmed parents for the current stored-through time. This is only metadata:
+/// every run rereads the comments, even if the previous publication failed.
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct CommentParents {
+    stored: Option<DateTime<Utc>>,
+    pub(super) checked: BTreeSet<u64>,
+}
+
+impl CommentParents {
+    pub(super) fn start(&mut self, stored: DateTime<Utc>) {
+        if self.stored != Some(stored) {
+            self.checked.clear();
+            self.stored = Some(stored);
+        }
+    }
 }
 
 /// Where in its cursor's second a stream resumes, past what the cursor says: after `after`, the
@@ -109,6 +136,8 @@ impl State {
         self.unsettle(stream);
         self.ids.remove(stream);
         self.skips.remove(stream);
+        self.comment_holds.remove(stream);
+        self.comment_parents.remove(stream);
     }
 
     /// Forgets every stream this run did not plan, such as a repository the app has left.
@@ -117,6 +146,65 @@ impl State {
         self.settled.retain(|stream, _| planned.contains(&**stream));
         self.ids.retain(|stream, _| planned.contains(&**stream));
         self.skips.retain(|stream, _| planned.contains(&**stream));
+        self.comment_holds
+            .retain(|stream, _| planned.contains(&**stream));
+        self.comment_parents
+            .retain(|stream, _| planned.contains(&**stream));
+    }
+
+    pub(super) fn note_comment_coverage(
+        &mut self,
+        stream: &str,
+        mode: super::collect::CommentMode<'_>,
+        collected: Option<&super::collect::Collected>,
+        log: &mut dyn FnMut(super::Event),
+    ) {
+        use super::collect::{CommentCoverage, CommentMode};
+        let coverage = collected.map(|result| result.comment_coverage);
+        if mode == CommentMode::Item {
+            self.comment_parents.remove(stream);
+        }
+        if mode == CommentMode::Item || matches!(coverage, Some(CommentCoverage::Complete)) {
+            self.comment_holds.remove(stream);
+            return;
+        }
+        let fallback = match coverage {
+            Some(CommentCoverage::Held(held)) => {
+                let state = self
+                    .comment_holds
+                    .entry(stream.to_owned())
+                    .or_insert(CommentHold {
+                        second: held.second,
+                        runs: 0,
+                    });
+                if state.second != held.second {
+                    *state = CommentHold {
+                        second: held.second,
+                        runs: 0,
+                    };
+                }
+                held.fallback_count
+            }
+            _ => None,
+        };
+        if let Some(held) = self.comment_holds.get_mut(stream) {
+            held.runs = held.runs.saturating_add(1);
+            if let Some(count_at_least) = fallback {
+                log(super::Event::RepositoryCommentFallback {
+                    stream: stream.to_owned(),
+                    second: rfc3339(held.second),
+                    count_at_least,
+                    runs_held: held.runs,
+                });
+            }
+            if held.runs > 3 {
+                log(super::Event::RepositoryCommentSecondHeld {
+                    stream: stream.to_owned(),
+                    second: rfc3339(held.second),
+                    runs_held: held.runs,
+                });
+            }
+        }
     }
 
     /// The issue a run given `cursor` for `stream` resumes after, when this state keeps one

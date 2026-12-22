@@ -20,7 +20,9 @@
 //! starts where the whole-run budget stopped, not where a repository used its own budget.
 
 mod activity;
+mod capture;
 mod collect;
+mod comments;
 mod cursor_state;
 mod events;
 mod facts;
@@ -52,6 +54,7 @@ use collect::{
 };
 pub(crate) use cursor_state::rewind_cursor;
 use cursor_state::{Position, State};
+use events::{log_request_counts, request_stop};
 pub use events::{
     Event, RequestLine, RequestTo, RequestVerdict, RestCounts, Unread, UnreadReason, Why,
 };
@@ -118,18 +121,20 @@ pub(crate) fn run_with_limit(
             let excluded = excluded(&config)?;
             let client = GithubClient::load(&credentials::Config::new())?;
             limit.govern(config.request_budget, config.rate_limit_floor, |governor| {
-                fetch_with_api(
-                    request,
-                    &config,
-                    &installations,
-                    &excluded,
-                    &client,
-                    &mut Out {
-                        sink,
-                        log: &mut |event| eprintln!("{}", event.line()),
-                    },
-                    governor,
-                )
+                capture::run(&client, &request.source.scheme, |api| {
+                    fetch_with_api(
+                        request,
+                        &config,
+                        &installations,
+                        &excluded,
+                        api,
+                        &mut Out {
+                            sink,
+                            log: &mut |event| eprintln!("{}", event.line()),
+                        },
+                        governor,
+                    )
+                })
             })
         }
         Request::Resolve(request) => emit_resolve_hello(request, sink),
@@ -172,6 +177,7 @@ trait GithubApi {
     fn readiness_limited(&self, _installation: u64) -> bool {
         false
     }
+    fn capture(&self, _repo: &Repo, _part: capture::Part, _parent: Option<u64>, _item: &Value) {}
 }
 
 impl GithubApi for GithubClient {
@@ -255,6 +261,8 @@ pub(super) struct GithubConfig {
     /// token as an installed one is read.
     #[serde(default)]
     public_repositories: Vec<public::Named>,
+    #[serde(default)]
+    repository_comment_reads: Vec<String>,
 }
 
 /// What the source does under the eligibility rule: whose review requests and assignments it
@@ -265,6 +273,14 @@ pub(super) struct SourceRule {
 }
 
 impl GithubConfig {
+    fn reads_repository_comments(&self, repo: &Repo) -> bool {
+        self.repository_comment_reads.iter().any(|entry| {
+            entry.split_once('/').is_some_and(|(owner, name)| {
+                owner.eq_ignore_ascii_case(&repo.owner) && name.eq_ignore_ascii_case(&repo.name)
+            })
+        })
+    }
+
     /// The eligibility rule this source runs under, when `person_login` names a person.
     fn rule(&self) -> Result<Option<SourceRule>> {
         self.person_login
@@ -311,11 +327,15 @@ pub(super) fn parse_config(value: &Value) -> Result<GithubConfig> {
             agent_logins: Vec::new(),
             facts_query_budget: DEFAULT_FACTS_QUERIES,
             public_repositories: Vec::new(),
+            repository_comment_reads: Vec::new(),
         });
     }
     let config = GithubConfig::deserialize(value).context("parsing GitHub source configuration")?;
     if config.repo_budget == 0 {
         bail!("repository_request_budget must be at least 1");
+    }
+    for entry in &config.repository_comment_reads {
+        public::Named::parse(entry).context("parsing repository_comment_reads")?;
     }
     Ok(config)
 }
@@ -548,6 +568,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             unchanged: &unchanged,
             start,
             repo_budget: config.repo_budget,
+            config,
         },
         &hold,
         api,
@@ -556,16 +577,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         &mut facts,
         out,
     )?;
-    for stream in &unreached {
-        log_request_counts(
-            out,
-            stream,
-            RestCounts::default(),
-            0,
-            Some("repository-unreached"),
-        );
-    }
-    hold_unreached(request, &exclusion, unreached, &mut state, out.sink)?;
+    hold_unreached(request, &exclusion, unreached, &mut state, out)?;
     state.first = first_stopped.or(unplanned);
     finish_source_run(
         state,
@@ -583,6 +595,31 @@ struct RepositoryPass<'a> {
     unchanged: &'a BTreeMap<String, Option<String>>,
     start: usize,
     repo_budget: u32,
+    config: &'a GithubConfig,
+}
+
+impl RepositoryPass<'_> {
+    fn comment_mode(&self, repo: &Repo, stream: &str) -> collect::CommentMode<'_> {
+        if self.config.reads_repository_comments(repo) {
+            collect::CommentMode::Repository {
+                unchanged: self.unchanged.get(stream),
+            }
+        } else {
+            collect::CommentMode::Item
+        }
+    }
+}
+
+fn refresh_installation<C: GithubApi + ?Sized>(
+    api: &C,
+    reading: &mut Option<u64>,
+    installation: u64,
+) -> Result<()> {
+    if *reading != Some(installation) {
+        api.read_tokens_again()?;
+        *reading = Some(installation);
+    }
+    Ok(())
 }
 
 fn read_repositories<C: GithubApi + ?Sized>(
@@ -610,8 +647,12 @@ fn read_repositories<C: GithubApi + ?Sized>(
         let stream = stream_id(repo);
         let kept = state.skip(&stream, request.cursors.get(&stream).map(String::as_str));
         let mut reader = Reader::for_repository(api, *installation, governor, pass.repo_budget);
+        let comment_mode = pass.comment_mode(repo, &stream);
         let blocked = reader.stop_reason();
-        let head = pass.unchanged.get(&stream);
+        let head = pass
+            .unchanged
+            .get(&stream)
+            .filter(|_| comment_mode == collect::CommentMode::Item);
         let watched = if blocked.is_none() {
             watched_items(facts, &stream)
         } else {
@@ -628,14 +669,20 @@ fn read_repositories<C: GithubApi + ?Sized>(
                 &mut reader,
             ))
         } else {
-            let fresh = if reading == Some(*installation) {
-                Ok(())
-            } else {
-                api.read_tokens_again()
-                    .inspect(|()| reading = Some(*installation))
-            };
-            fresh.and_then(|()| {
-                collect_repo(repo, request, hold.exclusion, kept, facts, &mut reader)
+            refresh_installation(api, &mut reading, *installation).and_then(|()| {
+                collect_repo(
+                    repo,
+                    collect::RepoWindow {
+                        request,
+                        exclusion: hold.exclusion,
+                        comment_mode,
+                    },
+                    kept,
+                    facts,
+                    &mut reader,
+                    (comment_mode != collect::CommentMode::Item)
+                        .then(|| state.comment_parents.entry(stream.clone()).or_default()),
+                )
             })
         };
         let counts = (reader.rest_counts, reader.graphql_items);
@@ -666,8 +713,13 @@ fn read_repositories<C: GithubApi + ?Sized>(
             _ => collected,
         };
         let facts_held = blocked.is_none() && matches!(facts, Facts::Held);
-        let stopped = request_stop(&collected, limited, facts_held);
-        log_request_counts(out, &stream, counts.0, counts.1, stopped);
+        state.note_comment_coverage(&stream, comment_mode, collected.as_ref().ok(), out.log);
+        log_request_counts(
+            out,
+            &stream,
+            counts,
+            request_stop(&collected, limited, facts_held),
+        );
         if head.is_some() && blocked.is_none() {
             let collected = collected?;
             emit_unchanged(out, state, &stream, collected, facts_held)?;
@@ -694,36 +746,6 @@ fn emit_unchanged(
     }
     state.note_skip(stream, &collected.cursor, collected.skip);
     emit_repository(stream, Ok(collected), facts_held, out)
-}
-
-fn request_stop(
-    result: &Result<Collected>,
-    blocked: Option<UnreadReason>,
-    facts_held: bool,
-) -> Option<&'static str> {
-    let Ok(read) = result else {
-        return Some("repository-error");
-    };
-    blocked.map(UnreadReason::name).or_else(|| {
-        read.stop
-            .map(Stop::count_reason)
-            .or_else(|| (read.facts_left || facts_held).then_some("facts-unread"))
-    })
-}
-
-fn log_request_counts(
-    out: &mut Out<'_>,
-    stream: &str,
-    rest: RestCounts,
-    graphql_items: u32,
-    stopped: Option<&'static str>,
-) {
-    (out.log)(Event::RequestCounts {
-        stream: stream.to_owned(),
-        rest,
-        graphql_items,
-        stopped,
-    });
 }
 
 type MissingReads = BTreeMap<u64, Vec<MissingRead>>;
@@ -765,7 +787,7 @@ fn finish_missing_reads<C: GithubApi + ?Sized>(
             } else {
                 "repository-error"
             };
-            log_request_counts(out, &stream, rest, graphql_items, Some(stopped));
+            log_request_counts(out, &stream, (rest, graphql_items), Some(stopped));
             if retired {
                 state.forget(&stream);
                 if let Some(facts) = facts.run() {
@@ -894,6 +916,7 @@ fn emit_repository(
     facts_held: bool,
     out: &mut Out<'_>,
 ) -> Result<()> {
+    events::log_comment_scan_limit(out, stream, &collected);
     let stopped = facts_held
         || collected
             .as_ref()
@@ -959,7 +982,7 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
         follow_items(
             repo,
             &request.source.scheme,
-            &[],
+            facts::ItemReads::default(),
             facts,
             request.window_end,
             reader,

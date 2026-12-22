@@ -18,6 +18,7 @@ use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::Warning;
 
+use super::comments::{self, Comments, Kind as CommentKind};
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
 use super::events::{RequestLine, RestCounts, Unread, UnreadReason};
 use super::facts::{follow_items, merge_facts, Facts, FactsBudget, Followed};
@@ -48,6 +49,7 @@ pub(super) struct Collected {
     pub(super) skip: Option<u64>,
     /// Why the stream stopped before it read everything it planned, when it did.
     pub(super) stop: Option<Stop>,
+    pub(super) comment_coverage: CommentCoverage,
 }
 
 impl Collected {
@@ -63,6 +65,7 @@ impl Collected {
             cursor,
             skip: None,
             stop: None,
+            comment_coverage: CommentCoverage::NotRead,
         }
     }
 
@@ -94,12 +97,17 @@ impl Collected {
 /// ([`follow_items`]); while they cannot be ([`Facts::Held`]), the stream holds its given cursor.
 pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     repo: &Repo,
-    request: &FetchRequest,
-    exclusion: &Exclusion,
+    window: RepoWindow<'_>,
     kept: Option<u64>,
     facts: &mut Facts<'_>,
     reader: &mut Reader<'_, C>,
+    parents: Option<&mut super::cursor_state::CommentParents>,
 ) -> Result<Collected> {
+    let RepoWindow {
+        request,
+        exclusion,
+        comment_mode,
+    } = window;
     let stream = stream_id(repo);
     let scheme = request.source.scheme.as_str();
     let window_end = request.window_end;
@@ -107,81 +115,52 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     let names_excluded = |number| excludes_issue(exclusion, scheme, &repository, number);
     let given = Given::read(request, &stream, kept, names_excluded)?;
     let position = &given.position;
-    let base = api_base();
     let mut collected = Collected::new(rfc3339(window_end));
     let ruled = !matches!(facts, Facts::Off);
     let held = matches!(facts, Facts::Held).then_some(&given);
 
-    // Phase one: the issues feed carries both issues and pull requests, the oldest change first.
-    // It stops early when the budget is no more than its open issues' own follow-ups will cost,
-    // so a feed longer than the budget still leaves the run issues it can finish. GitHub pages
-    // it by key (see `issues_url`), so following its next link skips nothing that changes
-    // meanwhile; an issue that does is listed again, and the reserve and the issues the run
-    // finishes both take it once, at its newest copy (`open_issues`).
-    // A watched request needs a REST rules read even when the issue feed is still busy.
-    // Keep one slot when the repository cap, not the whole-run budget, limits this feed.
+    // Watched requests may need a REST rules read even while the feed is busy.
     let watching = facts
         .run()
         .is_some_and(|facts| facts.watch.items(&stream).next().is_some());
-    let watch_reserve = u32::from(watching && reader.repository_limited());
-    let reserve = |items: &[Value]| feed_reserve(items, position).max(watch_reserve);
-    let (listed, feed_stop) = if exclusion.covers(&format!("{scheme}:{repository}#")) {
-        (Vec::new(), None)
-    } else {
-        let feed = issues_url(&base, repo, &rfc3339(position.resume));
-        reader.drain(feed, &reserve, Paging::Forward)?
+    let (mut listed, mut feed_stop) = read_feed(repo, &window, position, watching, reader)?;
+    let bulk = match prepare_comments(reader, repo, &window, position, feed_stop, &mut collected)? {
+        Ok(prepared) => prepared,
+        Err(stop) => {
+            return Ok(stopped(
+                collected,
+                &given,
+                None,
+                position.reading.clone(),
+                stop,
+                &stream,
+            )
+            .finish(held, ruled, &stream));
+        }
     };
+    if comment_mode.is_quiet() && matches!(collected.comment_coverage, CommentCoverage::Held(_)) {
+        let item_window = RepoWindow {
+            comment_mode: CommentMode::Item,
+            ..window
+        };
+        (listed, feed_stop) = read_feed(repo, &item_window, position, watching, reader)?;
+    }
     let (issues, relisted) = finishable(listed, position, feed_stop.is_some());
     for item in &issues {
         push_built(&mut collected, issue_built(item, repo, scheme, window_end));
     }
 
-    let facts_first = reader.repository_limited()
-        && (watching
-            || reader
-                .repository_budget
-                .is_some_and(|left| follow_up_cost(&issues) >= left));
-    let mut read_facts =
-        |reader: &mut Reader<'_, C>| read_listed_facts(repo, request, &issues, facts, reader);
-    let early = facts_first.then(|| read_facts(reader)).flatten();
-
-    // Phase two: each issue's comments, reviews and review comments, one issue after another
-    // in the order `finishable` gives, so a run that stops has finished a prefix of it. They
-    // are read from where the stream is stored through: an issue the last run did not finish
-    // can have comments anywhere after it.
-    let mut finished = 0_usize;
-    let mut stop = feed_stop;
-    if matches!(feed_stop, None | Some(Stop::Truncated { .. })) {
-        for item in &issues {
-            let halt = follow_issue(
-                item,
-                repo,
-                scheme,
-                position.stored,
-                window_end,
-                reader,
-                &mut collected,
-            )?;
-            if halt.is_some() {
-                stop = halt;
-                break;
-            }
-            finished += 1;
-        }
+    let (stop, finished) = FollowBatch {
+        repo,
+        request,
+        position,
+        issues: &issues,
+        watching,
     }
+    .finish(&bulk, feed_stop, reader, facts, parents, &mut collected)?;
     collected.warnings.extend(
         relisted_warning(issues.get(..finished).unwrap_or_default(), &relisted).map(Warning::new),
     );
-    // Under the eligibility rule, the facts of each issue listed, and of each the watch list
-    // holds, become review-request and assigned records.
-    if let Some(followed) = early.or_else(|| read_facts(reader)) {
-        merge_facts(&mut collected.records, repo, scheme, &followed.facts);
-        collected.records.extend(followed.records);
-        collected.warnings.extend(followed.warnings);
-        collected.unread.extend(followed.unread);
-        collected.requests.extend(followed.requests);
-        collected.facts_left = followed.held;
-    }
     if let Some(stop) = stop {
         // The feed resumes after the last issue the run finished. An issue changed after the
         // window end is not in this window, so the position never passes one.
@@ -198,31 +177,346 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         return Ok(collected.finish(held, ruled, &stream));
     }
 
-    // Phase three: the default branch's commits, once every issue is stored.
-    let held_before_commits = collected.held;
-    let commits = if exclusion.covers(&format!("{scheme}:{}/{}@", repo.owner, repo.name)) {
+    Ok(
+        finish_commits(collected, &given, repo, &window, &stream, reader)?
+            .finish(held, ruled, &stream),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RepoWindow<'a> {
+    pub(super) request: &'a FetchRequest,
+    pub(super) exclusion: &'a Exclusion,
+    pub(super) comment_mode: CommentMode<'a>,
+}
+
+fn finish_commits<C: GithubApi + ?Sized>(
+    mut collected: Collected,
+    given: &Given,
+    repo: &Repo,
+    window: &RepoWindow<'_>,
+    stream: &str,
+    reader: &mut Reader<'_, C>,
+) -> Result<Collected> {
+    let scheme = &window.request.source.scheme;
+    let end = window.request.window_end;
+    let held = collected.held;
+    let commits = if let CommentMode::Repository {
+        unchanged: Some(head),
+    } = window.comment_mode
+    {
+        Commits {
+            head: head.clone(),
+            ..Commits::default()
+        }
+    } else if window
+        .exclusion
+        .covers(&format!("{scheme}:{}/{}@", repo.owner, repo.name))
+    {
         Commits::default()
     } else {
-        read_commits(&base, repo, position, window_end, reader)?
+        read_commits(&api_base(), repo, &given.position, end, reader)?
     };
     for item in &commits.items {
-        push_built(&mut collected, commit_built(item, repo, scheme, window_end));
+        push_built(&mut collected, commit_built(item, repo, scheme, end));
     }
-    let collected = after_commits(
-        collected,
-        &given,
-        commits,
-        held_before_commits,
-        &stream,
-        window_end,
-    );
-    Ok(collected.finish(held, ruled, &stream))
+    Ok(after_commits(collected, given, commits, held, stream, end))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommentMode<'a> {
+    Item,
+    Repository {
+        unchanged: Option<&'a Option<String>>,
+    },
+}
+
+enum CommentSource {
+    Item,
+    Repository(Comments),
+}
+
+impl CommentMode<'_> {
+    fn is_quiet(self) -> bool {
+        matches!(self, Self::Repository { unchanged: Some(_) })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CommentCoverage {
+    NotRead,
+    Complete,
+    Held(comments::Hold),
+}
+
+impl Collected {
+    fn add_facts(&mut self, repo: &Repo, scheme: &str, followed: Followed) {
+        merge_facts(&mut self.records, repo, scheme, &followed.facts);
+        self.records.extend(followed.records);
+        self.warnings.extend(followed.warnings);
+        self.unread.extend(followed.unread);
+        self.requests.extend(followed.requests);
+        self.facts_left = followed.held;
+    }
+}
+
+fn prepare_comments<C: GithubApi + ?Sized>(
+    reader: &mut Reader<'_, C>,
+    repo: &Repo,
+    window: &RepoWindow<'_>,
+    position: &Position,
+    feed_stop: Option<Stop>,
+    collected: &mut Collected,
+) -> Result<Result<CommentSource, Stop>> {
+    let scheme = &window.request.source.scheme;
+    if window.comment_mode == CommentMode::Item
+        || window
+            .exclusion
+            .covers(&format!("{scheme}:{}/{}#", repo.owner, repo.name))
+        || !matches!(feed_stop, None | Some(Stop::Truncated { .. }))
+    {
+        return Ok(Ok(CommentSource::Item));
+    }
+    let result = comments::read(
+        reader,
+        repo,
+        position.stored,
+        window.request.window_end,
+        scheme,
+        window.exclusion,
+    )?;
+    let (held, stop) = match result {
+        comments::Read::Complete(read) => {
+            collected.comment_coverage = CommentCoverage::Complete;
+            collected.held += read.held();
+            return Ok(Ok(CommentSource::Repository(read)));
+        }
+        comments::Read::Fallback(held) => {
+            collected.comment_coverage = CommentCoverage::Held(held);
+            return Ok(Ok(CommentSource::Item));
+        }
+        comments::Read::Stopped(held, stop) => (held, stop),
+    };
+    collected.comment_coverage = CommentCoverage::Held(held);
+    Ok(Err(stop))
+}
+
+fn read_parents<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    checked: &BTreeSet<u64>,
+    comments: &Comments,
+    reader: &mut Reader<'_, C>,
+) -> Result<(Vec<u64>, Option<Stop>)> {
+    let base = api_base();
+    let mut extra = Vec::new();
+    for number in comments
+        .items
+        .keys()
+        .filter(|number| !checked.contains(number))
+    {
+        let url = format!("{base}/repos/{}/{}/issues/{number}", repo.owner, repo.name);
+        let page = match reader.page(&url, 0, true)? {
+            Ok(page) => page,
+            Err(stop) => return Ok((extra, Some(stop))),
+        };
+        let mut items = page.items.into_iter();
+        let Some(parent) = items.next() else {
+            return Ok((extra, Some(Stop::CommentCoverage)));
+        };
+        if page.kind != PageKind::Items
+            || items.next().is_some()
+            || page.next.is_some()
+            || feed_key(&parent).is_none_or(|(_, found)| found != *number)
+        {
+            return Ok((extra, Some(Stop::CommentCoverage)));
+        }
+        reader.capture(repo, super::capture::Part::Parent, None, &parent);
+        extra.push(*number);
+    }
+    Ok((extra, None))
+}
+
+fn publish_batched_comments(
+    number: u64,
+    rows: &[(CommentKind, Value)],
+    repo: &Repo,
+    scheme: &str,
+    end: DateTime<Utc>,
+    collected: &mut Collected,
+) {
+    for (kind, row) in rows {
+        let built = match kind {
+            CommentKind::Issue => comment_built(row, repo, scheme, number, end),
+            CommentKind::Inline => review_comment_built(row, repo, scheme, number, end),
+        };
+        push_built(collected, built);
+    }
+}
+
+fn read_feed<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    window: &RepoWindow<'_>,
+    position: &Position,
+    watching: bool,
+    reader: &mut Reader<'_, C>,
+) -> Result<(Vec<Value>, Option<Stop>)> {
+    let scheme = &window.request.source.scheme;
+    if window.comment_mode.is_quiet()
+        || window
+            .exclusion
+            .covers(&format!("{scheme}:{}/{}#", repo.owner, repo.name))
+    {
+        return Ok((Vec::new(), None));
+    }
+    let watch_reserve = u32::from(watching && reader.repository_limited());
+    let repository_comments = window.comment_mode != CommentMode::Item;
+    // The keyset feed can stop early to leave room for follow-ups without skipping an item
+    // that edits itself while the pages are read. See `finishable` for the last second.
+    let reserve =
+        |items: &[Value]| feed_reserve(items, position, repository_comments).max(watch_reserve);
+    let feed = issues_url(&api_base(), repo, &rfc3339(position.resume));
+    reader
+        .drain(feed, &reserve, Paging::Forward)
+        .inspect(|(rows, _)| {
+            for item in rows {
+                reader.capture(repo, super::capture::Part::Feed, None, item);
+            }
+        })
+}
+
+struct FollowBatch<'a> {
+    repo: &'a Repo,
+    request: &'a FetchRequest,
+    position: &'a Position,
+    issues: &'a [Value],
+    watching: bool,
+}
+
+impl FollowBatch<'_> {
+    fn finish<C: GithubApi + ?Sized>(
+        &self,
+        source: &CommentSource,
+        feed_stop: Option<Stop>,
+        reader: &mut Reader<'_, C>,
+        facts: &mut Facts<'_>,
+        parents: Option<&mut super::cursor_state::CommentParents>,
+        collected: &mut Collected,
+    ) -> Result<(Option<Stop>, usize)> {
+        let facts_first = matches!(source, CommentSource::Item)
+            && reader.repository_limited()
+            && (self.watching
+                || reader
+                    .repository_budget
+                    .is_some_and(|left| follow_up_cost(self.issues) >= left));
+        let early = facts_first
+            .then(|| self.facts(&[], facts, reader))
+            .flatten();
+        let (mut stop, finished) = self.read(source, feed_stop, reader, collected)?;
+        let (CommentSource::Repository(comments), Some(parents)) = (source, parents) else {
+            if let Some(followed) = early.or_else(|| self.facts(&[], facts, reader)) {
+                collected.add_facts(self.repo, &self.request.source.scheme, followed);
+            }
+            return Ok((stop, finished));
+        };
+        parents.start(self.position.stored);
+        let finished_parents: BTreeSet<_> = self
+            .issues
+            .get(..finished)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|item| item.get("number").and_then(Value::as_u64))
+            .collect();
+        let parents = &mut parents.checked;
+        parents.extend(&finished_parents);
+        // A cut-off feed may still list these parents next run. Spend the budget on
+        // the prefix's reviews before looking up anything that might be in the tail.
+        let (extra, parent_stop) = if stop.is_none() {
+            read_parents(self.repo, parents, comments, reader)?
+        } else {
+            (Vec::new(), None)
+        };
+        if let Some(followed) = self.facts(&extra, facts, reader) {
+            parents.extend(extra.iter().copied().filter(|n| {
+                followed.confirmed_parents.contains(n) || followed.facts.contains_key(n)
+            }));
+            collected.add_facts(self.repo, &self.request.source.scheme, followed);
+        } else if matches!(facts, Facts::Off) {
+            parents.extend(extra.iter().copied());
+        }
+        if let Some(reason) = parent_stop.or_else(|| {
+            extra
+                .iter()
+                .any(|number| !parents.contains(number))
+                .then_some(Stop::CommentCoverage)
+        }) {
+            collected.comment_coverage =
+                CommentCoverage::Held(comments::Hold::at(self.position.stored));
+            stop.get_or_insert(reason);
+        }
+        for (number, rows) in &comments.items {
+            if parents.contains(number) && !finished_parents.contains(number) {
+                publish_batched_comments(
+                    *number,
+                    rows,
+                    self.repo,
+                    &self.request.source.scheme,
+                    self.request.window_end,
+                    collected,
+                );
+            }
+        }
+        Ok((stop, finished))
+    }
+
+    fn facts<C: GithubApi + ?Sized>(
+        &self,
+        parents: &[u64],
+        facts: &mut Facts<'_>,
+        reader: &mut Reader<'_, C>,
+    ) -> Option<Followed> {
+        read_listed_facts(self.repo, self.request, self.issues, parents, facts, reader)
+    }
+
+    fn read<C: GithubApi + ?Sized>(
+        &self,
+        source: &CommentSource,
+        mut stop: Option<Stop>,
+        reader: &mut Reader<'_, C>,
+        collected: &mut Collected,
+    ) -> Result<(Option<Stop>, usize)> {
+        let mut finished = 0;
+        // Finish a prefix of the main issue feed in its original order.
+        if matches!(stop, None | Some(Stop::Truncated { .. })) {
+            for item in self.issues {
+                let halt = follow_issue(
+                    self.repo,
+                    self.request,
+                    item,
+                    self.position.stored,
+                    reader,
+                    collected,
+                    source,
+                )?;
+                if halt.is_some() {
+                    stop = halt;
+                    break;
+                }
+                finished += 1;
+            }
+        }
+        if matches!(collected.comment_coverage, CommentCoverage::Held(_)) {
+            stop.get_or_insert(Stop::CommentCoverage);
+            finished = 0;
+        }
+        Ok((stop, finished))
+    }
 }
 
 fn read_listed_facts<C: GithubApi + ?Sized>(
     repo: &Repo,
     request: &FetchRequest,
     issues: &[Value],
+    parents: &[u64],
     facts: &mut Facts<'_>,
     reader: &mut Reader<'_, C>,
 ) -> Option<Followed> {
@@ -234,7 +528,10 @@ fn read_listed_facts<C: GithubApi + ?Sized>(
     Some(follow_items(
         repo,
         &request.source.scheme,
-        &numbers,
+        super::facts::ItemReads {
+            active: &numbers,
+            parents,
+        },
         facts,
         request.window_end,
         reader,
@@ -269,6 +566,7 @@ pub(super) fn held_after_limit(
     collected.skip = given.skip;
     if let Some(previous) = previous {
         collected.unread = previous.unread;
+        collected.comment_coverage = previous.comment_coverage;
     }
     if hold.ruled {
         let unread = Unread::new(Some(&stream), reason, None);
@@ -345,12 +643,19 @@ fn feed_key(item: &Value) -> Option<FeedKey> {
 /// could finish none of it (see `finishable`), so the feed lists on until a later second or
 /// the end of the listing appears. An issue the feed listed twice is one issue, in the second
 /// of its newest copy, as the run finishes it.
-fn feed_reserve(items: &[Value], position: &Position) -> u32 {
+fn feed_reserve(items: &[Value], position: &Position, repository_comments: bool) -> u32 {
     let (open, _) = open_issues(items, position);
     let first = open.iter().map(|((time, _), _)| *time).min();
     let last = open.iter().map(|((time, _), _)| *time).max();
     if first == last {
         return 0;
+    }
+    if repository_comments {
+        let reviews = open
+            .iter()
+            .filter(|(_, item)| item.get("pull_request").is_some())
+            .count();
+        return 2_u32.saturating_add(u32::try_from(reviews).unwrap_or(u32::MAX));
     }
     follow_up_cost(open.into_iter().map(|(_, item)| item))
 }
@@ -1056,6 +1361,20 @@ pub(super) struct Reader<'r, C: ?Sized> {
 }
 
 impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
+    pub(super) fn capture(
+        &self,
+        repo: &Repo,
+        part: super::capture::Part,
+        parent: Option<u64>,
+        item: &Value,
+    ) {
+        self.api.capture(repo, part, parent, item);
+    }
+
+    pub(super) fn remaining_run_budget(&self) -> u32 {
+        self.governor.budget
+    }
+
     pub(super) fn new(api: &'r C, installation: u64, governor: &'r mut Governor) -> Self {
         Self {
             api,
@@ -1624,51 +1943,74 @@ fn unique_by_id(items: Vec<Value>) -> Vec<Value> {
 /// Comment listings use a single filtered page when possible, and otherwise the whole listing.
 /// Only comments changed at or after `stored` become records.
 fn follow_issue<C: GithubApi + ?Sized>(
-    item: &Value,
     repo: &Repo,
-    scheme: &str,
+    request: &FetchRequest,
+    item: &Value,
     stored: DateTime<Utc>,
-    window_end: DateTime<Utc>,
     reader: &mut Reader<'_, C>,
     collected: &mut Collected,
+    source: &CommentSource,
 ) -> Result<Option<Stop>> {
+    let scheme = &request.source.scheme;
+    let window_end = request.window_end;
     let Some(number) = item.get("number").and_then(Value::as_u64) else {
         return Ok(None);
     };
     let base = api_base();
-    let mut steps = vec![FollowUp {
-        url: issue_comments_url(&base, repo, number),
-        kind: FollowKind::IssueComment(number),
-        paging: Paging::Backward,
-        base: &base,
-        repo,
-    }];
-    if item.get("pull_request").is_some() {
-        steps.push(FollowUp {
-            url: pull_reviews_url(&base, repo, number),
-            kind: FollowKind::Review(number),
-            paging: Paging::Forward,
+    let pull = item.get("pull_request").is_some();
+    for kind in [
+        FollowKind::IssueComment(number),
+        FollowKind::Review(number),
+        FollowKind::ReviewComment(number),
+    ] {
+        if !pull && !matches!(kind, FollowKind::IssueComment(_)) {
+            break;
+        }
+        if let CommentSource::Repository(comments) = source {
+            let class = match kind {
+                FollowKind::IssueComment(_) => Some(CommentKind::Issue),
+                FollowKind::ReviewComment(_) => Some(CommentKind::Inline),
+                FollowKind::Review(_) => None,
+            };
+            if let Some(class) = class {
+                for (_, item) in comments
+                    .items
+                    .get(&number)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(kind, _)| *kind == class)
+                {
+                    push_built(collected, kind.build(item, repo, scheme, window_end));
+                }
+                continue;
+            }
+        }
+        let (url, paging) = match kind {
+            FollowKind::IssueComment(_) => {
+                (issue_comments_url(&base, repo, number), Paging::Backward)
+            }
+            FollowKind::Review(_) => (pull_reviews_url(&base, repo, number), Paging::Forward),
+            FollowKind::ReviewComment(_) => (
+                pull_review_comments_url(&base, repo, number),
+                Paging::Backward,
+            ),
+        };
+        let step = FollowUp {
+            url,
+            kind,
+            paging,
             base: &base,
             repo,
-        });
-        steps.push(FollowUp {
-            url: pull_review_comments_url(&base, repo, number),
-            kind: FollowKind::ReviewComment(number),
-            paging: Paging::Backward,
-            base: &base,
-            repo,
-        });
-    }
-    for step in steps {
-        let (items, stop) = read_follow_up(&step, stored, reader)?;
+        };
+        let (items, halted) = read_follow_up(&step, stored, reader)?;
         for item in items
             .iter()
             .filter(|item| !step.kind.stored_before(item, stored))
         {
             push_built(collected, step.kind.build(item, repo, scheme, window_end));
         }
-        if stop.is_some() {
-            return Ok(stop);
+        if halted.is_some() {
+            return Ok(halted);
         }
     }
     Ok(None)
@@ -1777,6 +2119,12 @@ pub(super) enum Stop {
     },
     RateLimit,
     Throttled,
+    CommentCoverage,
+    CommentScanLimit {
+        repository: bool,
+        requests: u32,
+        single_second: bool,
+    },
 }
 
 /// What a request waits on when a stream's stop leaves its facts unread.
@@ -1786,6 +2134,8 @@ impl From<Stop> for Wait {
             Stop::Budget | Stop::RepositoryBudget | Stop::Truncated { .. } => Self::RestBudget,
             Stop::RateLimit => Self::RestRateLimit,
             Stop::Throttled => Self::RestThrottled,
+            Stop::CommentCoverage => Self::CommentCoverage,
+            Stop::CommentScanLimit { .. } => Self::CommentScanLimit,
         }
     }
 }
@@ -1797,6 +2147,8 @@ impl Stop {
             Self::RepositoryBudget | Self::Truncated { repository: true } => "repository-budget",
             Self::RateLimit => "rest-rate-limit",
             Self::Throttled => "rest-throttled",
+            Self::CommentCoverage => "comment-coverage",
+            Self::CommentScanLimit { .. } => "comment-scan-limit",
         }
     }
 
@@ -1814,6 +2166,22 @@ impl Stop {
             }
             Self::RateLimit => "GitHub's remaining rate limit is low",
             Self::Throttled => "GitHub refused the request to protect its rate limit",
+            Self::CommentCoverage => {
+                "repository-comment-coverage-incomplete: GitHub did not establish comment coverage"
+            }
+            Self::CommentScanLimit {
+                repository,
+                requests,
+                single_second,
+            } => {
+                let budget = if repository { "repository" } else { "run" };
+                let scope = if single_second {
+                    " while checking one comment second; if this second cannot fit, it stays held"
+                } else {
+                    ""
+                };
+                return format!("{stream}: comment-scan-limit: the {budget} budget ran out after {requests} paid comment requests{scope}; its cursor is held for the next fetch");
+            }
         };
         resume.map_or_else(
             || format!("{stream}: {why}; its cursor is held for the next fetch"),
@@ -1823,7 +2191,15 @@ impl Stop {
 
     /// Whether the whole-run budget stopped the stream, so the next run rotates to it.
     pub(super) const fn spent_the_budget(self) -> bool {
-        matches!(self, Self::Budget | Self::Truncated { repository: false })
+        matches!(
+            self,
+            Self::Budget
+                | Self::Truncated { repository: false }
+                | Self::CommentScanLimit {
+                    repository: false,
+                    ..
+                }
+        )
     }
 }
 
