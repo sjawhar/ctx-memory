@@ -870,7 +870,7 @@ impl<'a> Session<'a> {
         if let Some(error) = run_error.as_deref() {
             self.mark_unfinished(error);
         } else {
-            self.mark_unfinished("source ended without stream_end");
+            self.mark_unfinished("source ended without a terminal message");
         }
         SourceOutcome {
             records: self.records,
@@ -981,7 +981,7 @@ impl<'a> Session<'a> {
             bail!("terminal message for unplanned stream {stream}");
         }
         if self.seen_end.contains(&stream) {
-            let error = format!("stream {stream} emitted more than one terminal message");
+            let error = format!("stream {stream} ended more than once");
             self.streams.insert(
                 stream,
                 StreamResult {

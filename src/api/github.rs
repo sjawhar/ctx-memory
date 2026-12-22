@@ -585,18 +585,22 @@ pub struct Listing {
 impl Listing {
     /// Yields a proof of absence only for complete listings with no repeated IDs. Consumes
     /// the second listing so sorting does not change the source's usual reading order.
-    pub(crate) fn absence_check(mut self) -> Option<impl Fn(u64) -> bool> {
+    pub(crate) fn absence_check(mut self) -> Result<impl Fn(u64) -> bool> {
         if !self.complete {
-            return None;
+            bail!("the repository list was incomplete");
         }
         self.repos.sort_unstable_by_key(|repo| repo.id);
-        self.repos
+        if !self
+            .repos
             .is_sorted_by(|first, second| first.id < second.id)
-            .then_some(move |id| {
-                self.repos
-                    .binary_search_by_key(&id, |repo| repo.id)
-                    .is_err()
-            })
+        {
+            bail!("the repository list repeats a repository ID");
+        }
+        Ok(move |id| {
+            self.repos
+                .binary_search_by_key(&id, |repo| repo.id)
+                .is_err()
+        })
     }
 }
 

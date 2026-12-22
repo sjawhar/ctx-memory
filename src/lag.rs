@@ -17,8 +17,9 @@
 //! - A stream with no entry starts its clock at the first window this file sees it read in,
 //!   whether or not it read to its end there.
 //! - A run whose hello listed its streams keeps the entries of only the streams it reported,
-//!   even if its hello also says it could list none: the list wins over the flag. A
-//!   run whose hello named no stream and that ended without error has none: the source's
+//!   even if its hello also says it could list none: the list wins over the flag.
+//!   A `stream_retired` terminal removes that stream from the report and from `lag.json`.
+//!   A run whose hello named no stream and that ended without error has none: the source's
 //!   entries are forgotten, as when the deployment excludes its every repository. Any other run
 //!   cannot vouch for its stream list: one that failed before its hello, one whose hello named
 //!   no stream and that then failed, and one that could list none of its streams

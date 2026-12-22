@@ -1,8 +1,9 @@
 //! What the GitHub source reports beside its warnings, one JSON object a line on standard
-//! error: each pending review request with its verdict (`{"event":"review-request", …}`), and
-//! under the eligibility rule each set of facts a run left unread
-//! (`{"event":"facts-unread", …}`). A reader such as `scripts/eligibility-check` decides by
-//! these lines alone, never by a warning's words.
+//! error: each pending review request with its verdict (`{"event":"review-request", …}`), each
+//! set of facts a run left unread under the eligibility rule (`{"event":"facts-unread", …}`),
+//! and each stream retired after a complete installation listing no longer contains it
+//! (`{"event":"repository-retired", …}`). A reader such as `scripts/eligibility-check`
+//! decides by these lines alone, never by a warning's words.
 
 use std::borrow::Cow;
 

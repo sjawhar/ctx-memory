@@ -129,7 +129,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         (Vec::new(), None)
     } else {
         let feed = issues_url(&base, repo, &rfc3339(position.resume));
-        reader.forward(feed, &reserve, MissingPolicy::RepositoryFeed)?
+        reader.drain(feed, &reserve, Paging::Forward)?
     };
     let (issues, relisted) = finishable(listed, position, feed_stop.is_some());
     for item in &issues {
@@ -1228,7 +1228,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         paging: Paging,
     ) -> Result<(Vec<Value>, Option<Stop>)> {
         match paging {
-            Paging::Forward => self.forward(first, reserve, MissingPolicy::Error),
+            Paging::Forward => self.forward(first, reserve),
             Paging::Backward => self.backward(first),
         }
     }
@@ -1239,12 +1239,11 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         &mut self,
         first: String,
         reserve: &dyn Fn(&[Value]) -> u32,
-        missing: MissingPolicy,
     ) -> Result<(Vec<Value>, Option<Stop>)> {
         let mut items = Vec::new();
         let mut url = Some(first);
         while let Some(current) = url {
-            let page = match self.page_with_policy(&current, reserve(&items), missing)? {
+            let page = match self.page(&current, reserve(&items), false)? {
                 Ok(page) => page,
                 Err(stop) => return Ok((items, Some(stop))),
             };
@@ -1364,20 +1363,6 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         needed: u32,
         missing_ok: bool,
     ) -> Result<Result<Page, Stop>> {
-        let missing = if missing_ok {
-            MissingPolicy::Allow
-        } else {
-            MissingPolicy::Error
-        };
-        self.page_with_policy(url, needed, missing)
-    }
-
-    fn page_with_policy(
-        &mut self,
-        url: &str,
-        needed: u32,
-        missing: MissingPolicy,
-    ) -> Result<Result<Page, Stop>> {
         if let Some(stop) = self.rest_blocked() {
             return Ok(Err(stop));
         }
@@ -1467,28 +1452,10 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             }
             retried = true;
         };
-        missing.classify(page, url)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MissingPolicy {
-    Allow,
-    Error,
-    RepositoryFeed,
-}
-
-impl MissingPolicy {
-    fn classify(self, page: Page, url: &str) -> Result<Result<Page, Stop>> {
         match page.kind {
             PageKind::Throttled(_) => Ok(Err(Stop::Throttled)),
-            PageKind::Missing if self == Self::RepositoryFeed => {
-                Err(RepositoryFeedMissing(url.to_owned()).into())
-            }
-            PageKind::Missing if self == Self::Error => {
-                bail!("GitHub answered 404 Not Found, to GET {url}")
-            }
-            PageKind::DiffUnavailable if self != Self::Allow => {
+            PageKind::Missing if !missing_ok => Err(RepositoryReadMissing(url.to_owned()).into()),
+            PageKind::DiffUnavailable if !missing_ok => {
                 bail!("GitHub answered 422, it cannot generate the comparison's diff, to GET {url}")
             }
             PageKind::Items | PageKind::Missing | PageKind::DiffUnavailable => Ok(Ok(page)),
@@ -1496,17 +1463,17 @@ impl MissingPolicy {
     }
 }
 
-/// A 404 from the repository's issue and pull request feed, not from a follow-up.
+/// A 404 from a repository read whose caller does not accept a missing resource.
 #[derive(Debug)]
-pub(super) struct RepositoryFeedMissing(String);
+pub(super) struct RepositoryReadMissing(String);
 
-impl fmt::Display for RepositoryFeedMissing {
+impl fmt::Display for RepositoryReadMissing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "GitHub answered 404 Not Found, to GET {}", self.0)
     }
 }
 
-impl std::error::Error for RepositoryFeedMissing {}
+impl std::error::Error for RepositoryReadMissing {}
 
 /// How a listing's pages are followed, which decides whether an item can slip between two
 /// page requests while GitHub changes the listing.

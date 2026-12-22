@@ -48,7 +48,7 @@ use super::{
 use activity::{unchanged_repositories, Asked};
 pub(crate) use collect::RunLimit;
 use collect::{
-    collect_repo, held_after_limit, Collected, Governor, Hold, Reader, RepositoryFeedMissing, Stop,
+    collect_repo, held_after_limit, Collected, Governor, Hold, Reader, RepositoryReadMissing, Stop,
 };
 pub(crate) use cursor_state::rewind_cursor;
 use cursor_state::{Position, State};
@@ -561,7 +561,7 @@ fn read_repositories<C: GithubApi + ?Sized>(
     // Every installation is listed before any repository is read. A token from the listing
     // may be old by now, so each installation's reads start from the secret's newest version.
     let mut reading = None;
-    let mut missing = MissingFeeds::new();
+    let mut missing = MissingReads::new();
     let request = hold.request;
     for (installation, repo) in pass
         .repos
@@ -608,7 +608,7 @@ fn read_repositories<C: GithubApi + ?Sized>(
             .and_then(|()| collect_repo(repo, request, hold.exclusion, kept, facts, &mut reader))
         {
             Err(error) if !pass.public_ids.contains(&repo.id) => {
-                match error.downcast::<RepositoryFeedMissing>() {
+                match error.downcast::<RepositoryReadMissing>() {
                     Ok(error) => {
                         state.unsettle(&stream);
                         missing
@@ -637,15 +637,15 @@ fn read_repositories<C: GithubApi + ?Sized>(
         );
         emit_repository(&stream, collected, matches!(facts, Facts::Held), out)?;
     }
-    finish_missing_feeds(missing, api, governor, state, facts, out)?;
+    finish_missing_reads(missing, api, governor, state, facts, out)?;
     Ok(first_stopped)
 }
 
-type MissingFeeds = BTreeMap<u64, Vec<(u64, String, RepositoryFeedMissing)>>;
+type MissingReads = BTreeMap<u64, Vec<(u64, String, RepositoryReadMissing)>>;
 
 /// Recheck an installation once, after its other reads. A 404 alone does not prove absence.
-fn finish_missing_feeds<C: GithubApi + ?Sized>(
-    missing: MissingFeeds,
+fn finish_missing_reads<C: GithubApi + ?Sized>(
+    missing: MissingReads,
     api: &C,
     governor: &mut Governor,
     state: &mut State,
@@ -653,28 +653,39 @@ fn finish_missing_feeds<C: GithubApi + ?Sized>(
     out: &mut Out<'_>,
 ) -> Result<()> {
     for (installation, failures) in missing {
-        let absent = Reader::new(api, installation, governor)
-            .repositories()
-            .ok()
-            .flatten()
-            .and_then(Listing::absence_check);
+        let absent = match Reader::new(api, installation, governor).repositories() {
+            Ok(Some(listing)) => listing.absence_check(),
+            Ok(None) => Err(anyhow!(
+                "could not read the repository list again within GitHub's rate limit"
+            )),
+            Err(error) => Err(error.context("reading the repository list again failed")),
+        };
         for (id, stream, error) in failures {
-            if absent.as_ref().is_some_and(|absent| absent(id)) {
+            if absent.as_ref().is_ok_and(|absent| absent(id)) {
                 state.forget(&stream);
                 if let Some(facts) = facts.run() {
                     facts.watch.forget_stream(&stream);
+                    if facts
+                        .first_unread
+                        .as_ref()
+                        .is_some_and(|(pending, _)| pending == &stream)
+                    {
+                        facts.first_unread = None;
+                    }
                 }
                 (out.log)(Event::RepositoryRetired {
                     stream: stream.clone(),
                 });
                 (out.sink)(Message::StreamRetired { stream })?;
             } else {
-                emit_repository(
-                    &stream,
-                    Err(error.into()),
-                    matches!(facts, Facts::Held),
-                    out,
-                )?;
+                let why = match &absent {
+                    Ok(_) => format!("the second listing still lists repository ID {id}"),
+                    Err(error) => format!("{error:#}"),
+                };
+                let error = anyhow!(
+                    "{error}; could not confirm GitHub stream retirement for installation {installation}: {why}"
+                );
+                emit_repository(&stream, Err(error), matches!(facts, Facts::Held), out)?;
             }
         }
     }

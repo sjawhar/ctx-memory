@@ -177,7 +177,17 @@ fn retirement_rejects_an_already_ended_stream_or_one_that_emitted_records() -> R
     let schemes = Schemes::new(["echo".to_owned()]);
     let retired: Message =
         serde_json::from_str(r#"{"type":"stream_retired","stream":"C0EXAMPLE01"}"#)?;
-    for prior in [retired.clone(), Message::Record(Box::new(record()?))] {
+    for prior in [
+        Message::StreamEnd {
+            stream: "C0EXAMPLE01".to_owned(),
+            status: StreamStatus::Ok,
+            cursor: Some("cursor".to_owned()),
+            error: None,
+            stopped: false,
+        },
+        retired.clone(),
+        Message::Record(Box::new(record()?)),
+    ] {
         let mut session = Session::new(&request, &schemes);
         session.accept(hello())?;
         session.accept(prior)?;
