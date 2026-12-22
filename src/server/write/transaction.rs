@@ -34,8 +34,9 @@ mod retries;
 /// write it accepted answers 500, which a caller and a probe both read as "come back", and
 /// which no retry of the same request makes worse. A copy that lost the write lease part-way
 /// through answers 503, as one that never held it does. A remote that kept failing the push
-/// on its own side, or that did not take it or answer the write's first fetch within its time
-/// limit, is waited out: 503 with `Retry-After`, which the client sends again.
+/// on its own side, or that did not take it, or answer a fetch the write made before it
+/// published anything, within its time limit, is waited out: 503 with `Retry-After`, which the
+/// client sends again.
 pub(super) enum ApplyError {
     /// The request cannot be applied, whatever the server's state is.
     Caller(anyhow::Error),
@@ -51,9 +52,11 @@ pub(super) enum ApplyError {
     /// time limit, and the remote, asked after the last, does not hold the commit; why. Nothing
     /// was published, so the same write sent again is applied once at most.
     RemoteFailed(String),
-    /// The write's first pull ([`pull`]) had its fetch stopped at git's time limit for a call
-    /// to the remote each time it was made, so the write has written nothing, here or on the
-    /// remote; why. The same write sent again is applied once at most.
+    /// A fetch the write made before it published anything was stopped at git's time limit for
+    /// a call to the remote: its first pull's ([`pull`]), each time it was made; the one that
+    /// puts a clone `ctx` made back the way the remote has it; or the one before a rebase onto a
+    /// newer main after the remote refused the write's push. Why. Nothing of the write is on the
+    /// remote, so the same write sent again is applied once at most.
     FetchStopped(String),
 }
 
@@ -112,10 +115,7 @@ pub(super) fn apply(
         // one whose caller was told the write failed — a rollback that itself failed leaves
         // it — and this write's push would publish it. A clone that cannot be put back the way
         // the remote has it takes no write until it can.
-        let discarded = repo.discard_strays().context(
-            "the clone holds what the remote does not, and putting it back the way the remote \
-             has it failed, so it takes no write",
-        )?;
+        let discarded = put_back(&repo)?;
         let tainted = shared.tainted();
         shared.untaint();
         if discarded || tainted {
@@ -210,6 +210,23 @@ pub(super) fn apply(
             "{error:#}"
         ))))),
     }
+}
+
+/// Puts a clone `ctx` made back the way the remote has it ([`Repo::discard_strays`]), and
+/// answers whether it threw anything away. Putting it back starts with a fetch, and one stopped
+/// at git's limit left the clone as it was and the remote untouched, so the write is deferred
+/// ([`ApplyError::FetchStopped`]); any other failure is the server's.
+fn put_back(repo: &Repo) -> Result<bool, ApplyError> {
+    repo.discard_strays().map_err(|error| {
+        if crate::git::stopped_at_its_limit(&error) {
+            ApplyError::FetchStopped(fetch_stopped_why(&error))
+        } else {
+            ApplyError::Server(error.context(
+                "the clone holds what the remote does not, and putting it back the way the \
+                 remote has it failed, so it takes no write",
+            ))
+        }
+    })
 }
 
 /// Checks a stamped change's thread against the store before anything is committed, as a stamp
@@ -588,9 +605,14 @@ fn attempt(
         let guard = |tree: &mut Context| stale_upstream(repo, tree, before, &upstream, edits);
         if let Err(error) = repo.pull_rebase(&author) {
             if !repo.rebase_in_progress() {
-                // No rebase started: the fetch never reached the remote, or the rebase failed
-                // before it replayed anything. That is the server's trouble, not a race the
-                // caller lost, and `apply` puts the clone back.
+                // No rebase started. A fetch stopped at git's limit leaves the remote without
+                // this write, whose push it refused, and `apply` puts the clone back, so the
+                // write is deferred. Otherwise the fetch never reached the remote, or the rebase
+                // failed before it replayed anything: the server's trouble, not a race the caller
+                // lost.
+                if crate::git::stopped_at_its_limit(&error) {
+                    return Err(ApplyError::FetchStopped(fetch_stopped_why(&error)));
+                }
                 return Err(ApplyError::Server(
                     error.context("rebasing the write onto the newer main"),
                 ));
@@ -911,7 +933,7 @@ fn pull(repo: &Repo, retries: &mut Retries) -> Result<(), ApplyError> {
         if !crate::git::stopped_at_its_limit(&error) {
             return Err(ApplyError::Server(error));
         }
-        let why = format!("the write's fetch was stopped, so nothing was written: {error:#}");
+        let why = fetch_stopped_why(&error);
         if !retries.another(Instant::now()) {
             return Err(ApplyError::FetchStopped(why));
         }
@@ -922,6 +944,12 @@ fn pull(repo: &Repo, retries: &mut Retries) -> Result<(), ApplyError> {
         }
         eprintln!("{}", retry_line("pull", retries.made, &why));
     }
+}
+
+/// What a write deferred because a fetch it made before publishing anything was stopped at
+/// git's time limit ([`ApplyError::FetchStopped`]) says, with git's own error after it.
+fn fetch_stopped_why(error: &anyhow::Error) -> String {
+    format!("the write's fetch was stopped, so nothing was written: {error:#}")
 }
 
 /// Writes or removes one record file, at `absolute`, which [`inside_the_tree`] returned for

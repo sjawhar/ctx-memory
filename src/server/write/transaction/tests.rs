@@ -135,10 +135,6 @@ fn executable(path: &std::path::Path, script: &str) -> Result<()> {
     Ok(())
 }
 
-/// The git time limit for the test whose fetches all end by the limit: room for a loaded
-/// machine, and still far short of the 120 s a held fetch sleeps.
-const ROOMY_BOUND: Duration = Duration::from_secs(10);
-
 /// Runs `checks` with git limits of 10, 20 and then 40 s until a try checks what its test is for
 /// (`Ok(true)`). A try in which a fetch that had to finish was stopped at its limit, as a loaded
 /// machine can make one, checks nothing (`Ok(false)`), so it is made again with the limit
@@ -294,7 +290,7 @@ fn a_pull_whose_fetch_is_stopped_is_made_again_inside_the_window() -> Result<()>
 /// held, so a limit that a loaded machine outruns changes nothing here.
 #[test]
 fn a_pull_whose_fetch_is_stopped_past_the_window_is_deferred() -> Result<()> {
-    let behind = Behind::new("held-late", ROOMY_BOUND, |root| {
+    let behind = Behind::new("held-late", Duration::from_secs(2), |root| {
         format!(
             "#!/bin/sh\nif [ -e '{}/hold' ]; then exec sleep 120; fi\nexec git-upload-pack \"$@\"\n",
             root.display()

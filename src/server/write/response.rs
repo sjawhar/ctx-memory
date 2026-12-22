@@ -157,8 +157,9 @@ pub(super) fn remote_failed(shared: &Shared, route: &str, message: &str) -> Resp
     )
 }
 
-/// The write's first pull had its fetch stopped at git's time limit for a call to the remote
-/// each time it was made, so the write has written nothing, here or on the remote. The line on
+/// A fetch the write made before it published anything — its first pull's, the one that puts
+/// the clone back the way the remote has it, or the one before a rebase — was stopped at git's
+/// time limit for a call to the remote, so nothing of the write is on the remote. The line on
 /// standard error is `write deferred: <route> 503 the remote failed to answer the write's fetch
 /// within git's 25 s limit; … <reason>` ([`remote_deferral`]).
 pub(super) fn fetch_stopped(shared: &Shared, route: &str, message: &str) -> Response {
