@@ -6,7 +6,7 @@ use std::process::{Command, Output};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
-use super::fixtures::{ctx_fetch_in, scratch, Scratch};
+use super::fixtures::{ctx_fetch_in, ctx_fetch_source, scratch, Scratch};
 use super::stand::{CommentPageFault, Served, Stand, StandRepo};
 
 const END: &str = "2026-10-27T00:00:00Z";
@@ -448,20 +448,36 @@ fn invalid_capture_requests_are_refused_before_reading_github() -> Result<()> {
         "{stderr}"
     );
 
-    let direct = Command::new(env!("CARGO_BIN_EXE_ctx"))
-        .arg("--memory")
-        .arg(root.join("tree"))
-        .args(["source", "run", "github"])
-        .env("CTX_GITHUB_COMMENT_CAPTURE", path)
-        .env("CTX_GITHUB_API", format!("http://{}", stand.address))
-        .env_remove("CTX_SERVER")
-        .output()?;
-    let stderr = String::from_utf8(direct.stderr)?;
+    let direct = |op, capture| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ctx"));
+        command
+            .arg("--memory")
+            .arg(root.join("tree"))
+            .args(["source", "run", "github", "--op", op])
+            .env("CTX_GITHUB_API", format!("http://{}", stand.address))
+            .env_remove("CTX_SERVER");
+        if capture {
+            command.env("CTX_GITHUB_COMMENT_CAPTURE", path);
+        } else {
+            command.env_remove("CTX_GITHUB_COMMENT_CAPTURE");
+        }
+        command.output()
+    };
+    let direct_fetch = direct("fetch", true)?;
+    let stderr = String::from_utf8(direct_fetch.stderr)?;
     assert!(
-        !direct.status.success()
+        !direct_fetch.status.success()
             && stderr.contains("CTX_GITHUB_COMMENT_CAPTURE is only supported by ctx fetch"),
         "{stderr}"
     );
+    let ordinary_resolve = direct("resolve", false)?;
+    let resolve_with_capture = direct("resolve", true)?;
+    let ordinary_error = String::from_utf8(ordinary_resolve.stderr)?;
+    let capture_error = String::from_utf8(resolve_with_capture.stderr)?;
+    assert!(ordinary_error.contains("source does not support Resolve"));
+    assert_eq!(resolve_with_capture.status, ordinary_resolve.status);
+    assert_eq!(capture_error, ordinary_error);
+    assert_eq!(resolve_with_capture.stdout, ordinary_resolve.stdout);
     assert!(!capture.try_exists()?);
     let fixture = stand
         .stand
@@ -488,12 +504,13 @@ fn a_capture_appears_only_after_a_successful_fetch_and_never_overwrites() -> Res
     let settings = format!("{SETTINGS}repository_comment_reads = [\"example-org/tasks\"]\n");
 
     let fetch = || {
-        ctx_fetch_in(
+        ctx_fetch_source(
             stand.address,
             &root,
+            "work",
             &settings,
             END,
-            &[],
+            &["--source", "work"],
             &[("CTX_GITHUB_COMMENT_CAPTURE", path)],
         )
     };
@@ -560,5 +577,16 @@ fn a_capture_appears_only_after_a_successful_fetch_and_never_overwrites() -> Res
         "{stderr}"
     );
     assert_eq!(std::fs::read(capture)?, b"other writer");
+    for entry in std::fs::read_dir(&*root)? {
+        let entry = entry?;
+        assert!(
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".comment-feed.json."),
+            "a capture temporary file remains: {}",
+            entry.path().display()
+        );
+    }
     Ok(())
 }

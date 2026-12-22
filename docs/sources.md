@@ -395,7 +395,7 @@ Alert on `comment-scan-limit` if the deployment uses repository comment reads. F
 
 Before enabling repository mode, run both modes on independent data copies with the same input cursors and window ends. Use only the GitHub source and the same release for both arms. Set `tree` and `data` to that arm's copies, `scratch` to a fresh private directory, and `end` to the common window end. Use read-only GitHub credentials.
 
-Only `ctx fetch` can write a capture. `ctx source run` refuses `CTX_GITHUB_COMMENT_CAPTURE` for a GitHub source. Set the variable to a new file path in an existing directory that supports hard links. The fetch checks the path and directory before it reads GitHub.
+Only `ctx fetch` can write a capture, and it ignores `CTX_GITHUB_COMMENT_CAPTURE` when no GitHub source is selected. `ctx source run` refuses the variable for a GitHub fetch but ignores it for resolve. Set the variable to a new file path in an existing directory that supports hard links. The fetch checks the path and directory before it reads GitHub.
 
 ```sh
 env -u CTX_LEASE_BUCKET -u CTX_MEMORY_REMOTE -u CTX_SERVER \

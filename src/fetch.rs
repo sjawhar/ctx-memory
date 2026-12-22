@@ -46,6 +46,12 @@ pub struct FetchOptions {
     pub seed_open_requests: Option<String>,
 }
 
+impl FetchOptions {
+    fn selects_source(&self, id: &str) -> bool {
+        self.only.is_empty() || self.only.iter().any(|selected| selected == id)
+    }
+}
+
 /// The published window, source results, and cursor movement from a fetch execution.
 #[derive(Debug)]
 pub struct FetchOutcome {
@@ -75,7 +81,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let state = context.state()?;
     let data = context.data()?;
     validate_selection(&context.config.sources, &options.only)?;
-    let capture = source::github::capture::Capture::from_env()?;
+    let capture = github_capture(&context.config.sources, options)?;
     let mut source_run = source::FetchRun::with_github_capture(capture);
     let exclusion = Exclusion::configured(&context.config)?;
     seed::requested(context, data, options, &mut source_run, &exclusion)?;
@@ -229,7 +235,8 @@ fn begin_rewinds<'c>(
         given,
         window,
         |source| {
-            (options.only.is_empty() || options.only.iter().any(|selected| selected == source))
+            options
+                .selects_source(source)
                 .then(|| backfills.start(source, options.window_end, backfill_hours))
         },
     )?;
@@ -807,6 +814,20 @@ fn validate_selection(sources: &[SourceConfig], only: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn github_capture(
+    sources: &[SourceConfig],
+    options: &FetchOptions,
+) -> Result<Option<source::github::capture::Capture>> {
+    if sources
+        .iter()
+        .any(|spec| source::FetchRun::owns(&spec.kind) && options.selects_source(&spec.id))
+    {
+        source::github::capture::Capture::from_env()
+    } else {
+        Ok(None)
+    }
+}
+
 /// Where one source's read in this fetch ends, and how many hours back its backfill reaches.
 struct Span {
     window_end: DateTime<Utc>,
@@ -841,7 +862,7 @@ fn begin_backfills<'a>(
         .config
         .sources
         .iter()
-        .filter(|spec| options.only.is_empty() || options.only.contains(&spec.id))
+        .filter(|spec| options.selects_source(&spec.id))
         .map(|spec| {
             let reach = backfills.begin(
                 &spec.id,

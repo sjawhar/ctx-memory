@@ -702,11 +702,31 @@ pub(super) fn ctx_fetch_in(
     arguments: &[&str],
     environment: &[(&str, &str)],
 ) -> Result<Output> {
+    ctx_fetch_source(
+        api,
+        root,
+        "github",
+        settings,
+        window_end,
+        arguments,
+        environment,
+    )
+}
+
+pub(super) fn ctx_fetch_source(
+    api: SocketAddr,
+    root: &Path,
+    id: &str,
+    settings: &str,
+    window_end: &str,
+    arguments: &[&str],
+    environment: &[(&str, &str)],
+) -> Result<Output> {
     let tree = root.join("tree");
     std::fs::create_dir_all(&tree).with_context(|| format!("creating {}", tree.display()))?;
     std::fs::write(
         tree.join("ctx.toml"),
-        format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\n{settings}"),
+        format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"{id}\"\nkind = \"github\"\n{settings}"),
     )?;
     let credential = json!({
         "app_id": "1234567",
