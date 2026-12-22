@@ -20,6 +20,7 @@
 //! starts where the whole-run budget stopped, not where a repository used its own budget.
 
 mod activity;
+mod api;
 pub(crate) mod capture;
 mod collect;
 mod comments;
@@ -39,7 +40,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::api::github::{GithubClient, Listing, Page, Repo, RepositoryRead};
+use crate::api::github::{GithubClient, Repo};
 use crate::credentials;
 use crate::eligibility::{People, PersonRule};
 use crate::exclude::Exclusion;
@@ -48,6 +49,7 @@ use super::{
     FetchRequest, Message, Op, Request, ResolveRequest, Source, Warning, PROTOCOL_VERSION,
 };
 use activity::{unchanged_repositories, Asked};
+use api::GithubApi;
 pub(crate) use collect::RunLimit;
 use collect::{
     collect_repo, held_after_limit, Collected, Governor, Hold, Reader, RepositoryReadMissing, Stop,
@@ -139,63 +141,6 @@ pub(crate) fn run_with_limit(
             })
         }
         Request::Resolve(request) => emit_resolve_hello(request, sink),
-    }
-}
-
-/// What the source needs from GitHub, so a test can supply its own.
-trait GithubApi {
-    /// Gets a read-only token for `installation`, minted or read from the token secret, and
-    /// lists the repositories it covers, or `None` when GitHub refused that to protect a rate
-    /// limit.
-    fn repositories(
-        &self,
-        installation: u64,
-        on_limit: &mut dyn FnMut(&crate::api::github::Throttled, bool) -> bool,
-    ) -> Result<Option<Listing>>;
-    /// `GET url` with `installation`'s token. With a token secret, a `401` is an error carrying
-    /// [`crate::api::github::Unauthorized`].
-    fn get(&self, installation: u64, url: &str) -> Result<Page>;
-    /// Posts one GraphQL request with `installation`'s token and returns GitHub's answer.
-    fn graphql(&self, installation: u64, request: &Value) -> Result<Value>;
-    /// Reads the repository `owner/name` with `installation`'s token, as a repository
-    /// `public_repositories` names is read.
-    fn repository(&self, installation: u64, owner: &str, name: &str) -> Result<RepositoryRead>;
-    /// Reads the token secret again, after GitHub refused one of its tokens; with an app key,
-    /// does nothing.
-    fn read_tokens_again(&self) -> Result<()>;
-    fn readiness_limited(&self, _installation: u64) -> bool {
-        false
-    }
-    fn capture(&self, _repo: &Repo, _part: capture::Part, _parent: Option<u64>, _item: &Value) {}
-}
-
-impl GithubApi for GithubClient {
-    fn repositories(
-        &self,
-        installation: u64,
-        on_limit: &mut dyn FnMut(&crate::api::github::Throttled, bool) -> bool,
-    ) -> Result<Option<Listing>> {
-        Self::repositories(self, installation, on_limit)
-    }
-
-    fn get(&self, installation: u64, url: &str) -> Result<Page> {
-        self.get_page(installation, url)
-    }
-
-    fn graphql(&self, installation: u64, request: &Value) -> Result<Value> {
-        Self::graphql(self, installation, request)
-    }
-
-    fn repository(&self, installation: u64, owner: &str, name: &str) -> Result<RepositoryRead> {
-        Self::repository(self, installation, owner, name)
-    }
-
-    fn read_tokens_again(&self) -> Result<()> {
-        Self::read_tokens_again(self)
-    }
-
-    fn readiness_limited(&self, installation: u64) -> bool {
-        Self::readiness_limited(self, installation)
     }
 }
 

@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -19,7 +19,7 @@ use reqwest::StatusCode;
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::api::client::{self, CutShort, JsonReply, NoAnswer};
+use crate::api::client::{self, CutShort, Gateway, JsonReply, ReadRetry, RetryRun};
 use crate::credentials::{self, Secret};
 use crate::redact::one_line;
 
@@ -169,15 +169,6 @@ impl InstallationTokens {
 
 /// How long the app JWT is valid. GitHub refuses more than ten minutes.
 const JWT_LIFETIME: u64 = 540;
-
-/// How many times a read that gets no answer is sent in all: once, and twice more.
-const READ_ATTEMPTS: u32 = 3;
-
-/// The pause before a read that got no answer is sent again. The network that dropped it, or a
-/// connection GitHub closed, is replaced by a fresh connection at the next try; the pause only
-/// keeps the tries out of the same moment of trouble, and two of them cost a run of a few
-/// minutes nothing.
-const READ_RETRY_PAUSE: Duration = Duration::from_secs(2);
 
 /// The shape of the `github_app` credential. `app_id` is a number or a string of digits, and
 /// other fields, such as the `client_id` GitHub shows beside the id, are ignored.
@@ -664,6 +655,7 @@ pub struct Page {
 /// repositories that installation covers.
 pub struct GithubClient {
     tokens: Tokens,
+    pub(crate) transient_retries: RetryRun,
 }
 
 /// Where a [`GithubClient`] gets each installation's token.
@@ -741,6 +733,7 @@ impl GithubClient {
         if reads_a_token_secret()? {
             return Ok(Self {
                 tokens: Tokens::Secret(RefCell::new(None)),
+                transient_retries: RetryRun::new(),
             });
         }
         Ok(Self::from_app(App::load(config)?))
@@ -754,6 +747,7 @@ impl GithubClient {
                 app,
                 held: RefCell::new(BTreeMap::new()),
             },
+            transient_retries: RetryRun::new(),
         }
     }
 
@@ -863,9 +857,9 @@ impl GithubClient {
         &self,
         installation: u64,
         token: &mut String,
-        send: impl Fn(&str) -> Result<JsonReply>,
+        mut send: impl FnMut(&str, bool) -> Result<JsonReply>,
     ) -> Result<JsonReply> {
-        let reply = send(token);
+        let reply = send(token, false);
         if !self.refused_a_secret_token(&reply) {
             return reply;
         }
@@ -875,7 +869,7 @@ impl GithubClient {
             .with_context(|| {
                 format!("GitHub refused the token of installation {installation} with 401")
             })?;
-        send(token)
+        send(token, true)
     }
 
     /// The repositories one installation covers, after getting its read-only token. With a token
@@ -901,25 +895,29 @@ impl GithubClient {
         let mut total = None;
         let mut complete = true;
         let mut url = Some(format!("{}/installation/repositories?per_page=100", base()));
+        let headers = api_headers();
         while let Some(current) = url {
             // The caller names the installation, so the error says it once.
             let mut retried = false;
+            let mut retry = RetryRead::default();
             let (status, headers, body) = loop {
-                let mut attempt = 1;
                 let reply = loop {
-                    let listed = self.send_with_token(installation, &mut token, |token| {
-                        client::get_json_with_headers(&current, token, &[], &api_headers())
-                    });
+                    let listed =
+                        self.send_with_token(installation, &mut token, |token, refreshed| {
+                            if refreshed {
+                                retry.restart_deadline();
+                            }
+                            read_json(&current, token, &headers, retry.deadline())
+                        });
                     match listed {
                         Ok(reply) => break Ok(reply),
                         Err(error) => {
                             if let Some((status, headers)) = cut_short_throttle(&error) {
                                 break Err(throttle_details(status, &headers));
                             }
-                            retry_after(error, attempt)?;
+                            retry.again(&self.transient_retries, error, true)?;
                         }
                     }
-                    attempt += 1;
                 };
                 let refusal = match reply {
                     Err(refusal) => refusal,
@@ -935,6 +933,7 @@ impl GithubClient {
                     return Ok(None);
                 }
                 retried = true;
+                retry.restart_deadline();
             };
             if !status.is_success() {
                 bail!(
@@ -969,32 +968,47 @@ impl GithubClient {
     /// repository the installation does not cover as any client reads public data.
     ///
     /// `403` and `404` are a refusal ([`RepositoryRead::Refused`]). A rate refusal returns
-    /// [`Throttled`]; other unsuccessful statuses give [`RepositoryRead::Unanswered`].
+    /// [`Throttled`]. The caller owns transient retries, including across a rate-limit resend.
     ///
     /// # Errors
     ///
-    /// Returns an error when the token cannot be minted or read, the read gets no answer in its
-    /// tries, or GitHub answers the repository without its id, name or `private`.
+    /// Returns an error when the token cannot be minted or read, the read fails, or GitHub
+    /// answers the repository without its id, name or `private`.
     pub fn repository(&self, installation: u64, owner: &str, name: &str) -> Result<RepositoryRead> {
+        self.repository_until(
+            installation,
+            owner,
+            name,
+            Instant::now() + client::READ_DEADLINE,
+        )
+    }
+
+    pub(crate) fn repository_until(
+        &self,
+        installation: u64,
+        owner: &str,
+        name: &str,
+        deadline: Instant,
+    ) -> Result<RepositoryRead> {
         let mut token = self.token(installation)?;
         let url = format!("{}/repos/{owner}/{name}", base());
-        let mut attempt = 1;
-        let (status, headers, body) = loop {
-            let read = self.send_with_token(installation, &mut token, |token| {
-                client::get_json_with_headers(&url, token, &[], &api_headers())
-            });
-            match read {
-                Ok(reply) => break reply,
-                Err(error) => {
-                    if let Some((status, headers)) = cut_short_throttle(&error) {
-                        let refusal = throttle_details(status, &headers);
-                        return Err(anyhow::Error::new(refusal));
-                    }
-                    retry_after(error, attempt)?;
+        let headers = api_headers();
+        let (status, headers, body) = self
+            .send_with_token(installation, &mut token, |token, refreshed| {
+                let deadline = if refreshed {
+                    Instant::now() + client::READ_DEADLINE
+                } else {
+                    deadline
+                };
+                read_json(&url, token, &headers, deadline)
+            })
+            .map_err(|error| {
+                if let Some((status, headers)) = cut_short_throttle(&error) {
+                    throttle_details(status, &headers).into()
+                } else {
+                    error
                 }
-            }
-            attempt += 1;
-        };
+            })?;
         if throttled(status, &headers)
             || (status == StatusCode::FORBIDDEN && secondary_message(&body))
         {
@@ -1032,18 +1046,25 @@ impl GithubClient {
     /// both. A successful body must be an array, a comparison's `commits` object, or a combined
     /// commit status's `statuses`, `total_count` and `state` object. Other shapes are errors.
     ///
-    /// It sends the request once: a caller that may send it again after it got no answer
-    /// ([`retry_after`]) counts each request it sends. With a token secret, a `401` is an error
-    /// carrying [`Unauthorized`], after which the caller may read the secret again
-    /// ([`GithubClient::read_tokens_again`]) and send the request once more.
+    /// Sends one read. The caller classifies retries and charges each attempt. With a token
+    /// secret, a `401` carries [`Unauthorized`] so the caller can read the secret again.
     ///
     /// # Errors
     ///
     /// Returns an error when the token cannot be minted or read, the request fails, or GitHub
     /// refuses it with a status that is none of those.
     pub fn get_page(&self, installation: u64, url: &str) -> Result<Page> {
+        self.get_page_until(installation, url, Instant::now() + client::READ_DEADLINE)
+    }
+
+    pub(crate) fn get_page_until(
+        &self,
+        installation: u64,
+        url: &str,
+        deadline: Instant,
+    ) -> Result<Page> {
         let token = self.token(installation)?;
-        let reply = client::get_json_with_headers(url, &token, &[], &api_headers());
+        let reply = read_json(url, &token, &api_headers(), deadline);
         if self.refused_a_secret_token(&reply) {
             let refusal = match reply {
                 Ok((status, _, body)) => {
@@ -1132,9 +1153,22 @@ impl GithubClient {
     /// Returns an error when the token cannot be minted or read, the request fails, or GitHub
     /// answers with a status other than `200`.
     pub fn graphql(&self, installation: u64, request: &Value) -> Result<Value> {
+        self.graphql_until(
+            installation,
+            request,
+            Instant::now() + client::READ_DEADLINE,
+        )
+    }
+
+    pub(crate) fn graphql_until(
+        &self,
+        installation: u64,
+        request: &Value,
+        deadline: Instant,
+    ) -> Result<Value> {
         let token = self.token(installation)?;
         let url = format!("{}/graphql", base());
-        let reply = client::post_json(&url, &token, request);
+        let reply = client::post_read_json(&url, &token, request, deadline);
         if self.refused_a_secret_token(&reply) {
             let refusal = match reply {
                 Ok((status, _, body)) => {
@@ -1171,7 +1205,12 @@ fn graphql_answer(status: StatusCode, headers: &HeaderMap, body: Value) -> Resul
         return Err(anyhow::Error::new(throttle_details(status, headers)));
     }
     if !status.is_success() {
-        bail!("GitHub answered {status} {}", excerpt(&body));
+        let error = anyhow!("GitHub answered {status} {}", excerpt(&body));
+        return Err(if client::is_gateway(status) {
+            client::gateway_error(headers, error)
+        } else {
+            error
+        });
     }
     Ok(body)
 }
@@ -1258,51 +1297,87 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
     bail!("GitHub answered an unrecognized page body, to GET {url}")
 }
 
-/// What to do after try `attempt` of a GitHub `GET` failed with `error`. A read that got no
-/// answer at all — it could not connect, it timed out, the connection closed or reset before a
-/// status — and has tries left is sent again: this logs the retry on one line of standard
-/// error, pauses [`READ_RETRY_PAUSE`], and returns `Ok`. A `GET` is safe to repeat. Any other
-/// error, an HTTP status among them, and a read out of its [`READ_ATTEMPTS`] tries, comes back
-/// as the error to fail with.
-///
-/// # Errors
-///
-/// Returns the error to fail with when the read is not to be sent again.
-pub fn retry_after(error: anyhow::Error, attempt: u32) -> Result<()> {
-    retry_after_if_allowed(error, attempt, true).map(|_| ())
+/// Reads a REST response once. Gateways can send JSON, plain text, or no complete body.
+fn read_json(
+    url: &str,
+    token: &str,
+    headers: &[(&str, String)],
+    deadline: Instant,
+) -> Result<JsonReply> {
+    let reply = client::finish_read_json(client::get_read_json_answer(
+        url,
+        token,
+        &[],
+        headers,
+        deadline,
+    )?)?;
+    let (status, headers, body) = &reply;
+    if client::is_gateway(*status) {
+        return Err(client::gateway_error(
+            headers,
+            anyhow!("GitHub answered {status} {}, to GET {url}", excerpt(body)),
+        ));
+    }
+    Ok(reply)
 }
 
-/// Like [`retry_after`], but returns `Ok(false)` without waiting if this would be a retry and
-/// the caller has no budget for it. Terminal errors still fail.
-pub(crate) fn retry_after_if_allowed(
-    error: anyhow::Error,
-    attempt: u32,
-    allowed: bool,
-) -> Result<bool> {
-    if error.downcast_ref::<NoAnswer>().is_none() {
-        return Err(error);
+/// Retry state for one GitHub read. The caller sends and charges each attempt.
+#[derive(Default)]
+pub(crate) struct RetryRead {
+    policy: ReadRetry<anyhow::Error>,
+    saw_gateway: bool,
+}
+
+impl RetryRead {
+    pub(crate) const fn deadline(&self) -> Instant {
+        self.policy.deadline()
     }
-    if attempt >= READ_ATTEMPTS {
-        return Err(error.context(format!("GitHub gave no answer in {attempt} tries")));
+
+    pub(crate) fn restart_deadline(&mut self) {
+        self.policy.restart_deadline();
     }
-    if !allowed {
-        return Ok(false);
+
+    pub(crate) fn again(
+        &mut self,
+        run: &RetryRun,
+        error: anyhow::Error,
+        allowed: bool,
+    ) -> Result<bool> {
+        let Some(retry_after) = client::transient(&error) else {
+            return Err(error);
+        };
+        self.saw_gateway |= error.is::<Gateway>();
+        let attempt = self.policy.attempt();
+        let result =
+            self.policy
+                .after_failure(run, error, retry_after, allowed, |attempt, wait, error| {
+                    eprintln!(
+                        "{}",
+                        one_line(&format!(
+                            "github: try {attempt} of {} failed, trying again in {} ms: {error:#}",
+                            ReadRetry::<anyhow::Error>::ATTEMPTS,
+                            wait.as_millis()
+                        ))
+                    );
+                    std::thread::sleep(wait);
+                });
+        match result {
+            Ok(()) => Ok(true),
+            Err(client::StopRetry::Blocked(error)) => {
+                eprintln!(
+                    "github: retry blocked by the request budget: {}",
+                    one_line(&format!("{error:#}"))
+                );
+                Ok(false)
+            }
+            Err(client::StopRetry::Limit(error))
+                if !self.saw_gateway && attempt == ReadRetry::<anyhow::Error>::ATTEMPTS =>
+            {
+                Err(error.context(format!("GitHub gave no answer in {attempt} tries")))
+            }
+            Err(client::StopRetry::Limit(error)) => Err(error),
+        }
     }
-    eprintln!(
-        "{}",
-        one_line(&format!(
-            concat!(
-                "github: try {attempt} of {attempts} got no answer, trying again in {pause} s: ",
-                "{error:#}"
-            ),
-            attempt = attempt,
-            attempts = READ_ATTEMPTS,
-            pause = READ_RETRY_PAUSE.as_secs(),
-            error = error,
-        ))
-    );
-    std::thread::sleep(READ_RETRY_PAUSE);
-    Ok(true)
 }
 
 /// The headers of a refusal whose body GitHub cut short, when it refused to protect a rate

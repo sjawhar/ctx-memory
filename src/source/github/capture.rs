@@ -3,13 +3,15 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use anyhow::{bail, Context as _, Result};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{GithubApi, Listing, Page, Repo, RepositoryRead};
-use crate::api::github::Throttled;
+use super::GithubApi;
+use crate::api::client::RetryRun;
+use crate::api::github::{Listing, Page, Repo, RepositoryRead, Throttled};
 
 pub(crate) const FILE_ENV: &str = "CTX_GITHUB_COMMENT_CAPTURE";
 
@@ -92,6 +94,10 @@ pub(super) struct Recording<'a, C> {
 }
 
 impl<C: GithubApi> GithubApi for Recording<'_, C> {
+    fn transient_retries(&self) -> &RetryRun {
+        self.api.transient_retries()
+    }
+
     fn repositories(
         &self,
         installation: u64,
@@ -100,16 +106,22 @@ impl<C: GithubApi> GithubApi for Recording<'_, C> {
         self.api.repositories(installation, on_limit)
     }
 
-    fn get(&self, installation: u64, url: &str) -> Result<Page> {
-        self.api.get(installation, url)
+    fn get(&self, installation: u64, url: &str, deadline: Instant) -> Result<Page> {
+        self.api.get(installation, url, deadline)
     }
 
-    fn graphql(&self, installation: u64, request: &Value) -> Result<Value> {
-        self.api.graphql(installation, request)
+    fn graphql(&self, installation: u64, request: &Value, deadline: Instant) -> Result<Value> {
+        self.api.graphql(installation, request, deadline)
     }
 
-    fn repository(&self, installation: u64, owner: &str, name: &str) -> Result<RepositoryRead> {
-        self.api.repository(installation, owner, name)
+    fn repository(
+        &self,
+        installation: u64,
+        owner: &str,
+        name: &str,
+        deadline: Instant,
+    ) -> Result<RepositoryRead> {
+        self.api.repository(installation, owner, name, deadline)
     }
 
     fn read_tokens_again(&self) -> Result<()> {

@@ -139,15 +139,50 @@ impl MatrixClient {
     ///
     /// Returns an error when the request gets no answer or its body is not JSON.
     pub fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Reply> {
-        let url = format!("{}{path}", self.base);
-        let (status, headers, body) = client::get_json(&url, self.token.expose(), query)?;
-        let retry_after = retry_after(&body, &headers);
-        Ok(Reply {
-            status: status.as_u16(),
-            body,
-            retry_after,
-        })
+        self.get_until(
+            path,
+            query,
+            std::time::Instant::now() + client::READ_DEADLINE,
+        )
     }
+
+    pub(crate) fn get_until(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        deadline: std::time::Instant,
+    ) -> Result<Reply> {
+        let url = format!("{}{path}", self.base);
+        let (status, headers, body) = if can_repeat_read(path) {
+            client::finish_read_json(client::get_read_json_answer(
+                &url,
+                self.token.expose(),
+                query,
+                &[],
+                deadline,
+            )?)?
+        } else {
+            client::get_json(&url, self.token.expose(), query)?
+        };
+        let reply = Reply {
+            status: status.as_u16(),
+            retry_after: retry_after(&body, &headers),
+            body,
+        };
+        if client::is_gateway(status) {
+            return Err(client::gateway_error(
+                &headers,
+                reply.refusal(&format!("GET {path}")),
+            ));
+        }
+        Ok(reply)
+    }
+}
+
+/// Sync uses its existing timeout and no transient retry; incremental sync can acknowledge
+/// to-device messages.
+pub(crate) fn can_repeat_read(path: &str) -> bool {
+    path != "/_matrix/client/v3/sync"
 }
 
 /// The base URL of the homeserver at `url`, without a trailing `/`.
