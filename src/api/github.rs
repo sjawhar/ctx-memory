@@ -578,9 +578,26 @@ pub struct Listing {
     /// How many entries the listing gives with no id: they are not read, since no exclusion by
     /// id could be checked against them.
     pub without_id: usize,
-    /// Every page named the same total and all its entries could be read. Callers that use
-    /// absence as evidence also check that the repository IDs are unique across pages.
-    pub complete: bool,
+    /// Every page named the same total and all its entries could be read.
+    pub(crate) complete: bool,
+}
+
+impl Listing {
+    /// Yields a proof of absence only for complete listings with no repeated IDs. Consumes
+    /// the second listing so sorting does not change the source's usual reading order.
+    pub(crate) fn absence_check(mut self) -> Option<impl Fn(u64) -> bool> {
+        if !self.complete {
+            return None;
+        }
+        self.repos.sort_unstable_by_key(|repo| repo.id);
+        self.repos
+            .is_sorted_by(|first, second| first.id < second.id)
+            .then_some(move |id| {
+                self.repos
+                    .binary_search_by_key(&id, |repo| repo.id)
+                    .is_err()
+            })
+    }
 }
 
 /// What GitHub answered to a read of one repository by its owner and name

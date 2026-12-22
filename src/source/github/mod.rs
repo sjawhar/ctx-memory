@@ -607,15 +607,18 @@ fn read_repositories<C: GithubApi + ?Sized>(
         let collected = match fresh
             .and_then(|()| collect_repo(repo, request, hold.exclusion, kept, facts, &mut reader))
         {
-            Err(error)
-                if error.is::<RepositoryFeedMissing>() && !pass.public_ids.contains(&repo.id) =>
-            {
-                state.unsettle(&stream);
-                missing
-                    .entry(*installation)
-                    .or_default()
-                    .push((repo.id, stream, error));
-                continue;
+            Err(error) if !pass.public_ids.contains(&repo.id) => {
+                match error.downcast::<RepositoryFeedMissing>() {
+                    Ok(error) => {
+                        state.unsettle(&stream);
+                        missing
+                            .entry(*installation)
+                            .or_default()
+                            .push((repo.id, stream, error));
+                        continue;
+                    }
+                    Err(error) => Err(error),
+                }
             }
             result => result,
         };
@@ -638,7 +641,7 @@ fn read_repositories<C: GithubApi + ?Sized>(
     Ok(first_stopped)
 }
 
-type MissingFeeds = BTreeMap<u64, Vec<(u64, String, anyhow::Error)>>;
+type MissingFeeds = BTreeMap<u64, Vec<(u64, String, RepositoryFeedMissing)>>;
 
 /// Recheck an installation once, after its other reads. A 404 alone does not prove absence.
 fn finish_missing_feeds<C: GithubApi + ?Sized>(
@@ -650,25 +653,13 @@ fn finish_missing_feeds<C: GithubApi + ?Sized>(
     out: &mut Out<'_>,
 ) -> Result<()> {
     for (installation, failures) in missing {
-        let listing = Reader::new(api, installation, governor)
+        let absent = Reader::new(api, installation, governor)
             .repositories()
             .ok()
             .flatten()
-            .filter(|listing| listing.complete)
-            .and_then(|mut listing| {
-                listing.repos.sort_unstable_by_key(|repo| repo.id);
-                listing
-                    .repos
-                    .is_sorted_by(|first, second| first.id < second.id)
-                    .then_some(listing)
-            });
+            .and_then(Listing::absence_check);
         for (id, stream, error) in failures {
-            if listing.as_ref().is_some_and(|listing| {
-                listing
-                    .repos
-                    .binary_search_by_key(&id, |repo| repo.id)
-                    .is_err()
-            }) {
+            if absent.as_ref().is_some_and(|absent| absent(id)) {
                 state.forget(&stream);
                 if let Some(facts) = facts.run() {
                     facts.watch.forget_stream(&stream);
@@ -678,7 +669,12 @@ fn finish_missing_feeds<C: GithubApi + ?Sized>(
                 });
                 (out.sink)(Message::StreamRetired { stream })?;
             } else {
-                emit_repository(&stream, Err(error), matches!(facts, Facts::Held), out)?;
+                emit_repository(
+                    &stream,
+                    Err(error.into()),
+                    matches!(facts, Facts::Held),
+                    out,
+                )?;
             }
         }
     }

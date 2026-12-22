@@ -12,6 +12,7 @@ const FIRST: &str = "2026-10-27T00:00:00Z";
 const NEXT: &str = "2026-10-27T00:15:00Z";
 const LIST: &str = "/installation/repositories";
 const GONE: &str = "/sources/github/github:example-org~1gone";
+const ALSO_GONE: &str = "/sources/github/github:example-org~1gone-too";
 const HEALTHY: &str = "/sources/github/github:example-org~1healthy";
 const PUBLIC: &str = "/sources/github/github:example-org~1public";
 
@@ -29,11 +30,18 @@ fn read(root: &Path, name: &str) -> Result<Value> {
     )?)?)
 }
 
+#[derive(Clone, Copy)]
+enum Public {
+    None,
+    OutsideInstallation,
+    Installed,
+}
+
 fn race(
     label: &str,
     relist: (u16, &str),
     status: Option<&[(&str, &str)]>,
-    with_public: bool,
+    public: Public,
 ) -> Result<(FakeHttp, Scratch, Value, Output)> {
     let api = FakeHttp::start()?;
     api.json(
@@ -41,17 +49,22 @@ fn race(
         201,
         r#"{"token":"ghs_example","expires_at":"2099-01-01T00:00:00Z"}"#,
     )?;
-    let both = listed(&[
+    let mut repositories = vec![
         git_repo(1, "example-org/gone"),
         git_repo(2, "example-org/healthy"),
-    ]);
+        git_repo(4, "example-org/gone-too"),
+    ];
+    if matches!(public, Public::Installed) {
+        repositories.push(git_repo(3, "example-org/public"));
+    }
+    let both = listed(&repositories);
     api.json(LIST, 200, &both)?;
     api.json(
         "/graphql",
         200,
         r#"{"errors":[{"message":"read through REST"}]}"#,
     )?;
-    for name in ["gone", "healthy", "public"] {
+    for name in ["gone", "gone-too", "healthy", "public"] {
         api.json(&format!("/repos/example-org/{name}/issues"), 200, "[]")?;
     }
     api.json(
@@ -59,10 +72,10 @@ fn race(
         200,
         &git_repo(3, "example-org/public").to_string(),
     )?;
-    let settings = if with_public {
-        "person_login = \"example-person\"\npublic_repositories = [\"example-org/public\"]\n"
-    } else {
+    let settings = if matches!(public, Public::None) {
         "person_login = \"example-person\"\n"
+    } else {
+        "person_login = \"example-person\"\npublic_repositories = [\"example-org/public\"]\n"
     };
     let root = scratch(label)?;
     let first = ctx_fetch_until(api.address(), &root, settings, FIRST, &[])?;
@@ -76,14 +89,12 @@ fn race(
     assert!(read(&root, "lag.json")?.pointer(GONE).is_some());
     api.json(LIST, 200, &both)?;
     api.then_json_with_headers(LIST, relist.0, status.unwrap_or_default(), relist.1)?;
-    api.json(
-        "/repos/example-org/gone/issues",
-        404,
-        r#"{"message":"Not Found"}"#,
-    )?;
-    if with_public {
+    for name in ["gone", "gone-too"]
+        .into_iter()
+        .chain((!matches!(public, Public::None)).then_some("public"))
+    {
         api.json(
-            "/repos/example-org/public/issues",
+            &format!("/repos/example-org/{name}/issues"),
             404,
             r#"{"message":"Not Found"}"#,
         )?;
@@ -95,10 +106,29 @@ fn race(
 #[test]
 fn retirement_does_not_fail_the_fetch_or_advance_the_gone_cursor() -> Result<()> {
     let remaining = listed(&[git_repo(2, "example-org/healthy")]);
-    let (api, root, before, output) = race("retirement", (200, &remaining), None, false)?;
+    let (api, root, before, output) = race("retirement", (200, &remaining), None, Public::None)?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert_eq!(api.hits(LIST)?, 3);
+    let paths = api
+        .requests()?
+        .into_iter()
+        .map(|request| request.path)
+        .filter(|path| path == LIST || path.ends_with("/issues"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [
+            LIST,
+            "/repos/example-org/gone/issues",
+            "/repos/example-org/healthy/issues",
+            "/repos/example-org/gone-too/issues",
+            LIST,
+            "/repos/example-org/gone/issues",
+            "/repos/example-org/healthy/issues",
+            "/repos/example-org/gone-too/issues",
+            LIST,
+        ]
+    );
     assert!(
         stderr
             .lines()
@@ -107,12 +137,14 @@ fn retirement_does_not_fail_the_fetch_or_advance_the_gone_cursor() -> Result<()>
     );
     let after = read(&root, "cursors.json")?;
     assert_eq!(after.pointer(GONE), before.pointer(GONE));
+    assert_eq!(after.pointer(ALSO_GONE), before.pointer(ALSO_GONE));
     assert_eq!(
         after.pointer(&format!("{HEALTHY}/cursor")),
         Some(&json!(NEXT))
     );
     let lag = read(&root, "lag.json")?;
     assert!(lag.pointer(GONE).is_none(), "{lag}");
+    assert!(lag.pointer(ALSO_GONE).is_none(), "{lag}");
     assert_eq!(lag.pointer(HEALTHY), Some(&json!(NEXT)));
     assert!(!manifest_text(&root, &output)?.contains("example-org/gone"));
     Ok(())
@@ -124,8 +156,12 @@ fn retirement_requires_absence_by_repository_id_not_name() -> Result<()> {
         git_repo(1, "example-org/renamed"),
         git_repo(2, "example-org/healthy"),
     ]);
-    let (api, root, before, output) =
-        race("retirement-still-listed", (200, &renamed), None, false)?;
+    let (api, root, before, output) = race(
+        "retirement-still-listed",
+        (200, &renamed),
+        None,
+        Public::None,
+    )?;
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         api.hits(LIST)?,
@@ -163,8 +199,14 @@ fn retirement_requires_a_complete_relist() -> Result<()> {
             r#"{"total_count":1,"repositories":[{"full_name":"example-org/gone"}]}"#,
             &[][..],
         ),
+        (
+            "duplicate-id",
+            200,
+            r#"{"total_count":2,"repositories":[{"id":2,"full_name":"example-org/healthy"},{"id":2,"full_name":"example-org/healthy"}]}"#,
+            &[][..],
+        ),
     ] {
-        let (api, root, before, output) = race(label, (status, body), Some(headers), false)?;
+        let (api, root, before, output) = race(label, (status, body), Some(headers), Public::None)?;
         assert_eq!(output.status.code(), Some(1), "{label}");
         assert_eq!(
             api.hits(LIST)?,
@@ -188,25 +230,37 @@ fn retirement_requires_a_complete_relist() -> Result<()> {
 #[test]
 fn retirement_does_not_hide_a_public_repository_failure() -> Result<()> {
     let remaining = listed(&[git_repo(2, "example-org/healthy")]);
-    let (api, root, before, output) = race("retirement-and-public", (200, &remaining), None, true)?;
-    assert_eq!(output.status.code(), Some(1));
-    let manifest = manifest_text(&root, &output)?;
-    assert!(!manifest.contains("example-org/gone"), "{manifest}");
-    assert!(manifest.contains("github:example-org/public"), "{manifest}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr
-            .lines()
-            .any(|line| line.contains("github:example-org/public")
-                && line.contains("GitHub answered 404")),
-        "{stderr}"
-    );
-    assert_eq!(api.hits(LIST)?, 3);
-    let after = read(&root, "cursors.json")?;
-    assert_eq!(after.pointer(PUBLIC), before.pointer(PUBLIC));
-    assert_eq!(
-        after.pointer(&format!("{HEALTHY}/cursor")),
-        Some(&json!(NEXT))
-    );
+    for (label, public) in [
+        ("external-public", Public::OutsideInstallation),
+        ("installed-public", Public::Installed),
+    ] {
+        let (api, root, before, output) = race(label, (200, &remaining), None, public)?;
+        assert_eq!(output.status.code(), Some(1), "{label}");
+        let manifest = manifest_text(&root, &output)?;
+        assert!(
+            !manifest.contains("example-org/gone"),
+            "{label}: {manifest}"
+        );
+        assert!(
+            manifest.contains("github:example-org/public"),
+            "{label}: {manifest}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains("github:example-org/public")
+                    && line.contains("GitHub answered 404")),
+            "{label}: {stderr}"
+        );
+        assert_eq!(api.hits(LIST)?, 3, "{label}");
+        let after = read(&root, "cursors.json")?;
+        assert_eq!(after.pointer(PUBLIC), before.pointer(PUBLIC), "{label}");
+        assert_eq!(
+            after.pointer(&format!("{HEALTHY}/cursor")),
+            Some(&json!(NEXT)),
+            "{label}"
+        );
+    }
     Ok(())
 }

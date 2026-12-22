@@ -125,12 +125,12 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         .is_some_and(|facts| facts.watch.items(&stream).next().is_some());
     let watch_reserve = u32::from(watching && reader.repository_limited());
     let reserve = |items: &[Value]| feed_reserve(items, position).max(watch_reserve);
-    let (listed, feed_stop) =
-        if exclusion.covers(&format!("{scheme}:{}/{}#", repo.owner, repo.name)) {
-            (Vec::new(), None)
-        } else {
-            reader.issues(issues_url(&base, repo, &rfc3339(position.resume)), &reserve)?
-        };
+    let (listed, feed_stop) = if exclusion.covers(&format!("{scheme}:{repository}#")) {
+        (Vec::new(), None)
+    } else {
+        let feed = issues_url(&base, repo, &rfc3339(position.resume));
+        reader.forward(feed, &reserve, MissingPolicy::RepositoryFeed)?
+    };
     let (issues, relisted) = finishable(listed, position, feed_stop.is_some());
     for item in &issues {
         push_built(&mut collected, issue_built(item, repo, scheme, window_end));
@@ -1228,21 +1228,9 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         paging: Paging,
     ) -> Result<(Vec<Value>, Option<Stop>)> {
         match paging {
-            Paging::Forward => self.forward(first, reserve),
+            Paging::Forward => self.forward(first, reserve, MissingPolicy::Error),
             Paging::Backward => self.backward(first),
         }
-    }
-
-    fn issues(
-        &mut self,
-        first: String,
-        reserve: &dyn Fn(&[Value]) -> u32,
-    ) -> Result<(Vec<Value>, Option<Stop>)> {
-        self.forward(first, reserve)
-            .map_err(|error| match error.downcast::<MissingPage>() {
-                Ok(missing) => RepositoryFeedMissing(missing).into(),
-                Err(error) => error,
-            })
     }
 
     /// Follows `Link: rel="next"` from `first`. Before each page it stops when the budget left
@@ -1251,11 +1239,12 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         &mut self,
         first: String,
         reserve: &dyn Fn(&[Value]) -> u32,
+        missing: MissingPolicy,
     ) -> Result<(Vec<Value>, Option<Stop>)> {
         let mut items = Vec::new();
         let mut url = Some(first);
         while let Some(current) = url {
-            let page = match self.page(&current, reserve(&items), false)? {
+            let page = match self.page_with_policy(&current, reserve(&items), missing)? {
                 Ok(page) => page,
                 Err(stop) => return Ok((items, Some(stop))),
             };
@@ -1375,6 +1364,20 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         needed: u32,
         missing_ok: bool,
     ) -> Result<Result<Page, Stop>> {
+        let missing = if missing_ok {
+            MissingPolicy::Allow
+        } else {
+            MissingPolicy::Error
+        };
+        self.page_with_policy(url, needed, missing)
+    }
+
+    fn page_with_policy(
+        &mut self,
+        url: &str,
+        needed: u32,
+        missing: MissingPolicy,
+    ) -> Result<Result<Page, Stop>> {
         if let Some(stop) = self.rest_blocked() {
             return Ok(Err(stop));
         }
@@ -1464,11 +1467,28 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             }
             retried = true;
         };
+        missing.classify(page, url)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingPolicy {
+    Allow,
+    Error,
+    RepositoryFeed,
+}
+
+impl MissingPolicy {
+    fn classify(self, page: Page, url: &str) -> Result<Result<Page, Stop>> {
         match page.kind {
-            // GitHub refused the pace, so the rest of this listing waits for the next fetch.
             PageKind::Throttled(_) => Ok(Err(Stop::Throttled)),
-            PageKind::Missing if !missing_ok => Err(MissingPage(url.to_owned()).into()),
-            PageKind::DiffUnavailable if !missing_ok => {
+            PageKind::Missing if self == Self::RepositoryFeed => {
+                Err(RepositoryFeedMissing(url.to_owned()).into())
+            }
+            PageKind::Missing if self == Self::Error => {
+                bail!("GitHub answered 404 Not Found, to GET {url}")
+            }
+            PageKind::DiffUnavailable if self != Self::Allow => {
                 bail!("GitHub answered 422, it cannot generate the comparison's diff, to GET {url}")
             }
             PageKind::Items | PageKind::Missing | PageKind::DiffUnavailable => Ok(Ok(page)),
@@ -1476,24 +1496,13 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     }
 }
 
-#[derive(Debug)]
-struct MissingPage(String);
-
-impl fmt::Display for MissingPage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "GitHub answered 404 Not Found, to GET {}", self.0)
-    }
-}
-
-impl std::error::Error for MissingPage {}
-
 /// A 404 from the repository's issue and pull request feed, not from a follow-up.
 #[derive(Debug)]
-pub(super) struct RepositoryFeedMissing(MissingPage);
+pub(super) struct RepositoryFeedMissing(String);
 
 impl fmt::Display for RepositoryFeedMissing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        write!(f, "GitHub answered 404 Not Found, to GET {}", self.0)
     }
 }
 

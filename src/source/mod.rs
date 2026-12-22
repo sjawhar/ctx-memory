@@ -948,12 +948,12 @@ impl<'a> Session<'a> {
                     StreamResult {
                         status: StreamStatus::Error,
                         cursor: None,
-                        error: Some("record emitted after stream_end".to_owned()),
+                        error: Some("record emitted after a terminal message".to_owned()),
                         stopped: false,
                     },
                 );
                 bail!(
-                    "record stream {} was emitted after stream_end",
+                    "record stream {} was emitted after a terminal message",
                     record.stream
                 );
             }
@@ -975,13 +975,13 @@ impl<'a> Session<'a> {
         result: Option<StreamResult>,
     ) -> Result<Accepted> {
         if !matches!(self.request, Request::Fetch(_)) {
-            bail!("resolve sources must not emit stream_end");
+            bail!("resolve sources must not emit a fetch terminal message");
         }
         if !self.planned.contains(&stream) {
-            bail!("stream_end for unplanned stream {stream}");
+            bail!("terminal message for unplanned stream {stream}");
         }
         if self.seen_end.contains(&stream) {
-            let error = format!("stream {stream} emitted stream_end more than once");
+            let error = format!("stream {stream} emitted more than one terminal message");
             self.streams.insert(
                 stream,
                 StreamResult {
