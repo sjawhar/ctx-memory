@@ -184,6 +184,10 @@ pub(super) fn run_fetch(
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     let token = auth.access_token()?;
+    #[cfg(test)]
+    let test_api = std::env::var("CTX_TEST_SLACK_API").ok();
+    #[cfg(test)]
+    let api = api.or(test_api.as_deref());
     let client = match api {
         Some(api) => SlackClient::with_api(&token, api),
         None => SlackClient::new(&token),
@@ -865,9 +869,7 @@ fn fetch_channel<C: SlackApi + ?Sized>(
     let mut contexts = Vec::new();
     let mut behind = 0_usize;
     for parent in reply_parents {
-        let found = api
-            .thread_messages(channel, &parent)
-            .with_context(|| format!("reading Slack replies for {channel}/{parent}"))?;
+        let found = fetch_thread_replies(api, channel, &parent)?;
         let mut parent_message = None;
         let mut emitted_reply = false;
         let mut newest = None;
@@ -928,6 +930,26 @@ fn fetch_channel<C: SlackApi + ?Sized>(
         behind,
         archive_event: ArchiveEvent::read(archive_change, end, read_from),
     })
+}
+
+fn fetch_thread_replies<C: SlackApi + ?Sized>(
+    api: &C,
+    channel: &str,
+    parent: &str,
+) -> Result<Vec<Value>> {
+    match api.thread_messages(channel, parent) {
+        Err(error)
+            if slack_failure(&error).is_some_and(|failure| {
+                failure.method == "conversations.replies" && failure.code == "thread_not_found"
+            }) =>
+        {
+            log(&format!(
+                "ctx fetch: slack-thread-gone channel={channel} ts={parent}"
+            ));
+            Ok(Vec::new())
+        }
+        result => result.with_context(|| format!("reading Slack replies for {channel}/{parent}")),
+    }
 }
 
 fn is_thread_parent(message: &Value) -> bool {

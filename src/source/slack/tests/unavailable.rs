@@ -399,3 +399,179 @@ fn source_run_skips_missing_discovered_conversations_and_releases_backfill() -> 
     }
     Ok(())
 }
+
+#[test]
+fn fetch_continues_after_slack_thread_not_found() -> Result<()> {
+    let stderr = fetch_with_reply_failure("thread_not_found", true)?;
+    if let Some(stderr) = stderr {
+        let parent = slack_ts(at("2026-10-25T17:00:00Z")?);
+        let events: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.contains("slack-thread-gone"))
+            .collect();
+        assert_eq!(
+            events,
+            [format!(
+                "ctx fetch: slack-thread-gone channel={HEALTHY} ts={parent}"
+            )],
+            "{stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fetch_keeps_other_slack_reply_errors() -> Result<()> {
+    for error in ["channel_not_found", "not_in_channel", "invalid_auth"] {
+        if let Some(stderr) = fetch_with_reply_failure(error, false)? {
+            assert!(stderr.contains(error), "{stderr}");
+            assert!(!stderr.contains("slack-thread-gone"), "{stderr}");
+        }
+    }
+    Ok(())
+}
+
+fn fetch_with_reply_failure(error: &str, should_advance: bool) -> Result<Option<String>> {
+    if !crate::test_environment::isolated()? {
+        let thread = std::thread::current();
+        let name = thread.name().context("test thread has no name")?;
+        return crate::test_environment::run_child_with_stderr(
+            name,
+            &[("CTX_TEST_SLACK_REPLY_ERROR", error)],
+            &["CTX_SERVER", "CTX_LEASE_BUCKET", "CTX_EXCLUDE"],
+        )
+        .map(Some);
+    }
+    if std::env::var("CTX_TEST_SLACK_REPLY_ERROR")?.as_str() != error {
+        return Ok(None);
+    }
+
+    let _saved = SlackEnvironment::isolated();
+    let root = scratch("slack-reply-failure-cli")?;
+    std::fs::write(
+        root.join("ctx.toml"),
+        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"slack\"\nkind = \"slack\"\nworkspace = \"example\"\n",
+    )?;
+    std::env::set_var("CTX_STATE_DIR", root.join("state"));
+    std::env::set_var("CTX_DATA_DIR", root.join("data"));
+    let first = "2026-10-25T18:00:00Z";
+    let second = "2026-10-25T19:00:00Z";
+    let parent = slack_ts(at("2026-10-25T17:00:00Z")?);
+    let reply = slack_ts(at("2026-10-25T17:30:00Z")?);
+    let next_parent = slack_ts(at("2026-10-25T18:10:00Z")?);
+    let next_reply = slack_ts(at("2026-10-25T18:20:00Z")?);
+    let api = reply_failure_api(error, &parent, &reply, &next_parent, &next_reply)?;
+    std::env::set_var("CTX_TEST_SLACK_API", api.url(""));
+
+    let path = root.to_str().context("test tree path")?;
+    let fetch = |end| run_cli(path, &["fetch", "--window-end", end]);
+    let stream = format!("/data/sources/slack/streams/{HEALTHY}");
+    let (code, initial) = fetch(first)?;
+    assert_eq!(code, 0, "{initial}");
+    assert_eq!(
+        initial.pointer(&format!("{stream}/records")),
+        Some(&json!(2))
+    );
+    let (code, after) = fetch(second)?;
+    let requested_parents = api
+        .requests()?
+        .into_iter()
+        .filter(|call| call.path == "/conversations.replies")
+        .map(|call| reqwest::Url::parse(&format!("http://example.org{}", call.target)))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let asked: Vec<_> = requested_parents
+        .iter()
+        .filter_map(|url| url.query_pairs().find(|(key, _)| key == "ts"))
+        .map(|(_, value)| value)
+        .collect();
+    assert!(
+        asked.iter().take(2).eq([parent.as_str(), parent.as_str()]),
+        "{asked:?}"
+    );
+    assert_eq!(code, u8::from(!should_advance), "{after}");
+    let stream = after
+        .pointer(&stream)
+        .context("Slack stream in fetch report")?;
+    assert_eq!(stream["cursor_used"], first);
+    if should_advance {
+        assert_eq!(stream["status"], "ok");
+        assert_eq!(stream["cursor_next"], second);
+        assert_eq!(stream["records"], 2);
+        assert_eq!(
+            after.pointer("/data/cursors/advanced"),
+            Some(&json!([{"source": "slack", "stream": HEALTHY, "cursor": second}]))
+        );
+        let store = crate::store::Store::load(
+            &crate::config::DataDir::new(root.join("data")),
+            &crate::config::StateDir::new(root.join("state")),
+            &crate::store::Keep::everything(),
+        )?;
+        for (timestamp, text) in [(&parent, "original parent"), (&reply, "original reply")] {
+            let pointer = format!("slack:{HEALTHY}/{timestamp}");
+            let (_, stored) = store
+                .get_sourced(&pointer)?
+                .with_context(|| format!("{pointer} is missing"))?;
+            assert_eq!(stored.text, text);
+        }
+        assert_eq!(
+            asked,
+            [parent.as_str(), parent.as_str(), next_parent.as_str()]
+        );
+    } else {
+        assert_eq!(stream["status"], "error");
+        assert!(stream["cursor_next"].is_null());
+        assert_eq!(asked.len(), 2);
+    }
+    Ok(None)
+}
+
+fn reply_failure_api(
+    error: &str,
+    parent: &str,
+    reply: &str,
+    next_parent: &str,
+    next_reply: &str,
+) -> Result<http::FakeHttp> {
+    let original = json!({"ts": parent, "latest_reply": reply, "text": "original parent"});
+    let other = json!({"ts": next_parent, "latest_reply": next_reply, "text": "another parent"});
+    let api = http::FakeHttp::start()?;
+    api.json(
+        "/conversations.list",
+        200,
+        &json!({"ok": true, "channels": [{"id": HEALTHY, "is_member": true}]}).to_string(),
+    )?;
+    api.json(
+        "/conversations.info",
+        200,
+        &json!({"ok": true, "channel": {"id": HEALTHY, "name": "general"}}).to_string(),
+    )?;
+    for message in [&original, &other] {
+        api.then_json(
+            "/conversations.history",
+            200,
+            &json!({"ok": true, "messages": [message]}).to_string(),
+        )?;
+    }
+    for body in [
+        json!({"ok": true, "messages": [original, {"ts": reply, "thread_ts": parent, "text": "original reply"}]}),
+        json!({"ok": false, "error": error}),
+        json!({"ok": true, "messages": [other, {"ts": next_reply, "thread_ts": next_parent, "text": "another reply"}]}),
+    ] {
+        api.then_json("/conversations.replies", 200, &body.to_string())?;
+    }
+    Ok(api)
+}
+
+fn run_cli(root: &str, arguments: &[&str]) -> Result<(u8, Value)> {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = crate::cli::run_reported(
+        ["ctx", "--json", "--memory", root]
+            .into_iter()
+            .chain(arguments.iter().copied()),
+        &mut crate::output::Sink::new(&mut out, &mut err),
+        crate::cli::run,
+    );
+    assert_ne!(code, 2, "{}", String::from_utf8_lossy(&err));
+    Ok((code, serde_json::from_slice(&out)?))
+}
