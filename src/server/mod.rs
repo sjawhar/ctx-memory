@@ -527,7 +527,8 @@ impl Shared {
     /// The lease is held for the life of the copy and renewed in the background, so a write
     /// costs one check rather than a round of taking and giving back. A check that fails
     /// gives this copy's handle up without freeing the lease object: the next write tries to
-    /// take the lease again, and takes it once the takeover window has passed.
+    /// take the lease again, at once while the object is still in this copy's name, and once
+    /// the takeover window has passed when it is another copy's.
     ///
     /// # Errors
     ///

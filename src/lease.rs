@@ -29,8 +29,10 @@
 //! The holder renews every 30 seconds and another copy may take over only after 120 seconds
 //! without a renewal. A holder stops writing 30 seconds before that, so the copy that cannot
 //! renew has stopped before any other copy is allowed to start. `check()` runs before every
-//! write batch and also asks Cloud Storage whether the generation this copy holds is still the
-//! object's, so a holder that lost the lease to a takeover stops at its next batch.
+//! write batch and also asks Cloud Storage whether the object is still at the generation this
+//! copy holds, or at a newer one in this copy's exact holder name, which is this copy's own
+//! write whose answer it never recorded; a holder that lost the lease to a takeover stops at
+//! its next batch.
 //!
 //! A tree with no `CTX_LEASE_BUCKET` takes no lease, for a role or a local command: a dev box
 //! shares its data directory with nobody, and its fetch is single by its own `flock`. A server
@@ -121,7 +123,8 @@ struct State {
     /// When this copy last renewed, by its own clock.
     renewed_at: DateTime<Utc>,
     /// Why this copy no longer holds the lease, once another copy took it over: a renewal's
-    /// write was refused.
+    /// write was refused, and the object named another holder, or this copy's one write again
+    /// over its own unrecorded write was refused too.
     lost: Option<String>,
     /// Whether this copy has already given the lease up.
     released: bool,
@@ -145,7 +148,8 @@ struct Metadata {
 enum Wrote {
     /// The write landed, and the object is now at this generation.
     Generation(i64),
-    /// The precondition did not hold: another copy owns the object.
+    /// The precondition did not hold: another copy owns the object, or a write of this copy's
+    /// whose answer it never recorded moved the object on.
     Refused(String),
 }
 
@@ -209,9 +213,11 @@ impl std::fmt::Display for ChangedWhileTaken {
 
 impl std::error::Error for ChangedWhileTaken {}
 
-/// Another copy took this copy's lease over: a renewal's write was refused, so the role is
-/// already another copy's. Typed, so `ctx lease run` kills its program at once instead of
-/// granting the shutdown grace that a lease which only went unrenewed gets.
+/// Another copy took this copy's lease over: a renewal's write was refused, and the object
+/// named another holder or this copy's one write again over its own unrecorded write was
+/// refused too, so the role is already another copy's. Typed, so `ctx lease run` kills its
+/// program at once instead of granting the shutdown grace that a lease which only went
+/// unrenewed gets.
 #[derive(Debug)]
 struct TakenOver(String);
 
@@ -226,10 +232,16 @@ impl std::error::Error for TakenOver {}
 impl Lease {
     /// Takes the lease named `object` in `bucket`, or reports who holds it.
     ///
+    /// An object in this copy's exact holder name that no live lease of this process holds is
+    /// this copy's own write: an acquisition whose answer was lost, or a lease this copy gave
+    /// up without freeing ([`Lease::forsake`]). It is taken at once, with that generation as the
+    /// precondition, rather than waited out as another copy's.
+    ///
     /// # Errors
     ///
-    /// Returns an error when another copy holds a lease it still renews, when Cloud Storage
-    /// cannot be reached, or when another copy wins the same takeover.
+    /// Returns an error when another copy holds a lease it still renews, when this process
+    /// already holds a live lease of `object` in the name `holder`, when Cloud Storage cannot
+    /// be reached, or when another copy wins the same takeover.
     pub fn acquire(bucket: &str, object: &str, holder: &str) -> Result<Self> {
         Self::acquire_with(bucket, object, holder, Clock::system())
     }
@@ -241,6 +253,22 @@ impl Lease {
     /// As [`Lease::acquire`].
     pub fn acquire_with(bucket: &str, object: &str, holder: &str, clock: Clock) -> Result<Self> {
         let held = Arc::new(Held::new(bucket, object, holder, clock)?);
+        // Two live leases in one name would each take the other's writes as their own, so a
+        // second one is refused while the first is neither lost nor given up.
+        let alive = HOLDING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|other| {
+                other.object == held.object
+                    && other.holder == held.holder
+                    && other
+                        .state()
+                        .is_ok_and(|state| state.lost.is_none() && !state.released)
+            });
+        if alive {
+            bail!("this process already holds the {object} lease in the name {holder}");
+        }
         let now = held.clock.now();
         // The generation is read before the content, never after: a content read that is newer
         // than the generation already read makes this copy's precondition fail, which refuses
@@ -257,14 +285,18 @@ impl Lease {
             }
         };
         if let Some(written) = &previous {
-            let age = now - written.renewed_at;
-            if age < Duration::seconds(TAKEOVER) {
-                return Err(HeldElsewhere {
-                    object: object.to_owned(),
-                    holder: written.holder.clone(),
-                    age,
+            if written.holder == held.holder {
+                held.took_own_write("the acquisition", None, expected);
+            } else {
+                let age = now - written.renewed_at;
+                if age < Duration::seconds(TAKEOVER) {
+                    return Err(HeldElsewhere {
+                        object: object.to_owned(),
+                        holder: written.holder.clone(),
+                        age,
+                    }
+                    .into());
                 }
-                .into());
             }
         }
         let generation = match held.write(expected, now)? {
@@ -333,20 +365,27 @@ impl Lease {
         // both the generation before the read and the one after it are this copy's.
         match current {
             Some(current) if current == held_before || current == held_after => Ok(()),
-            // A renewal of this copy's whose write landed but whose answer is late or lost left
-            // the object a generation on, in this copy's name: that write is this copy's to take.
-            Some(current) if self.held.own_write_newer_than(held_after)? == Some(current) => {
-                // Those reads take as long as Cloud Storage takes, so the age and the loss are
-                // judged again after them, as after the read above.
-                self.check_local(reserve)?;
-                let mut state = self.held.state()?;
-                state.generation = state.generation.max(current);
-                Ok(())
-            }
-            Some(current) => bail!(
-                "the {} lease was taken over: it is at generation {current}, not the {held_after} this copy holds",
-                self.held.object
-            ),
+            Some(current) => match self.held.own_write_newer_than(held_after)? {
+                // A renewal of this copy's whose write landed but whose answer is late or lost
+                // left the object a generation on, in this copy's name: that write is this
+                // copy's to take, and so is a later one of its renewals that landed while the
+                // check read. This copy writes only over a generation it holds or took in its
+                // own name, so no other copy wrote between `held_after` and `own`.
+                Some(own) if own >= current => {
+                    self.held.took_own_write("the check", Some(held_after), own);
+                    {
+                        let mut state = self.held.state()?;
+                        state.generation = state.generation.max(own);
+                    }
+                    // Those reads take as long as Cloud Storage takes, so the age and the loss
+                    // are judged again after them, as after the read above.
+                    self.check_local(reserve).map(|_| ())
+                }
+                _ => bail!(
+                    "the {} lease was taken over: it is at generation {current}, not the {held_after} this copy holds",
+                    self.held.object
+                ),
+            },
             None => bail!(
                 "the {} lease object is gone, so this copy no longer holds it",
                 self.held.object
@@ -385,8 +424,10 @@ impl Lease {
         Ok(self.held.renewal_age(&state).1)
     }
 
-    /// Whether another copy has taken this lease over: a renewal's write was refused. A lease
-    /// whose state was poisoned reads as taken over, since this copy can no longer tell.
+    /// Whether another copy has taken this lease over: a renewal's write was refused, and the
+    /// object named another holder or the one write again over this copy's own unrecorded
+    /// write was refused too. A lease whose state was poisoned reads as taken over, since this
+    /// copy can no longer tell.
     #[must_use]
     pub fn taken_over(&self) -> bool {
         self.held.state().map_or(true, |state| state.lost.is_some())
@@ -396,7 +437,9 @@ impl Lease {
     ///
     /// When the check failed by age, the object is still this copy's, and freeing it would let
     /// the next copy start at once while a push of this one may still be in flight. Left
-    /// alone, it lets another copy in after the takeover window, as a killed copy's does.
+    /// alone, it lets another copy in after the takeover window, as a killed copy's does, and
+    /// this process's next acquisition in the same name takes it back at once
+    /// ([`Lease::acquire_with`]).
     pub fn forsake(self) {
         self.held
             .state
@@ -413,7 +456,8 @@ impl Lease {
     /// # Errors
     ///
     /// Returns an error when Cloud Storage cannot be reached. A lease this copy no longer
-    /// holds is left alone.
+    /// holds is left alone. An object at a newer generation in this copy's exact name is this
+    /// copy's own write whose answer it never recorded, and is removed at that generation.
     pub fn release(mut self) -> Result<()> {
         self.stop();
         self.held.free()
@@ -642,13 +686,16 @@ impl Held {
                 // the object is then a generation on, in this copy's name. The renewal writes
                 // again once, over that generation, so a wrong reading is refused in turn.
                 let detail = match self.own_write_newer_than(generation) {
-                    Ok(Some(own)) => match self.write(own, now)? {
-                        Wrote::Generation(generation) => {
-                            self.recorded(generation, now)?;
-                            return Ok(());
+                    Ok(Some(own)) => {
+                        self.took_own_write("the renewal", Some(generation), own);
+                        match self.write(own, now)? {
+                            Wrote::Generation(generation) => {
+                                self.recorded(generation, now)?;
+                                return Ok(());
+                            }
+                            Wrote::Refused(again) => again,
                         }
-                        Wrote::Refused(again) => again,
-                    },
+                    }
                     Ok(None) => detail,
                     Err(unread) => format!("{detail}; reading the object failed too: {unread:#}"),
                 };
@@ -670,9 +717,25 @@ impl Held {
         Ok(())
     }
 
+    /// Says on standard error, in one line, that `path` took generation `own`: a write in this
+    /// copy's exact name that it had not recorded, after `recorded` (`None` for an acquisition,
+    /// which recorded nothing). Without the line a lost answer would leave no trace.
+    fn took_own_write(&self, path: &str, recorded: Option<i64>, own: i64) {
+        let recorded = recorded.map_or_else(
+            || "none".to_owned(),
+            |generation| format!("generation {generation}"),
+        );
+        eprintln!(
+            "the {} lease: {path} took generation {own}, written in this copy's name ({}) but not recorded; it had recorded {recorded}",
+            self.object, self.holder
+        );
+    }
+
     /// The object's generation when it is newer than `held` and the object carries this copy's
     /// exact holder name: a write of this copy's whose answer it never recorded, since every
-    /// other copy writes in a name of its own ([`holder_name`]). `None` for any other object.
+    /// other process writes in a name of its own ([`holder_name`]) and this process holds at
+    /// most one live lease of an object in one name ([`Lease::acquire_with`]). `None` for any
+    /// other object.
     /// The generation is read before the content, as [`Lease::acquire_with`] reads them: a
     /// content newer than the generation read is another write, and a takeover's names its own
     /// holder.
@@ -773,7 +836,9 @@ impl Held {
         ))
     }
 
-    /// Gives the lease up once, if this copy still holds it.
+    /// Gives the lease up once, if this copy still holds it: at the generation it recorded, or,
+    /// when the object is a newer write in this copy's exact name whose answer it never
+    /// recorded, at that write's generation.
     fn free(&self) -> Result<()> {
         let generation = {
             let mut state = self.state()?;
@@ -783,11 +848,24 @@ impl Held {
             state.released = true;
             state.generation
         };
-        self.delete(generation)
+        if !self.delete(generation)? {
+            return Ok(());
+        }
+        match self.own_write_newer_than(generation)? {
+            Some(own) => {
+                self.took_own_write("the release", Some(generation), own);
+                // Refused again, the object has moved on to another copy's write since the
+                // read, and is left alone.
+                self.delete(own).map(|_| ())
+            }
+            None => Ok(()),
+        }
     }
 
-    /// Removes the lease object, but only while it is this copy's.
-    fn delete(&self, expected: i64) -> Result<()> {
+    /// Removes the lease object, but only while it is at `expected`. Answers whether the
+    /// precondition refused the removal, the object being at another generation; an object
+    /// already gone leaves nothing to remove.
+    fn delete(&self, expected: i64) -> Result<bool> {
         let url = self.object_url();
         let response = self
             .client
@@ -797,16 +875,16 @@ impl Held {
             .send()
             .with_context(|| format!("releasing {url}"))?;
         let status = response.status();
-        if status == reqwest::StatusCode::PRECONDITION_FAILED
-            || status == reqwest::StatusCode::NOT_FOUND
-        {
-            // Another copy already holds it, so there is nothing of this copy's to remove.
-            return Ok(());
+        if status == reqwest::StatusCode::PRECONDITION_FAILED {
+            return Ok(true);
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
         }
         if !status.is_success() {
             bail!("releasing {url} failed: {status} {}", detail(response));
         }
-        Ok(())
+        Ok(false)
     }
 
     fn object_url(&self) -> String {
