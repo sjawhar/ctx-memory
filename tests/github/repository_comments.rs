@@ -7,7 +7,7 @@ use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use super::fixtures::{ctx_fetch_until, scratch, Scratch};
-use super::stand::{CommentFeedEvidence, Stand, StandRepo};
+use super::stand::{CommentFeedEvidence, CommentPageFault, Stand, StandRepo};
 
 const END: &str = "2026-10-27T00:00:00Z";
 const UPDATED: &str = "2026-10-26T12:00:00Z";
@@ -47,7 +47,7 @@ fn publish(
     label: &str,
     repository_mode: bool,
     witness: bool,
-    link: Option<&str>,
+    fault: Option<CommentPageFault>,
 ) -> Result<(Scratch, Output)> {
     let mut reply = comment(3, "human", "A reply on the diff");
     if let Some(fields) = reply.as_object_mut() {
@@ -57,42 +57,62 @@ fn publish(
         comment(1, "human", "Human feedback"),
         comment(2, "automation[bot]", "Edited for @example-person"),
     ];
-    if link.is_some() {
+    if matches!(fault, Some(CommentPageFault::MalformedLink)) {
         // A later row cannot prove the cutoff if the page's metadata is malformed.
         let mut later = comment(5, "human", "Outside the fetch window");
-        later["updated_at"] = json!("2026-10-27T00:01:00Z");
+        later
+            .as_object_mut()
+            .context("fixture comment object")?
+            .insert("updated_at".to_owned(), json!("2026-10-27T00:01:00Z"));
         discussion.push(later);
     }
+    if matches!(fault, Some(CommentPageFault::ShortIntermediate)) {
+        discussion.extend((10..211).map(|id| comment(id, "human", "A tied comment")));
+    }
     let stand = Stand {
-        repos: vec![StandRepo {
-            id: 17,
-            owner: "example-org".to_owned(),
-            name: "tasks".to_owned(),
-            issues: vec![
-                pull(58, UPDATED, "automation[bot]"),
-                pull(59, UPDATED, "automation[bot]"),
-                pull(60, if witness { UPDATED } else { OLD }, "human"),
-            ],
-            comments: [(58, discussion)].into(),
-            review_comments: [
-                (58, vec![reply]),
-                (
-                    60,
-                    vec![comment(
-                        4,
-                        "automation[bot]",
-                        "Edited inline for @example-person",
-                    )],
-                ),
-            ]
-            .into(),
-            ..StandRepo::default()
-        }],
+        repos: vec![
+            StandRepo {
+                id: 17,
+                owner: "example-org".to_owned(),
+                name: "tasks".to_owned(),
+                issues: vec![
+                    pull(58, UPDATED, "automation[bot]"),
+                    pull(59, UPDATED, "automation[bot]"),
+                    pull(60, if witness { UPDATED } else { OLD }, "automation[bot]"),
+                ],
+                comments: [(58, discussion)].into(),
+                review_comments: [
+                    (58, vec![reply]),
+                    (
+                        60,
+                        vec![comment(
+                            4,
+                            "automation[bot]",
+                            "Edited inline for @example-person",
+                        )],
+                    ),
+                ]
+                .into(),
+                ..StandRepo::default()
+            },
+            StandRepo {
+                id: 18,
+                owner: "example-org".to_owned(),
+                name: "other".to_owned(),
+                issues: vec![pull(61, UPDATED, "automation[bot]")],
+                comments: [(61, vec![comment(8, "human", "Unlisted repository reply")])].into(),
+                ..StandRepo::default()
+            },
+        ],
         facts: (58..=60)
             .map(|n| (("example-org/tasks".to_owned(), n), item_facts(n)))
+            .chain(std::iter::once((
+                ("example-org/other".to_owned(), 61),
+                item_facts(61),
+            )))
             .collect(),
         comment_feed_evidence: Some(CommentFeedEvidence::default()),
-        repository_comment_link: link.map(str::to_owned),
+        comment_fault: fault,
         ..Stand::default()
     }
     .serve()?;
@@ -120,6 +140,7 @@ fn publish(
         window.join("comment-feed.json"),
         serde_json::to_vec(evidence)?,
     )?;
+    std::fs::write(window.join("fetch.stderr"), &output.stderr)?;
     Ok((root, output))
 }
 
@@ -133,7 +154,12 @@ fn compare(old: &Path, candidate: &Path, witness: Option<&Path>) -> Result<Outpu
         command.args(["--unlisted-parent-edit", &format!("{END}={REPAIR}")]);
     }
     command
-        .args(["--window", &paths])
+        .args([
+            "--window",
+            &paths,
+            "--repository",
+            "github:example-org/tasks",
+        ])
         .output()
         .context("running comment parity harness")
 }
@@ -169,13 +195,20 @@ fn comment_modes_publish_equal_content_except_for_the_proved_unlisted_parent_edi
     let old_capture = old.join("comment-feed.json");
     let original = std::fs::read(&old_capture)?;
     let mut listed: Value = serde_json::from_slice(&original)?;
-    listed["feed"]["github:example-org/tasks#60"] =
-        witness_capture["feed"]["github:example-org/tasks#60"].clone();
+    let parent = witness_capture
+        .pointer("/feed/github:example-org~1tasks#60")
+        .context("witness parent")?;
+    listed
+        .get_mut("feed")
+        .and_then(Value::as_object_mut)
+        .context("captured old feed")?
+        .insert("github:example-org/tasks#60".to_owned(), parent.clone());
     std::fs::write(&old_capture, serde_json::to_vec(&listed)?)?;
     let listed_control = compare(&old, &candidate, Some(&witness))?;
     assert!(!listed_control.status.success());
     assert!(String::from_utf8_lossy(&listed_control.stderr).contains("captured feed"));
     std::fs::write(&old_capture, original)?;
+    parity_refusal_controls(&old, &candidate, &witness)?;
     let records = std::fs::read_to_string(candidate.join("records.jsonl"))?;
     for expected in [
         "#58/comment/1",
@@ -205,20 +238,96 @@ fn a_malformed_repository_comment_link_holds_the_stream() -> Result<()> {
     if !super::support::test_environment::isolate()? {
         return Ok(());
     }
-    let (_, result) = publish(
+    let (root, result) = publish(
         "comment-bad-link",
         true,
         false,
-        Some(r#"<not-an-offset>; rel="next""#),
+        Some(CommentPageFault::MalformedLink),
     )?;
     let stderr = String::from_utf8(result.stderr)?;
-    assert!(
-        stderr.contains("repository-comment-coverage-incomplete"),
-        "{stderr}"
-    );
+    let window = root.join("data/windows/20261027T000000Z-0000");
+    let manifest: Value = serde_json::from_slice(&std::fs::read(window.join("manifest.json"))?)?;
+    assert_cursor_held(&manifest)?;
     assert!(
         stderr.contains(r#""stopped":"comment-coverage""#),
         "{stderr}"
     );
+    Ok(())
+}
+
+#[test]
+fn a_short_intermediate_page_cannot_prove_the_comment_cutoff() -> Result<()> {
+    if !super::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let (root, result) = publish(
+        "comment-short-offset",
+        true,
+        false,
+        Some(CommentPageFault::ShortIntermediate),
+    )?;
+    let stderr = String::from_utf8(result.stderr)?;
+    let manifest: Value = serde_json::from_slice(&std::fs::read(
+        root.join("data/windows/20261027T000000Z-0000/manifest.json"),
+    )?)?;
+    assert_cursor_held(&manifest)?;
+    assert!(
+        stderr.contains("\"event\":\"repository-comment-fallback\""),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+fn assert_cursor_held(manifest: &Value) -> Result<()> {
+    let stream = manifest
+        .pointer("/sources/github/streams/github:example-org~1tasks")
+        .context("task stream")?;
+    let cursor = stream
+        .get("cursor_next")
+        .and_then(Value::as_str)
+        .context("task cursor")?;
+    assert_ne!(cursor, END);
+    Ok(())
+}
+
+fn parity_refusal_controls(old: &Path, candidate: &Path, witness: &Path) -> Result<()> {
+    let path = candidate.join("records.jsonl");
+    let original = std::fs::read_to_string(&path)?;
+    let target = "#58/comment/1";
+    let (selected, rest): (Vec<_>, Vec<_>) =
+        original.lines().partition(|line| line.contains(target));
+    assert_eq!(selected.len(), 1);
+    std::fs::write(&path, rest.join("\n"))?;
+    let missing = compare(old, candidate, Some(witness))?;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("1 item-only pointers"));
+    std::fs::write(
+        &path,
+        original.replace("Human feedback", "Different feedback"),
+    )?;
+    let changed = compare(old, candidate, Some(witness))?;
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("1 with different content"));
+    std::fs::write(&path, original)?;
+
+    let path = candidate.join("fetch.stderr");
+    let original = std::fs::read_to_string(&path)?;
+    let mut changed = String::new();
+    for line in original.lines() {
+        if line.contains("\"event\":\"request-counts\"")
+            && line.contains("github:example-org/other")
+        {
+            changed.push_str(&line.replace("\"issue-feed\":1", "\"issue-feed\":2"));
+        } else {
+            changed.push_str(line);
+        }
+        changed.push('\n');
+    }
+    std::fs::write(&path, &changed)?;
+    let mismatch = compare(old, candidate, Some(witness))?;
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr)
+        .contains("unlisted repository made different requests"));
+    std::fs::write(&path, original)?;
     Ok(())
 }

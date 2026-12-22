@@ -95,6 +95,7 @@ impl FactsBudget {
 pub(super) struct Followed {
     pub(super) records: Vec<Record>,
     pub(super) facts: BTreeMap<u64, ItemFacts>,
+    pub(super) confirmed_parents: BTreeSet<u64>,
     pub(super) warnings: Vec<Warning>,
     pub(super) unread: Vec<Unread>,
     pub(super) requests: Vec<RequestLine>,
@@ -103,10 +104,30 @@ pub(super) struct Followed {
     pub(super) held: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct ItemReads<'a> {
     pub(super) active: &'a [u64],
     pub(super) parents: &'a [u64],
+}
+
+impl ItemReads<'_> {
+    fn plan(self, stream: &str, watch: &Watch) -> (BTreeSet<u64>, Vec<u64>) {
+        let active: BTreeSet<_> = self
+            .active
+            .iter()
+            .copied()
+            .chain(watch.items(stream))
+            .collect();
+        let mut asked: Vec<_> = active
+            .iter()
+            .copied()
+            .chain(self.parents.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        prioritize_resume(&mut asked, stream, watch);
+        (active, asked)
+    }
 }
 
 /// Reads the facts of `numbers`, then of each item the watch list holds for the repository
@@ -130,27 +151,23 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     let people = &rule.people;
     let person = people.person();
     let mut gaps = BTreeMap::new();
-    let active: BTreeSet<u64> = reads
-        .active
-        .iter()
-        .copied()
-        .chain(facts.watch.items(&stream))
-        .collect();
-    let mut asked: Vec<u64> = active
-        .iter()
-        .copied()
-        .chain(reads.parents.iter().copied())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    prioritize_resume(&mut asked, &stream, &facts.watch);
+    let (active, asked) = reads.plan(&stream, &facts.watch);
     let mut followed = Followed::default();
     let mut unread = 0_usize;
     let mut unanswered = 0_usize;
     for chunk in asked.chunks(ITEMS_PER_QUERY) {
+        let active_count = || {
+            chunk
+                .iter()
+                .filter(|number| active.contains(number))
+                .count()
+        };
         if reader.globally_stopped() {
             hold_chunk(facts, &stream, chunk, &active, false);
-            *gaps.entry(UnreadReason::RestThrottled).or_default() += chunk.len();
+            let count = active_count();
+            if count > 0 {
+                *gaps.entry(UnreadReason::RestThrottled).or_default() += count;
+            }
             continue;
         }
         let items = reader
@@ -161,20 +178,15 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             Err(error) => {
                 let exhausted = error.is::<FactBudgetExhausted>();
                 hold_chunk(facts, &stream, chunk, &active, exhausted);
-                if exhausted {
-                    unread += chunk.len();
+                *if exhausted {
+                    &mut unread
                 } else {
-                    unanswered += chunk.len();
-                }
+                    &mut unanswered
+                } += active_count();
                 continue;
             }
         };
-        // A repaired parent shares the item query, but is not a new review/assignment candidate.
-        for (number, item) in chunk.iter().zip(&mut items) {
-            if !active.contains(number) && item.take().is_none() {
-                unanswered += 1;
-            }
-        }
+        record_metadata_parents(chunk, &mut items, &active, &mut followed.confirmed_parents);
         read_branch_rules(repo, &mut items, facts, reader, &mut followed);
         let wanted: Vec<_> = items
             .iter()
@@ -234,6 +246,20 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     followed.held = unread > 0 || unanswered > 0 || gaps.contains_key(&UnreadReason::RestBudget);
     fact_warnings(&mut followed, &stream, gaps, unread, unanswered);
     followed
+}
+
+// The parent shares the item query, but not readiness, watch or record generation.
+fn record_metadata_parents(
+    chunk: &[u64],
+    items: &mut [Option<ItemFacts>],
+    active: &BTreeSet<u64>,
+    confirmed: &mut BTreeSet<u64>,
+) {
+    for (number, item) in chunk.iter().zip(items) {
+        if !active.contains(number) && item.take().is_some() {
+            confirmed.insert(*number);
+        }
+    }
 }
 
 /// Resume only orders the reads: fresh items below it are still read or kept for the next run.

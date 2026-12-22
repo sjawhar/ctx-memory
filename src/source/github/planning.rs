@@ -305,7 +305,7 @@ pub(super) fn hold_unreached(
     exclusion: &Exclusion,
     unreached: Vec<String>,
     state: &mut State,
-    sink: &mut dyn FnMut(Message) -> Result<()>,
+    out: &mut super::Out<'_>,
 ) -> Result<()> {
     let scheme = request.source.scheme.as_str();
     for stream in unreached {
@@ -314,16 +314,22 @@ pub(super) fn hold_unreached(
         let given = collect::Given::read(request, &stream, kept, |number| {
             collect::excludes_issue(exclusion, scheme, &repository, number)
         });
+        let stopped = if given.is_ok() {
+            "repository-unreached"
+        } else {
+            "repository-error"
+        };
+        super::log_request_counts(out, &stream, super::RestCounts::default(), 0, Some(stopped));
         let given = match given {
             Ok(given) => given,
             Err(error) => {
-                emit_stream::<Warning>(&stream, Err(error), sink)?;
+                emit_stream::<Warning>(&stream, Err(error), out.sink)?;
                 continue;
             }
         };
         state.note_skip(&stream, &given.cursor, given.skip);
         let held = Ok((Vec::<Warning>::new(), Vec::new(), given.cursor));
-        emit_stream_with_stop(&stream, held, true, sink)?;
+        emit_stream_with_stop(&stream, held, true, out.sink)?;
     }
     Ok(())
 }

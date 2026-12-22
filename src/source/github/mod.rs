@@ -545,16 +545,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         &mut facts,
         out,
     )?;
-    for stream in &unreached {
-        log_request_counts(
-            out,
-            stream,
-            RestCounts::default(),
-            0,
-            Some("repository-unreached"),
-        );
-    }
-    hold_unreached(request, &exclusion, unreached, &mut state, out.sink)?;
+    hold_unreached(request, &exclusion, unreached, &mut state, out)?;
     state.first = first_stopped.or(unplanned);
     finish_source_run(
         state,
@@ -573,6 +564,30 @@ struct RepositoryPass<'a> {
     start: usize,
     repo_budget: u32,
     config: &'a GithubConfig,
+}
+
+impl RepositoryPass<'_> {
+    fn comment_mode(&self, repo: &Repo, stream: &str) -> collect::CommentMode<'_> {
+        if self.config.reads_repository_comments(repo) {
+            collect::CommentMode::Repository {
+                unchanged: self.unchanged.get(stream),
+            }
+        } else {
+            collect::CommentMode::Item
+        }
+    }
+}
+
+fn refresh_installation<C: GithubApi + ?Sized>(
+    api: &C,
+    reading: &mut Option<u64>,
+    installation: u64,
+) -> Result<()> {
+    if *reading != Some(installation) {
+        api.read_tokens_again()?;
+        *reading = Some(installation);
+    }
+    Ok(())
 }
 
 fn read_repositories<C: GithubApi + ?Sized>(
@@ -600,11 +615,7 @@ fn read_repositories<C: GithubApi + ?Sized>(
         let stream = stream_id(repo);
         let kept = state.skip(&stream, request.cursors.get(&stream).map(String::as_str));
         let mut reader = Reader::for_repository(api, *installation, governor, pass.repo_budget);
-        let comment_mode = if pass.config.reads_repository_comments(repo) {
-            collect::CommentMode::Repository
-        } else {
-            collect::CommentMode::Item
-        };
+        let comment_mode = pass.comment_mode(repo, &stream);
         let blocked = reader.stop_reason();
         let head = pass
             .unchanged
@@ -626,21 +637,19 @@ fn read_repositories<C: GithubApi + ?Sized>(
                 &mut reader,
             ))
         } else {
-            let fresh = if reading == Some(*installation) {
-                Ok(())
-            } else {
-                api.read_tokens_again()
-                    .inspect(|()| reading = Some(*installation))
-            };
-            fresh.and_then(|()| {
+            refresh_installation(api, &mut reading, *installation).and_then(|()| {
                 collect_repo(
                     repo,
-                    request,
-                    hold.exclusion,
+                    collect::RepoWindow {
+                        request,
+                        exclusion: hold.exclusion,
+                        comment_mode,
+                    },
                     kept,
                     facts,
                     &mut reader,
-                    comment_mode,
+                    (comment_mode != collect::CommentMode::Item)
+                        .then(|| state.comment_parents.entry(stream.clone()).or_default()),
                 )
             })
         };
@@ -681,8 +690,7 @@ fn read_repositories<C: GithubApi + ?Sized>(
                 .map(|result| result.comment_coverage),
             out.log,
         );
-        let stopped = request_stop(&collected, limited, facts_held);
-        log_request_counts(out, &stream, counts.0, counts.1, stopped);
+        log_final_counts(out, &stream, counts, &collected, limited, facts_held);
         if head.is_some() && blocked.is_none() {
             let collected = collected?;
             emit_unchanged(out, state, &stream, collected, facts_held)?;
@@ -709,6 +717,23 @@ fn emit_unchanged(
     }
     state.note_skip(stream, &collected.cursor, collected.skip);
     emit_repository(stream, Ok(collected), facts_held, out)
+}
+
+fn log_final_counts(
+    out: &mut Out<'_>,
+    stream: &str,
+    counts: (RestCounts, u32),
+    result: &Result<Collected>,
+    limit: Option<UnreadReason>,
+    facts_held: bool,
+) {
+    log_request_counts(
+        out,
+        stream,
+        counts.0,
+        counts.1,
+        request_stop(result, limit, facts_held),
+    );
 }
 
 fn request_stop(

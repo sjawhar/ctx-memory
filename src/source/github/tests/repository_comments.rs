@@ -119,7 +119,7 @@ fn budget_cuts_keep_the_cursor_before_unread_comments() -> Result<()> {
 }
 
 #[test]
-fn missing_or_failed_continuations_keep_the_cursor_before_unread_comments() -> Result<()> {
+fn missing_continuations_keep_the_cursor_before_unread_comments() -> Result<()> {
     let next = listing_url("issues", SECOND);
     for reply in [
         Page {
@@ -133,11 +133,27 @@ fn missing_or_failed_continuations_keep_the_cursor_before_unread_comments() -> R
         assert_cursor_held(&fake, 20)?;
         assert!(fake.get_log.borrow().contains(&next));
     }
+    Ok(())
+}
+
+#[test]
+fn a_terminal_continuation_error_fails_the_stream() -> Result<()> {
+    let next = listing_url("issues", SECOND);
     let fake = paged_subject();
     fake.failures
         .borrow_mut()
         .insert(next.clone(), "503 Service Unavailable".to_owned());
-    assert_cursor_held(&fake, 20)?;
+    let outcome = run(&fake, &first_request()?, &mode(20)?)?;
+    let stream = outcome
+        .streams
+        .get(&stream_id(&tasks()))
+        .context("repository outcome")?;
+    assert_eq!(stream.status, StreamStatus::Error);
+    assert_eq!(stream.cursor, None);
+    assert!(stream
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("503")));
     assert!(fake.get_log.borrow().contains(&next));
     Ok(())
 }
@@ -258,6 +274,14 @@ fn quiet_allowlisted_repository_finds_an_edit_without_a_parent_feed_change() -> 
             .count(),
         1
     );
+    assert_eq!(
+        *fake.get_log.borrow(),
+        [
+            listing_url("issues", cursor_query),
+            listing_url("pulls", cursor_query),
+            parent,
+        ]
+    );
     Ok(())
 }
 
@@ -292,8 +316,8 @@ fn an_unlisted_parents_metadata_does_not_start_readiness_or_a_watch() -> Result<
         ],
         "repair-only parents must not read branch rules, statuses or submitted reviews",
     );
-    assert!(super::requests::take_logged_lines(&fake).is_empty());
-    assert!(super::requests::watched_numbers(&request)?.is_empty());
+    assert_eq!(super::requests::take_logged_lines(&fake), [] as [String; 0]);
+    assert_eq!(super::requests::watched_numbers(&request)?, [] as [u64; 0]);
     Ok(())
 }
 
@@ -354,5 +378,243 @@ fn the_fourth_continuation_hold_warns_and_a_complete_scan_resets_it() -> Result<
         .borrow()
         .iter()
         .any(|event| event.line().contains("repository-comment-second-held")));
+    Ok(())
+}
+
+#[test]
+fn a_capped_backlog_finishes_its_feed_and_then_looks_up_the_missing_parents() -> Result<()> {
+    let fake = subject();
+    let subject = tasks();
+    let base = api_base();
+    let mut items = Vec::new();
+    for (index, number) in (58..64).enumerate() {
+        let time = format!("2026-10-25T10:0{index}:00Z");
+        let mut item = rest_pull(number);
+        item.as_object_mut()
+            .context("fixture issue")?
+            .insert("updated_at".to_owned(), json!(time));
+        items.push(item);
+        fake.page(
+            &super::super::records::pull_reviews_url(&base, &subject, number),
+            page(Vec::new()),
+        );
+    }
+    fake.page(&issues_url(&base, &subject, SINCE), page(items.clone()));
+    for (offset, item) in items.iter().enumerate() {
+        let time = item
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .context("fixture item time")?;
+        fake.page(
+            &issues_url(&base, &subject, time),
+            page(items.iter().skip(offset).cloned().collect()),
+        );
+    }
+    let mut comments: Vec<_> = (58..64).map(|n| row(n, TIE, "issues", n)).collect();
+    for orphan in [80, 81, 82, 83] {
+        comments.push(row(orphan, TIE, "issues", orphan));
+        fake.page(
+            &format!("{base}/repos/example-org/tasks/issues/{orphan}"),
+            page(vec![rest_pull(orphan)]),
+        );
+    }
+    fake.page(&listing_url("issues", FIRST), page(comments));
+    let mut request = first_request()?;
+    let config = mode(6)?;
+    let stream = stream_id(&subject);
+    let mut complete = false;
+    let mut final_pointers = BTreeSet::new();
+    for index in 0..6 {
+        let outcome = run(&fake, &request, &config)?;
+        let current = cursor_of(&outcome, &stream)?.context("proposed cursor")?;
+        final_pointers.extend(outcome.records.iter().map(|record| record.pointer.clone()));
+        if index == 0 {
+            assert!(
+                current.starts_with("feed=") && current.ends_with(CURSOR),
+                "{current}"
+            );
+            assert!(!fake
+                .get_log
+                .borrow()
+                .iter()
+                .any(|url| url.contains("/issues/80")));
+        }
+        if !stopped_of(&outcome, &stream)? {
+            complete = true;
+            break;
+        }
+        request.cursors.insert(stream.clone(), current);
+    }
+    assert!(complete, "the capped stream did not catch up");
+    for number in (58..64).chain(80..=83) {
+        assert!(final_pointers.contains(&format!(
+            "github:example-org/tasks#{number}/comment/{number}"
+        )));
+    }
+    for number in 80..=83 {
+        let url = format!("{base}/repos/example-org/tasks/issues/{number}");
+        assert_eq!(
+            fake.get_log
+                .borrow()
+                .iter()
+                .filter(|sent| **sent == url)
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_edit_between_tie_passes_cannot_certify_a_second() -> Result<()> {
+    assert_tie_held(false)
+}
+
+#[test]
+fn repeating_a_comment_id_cannot_certify_an_overfull_second() -> Result<()> {
+    assert_tie_held(true)
+}
+
+fn assert_tie_held(duplicate: bool) -> Result<()> {
+    let fake = subject();
+    let first = listing_url("issues", FIRST);
+    let tie = listing_url("issues", SECOND);
+    let next = format!("{tie}&page=2");
+    let mut opening = page((1..=100).map(|id| row(id, TIE, "issues", 58)).collect());
+    opening.next = Some(format!("{first}&page=2"));
+    fake.page(&first, opening.clone());
+    opening.next = Some(next.clone());
+    fake.page(&tie, opening);
+    fake.queued.borrow_mut().insert(
+        next,
+        vec![
+            page(vec![row(
+                if duplicate { 1 } else { 101 },
+                TIE,
+                "issues",
+                58,
+            )]),
+            page(vec![row(
+                if duplicate { 1 } else { 102 },
+                TIE,
+                "issues",
+                58,
+            )]),
+        ],
+    );
+    fake.page(
+        &listing_url("issues", "2026-10-25T10%3A00%3A00Z"),
+        page(Vec::new()),
+    );
+    assert_cursor_held(&fake, 30)?;
+    assert!(fake
+        .logged
+        .borrow()
+        .iter()
+        .any(|event| event.line().contains("repository-comment-fallback")));
+    Ok(())
+}
+
+#[test]
+fn a_fractional_first_fetch_can_pass_an_overfull_second() -> Result<()> {
+    let fake = subject();
+    let mut request = request(BTreeMap::new())?;
+    request.window_end = at("2026-10-27T00:00:00.500Z")?;
+    let first_query = "2026-10-25T23%3A59%3A59Z";
+    let first = listing_url("issues", first_query);
+    let tie = "2026-10-26T00:00:00.750Z";
+    let next = format!("{first}&page=2");
+    let mut opening = page((1..=100).map(|id| row(id, tie, "issues", 58)).collect());
+    // Since can include the requested second, even when it is just before a
+    // fractional cursor. That row participates in proof but is never published.
+    if let Some(first_row) = opening.items.first_mut() {
+        *first_row = row(1, "2026-10-25T23:59:59Z", "issues", 58);
+    }
+    opening.next = Some(next.clone());
+    fake.page(&first, opening);
+    fake.page(&next, page(vec![row(101, tie, "issues", 58)]));
+    fake.page(
+        &listing_url("issues", "2026-10-26T00%3A00%3A00Z"),
+        page(vec![row(102, "2026-10-26T00:00:01Z", "issues", 58)]),
+    );
+    fake.page(&listing_url("pulls", first_query), page(Vec::new()));
+    let mut parent = rest_pull(58);
+    parent
+        .as_object_mut()
+        .context("fixture parent")?
+        .insert("updated_at".to_owned(), json!("2026-10-26T01:00:00Z"));
+    fake.page(
+        &issues_url(&api_base(), &tasks(), "2026-10-26T00:00:00Z"),
+        page(vec![parent]),
+    );
+    let outcome = run(&fake, &request, &mode(30)?)?;
+    assert!(!stopped_of(&outcome, &stream_id(&tasks()))?);
+    let pointers = pointers(&outcome);
+    assert!(!pointers.contains("github:example-org/tasks#58/comment/1"));
+    assert!(pointers.contains("github:example-org/tasks#58/comment/101"));
+    assert!(pointers.contains("github:example-org/tasks#58/comment/102"));
+    Ok(())
+}
+
+#[test]
+fn a_comment_edited_past_the_window_is_held_instead_of_publishing_its_old_copy() -> Result<()> {
+    let fake = paged_subject();
+    fake.page(
+        &listing_url("issues", SECOND),
+        page(vec![
+            row(2, TIE, "issues", 58),
+            row(1, "2026-10-27T00:00:01Z", "issues", 58),
+        ]),
+    );
+    let outcome = run(&fake, &first_request()?, &mode(20)?)?;
+    assert!(!pointers(&outcome).contains("github:example-org/tasks#58/comment/1"));
+    let warnings: Vec<_> = outcome
+        .warnings
+        .iter()
+        .filter(|warning| {
+            warning.message.contains("1 item(s)")
+                && warning.message.contains("changed after the window ended")
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{:?}", outcome.warnings);
+    Ok(())
+}
+
+#[test]
+fn an_incomplete_page_cannot_certify_comment_coverage() -> Result<()> {
+    assert_retryable_hold(Page {
+        incomplete_listing: true,
+        ..page(vec![row(1, TIE, "issues", 58)])
+    })
+}
+
+#[test]
+fn a_row_before_the_requested_range_cannot_certify_comment_coverage() -> Result<()> {
+    assert_retryable_hold(page(vec![row(1, "2026-09-30T23:59:58Z", "issues", 58)]))
+}
+
+#[test]
+fn a_skipped_offset_cannot_certify_comment_coverage() -> Result<()> {
+    assert_retryable_hold(Page {
+        next: Some(format!("{}&page=3", listing_url("issues", FIRST))),
+        ..page(vec![row(1, "2026-10-27T00:00:01Z", "issues", 58)])
+    })
+}
+
+fn assert_retryable_hold(page: Page) -> Result<()> {
+    let fake = subject();
+    fake.page(&listing_url("issues", FIRST), page);
+    let mut configured = mode(20)?;
+    configured.person_login = Some("example-person".to_owned());
+    let outcome = run(&fake, &first_request()?, &configured)?;
+    assert!(stopped_of(&outcome, &stream_id(&tasks()))?);
+    assert_eq!(
+        cursor_of(&outcome, &stream_id(&tasks()))?.as_deref(),
+        Some(CURSOR)
+    );
+    assert!(fake.logged.borrow().iter().any(|event| matches!(
+        event, super::super::Event::FactsUnread(gap)
+            if gap.reason == super::super::UnreadReason::CommentCoverage && gap.retryable
+    )));
     Ok(())
 }

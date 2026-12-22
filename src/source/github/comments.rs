@@ -1,9 +1,9 @@
 //! Repository-wide comment reads use time boundaries, not mutable page offsets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use serde_json::Value;
 
 use crate::api::github::{api_base, PageKind, Repo};
@@ -39,6 +39,7 @@ impl Kind {
 #[derive(Default)]
 pub(super) struct Comments {
     pub(super) items: BTreeMap<u64, Vec<(Kind, Value)>>,
+    late: BTreeSet<(Kind, u64)>,
 }
 
 pub(super) enum Read {
@@ -101,7 +102,8 @@ pub(super) fn read<C: GithubApi + ?Sized>(
                 );
                 break;
             };
-            if boundary > lower {
+            let second = lower.trunc_subsecs(0);
+            if boundary > second {
                 // Rows in the last second are not proved by this page. Read that second again
                 // from its beginning, even when the old last row was edited or deleted.
                 found.add(
@@ -119,12 +121,19 @@ pub(super) fn read<C: GithubApi + ?Sized>(
                 continuation = true;
                 continue;
             }
+            let Some(after) = second.checked_add_signed(TimeDelta::seconds(1)) else {
+                return Ok(Read::Stopped(Hold::at(lower), Stop::CommentCoverage));
+            };
+            // Until the second ends, a new comment can enter it between the two passes.
+            if after > Utc::now() {
+                return Ok(Read::Stopped(Hold::at(lower), Stop::CommentCoverage));
+            }
             let count = page.rows.len();
-            let rows = match verify_second(reader, &url, lower, kind, &path, &numeric_path) {
+            let rows = match verify_second(reader, &url, second, kind, &path, &numeric_path) {
                 Ok(Ok(Some(rows))) => rows,
                 Ok(Ok(None) | Err(Stop::CommentCoverage)) => {
                     return Ok(Read::Fallback(Hold {
-                        second: lower,
+                        second,
                         fallback_count: Some(count),
                     }));
                 }
@@ -132,16 +141,14 @@ pub(super) fn read<C: GithubApi + ?Sized>(
                 Err(error) => return Err(error),
             };
             found.add(
-                rows.into_values().filter(|row| row.time == lower),
+                rows.into_values()
+                    .filter(|row| row.time >= lower && row.time < after),
                 kind,
                 &repository,
                 scheme,
                 exclusion,
                 end,
             );
-            let Some(after) = lower.checked_add_signed(TimeDelta::seconds(1)) else {
-                return Ok(Read::Stopped(Hold::at(lower), Stop::CommentCoverage));
-            };
             if after > end {
                 break;
             }
@@ -150,6 +157,11 @@ pub(super) fn read<C: GithubApi + ?Sized>(
         }
     }
     for rows in found.items.values_mut() {
+        rows.retain(|(kind, row)| {
+            row.get("id")
+                .and_then(Value::as_u64)
+                .is_some_and(|id| !found.late.contains(&(*kind, id)))
+        });
         let key = |(kind, row): &(Kind, Value)| (*kind, row.get("id").and_then(Value::as_u64));
         rows.sort_unstable_by(|left, right| {
             key(left).cmp(&key(right)).then_with(|| {
@@ -162,10 +174,15 @@ pub(super) fn read<C: GithubApi + ?Sized>(
         });
         rows.dedup_by_key(|row| key(row));
     }
+    found.items.retain(|_, rows| !rows.is_empty());
     Ok(Read::Complete(found))
 }
 
 impl Comments {
+    pub(super) fn held(&self) -> usize {
+        self.late.len()
+    }
+
     fn add(
         &mut self,
         rows: impl IntoIterator<Item = Row>,
@@ -176,9 +193,12 @@ impl Comments {
         end: DateTime<Utc>,
     ) {
         for row in rows {
-            if row.time <= end
-                && !super::collect::excludes_issue(exclusion, scheme, repository, row.parent)
-            {
+            if super::collect::excludes_issue(exclusion, scheme, repository, row.parent) {
+                continue;
+            }
+            if row.time > end {
+                self.late.insert((kind, row.id));
+            } else {
                 self.items
                     .entry(row.parent)
                     .or_default()
@@ -203,7 +223,7 @@ struct CommentPage {
 impl CommentPage {
     fn boundary(&self, end: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let last = self.rows.last()?.time;
-        (self.next.is_some() && last <= end).then_some(last)
+        (self.next.is_some() && last <= end).then_some(last.trunc_subsecs(0))
     }
 }
 
@@ -229,7 +249,10 @@ fn read_page<C: GithubApi + ?Sized>(
         Ok(Ok(_)) => return Ok(Err(Stop::CommentCoverage)),
         Err(error) => return Err(error),
     };
-    let Some(earliest) = lower.checked_sub_signed(TimeDelta::seconds(1)) else {
+    let Some(earliest) = lower
+        .trunc_subsecs(0)
+        .checked_sub_signed(TimeDelta::seconds(1))
+    else {
         return Ok(Err(Stop::CommentCoverage));
     };
     let mut rows = Vec::with_capacity(page.items.len());
@@ -357,6 +380,9 @@ fn second_pass<C: GithubApi + ?Sized>(
 ) -> Result<Result<BTreeMap<u64, Row>, Stop>> {
     let mut rows = BTreeMap::new();
     let mut request = url.to_owned();
+    let Some(after) = second.checked_add_signed(TimeDelta::seconds(1)) else {
+        return Ok(Err(Stop::CommentCoverage));
+    };
     for next_page in 2_u32.. {
         let page = match read_page(reader, &request, second, kind, path, numeric_path)? {
             Ok(page) => page,
@@ -367,7 +393,7 @@ fn second_pass<C: GithubApi + ?Sized>(
             return Ok(Err(Stop::CommentCoverage));
         }
         for row in page.rows {
-            if row.time > second {
+            if row.time >= after {
                 return Ok(Ok(rows));
             }
             if rows.insert(row.id, row).is_some() {

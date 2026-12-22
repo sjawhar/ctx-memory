@@ -46,12 +46,31 @@ pub(super) struct State {
     pub(super) skips: BTreeMap<String, Skip>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) comment_holds: BTreeMap<String, CommentHold>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) comment_parents: BTreeMap<String, CommentParents>,
 }
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct CommentHold {
     second: DateTime<Utc>,
     runs: u32,
+}
+
+/// Confirmed parents for the current stored-through time. This is only metadata:
+/// every run rereads the comments, even if the previous publication failed.
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct CommentParents {
+    stored: Option<DateTime<Utc>>,
+    pub(super) checked: BTreeSet<u64>,
+}
+
+impl CommentParents {
+    pub(super) fn start(&mut self, stored: DateTime<Utc>) {
+        if self.stored != Some(stored) {
+            self.checked.clear();
+            self.stored = Some(stored);
+        }
+    }
 }
 
 /// Where in its cursor's second a stream resumes, past what the cursor says: after `after`, the
@@ -118,6 +137,7 @@ impl State {
         self.ids.remove(stream);
         self.skips.remove(stream);
         self.comment_holds.remove(stream);
+        self.comment_parents.remove(stream);
     }
 
     /// Forgets every stream this run did not plan, such as a repository the app has left.
@@ -128,16 +148,21 @@ impl State {
         self.skips.retain(|stream, _| planned.contains(&**stream));
         self.comment_holds
             .retain(|stream, _| planned.contains(&**stream));
+        self.comment_parents
+            .retain(|stream, _| planned.contains(&**stream));
     }
 
     pub(super) fn note_comment_coverage(
         &mut self,
         stream: &str,
-        mode: super::collect::CommentMode,
+        mode: super::collect::CommentMode<'_>,
         coverage: Option<super::collect::CommentCoverage>,
         log: &mut dyn FnMut(super::Event),
     ) {
         use super::collect::{CommentCoverage, CommentMode};
+        if mode == CommentMode::Item {
+            self.comment_parents.remove(stream);
+        }
         if mode == CommentMode::Item || matches!(coverage, Some(CommentCoverage::Complete)) {
             self.comment_holds.remove(stream);
             return;

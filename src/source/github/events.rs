@@ -23,6 +23,8 @@ pub enum UnreadReason {
     /// A list the facts hold was cut short, or GitHub answered without a field the query
     /// asked for.
     IncompleteFacts,
+    /// A repository comment scan lacked coverage and must be retried.
+    CommentCoverage,
     /// GitHub listed repositories without an id, which the run does not read.
     MissingRepositoryId,
     /// The head the run read is not the pull request's head.
@@ -59,6 +61,7 @@ impl UnreadReason {
     pub const fn name(self) -> &'static str {
         match self {
             Self::IncompleteFacts => "incomplete-facts",
+            Self::CommentCoverage => "comment-coverage",
             Self::UnreadBranchRules => "unread-branch-rules",
             Self::UnreadGate => "unread-gate",
             Self::UnreadRequiredStatuses => "unread-required-statuses",
@@ -82,7 +85,10 @@ impl UnreadReason {
     /// on the next run.
     #[must_use]
     pub const fn retryable(self) -> bool {
-        matches!(self, Self::GraphqlBudget | Self::RestBudget)
+        matches!(
+            self,
+            Self::GraphqlBudget | Self::RestBudget | Self::CommentCoverage
+        )
     }
 }
 

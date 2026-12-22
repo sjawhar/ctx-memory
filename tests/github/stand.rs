@@ -29,13 +29,20 @@ pub(super) struct Stand {
     pub(super) hold_first_for_overlap: bool,
     pub(super) paged_repositories: bool,
     pub(super) comment_feed_evidence: Option<CommentFeedEvidence>,
-    pub(super) repository_comment_link: Option<String>,
+    pub(super) comment_fault: Option<CommentPageFault>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CommentPageFault {
+    MalformedLink,
+    ShortIntermediate,
 }
 
 #[derive(Default, serde::Serialize)]
 pub(super) struct CommentFeedEvidence {
     feed: BTreeMap<String, Value>,
     parents: BTreeMap<String, Value>,
+    comments: BTreeMap<String, Value>,
 }
 
 impl CommentFeedEvidence {
@@ -45,9 +52,32 @@ impl CommentFeedEvidence {
         }
         let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
         match parts.as_slice() {
+            ["repos", owner, repo, collection @ ("issues" | "pulls"), "comments"] => {
+                let (field, suffix) = if *collection == "issues" {
+                    ("issue_url", "comment")
+                } else {
+                    ("pull_request_url", "review-comment")
+                };
+                for row in serde_json::from_slice::<Vec<Value>>(&response.body)? {
+                    let parent = row
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .and_then(|url| url.rsplit('/').next())
+                        .context("comment parent")?;
+                    let id = row
+                        .get("id")
+                        .and_then(Value::as_u64)
+                        .context("comment id")?;
+                    self.comments
+                        .insert(format!("github:{owner}/{repo}#{parent}/{suffix}/{id}"), row);
+                }
+            }
             ["repos", owner, repo, "issues"] => {
                 for row in serde_json::from_slice::<Vec<Value>>(&response.body)? {
-                    let number = row["number"].as_u64().context("issue feed number")?;
+                    let number = row
+                        .get("number")
+                        .and_then(Value::as_u64)
+                        .context("issue feed number")?;
                     self.feed
                         .insert(format!("github:{owner}/{repo}#{number}"), row);
                 }
@@ -140,11 +170,8 @@ impl Stand {
                     }
                     answer
                 } else {
-                    stand.answer(request)?
+                    stand.answer_and_record(request)?
                 };
-                if let Some(evidence) = &mut stand.comment_feed_evidence {
-                    evidence.record(&request.path, &response)?;
-                }
                 let index = stand.arrivals.len();
                 stand.arrivals.push(Arrival {
                     target: request.target.clone(),
@@ -218,6 +245,40 @@ impl Stand {
         })
     }
 
+    fn answer_and_record(&mut self, request: &Recorded) -> Result<Response> {
+        let response = self.answer(request)?;
+        if let Some(evidence) = &mut self.comment_feed_evidence {
+            evidence.record(&request.path, &response)?;
+        }
+        Ok(response)
+    }
+
+    fn discussion_page(
+        &self,
+        repo: &StandRepo,
+        url: &str,
+        query: &[(String, String)],
+    ) -> Result<Response> {
+        let mut response = repo_comments(&repo.comments, url, query, "issue_url", "issues");
+        match self.comment_fault {
+            Some(CommentPageFault::MalformedLink) => {
+                response = response.header("link", r#"<not-an-offset>; rel="next""#);
+            }
+            Some(CommentPageFault::ShortIntermediate) if param(query, "page") == Some("2") => {
+                let mut rows: Vec<Value> = serde_json::from_slice(&response.body)?;
+                rows.truncate(1);
+                let row = rows
+                    .first_mut()
+                    .and_then(Value::as_object_mut)
+                    .context("expected a row in the second comment page")?;
+                row.insert("updated_at".to_owned(), json!("2026-10-27T00:01:00Z"));
+                response.body = serde_json::to_vec(&rows)?;
+            }
+            _ => {}
+        }
+        Ok(response)
+    }
+
     fn answer(&self, request: &Recorded) -> Result<Response> {
         if request.path == "/app/installations/1000002/access_tokens" {
             return Ok(Response::json(
@@ -279,14 +340,7 @@ impl Stand {
         };
         Ok(match rest {
             ["issues"] => feed_page(&repo.issues, &url, &query),
-            ["issues", "comments"] => {
-                let response = repo_comments(&repo.comments, &url, &query, "issue_url", "issues");
-                if let Some(link) = &self.repository_comment_link {
-                    response.header("link", link)
-                } else {
-                    response
-                }
-            }
+            ["issues", "comments"] => self.discussion_page(repo, &url, &query)?,
             ["pulls", "comments"] => repo_comments(
                 &repo.review_comments,
                 &url,

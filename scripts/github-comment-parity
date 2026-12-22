@@ -52,10 +52,10 @@ def load_window(directory, source):
 
 def capture(directory):
     evidence = json.loads((directory / "comment-feed.json").read_text())
-    for name in ("feed", "parents"):
+    for name in ("feed", "parents", "comments"):
         if not isinstance(evidence[name], dict):
             raise ValueError("invalid captured GitHub feed or parent replies")
-    return evidence["feed"], evidence["parents"]
+    return evidence["feed"], evidence["parents"], evidence["comments"]
 
 
 def same_parent(witness, lookup):
@@ -80,10 +80,39 @@ def repair_key(text):
     return stamp, pointer
 
 
-def compare(pairs, named_repairs, source):
+def edited_comment(row, versions):
+    if not row:
+        return False
+    created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+    updated = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00"))
+    return created < updated and all(
+        datetime.fromisoformat(json.loads(record)["ts"].replace("Z", "+00:00")) == updated
+        for record in versions
+    )
+
+
+def request_counts(directory, streams):
+    counts = {}
+    for line in (directory / "fetch.stderr").read_text().splitlines():
+        if not line.startswith("{"):
+            continue
+        event = json.loads(line)
+        if event.get("event") != "request-counts":
+            continue
+        stream = event["stream"]
+        if stream in counts or event["stopped"] is not None:
+            raise ValueError("UNKNOWN: non-unique or stopped request-counts event")
+        counts[stream] = (event["rest"], event["graphql-items"])
+    if counts.keys() != streams:
+        raise ValueError("UNKNOWN: request-counts events do not cover the compared streams")
+    return counts
+
+
+def compare(pairs, named_repairs, source, selected):
     seen = set()
     seen_repairs = set()
     common = 0
+    old_paid = new_paid = 0
     for paths in pairs:
         end, old, cursors = load_window(paths[0], source)
         right_end, new, new_cursors = load_window(paths[1], source)
@@ -91,15 +120,25 @@ def compare(pairs, named_repairs, source):
             raise ValueError("window ends must match on distinct copies, and each end must occur once")
         if cursors != new_cursors:
             raise ValueError(f"{end}: the arms used different input cursors or proposed different end cursors")
+        left_counts = request_counts(paths[0], cursors.keys())
+        right_counts = request_counts(paths[1], cursors.keys())
+        if selected - cursors.keys():
+            raise ValueError(f"{end}: UNKNOWN: an allowlisted repository was not compared")
+        for stream, counters in left_counts.items():
+            if stream not in selected and counters != right_counts[stream]:
+                raise ValueError(f"{end}: an unlisted repository made different requests")
+        for stream in selected:
+            old_paid += sum(left_counts[stream][0].values())
+            new_paid += sum(right_counts[stream][0].values())
         seen.add(end)
         witness = witness_feed = None
         if len(paths) == 3:
             witness_end, witness, witness_cursors = load_window(paths[2], source)
             if witness_end != end or cursors != witness_cursors or any(p.samefile(paths[2]) for p in paths[:2]):
                 raise ValueError("targeted legacy witness needs its own copy and the same window end")
-            old_feed, _ = capture(paths[0])
-            new_feed, lookups = capture(paths[1])
-            witness_feed, _ = capture(paths[2])
+            old_feed, _, _ = capture(paths[0])
+            new_feed, lookups, source_comments = capture(paths[1])
+            witness_feed, _, _ = capture(paths[2])
             allowed_parents = {pointer.rsplit("/", 2)[0] for time, pointer in named_repairs if time == end}
             if old_feed.keys() & allowed_parents:
                 raise ValueError(f"{end}: claimed repair parent was already in the captured feed")
@@ -117,6 +156,7 @@ def compare(pairs, named_repairs, source):
             if (key not in named_repairs or witness is None or witness_feed is None
                     or parent in old_feed or parent not in lookups
                     or not same_parent(witness_feed[parent], lookups[parent])
+                    or not edited_comment(source_comments.get(pointer), new[pointer])
                     or witness.get(pointer) != new[pointer]):
                 raise ValueError(f"{end}: unproved repository-only record (pointer omitted)")
             seen_repairs.add(key)
@@ -125,6 +165,7 @@ def compare(pairs, named_repairs, source):
     if common == 0:
         raise ValueError("UNKNOWN: no common eligible records were compared")
     print(f"Compared {len(seen)} windows, {common} common eligible pointers, {len(seen_repairs)} witnessed repairs, 0 unexplained differences")
+    print(f"Allowlisted repositories: {old_paid} item-mode and {new_paid} repository-mode paid REST requests")
 
 
 def main():
@@ -132,9 +173,10 @@ def main():
     parser.add_argument("--window", action="append", type=parse_pair, required=True)
     parser.add_argument("--unlisted-parent-edit", action="append", type=repair_key, default=[])
     parser.add_argument("--source", default="github")
+    parser.add_argument("--repository", action="append", required=True, help="allowlisted stream, e.g. github:owner/repo")
     args = parser.parse_args()
     try:
-        compare(args.window, set(args.unlisted_parent_edit), args.source)
+        compare(args.window, set(args.unlisted_parent_edit), args.source, set(args.repository))
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"GitHub parity: {error}", file=sys.stderr)
         return 1
