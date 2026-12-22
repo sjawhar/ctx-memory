@@ -855,9 +855,9 @@ impl GithubClient {
         &self,
         installation: u64,
         token: &mut String,
-        send: impl Fn(&str) -> Result<JsonReply>,
+        mut send: impl FnMut(&str, bool) -> Result<JsonReply>,
     ) -> Result<JsonReply> {
-        let reply = send(token);
+        let reply = send(token, false);
         if !self.refused_a_secret_token(&reply) {
             return reply;
         }
@@ -867,7 +867,7 @@ impl GithubClient {
             .with_context(|| {
                 format!("GitHub refused the token of installation {installation} with 401")
             })?;
-        send(token)
+        send(token, true)
     }
 
     /// The repositories one installation covers, after getting its read-only token. With a token
@@ -900,9 +900,13 @@ impl GithubClient {
             let mut retry = RetryRead::default();
             let (status, headers, body) = loop {
                 let reply = loop {
-                    let listed = self.send_with_token(installation, &mut token, |token| {
-                        read_json(&current, token, &headers, retry.deadline())
-                    });
+                    let listed =
+                        self.send_with_token(installation, &mut token, |token, refreshed| {
+                            if refreshed {
+                                retry.restart_deadline();
+                            }
+                            read_json(&current, token, &headers, retry.deadline())
+                        });
                     match listed {
                         Ok(reply) => break Ok(reply),
                         Err(error) => {
@@ -927,6 +931,7 @@ impl GithubClient {
                     return Ok(None);
                 }
                 retried = true;
+                retry.restart_deadline();
             };
             if !status.is_success() {
                 bail!(
@@ -987,7 +992,12 @@ impl GithubClient {
         let url = format!("{}/repos/{owner}/{name}", base());
         let headers = api_headers();
         let (status, headers, body) = self
-            .send_with_token(installation, &mut token, |token| {
+            .send_with_token(installation, &mut token, |token, refreshed| {
+                let deadline = if refreshed {
+                    Instant::now() + client::READ_DEADLINE
+                } else {
+                    deadline
+                };
                 read_json(&url, token, &headers, deadline)
             })
             .map_err(|error| {
@@ -1302,6 +1312,10 @@ impl RetryRead {
         self.policy.deadline()
     }
 
+    pub(crate) fn restart_deadline(&mut self) {
+        self.policy.restart_deadline();
+    }
+
     pub(crate) fn again(
         &mut self,
         run: &RetryRun,
@@ -1328,7 +1342,13 @@ impl RetryRead {
                 });
         match result {
             Ok(()) => Ok(true),
-            Err(client::StopRetry::Blocked(_)) => Ok(false),
+            Err(client::StopRetry::Blocked(error)) => {
+                eprintln!(
+                    "github: retry blocked by the request budget: {}",
+                    one_line(&format!("{error:#}"))
+                );
+                Ok(false)
+            }
             Err(client::StopRetry::Limit(error))
                 if !self.saw_gateway && attempt == ReadRetry::<anyhow::Error>::ATTEMPTS =>
             {

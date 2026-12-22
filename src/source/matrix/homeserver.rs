@@ -121,23 +121,25 @@ impl<'c> Reader<'c> {
     }
 
     /// Sends `GET path`, repeating read-only requests for transient failures and applying
-    /// the homeserver's rate limit. Each charged attempt counts before it is sent.
+    /// the homeserver's rate limit. Only attempts that are sent count against the budget.
     fn send(&mut self, path: &str, query: &[(&str, String)], charged: bool) -> Step<Reply> {
         let mut rate_tries = 0;
         let mut retry = client::ReadRetry::default();
-        let read_only = can_repeat_read(path, query);
+        let read_only = can_repeat_read(path);
         loop {
             if let Some(stop) = self.stopped {
                 return Ok(Err(stop));
             }
-            if charged {
-                match self.budget {
-                    Some(0) => return Ok(Err(self.stop(Stop::Budget))),
-                    Some(left) => self.budget = Some(left - 1),
-                    None => {}
+            if charged && self.budget == Some(0) {
+                return Ok(Err(self.stop(Stop::Budget)));
+            }
+            let reply = self.client.get_until(path, query, retry.deadline());
+            if charged && !client::expired_before_send(&reply) {
+                if let Some(left) = &mut self.budget {
+                    *left -= 1;
                 }
             }
-            let reply = match self.client.get_until(path, query, retry.deadline()) {
+            let reply = match reply {
                 Ok(reply) => reply,
                 Err(error) => {
                     let unanswered = error.is::<NoAnswer>();
@@ -181,6 +183,7 @@ impl<'c> Reader<'c> {
                 return Ok(Err(self.stop(Stop::Throttled)));
             }
             std::thread::sleep(wait);
+            retry.restart_deadline();
         }
     }
 

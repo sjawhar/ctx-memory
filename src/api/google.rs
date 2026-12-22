@@ -194,6 +194,7 @@ impl Google {
         let url = format!("{}/{}", self.base, path.trim_start_matches('/'));
         with_retries(
             &self.transient_retries,
+            true,
             |deadline| {
                 client::get_read_json_answer(&url, &self.token, query, &[], deadline)
                     .with_context(|| format!("calling Google {path}"))
@@ -269,6 +270,7 @@ impl Google {
         // whether a refusal is about the file: a reply cut at a short cap reads as no refusal.
         let (status, error) = with_retries(
             &self.transient_retries,
+            false,
             |deadline| {
                 let (status, headers, bytes, truncated) = client::get_read_bytes(
                     &url,
@@ -475,9 +477,13 @@ fn rate_limited(status: u16, body: &Value) -> bool {
     }
 }
 
-/// Sends each read under the transient policy and the existing quota wait.
 /// Keeps Google's quota and 5xx schedule, independently of unanswered reads.
-fn with_retries<F, S>(run: &client::RetryRun, mut request: F, mut pause: S) -> Result<(u16, Value)>
+fn with_retries<F, S>(
+    run: &client::RetryRun,
+    retry_unanswered: bool,
+    mut request: F,
+    mut pause: S,
+) -> Result<(u16, Value)>
 where
     F: FnMut(std::time::Instant) -> Result<client::JsonAnswer>,
     S: FnMut(Duration),
@@ -516,7 +522,7 @@ where
             }
             Err(error) => error,
         };
-        let Some(hint) = client::transient(&error) else {
+        let Some(hint) = client::transient(&error).filter(|_| retry_unanswered) else {
             return Err(error);
         };
         retry
@@ -760,6 +766,7 @@ mod tests {
         let mut pauses = Vec::new();
         let (status, body) = with_retries(
             &client::RetryRun::new(),
+            true,
             |_| {
                 let (status, body) = replies
                     .next()
@@ -781,6 +788,7 @@ mod tests {
         let mut pauses = Vec::new();
         let (status, _body) = with_retries(
             &client::RetryRun::new(),
+            true,
             |_| {
                 calls += 1;
                 reply(404, json!({"error": {"message": "Not Found"}}))
@@ -799,6 +807,7 @@ mod tests {
         let mut pauses = Vec::new();
         let (_status, _body) = with_retries(
             &client::RetryRun::new(),
+            true,
             |_| reply(429, json!({"error": {"message": "Too Many Requests"}})),
             |wait| pauses.push(wait),
         )?;
@@ -818,6 +827,7 @@ mod tests {
         let mut pauses = Vec::new();
         let (status, _body) = with_retries(
             &client::RetryRun::new(),
+            true,
             |_| {
                 calls += 1;
                 reply(429, json!({"error": {"message": "Too Many Requests"}}))

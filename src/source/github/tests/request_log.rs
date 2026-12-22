@@ -469,6 +469,36 @@ fn a_failed_stream_still_logs_the_requests_it_spent() -> Result<()> {
 }
 
 #[test]
+fn a_read_that_expires_before_sending_is_not_counted() -> Result<()> {
+    let url = issues_url(&api_base(), &tasks(), SINCE);
+    let fake = FakeGithub {
+        expired_before_send: [url].into_iter().collect(),
+        ..fake()
+    };
+    let mut config = ruled(60);
+    config.request_budget = 1;
+    let outcome = run(&fake, &first_request()?, &config)?;
+    let stream = outcome
+        .streams
+        .get("github:example-org/tasks")
+        .context("repository result")?;
+    assert_eq!(stream.status, StreamStatus::Error);
+    assert!(stream
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("deadline expired")));
+    assert!(fake.get_log.borrow().is_empty());
+    assert_eq!(
+        request_counts(&fake)?,
+        vec![json!({
+            "event": "request-counts", "stream": "github:example-org/tasks",
+            "rest": {}, "graphql-items": 0, "stopped": "repository-error"
+        })]
+    );
+    Ok(())
+}
+
+#[test]
 fn each_unread_facts_warning_is_logged_beside_it() -> Result<()> {
     let stream = stream_id(&tasks());
     // A spent fact budget: twelve items, ten a query, one query.

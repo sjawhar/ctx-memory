@@ -92,6 +92,7 @@ fn scratch_in(parent: &std::path::Path, next: &AtomicUsize) -> Result<Scratch> {
 #[derive(Default)]
 pub(super) struct FakeGithub {
     pub(super) transient_retries: crate::api::client::RetryRun,
+    pub(super) expired_before_send: BTreeSet<String>,
     pub(super) repos: BTreeMap<u64, Vec<Repo>>,
     pub(super) pages: RefCell<BTreeMap<String, Page>>,
     pub(super) installations_called: RefCell<Vec<u64>>,
@@ -292,6 +293,16 @@ impl GithubApi for FakeGithub {
     }
 
     fn get(&self, installation: u64, url: &str, _: Instant) -> Result<Page> {
+        if self.expired_before_send.contains(url) {
+            let _reply = crate::api::client::get_read_json_answer(
+                "http://127.0.0.1:1/expired",
+                "",
+                &[],
+                &[],
+                Instant::now(),
+            )?;
+            return Err(anyhow!("the fake expired read reached the server"));
+        }
         self.get_log.borrow_mut().push(url.to_owned());
         self.reads.borrow_mut().push((installation, url.to_owned()));
         if let Some(left) = self

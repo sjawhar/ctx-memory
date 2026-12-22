@@ -74,7 +74,7 @@ fn transient_matrix_gateway_page_with_non_json_body_is_retried() -> Result<()> {
 }
 
 #[test]
-fn transient_matrix_incremental_sync_is_not_replayed_but_full_sync_is() -> Result<()> {
+fn transient_matrix_sync_falls_back_without_replaying_either_request() -> Result<()> {
     let api = FakeHttp::start()?;
     api.json(
         "/_matrix/client/v3/joined_rooms",
@@ -109,7 +109,7 @@ fn transient_matrix_incremental_sync_is_not_replayed_but_full_sync_is() -> Resul
         .filter(|request| request.path == path)
         .map(|request| request.target.contains("since=held"))
         .collect();
-    assert_eq!(has_since, [false, true, false, false], "{stderr}");
+    assert_eq!(has_since, [false, true, false], "{stderr}");
     Ok(())
 }
 
@@ -119,8 +119,85 @@ fn transient_policy_preserves_a_twelve_second_reply() -> Result<()> {
 }
 
 #[test]
-fn transient_policy_preserves_a_sixty_second_reply() -> Result<()> {
-    slow_slack_reply(60)
+fn transient_policy_retries_a_hung_slack_api_read() -> Result<()> {
+    let api = FakeHttp::start()?;
+    let path = "/conversations.history";
+    api.held_json(
+        path,
+        std::time::Duration::from_secs(35),
+        200,
+        r#"{"ok":true,"messages":[1]}"#,
+    )?;
+    api.then_json(path, 200, r#"{"ok":true,"messages":[]}"#)?;
+    let base = api.url("");
+    let client = ctx_memory::api::slack::SlackClient::with_api("test-token", &base);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        client.call("conversations.history", &[])?,
+        json!({"ok":true,"messages":[]})
+    );
+    assert!(start.elapsed() >= std::time::Duration::from_secs(30));
+    assert_eq!(api.hits(path)?, 2);
+    Ok(())
+}
+
+#[test]
+fn transient_policy_preserves_a_sixty_second_drive_export() -> Result<()> {
+    let api = FakeHttp::start()?;
+    let path = "/drive/v3/files/1QuarterlyPlanExample0000000/export";
+    api.json(
+        "/drive/v3/changes/startPageToken",
+        200,
+        r#"{"startPageToken":"start"}"#,
+    )?;
+    api.json("/drive/v3/files", 200, r#"{"files":[{"id":"1QuarterlyPlanExample0000000","name":"Quarterly plan","mimeType":"application/vnd.google-apps.document","modifiedTime":"2026-10-26T23:00:00Z"}]}"#)?;
+    api.held_json(
+        path,
+        std::time::Duration::from_secs(60),
+        200,
+        "Ship the plan.",
+    )?;
+    let output = fetch(
+        "id = \"drive\"\nkind = \"drive\"\nmeet = false\n",
+        ("CTX_CREDENTIAL_GOOGLE", "ya29.drive-test"),
+        &api,
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(api.hits(path)?, 1);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        report.pointer("/data/sources/drive/streams/drive/records"),
+        Some(&json!(1))
+    );
+    Ok(())
+}
+
+#[test]
+fn transient_deadline_does_not_consume_two_slack_rate_limit_waits() -> Result<()> {
+    let api = FakeHttp::start()?;
+    let path = "/conversations.history";
+    api.json_with_headers(path, 429, &[("Retry-After", "46")], "{}")?;
+    api.then_json_with_headers(path, 429, &[("Retry-After", "46")], "{}")?;
+    api.then_json(path, 200, r#"{"ok":true,"messages":[]}"#)?;
+    let base = api.url("");
+    let client = ctx_memory::api::slack::SlackClient::with_api("test-token", &base);
+    assert_eq!(
+        client.call("conversations.history", &[])?,
+        json!({"ok":true,"messages":[]})
+    );
+    assert_eq!(api.hits(path)?, 3);
+    assert_eq!(
+        client
+            .calls()
+            .get("conversations.history")
+            .map(|calls| calls.sent),
+        Some(3)
+    );
+    Ok(())
 }
 
 fn slow_slack_reply(seconds: u64) -> Result<()> {

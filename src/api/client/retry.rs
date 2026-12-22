@@ -69,7 +69,7 @@ impl<T> ReadRetry<T> {
         self.deadline
     }
 
-    /// Google retains its separate provider-directed quota and server-error schedule.
+    /// Provider-directed rate or credential recovery starts a fresh read deadline.
     pub(crate) fn restart_deadline(&mut self) {
         self.deadline = Instant::now() + READ_DEADLINE;
     }
@@ -92,8 +92,9 @@ impl<T> ReadRetry<T> {
         let base = 200 << self.retries;
         let jitter = RandomState::new().hash_one(()) % base;
         let delay = Duration::from_millis(base + jitter).max(minimum_wait);
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
         if delay > READ_WAIT_LIMIT.saturating_sub(self.waited)
-            || delay >= self.deadline.saturating_duration_since(Instant::now())
+            || remaining.saturating_sub(delay) < Duration::from_secs(1)
         {
             run.exhaust();
             return Err(StopRetry::Limit(self.original(failure)));

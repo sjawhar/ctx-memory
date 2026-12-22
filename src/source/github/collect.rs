@@ -1110,14 +1110,14 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     /// Discovery is outside the REST budget, but shares the run-wide secondary-limit state.
     fn discovery<T>(
         &mut self,
-        mut call: impl FnMut(&C, u64, &mut Governor) -> Result<T>,
+        mut call: impl FnMut(&C, u64, &mut Governor, bool) -> Result<T>,
     ) -> Result<Option<T>> {
         let mut retried = false;
         loop {
             if self.globally_stopped() {
                 return Ok(None);
             }
-            match call(self.api, self.installation, self.governor) {
+            match call(self.api, self.installation, self.governor, retried) {
                 Ok(value) => return Ok(Some(value)),
                 Err(error) => {
                     let Some(refusal) = error.downcast_ref::<Throttled>() else {
@@ -1137,7 +1137,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
 
     pub(super) fn repositories(&mut self) -> Result<Option<Listing>> {
         Ok(self
-            .discovery(|api, installation, governor| {
+            .discovery(|api, installation, governor, _| {
                 api.repositories(installation, &mut |refusal, retried| {
                     governor.discovery_pause(installation, refusal, retried)
                 })
@@ -1148,16 +1148,21 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     pub(super) fn repository(&mut self, owner: &str, name: &str) -> Result<RepositoryRead> {
         let mut retry = RetryRead::default();
         Ok(self
-            .discovery(|api, installation, _| loop {
-                match api.repository(installation, owner, name, retry.deadline()) {
-                    Ok(read) => return Ok(read),
-                    Err(error) => match retry.again(api.transient_retries(), error, true) {
-                        Ok(_) => {}
-                        Err(error) if error.is::<Gateway>() => {
-                            return Ok(RepositoryRead::Unanswered(error.to_string()));
-                        }
-                        Err(error) => return Err(error),
-                    },
+            .discovery(|api, installation, _, rate_resend| {
+                if rate_resend {
+                    retry.restart_deadline();
+                }
+                loop {
+                    match api.repository(installation, owner, name, retry.deadline()) {
+                        Ok(read) => return Ok(read),
+                        Err(error) => match retry.again(api.transient_retries(), error, true) {
+                            Ok(_) => {}
+                            Err(error) if error.is::<Gateway>() => {
+                                return Ok(RepositoryRead::Unanswered(error.to_string()));
+                            }
+                            Err(error) => return Err(error),
+                        },
+                    }
                 }
             })?
             .unwrap_or_else(|| {
@@ -1202,18 +1207,19 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             if self.globally_stopped() {
                 bail!("GitHub reads stopped after a secondary rate limit");
             }
-            if let Some(budget) = budget.as_deref_mut() {
-                if !budget.spend() {
-                    return Err(anyhow::Error::new(FactBudgetExhausted));
-                }
+            if budget.as_ref().is_some_and(|budget| budget.0 == 0) {
+                return Err(anyhow::Error::new(FactBudgetExhausted));
             }
-            if item_query {
-                self.graphql_items += 1;
-            }
-            match self
+            let answer = self
                 .api
-                .graphql(self.installation, request, retry.deadline())
-            {
+                .graphql(self.installation, request, retry.deadline());
+            if !crate::api::client::expired_before_send(&answer) {
+                if let Some(budget) = budget.as_deref_mut() {
+                    let _ = budget.spend();
+                }
+                self.graphql_items += u32::from(item_query);
+            }
+            match answer {
                 Ok(answer) => return Ok(answer),
                 Err(error) if error.downcast_ref::<Unauthorized>().is_some() => {
                     if read_again {
@@ -1226,6 +1232,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                         .read_tokens_again()
                         .with_context(|| format!("{error:#}"))?;
                     read_again = true;
+                    retry.restart_deadline();
                 }
                 Err(error) => {
                     let Some(refusal) = error.downcast_ref::<Throttled>() else {
@@ -1252,6 +1259,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                         return Err(error);
                     }
                     retried = true;
+                    retry.restart_deadline();
                 }
             }
         }
@@ -1389,9 +1397,9 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     /// `404`, and a comparison whose diff GitHub cannot generate, is an error unless
     /// `missing_ok`, when the caller gets that page.
     ///
-    /// Each attempt counts against both budgets before it is sent, including transient
-    /// retries and a retry after reloading an unauthorized token. If only the repository
-    /// cap prevents a retry, the stream keeps its finished prefix and defers the request.
+    /// Each sent attempt counts against both budgets, including transient retries and a
+    /// retry after reloading an unauthorized token. If a budget prevents a retry, the
+    /// stream keeps its finished prefix and defers the request.
     pub(super) fn page(
         &mut self,
         url: &str,
@@ -1413,12 +1421,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         let mut read_again = false;
         let mut retried = false;
         let page = loop {
-            self.governor.charge();
-            if let Some(left) = &mut self.repository_budget {
-                *left = left.saturating_sub(1);
-                self.rest_counts.charge(url);
-            }
-            let refusal = match self.api.get(self.installation, url, retry.deadline()) {
+            let refusal = match self.paid_page(url, retry.deadline()) {
                 Ok(page) => {
                     if let PageKind::Throttled(refusal) = page.kind {
                         self.governor.observe_rate(
@@ -1449,6 +1452,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                         .read_tokens_again()
                         .with_context(|| format!("{error:#}"))?;
                     read_again = true;
+                    retry.restart_deadline();
                     continue;
                 }
                 Err(error) if read_again && error.downcast_ref::<Unauthorized>().is_some() => {
@@ -1488,6 +1492,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 return Ok(Err(Stop::Throttled));
             }
             retried = true;
+            retry.restart_deadline();
         };
         match page.kind {
             PageKind::Throttled(_) => Ok(Err(Stop::Throttled)),
@@ -1497,6 +1502,18 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             }
             PageKind::Items | PageKind::Missing | PageKind::DiffUnavailable => Ok(Ok(page)),
         }
+    }
+
+    fn paid_page(&mut self, url: &str, deadline: std::time::Instant) -> Result<Page> {
+        let answer = self.api.get(self.installation, url, deadline);
+        if !crate::api::client::expired_before_send(&answer) {
+            self.governor.charge();
+            if let Some(left) = &mut self.repository_budget {
+                *left = left.saturating_sub(1);
+                self.rest_counts.charge(url);
+            }
+        }
+        answer
     }
 }
 

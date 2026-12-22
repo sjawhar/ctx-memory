@@ -153,7 +153,7 @@ impl MatrixClient {
         deadline: std::time::Instant,
     ) -> Result<Reply> {
         let url = format!("{}{path}", self.base);
-        let (status, headers, body) = if can_repeat_read(path, query) {
+        let (status, headers, body) = if can_repeat_read(path) {
             client::finish_read_json(client::get_read_json_answer(
                 &url,
                 self.token.expose(),
@@ -179,9 +179,10 @@ impl MatrixClient {
     }
 }
 
-/// Incremental sync can acknowledge to-device messages. It is not a plain read.
-pub(crate) fn can_repeat_read(path: &str, query: &[(&str, String)]) -> bool {
-    path != "/_matrix/client/v3/sync" || !query.iter().any(|(name, _)| *name == "since")
+/// Sync uses its existing timeout and no transient retry; incremental sync can acknowledge
+/// to-device messages.
+pub(crate) fn can_repeat_read(path: &str) -> bool {
+    path != "/_matrix/client/v3/sync"
 }
 
 /// The base URL of the homeserver at `url`, without a trailing `/`.

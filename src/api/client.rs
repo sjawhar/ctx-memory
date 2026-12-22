@@ -18,6 +18,8 @@ use serde_json::Value;
 mod retry;
 pub(crate) use retry::{ReadRetry, RetryRun, StopRetry, READ_DEADLINE};
 
+const JSON_READ_LIMIT: Duration = Duration::from_secs(30);
+
 pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let value = headers
         .get(reqwest::header::RETRY_AFTER)?
@@ -166,7 +168,7 @@ pub(crate) fn get_read_json_answer(
         request = request.header(*name, value);
     }
     json_answer(
-        send_read(request, "GET", url, deadline)?,
+        send_read(request, "GET", url, deadline, JSON_READ_LIMIT)?,
         "GET",
         Answer::Data,
     )
@@ -215,7 +217,7 @@ pub(crate) fn get_read_bytes(
     deadline: Instant,
 ) -> Result<(StatusCode, HeaderMap, Vec<u8>, bool)> {
     let request = authorized(read_client()?.get(url), bearer).query(query);
-    let response = send_read(request, "GET", url, deadline)?;
+    let response = send_read(request, "GET", url, deadline, READ_DEADLINE)?;
     let status = response.status();
     let headers = response.headers().clone();
     let limit = if status.is_success() {
@@ -301,7 +303,7 @@ pub(crate) fn post_read_json(
 ) -> Result<JsonReply> {
     let request = authorized(read_client()?.post(url), bearer).json(body);
     finish_read_json(json_answer(
-        send_read(request, "POST", url, deadline)?,
+        send_read(request, "POST", url, deadline, JSON_READ_LIMIT)?,
         "POST",
         Answer::Data,
     )?)
@@ -350,22 +352,40 @@ fn send(request: RequestBuilder, method: &str, url: &str) -> Result<Response> {
     })
 }
 
+#[derive(Debug)]
+struct DeadlineExpired(String);
+
+impl std::fmt::Display for DeadlineExpired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DeadlineExpired {}
+
+pub(crate) fn expired_before_send<T>(reply: &Result<T>) -> bool {
+    reply
+        .as_ref()
+        .is_err_and(|error| error.is::<DeadlineExpired>())
+}
+
 fn send_read(
     request: RequestBuilder,
     method: &str,
     url: &str,
     deadline: Instant,
+    attempt_limit: Duration,
 ) -> Result<Response> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Err(NoAnswer(format!(
+        return Err(DeadlineExpired(format!(
             "HTTP read deadline expired, on {method} {}",
             without_query(url)
         ))
         .into());
     }
     // Reqwest's per-request timeout covers headers and body together.
-    send(request.timeout(remaining), method, url)
+    send(request.timeout(remaining.min(attempt_limit)), method, url)
 }
 
 /// A [`NoAnswer`] for `error`, which happened while doing `what`.

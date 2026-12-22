@@ -199,7 +199,6 @@ impl<'a> SlackClient<'a> {
         let mut rate_retries = 0;
         let mut retry = client::ReadRetry::default();
         loop {
-            self.count(method, |counted| counted.sent += 1);
             let reply = match self.pace {
                 Pace::Fetch => {
                     client::get_read_json_answer(&url, self.token, params, &[], retry.deadline())
@@ -207,6 +206,9 @@ impl<'a> SlackClient<'a> {
                 Pace::LiveResolve => client::get_json_answer(&url, self.token, params),
             }
             .with_context(|| format!("slack {method}"));
+            if !client::expired_before_send(&reply) {
+                self.count(method, |counted| counted.sent += 1);
+            }
 
             let (error, retry_after) = match reply {
                 Ok((status, headers, body)) => {
@@ -214,6 +216,7 @@ impl<'a> SlackClient<'a> {
                     if status == StatusCode::TOO_MANY_REQUESTS || code == Some("ratelimited") {
                         self.wait_for_rate_limit(method, &headers, rate_retries)?;
                         rate_retries += 1;
+                        retry.restart_deadline();
                         continue;
                     }
                     let slack_transient = !status.is_client_error()
