@@ -115,10 +115,6 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     let names_excluded = |number| excludes_issue(exclusion, scheme, &repository, number);
     let given = Given::read(request, &stream, kept, names_excluded)?;
     let position = &given.position;
-    let (checked, scan) = parents
-        .map(|parents| parents.start(position.stored, repo, window_end, exclusion))
-        .transpose()?
-        .unzip();
     let mut collected = Collected::new(rfc3339(window_end));
     let ruled = !matches!(facts, Facts::Off);
     let held = matches!(facts, Facts::Held).then_some(&given);
@@ -128,15 +124,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         .run()
         .is_some_and(|facts| facts.watch.items(&stream).next().is_some());
     let (mut listed, mut feed_stop) = read_feed(repo, &window, position, watching, reader)?;
-    let bulk = match prepare_comments(
-        reader,
-        repo,
-        &window,
-        position,
-        feed_stop,
-        &mut collected,
-        scan,
-    )? {
+    let bulk = match prepare_comments(reader, repo, &window, position, feed_stop, &mut collected)? {
         Ok(prepared) => prepared,
         Err(stop) => {
             return Ok(stopped(
@@ -169,7 +157,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         issues: &issues,
         watching,
     }
-    .finish(bulk, feed_stop, reader, facts, checked, &mut collected)?;
+    .finish(&bulk, feed_stop, reader, facts, parents, &mut collected)?;
     collected.warnings.extend(
         relisted_warning(issues.get(..finished).unwrap_or_default(), &relisted).map(Warning::new),
     );
@@ -243,10 +231,9 @@ pub(super) enum CommentMode<'a> {
     },
 }
 
-#[derive(Clone, Copy)]
-enum CommentSource<'a> {
+enum CommentSource {
     Item,
-    Repository(&'a Comments),
+    Repository(Comments),
 }
 
 impl CommentMode<'_> {
@@ -273,15 +260,14 @@ impl Collected {
     }
 }
 
-fn prepare_comments<'a, C: GithubApi + ?Sized>(
+fn prepare_comments<C: GithubApi + ?Sized>(
     reader: &mut Reader<'_, C>,
     repo: &Repo,
     window: &RepoWindow<'_>,
     position: &Position,
     feed_stop: Option<Stop>,
     collected: &mut Collected,
-    scan: Option<&'a mut comments::Spool>,
-) -> Result<Result<CommentSource<'a>, Stop>> {
+) -> Result<Result<CommentSource, Stop>> {
     let scheme = &window.request.source.scheme;
     if window.comment_mode == CommentMode::Item
         || window
@@ -291,7 +277,6 @@ fn prepare_comments<'a, C: GithubApi + ?Sized>(
     {
         return Ok(Ok(CommentSource::Item));
     }
-    let scan = scan.context("repository comment scan requires source state")?;
     let result = comments::read(
         reader,
         repo,
@@ -299,13 +284,12 @@ fn prepare_comments<'a, C: GithubApi + ?Sized>(
         window.request.window_end,
         scheme,
         window.exclusion,
-        scan,
     )?;
     let (held, stop) = match result {
-        comments::Read::Complete => {
+        comments::Read::Complete(read) => {
             collected.comment_coverage = CommentCoverage::Complete;
-            collected.held += scan.comments.held();
-            return Ok(Ok(CommentSource::Repository(&scan.comments)));
+            collected.held += read.held();
+            return Ok(Ok(CommentSource::Repository(read)));
         }
         comments::Read::Fallback(held) => {
             collected.comment_coverage = CommentCoverage::Held(held);
@@ -411,11 +395,11 @@ struct FollowBatch<'a> {
 impl FollowBatch<'_> {
     fn finish<C: GithubApi + ?Sized>(
         &self,
-        source: CommentSource<'_>,
+        source: &CommentSource,
         feed_stop: Option<Stop>,
         reader: &mut Reader<'_, C>,
         facts: &mut Facts<'_>,
-        parents: Option<&mut BTreeSet<u64>>,
+        parents: Option<&mut super::cursor_state::CommentParents>,
         collected: &mut Collected,
     ) -> Result<(Option<Stop>, usize)> {
         let facts_first = matches!(source, CommentSource::Item)
@@ -434,18 +418,16 @@ impl FollowBatch<'_> {
             }
             return Ok((stop, finished));
         };
-
-        let prefix = self.issues.get(..finished).unwrap_or_default();
-        let finished_parents: BTreeSet<_> = prefix
+        parents.start(self.position.stored);
+        let finished_parents: BTreeSet<_> = self
+            .issues
+            .get(..finished)
+            .unwrap_or_default()
             .iter()
             .filter_map(|item| item.get("number").and_then(Value::as_u64))
             .collect();
-        parents.retain(|number| comments.items.contains_key(number));
-        parents.extend(
-            finished_parents
-                .iter()
-                .filter(|number| comments.items.contains_key(number)),
-        );
+        let parents = &mut parents.checked;
+        parents.extend(&finished_parents);
         // A cut-off feed may still list these parents next run. Spend the budget on
         // the prefix's reviews before looking up anything that might be in the tail.
         let (extra, parent_stop) = if stop.is_none() {
@@ -497,7 +479,7 @@ impl FollowBatch<'_> {
 
     fn read<C: GithubApi + ?Sized>(
         &self,
-        source: CommentSource<'_>,
+        source: &CommentSource,
         mut stop: Option<Stop>,
         reader: &mut Reader<'_, C>,
         collected: &mut Collected,
@@ -1389,6 +1371,10 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         self.api.capture(repo, part, parent, item);
     }
 
+    pub(super) fn remaining_run_budget(&self) -> u32 {
+        self.governor.budget
+    }
+
     pub(super) fn new(api: &'r C, installation: u64, governor: &'r mut Governor) -> Self {
         Self {
             api,
@@ -1926,7 +1912,7 @@ fn follow_issue<C: GithubApi + ?Sized>(
     stored: DateTime<Utc>,
     reader: &mut Reader<'_, C>,
     collected: &mut Collected,
-    source: CommentSource<'_>,
+    source: &CommentSource,
 ) -> Result<Option<Stop>> {
     let scheme = &request.source.scheme;
     let window_end = request.window_end;
@@ -2097,7 +2083,11 @@ pub(super) enum Stop {
     RateLimit,
     Throttled,
     CommentCoverage,
-    CommentSpoolLimit,
+    CommentScanLimit {
+        repository: bool,
+        requests: u32,
+        single_second: bool,
+    },
 }
 
 /// What a request waits on when a stream's stop leaves its facts unread.
@@ -2108,7 +2098,7 @@ impl From<Stop> for Wait {
             Stop::RateLimit => Self::RestRateLimit,
             Stop::Throttled => Self::RestThrottled,
             Stop::CommentCoverage => Self::CommentCoverage,
-            Stop::CommentSpoolLimit => Self::IncompleteFacts,
+            Stop::CommentScanLimit { .. } => Self::CommentScanLimit,
         }
     }
 }
@@ -2121,7 +2111,7 @@ impl Stop {
             Self::RateLimit => "rest-rate-limit",
             Self::Throttled => "rest-throttled",
             Self::CommentCoverage => "comment-coverage",
-            Self::CommentSpoolLimit => "comment-spool-limit",
+            Self::CommentScanLimit { .. } => "comment-scan-limit",
         }
     }
 
@@ -2142,7 +2132,19 @@ impl Stop {
             Self::CommentCoverage => {
                 "repository-comment-coverage-incomplete: GitHub did not establish comment coverage"
             }
-            Self::CommentSpoolLimit => "repository-comment-spool-limit: the verified comment backlog exceeds the spool bound",
+            Self::CommentScanLimit {
+                repository,
+                requests,
+                single_second,
+            } => {
+                let budget = if repository { "repository" } else { "run" };
+                let scope = if single_second {
+                    " while checking one comment second; if this second cannot fit, it stays held"
+                } else {
+                    ""
+                };
+                return format!("{stream}: comment-scan-limit: the {budget} budget ran out after {requests} paid comment requests{scope}; its cursor is held for the next fetch");
+            }
         };
         resume.map_or_else(
             || format!("{stream}: {why}; its cursor is held for the next fetch"),
@@ -2152,7 +2154,15 @@ impl Stop {
 
     /// Whether the whole-run budget stopped the stream, so the next run rotates to it.
     pub(super) const fn spent_the_budget(self) -> bool {
-        matches!(self, Self::Budget | Self::Truncated { repository: false })
+        matches!(
+            self,
+            Self::Budget
+                | Self::Truncated { repository: false }
+                | Self::CommentScanLimit {
+                    repository: false,
+                    ..
+                }
+        )
     }
 }
 

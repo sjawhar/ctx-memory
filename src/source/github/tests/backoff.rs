@@ -603,6 +603,7 @@ fn unread_events(fake: &FakeGithub) -> Vec<Unread> {
             | Event::RepositoryRetired { .. }
             | Event::RepositoryCommentFallback { .. }
             | Event::RepositoryCommentSecondHeld { .. }
+            | Event::CommentScanLimit { .. }
             | Event::RequestCounts { .. } => None,
         })
         .collect()

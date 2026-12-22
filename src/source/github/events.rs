@@ -26,6 +26,8 @@ pub enum UnreadReason {
     IncompleteFacts,
     /// A repository comment scan lacked coverage and must be retried.
     CommentCoverage,
+    /// The repository comment scan spent the available REST budget.
+    CommentScanLimit,
     /// GitHub listed repositories without an id, which the run does not read.
     MissingRepositoryId,
     /// The head the run read is not the pull request's head.
@@ -63,6 +65,7 @@ impl UnreadReason {
         match self {
             Self::IncompleteFacts => "incomplete-facts",
             Self::CommentCoverage => "comment-coverage",
+            Self::CommentScanLimit => "comment-scan-limit",
             Self::UnreadBranchRules => "unread-branch-rules",
             Self::UnreadGate => "unread-gate",
             Self::UnreadRequiredStatuses => "unread-required-statuses",
@@ -88,7 +91,7 @@ impl UnreadReason {
     pub const fn retryable(self) -> bool {
         matches!(
             self,
-            Self::GraphqlBudget | Self::RestBudget | Self::CommentCoverage
+            Self::GraphqlBudget | Self::RestBudget | Self::CommentCoverage | Self::CommentScanLimit
         )
     }
 }
@@ -373,6 +376,15 @@ pub enum Event {
         graphql_items: u32,
         stopped: Option<&'static str>,
     },
+    /// The comment scan hit a paid REST limit before certifying the window.
+    CommentScanLimit {
+        stream: String,
+        requests: u32,
+        scope: &'static str,
+        #[serde(rename = "single-second")]
+        single_second: bool,
+        retryable: bool,
+    },
     /// The same second could not be certified after more than three fetches.
     RepositoryCommentSecondHeld {
         stream: String,
@@ -404,7 +416,29 @@ impl Event {
             Self::RequestCounts { .. } => "request-counts",
             Self::RepositoryCommentFallback { .. } => "repository-comment-fallback",
             Self::RepositoryCommentSecondHeld { .. } => "repository-comment-second-held",
+            Self::CommentScanLimit { .. } => "comment-scan-limit",
         }
+    }
+}
+
+pub(super) fn log_comment_scan_limit(
+    out: &mut Out<'_>,
+    stream: &str,
+    result: &anyhow::Result<Collected>,
+) {
+    if let Some(Stop::CommentScanLimit {
+        repository,
+        requests,
+        single_second,
+    }) = result.as_ref().ok().and_then(|read| read.stop)
+    {
+        (out.log)(Event::CommentScanLimit {
+            stream: stream.to_owned(),
+            requests,
+            scope: if repository { "repository" } else { "run" },
+            single_second,
+            retryable: true,
+        });
     }
 }
 

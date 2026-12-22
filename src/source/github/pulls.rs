@@ -239,6 +239,7 @@ pub enum Wait {
     CodeOwnerNotRequired,
     IncompleteFacts,
     CommentCoverage,
+    CommentScanLimit,
     #[serde(rename = "unread-required-statuses")]
     RequiredStatuses,
     GraphqlBudget,
@@ -269,6 +270,7 @@ impl Wait {
             Self::CodeOwnerNotRequired => "no-code-owner-rule",
             Self::IncompleteFacts => "incomplete-facts",
             Self::CommentCoverage => "comment-coverage",
+            Self::CommentScanLimit => "comment-scan-limit",
             Self::RequiredStatuses => "unread-required-statuses",
             Self::GraphqlBudget => "graphql-budget",
             Self::RestBudget => "rest-budget",
@@ -283,6 +285,7 @@ impl Wait {
         match self {
             Self::IncompleteFacts => Some(UnreadReason::IncompleteFacts),
             Self::CommentCoverage => Some(UnreadReason::CommentCoverage),
+            Self::CommentScanLimit => Some(UnreadReason::CommentScanLimit),
             Self::BranchRules => Some(UnreadReason::UnreadBranchRules),
             Self::RequiredStatuses => Some(UnreadReason::UnreadRequiredStatuses),
             Self::NoHeadFacts => Some(UnreadReason::NoHeadFacts),

@@ -62,28 +62,14 @@ pub(super) struct CommentHold {
 pub(super) struct CommentParents {
     stored: Option<DateTime<Utc>>,
     pub(super) checked: BTreeSet<u64>,
-    #[serde(default)]
-    comments: super::comments::Spool,
 }
 
 impl CommentParents {
-    pub(super) fn start(
-        &mut self,
-        stored: DateTime<Utc>,
-        repo: &super::Repo,
-        end: DateTime<Utc>,
-        exclusion: &crate::exclude::Exclusion,
-    ) -> Result<(&mut BTreeSet<u64>, &mut super::comments::Spool)> {
+    pub(super) fn start(&mut self, stored: DateTime<Utc>) {
         if self.stored != Some(stored) {
-            *self = Self {
-                stored: Some(stored),
-                ..Self::default()
-            };
-        }
-        if self.comments.begin(repo, end, exclusion)? {
             self.checked.clear();
+            self.stored = Some(stored);
         }
-        Ok((&mut self.checked, &mut self.comments))
     }
 }
 
@@ -256,7 +242,7 @@ impl State {
 
     pub(super) fn save(&self, dir: &Path) -> Result<()> {
         let path = dir.join(STATE_FILE);
-        let bytes = serde_json::to_vec(self).context("serializing the GitHub state")?;
+        let bytes = serde_json::to_vec_pretty(self).context("serializing the GitHub state")?;
         write_private(&path, &bytes)
     }
 }

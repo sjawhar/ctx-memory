@@ -889,6 +889,7 @@ fn emit_repository(
     facts_held: bool,
     out: &mut Out<'_>,
 ) -> Result<()> {
+    events::log_comment_scan_limit(out, stream, &collected);
     let stopped = facts_held
         || collected
             .as_ref()

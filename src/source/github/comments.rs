@@ -1,10 +1,9 @@
 //! Repository-wide comment reads use time boundaries, not mutable page offsets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::github::{api_base, PageKind, Repo};
@@ -15,7 +14,7 @@ use super::cursor_state::rfc3339;
 use super::records::{item_time, PAGE_SIZE};
 use super::GithubApi;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kind {
     Issue,
     Inline,
@@ -37,16 +36,14 @@ impl Kind {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default)]
 pub(super) struct Comments {
     pub(super) items: BTreeMap<u64, Vec<(Kind, Value)>>,
-    late: BTreeMap<Kind, BTreeMap<u64, DateTime<Utc>>>,
-    buffered_rows: usize,
-    buffered_bytes: usize,
+    late: BTreeSet<(Kind, u64)>,
 }
 
 pub(super) enum Read {
-    Complete,
+    Complete(Comments),
     Stopped(Hold, Stop),
     Fallback(Hold),
 }
@@ -66,51 +63,6 @@ impl Hold {
     }
 }
 
-/// Read-but-not-published comment evidence. The window and cursor still commit in the fetch.
-/// The per-repository limit includes a conservative allowance for JSON index and map overhead.
-pub(super) const MAX_SPOOL_ROWS: usize = 16_000;
-pub(super) const MAX_SPOOL_BYTES: usize = 16 * 1024 * 1024;
-
-#[derive(Default, Deserialize, Serialize)]
-pub(super) struct Spool {
-    repository_id: Option<u64>,
-    exclusion_key: String,
-    end: Option<DateTime<Utc>>,
-    checkpoints: [Checkpoint; 2],
-    pub(super) comments: Comments,
-}
-
-#[derive(Default, Deserialize, Serialize)]
-struct Checkpoint {
-    /// Re-read the lower second unless it has been completely certified by the offset proof.
-    next: Option<DateTime<Utc>>,
-    complete: Option<DateTime<Utc>>,
-    continued: bool,
-}
-
-impl Spool {
-    pub(super) fn begin(
-        &mut self,
-        repo: &Repo,
-        end: DateTime<Utc>,
-        exclusion: &Exclusion,
-    ) -> Result<bool> {
-        let key = crate::protocol::sha256_hex(&serde_json::to_vec(exclusion.patterns())?);
-        let reset = self.repository_id != Some(repo.id)
-            || self.exclusion_key != key
-            || self.end.is_some_and(|prior| prior > end);
-        if reset {
-            *self = Self {
-                repository_id: Some(repo.id),
-                exclusion_key: key,
-                ..Self::default()
-            };
-        }
-        self.end = Some(end);
-        Ok(reset)
-    }
-}
-
 pub(super) fn read<C: GithubApi + ?Sized>(
     reader: &mut Reader<'_, C>,
     repo: &Repo,
@@ -118,52 +70,44 @@ pub(super) fn read<C: GithubApi + ?Sized>(
     end: DateTime<Utc>,
     scheme: &str,
     exclusion: &Exclusion,
-    spool: &mut Spool,
 ) -> Result<Read> {
     let base = api_base();
     let repository = format!("{}/{}", repo.owner, repo.name);
     let path = format!("{base}/repos/{repository}");
     let numeric_path = format!("{base}/repositories/{}", repo.id);
-    let found = &mut spool.comments;
-    for (kind, checkpoint) in [Kind::Issue, Kind::Inline]
-        .into_iter()
-        .zip(&mut spool.checkpoints)
-    {
-        if checkpoint.complete == Some(end) {
-            continue;
-        }
+    let mut found = Comments::default();
+    let start = reader.remaining_run_budget();
+    for kind in [Kind::Issue, Kind::Inline] {
         let endpoint = format!("{}/{}/comments", path, kind.path());
+        let mut lower = stored;
+        let mut continuation = false;
         loop {
-            let lower = checkpoint.next.unwrap_or(stored);
             let Some(url) = url(&endpoint, lower) else {
                 return Ok(Read::Stopped(Hold::at(lower), Stop::CommentCoverage));
             };
             let page = match read_page(reader, &url, lower, kind, &path, &numeric_path)? {
                 Ok(page) => page,
-                Err(stop) => return Ok(Read::Stopped(Hold::at(lower), stop)),
+                Err(stop) => return Ok(scan_stopped(reader, start, lower, stop, false)),
             };
-            if checkpoint.continued && page.rows.is_empty() {
+            if continuation && page.rows.is_empty() {
                 return Ok(Read::Stopped(Hold::at(lower), Stop::CommentCoverage));
             }
             let Some(boundary) = page.boundary(end) else {
-                if !found.add(
+                found.add(
                     page.rows.into_iter().filter(|row| row.time >= lower),
                     kind,
                     &repository,
                     scheme,
                     exclusion,
                     end,
-                )? {
-                    return Ok(Read::Stopped(Hold::at(lower), Stop::CommentSpoolLimit));
-                }
-                checkpoint.finish(end);
+                );
                 break;
             };
             let second = lower.trunc_subsecs(0);
             if boundary > second {
                 // Rows in the last second are not proved by this page. Read that second again
                 // from its beginning, even when the old last row was edited or deleted.
-                if !found.add(
+                found.add(
                     page.rows
                         .into_iter()
                         .take_while(|row| row.time < boundary)
@@ -173,11 +117,9 @@ pub(super) fn read<C: GithubApi + ?Sized>(
                     scheme,
                     exclusion,
                     end,
-                )? {
-                    return Ok(Read::Stopped(Hold::at(lower), Stop::CommentSpoolLimit));
-                }
-                checkpoint.next = Some(boundary);
-                checkpoint.continued = true;
+                );
+                lower = boundary;
+                continuation = true;
                 continue;
             }
             let Some(after) = second.checked_add_signed(TimeDelta::seconds(1)) else {
@@ -196,10 +138,10 @@ pub(super) fn read<C: GithubApi + ?Sized>(
                         fallback_count: Some(count),
                     }));
                 }
-                Ok(Err(stop)) => return Ok(Read::Stopped(Hold::at(lower), stop)),
+                Ok(Err(stop)) => return Ok(scan_stopped(reader, start, lower, stop, true)),
                 Err(error) => return Err(error),
             };
-            if !found.add(
+            found.add(
                 rows.into_values()
                     .filter(|row| row.time >= lower && row.time < after),
                 kind,
@@ -207,28 +149,35 @@ pub(super) fn read<C: GithubApi + ?Sized>(
                 scheme,
                 exclusion,
                 end,
-            )? {
-                return Ok(Read::Stopped(Hold::at(lower), Stop::CommentSpoolLimit));
-            }
+            );
             if after > end {
-                checkpoint.finish(end);
                 break;
             }
-            checkpoint.next = Some(after);
-            checkpoint.continued = false;
+            lower = after;
+            continuation = false;
         }
     }
     found.keep_latest();
     found.capture(reader, repo);
-    Ok(Read::Complete)
+    Ok(Read::Complete(found))
 }
 
-impl Checkpoint {
-    fn finish(&mut self, end: DateTime<Utc>) {
-        self.complete = Some(end);
-        self.next = Some(end.trunc_subsecs(0));
-        self.continued = false;
-    }
+fn scan_stopped<C: GithubApi + ?Sized>(
+    reader: &Reader<'_, C>,
+    start: u32,
+    lower: DateTime<Utc>,
+    stop: Stop,
+    single_second: bool,
+) -> Read {
+    let stop = match stop {
+        Stop::Budget | Stop::RepositoryBudget => Stop::CommentScanLimit {
+            repository: matches!(stop, Stop::RepositoryBudget),
+            requests: start - reader.remaining_run_budget(),
+            single_second,
+        },
+        other => other,
+    };
+    Read::Stopped(Hold::at(lower), stop)
 }
 
 impl Comments {
@@ -250,12 +199,7 @@ impl Comments {
             let key = |(kind, row): &(Kind, Value)| (*kind, row.get("id").and_then(Value::as_u64));
             rows.retain(|row| {
                 let (kind, id) = key(row);
-                id.is_some_and(|id| {
-                    !self
-                        .late
-                        .get(&kind)
-                        .is_some_and(|late| late.contains_key(&id))
-                })
+                id.is_some_and(|id| !self.late.contains(&(kind, id)))
             });
             rows.sort_unstable_by(|left, right| {
                 key(left).cmp(&key(right)).then_with(|| {
@@ -268,7 +212,7 @@ impl Comments {
     }
 
     pub(super) fn held(&self) -> usize {
-        self.late.values().map(BTreeMap::len).sum()
+        self.late.len()
     }
 
     fn add(
@@ -279,63 +223,20 @@ impl Comments {
         scheme: &str,
         exclusion: &Exclusion,
         end: DateTime<Utc>,
-    ) -> Result<bool> {
-        let mut pending = Vec::new();
-        let mut bytes = self.buffered_bytes;
-        let mut count = self.buffered_rows;
-        for mut row in rows {
+    ) {
+        for row in rows {
             if super::collect::excludes_issue(exclusion, scheme, repository, row.parent) {
                 continue;
             }
-            if let Some(fields) = row.value.as_object_mut() {
-                // Keep only the fields used by the comment builders and the edit witness.
-                fields.retain(|name, _| {
-                    matches!(
-                        name.as_str(),
-                        "id" | "updated_at" | "created_at" | "user" | "body" | "html_url"
-                    )
-                });
-            }
-            let mut size = ByteCount(0);
-            serde_json::to_writer(&mut size, &row.value)?;
-            // The repository spool uses compact JSON. Allow for the parent key, the
-            // kind tag and list delimiters in addition to the encoded comment value.
-            bytes = bytes.saturating_add(size.0).saturating_add(96);
-            count += 1;
-            if bytes > MAX_SPOOL_BYTES - 4096 || count > MAX_SPOOL_ROWS {
-                return Ok(false);
-            }
-            pending.push(row);
-        }
-        for row in pending {
             if row.time > end {
-                self.late.entry(kind).or_default().insert(row.id, row.time);
+                self.late.insert((kind, row.id));
             } else {
-                if let Some(late) = self.late.get_mut(&kind) {
-                    late.remove(&row.id);
-                }
                 self.items
                     .entry(row.parent)
                     .or_default()
                     .push((kind, row.value));
             }
         }
-        self.buffered_bytes = bytes;
-        self.buffered_rows = count;
-        Ok(true)
-    }
-}
-
-struct ByteCount(usize);
-
-impl std::io::Write for ByteCount {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(bytes.len());
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 
@@ -541,62 +442,4 @@ fn second_pass<C: GithubApi + ?Sized>(
         request = format!("{url}&page={next_page}");
     }
     Ok(Err(Stop::CommentCoverage))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use anyhow::Context as _;
-    use serde_json::json;
-
-    #[test]
-    fn row_and_byte_limits_leave_the_previous_buffer_intact() -> Result<()> {
-        let time = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")?.to_utc();
-        let none = Exclusion::default();
-        let row = |id, body: &str| Row {
-            id,
-            parent: 1,
-            time,
-            value: json!({"id":id, "body":body}),
-        };
-        let mut comments = Comments::default();
-        let add = |spool: &mut Comments, rows: Vec<Row>| {
-            spool.add(
-                rows,
-                Kind::Issue,
-                "example-org/tasks",
-                "github",
-                &none,
-                time,
-            )
-        };
-        assert!(add(
-            &mut comments,
-            (1..=MAX_SPOOL_ROWS as u64).map(|id| row(id, "x")).collect()
-        )?);
-        let before = serde_json::to_vec(&comments)?;
-        assert!(!add(&mut comments, vec![row(16_001, "x")])?);
-        assert_eq!(serde_json::to_vec(&comments)?, before);
-        assert!(before.len() < MAX_SPOOL_BYTES);
-
-        let mut comments = Comments::default();
-        let small = "x".repeat(MAX_SPOOL_BYTES / 128);
-        assert!(add(
-            &mut comments,
-            (1..=100).map(|id| row(id, &small)).collect()
-        )?);
-        let before = serde_json::to_vec(&comments)?;
-        assert!(!add(
-            &mut comments,
-            (101..=130).map(|id| row(id, &small)).collect()
-        )?);
-        let saved = comments
-            .items
-            .get(&1)
-            .context("first page remains buffered")?;
-        assert_eq!(saved.len(), 100);
-        assert_eq!(serde_json::to_vec(&comments)?, before);
-        assert!(before.len() < MAX_SPOOL_BYTES);
-        Ok(())
-    }
 }
