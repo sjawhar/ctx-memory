@@ -28,7 +28,6 @@ pub(super) struct Stand {
     pub(super) rendezvous: Option<(PathBuf, PathBuf, PathBuf)>,
     pub(super) hold_first_for_overlap: bool,
     pub(super) paged_repositories: bool,
-    pub(super) comment_feed_evidence: Option<CommentFeedEvidence>,
     pub(super) comment_fault: Option<CommentPageFault>,
 }
 
@@ -39,61 +38,6 @@ pub(super) enum CommentPageFault {
     EmptyContinuation,
 }
 
-#[derive(Default, serde::Serialize)]
-pub(super) struct CommentFeedEvidence {
-    feed: BTreeMap<String, Value>,
-    parents: BTreeMap<String, Value>,
-    comments: BTreeMap<String, Value>,
-}
-
-impl CommentFeedEvidence {
-    fn record(&mut self, path: &str, response: &Response) -> Result<()> {
-        if response.status != 200 {
-            return Ok(());
-        }
-        let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
-        match parts.as_slice() {
-            ["repos", owner, repo, collection @ ("issues" | "pulls"), "comments"] => {
-                let (field, suffix) = if *collection == "issues" {
-                    ("issue_url", "comment")
-                } else {
-                    ("pull_request_url", "review-comment")
-                };
-                for row in serde_json::from_slice::<Vec<Value>>(&response.body)? {
-                    let parent = row
-                        .get(field)
-                        .and_then(Value::as_str)
-                        .and_then(|url| url.rsplit('/').next())
-                        .context("comment parent")?;
-                    let id = row
-                        .get("id")
-                        .and_then(Value::as_u64)
-                        .context("comment id")?;
-                    self.comments
-                        .insert(format!("github:{owner}/{repo}#{parent}/{suffix}/{id}"), row);
-                }
-            }
-            ["repos", owner, repo, "issues"] => {
-                for row in serde_json::from_slice::<Vec<Value>>(&response.body)? {
-                    let number = row
-                        .get("number")
-                        .and_then(Value::as_u64)
-                        .context("issue feed number")?;
-                    self.feed
-                        .insert(format!("github:{owner}/{repo}#{number}"), row);
-                }
-            }
-            ["repos", owner, repo, "issues", number] => {
-                self.parents.insert(
-                    format!("github:{owner}/{repo}#{number}"),
-                    serde_json::from_slice(&response.body)?,
-                );
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-}
 #[derive(Default)]
 pub(super) struct StandRepo {
     pub(super) owner: String,
@@ -171,7 +115,7 @@ impl Stand {
                     }
                     answer
                 } else {
-                    stand.answer_and_record(request)?
+                    stand.answer(request)?
                 };
                 let index = stand.arrivals.len();
                 stand.arrivals.push(Arrival {
@@ -244,14 +188,6 @@ impl Stand {
             stand,
             max_in_flight: max,
         })
-    }
-
-    fn answer_and_record(&mut self, request: &Recorded) -> Result<Response> {
-        let response = self.answer(request)?;
-        if let Some(evidence) = &mut self.comment_feed_evidence {
-            evidence.record(&request.path, &response)?;
-        }
-        Ok(response)
     }
 
     fn discussion_page(

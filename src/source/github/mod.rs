@@ -20,6 +20,7 @@
 //! starts where the whole-run budget stopped, not where a repository used its own budget.
 
 mod activity;
+mod capture;
 mod collect;
 mod comments;
 mod cursor_state;
@@ -120,18 +121,20 @@ pub(crate) fn run_with_limit(
             let excluded = excluded(&config)?;
             let client = GithubClient::load(&credentials::Config::new())?;
             limit.govern(config.request_budget, config.rate_limit_floor, |governor| {
-                fetch_with_api(
-                    request,
-                    &config,
-                    &installations,
-                    &excluded,
-                    &client,
-                    &mut Out {
-                        sink,
-                        log: &mut |event| eprintln!("{}", event.line()),
-                    },
-                    governor,
-                )
+                capture::run(&client, &request.source.scheme, |api| {
+                    fetch_with_api(
+                        request,
+                        &config,
+                        &installations,
+                        &excluded,
+                        api,
+                        &mut Out {
+                            sink,
+                            log: &mut |event| eprintln!("{}", event.line()),
+                        },
+                        governor,
+                    )
+                })
             })
         }
         Request::Resolve(request) => emit_resolve_hello(request, sink),
@@ -162,6 +165,7 @@ trait GithubApi {
     fn readiness_limited(&self, _installation: u64) -> bool {
         false
     }
+    fn capture(&self, _repo: &Repo, _part: capture::Part, _parent: Option<u64>, _item: &Value) {}
 }
 
 impl GithubApi for GithubClient {

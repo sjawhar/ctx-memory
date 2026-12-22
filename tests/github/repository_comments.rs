@@ -6,8 +6,8 @@ use std::process::{Command, Output};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
-use super::fixtures::{ctx_fetch_until, scratch, Scratch};
-use super::stand::{CommentFeedEvidence, CommentPageFault, Stand, StandRepo};
+use super::fixtures::{ctx_fetch_in, scratch, Scratch};
+use super::stand::{CommentPageFault, Stand, StandRepo};
 
 const END: &str = "2026-10-27T00:00:00Z";
 const UPDATED: &str = "2026-10-26T12:00:00Z";
@@ -114,7 +114,6 @@ fn publish(
                 item_facts(61),
             )))
             .collect(),
-        comment_feed_evidence: Some(CommentFeedEvidence::default()),
         comment_fault: fault,
         ..Stand::default()
     }
@@ -124,25 +123,24 @@ fn publish(
     if repository_mode {
         settings.push_str("repository_comment_reads = [\"example-org/tasks\"]\n");
     }
-    let output = ctx_fetch_until(stand.address, &root, &settings, END, &[])?;
+    let capture = root.join("capture.json");
+    let path = capture.to_str().context("fixture path is UTF-8")?;
+    let output = ctx_fetch_in(
+        stand.address,
+        &root,
+        &settings,
+        END,
+        &[],
+        &[("CTX_GITHUB_COMMENT_CAPTURE", path)],
+    )?;
     ensure!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let window = root.join("data/windows/20261027T000000Z-0000");
-    let captured = stand
-        .stand
-        .lock()
-        .map_err(|_| anyhow::anyhow!("fixture lock poisoned"))?;
-    let evidence = captured
-        .comment_feed_evidence
-        .as_ref()
-        .context("recording issue feed and parent lookup")?;
-    std::fs::write(
-        window.join("comment-feed.json"),
-        serde_json::to_vec(evidence)?,
-    )?;
+    std::fs::rename(&capture, window.join("comment-feed.json"))
+        .context("fetch must write its own capture")?;
     std::fs::write(window.join("fetch.stderr"), &output.stderr)?;
     Ok((root, output))
 }
@@ -355,5 +353,47 @@ fn two_empty_required_pages_do_not_prove_an_overfull_second() -> Result<()> {
         "item fallback must recover the last row"
     );
     assert!(String::from_utf8(result.stderr)?.contains("\"event\":\"repository-comment-fallback\""));
+    Ok(())
+}
+
+#[test]
+fn replay_after_publication_and_before_cursor_save_does_not_duplicate_a_comment() -> Result<()> {
+    if !super::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let stand = Stand {
+        repos: vec![StandRepo {
+            id: 17,
+            owner: "example-org".to_owned(),
+            name: "tasks".to_owned(),
+            issues: vec![pull(58, UPDATED, "automation[bot]")],
+            comments: [(58, vec![comment(1, "human", "Retain this comment")])].into(),
+            ..StandRepo::default()
+        }],
+        facts: [(("example-org/tasks".to_owned(), 58), item_facts(58))].into(),
+        ..Stand::default()
+    }
+    .serve()?;
+    let root = scratch("comment-published-retry")?;
+    let settings = format!("{SETTINGS}repository_comment_reads = [\"example-org/tasks\"]\n");
+    let fetch = || ctx_fetch_in(stand.address, &root, &settings, END, &[], &[]);
+    let first = fetch()?;
+    ensure!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let window = root.join("data/windows/20261027T000000Z-0000");
+    assert!(std::fs::read_to_string(window.join("records.jsonl"))?.contains("#58/comment/1"));
+    // Keep the published window and source checkpoint, but simulate an interrupted cursor save.
+    std::fs::remove_file(root.join("data/cursors.json"))?;
+    let retry = fetch()?;
+    ensure!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    let replay = root.join("data/windows/20261027T000000Z-0001");
+    assert!(!std::fs::read_to_string(replay.join("records.jsonl"))?.contains("#58/comment/1"));
     Ok(())
 }

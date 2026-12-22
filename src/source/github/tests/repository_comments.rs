@@ -363,6 +363,12 @@ fn the_fourth_continuation_hold_warns_and_a_complete_scan_resets_it() -> Result<
     fake.page(&next, page(vec![row(2, TIE, "issues", 58)]));
     let outcome = run(&fake, &request, &configured)?;
     assert!(!stopped_of(&outcome, &stream_id(&tasks()))?);
+    let request = next_request(&request, &outcome)?;
+    let next = listing_url("issues", "2026-10-26T23%3A59%3A59Z");
+    fake.page(
+        &issues_url(&api_base(), &tasks(), WINDOW_END),
+        page(Vec::new()),
+    );
     fake.page(
         &next,
         Page {
@@ -373,6 +379,15 @@ fn the_fourth_continuation_hold_warns_and_a_complete_scan_resets_it() -> Result<
     fake.logged.borrow_mut().clear();
     let outcome = run(&fake, &request, &configured)?;
     assert!(stopped_of(&outcome, &stream_id(&tasks()))?);
+    let state: Value = serde_json::from_slice(&std::fs::read(request.state_dir.join(STATE_FILE))?)?;
+    let retained = state
+        .pointer("/comment_parents/github:example-org~1tasks/comments/comments/items")
+        .and_then(Value::as_object)
+        .context("new spool items")?;
+    assert!(
+        retained.is_empty(),
+        "advancing the cursor must discard its old spool"
+    );
     assert!(!fake
         .logged
         .borrow()
@@ -671,5 +686,204 @@ fn a_quiet_repository_still_reads_its_issue_feed_on_overload_fallback() -> Resul
     assert!(stopped_of(&outcome, &stream_id(&repo))?);
     assert!(pointers(&outcome).contains("github:example-org/tasks#58/comment/101"));
     assert!(fake.get_log.borrow().contains(&feed));
+    Ok(())
+}
+
+#[test]
+fn a_comment_scan_several_times_the_cap_finishes_over_multiple_fetches() -> Result<()> {
+    let fake = subject();
+    let repo = tasks();
+    let stream = stream_id(&repo);
+    let mut request = first_request()?;
+    let config = mode(6)?;
+    let first = listing_url("issues", FIRST);
+    for i in 0_u64..=24 {
+        let from = if i == 0 {
+            first.clone()
+        } else {
+            listing_url("issues", &format!("2026-10-25T09%3A{:02}%3A59Z", i - 1))
+        };
+        let rows = |i| row(i + 1, &format!("2026-10-25T09:{i:02}:00Z"), "issues", 58);
+        let mut response = page(if i == 24 {
+            vec![rows(i)]
+        } else {
+            vec![rows(i), rows(i + 1)]
+        });
+        if i < 24 {
+            response.next = Some(format!("{from}&page=2"));
+        }
+        fake.page(&from, response);
+    }
+    let mut seen = false;
+    let mut attempts = 0;
+    for _ in 0..12 {
+        let outcome = run(&fake, &request, &config)?;
+        attempts += 1;
+        let state_len = std::fs::metadata(request.state_dir.join(STATE_FILE))?.len();
+        assert!(
+            state_len < 32_768,
+            "25 small rows should leave small state: {state_len}"
+        );
+        let cursor = cursor_of(&outcome, &stream)?.context("comment catch-up cursor")?;
+        if !stopped_of(&outcome, &stream)? {
+            assert_eq!(cursor, WINDOW_END);
+            for id in 1..=25 {
+                assert!(
+                    pointers(&outcome)
+                        .contains(&format!("github:example-org/tasks#58/comment/{id}")),
+                    "{id}"
+                );
+            }
+            // The source checkpoint was saved, but this proposal was not applied. A new
+            // collector given the old cursor must still emit each comment exactly once.
+            let retry = run(&fake, &request, &config)?;
+            let comments: Vec<_> = retry
+                .records
+                .iter()
+                .filter(|r| r.pointer.contains("#58/comment/"))
+                .collect();
+            assert_eq!(comments.len(), 25);
+            assert_eq!(
+                comments
+                    .iter()
+                    .map(|r| &r.pointer)
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+                25
+            );
+            assert_eq!(cursor_of(&retry, &stream)?.as_deref(), Some(WINDOW_END));
+            seen = true;
+            break;
+        }
+        assert_eq!(
+            cursor, CURSOR,
+            "partial comment coverage cannot advance the stored watermark"
+        );
+        request.cursors.insert(stream.clone(), cursor);
+    }
+    assert!(seen, "the same comment prefix spent the cap on every fetch");
+    assert!(attempts > 1, "the fixture must exercise durable resume");
+    assert_eq!(
+        fake.get_log
+            .borrow()
+            .iter()
+            .filter(|url| **url == first)
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn unconfirmed_parents_cannot_publish_their_comments() -> Result<()> {
+    let fake = subject();
+    feed(&fake, Vec::new());
+    fake.page(
+        &listing_url("issues", FIRST),
+        page(vec![row(101, TIE, "issues", 60)]),
+    );
+    let url = format!("{}/repos/example-org/tasks/issues/60", api_base());
+    fake.page(
+        &url,
+        Page {
+            kind: PageKind::Missing,
+            ..Page::default()
+        },
+    );
+    let outcome = run(&fake, &first_request()?, &mode(20)?)?;
+    assert!(stopped_of(&outcome, &stream_id(&tasks()))?);
+    assert!(!pointers(&outcome).contains("github:example-org/tasks#60/comment/101"));
+    assert!(fake.get_log.borrow().contains(&url));
+    Ok(())
+}
+
+#[test]
+fn a_truncated_feed_defers_parent_gets_even_with_a_request_left() -> Result<()> {
+    let fake = subject();
+    let repo = tasks();
+    let base = api_base();
+    let mut ten = rest_pull(10);
+    let mut eleven = rest_pull(11);
+    for (item, time) in [
+        (&mut ten, "2026-10-02T00:00:00Z"),
+        (&mut eleven, "2026-10-03T00:00:00Z"),
+    ] {
+        item.as_object_mut()
+            .context("feed item")?
+            .insert("updated_at".to_owned(), json!(time));
+    }
+    let feed = issues_url(&base, &repo, SINCE);
+    let mut opening = page(vec![ten, eleven]);
+    opening.next = Some(format!("{feed}&after=tail"));
+    fake.page(&feed, opening);
+    fake.page(
+        &super::super::records::pull_reviews_url(&base, &repo, 10),
+        page(Vec::new()),
+    );
+    fake.page(
+        &listing_url("issues", FIRST),
+        page(vec![row(1, TIE, "issues", 10), row(2, TIE, "issues", 12)]),
+    );
+    let parent = format!("{base}/repos/example-org/tasks/issues/12");
+    fake.page(&parent, page(vec![rest_pull(12)]));
+    let result = run(&fake, &first_request()?, &mode(5)?)?;
+    assert!(stopped_of(&result, &stream_id(&repo))?);
+    assert_eq!(fake.get_log.borrow().len(), 4);
+    assert!(!fake.get_log.borrow().contains(&parent));
+    assert!(pointers(&result).contains("github:example-org/tasks#10/comment/1"));
+    Ok(())
+}
+
+#[test]
+fn a_second_that_has_not_ended_cannot_use_offset_certification() -> Result<()> {
+    use super::super::cursor_state::rfc3339;
+    use chrono::{SubsecRound as _, TimeDelta, Utc};
+    let fake = subject();
+    let mut request = first_request()?;
+    let second = (Utc::now() + TimeDelta::hours(1)).trunc_subsecs(0);
+    let after = second + TimeDelta::seconds(1);
+    let since = |time| crate::api::client::percent_encode(&rfc3339(time));
+    request.window_end = second + TimeDelta::hours(1);
+    let first = listing_url("issues", FIRST);
+    let boundary = listing_url("issues", &since(second - TimeDelta::seconds(1)));
+    let tail = format!("{boundary}&page=2");
+    let mut opening = page(
+        (1..=100)
+            .map(|id| row(id, &rfc3339(second), "issues", 58))
+            .collect(),
+    );
+    opening.next = Some(format!("{first}&page=2"));
+    fake.page(&first, opening.clone());
+    opening.next = Some(tail.clone());
+    fake.page(&boundary, opening);
+    fake.page(&tail, page(vec![row(101, &rfc3339(second), "issues", 58)]));
+    fake.page(
+        &listing_url("issues", &since(after - TimeDelta::seconds(1))),
+        page(Vec::new()),
+    );
+    let outcome = run(&fake, &request, &mode(20)?)?;
+    assert!(stopped_of(&outcome, &stream_id(&tasks()))?);
+    assert!(!fake.get_log.borrow().contains(&tail));
+    Ok(())
+}
+
+#[test]
+fn exceeding_the_spool_limit_holds_the_cursor_without_saving_the_page() -> Result<()> {
+    use super::super::comments::MAX_SPOOL_BYTES;
+    let fake = subject();
+    let mut oversized = row(9, TIE, "issues", 58);
+    oversized
+        .as_object_mut()
+        .context("fixture comment object")?
+        .insert("body".to_owned(), json!("x".repeat(MAX_SPOOL_BYTES)));
+    fake.page(&listing_url("issues", FIRST), page(vec![oversized]));
+    let request = first_request()?;
+    let outcome = run(&fake, &request, &mode(20)?)?;
+    let stream = stream_id(&tasks());
+    assert_eq!(cursor_of(&outcome, &stream)?.as_deref(), Some(CURSOR));
+    assert!(stopped_of(&outcome, &stream)?);
+    assert_eq!(stop_label(&fake, &stream)?, Some("comment-spool-limit"));
+    assert!(!pointers(&outcome).contains("github:example-org/tasks#58/comment/9"));
+    assert!(std::fs::metadata(request.state_dir.join(STATE_FILE))?.len() < 8_192);
     Ok(())
 }
