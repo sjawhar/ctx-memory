@@ -272,6 +272,10 @@ pub enum Event {
     /// The record of a pending review request, which the source stores only when the request
     /// needs the person.
     ReviewRequest(RequestLine),
+    /// A complete installation listing no longer includes the repository.
+    RepositoryRetired {
+        stream: String,
+    },
 }
 
 impl Event {
@@ -286,6 +290,7 @@ impl Event {
         match self {
             Self::FactsUnread(_) => "facts-unread",
             Self::ReviewRequest(_) => "review-request",
+            Self::RepositoryRetired { .. } => "repository-retired",
         }
     }
 }

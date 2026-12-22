@@ -578,6 +578,9 @@ pub struct Listing {
     /// How many entries the listing gives with no id: they are not read, since no exclusion by
     /// id could be checked against them.
     pub without_id: usize,
+    /// Every page named the same total and all its entries could be read. Callers that use
+    /// absence as evidence also check that the repository IDs are unique across pages.
+    pub complete: bool,
 }
 
 /// What GitHub answered to a read of one repository by its owner and name
@@ -872,6 +875,8 @@ impl GithubClient {
         self.read_tokens_again()?;
         let mut token = self.token(installation)?;
         let mut listing = Listing::default();
+        let mut total = None;
+        let mut complete = true;
         let mut url = Some(format!("{}/installation/repositories?per_page=100", base()));
         while let Some(current) = url {
             // The caller names the installation, so the error says it once.
@@ -914,19 +919,26 @@ impl GithubClient {
                     excerpt(&body)
                 );
             }
+            let count = body.get("total_count").and_then(Value::as_u64);
+            complete &= count.is_some() && total.is_none_or(|total| Some(total) == count);
+            total = count;
             if let Some(items) = body.get("repositories").and_then(Value::as_array) {
                 for item in items {
                     match parse_repo(item) {
                         Some(repository) => listing.repos.push(repository),
                         None if item.get("id").and_then(Value::as_u64).is_none() => {
                             listing.without_id += 1;
+                            complete = false;
                         }
-                        None => {}
+                        None => complete = false,
                     }
                 }
+            } else {
+                complete = false;
             }
             url = link(&headers, "next");
         }
+        listing.complete = complete && total == Some(listing.repos.len() as u64);
         Ok(Some(listing))
     }
 

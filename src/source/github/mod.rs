@@ -47,7 +47,9 @@ use super::{
 };
 use activity::{unchanged_repositories, Asked};
 pub(crate) use collect::RunLimit;
-use collect::{collect_repo, held_after_limit, Collected, Governor, Hold, Reader, Stop};
+use collect::{
+    collect_repo, held_after_limit, Collected, Governor, Hold, Reader, RepositoryFeedMissing, Stop,
+};
 pub(crate) use cursor_state::rewind_cursor;
 use cursor_state::{Position, State};
 pub use events::{Event, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
@@ -469,6 +471,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
 ) -> Result<()> {
     let Planned {
         repos,
+        public_ids,
         withheld,
         any_throttled,
         listing_unread,
@@ -510,28 +513,79 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     let start = starting_repository(&repos, facts.run().map(|run| &*run), previous.as_deref());
     // A start at a repository the deployment excludes is no start: that repository is not read.
     let unplanned = previous.filter(|first| !streams.contains(first) && !withheld.contains(first));
+    let first_stopped = read_repositories(
+        &RepositoryPass {
+            repos: &repos,
+            public_ids: &public_ids,
+            unchanged: &unchanged,
+            start,
+            repo_budget: config.repo_budget,
+        },
+        &hold,
+        api,
+        governor,
+        &mut state,
+        &mut facts,
+        out,
+    )?;
+    hold_unreached(request, &exclusion, unreached, &mut state, out.sink)?;
+    state.first = first_stopped.or(unplanned);
+    finish_source_run(
+        state,
+        &withheld,
+        &streams,
+        any_throttled,
+        facts,
+        &request.state_dir,
+    )
+}
+
+struct RepositoryPass<'a> {
+    repos: &'a [(u64, Repo)],
+    public_ids: &'a BTreeSet<u64>,
+    unchanged: &'a BTreeMap<String, Option<String>>,
+    start: usize,
+    repo_budget: u32,
+}
+
+fn read_repositories<C: GithubApi + ?Sized>(
+    pass: &RepositoryPass<'_>,
+    hold: &Hold<'_>,
+    api: &C,
+    governor: &mut Governor,
+    state: &mut State,
+    facts: &mut Facts<'_>,
+    out: &mut Out<'_>,
+) -> Result<Option<String>> {
     let mut first_stopped = None;
-    // The installation whose repositories were read last. Every installation is listed before
-    // any repository is read, so with a token secret the tokens the listings read can be a long
-    // run old by then: each installation's reads start from the secret's newest version.
+    // Every installation is listed before any repository is read. A token from the listing
+    // may be old by now, so each installation's reads start from the secret's newest version.
     let mut reading = None;
-    for (installation, repo) in repos.iter().cycle().skip(start).take(repos.len()) {
+    let mut missing = MissingFeeds::new();
+    let request = hold.request;
+    for (installation, repo) in pass
+        .repos
+        .iter()
+        .cycle()
+        .skip(pass.start)
+        .take(pass.repos.len())
+    {
         let stream = stream_id(repo);
         let kept = state.skip(&stream, request.cursors.get(&stream).map(String::as_str));
-        let mut reader = Reader::for_repository(api, *installation, governor, config.repo_budget);
+        let mut reader = Reader::for_repository(api, *installation, governor, pass.repo_budget);
         if let Some(reason) = reader.stop_reason() {
             state.unsettle(&stream);
-            let stopped = held_after_limit(&hold, repo, kept, reason, None)
+            let stopped = held_after_limit(hold, repo, kept, reason, None)
                 .inspect(|stopped| state.note_skip(&stream, &stopped.cursor, stopped.skip));
             emit_repository(&stream, stopped, false, out)?;
             continue;
         }
-        let watched = watched_items(&mut facts, &stream);
-        if let Some(head) = unchanged.get(&stream) {
+        let watched = watched_items(facts, &stream);
+        if let Some(head) = pass.unchanged.get(&stream) {
             let collected = unchanged_stream(head.clone(), request, facts.run(), repo, &mut reader);
             let collected = if let Some(reason) = reader.stop_reason() {
-                restore_watched(&mut facts, &stream, &watched);
-                held_after_limit(&hold, repo, kept, reason, Some(collected))?
+                restore_watched(facts, &stream, &watched);
+                held_after_limit(hold, repo, kept, reason, Some(collected))?
             } else {
                 collected
             };
@@ -550,16 +604,29 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             api.read_tokens_again()
                 .inspect(|()| reading = Some(*installation))
         };
-        let collected = fresh
-            .and_then(|()| collect_repo(repo, request, &exclusion, kept, &mut facts, &mut reader));
+        let collected = match fresh
+            .and_then(|()| collect_repo(repo, request, hold.exclusion, kept, facts, &mut reader))
+        {
+            Err(error)
+                if error.is::<RepositoryFeedMissing>() && !pass.public_ids.contains(&repo.id) =>
+            {
+                state.unsettle(&stream);
+                missing
+                    .entry(*installation)
+                    .or_default()
+                    .push((repo.id, stream, error));
+                continue;
+            }
+            result => result,
+        };
         let collected = if let Some(reason) = reader.stop_reason() {
-            restore_watched(&mut facts, &stream, &watched);
-            held_after_limit(&hold, repo, kept, reason, collected.ok())
+            restore_watched(facts, &stream, &watched);
+            held_after_limit(hold, repo, kept, reason, collected.ok())
         } else {
             collected
         };
         mark_stream_state(
-            &mut state,
+            state,
             &stream,
             &collected,
             matches!(facts, Facts::Held),
@@ -567,16 +634,55 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         );
         emit_repository(&stream, collected, matches!(facts, Facts::Held), out)?;
     }
-    hold_unreached(request, &exclusion, unreached, &mut state, out.sink)?;
-    state.first = first_stopped.or(unplanned);
-    finish_source_run(
-        state,
-        &withheld,
-        &streams,
-        any_throttled,
-        facts,
-        &request.state_dir,
-    )
+    finish_missing_feeds(missing, api, governor, state, facts, out)?;
+    Ok(first_stopped)
+}
+
+type MissingFeeds = BTreeMap<u64, Vec<(u64, String, anyhow::Error)>>;
+
+/// Recheck an installation once, after its other reads. A 404 alone does not prove absence.
+fn finish_missing_feeds<C: GithubApi + ?Sized>(
+    missing: MissingFeeds,
+    api: &C,
+    governor: &mut Governor,
+    state: &mut State,
+    facts: &mut Facts<'_>,
+    out: &mut Out<'_>,
+) -> Result<()> {
+    for (installation, failures) in missing {
+        let listing = Reader::new(api, installation, governor)
+            .repositories()
+            .ok()
+            .flatten()
+            .filter(|listing| listing.complete)
+            .and_then(|mut listing| {
+                listing.repos.sort_unstable_by_key(|repo| repo.id);
+                listing
+                    .repos
+                    .is_sorted_by(|first, second| first.id < second.id)
+                    .then_some(listing)
+            });
+        for (id, stream, error) in failures {
+            if listing.as_ref().is_some_and(|listing| {
+                listing
+                    .repos
+                    .binary_search_by_key(&id, |repo| repo.id)
+                    .is_err()
+            }) {
+                state.forget(&stream);
+                if let Some(facts) = facts.run() {
+                    facts.watch.forget_stream(&stream);
+                }
+                (out.log)(Event::RepositoryRetired {
+                    stream: stream.clone(),
+                });
+                (out.sink)(Message::StreamRetired { stream })?;
+            } else {
+                emit_repository(&stream, Err(error), matches!(facts, Facts::Held), out)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `cursor`, the one a GitHub source whose pointers are under `scheme` was given for `stream`,

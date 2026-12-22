@@ -172,6 +172,8 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stopped: bool,
     },
+    /// Ends a planned stream that the source no longer covers, without moving its cursor.
+    StreamRetired { stream: String },
 }
 
 /// A source operation advertised in its hello message.
@@ -835,7 +837,16 @@ impl<'a> Session<'a> {
                 cursor,
                 error,
                 stopped,
-            } => self.accept_stream_end(stream, status, cursor, error, stopped),
+            } => self.accept_stream_end(
+                stream,
+                Some(StreamResult {
+                    status,
+                    cursor,
+                    error,
+                    stopped: stopped && status == StreamStatus::Ok,
+                }),
+            ),
+            Message::StreamRetired { stream } => self.accept_stream_end(stream, None),
         }
     }
 
@@ -961,10 +972,7 @@ impl<'a> Session<'a> {
     fn accept_stream_end(
         &mut self,
         stream: String,
-        status: StreamStatus,
-        cursor: Option<String>,
-        error: Option<String>,
-        stopped: bool,
+        result: Option<StreamResult>,
     ) -> Result<Accepted> {
         if !matches!(self.request, Request::Fetch(_)) {
             bail!("resolve sources must not emit stream_end");
@@ -985,22 +993,18 @@ impl<'a> Session<'a> {
             );
             bail!("{error}");
         }
-        if status == StreamStatus::Ok && cursor.is_none() {
-            bail!("successful stream {stream} did not provide a cursor");
+        if let Some(result) = result {
+            if result.status == StreamStatus::Ok && result.cursor.is_none() {
+                bail!("successful stream {stream} did not provide a cursor");
+            }
+            if result.status == StreamStatus::Error && result.cursor.is_some() {
+                bail!("errored stream {stream} must not provide a cursor");
+            }
+            self.streams.insert(stream.clone(), result);
+        } else if self.records.iter().any(|record| record.stream == stream) {
+            bail!("retired stream {stream} emitted records");
         }
-        if status == StreamStatus::Error && cursor.is_some() {
-            bail!("errored stream {stream} must not provide a cursor");
-        }
-        self.seen_end.insert(stream.clone());
-        self.streams.insert(
-            stream,
-            StreamResult {
-                status,
-                cursor,
-                error,
-                stopped: stopped && status == StreamStatus::Ok,
-            },
-        );
+        self.seen_end.insert(stream);
         Ok(Accepted::StreamEnd)
     }
 
