@@ -71,6 +71,10 @@ impl SlackFailure {
             code: code.to_owned(),
         }
     }
+
+    pub(crate) fn is_thread_not_found(&self) -> bool {
+        self.method == "conversations.replies" && self.code == "thread_not_found"
+    }
 }
 
 impl std::fmt::Display for SlackFailure {
@@ -1419,6 +1423,27 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn only_a_replies_thread_not_found_is_a_gone_thread() {
+        assert!(
+            SlackFailure::new("conversations.replies", "thread_not_found").is_thread_not_found()
+        );
+        for (method, code) in [
+            ("conversations.history", "thread_not_found"),
+            ("conversations.info", "thread_not_found"),
+            ("conversations.replies", "channel_not_found"),
+            (
+                "conversations.replies",
+                "thread_not_found_in_proxy_response",
+            ),
+        ] {
+            assert!(
+                !SlackFailure::new(method, code).is_thread_not_found(),
+                "{method} {code}"
+            );
+        }
     }
 
     #[test]

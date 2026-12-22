@@ -61,6 +61,15 @@ fn captured(file: &File) -> Result<String> {
 /// Runs the test `name` in a child process of this test binary, with `variables` set and the
 /// variables `removed` names unset, and fails when the child fails or runs no test.
 pub(crate) fn run_child(name: &str, variables: &[(&str, &str)], removed: &[&str]) -> Result<()> {
+    run_child_with_stderr(name, variables, removed).map(|_| ())
+}
+
+/// Like [`run_child`], returning the child's standard error for log assertions.
+pub(crate) fn run_child_with_stderr(
+    name: &str,
+    variables: &[(&str, &str)],
+    removed: &[&str],
+) -> Result<String> {
     let stdout = output_file()?;
     let stderr = output_file()?;
     let mut child = std::process::Command::new(std::env::current_exe()?);
@@ -84,7 +93,7 @@ pub(crate) fn run_child(name: &str, variables: &[(&str, &str)], removed: &[&str]
     if !stdout.lines().any(|line| line == "running 1 test") {
         bail!("isolated test {name} ran no tests:\n{stdout}\n{stderr}");
     }
-    Ok(())
+    Ok(stderr)
 }
 
 #[cfg(test)]
