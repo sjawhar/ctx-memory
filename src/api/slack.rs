@@ -1426,6 +1426,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_replies_thread_not_found_is_a_gone_thread() {
+        assert!(
+            SlackFailure::new("conversations.replies", "thread_not_found").is_thread_not_found()
+        );
+        for (method, code) in [
+            ("conversations.history", "thread_not_found"),
+            ("conversations.info", "thread_not_found"),
+            ("conversations.replies", "channel_not_found"),
+            (
+                "conversations.replies",
+                "thread_not_found_in_proxy_response",
+            ),
+        ] {
+            assert!(
+                !SlackFailure::new(method, code).is_thread_not_found(),
+                "{method} {code}"
+            );
+        }
+    }
+
+    #[test]
     fn near_expiry_covers_the_full_fetch_timeout() -> Result<()> {
         let now = DateTime::from_timestamp(1_700_000_000, 0)
             .ok_or_else(|| anyhow::anyhow!("constructing test time"))?;
