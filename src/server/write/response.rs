@@ -117,13 +117,15 @@ pub(super) fn failure_line(route: &str, status: StatusCode, reason: &str) -> Str
 }
 
 /// What every line about a deferred write starts with: one deferred by a rollout's handover,
-/// or by a remote that kept failing its push or did not take it in time. It is not
-/// [`WRITE_FAILED`]: the write did not happen, but the caller is told when to ask again and
-/// this server is not at fault, so an alert on failed writes does not match it.
+/// by a remote that kept failing its push or did not take it in time, or by one that did not
+/// answer the write's first fetch in time. It is not [`WRITE_FAILED`]: the write did not happen,
+/// but the caller is told when to ask again and this server is not at fault, so an alert on
+/// failed writes does not match it.
 const WRITE_DEFERRED: &str = "write deferred: ";
 
 /// The seconds a caller is asked to wait, in `Retry-After`, before it sends again a write whose
-/// pushes the remote kept failing on its own side or did not take within their time limit.
+/// pushes the remote kept failing on its own side or did not take within their time limit, or
+/// whose first fetch the remote did not answer within it.
 ///
 /// The client sends a deferred write again until 180 seconds have passed since its first try,
 /// requests included, so at this pause it tries up to five more times, each with the server's
@@ -142,15 +144,36 @@ pub(super) fn deferred(shared: &Shared, route: &str, message: &str, pause: u64) 
 
 /// Every push of the write failed on the remote's side or was stopped at its time limit, and
 /// the remote does not hold the commit, so nothing was published and the clone is back where
-/// the write found it. The answer is `503` with `Retry-After` of [`REMOTE_PAUSE`] seconds, and
-/// the line on standard error is `write deferred: <route> 503 the remote failed every push on its
-/// own side or did not take it within git's 25 s limit; … <reason>`, where the reason says which:
-/// what git printed for the push, or `timed out`. It starts `the remote failed ` in both cases,
-/// since an alert matches those words.
+/// the write found it. The line on standard error is `write deferred: <route> 503 the remote
+/// failed every push on its own side or did not take it within git's 25 s limit; … <reason>`,
+/// where the reason says which: what git printed for the push, or `timed out`
+/// ([`remote_deferral`]).
 pub(super) fn remote_failed(shared: &Shared, route: &str, message: &str) -> Response {
+    remote_deferral(
+        shared,
+        route,
+        "every push on its own side or did not take it",
+        message,
+    )
+}
+
+/// A fetch the write made before it published anything — its first pull's, the one that puts
+/// the clone back the way the remote has it, or the one before a rebase — was stopped at git's
+/// time limit for a call to the remote, so nothing of the write is on the remote. The line on
+/// standard error is `write deferred: <route> 503 the remote failed to answer the write's fetch
+/// within git's 25 s limit; … <reason>` ([`remote_deferral`]).
+pub(super) fn fetch_stopped(shared: &Shared, route: &str, message: &str) -> Response {
+    remote_deferral(shared, route, "to answer the write's fetch", message)
+}
+
+/// A write deferred because the remote did not take it, or did not answer it, in time: `503`
+/// with `Retry-After` of [`REMOTE_PAUSE`] seconds, and a `write deferred:` line whose reason is
+/// `the remote failed <failed> within git's 25 s limit; ask again in 30 s: <message>`. Every such
+/// reason starts `the remote failed `, the words the alert on a remote that does not take a
+/// write matches: the same remote, slow or down, and the same remedy.
+fn remote_deferral(shared: &Shared, route: &str, failed: &str, message: &str) -> Response {
     let why = format!(
-        "the remote failed every push on its own side or did not take it within git's {} s \
-         limit; ask again in {REMOTE_PAUSE} s",
+        "the remote failed {failed} within git's {} s limit; ask again in {REMOTE_PAUSE} s",
         crate::git::NETWORK_TIMEOUT.as_secs()
     );
     defer(shared, route, &why, message, REMOTE_PAUSE)

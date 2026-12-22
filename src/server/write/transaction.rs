@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{anyhow, Context as _, Result};
 
@@ -16,6 +16,7 @@ use crate::store::{Keep, Store};
 use crate::sweep;
 use crate::tree::record_path;
 
+use self::retries::{retry_line, Retries, RETRY_PAUSE};
 use super::super::{identity::Caller, unpoisoned, Deadline, FindingsCache};
 use super::validation::{
     check, credential_findings, in_the_way, ingest_notes_path, inside_the_tree, is_rules_page,
@@ -24,6 +25,8 @@ use super::validation::{
 use super::{Applied, Change, Edit, Named, Shared, Unheld};
 use crate::tree::instruction_file;
 
+mod retries;
+
 /// Why one write did not happen.
 ///
 /// The answers differ. A caller that asked for something this server will never do is told
@@ -31,8 +34,9 @@ use crate::tree::instruction_file;
 /// write it accepted answers 500, which a caller and a probe both read as "come back", and
 /// which no retry of the same request makes worse. A copy that lost the write lease part-way
 /// through answers 503, as one that never held it does. A remote that kept failing the push
-/// on its own side, or that did not take it within its time limit, is waited out: 503 with
-/// `Retry-After`, which the client sends again.
+/// on its own side, or that did not take it, or answer a fetch the write made before it
+/// published anything, within its time limit, is waited out: 503 with `Retry-After`, which the
+/// client sends again.
 pub(super) enum ApplyError {
     /// The request cannot be applied, whatever the server's state is.
     Caller(anyhow::Error),
@@ -48,58 +52,12 @@ pub(super) enum ApplyError {
     /// time limit, and the remote, asked after the last, does not hold the commit; why. Nothing
     /// was published, so the same write sent again is applied once at most.
     RemoteFailed(String),
-}
-
-/// How many times, in all, a write makes again a push that failed on the remote's side or was
-/// stopped at its time limit without landing.
-///
-/// A remote whose backend failed for a moment takes the next push; one that is down for
-/// minutes is waited out by the client, which sends the write again after the `Retry-After`
-/// the server answers with, while the writer lock is free for other writes. The count is the
-/// write's, not each push's: a write rebased onto a merge publishes twice and shares it.
-const PUSH_RETRIES: u32 = 2;
-
-/// The pause before each push made again. The writer lock is held through it and the caller
-/// waits in its request, so it is kept short: the two add 4 seconds to a write the remote
-/// fails, against the client's 120 second request timeout.
-const PUSH_PAUSE: Duration = Duration::from_secs(2);
-
-/// How long after the server took its request a write may still make a push again.
-///
-/// The client gives up on a request after 120 seconds, and a write its caller gave up on runs
-/// on: a retry that landed after that would publish a record whose caller was told the request
-/// timed out. Each push, and the fetch after a failed one, may take up to
-/// `git::NETWORK_TIMEOUT` (25 s) and then a second while git is asked to stop, and the lease
-/// check before each push reads Cloud Storage, so a retry is not bounded by its own count.
-/// Instead a push is made again only when the request has been in the server less than this,
-/// the identification of its caller and its waits for the index and the tree included, checked
-/// right before the push, after the pause and the lease check; a write that would fail that check
-/// once the pause is over is deferred before the pause ([`Retries::another`]). A retry's push and
-/// its fetch then end within 30 + 26 + 26 = 82 seconds of the request reaching the server, inside
-/// the client's 120. A remote that fails fast, as the one that refused with `(failure)` did, is
-/// retried; a write that got there slowly is deferred to the client at once.
-const RETRY_DEADLINE: Duration = Duration::from_secs(30);
-
-/// What one write may still spend on pushes made again: when its request reached the
-/// server, and how many retries it has made ([`PUSH_RETRIES`], [`RETRY_DEADLINE`]).
-struct Retries {
-    started: Instant,
-    made: u32,
-}
-
-impl Retries {
-    /// Whether a push that did not land at `now` is to be made again: the write has retries left,
-    /// and the request will still have been in the server less than [`RETRY_DEADLINE`] once
-    /// [`PUSH_PAUSE`] has passed. A write that would only wait out the pause and then be deferred
-    /// is deferred at once, so it does not hold the writer lock through the pause: a push stopped
-    /// at git's 25 s limit is nearly always such a write.
-    fn another(&self, now: Instant) -> bool {
-        self.made < PUSH_RETRIES
-            && now
-                .saturating_duration_since(self.started)
-                .saturating_add(PUSH_PAUSE)
-                < RETRY_DEADLINE
-    }
+    /// A fetch the write made before it published anything was stopped at git's time limit for
+    /// a call to the remote: its first pull's ([`pull`]), each time it was made; the one that
+    /// puts a clone `ctx` made back the way the remote has it; or the one before a rebase onto a
+    /// newer main after the remote refused the write's push. Why. Nothing of the write is on the
+    /// remote, so the same write sent again is applied once at most.
+    FetchStopped(String),
 }
 
 impl From<anyhow::Error> for ApplyError {
@@ -115,9 +73,9 @@ impl From<anyhow::Error> for ApplyError {
 /// has moved, every later write and every follow pass fails on a clone that cannot
 /// fast-forward. So the body of the write runs inside [`attempt`], and anything it leaves
 /// behind is thrown away here before the caller is answered. `started` is when the request
-/// reached the server, which bounds the write's retries ([`RETRY_DEADLINE`]). A write whose
-/// `deadline` passed while it waited for the tree is [`Applied::Expired`]: its caller has given
-/// up on it, so it does nothing.
+/// reached the server, which bounds the write's retries ([`retries::RETRY_DEADLINE`]). A write
+/// whose `deadline` passed while it waited for the tree is [`Applied::Expired`]: its caller has
+/// given up on it, so it does nothing.
 pub(super) fn apply(
     shared: &Shared,
     caller: &Caller,
@@ -157,10 +115,7 @@ pub(super) fn apply(
         // one whose caller was told the write failed — a rollback that itself failed leaves
         // it — and this write's push would publish it. A clone that cannot be put back the way
         // the remote has it takes no write until it can.
-        let discarded = repo.discard_strays().context(
-            "the clone holds what the remote does not, and putting it back the way the remote \
-             has it failed, so it takes no write",
-        )?;
+        let discarded = put_back(&repo)?;
         let tainted = shared.tainted();
         shared.untaint();
         if discarded || tainted {
@@ -189,12 +144,12 @@ pub(super) fn apply(
     // Nothing has been written yet, so a failed pull needs no undoing: a fetch stopped at its
     // limit is asked to stop first and removes its locks, and the fast-forward after it is never
     // stopped part way (`Repo::pull_ff_only`).
-    repo.pull_ff_only()?;
+    let mut retries = Retries { started, made: 0 };
+    pull(&repo, &mut retries)?;
     // Where the clone stands before this write touches it. Every way out of `attempt` that is
     // not a published commit comes back here, which removes exactly what this write added.
     let before = repo.head()?;
 
-    let mut retries = Retries { started, made: 0 };
     let outcome = attempt(
         shared,
         &repo,
@@ -255,6 +210,23 @@ pub(super) fn apply(
             "{error:#}"
         ))))),
     }
+}
+
+/// Puts a clone `ctx` made back the way the remote has it ([`Repo::discard_strays`]), and
+/// answers whether it threw anything away. Putting it back starts with a fetch, and one stopped
+/// at git's limit left the clone as it was and the remote untouched, so the write is deferred
+/// ([`ApplyError::FetchStopped`]); any other failure is the server's.
+fn put_back(repo: &Repo) -> Result<bool, ApplyError> {
+    repo.discard_strays().map_err(|error| {
+        if crate::git::stopped_at_its_limit(&error) {
+            ApplyError::FetchStopped(fetch_stopped_why(&error))
+        } else {
+            ApplyError::Server(error.context(
+                "the clone holds what the remote does not, and putting it back the way the \
+                 remote has it failed, so it takes no write",
+            ))
+        }
+    })
 }
 
 /// Checks a stamped change's thread against the store before anything is committed, as a stamp
@@ -633,9 +605,14 @@ fn attempt(
         let guard = |tree: &mut Context| stale_upstream(repo, tree, before, &upstream, edits);
         if let Err(error) = repo.pull_rebase(&author) {
             if !repo.rebase_in_progress() {
-                // No rebase started: the fetch never reached the remote, or the rebase failed
-                // before it replayed anything. That is the server's trouble, not a race the
-                // caller lost, and `apply` puts the clone back.
+                // No rebase started. A fetch stopped at git's limit leaves the remote without
+                // this write, whose push it refused, and `apply` puts the clone back, so the
+                // write is deferred. Otherwise the fetch never reached the remote, or the rebase
+                // failed before it replayed anything: the server's trouble, not a race the caller
+                // lost.
+                if crate::git::stopped_at_its_limit(&error) {
+                    return Err(ApplyError::FetchStopped(fetch_stopped_why(&error)));
+                }
                 return Err(ApplyError::Server(
                     error.context("rebasing the write onto the newer main"),
                 ));
@@ -904,12 +881,12 @@ fn commit_message(change: &Change, paths: &[String], session: &str) -> String {
 /// clone's next pull takes it back, so neither answer loses it.
 ///
 /// A push that failed on the remote's side or was stopped at its time limit, after which the
-/// remote does not hold the commit, is made again after [`PUSH_PAUSE`] while the write has
-/// [`Retries`] left ([`Retries::another`]), each a line on standard error. Each is the same push
-/// of the same commit: nothing in the clone changes between them. Each asks the remote again what
-/// it holds, as every push does: a remote that took the commit after all answers the push as one
-/// it already holds, or git refuses it and [`Repo::push`] finds the commit on the remote, and
-/// either is [`Push::Pushed`].
+/// remote does not hold the commit, is made again after [`RETRY_PAUSE`] while the write has
+/// [`Retries`] left ([`Retries::another`], then [`Retries::inside`] after the pause and the lease
+/// check), each a line on standard error. Each is the same push of the same commit: nothing in
+/// the clone changes between them. Each asks the remote again what it holds, as every push does:
+/// a remote that took the commit after all answers the push as one it already holds, or git
+/// refuses it and [`Repo::push`] finds the commit on the remote, and either is [`Push::Pushed`].
 fn publish(
     shared: &Shared,
     repo: &Repo,
@@ -922,10 +899,10 @@ fn publish(
         if let Some(why) = failed.take() {
             // After the pause and the lease check, which can take a while, and right before
             // the push it would make.
-            if retries.started.elapsed() >= RETRY_DEADLINE {
+            if !retries.inside(Instant::now()) {
                 return Err(ApplyError::RemoteFailed(why));
             }
-            eprintln!("{}", retry_line(retries.made, &why));
+            eprintln!("{}", retry_line("push", retries.made, &why));
         }
         match repo.push()? {
             Push::Pushed => return Ok(None),
@@ -934,23 +911,45 @@ fn publish(
             Push::RemoteFailed(why) if retries.another(Instant::now()) => {
                 retries.made += 1;
                 failed = Some(why);
-                std::thread::sleep(PUSH_PAUSE);
+                std::thread::sleep(RETRY_PAUSE);
             }
             Push::RemoteFailed(why) => return Err(ApplyError::RemoteFailed(why)),
         }
     }
 }
 
-/// The line [`publish`] prints right before it makes a push again, the `retry`th time, one
-/// line as [`one_line`] makes it: `push retried (<retry> of 2, after 2 s): <why>`, where `why`
-/// says the remote does not hold the commit and what git printed for the push before. It is
-/// short ahead of `why`, so the line's 300 characters reach git's own line for the ref. It
-/// does not start `write failed:`, which an alert matches: the write may still land.
-fn retry_line(retry: u32, why: &str) -> String {
-    one_line(&format!(
-        "push retried ({retry} of {PUSH_RETRIES}, after {} s): {why}",
-        PUSH_PAUSE.as_secs()
-    ))
+/// Fast-forwards the clone onto the remote before the write touches it
+/// ([`Repo::pull_ff_only`]). A pull whose fetch was stopped at git's time limit for a call to
+/// the remote ([`crate::git::stopped_at_its_limit`]) has written nothing, here or on the
+/// remote, so it is made again after [`RETRY_PAUSE`] while the write has [`Retries`] left
+/// ([`Retries::another`], then [`Retries::inside`] after the pause), each a `pull retried` line
+/// on standard error, and is otherwise deferred to the client ([`ApplyError::FetchStopped`]).
+/// Any other failure of the pull is the server's, as it was.
+fn pull(repo: &Repo, retries: &mut Retries) -> Result<(), ApplyError> {
+    loop {
+        let Err(error) = repo.pull_ff_only() else {
+            return Ok(());
+        };
+        if !crate::git::stopped_at_its_limit(&error) {
+            return Err(ApplyError::Server(error));
+        }
+        let why = fetch_stopped_why(&error);
+        if !retries.another(Instant::now()) {
+            return Err(ApplyError::FetchStopped(why));
+        }
+        retries.made += 1;
+        std::thread::sleep(RETRY_PAUSE);
+        if !retries.inside(Instant::now()) {
+            return Err(ApplyError::FetchStopped(why));
+        }
+        eprintln!("{}", retry_line("pull", retries.made, &why));
+    }
+}
+
+/// What a write deferred because a fetch it made before publishing anything was stopped at
+/// git's time limit ([`ApplyError::FetchStopped`]) says, with git's own error after it.
+fn fetch_stopped_why(error: &anyhow::Error) -> String {
+    format!("the write's fetch was stopped, so nothing was written: {error:#}")
 }
 
 /// Writes or removes one record file, at `absolute`, which [`inside_the_tree`] returned for

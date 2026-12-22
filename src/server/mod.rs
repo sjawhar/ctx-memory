@@ -2053,12 +2053,13 @@ mod tests {
     /// (`crate::remote`'s `answer_write`): after the pause a `503` with `Retry-After` asks for
     /// ([`crate::remote::deferral_pause`]), while the time since the first try and that pause stay
     /// within [`crate::remote::DEFERRAL_BOUND`]. The handle answers the last status. A `503` is
-    /// answered only for one of two reasons, each matched by the start of its error: the
-    /// deferral of a push the remote did not take ([`REMOTE_DID_NOT_TAKE`], with a `Retry-After`
-    /// the client reads), or a push whose outcome nobody can tell ([`OUTCOME_UNKNOWN`], with no
-    /// `Retry-After` header at all, which the client does not send again). Any other `503` is an
-    /// error, one with a `Retry-After` that does not parse among them, since a client that took it
-    /// for one of those could hide another fault.
+    /// answered only for one of these reasons, each matched by the start of its error: the
+    /// deferral of a push the remote did not take ([`REMOTE_DID_NOT_TAKE`]) or of a write whose
+    /// first pull was stopped ([`FETCH_STOPPED`]), each with a `Retry-After` the client reads, or
+    /// a push whose outcome nobody can tell ([`OUTCOME_UNKNOWN`], with no `Retry-After` header at
+    /// all, which the client does not send again). Any other `503` is an error, one with a
+    /// `Retry-After` that does not parse among them, since a client that took it for one of those
+    /// could hide another fault.
     fn send_write_untimed(
         address: std::net::SocketAddr,
         route: &'static str,
@@ -2088,7 +2089,10 @@ mod tests {
                     .unwrap_or_default();
                 match (asked, pause) {
                     (false, _) if error.starts_with(OUTCOME_UNKNOWN) => return Ok(status),
-                    (true, Some(pause)) if error.starts_with(REMOTE_DID_NOT_TAKE) => {
+                    (true, Some(pause))
+                        if error.starts_with(REMOTE_DID_NOT_TAKE)
+                            || error.starts_with(FETCH_STOPPED) =>
+                    {
                         if started.elapsed().saturating_add(pause) > crate::remote::DEFERRAL_BOUND {
                             return Ok(status);
                         }
@@ -2106,6 +2110,10 @@ mod tests {
     /// How the error of a write deferred for a push the remote did not take starts: what
     /// `git::Repo::push` says when the remote does not hold the commit.
     const REMOTE_DID_NOT_TAKE: &str = "the remote does not hold the commit";
+
+    /// How the error of a write deferred because its first pull was stopped at git's time limit
+    /// starts (`server::write::transaction`'s `pull`).
+    const FETCH_STOPPED: &str = "the write's fetch was stopped";
 
     /// How the error of a write whose push nobody can tell the outcome of starts
     /// (`server::write::answer_write`).
@@ -2449,18 +2457,19 @@ mod tests {
     /// and the tree is free. The marker routes reach their own check of the window, which this
     /// tree does not hold, and answer it `400`: served, not dropped.
     ///
-    /// The write is the one request that also pushes, and on a machine loaded far enough a push
-    /// to the local remote, and the look at the remote after it, can outlast their time limit
-    /// (`git::NETWORK_TIMEOUT`). The server then answers `503`: deferred with `Retry-After` when
-    /// the remote does not hold the commit, or with none when the look failed too and the outcome
-    /// is unknown. Both are correct answers about a slow remote, not this test's subject, and
-    /// `server_write`'s `stopped_push` module covers each:
-    /// `a_push_stopped_before_it_landed_is_deferred_and_put_back` and
-    /// `a_push_stopped_whose_remote_cannot_be_read_is_unknown_and_not_deferred`. So the write is
-    /// sent as the client sends it ([`send_write_untimed`]), and ends in `200`, in that deferral
-    /// once the client would stop sending it again, or in the unknown outcome, each `503` matched
-    /// by its reason; never in `504`, a default deadline this test exists to catch, never in
-    /// `500`, and never in another `503`.
+    /// The write is the one request that also reaches the remote with its pull and its push, and
+    /// on a machine loaded far enough either, and the look at the remote after a push, can
+    /// outlast their time limit (`git::NETWORK_TIMEOUT`). The server then answers `503`: deferred
+    /// with `Retry-After` when the write's pull was stopped or the remote does not hold the
+    /// commit, or with none when the look failed too and the outcome is unknown. These are correct
+    /// answers about a slow remote, not this test's subject, and `server_write` covers each:
+    /// `stopped_pull::a_write_whose_pull_is_stopped_is_deferred`,
+    /// `stopped_push::a_push_stopped_before_it_landed_is_deferred_and_put_back` and
+    /// `stopped_push::a_push_stopped_whose_remote_cannot_be_read_is_unknown_and_not_deferred`. So
+    /// the write is sent as the client sends it ([`send_write_untimed`]), and ends in `200`, in a
+    /// deferral once the client would stop sending it again, or in the unknown outcome, each
+    /// `503` matched by its reason; never in `504`, a default deadline this test exists to catch,
+    /// never in `500`, and never in another `503`.
     #[test]
     fn a_request_with_no_deadline_is_served_as_before() -> Result<()> {
         let answers = waits_then_answers("none", false)?;
