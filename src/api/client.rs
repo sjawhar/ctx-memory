@@ -309,6 +309,31 @@ pub(crate) fn post_read_json(
     )?)
 }
 
+/// Sends one JSON POST that the caller knows is read-only, with `headers` beside the bearer, and
+/// answers as [`get_read_json_answer`] does. An answer of Server-Sent Events
+/// (`text/event-stream`), which a Model Context Protocol server may send in place of JSON, is the
+/// array of the JSON values its events carry ([`event_data`]), in the order they came. One
+/// attempt may take as long as the whole read deadline, since a tool such as a document's text
+/// can export the document before it answers.
+pub(crate) fn post_read_json_answer(
+    url: &str,
+    bearer: &str,
+    body: &Value,
+    headers: &[(&str, String)],
+    deadline: Instant,
+) -> Result<JsonAnswer> {
+    let mut request = authorized(read_client()?.post(url), bearer).json(body);
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    body_answer(
+        send_read(request, "POST", url, deadline, READ_DEADLINE)?,
+        "POST",
+        Answer::Data,
+        true,
+    )
+}
+
 /// Percent-encodes `value` for a URL path segment or query value, so every byte outside
 /// RFC 3986's unreserved set arrives as data. A raw `+`, `&`, `#`, `/`, `@`, or space would
 /// otherwise change the shape of the URL — GitHub answers `404` for a branch such as
@@ -466,6 +491,17 @@ fn json_reply(response: Response, method: &str, answer: Answer) -> Result<JsonRe
 /// What [`json_reply`] answers, with the body's own failure kept beside the status and headers:
 /// only a success whose body ended early, a [`NoAnswer`], is the error.
 fn json_answer(response: Response, method: &str, answer: Answer) -> Result<JsonAnswer> {
+    body_answer(response, method, answer, false)
+}
+
+/// What [`json_answer`] answers; with `events`, an answer whose content type is
+/// `text/event-stream` is read as [`event_data`] reads it, and any other as JSON.
+fn body_answer(
+    response: Response,
+    method: &str,
+    answer: Answer,
+    events: bool,
+) -> Result<JsonAnswer> {
     let status = response.status();
     let headers = response.headers().clone();
     let url = response.url().clone();
@@ -495,8 +531,59 @@ fn json_answer(response: Response, method: &str, answer: Answer) -> Result<JsonA
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("no content type");
-    let value = parse_json(&body, status, &request, answer, content_type);
+    let value = if events && is_event_stream(content_type) {
+        event_data(&body, status, &request)
+    } else {
+        parse_json(&body, status, &request, answer, content_type)
+    };
     Ok((status, headers, value))
+}
+
+/// Whether `content_type` names Server-Sent Events, whatever parameters follow it.
+fn is_event_stream(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+/// The JSON values the events of the event stream `body` carry, as an array in the order they
+/// came. An event is the lines before a blank line, and its data the values of its `data:` lines
+/// joined by newlines, each without the one space after the colon, as the Server-Sent Events
+/// format defines them; a comment line (`:`) and the other fields (`event:`, `id:`, `retry:`)
+/// carry nothing read here, and an event whose data is blank is none. The last event counts even
+/// when no blank line ends it. An event whose data is not JSON fails the answer as a body that is
+/// not JSON does ([`parse_json`]).
+fn event_data(body: &str, status: StatusCode, request: &str) -> Result<Value> {
+    let mut values = Vec::new();
+    let mut data: Option<String> = None;
+    for line in body.lines().chain(std::iter::once("")) {
+        if line.is_empty() {
+            if let Some(event) = data.take().filter(|event| !event.trim().is_empty()) {
+                values.push(parse_json(
+                    &event,
+                    status,
+                    request,
+                    Answer::Data,
+                    "text/event-stream",
+                )?);
+            }
+            continue;
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        if field != "data" {
+            continue;
+        }
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match &mut data {
+            Some(event) => {
+                event.push('\n');
+                event.push_str(value);
+            }
+            None => data = Some(value.to_owned()),
+        }
+    }
+    Ok(Value::Array(values))
 }
 
 /// `body` as JSON; an empty body is `null`. A body that is not JSON says so first, then which

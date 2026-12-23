@@ -1,4 +1,6 @@
-//! Google Workspace APIs called directly with the signed-in user's OAuth credential.
+//! Google Workspace, called with the signed-in user's OAuth credential: the Gmail, Drive and
+//! Calendar MCP servers ([`Mcp`]), and the REST APIs the sources call until each moves to them
+//! ([`Google`]).
 //!
 //! The credential is named `google` and comes from `credentials::load`: a Secret Manager
 //! version in Google Cloud, and a file or an environment variable on a dev box. A source runs
@@ -17,6 +19,27 @@ use serde_json::Value;
 
 use crate::api::client;
 use crate::credentials::{self, Secret};
+
+mod mcp;
+pub mod usage;
+
+pub use mcp::{pacific_date, DailyLimit, Mcp, Product, ToolError};
+pub use usage::Usage;
+
+// The loopback server the fake Google answers on, for the tests in this crate.
+#[cfg(test)]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "the Slack source's tests load the same shared test server as their own module"
+)]
+#[path = "../../tests/support/fake_http.rs"]
+pub(crate) mod fake_http;
+
+// The fake Google the integration tests use, for the tests in this crate: a source's tests point
+// `Mcp::for_test` at its base.
+#[cfg(test)]
+#[path = "../../tests/support/fake_google.rs"]
+pub(crate) mod fake_google;
 
 /// Every Workspace API used here is served under this host.
 const DEFAULT_API_BASE: &str = "https://www.googleapis.com";
@@ -177,7 +200,7 @@ impl Google {
     pub fn load() -> Result<Self> {
         Ok(Self {
             base: api_base(),
-            token: cached_token()?,
+            token: cached_token(&credentials::load(CREDENTIAL)?)?,
             transient_retries: client::RetryRun::new(),
         })
     }
@@ -587,13 +610,16 @@ fn error_message(body: &Value) -> String {
 }
 
 fn api_base() -> String {
+    base_override().unwrap_or_else(|| DEFAULT_API_BASE.to_owned())
+}
+
+/// The host `CTX_GOOGLE_API_BASE` puts in place of Google's, without a trailing slash, when it
+/// is set.
+fn base_override() -> Option<String> {
     std::env::var(API_BASE_VAR)
         .ok()
         .filter(|base| !base.trim().is_empty())
-        .map_or_else(
-            || DEFAULT_API_BASE.to_owned(),
-            |base| base.trim_end_matches('/').to_owned(),
-        )
+        .map(|base| base.trim_end_matches('/').to_owned())
 }
 
 fn token_url() -> String {
@@ -603,21 +629,18 @@ fn token_url() -> String {
     {
         return url;
     }
-    match std::env::var(API_BASE_VAR)
-        .ok()
-        .filter(|base| !base.trim().is_empty())
-    {
-        Some(base) => format!("{}/token", base.trim_end_matches('/')),
-        None => DEFAULT_TOKEN_URL.to_owned(),
-    }
+    base_override().map_or_else(
+        || DEFAULT_TOKEN_URL.to_owned(),
+        |base| format!("{base}/token"),
+    )
 }
 
 /// One access token per credential, shared by every Google source in a run.
 static TOKEN_CACHE: LazyLock<Mutex<BTreeMap<String, (String, Instant)>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-fn cached_token() -> Result<String> {
-    let credential = credentials::load(CREDENTIAL)?;
+/// An access token for `credential`, the cached one until shortly before it expires.
+fn cached_token(credential: &Secret) -> Result<String> {
     let token_url = token_url();
     let key = format!("{token_url}\n{}", credential.expose());
     let mut cache = TOKEN_CACHE
@@ -628,7 +651,7 @@ fn cached_token() -> Result<String> {
             return Ok(token.clone());
         }
     }
-    let token = Token::refresh(&credential, &token_url)?;
+    let token = Token::refresh(credential, &token_url)?;
     let lifetime = token
         .expires_in
         .and_then(|seconds| u64::try_from(seconds).ok())
