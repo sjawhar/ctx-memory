@@ -71,7 +71,7 @@ fn model_proxy_refuses_a_non_loopback_listener() -> Result<()> {
 fn model_proxy_replaces_headers_refreshes_on_401_and_reuses_fresh_tokens() -> Result<()> {
     let now = chrono::Utc::now().timestamp();
     let tokens = Arc::new(
-        [3600, 240, 3600]
+        [3600, 240, 3600, 3600, 3600]
             .into_iter()
             .enumerate()
             .map(|(index, lifetime)| {
@@ -95,13 +95,20 @@ fn model_proxy_replaces_headers_refreshes_on_401_and_reuses_fresh_tokens() -> Re
     let received = Arc::clone(&sent);
     let upstream = serve("proxy gateway", move |request, body| {
         let n = received.fetch_add(1, Ordering::SeqCst) + 1;
-        let expected = tokens.get(n.min(3) - 1).context("expected model token")?;
+        let index = match n {
+            1..=3 => n - 1,
+            4 => 2,
+            5 => 3,
+            6 => 4,
+            _ => anyhow::bail!("unexpected extra upstream request"),
+        };
+        let expected = tokens.get(index).context("expected model token")?;
         ensure!(request.method == "POST" && request.target == "/v1/messages?stream=1");
         ensure!(body == b"firstsecond");
         ensure!(request.headers.get("authorization") == Some(&format!("Bearer {expected}")));
         ensure!(request.headers.get("x-api-key") == Some(expected));
         ensure!(!request.headers.values().any(|v| v.contains("old-key")));
-        if n == 1 {
+        if matches!(n, 1 | 4 | 5) {
             return Ok(Response::json(401, "expired"));
         }
         Ok(Response::json(200, "data: 1data: 2"))
@@ -110,18 +117,23 @@ fn model_proxy_replaces_headers_refreshes_on_401_and_reuses_fresh_tokens() -> Re
     let http = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()?;
-    for _ in 0..3 {
+    for (status, body) in [
+        (200, "data: 1data: 2"),
+        (200, "data: 1data: 2"),
+        (401, "expired"),
+        (200, "data: 1data: 2"),
+    ] {
         let reply = http
             .post(format!("http://127.0.0.1:{port}/v1/messages?stream=1"))
             .header("Authorization", "Bearer old-key")
             .header("x-api-key", "old-key")
             .body("firstsecond")
             .send()?;
-        assert_eq!(reply.status(), 200);
-        assert_eq!(reply.text()?, "data: 1data: 2");
+        assert_eq!(reply.status(), status);
+        assert_eq!(reply.text()?, body);
     }
-    assert_eq!(counter.load(Ordering::SeqCst), 3);
-    assert_eq!(sent.load(Ordering::SeqCst), 4);
+    assert_eq!(counter.load(Ordering::SeqCst), 5);
+    assert_eq!(sent.load(Ordering::SeqCst), 6);
     proxy.0.kill()?;
     proxy.0.wait()?;
     let mut output = String::new();

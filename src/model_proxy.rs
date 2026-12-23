@@ -51,7 +51,7 @@ pub(crate) fn run(listen: SocketAddr, upstream: &Url, out: &mut dyn Write) -> Re
             .http1_only()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(600))
+            .read_timeout(Duration::from_secs(600))
             .build()?,
         tokens: Tokens::new()?,
     });
@@ -100,7 +100,7 @@ impl Proxy {
             drop(response);
             let token = self.tokens.get(Some(&token)).await?;
             let mut retry = authenticated(request, &token)?;
-            if let Some(mut upload) = replay {
+            if let Some(mut upload) = replay.take() {
                 let copy = upload.replay().await?;
                 retry = retry.body(reqwest::Body::wrap_stream(ReaderStream::new(copy)));
             }
@@ -112,7 +112,11 @@ impl Proxy {
         let status = response.status();
         let mut headers = response.headers().clone();
         strip_hop_headers(&mut headers);
-        let mut downstream = Response::new(Body::from_stream(response.bytes_stream()));
+        let response_body = response.bytes_stream().inspect(move |_| {
+            // An upstream response can start while the first upload is still being read.
+            let _keep_upload_alive = &replay;
+        });
+        let mut downstream = Response::new(Body::from_stream(response_body));
         *downstream.status_mut() = status;
         *downstream.headers_mut() = headers;
         Ok(downstream)
