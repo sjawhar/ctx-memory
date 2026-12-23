@@ -1,7 +1,7 @@
-//! `[[ingest.rewind]]` through the `ctx` binary, on a Calendar source against the fake Google
-//! API. The first fetch whose window ends at or after an entry's `at` reads that calendar by time
-//! from the entry's `from`, keeping its sync token, says so in one line, and stores nothing the
-//! calendar delivered before; every other calendar reads on from its own token, and so does that
+//! `[[ingest.rewind]]` through the `ctx` binary, on a Calendar source against the fake Google's
+//! Calendar MCP server. The first fetch whose window ends at or after an entry's `at` lists that
+//! calendar from the entry's `from`, says so in one line, and stores nothing the calendar
+//! delivered before; every other calendar lists on from its own cursor, and so does that
 //! calendar in every later fetch. The record of an applied rewind is written before the cursors
 //! move, so a fetch stopped between the two, or a lost record, applies the rewind once more and
 //! stores nothing twice. A malformed entry stops the fetch before it reads anything, and a fetch
@@ -12,13 +12,13 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 
 use anyhow::{bail, Context as _, Result};
-use chrono::{DateTime, Duration, SecondsFormat, SubsecRound as _, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, SecondsFormat, SubsecRound as _, Utc};
 use ctx_memory::lease::Lease;
 use serde_json::{json, Value};
 
 use crate::fixtures::{remove_scratch, scratch};
 use crate::support::fake_gcs::FakeGcs;
-use crate::support::fake_google::FakeGoogle;
+use crate::support::fake_google::{FakeGoogle, McpReply, McpRoute};
 use crate::support::fake_http::FakeHttp;
 use crate::support::windows::published_manifests;
 
@@ -29,7 +29,7 @@ fn rfc3339(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// An event of `calendar` that starts at `start` and lasts an hour.
+/// The event `id`, which starts at `start`, lasts an hour and was last updated when it starts.
 fn event(id: &str, start: DateTime<Utc>) -> Value {
     json!({
         "id": id,
@@ -41,7 +41,8 @@ fn event(id: &str, start: DateTime<Utc>) -> Value {
 }
 
 /// The times a test runs at: four window ends ten minutes apart, the last ten minutes ago, and
-/// the rewind's `from`, two days before the first.
+/// the rewind's `from`, three days before the first: earlier than the day before its backfill's
+/// start, where the first fetch's listing begins.
 struct Times {
     ends: [DateTime<Utc>; 4],
     from: DateTime<Utc>,
@@ -51,36 +52,43 @@ fn times() -> Times {
     let now = Utc::now().trunc_subsecs(0);
     let ends = [40, 30, 20, 10].map(|minutes| now - Duration::minutes(minutes));
     Times {
-        from: ends[0] - Duration::hours(48),
+        from: ends[0] - Duration::hours(72),
         ends,
     }
 }
 
-/// The fake Google API for two calendars. A listing by time from the start of the first fetch's
-/// backfill names each calendar's recent event; the listing a rewind makes, which asks for
-/// deleted events too, also names `primary`'s old event, dated after `from` and before that
-/// backfill, which no fetch read before. Each calendar's sync token names no change.
+/// When a listing's arguments start, read in UTC as the source writes them.
+fn listed_from(arguments: &Value) -> Option<DateTime<Utc>> {
+    let start = arguments.get("startTime")?.as_str()?;
+    NaiveDateTime::parse_from_str(start, "%Y-%m-%dT%H:%M:%S")
+        .ok()
+        .map(|start| start.and_utc())
+}
+
+/// The fake Google's Calendar MCP server for two calendars. Each listing names each calendar's
+/// recent event; a listing of `primary` that starts at or before its old event, dated after
+/// `from` and earlier than any fetch's listing reaches without a rewind, names that one too.
 fn calendar_api(times: &Times) -> Result<FakeGoogle> {
     let recent = event("EVENT-RECENT", times.ends[0] - Duration::hours(2));
-    let old = event("EVENT-OLD", times.from + Duration::hours(1));
+    let old_start = times.from + Duration::hours(1);
+    let old = event("EVENT-OLD", old_start);
     let team = event("EVENT-TEAM", times.ends[0] - Duration::hours(3));
-    let synced = |token: &str| json!({"items": [], "nextSyncToken": token});
-    FakeGoogle::start(vec![
-        (
-            // Only the rewound listing asks for deleted events; only `primary` is rewound here.
-            "showDeleted=true",
-            json!({"items": [old, recent.clone()], "nextSyncToken": "sync-3"}),
-        ),
-        ("syncToken=sync-2", synced("sync-2")),
-        ("syncToken=team-2", synced("team-2")),
-        (
-            "/calendars/primary/events",
-            json!({"items": [recent], "nextSyncToken": "sync-2"}),
-        ),
-        (
-            "/calendars/team%40example.org/events",
-            json!({"items": [team], "nextSyncToken": "team-2"}),
-        ),
+    let listing = |calendar: &'static str, events: Vec<Value>| {
+        McpRoute::new(
+            "calendar",
+            "list_events",
+            McpReply::Structured(json!({ "events": events })),
+        )
+        .when(move |arguments| arguments.get("calendarId") == Some(&json!(calendar)))
+    };
+    FakeGoogle::start_mcp(vec![
+        // Only a rewound listing reaches back to the old event; only `primary` is rewound here.
+        listing(PRIMARY, vec![old, recent.clone()]).when(move |arguments| {
+            arguments.get("calendarId") == Some(&json!(PRIMARY))
+                && listed_from(arguments).is_some_and(|start| start <= old_start)
+        }),
+        listing(PRIMARY, vec![recent]),
+        listing(TEAM, vec![team]),
     ])
 }
 
@@ -176,10 +184,9 @@ fn assert_ok(output: &Output) {
     );
 }
 
-/// The cursor a rewind from `from` hands `primary`: the time, and the sync token it keeps.
+/// The cursor a rewind from `from` hands `primary`: the bare time, which a calendar lists from.
 fn handed(from: DateTime<Utc>) -> String {
-    let time = rfc3339(from);
-    format!("{time}/{time}#sync-2")
+    rfc3339(from)
 }
 
 /// Asserts that `lines` is one rewind line, of `primary` from `from`.
@@ -195,10 +202,10 @@ fn assert_rewound(lines: &[String], from: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
-/// The first fetch stores each calendar's recent event. The second, at the entry's `at`, reads
-/// `primary` by time from `from` with its sync token kept, stores the old event and not the
-/// recent one again. The third reads on from the cursor the second stored. Control: `team`,
-/// which no entry names, reads on from its own token in every fetch.
+/// The first fetch stores each calendar's recent event. The second, at the entry's `at`, lists
+/// `primary` from `from`, stores the old event and not the recent one again. The third reads on
+/// from the cursor the second stored. Control: `team`, which no entry names, reads on from its
+/// own cursor in every fetch.
 #[test]
 fn a_rewind_reads_its_calendar_from_its_time_once() -> Result<()> {
     let times = times();

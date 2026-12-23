@@ -22,17 +22,15 @@ fn public_record_converters_are_available_to_downstream_crates() -> Result<()> {
         "id": "0123456789abcdef",
         "threadId": "fedcba9876543210",
         "internalDate": "1792951800000",
-        "payload": {
-            "headers": [
-                {"name": "From", "value": "alice@example.com"},
-                {"name": "Subject", "value": "Example"}
-            ]
-        }
+        "sender": "alice@example.com",
+        "subject": "Example",
+        "plaintextBody": "hello"
     }))?;
 
     assert_eq!(slack_record.pointer, "slack:C0EXAMPLE01/1792951800.000100");
     assert_eq!(slack_record.author.as_deref(), Some("Alice"));
     assert_eq!(gmail_record.pointer, "gmail:0123456789abcdef");
     assert_eq!(gmail_record.title.as_deref(), Some("Example"));
+    assert_eq!(gmail_record.author.as_deref(), Some("alice@example.com"));
     Ok(())
 }

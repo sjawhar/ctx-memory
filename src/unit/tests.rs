@@ -844,6 +844,58 @@ fn gmail_relay_tiers_follow_the_original_sender() -> Result<()> {
     Ok(())
 }
 
+/// Gmail's MCP tools give no `X-Original-From`, `List-Post` or `Reply-To`, so the mail a Google
+/// Group relays for another sender would read as the group's own and take a colleague's tier from
+/// the group's address. Google Groups writes that sender into the display name of the group's
+/// address, `'<Name>' via <Group>`, which the message's `addressDisplayNames` gives: such a
+/// message is a relay whose original sender is unknown, and takes the tier of anyone else's mail.
+/// Control: the group's mail under its own name is no relay and takes the colleague's tier.
+#[test]
+fn mcp_mail_a_google_group_relays_is_a_relay_of_an_unknown_sender() -> Result<()> {
+    use crate::eligibility::AuthorKind;
+    use crate::extract::tier::{tier, Facts};
+    use crate::extract_toml::Config;
+    use serde_json::json;
+
+    let config = Config::from_json(&json!({"tiers": {"email_domains": ["example.com"]}}))?;
+    for (name, relayed, want_tier) in [
+        ("'Outside' via Announcements", true, 1),
+        ("\"'outside@partner.example' via Announcements\"", true, 1),
+        ("'O'Brien' via Announcements", true, 1),
+        ("Announcements", false, 2),
+        ("Ada via phone", false, 2),
+    ] {
+        let record = crate::source::gmail::record_from_message(&json!({
+            "id": "0000000000000001",
+            "threadId": "cccccccccccccccc",
+            "internalDate": "1792944000000",
+            "sender": "announcements@example.com",
+            "addressDisplayNames": [
+                {"emailAddress": "announcements@example.com", "displayName": name}
+            ],
+            "subject": "Release notes",
+            "plaintextBody": "The release notes are out."
+        }))?;
+        let relay = crate::source::gmail::relay(&record.raw);
+        assert_eq!(
+            relay.as_ref().map(|relay| relay.original.as_deref()),
+            relayed.then_some(None),
+            "{name}"
+        );
+        let facts = Facts {
+            kind: Some("gmail"),
+            stream: &record.stream,
+            author: record.author.as_deref(),
+            author_id: None,
+            gmail_relay: relay.as_ref(),
+            author_kind: AuthorKind::Person,
+            title: record.title.as_deref(),
+        };
+        assert_eq!(tier(&facts, &config), want_tier, "{name}");
+    }
+    Ok(())
+}
+
 /// Removes a scratch directory when it goes out of scope, a failed assert's unwinding included.
 struct RemoveOnDrop(PathBuf);
 

@@ -9,8 +9,19 @@ use ctx_memory::source;
 use serde_json::{json, Value};
 
 use crate::fixtures::{fetch_request, remove_scratch, run_conformance, scratch, source_spec};
-use crate::support::fake_google::{clear_google_environment, FakeGoogle, McpReply, McpRoute};
+use crate::support::fake_google::{
+    clear_google_environment, FakeGoogle, McpReply, McpRoute, ACCESS_TOKEN,
+};
 use crate::support::fake_http::FakeHttp;
+
+/// The `list_events` route that answers every listing with `events`.
+fn calendar_listing(events: &Value) -> McpRoute {
+    McpRoute::new(
+        "calendar",
+        "list_events",
+        McpReply::Structured(json!({ "events": events })),
+    )
+}
 
 #[test]
 fn calendar_fetch_calls_the_configured_calendar_id() -> Result<()> {
@@ -18,20 +29,15 @@ fn calendar_fetch_calls_the_configured_calendar_id() -> Result<()> {
         return Ok(());
     }
     let root = scratch("calendar-id")?;
-    let server = FakeGoogle::start(vec![(
-        "/calendar/v3/calendars/team%40example.com/events",
-        json!({
-            "items": [{
-                "id": "EVENT-EXAMPLE",
-                "summary": "Weekly sync",
-                "updated": "2026-10-25T17:00:00Z",
-                "start": {"dateTime": "2026-10-25T09:00:00Z"},
-                "end": {"dateTime": "2026-10-25T10:00:00Z"},
-                "attendees": [{"email": "alice@example.com", "responseStatus": "accepted"}]
-            }],
-            "nextSyncToken": "sync-2"
-        }),
-    )])?;
+    let server = FakeGoogle::start_mcp(vec![calendar_listing(&json!([{
+        "id": "EVENT-EXAMPLE",
+        "summary": "Weekly sync",
+        "updated": "2026-10-25T17:00:00Z",
+        "start": {"dateTime": "2026-10-25T09:00:00Z"},
+        "end": {"dateTime": "2026-10-25T10:00:00Z"},
+        "attendees": [{"email": "alice@example.com", "responseStatus": "accepted"}]
+    }]))
+    .when(|arguments| arguments.get("calendarId") == Some(&json!("team@example.com")))])?;
     server.use_in_environment("ya29.calendar-test");
 
     let spec = source_spec("calendar", "calendars = [\"team@example.com\"]\n")?;
@@ -43,17 +49,18 @@ fn calendar_fetch_calls_the_configured_calendar_id() -> Result<()> {
     )?;
     let source = source::open(&spec, "gcal")?;
     let outcome = run_conformance(source.as_ref(), &request);
-    let requests = server.requests()?;
+    let calls = server.mcp_calls()?;
 
     clear_google_environment();
     remove_scratch(&root)?;
 
     assert!(!outcome.has_errors(), "{:#?}", outcome.error);
-    assert!(
-        requests
+    assert_eq!(
+        calls
             .iter()
-            .any(|request| request.contains("team%40example.com")),
-        "{requests:?}"
+            .map(|call| (call.tool.as_str(), call.arguments.get("calendarId")))
+            .collect::<Vec<_>>(),
+        [("list_events", Some(&json!("team@example.com")))]
     );
     let record = outcome
         .records
@@ -66,20 +73,15 @@ fn calendar_fetch_calls_the_configured_calendar_id() -> Result<()> {
         .get("team@example.com")
         .and_then(|stream| stream.cursor.clone())
         .context("the calendar stream proposed a cursor")?;
-    // The cursor names the sync token Google gave, and the time the calendar is stored
-    // through, which a run whose token Google refuses lists from.
-    let (token, stored_through) = cursor
-        .rsplit_once('@')
-        .context("the cursor carries the time it is stored through")?;
-    assert_eq!(token, "sync-2");
-    DateTime::parse_from_rfc3339(stored_through)
-        .with_context(|| format!("parsing {stored_through}"))?;
+    // The cursor names the time the calendar is stored through, the window end, which the next
+    // fetch lists from.
+    assert_eq!(cursor, "2026-10-25T18:00:00Z");
     Ok(())
 }
 
 /// A listing expands a yearly series with no end into decades of instances. Through the real
-/// HTTP client, the fetch asks Google for nothing past the horizon, 400 days past the window end,
-/// and records nothing past it even from a reply that holds more.
+/// HTTP client, the fetch asks Google's Calendar MCP server for nothing past the horizon, 400
+/// days past the window end, and records nothing past it even from a reply that holds more.
 #[test]
 fn a_calendar_fetch_records_a_yearly_series_only_up_to_its_horizon() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
@@ -91,17 +93,15 @@ fn a_calendar_fetch_records_a_yearly_series_only_up_to_its_horizon() -> Result<(
             json!({
                 "id": format!("BIRTHDAY-EXAMPLE_{year}1103"),
                 "summary": "Ada Lovelace's birthday",
-                "eventType": "birthday",
+                "updated": "2026-01-05T10:00:00Z",
+                "eventType": "BIRTHDAY",
                 "recurringEventId": "BIRTHDAY-EXAMPLE",
                 "start": {"date": format!("{year}-11-03")},
                 "end": {"date": format!("{year}-11-04")}
             })
         })
         .collect::<Vec<_>>();
-    let server = FakeGoogle::start(vec![(
-        "/calendar/v3/calendars/team%40example.com/events",
-        json!({"items": instances, "nextSyncToken": "sync-2"}),
-    )])?;
+    let server = FakeGoogle::start_mcp(vec![calendar_listing(&json!(instances))])?;
     server.use_in_environment("ya29.calendar-test");
 
     let spec = source_spec("calendar", "calendars = [\"team@example.com\"]\n")?;
@@ -113,21 +113,26 @@ fn a_calendar_fetch_records_a_yearly_series_only_up_to_its_horizon() -> Result<(
     )?;
     let source = source::open(&spec, "gcal")?;
     let outcome = run_conformance(source.as_ref(), &request);
-    let requests = server.requests()?;
+    let calls = server.mcp_calls()?;
 
     clear_google_environment();
     remove_scratch(&root)?;
 
     assert!(!outcome.has_errors(), "{:#?}", outcome.error);
-    // A fetch with no cursor makes one listing. The window ends 2026-10-25T18:00:00Z; Google is
-    // asked for a day past the horizon, since it places an all-day event by the calendar's time
-    // zone.
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    assert!(
-        requests
-            .iter()
-            .all(|request| request.contains("timeMax=2027-11-30T18%3A00%3A00Z")),
-        "{requests:?}"
+    // A fetch makes one listing. The window ends 2026-10-25T18:00:00Z; Google is asked for a day
+    // past the horizon, since it places an all-day event by the calendar's time zone.
+    let ends = calls
+        .iter()
+        .map(|call| {
+            (
+                call.arguments.get("endTime"),
+                call.arguments.get("timeZone"),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ends,
+        [(Some(&json!("2027-11-30T18:00:00")), Some(&json!("UTC")))]
     );
     let starts = outcome
         .records
@@ -138,11 +143,12 @@ fn a_calendar_fetch_records_a_yearly_series_only_up_to_its_horizon() -> Result<(
     Ok(())
 }
 
-/// Through the `ctx` binary: a fetch stores an occurrence of a series in its slot next June; the
-/// next fetch's sync token names that occurrence moved to 500 days past the window end, past the
-/// horizon. `ctx resolve` then serves it at its new start.
+/// Through the `ctx` binary: a fetch stores an occurrence of a series in its slot next June; it
+/// then moves to 500 days past the window end, past the horizon, so the next fetch's listing no
+/// longer names it, which reads as its removal. `ctx resolve` then serves it as cancelled, at
+/// the start it was stored at, until a listing reaches its new start.
 #[test]
-fn a_stored_occurrence_moved_past_the_horizon_resolves_at_its_new_start() -> Result<()> {
+fn a_stored_occurrence_moved_past_the_horizon_resolves_as_cancelled() -> Result<()> {
     let root = scratch("calendar-moved-occurrence")?;
     let tree = root.join("tree");
     std::fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
@@ -150,34 +156,20 @@ fn a_stored_occurrence_moved_past_the_horizon_resolves_at_its_new_start() -> Res
         tree.join("ctx.toml"),
         "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"calendar\"\nkind = \"calendar\"\ncalendars = [\"primary\"]\n",
     )?;
-    let occurrence = |start: &str, end: &str| {
-        json!({
-            "id": "EVENT-SERIES_20270614",
-            "summary": "Quarterly review",
-            "recurringEventId": "EVENT-SERIES",
-            "originalStartTime": {"dateTime": "2027-06-14T08:00:00Z"},
-            "start": {"dateTime": start},
-            "end": {"dateTime": end}
-        })
-    };
-    // The sync token the first fetch keeps names the move; any other listing, by time, still has
-    // the occurrence in its slot.
-    let server = FakeGoogle::start(vec![
-        (
-            "syncToken=sync-2",
-            json!({
-                "items": [occurrence("2028-03-08T18:00:00Z", "2028-03-08T19:00:00Z")],
-                "nextSyncToken": "sync-3"
-            }),
-        ),
-        (
-            "/calendar/v3/calendars/primary/events",
-            json!({
-                "items": [occurrence("2027-06-14T08:00:00Z", "2027-06-14T09:00:00Z")],
-                "nextSyncToken": "sync-2"
-            }),
-        ),
-    ])?;
+    let occurrence = json!({
+        "id": "EVENT-SERIES_20270614",
+        "summary": "Quarterly review",
+        "updated": "2026-10-01T12:00:00Z",
+        "recurringEventId": "EVENT-SERIES",
+        "originalStartTime": {"dateTime": "2027-06-14T08:00:00Z"},
+        "start": {"dateTime": "2027-06-14T08:00:00Z"},
+        "end": {"dateTime": "2027-06-14T09:00:00Z"}
+    });
+    // The first listing names the occurrence in its slot; the second, whose span ends at the
+    // horizon, no longer names it at its new start.
+    let server =
+        FakeGoogle::start_mcp(vec![calendar_listing(&json!([occurrence]))
+            .then(McpReply::Structured(json!({"events": []})))])?;
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
     let ctx = |arguments: &[&str]| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ctx"));
@@ -204,7 +196,7 @@ fn a_stored_occurrence_moved_past_the_horizon_resolves_at_its_new_start() -> Res
     let second = ctx(&["fetch", "--window-end", "2026-10-25T19:00:00Z"])?;
     let after = ctx(&["resolve", "gcal:primary/EVENT-SERIES_20270614"])?;
     let cursors = std::fs::read(root.join("data/cursors.json"));
-    let requests = server.requests()?;
+    let calls = server.mcp_calls()?;
     remove_scratch(&root)?;
 
     for (name, output) in [
@@ -220,37 +212,38 @@ fn a_stored_occurrence_moved_past_the_horizon_resolves_at_its_new_start() -> Res
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let text = |output: &std::process::Output| -> Result<String> {
+    let resolved = |output: &std::process::Output| -> Result<(String, String)> {
         let response: Value = serde_json::from_slice(&output.stdout)?;
-        response
-            .pointer("/data/results/0/text")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .with_context(|| format!("resolve returned text: {response}"))
+        let field = |path: &str| {
+            response
+                .pointer(path)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .with_context(|| format!("resolve returned {path}: {response}"))
+        };
+        Ok((
+            field("/data/results/0/records/0/ts")?,
+            field("/data/results/0/text")?,
+        ))
     };
-    let before = text(&before)?;
-    assert!(before.contains("2027-06-14T08:00:00Z"), "{before}");
-    let after = text(&after)?;
-    assert!(after.contains("2028-03-08T18:00:00Z"), "{after}");
-    assert!(!after.contains("2027-06-14T08:00:00Z"), "{after}");
-    assert!(
-        requests
-            .iter()
-            .any(|request| request.contains("syncToken=sync-2")),
-        "{requests:?}"
-    );
+    let (start, text) = resolved(&before)?;
+    assert!(text.contains("2027-06-14T08:00:00Z"), "{text}");
+    assert!(!text.contains("[event cancelled]"), "{text}");
+    let (cancelled_at, text) = resolved(&after)?;
+    assert!(text.contains("[event cancelled]"), "{text}");
+    assert_eq!(cancelled_at, start);
+    assert_eq!(calls.len(), 2, "{calls:?}");
     let cursors: Value = serde_json::from_slice(&cursors?)?;
     let cursor = cursors
         .pointer("/sources/calendar/primary/cursor")
         .and_then(Value::as_str)
         .with_context(|| format!("the calendar cursor is saved: {cursors}"))?;
-    assert_eq!(cursor, "sync-3@2026-10-25T19:00:00Z");
+    assert_eq!(cursor, "2026-10-25T19:00:00Z");
     Ok(())
 }
 
-/// Through the `ctx` binary: a fetch stores a meeting; the next fetch's sync token names it
-/// cancelled, as Google names a deleted event, by its id and status alone. `ctx resolve` then
-/// serves the meeting as cancelled.
+/// Through the `ctx` binary: a fetch stores a meeting; the next fetch's listing names it
+/// cancelled, by its id and status alone. `ctx resolve` then serves the meeting as cancelled.
 #[test]
 fn a_stored_event_named_cancelled_resolves_as_cancelled() -> Result<()> {
     let root = scratch("calendar-cancelled")?;
@@ -260,27 +253,16 @@ fn a_stored_event_named_cancelled_resolves_as_cancelled() -> Result<()> {
         tree.join("ctx.toml"),
         "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"calendar\"\nkind = \"calendar\"\ncalendars = [\"primary\"]\n",
     )?;
-    let server = FakeGoogle::start(vec![
-        (
-            "syncToken=sync-2",
-            json!({
-                "items": [{"id": "EVENT-MEETING", "status": "cancelled"}],
-                "nextSyncToken": "sync-3"
-            }),
-        ),
-        (
-            "/calendar/v3/calendars/primary/events",
-            json!({
-                "items": [{
-                    "id": "EVENT-MEETING",
-                    "summary": "Planning",
-                    "start": {"dateTime": "2026-10-25T09:00:00Z"},
-                    "end": {"dateTime": "2026-10-25T10:00:00Z"}
-                }],
-                "nextSyncToken": "sync-2"
-            }),
-        ),
-    ])?;
+    let server = FakeGoogle::start_mcp(vec![calendar_listing(&json!([{
+        "id": "EVENT-MEETING",
+        "summary": "Planning",
+        "updated": "2026-10-01T12:00:00Z",
+        "start": {"dateTime": "2026-10-25T09:00:00Z"},
+        "end": {"dateTime": "2026-10-25T10:00:00Z"}
+    }]))
+    .then(McpReply::Structured(json!({"events": [
+        {"id": "EVENT-MEETING", "status": "cancelled"}
+    ]})))])?;
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
     let ctx = |arguments: &[&str]| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ctx"));
@@ -334,13 +316,31 @@ fn a_stored_event_named_cancelled_resolves_as_cancelled() -> Result<()> {
     assert!(!before.contains("[event cancelled]"), "{before}");
     let after = text(&after)?;
     assert!(after.contains("[event cancelled]"), "{after}");
-    let list = list?;
-    assert!(list.contains("EVENT-MEETING"), "{list}");
+    // The first fetch's list of recorded events holds the meeting, and the second's, which its
+    // cursor confirms once its window is stored, no longer does, so a later listing that does
+    // not name it records nothing more of it.
+    let list: Value = serde_json::from_str(&list?)?;
+    let calendar = list
+        .pointer("/calendars/primary")
+        .with_context(|| format!("the list names the calendar: {list}"))?;
+    assert!(
+        calendar.pointer("/stored/EVENT-MEETING").is_some(),
+        "{list}"
+    );
+    assert_eq!(
+        calendar.pointer("/proposed/recorded"),
+        Some(&json!({})),
+        "{list}"
+    );
     Ok(())
 }
 
+/// The fetch itself moves each stream's cursor; there is no separate advance command. Gmail's
+/// and Drive's cursors name the time their listing reached and the items it saw in the hour
+/// before, none here, and Calendar's the time alone. Every request goes to a product's MCP
+/// server.
 #[test]
-fn a_google_fetch_saves_the_cursor_each_api_gave_it() -> Result<()> {
+fn a_google_fetch_saves_the_cursor_of_each_stream() -> Result<()> {
     let root = scratch("google-cursors")?;
     let tree = root.join("tree");
     let data = root.join("data");
@@ -349,26 +349,15 @@ fn a_google_fetch_saves_the_cursor_each_api_gave_it() -> Result<()> {
         tree.join("ctx.toml"),
         "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"gmail\"\nkind = \"gmail\"\n\n[[sources]]\nid = \"drive\"\nkind = \"drive\"\nmeet = false\n\n[[sources]]\nid = \"calendar\"\nkind = \"calendar\"\ncalendars = [\"primary\"]\n",
     )?;
-    let server = FakeGoogle::start_with(
-        vec![
-            (
-                "/drive/v3/changes/startPageToken",
-                200,
-                json!({"startPageToken": "4897"}).to_string(),
-            ),
-            ("/drive/v3/files", 200, json!({"files": []}).to_string()),
-            (
-                "/calendar/v3/calendars/primary/events",
-                200,
-                json!({"items": [], "nextSyncToken": "sync-2"}).to_string(),
-            ),
-        ],
-        vec![McpRoute::new(
-            "gmail",
-            "search_threads",
-            McpReply::Structured(json!({})),
-        )],
-    )?;
+    let server = FakeGoogle::start_mcp(vec![
+        McpRoute::new("gmail", "search_threads", McpReply::Structured(json!({}))),
+        McpRoute::new(
+            "drive",
+            "search_files",
+            McpReply::Structured(json!({"files": []})),
+        ),
+        calendar_listing(&json!([])),
+    ])?;
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
 
     let fetched = std::process::Command::new(env!("CARGO_BIN_EXE_ctx"))
@@ -385,36 +374,34 @@ fn a_google_fetch_saves_the_cursor_each_api_gave_it() -> Result<()> {
         String::from_utf8_lossy(&fetched.stderr)
     );
     let cursors: Value = serde_json::from_slice(&std::fs::read(data.join("cursors.json"))?)?;
+    let requests = server.requests()?;
     remove_scratch(&root)?;
 
-    // The fetch itself moves each stream's cursor; there is no separate advance command.
-    // Each cursor names what its API gave, and the time the stream is stored through, which a
-    // run whose sync token or changes token the API refuses lists from. Gmail's names the time
-    // its search reached and the messages it saw in the hour before, none here.
-    let gmail = cursors
-        .pointer("/sources/gmail/me/cursor")
-        .and_then(Value::as_str)
-        .with_context(|| format!("the gmail cursor is saved: {cursors}"))?;
-    let (through, seen) = gmail
-        .split_once(';')
-        .with_context(|| format!("{gmail} names the messages it saw"))?;
-    assert_eq!(seen, "", "{cursors}");
-    DateTime::parse_from_rfc3339(through).with_context(|| format!("parsing {through}"))?;
-    for (path, token) in [
-        ("/sources/calendar/primary/cursor", "sync-2"),
-        ("/sources/drive/drive/cursor", "4897"),
-    ] {
-        let cursor = cursors
+    let cursor = |path: &str| {
+        cursors
             .pointer(path)
             .and_then(Value::as_str)
-            .with_context(|| format!("{path} is saved: {cursors}"))?;
-        let (saved, stored_through) = cursor
-            .rsplit_once('@')
-            .with_context(|| format!("{cursor} carries the time it is stored through"))?;
-        assert_eq!(saved, token, "{cursors}");
-        DateTime::parse_from_rfc3339(stored_through)
-            .with_context(|| format!("parsing {stored_through}"))?;
+            .with_context(|| format!("{path} is saved: {cursors}"))
+    };
+    for path in ["/sources/gmail/me/cursor", "/sources/drive/drive/cursor"] {
+        let listed = cursor(path)?;
+        let (through, seen) = listed
+            .split_once(';')
+            .with_context(|| format!("{listed} names the items it saw"))?;
+        assert_eq!(seen, "", "{cursors}");
+        DateTime::parse_from_rfc3339(through).with_context(|| format!("parsing {through}"))?;
     }
+    let calendar = cursor("/sources/calendar/primary/cursor")?;
+    DateTime::parse_from_rfc3339(calendar).with_context(|| format!("parsing {calendar}"))?;
+    assert!(
+        requests.iter().all(|request| [
+            "POST /gmailmcp/mcp/v1",
+            "POST /drivemcp/mcp/v1",
+            "POST /calendarmcp/mcp/v1"
+        ]
+        .contains(&request.as_str())),
+        "{requests:?}"
+    );
     Ok(())
 }
 
@@ -424,16 +411,7 @@ fn an_authorized_user_credential_is_refreshed_before_the_api_call() -> Result<()
         return Ok(());
     }
     let root = scratch("google-refresh")?;
-    let server = FakeGoogle::start(vec![
-        (
-            "/token",
-            json!({"access_token": "ya29.refreshed", "expires_in": 3599}),
-        ),
-        (
-            "/calendar/v3/calendars/team%40example.com/events",
-            json!({"items": [], "nextSyncToken": "sync-2"}),
-        ),
-    ])?;
+    let server = FakeGoogle::start_mcp(vec![calendar_listing(&json!([]))])?;
     std::env::set_var("CTX_GOOGLE_API_BASE", server.base());
     std::env::set_var(
         "CTX_CREDENTIAL_GOOGLE",
@@ -457,11 +435,11 @@ fn an_authorized_user_credential_is_refreshed_before_the_api_call() -> Result<()
 
     assert!(!outcome.has_errors(), "{:#?}", outcome.error);
     assert_eq!(
-        requests.first().map(String::as_str),
-        Some("POST /token"),
+        requests,
+        ["POST /token", "POST /calendarmcp/mcp/v1"],
         "{requests:?}"
     );
-    assert_eq!(bearers, vec!["ya29.refreshed".to_owned()], "{bearers:?}");
+    assert_eq!(bearers, vec![ACCESS_TOKEN.to_owned()], "{bearers:?}");
     Ok(())
 }
 
@@ -485,10 +463,7 @@ fn the_google_credential_comes_from_secret_manager() -> Result<()> {
         200,
         &json!({ "payload": { "data": STANDARD.encode("ya29.from-secret-manager") } }).to_string(),
     )?;
-    let server = FakeGoogle::start(vec![(
-        "/calendar/v3/calendars/primary/events",
-        json!({"items": [], "nextSyncToken": "sync-2"}),
-    )])?;
+    let server = FakeGoogle::start_mcp(vec![calendar_listing(&json!([]))])?;
     std::env::set_var("CTX_GOOGLE_API_BASE", server.base());
     std::env::set_var("GCE_METADATA_HOST", metadata.address().to_string());
     std::env::set_var("CTX_SECRET_MANAGER_URL", manager.url(""));

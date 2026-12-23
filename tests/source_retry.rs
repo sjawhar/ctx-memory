@@ -8,14 +8,17 @@ use serde_json::json;
 
 #[path = "support/mod.rs"]
 mod support;
+use support::fake_google::{FakeGoogle, McpReply, McpRoute};
 use support::{fake_http::FakeHttp, scratch};
 
-fn fetch(config: &str, credential: (&str, &str), api: &FakeHttp) -> Result<Output> {
+/// `ctx fetch` of the tree whose one source `config` configures, with `credential` set and
+/// `CTX_GOOGLE_API_BASE` naming `base`, for the window that ends 2026-10-27T00:00:00Z.
+fn fetch(config: &str, credential: (&str, &str), base: &str) -> Result<Output> {
     fetch_at(
         scratch("source-retry")?.as_ref(),
         config,
         credential,
-        api,
+        base,
         "2026-10-27T00:00:00Z",
     )
 }
@@ -24,7 +27,7 @@ fn fetch_at(
     root: &Path,
     config: &str,
     credential: (&str, &str),
-    api: &FakeHttp,
+    base: &str,
     window_end: &str,
 ) -> Result<Output> {
     let tree = root.join("tree");
@@ -41,13 +44,22 @@ fn fetch_at(
         .args(["fetch", "--window-end", window_end])
         .env("CTX_STATE_DIR", root.join("state"))
         .env("CTX_DATA_DIR", root.join("data"))
-        .env("CTX_GOOGLE_API_BASE", api.url(""))
+        .env("CTX_GOOGLE_API_BASE", base)
         .env(credential.0, credential.1)
         .env_remove("CTX_SERVER");
     for name in ctx_memory::source::EXCLUSION_VARIABLES {
         command.env_remove(name);
     }
     Ok(command.output()?)
+}
+
+/// How many calls of `tool` the fake Google answered.
+fn calls_of(google: &FakeGoogle, tool: &str) -> Result<usize> {
+    Ok(google
+        .mcp_calls()?
+        .iter()
+        .filter(|call| call.tool == tool)
+        .count())
 }
 
 #[test]
@@ -62,7 +74,7 @@ fn transient_matrix_gateway_page_with_non_json_body_is_retried() -> Result<()> {
             api.url("")
         ),
         ("CTX_CREDENTIAL_MATRIX", "matrix-test-token"),
-        &api,
+        &api.url(""),
     )?;
     assert!(
         output.status.success(),
@@ -89,7 +101,8 @@ fn transient_matrix_sync_falls_back_without_replaying_either_request() -> Result
         api.url("")
     );
     let credential = ("CTX_CREDENTIAL_MATRIX", "matrix-test-token");
-    let run = |window_end| fetch_at(root.as_ref(), &config, credential, &api, window_end);
+    let base = api.url("");
+    let run = |window_end| fetch_at(root.as_ref(), &config, credential, &base, window_end);
     let first = run("2026-10-27T00:00:00Z")?;
     assert!(
         first.status.success(),
@@ -141,33 +154,40 @@ fn transient_policy_retries_a_hung_slack_api_read() -> Result<()> {
     Ok(())
 }
 
+/// A document whose text Drive's `read_file_content` takes 60 seconds to answer, as Drive makes
+/// the text of a long document before it answers, is read once: one attempt may take the whole
+/// read deadline, so the answer is neither cut short nor asked for again.
 #[test]
 fn transient_policy_preserves_a_sixty_second_drive_export() -> Result<()> {
-    let api = FakeHttp::start()?;
-    let path = "/drive/v3/files/1QuarterlyPlanExample0000000/export";
-    api.json(
-        "/drive/v3/changes/startPageToken",
-        200,
-        r#"{"startPageToken":"start"}"#,
-    )?;
-    api.json("/drive/v3/files", 200, r#"{"files":[{"id":"1QuarterlyPlanExample0000000","name":"Quarterly plan","mimeType":"application/vnd.google-apps.document","modifiedTime":"2026-10-26T23:00:00Z"}]}"#)?;
-    api.held_json(
-        path,
-        std::time::Duration::from_secs(60),
-        200,
-        "Ship the plan.",
-    )?;
+    let google = FakeGoogle::start_mcp(vec![
+        McpRoute::new(
+            "drive",
+            "search_files",
+            McpReply::Structured(json!({"files": [{
+                "id": "1QuarterlyPlanExample0000000",
+                "title": "Quarterly plan",
+                "mimeType": "application/vnd.google-apps.document",
+                "modifiedTime": "2026-10-26T23:00:00Z"
+            }]})),
+        ),
+        McpRoute::new(
+            "drive",
+            "read_file_content",
+            McpReply::Structured(json!({"fileContent": "Ship the plan."}))
+                .held(std::time::Duration::from_secs(60)),
+        ),
+    ])?;
     let output = fetch(
         "id = \"drive\"\nkind = \"drive\"\nmeet = false\n",
         ("CTX_CREDENTIAL_GOOGLE", "ya29.drive-test"),
-        &api,
+        google.base(),
     )?;
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(api.hits(path)?, 1);
+    assert_eq!(calls_of(&google, "read_file_content")?, 1);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(
         report.pointer("/data/sources/drive/streams/drive/records"),
@@ -287,47 +307,54 @@ fn transient_slack_honors_an_http_date_retry_after() -> Result<()> {
     Ok(())
 }
 
+/// A gateway's page in place of the Calendar MCP server's answer, `503` with HTML, is sent again
+/// and the second answer read.
 #[test]
 fn transient_calendar_gateway_page_with_non_json_body_is_retried() -> Result<()> {
-    let api = FakeHttp::start()?;
-    let path = "/calendar/v3/calendars/primary/events";
-    api.json(path, 503, "<html>upstream unavailable</html>")?;
-    api.then_json(path, 200, r#"{"items":[],"nextSyncToken":"next"}"#)?;
+    let google = FakeGoogle::start_mcp(vec![McpRoute::new(
+        "calendar",
+        "list_events",
+        McpReply::http(503, "<html>upstream unavailable</html>"),
+    )
+    .then(McpReply::Structured(json!({"events": []})))])?;
     let output = fetch(
         "id = \"calendar\"\nkind = \"calendar\"\ncalendars = [\"primary\"]\n",
         ("CTX_CREDENTIAL_GOOGLE", "ya29.calendar-test"),
-        &api,
+        google.base(),
     )?;
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(api.hits(path)?, 2);
+    assert_eq!(calls_of(&google, "list_events")?, 2);
     Ok(())
 }
 
+/// A server error of the Calendar MCP server, `500` with Google's `backendError`, is sent again
+/// and the second answer read.
 #[test]
 fn transient_calendar_backend_error_is_retried() -> Result<()> {
-    let api = FakeHttp::start()?;
-    let path = "/calendar/v3/calendars/primary/events";
-    api.json(
-        path,
-        500,
-        r#"{"error":{"code":500,"message":"Backend Error","errors":[{"reason":"backendError"}]}}"#,
-    )?;
-    api.then_json(path, 200, r#"{"items":[],"nextSyncToken":"next"}"#)?;
+    let google = FakeGoogle::start_mcp(vec![McpRoute::new(
+        "calendar",
+        "list_events",
+        McpReply::http(
+            500,
+            r#"{"error":{"code":500,"message":"Backend Error","errors":[{"reason":"backendError"}]}}"#,
+        ),
+    )
+    .then(McpReply::Structured(json!({"events": []})))])?;
     let output = fetch(
         "id = \"calendar\"\nkind = \"calendar\"\ncalendars = [\"primary\"]\n",
         ("CTX_CREDENTIAL_GOOGLE", "ya29.calendar-test"),
-        &api,
+        google.base(),
     )?;
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(api.hits(path)?, 2);
+    assert_eq!(calls_of(&google, "list_events")?, 2);
     Ok(())
 }
 
@@ -348,7 +375,7 @@ fn transient_matrix_gateway_on_the_last_room_request_stops_without_failing() -> 
             api.url("")
         ),
         ("CTX_CREDENTIAL_MATRIX", "matrix-test-token"),
-        &api,
+        &api.url(""),
     )?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");

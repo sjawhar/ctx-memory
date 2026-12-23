@@ -119,7 +119,7 @@ fn the_sources_alone_load() -> Result<()> {
 }
 
 /// Every stream a rewound kind reads takes a bare RFC 3339 time as its cursor, so each can be
-/// rewound: the Drive changes feed, its Meet folder and each shared drive, the Gmail mailbox,
+/// rewound: Drive's `drive` stream, its Meet folder and each shared drive, the Gmail mailbox,
 /// each listed calendar, a Slack channel and a GitHub repository.
 #[test]
 fn each_built_in_kind_takes_a_rewind_of_a_stream_it_reads() -> Result<()> {

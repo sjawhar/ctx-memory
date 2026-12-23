@@ -27,7 +27,7 @@ fn query_of(arguments: &Value) -> &str {
 }
 
 /// The listing `search_files` answers when its query holds `fragment`.
-fn listing(fragment: &str, files: Vec<Value>) -> McpRoute {
+pub(super) fn listing(fragment: &str, files: Vec<Value>) -> McpRoute {
     let fragment = fragment.to_owned();
     let answer =
         Value::Object(std::iter::once(("files".to_owned(), Value::Array(files))).collect());
@@ -51,7 +51,7 @@ fn about(tool: &str, id: &str, reply: McpReply) -> McpRoute {
 }
 
 /// The text `read_file_content` makes of the file `id`.
-fn text_of(id: &str, text: &str) -> McpRoute {
+pub(super) fn text_of(id: &str, text: &str) -> McpRoute {
     about(
         "read_file_content",
         id,
@@ -84,7 +84,7 @@ fn refusal(code: i64, status: &str, reason: Option<&str>, message: &str) -> McpR
 }
 
 /// A Google document as `search_files` gives it.
-fn document(id: &str, title: &str) -> Value {
+pub(super) fn document(id: &str, title: &str) -> Value {
     document_at(id, title, "2026-10-25T17:00:00Z")
 }
 
@@ -109,12 +109,7 @@ fn drive_request(
     cursors: &[(&str, &str)],
     window_end: &str,
 ) -> Result<Request> {
-    let Request::Fetch(mut fetch) = fetch_from(root, "drive", config, cursors, window_end, 24)?
-    else {
-        anyhow::bail!("fetch_from builds a fetch");
-    };
-    fetch.state_dir = root.join("data").join("sources").join("drive");
-    Ok(Request::Fetch(fetch))
+    fetch_from(root, "drive", config, cursors, window_end, 24)
 }
 
 /// Runs the Drive source with `settings` against `server` for `request`.

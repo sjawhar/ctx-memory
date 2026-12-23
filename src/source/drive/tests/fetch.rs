@@ -48,11 +48,12 @@ fn a_first_fetch_lists_the_backfill_window_and_names_the_window_end() -> Result<
 }
 
 /// The cursor forms 0.3.9 and v0.4.22 wrote while `drive` and each shared drive followed Drive's
-/// changes feed — a page token with the time stored through (`token_cursor`), a slice's end with
-/// the token taken first (`slice_cursor`), and v0.4.22's rewind of one, which adds the time the
-/// catch-up began — and the bare time an earlier build wrote, a rewind hands, and the `meet`
-/// stream always wrote: each lists from an hour before the time it names, with no revision seen,
-/// so a file changed in that hour is read, and names the new cursor.
+/// changes feed — a page token with the time stored through (`<token>@<rfc3339>`), a slice's end
+/// with the token taken first (`<rfc3339>#<token>`), and v0.4.22's rewind of one, which adds the
+/// time the catch-up began (`<began>/<rfc3339>#<token>`) — and the bare time an earlier build
+/// wrote, a rewind hands, and the `meet` stream always wrote: each lists from an hour before the
+/// time it names, with no revision seen, so a file changed in that hour is read, and names the
+/// new cursor.
 #[test]
 fn every_cursor_an_earlier_build_wrote_lists_from_an_hour_before_its_time() -> Result<()> {
     let overlapped = document_at(LATER, "Late edit", "2026-10-23T23:30:00Z");

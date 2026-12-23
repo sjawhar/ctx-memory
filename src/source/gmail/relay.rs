@@ -16,7 +16,16 @@ pub struct Relay {
 }
 
 /// Reads the headers Gmail kept, including those of messages stored before this rule.
+///
+/// A message of Gmail's MCP tools has no `List-Post`, `X-Original-From` or `Reply-To`, so the
+/// mail a Google Group relays for another sender would read as the group's own, written by its
+/// `From`, the group's address. Google Groups writes the sender it relays into the display name
+/// of that address, `'<Name>' via <Group>`, which the message's `addressDisplayNames` gives: such
+/// a message is a relay whose original sender is unknown ([`group_relay`]).
 pub(crate) fn relay(raw: &Value) -> Option<Relay> {
+    if raw.get("payload").is_none() && group_relay(raw) {
+        return Some(Relay { original: None });
+    }
     // RFC 2369 allows one List-Post field. When a message repeats it, every posting address
     // counts as the list's, so none of them can pass for the author, and its Reply-To is not
     // read: a malformed field can make a message a relay, never name a colleague as its author.
@@ -41,6 +50,18 @@ pub(crate) fn relay(raw: &Value) -> Option<Relay> {
         .and_then(super::single_mailbox)
         .filter(|address| !posts.iter().any(|post| list_address(post, address)));
     Some(Relay { original })
+}
+
+/// Whether `raw`, a message of Gmail's MCP tools, names its sender with the display name Google
+/// Groups gives the group's address when it relays another sender's mail: the sender's name or
+/// address in single quotes, then ` via ` and the group's name (`'Ada Lovelace' via Synth`).
+fn group_relay(raw: &Value) -> bool {
+    super::header(raw, "From")
+        .and_then(|sender| super::display_name(raw, sender))
+        .map(|name| name.trim_matches('"').trim())
+        .and_then(|name| name.strip_prefix('\''))
+        .and_then(|name| name.rsplit_once("' via "))
+        .is_some_and(|(sender, group)| !sender.is_empty() && !group.trim().is_empty())
 }
 
 /// Whether `address` is the list's posting address `post` or one of its `+` command addresses,

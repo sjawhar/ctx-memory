@@ -12,7 +12,7 @@ use crate::fixtures::{remove_scratch, run_conformance, scratch, source_spec, tim
 use crate::support::fake_google::{clear_google_environment, FakeGoogle, McpReply, McpRoute};
 
 /// A message as Gmail's MCP tools give it with `PLAIN_TEXT`, received at `time` (RFC 3339).
-fn gmail_message(id: &str, time: &str, subject: &str, body: &str) -> Result<Value> {
+pub(super) fn gmail_message(id: &str, time: &str, subject: &str, body: &str) -> Result<Value> {
     Ok(json!({
         "id": id,
         "threadId": "cccccccccccccccc",
@@ -62,7 +62,7 @@ fn search_page(messages: &[&Value]) -> Value {
 
 /// The MCP routes of a mailbox whose search lists `messages` and whose `get_message` answers
 /// each of them.
-fn mailbox(messages: &[&Value]) -> Vec<McpRoute> {
+pub(super) fn mailbox(messages: &[&Value]) -> Vec<McpRoute> {
     let mut routes = vec![McpRoute::new(
         "gmail",
         "search_threads",

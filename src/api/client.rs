@@ -5,7 +5,6 @@
 //! limit or a `Link` header without a second request.
 
 use std::fmt::Write as _;
-use std::io::Read as _;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -183,69 +182,6 @@ pub(crate) fn finish_read_json((status, headers, body): JsonAnswer) -> Result<Js
         }
     })?;
     Ok((status, headers, body))
-}
-
-/// `GET url` returning at most `limit` bytes of a success and `error_limit` bytes of any other
-/// answer, and whether the body was longer than that.
-///
-/// # Errors
-///
-/// Returns an error when the request cannot be sent or the body cannot be read.
-pub fn get_bytes(
-    url: &str,
-    bearer: &str,
-    query: &[(&str, String)],
-    limit: usize,
-    error_limit: usize,
-) -> Result<(StatusCode, HeaderMap, Vec<u8>, bool)> {
-    get_read_bytes(
-        url,
-        bearer,
-        query,
-        limit,
-        error_limit,
-        Instant::now() + READ_DEADLINE,
-    )
-}
-
-pub(crate) fn get_read_bytes(
-    url: &str,
-    bearer: &str,
-    query: &[(&str, String)],
-    limit: usize,
-    error_limit: usize,
-    deadline: Instant,
-) -> Result<(StatusCode, HeaderMap, Vec<u8>, bool)> {
-    let request = authorized(read_client()?.get(url), bearer).query(query);
-    let response = send_read(request, "GET", url, deadline, READ_DEADLINE)?;
-    let status = response.status();
-    let headers = response.headers().clone();
-    let limit = if status.is_success() {
-        limit
-    } else {
-        error_limit
-    };
-    let ceiling = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    let mut bytes = Vec::new();
-    response
-        .take(ceiling)
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            let request = format!("reading the body of GET {}", without_query(url));
-            if status.is_success() {
-                no_answer(&error, &request)
-            } else {
-                let error = anyhow!("{status}: {}, {request}", root_cause(&error));
-                if is_gateway(status) {
-                    gateway_error(&headers, error)
-                } else {
-                    error
-                }
-            }
-        })?;
-    let truncated = bytes.len() > limit;
-    bytes.truncate(limit);
-    Ok((status, headers, bytes, truncated))
 }
 
 /// `POST url` with a form-encoded body and no credential, parsed as JSON.
@@ -619,7 +555,7 @@ fn parse_json(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
     use std::net::{TcpListener, TcpStream};
     use std::thread::JoinHandle;
 
@@ -804,47 +740,6 @@ mod tests {
             &received.head,
             "If-None-Match: \"etag-example\""
         ));
-        Ok(())
-    }
-
-    #[test]
-    fn get_bytes_stops_at_the_limit_and_reports_truncation() -> Result<()> {
-        let server = FakeServer::start("200 OK", vec![b'x'; 4096])?;
-        let (status, _headers, bytes, truncated) =
-            get_bytes(&server.url, "token-example", &[], 128, 128)?;
-        server.received()?;
-
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(bytes.len(), 128);
-        assert!(truncated);
-        Ok(())
-    }
-
-    #[test]
-    fn get_bytes_reports_a_complete_body() -> Result<()> {
-        let server = FakeServer::start("200 OK", b"short".to_vec())?;
-        let (_status, _headers, bytes, truncated) =
-            get_bytes(&server.url, "token-example", &[], 128, 128)?;
-        server.received()?;
-
-        assert_eq!(bytes, b"short");
-        assert!(!truncated);
-        Ok(())
-    }
-
-    /// An error reply is read to its own limit, whatever a success may hold: a body of 4 KiB
-    /// answered `403` under a success limit of 1 MiB is read to 128 bytes. Control: a success
-    /// is read to its limit, above.
-    #[test]
-    fn get_bytes_reads_an_error_body_to_its_own_limit() -> Result<()> {
-        let server = FakeServer::start("403 Forbidden", vec![b'x'; 4096])?;
-        let (status, _headers, bytes, truncated) =
-            get_bytes(&server.url, "token-example", &[], 1 << 20, 128)?;
-        server.received()?;
-
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(bytes.len(), 128);
-        assert!(truncated);
         Ok(())
     }
 

@@ -399,11 +399,11 @@ const MATRIX_REWIND_REFUSED: &str = "a Matrix room's timeline order and its mess
 
 /// Checks that `stream` is a stream a source of `spec`'s kind can have and whose cursor a bare
 /// RFC 3339 time can name, so that `[[ingest.rewind]]` may hand it one ([`crate::rewind`]): a
-/// Drive, Gmail or Calendar stream as [`TokenCursor::Time`] or, with the token it keeps,
-/// [`SliceCursor`], a GitHub stream with the head it keeps, and a Slack channel and the Drive
-/// Meet folder as [`window_start`] reads every cursor. This checks the stream's shape alone:
-/// whether the source's configuration reads it is [`check_rewind_stream_read`]'s, which the
-/// fetch asks, so an edit that takes a stream out of a source never stops the tree from loading.
+/// Gmail, Drive or Calendar stream, which lists from the time a cursor names ([`cursor_time`]), a
+/// GitHub stream with the head it keeps, and a Slack channel as [`window_start`] reads every
+/// cursor. This checks the stream's shape alone: whether the source's configuration reads it is
+/// [`check_rewind_stream_read`]'s, which the fetch asks, so an edit that takes a stream out of a
+/// source never stops the tree from loading.
 ///
 /// # Errors
 ///
@@ -426,7 +426,7 @@ pub fn check_rewind_stream(spec: &SourceConfig, stream: &str) -> Result<()> {
 }
 
 /// Checks that the configured source `spec` reads `stream`, where its configuration names the
-/// streams it reads: a Drive source's changes feed, Meet folder and shared drives, and a
+/// streams it reads: a Drive source's `drive` stream, Meet folder and shared drives, and a
 /// Calendar source's calendars. A source that finds its streams as it fetches passes. A Matrix
 /// source is refused here too, as loading the tree refuses it, so a fetch never rewinds one.
 ///
@@ -563,8 +563,8 @@ pub fn window_start(
 /// A stream whose position is far behind its window end — after an outage, or on a first fetch
 /// with a long backfill — reads the gap a slice at a time, oldest first, and names the slice's
 /// end as its cursor, so one run's requests stay bounded and every run moves the stream on.
-/// Seven days is about what the Gmail history path reads in one run, since Gmail keeps a
-/// mailbox's history for about a week.
+/// Seven days is what the Gmail source read in one run when it followed Gmail's history, which
+/// Gmail keeps for about a week.
 pub const MAX_SLICE_DAYS: i64 = 7;
 
 /// Where the slice a run lists from `start` ends: `MAX_SLICE_DAYS` after `start`, or the window
@@ -597,11 +597,12 @@ pub fn latest_believable(window_end: DateTime<Utc>) -> DateTime<Utc> {
 /// What separates a token from the time beside it in a cursor.
 const STORED_THROUGH: char = '@';
 
-/// What a cursor names when a stream's position is a token its API issued.
+/// What a cursor names when a stream's position is a token its service issued.
 ///
-/// A token — a Gmail history ID, a Calendar sync token — says nothing about time, so a run
-/// whose token the API no longer holds cannot tell what the stream already stored, and listing
-/// the backfill window instead would step over everything older than it. Writing the time
+/// A token — a Matrix event ID, or the Gmail history ID, Drive changes token or Calendar sync
+/// token an earlier build wrote — says nothing about time, so a run whose token the service no
+/// longer holds, or that no longer follows it, cannot tell what the stream already stored, and
+/// listing the backfill window instead would step over everything older than it. Writing the time
 /// beside the token, as `<token>@<rfc3339>`, lets that run list from what is stored.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TokenCursor<'a> {
@@ -651,19 +652,14 @@ const TAKEN_FIRST: char = '#';
 /// interval does.
 const BEGAN: char = '/';
 
-/// Where a stream that lists a long gap a slice at a time stands, once the token that follows
-/// the listing has been taken: the time its slices reach, that token, and, for a stream whose
-/// token can expire, the time the catch-up began.
+/// Where a stream that listed a long gap a slice at a time stood, as the Gmail and Drive sources
+/// of earlier builds and their rewinds wrote it: the time its slices reach, the token taken
+/// before the first slice, and, for a stream whose token could expire, the time the catch-up
+/// began.
 ///
-/// The token is taken before the first slice and adopted after the last. A token taken only
-/// when the last slice is listed opens a feed that never names what changed during the
-/// catch-up with a time behind the slices — a file uploaded with an old modified time, mail
-/// imported with an old date — and no later slice lists it either. A stream whose token expires
-/// before the last slice lists again from where the catch-up began, under a new token.
-///
-/// Written `<rfc3339>#<token>`, or `<began>/<rfc3339>#<token>` when it carries the start. A
-/// bare time, which an earlier build wrote, names no token, and the run that reads it takes one
-/// before it lists.
+/// Written `<rfc3339>#<token>`, or `<began>/<rfc3339>#<token>` when it carries the start. No
+/// source writes it now: a Gmail, Drive or Calendar stream lists from the time it names
+/// ([`cursor_time`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SliceCursor<'a> {
     /// The time the catch-up began, when the stream keeps it.
@@ -675,7 +671,7 @@ pub struct SliceCursor<'a> {
 }
 
 impl<'a> SliceCursor<'a> {
-    /// Reads a cursor written by [`slice_cursor`], or `None` for any other cursor.
+    /// Reads a cursor of this form, or `None` for any other cursor.
     #[must_use]
     pub fn parse(cursor: &'a str) -> Option<Self> {
         let (times, token) = cursor.split_once(TAKEN_FIRST)?;
@@ -692,23 +688,6 @@ impl<'a> SliceCursor<'a> {
             token,
         })
     }
-}
-
-/// Writes the cursor of a listing whose slices reach `through`, holding `token` for the run
-/// whose slice reaches the window end, and the time the catch-up `began` when the stream keeps
-/// it.
-#[must_use]
-pub fn slice_cursor(began: Option<DateTime<Utc>>, through: DateTime<Utc>, token: &str) -> String {
-    let through = through.to_rfc3339_opts(SecondsFormat::Secs, true);
-    began.map_or_else(
-        || format!("{through}{TAKEN_FIRST}{token}"),
-        |began| {
-            format!(
-                "{}{BEGAN}{through}{TAKEN_FIRST}{token}",
-                began.to_rfc3339_opts(SecondsFormat::Secs, true)
-            )
-        },
-    )
 }
 
 /// What separates the time a listing reaches from the items it saw last, in a [`SeenCursor`].

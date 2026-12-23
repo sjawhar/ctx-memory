@@ -381,7 +381,6 @@ impl Mcp {
         let title = self.product.title();
         let (status, body) = with_retries(
             &self.transient_retries,
-            true,
             |deadline| {
                 if let Some(limit) =
                     self.usage

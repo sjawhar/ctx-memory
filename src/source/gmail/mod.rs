@@ -115,12 +115,10 @@ fn mcp_field(name: &str) -> Option<&'static str> {
 /// The headers whose value is a list of mailboxes, which Gmail's MCP tools give as addresses.
 const ADDRESS_HEADERS: [&str; 4] = ["From", "To", "Cc", "Bcc"];
 
-/// `address`, an address of a message of Gmail's MCP tools, written as a header names its
-/// mailbox: `Name <address>` when the message's `addressDisplayNames` gives the address a name,
-/// quoted when it holds a character RFC 5322 allows in a display name only inside quotes, and the
-/// address alone otherwise.
-fn mailbox(message: &Value, address: &str) -> String {
-    let name = message
+/// The display name a message of Gmail's MCP tools gives `address` in its `addressDisplayNames`,
+/// trimmed, when it gives one that is not empty.
+pub(crate) fn display_name<'a>(message: &'a Value, address: &str) -> Option<&'a str> {
+    message
         .get("addressDisplayNames")
         .and_then(Value::as_array)
         .into_iter()
@@ -134,8 +132,15 @@ fn mailbox(message: &Value, address: &str) -> String {
         .and_then(|named| named.get("displayName"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|name| !name.is_empty());
-    let Some(name) = name else {
+        .filter(|name| !name.is_empty())
+}
+
+/// `address`, an address of a message of Gmail's MCP tools, written as a header names its
+/// mailbox: `Name <address>` when the message's `addressDisplayNames` gives the address a name
+/// ([`display_name`]), quoted when it holds a character RFC 5322 allows in a display name only
+/// inside quotes, and the address alone otherwise.
+fn mailbox(message: &Value, address: &str) -> String {
+    let Some(name) = display_name(message, address) else {
         return address.to_owned();
     };
     let quoted = name.len() > 1 && name.starts_with('"') && name.ends_with('"');

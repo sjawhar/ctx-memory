@@ -1,16 +1,18 @@
 //! A fake Google for tests that exercise the Gmail, Drive and Calendar sources: the three
-//! products' MCP servers, the REST APIs the sources called before them, and the token exchange.
+//! products' MCP servers and the token exchange.
 //!
 //! A `POST` to `/<product>mcp/mcp/v1`, where `CTX_GOOGLE_API_BASE` puts each product's server,
 //! is a `tools/call` of that product's MCP server: the first [`McpRoute`] that names the product
 //! and the tool, and whose argument predicate takes the call's arguments when it has one,
-//! answers it, and every call is recorded ([`McpCall`]) for a test to assert. Any other request
-//! is a REST route's: a path fragment the request line contains, and the reply it answers with.
+//! answers it, and every call is recorded ([`McpCall`]) for a test to assert. A `POST /token`,
+//! where `CTX_GOOGLE_API_BASE` puts the token exchange, answers an `authorized_user`
+//! credential's refresh with [`ACCESS_TOKEN`].
 
 #![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -19,7 +21,7 @@ use super::fake_http::{self, Recorded, Response};
 
 #[derive(Default)]
 struct Seen {
-    /// The request lines the server answered, as `GET /path?query`.
+    /// The request lines the server answered, as `POST /path`.
     requests: Vec<String>,
     /// The bearer token of every request that carried one, in the order they arrived.
     bearers: Vec<String>,
@@ -27,19 +29,15 @@ struct Seen {
     calls: Vec<McpCall>,
 }
 
-/// A fake Google: MCP routes answer the products' `tools/call`s by tool, and REST routes answer
-/// any other request by a path fragment. A REST request no route matches is answered as Google
-/// answers for something that does not exist, and a call no MCP route takes as an MCP server
-/// answers a tool it does not have.
+/// A fake Google: MCP routes answer the products' `tools/call`s by tool, and a call no MCP route
+/// takes is answered as an MCP server answers a tool it does not have. Any request other than a
+/// call or the token exchange is answered `404`.
 pub struct FakeGoogle {
     base: String,
     seen: Arc<Mutex<Seen>>,
 }
 
-/// One route: the path fragment it matches, and the status and body it answers with.
-pub type Route = (&'static str, u16, String);
-
-/// The access token [`FakeGoogle::start_mcp`]'s token route answers with.
+/// The access token the token exchange answers with.
 pub const ACCESS_TOKEN: &str = "ya29.fake-google";
 
 /// One answer of an MCP server to a `tools/call`, which the fake puts in a JSON-RPC response
@@ -79,6 +77,9 @@ pub enum McpReply {
     /// first, then the response, its pretty-printed JSON on several `data:` lines. An HTTP
     /// answer inside is answered as it is.
     Events(Box<Self>),
+    /// The reply inside, written only once this long has passed since the request arrived, as a
+    /// tool that works on a long document answers.
+    Held(Duration, Box<Self>),
 }
 
 impl McpReply {
@@ -116,6 +117,12 @@ impl McpReply {
     #[must_use]
     pub fn events(self) -> Self {
         Self::Events(Box::new(self))
+    }
+
+    /// This reply, written only once `after` has passed since its request arrived.
+    #[must_use]
+    pub fn held(self, after: Duration) -> Self {
+        Self::Held(after, Box::new(self))
     }
 
     /// An error result with `text` as its content and no `google.com/error`.
@@ -245,54 +252,18 @@ pub struct McpCall {
 }
 
 impl FakeGoogle {
-    /// Starts a server on loopback that answers the first route its request line contains with
-    /// `200` and that route's JSON.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the loopback port cannot be bound.
-    pub fn start(routes: Vec<(&'static str, Value)>) -> Result<Self> {
-        Self::start_answering(
-            routes
-                .into_iter()
-                .map(|(fragment, body)| (fragment, 200, body.to_string()))
-                .collect(),
-        )
-    }
-
-    /// Starts a server whose routes answer with their own status and body, which need not be
-    /// JSON: a proxy in front of Google answers with its own page.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the loopback port cannot be bound.
-    pub fn start_answering(routes: Vec<Route>) -> Result<Self> {
-        Self::start_with(routes, Vec::new())
-    }
-
-    /// Starts a server whose MCP routes answer the products' calls, and whose token route
-    /// answers an `authorized_user` credential's exchange with [`ACCESS_TOKEN`].
+    /// Starts a server on loopback whose MCP routes answer the products' calls, and whose token
+    /// exchange answers an `authorized_user` credential's refresh with [`ACCESS_TOKEN`].
     ///
     /// # Errors
     ///
     /// Returns an error when the loopback port cannot be bound.
     pub fn start_mcp(mcp: Vec<McpRoute>) -> Result<Self> {
-        let token = json!({"access_token": ACCESS_TOKEN, "expires_in": 3599}).to_string();
-        Self::start_with(vec![("/token", 200, token)], mcp)
-    }
-
-    /// Starts a server whose MCP routes answer the products' calls and whose REST routes answer
-    /// every other request.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the loopback port cannot be bound.
-    pub fn start_with(rest: Vec<Route>, mcp: Vec<McpRoute>) -> Result<Self> {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let serving = Arc::clone(&seen);
         let mcp = Mutex::new(mcp);
         let address = fake_http::serve("the fake Google API", move |request, _| {
-            route(&rest, &mcp, &serving, request)
+            route(&mcp, &serving, request)
         })?;
         Ok(Self {
             base: format!("http://127.0.0.1:{}", address.port()),
@@ -355,14 +326,9 @@ pub fn clear_google_environment() {
     std::env::remove_var("CTX_CREDENTIAL_GOOGLE");
 }
 
-/// Records the request and its bearer token, and answers an MCP call by the MCP routes and any
-/// other request with the first REST route whose fragment the request line contains.
-fn route(
-    rest: &[Route],
-    mcp: &Mutex<Vec<McpRoute>>,
-    seen: &Mutex<Seen>,
-    request: &Recorded,
-) -> Result<Response> {
+/// Records the request and its bearer token, and answers an MCP call by the MCP routes, the
+/// token exchange with [`ACCESS_TOKEN`], and any other request with `404`.
+fn route(mcp: &Mutex<Vec<McpRoute>>, seen: &Mutex<Seen>, request: &Recorded) -> Result<Response> {
     let line = format!("{} {}", request.method, request.target);
     let bearer = request
         .headers
@@ -381,14 +347,15 @@ fn route(
     if let Some(product) = mcp_product(request) {
         return answer_mcp(product, bearer, mcp, seen, request);
     }
-    let (status, body) = rest
-        .iter()
-        .find(|(fragment, _, _)| line.contains(fragment))
-        .map_or_else(
-            || (404, not_found(&format!("no route for {line}"))),
-            |(_, status, body)| (*status, body.clone()),
-        );
-    Ok(Response::json(status, body))
+    if request.method == "POST" && request.path == "/token" {
+        let token = json!({"access_token": ACCESS_TOKEN, "expires_in": 3599});
+        return Ok(Response::json(200, token.to_string()));
+    }
+    let message = format!("no route for {line}");
+    Ok(Response::json(
+        404,
+        json!({"error": {"code": 404, "status": "NOT_FOUND", "message": message}}).to_string(),
+    ))
 }
 
 /// The product whose MCP server `request` calls: `gmail` for `POST /gmailmcp/mcp/v1`.
@@ -440,7 +407,7 @@ fn answer_mcp(
             request: body,
             headers: request.headers.clone(),
         });
-    let reply = reply.unwrap_or_else(|| McpReply::RpcError {
+    let mut reply = reply.unwrap_or_else(|| McpReply::RpcError {
         code: -32602,
         message: format!(
             "Unknown tool: the fake {product} MCP server has no route for {tool} with these \
@@ -448,6 +415,10 @@ fn answer_mcp(
         ),
         data: None,
     });
+    while let McpReply::Held(after, inner) = reply {
+        std::thread::sleep(after.saturating_sub(request.at.elapsed()));
+        reply = *inner;
+    }
     Ok(respond(&reply, &id, &tool))
 }
 
@@ -550,7 +521,7 @@ fn envelope(reply: &McpReply, id: &Value, tool: &str) -> Value {
             }
             json!({"jsonrpc": "2.0", "id": id, "error": error})
         }
-        McpReply::Events(inner) => envelope(inner, id, tool),
+        McpReply::Events(inner) | McpReply::Held(_, inner) => envelope(inner, id, tool),
         McpReply::Http { status, .. } => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -560,17 +531,4 @@ fn envelope(reply: &McpReply, id: &Value, tool: &str) -> Value {
             }
         }),
     }
-}
-
-/// Google's answer for something that does not exist: `404` with the reason `notFound`, as Drive
-/// documents it (developers.google.com/workspace/drive/api/guides/handle-errors#notfound) and
-/// Gmail answers for a message the mailbox no longer holds.
-#[must_use]
-pub fn not_found(message: &str) -> String {
-    json!({"error": {
-        "code": 404,
-        "errors": [{"domain": "global", "reason": "notFound", "message": message}],
-        "message": message
-    }})
-    .to_string()
 }
