@@ -56,11 +56,12 @@ fn client(
 }
 
 /// A call is one JSON-RPC `tools/call` POST to the product's path, with the bearer, the JSON
-/// content type, both answer types accepted and the protocol version in its headers, and the
+/// content type, both answer types accepted, the protocol version, and the method and the tool
+/// (`Mcp-Method`, `Mcp-Name`, which Google refuses a call without) in its headers, and the
 /// protocol version, the client's name and version and the form capability in its own `_meta`;
 /// the answer is the result's `structuredContent`.
 #[test]
-fn a_call_is_a_json_rpc_post_with_the_four_headers_and_its_meta() -> Result<()> {
+fn a_call_is_a_json_rpc_post_with_its_headers_and_its_meta() -> Result<()> {
     let message = json!({"id": "m1", "subject": "Plan", "plaintextBody": "Ship it."});
     let server = FakeGoogle::start_mcp(vec![McpRoute::new(
         "gmail",
@@ -116,6 +117,8 @@ fn a_call_is_a_json_rpc_post_with_the_four_headers_and_its_meta() -> Result<()> 
         ("content-type", "application/json"),
         ("accept", "application/json, text/event-stream"),
         ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", "tools/call"),
+        ("mcp-name", "get_message"),
     ] {
         assert_eq!(
             call.headers.get(name).map(String::as_str),
@@ -325,6 +328,43 @@ fn a_json_rpc_error_names_the_tool_its_code_and_message() -> Result<()> {
         );
         assert!(error.downcast_ref::<DailyLimit>().is_none(), "{error:#}");
     }
+    Ok(())
+}
+
+/// Google answers a token it does not take with `401` and a JSON-RPC error result in the body,
+/// as its Gmail server answered a client not marked as an agent's: the call fails with the status
+/// and Google's words, not the body's JSON.
+#[test]
+fn an_http_refusal_names_the_words_of_its_error_result() -> Result<()> {
+    let words = "Request had invalid authentication credentials. Expected OAuth 2 access token.";
+    let body = json!({"jsonrpc": "2.0", "id": 1, "result": {
+        "resultType": "complete", "isError": true, "content": [{"type": "text", "text": words}]
+    }});
+    let server = FakeGoogle::start_mcp(vec![McpRoute::new(
+        "gmail",
+        "search_threads",
+        McpReply::http(401, body.to_string()),
+    )])?;
+    let dir = tempfile::tempdir()?;
+    let clock = Clock::at("2026-12-22T18:00:00Z")?;
+    let mcp = client(
+        &server,
+        Product::Gmail,
+        "0123456789ab",
+        dir.path(),
+        "gmail",
+        &clock,
+    );
+
+    let error = mcp
+        .call("search_threads", json!({"query": "in:inbox"}))
+        .err()
+        .ok_or_else(|| anyhow!("a 401 answered the call"))?;
+
+    assert_eq!(
+        error.to_string(),
+        format!("Google's Gmail MCP server answered search_threads with 401: {words}")
+    );
     Ok(())
 }
 

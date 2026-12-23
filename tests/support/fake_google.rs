@@ -403,12 +403,27 @@ fn answer_mcp(
         .pointer("/params/arguments")
         .cloned()
         .unwrap_or(Value::Null);
-    let reply = routes
-        .lock()
-        .map_err(|error| anyhow!("reading the fake MCP routes: {error}"))?
-        .iter_mut()
-        .find(|route| route.takes(product, &tool, &arguments))
-        .and_then(McpRoute::next_reply);
+    // Google refuses a call whose `Mcp-Method` and `Mcp-Name` headers are missing or do not name
+    // the body's method and tool, before it reads the call.
+    let header = |name: &str| request.headers.get(name).map(String::as_str);
+    let method = body.get("method").and_then(Value::as_str);
+    let header_refusal = match (header("mcp-method"), header("mcp-name")) {
+        (None, _) | (_, None) => Some("Header missing"),
+        (Some(named), Some(name)) if Some(named) != method || name != tool => {
+            Some("Header mismatch")
+        }
+        _ => None,
+    };
+    let reply = if header_refusal.is_some() {
+        None
+    } else {
+        routes
+            .lock()
+            .map_err(|error| anyhow!("reading the fake MCP routes: {error}"))?
+            .iter_mut()
+            .find(|route| route.takes(product, &tool, &arguments))
+            .and_then(McpRoute::next_reply)
+    };
     seen.lock()
         .map_err(|error| anyhow!("recording a fake MCP call: {error}"))?
         .calls
@@ -420,6 +435,11 @@ fn answer_mcp(
             request: body,
             headers: request.headers.clone(),
         });
+    if let Some(message) = header_refusal {
+        let refusal =
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32020, "message": message}});
+        return Ok(Response::json(400, refusal.to_string()));
+    }
     let mut reply = reply.unwrap_or_else(|| McpReply::RpcError {
         code: -32602,
         message: format!(

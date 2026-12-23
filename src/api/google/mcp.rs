@@ -2,12 +2,12 @@
 //!
 //! Each product has its own server, and a call of one of its tools is one JSON-RPC 2.0
 //! `tools/call` POST over stateless Streamable HTTP, as Google's MCP guide asks of a client that
-//! is not an SDK: four headers on every request, and the protocol version, the client's name and
-//! its capabilities in the request's own `_meta`, since the server keeps no session. The answer
-//! is JSON or Server-Sent Events. ctx declares that it takes forms (`elicitation.form`), which
-//! Google requires before it serves a tool that may ask a person for approval, but it answers no
-//! prompt: a call Google pauses for approval (`input_required`) fails, naming the tool and
-//! Google's question.
+//! is not an SDK: six headers on every request, the call's method and tool among them, and the
+//! protocol version, the client's name and its capabilities in the request's own `_meta`, since
+//! the server keeps no session. The answer is JSON or Server-Sent Events. ctx declares that it
+//! takes forms (`elicitation.form`), which Google requires before it serves a tool that may ask a
+//! person for approval, but it answers no prompt: a call Google pauses for approval
+//! (`input_required`) fails, naming the tool and Google's question.
 //!
 //! Each request is counted before it is sent ([`super::usage`]), and an answer that says the
 //! credential spent the product's daily allowance is never sent again: it is marked for the
@@ -32,6 +32,8 @@ use crate::credentials::{self, Secret};
 const PROTOCOL_VERSION: &str = "2026-07-28";
 /// What a request takes back: JSON, or the JSON-RPC response as Server-Sent Events.
 const ACCEPT: &str = "application/json, text/event-stream";
+/// The JSON-RPC method of a tool's call, in the request's body and its `Mcp-Method` header.
+const TOOLS_CALL: &str = "tools/call";
 /// The name the requests give their client, which Google writes into an approval question.
 const CLIENT_NAME: &str = "ctx-memory";
 /// What a `search_threads` call costs of the daily allowance; every other tool ctx calls costs 1.
@@ -374,9 +376,14 @@ impl Mcp {
         let id = self.next_id.get();
         self.next_id.set(id.wrapping_add(1));
         let request = request(id, tool, arguments);
+        // Google's servers refuse a request whose `Mcp-Method` and `Mcp-Name` headers are missing
+        // or do not name the JSON-RPC method and the tool of its body (`-32020`, "Header missing"
+        // or "Header mismatch"), as the protocol version of 2026-07-28 has a server do.
         let headers = [
             ("Accept", ACCEPT.to_owned()),
             ("MCP-Protocol-Version", PROTOCOL_VERSION.to_owned()),
+            ("Mcp-Method", TOOLS_CALL.to_owned()),
+            ("Mcp-Name", tool.to_owned()),
         ];
         let title = self.product.title();
         let (status, body) = with_retries(
@@ -410,10 +417,13 @@ impl Mcp {
             std::thread::sleep,
         )?;
         if !(200..300).contains(&status) {
-            bail!(
-                "Google's {title} MCP server answered {tool} with {status}: {}",
-                error_message(&body)
-            );
+            // Google answers a refusal such as a token it does not take (`401`) with a JSON-RPC
+            // error result in the body, whose words are its first content item's text.
+            let words = body
+                .pointer("/result/content/0/text")
+                .and_then(Value::as_str)
+                .map_or_else(|| error_message(&body), str::to_owned);
+            bail!("Google's {title} MCP server answered {tool} with {status}: {words}");
         }
         let mut response = response_to(body, id).ok_or_else(|| {
             anyhow!("Google's {title} MCP server answered {tool} with no response to request {id}")
@@ -519,7 +529,7 @@ fn request(id: u64, tool: &str, arguments: Value) -> Value {
     let mut request = json!({
         "jsonrpc": "2.0",
         "id": id,
-        "method": "tools/call",
+        "method": TOOLS_CALL,
         "params": {
             "name": tool,
             "arguments": null,
