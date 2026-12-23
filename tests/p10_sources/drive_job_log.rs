@@ -8,6 +8,7 @@ use std::process::Command;
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
+use crate::drive::{about, refusal, text_of};
 use crate::fixtures::{remove_scratch, scratch};
 use crate::support::fake_google::{FakeGoogle, McpReply, McpRoute};
 use crate::support::windows::published_manifest;
@@ -121,42 +122,12 @@ fn fetch_under(
     })
 }
 
-/// Drive's error result for a call about a file: Google's error with `code`, `status`, the
-/// `ErrorInfo` `reason`, and `message`, which is the result's text too.
-fn drive_error(code: u16, status: &str, reason: &str, message: &str) -> McpReply {
-    McpReply::ToolError {
-        text: message.to_owned(),
-        google_error: Some(json!({
-            "code": code,
-            "status": status,
-            "message": message,
-            "details": [{
-                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                "reason": reason,
-                "domain": "googleapis.com"
-            }]
-        })),
-    }
-}
-
 /// A file of `mime` modified at `modified`, as `search_files` names it.
 fn file(id: &str, title: &str, mime: &str, modified: &str) -> Value {
     json!({"id": id, "title": title, "mimeType": mime, "modifiedTime": modified})
 }
 
 const DOCUMENT: &str = "application/vnd.google-apps.document";
-
-/// What `read_file_content` answers about the file `id`.
-fn read_of(id: &str, reply: McpReply) -> McpRoute {
-    let id = json!(id);
-    McpRoute::new("drive", "read_file_content", reply)
-        .when(move |arguments| arguments.get("fileId") == Some(&id))
-}
-
-/// The text `read_file_content` makes of the file `id`.
-fn text_of(id: &str, text: &str) -> McpRoute {
-    read_of(id, McpReply::Structured(json!({ "fileContent": text })))
-}
 
 /// The routes of a first fetch whose listing names `files`, each read in `reads` answered as it
 /// says, any other read with a short text.
@@ -217,12 +188,13 @@ fn falcon_files() -> ([(&'static str, &'static str); 4], Vec<McpRoute>) {
         ),
     ];
     let reads = vec![
-        read_of(
+        about(
+            "read_file_content",
             "1FalconRefusedExample0000000",
-            drive_error(
+            refusal(
                 403,
                 "PERMISSION_DENIED",
-                "cannotExportFile",
+                Some("cannotExportFile"),
                 "This file cannot be exported by the user.",
             ),
         ),
@@ -307,7 +279,7 @@ fn a_drive_files_warnings_leave_the_window_with_the_file() -> Result<()> {
 /// not excluded, the window keeps the warning that the file could not be read.
 #[test]
 fn googles_answer_about_a_file_reaches_the_job_log_and_not_the_window() -> Result<()> {
-    let refusal = "Export of SYNTH-12 planning notes is restricted.";
+    let answer = "Export of SYNTH-12 planning notes is restricted.";
     for excluded in [false, true] {
         let routes = first_fetch(
             &[file(
@@ -316,9 +288,10 @@ fn googles_answer_about_a_file_reaches_the_job_log_and_not_the_window() -> Resul
                 DOCUMENT,
                 "2026-10-25T17:00:00Z",
             )],
-            vec![read_of(
+            vec![about(
+                "read_file_content",
                 "1QuarterlyPlanExample0000000",
-                drive_error(403, "PERMISSION_DENIED", "cannotExportFile", refusal),
+                refusal(403, "PERMISSION_DENIED", Some("cannotExportFile"), answer),
             )],
         );
         let (arguments, environment): (&[&str], &[(&str, &str)]) = if excluded {
@@ -342,7 +315,7 @@ fn googles_answer_about_a_file_reaches_the_job_log_and_not_the_window() -> Resul
                 fetched.manifest
             );
             assert!(
-                fetched.stderr.lines().any(|line| line.contains(refusal)
+                fetched.stderr.lines().any(|line| line.contains(answer)
                     && line.contains("drive:1QuarterlyPlanExample0000000")),
                 "{}",
                 fetched.stderr
@@ -372,12 +345,13 @@ fn a_built_in_sources_error_reaches_the_job_log_and_not_the_window() -> Result<(
             DOCUMENT,
             "2026-10-25T17:00:00Z",
         )],
-        vec![read_of(
+        vec![about(
+            "read_file_content",
             "1FalconRefusedExample0000000",
-            drive_error(
+            refusal(
                 403,
                 "PERMISSION_DENIED",
-                "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+                Some("ACCESS_TOKEN_SCOPE_INSUFFICIENT"),
                 "Request had insufficient authentication scopes.",
             ),
         )],

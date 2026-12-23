@@ -73,7 +73,7 @@ fn a_shared_drive_is_listed_through_its_ancestors() -> Result<()> {
     assert_eq!(
         api.searches(),
         [format!(
-            "{} and modifiedTime > '2026-10-25T15:00:00Z' and trashed = false",
+            "{} and modifiedTime > '2026-10-25T15:00:00Z' and trashed = false{NO_REFERENCES}",
             under(DRIVE)
         )]
     );
@@ -289,7 +289,8 @@ fn shared_drives_refuses_an_id_that_is_not_one() -> Result<()> {
 
 /// When streams list a file at different revisions, the fetch stores the newest once: an older
 /// Meet copy or an older shared-drive copy does not hide a newer revision another stream lists,
-/// and each stream that listed a revision names it as seen.
+/// and each stream names as seen the revision it listed in the hour before the window end, which
+/// the Meet copy, older than that hour, is not.
 #[test]
 fn the_newest_revision_any_stream_lists_is_stored_once() -> Result<()> {
     for newest_on_user in [false, true] {
@@ -344,10 +345,18 @@ fn the_newest_revision_any_stream_lists_is_stored_once() -> Result<()> {
         assert_eq!(record.title.as_deref(), Some(title), "{messages:?}");
         assert_eq!(record.stream, owner);
         assert_eq!(record.raw.get("modifiedTime"), Some(&json!(modified)));
-        assert!(!record.context);
         assert_eq!(
             stream_cursor(&messages, &stream()).as_deref(),
             Some("2026-10-25T18:00:00Z;doc-revised@2026-10-25T17:30:00Z")
+        );
+        assert_eq!(
+            stream_cursor(&messages, STREAM_MEET).as_deref(),
+            Some("2026-10-25T18:00:00Z;")
+        );
+        assert_eq!(
+            stream_cursor(&messages, STREAM_DRIVE),
+            newest_on_user
+                .then(|| "2026-10-25T18:00:00Z;doc-revised@2026-10-25T17:45:00Z".to_owned())
         );
     }
     Ok(())

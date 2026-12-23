@@ -418,9 +418,8 @@ fn mcp(server: &FakeGoogle, usage: &Path) -> Result<Mcp> {
 /// The listings the fake Google's Calendar MCP server answered.
 fn listings(server: &FakeGoogle) -> Result<Vec<Value>> {
     Ok(server
-        .mcp_calls()?
+        .calls_of("list_events")?
         .into_iter()
-        .filter(|call| call.product == "calendar" && call.tool == "list_events")
         .map(|call| call.arguments)
         .collect())
 }
@@ -554,7 +553,7 @@ fn a_listing_asks_for_its_span_in_utc_and_follows_every_page() -> Result<()> {
 }
 
 /// With nothing new, a fetch of three calendars makes one `list_events` call for each and no
-/// other, each counted once: three of the five Calendar requests a fetch may make.
+/// other, each counted once.
 #[test]
 fn a_fetch_with_nothing_new_makes_one_call_per_calendar() -> Result<()> {
     const CALENDARS: [&str; 3] = [
@@ -597,7 +596,6 @@ fn a_fetch_with_nothing_new_makes_one_call_per_calendar() -> Result<()> {
     assert!(records(&messages).is_empty(), "{messages:?}");
     assert!(warnings(&messages).is_empty(), "{messages:?}");
     assert_eq!(cursors(&messages).len(), 3, "{messages:?}");
-    assert!(calls.len() <= 5, "{calls:?}");
     assert_eq!(
         calls
             .iter()
@@ -1331,8 +1329,9 @@ fn an_excluded_event_is_not_listed_as_recorded() -> Result<()> {
 
 /// An event whose text names an excluded key, an issue in its description or a link in its
 /// title, is not stored, from a first fetch or from a cursor, and the list of recorded events does
-/// not name it, so its later cancellation records nothing either. An event that names another key
-/// is kept. Control: with no key configured, all three are stored and listed.
+/// not name it, only its withheld events do, so its later cancellation records nothing either. An
+/// event that names another key is kept. Control: with no key configured, all three are stored
+/// and listed.
 #[test]
 fn an_event_that_names_an_excluded_key_is_not_stored_or_listed() -> Result<()> {
     let described = with(
@@ -1381,7 +1380,13 @@ fn an_event_that_names_an_excluded_key_is_not_stored_or_listed() -> Result<()> {
                 .map(|record| record.pointer)
                 .collect::<Vec<_>>();
             stored.sort();
-            let list = std::fs::read_to_string(request.state_dir.join("emitted.json"))?;
+            let emitted: Value = serde_json::from_str(&std::fs::read_to_string(
+                request.state_dir.join("emitted.json"),
+            )?)?;
+            let list = emitted
+                .pointer("/calendars/team@example.com/proposed/recorded")
+                .map(Value::to_string)
+                .unwrap_or_default();
             let case = format!("cursor {start:?}, excluded {excluded}");
             if excluded {
                 assert_eq!(stored, ["gcal:team@example.com/EVENT-OTHER"], "{case}");
@@ -1392,6 +1397,13 @@ fn an_event_that_names_an_excluded_key_is_not_stored_or_listed() -> Result<()> {
                 assert!(list.contains("EVENT-DESCRIBED"), "{case}: {list}");
             }
             assert!(list.contains("EVENT-OTHER"), "{case}: {list}");
+            assert_eq!(
+                emitted
+                    .pointer("/calendars/team@example.com/withheld/EVENT-DESCRIBED")
+                    .is_some(),
+                excluded,
+                "{case}: {emitted}"
+            );
             let next = cursor(&messages).context("the fetch moved on")?;
             let cancelled = json!({"id": "EVENT-DESCRIBED", "status": "cancelled"});
             let later = api(vec![vec![cancelled]]);
@@ -1535,6 +1547,61 @@ fn an_event_that_comes_to_name_an_excluded_key_is_forgotten() -> Result<()> {
             withheld,
             "{agenda}: {list}"
         );
+    }
+    Ok(())
+}
+
+/// An event the content net withholds is judged and logged once: the next fetch, which lists it
+/// unchanged, neither stores nor logs it, and a fetch that lists it changed judges it again, and
+/// withholds and logs it again. An event the deployment's patterns exclude is never rendered:
+/// the source emits no record of it, and logs nothing of one that names the key.
+#[test]
+fn a_withheld_event_is_logged_once_until_it_changes_and_an_excluded_one_is_never_rendered(
+) -> Result<()> {
+    const LOGGED: &str = r#"{"event":"withheld","reason":"private-content-net","key":"SYNTH","pointer":"gcal:team@example.com/EVENT-LATER"}"#;
+    let config = json!({"calendars": ["team@example.com"], "exclude_keys": ["SYNTH"]});
+    let exclude = vec!["gcal:team@example.com/EVENT-EXCLUDED*".to_owned()];
+    let secret = with(upcoming(), "description", json!("Agenda: SYNTH-12"));
+    let excluded = [
+        with(upcoming(), "id", json!("EVENT-EXCLUDED")),
+        with(secret.clone(), "id", json!("EVENT-EXCLUDED-SECRET")),
+    ];
+    let listing = |secret: &Value| {
+        let mut events = vec![secret.clone()];
+        events.extend(excluded.iter().cloned());
+        events
+    };
+    let changed = edited(secret.clone(), "2026-10-25T18:20:00Z");
+
+    let mut first = request(Some("2026-10-24T18:00:00Z"))?;
+    first.config = config.clone();
+    first.exclude.clone_from(&exclude);
+    let mut cursor_after = None::<String>;
+    for (window_end, listed, logged) in [
+        ("2026-10-25T18:00:00Z", &secret, vec![LOGGED]),
+        ("2026-10-25T18:15:00Z", &secret, Vec::new()),
+        ("2026-10-25T18:30:00Z", &changed, vec![LOGGED]),
+    ] {
+        let mut fetch = match &cursor_after {
+            Some(cursor) => request_after(cursor, &first.state_dir)?,
+            None => first.request.clone(),
+        };
+        fetch.config = config.clone();
+        fetch.exclude.clone_from(&exclude);
+        fetch.window_end = at(window_end)?;
+        crate::source::content_net::tests::take_logged();
+        let messages = run_fetch(&api(vec![listing(listed)]), &fetch)?;
+        assert_eq!(
+            crate::source::content_net::tests::take_logged(),
+            logged,
+            "{window_end}"
+        );
+        assert_eq!(
+            pointers(&records(&messages)),
+            Vec::<String>::new(),
+            "{window_end}"
+        );
+        cursor_after = Some(cursor(&messages).context("the fetch moved on")?);
     }
     Ok(())
 }

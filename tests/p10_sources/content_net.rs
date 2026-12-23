@@ -6,10 +6,11 @@ use anyhow::Result;
 use ctx_memory::source::{self, Request};
 use serde_json::{json, Value};
 
+use crate::credentials::calendar_listing;
 use crate::drive::{document, listing, text_of};
 use crate::fixtures::{fetch_request, remove_scratch, run_conformance, scratch, source_spec};
 use crate::gmail::{gmail_message, mailbox};
-use crate::support::fake_google::{clear_google_environment, FakeGoogle, McpReply, McpRoute};
+use crate::support::fake_google::{clear_google_environment, FakeGoogle, McpRoute};
 
 /// The variable the tests that name no other set: the keys of the content net.
 const KEYS: &[(&str, &str)] = &[("CTX_EXCLUDE_KEYS", "OTHER,SYNTH")];
@@ -218,14 +219,10 @@ fn calendar_drops_an_event_that_names_a_key_the_environment_excludes() -> Result
             config: json!({ "calendars": ["primary"] }),
             cursor: None,
             variables: KEYS,
-            routes: vec![McpRoute::new(
-                "calendar",
-                "list_events",
-                McpReply::Structured(json!({"events": [
-                    event("EVENT-SYNTH", "Agenda: SYNTH-12"),
-                    event("EVENT-OTHER", "Agenda"),
-                ]})),
-            )],
+            routes: vec![calendar_listing(&json!([
+                event("EVENT-SYNTH", "Agenda: SYNTH-12"),
+                event("EVENT-OTHER", "Agenda"),
+            ]))],
         }
         .stored(excluded)?;
         let want: &[&str] = if excluded {

@@ -61,7 +61,7 @@ impl McpDriveApi {
         Mcp::load(Product::Drive, Usage::for_fetch(request)).map(Self::new)
     }
 
-    pub(super) const fn new(mcp: Mcp) -> Self {
+    const fn new(mcp: Mcp) -> Self {
         Self { mcp }
     }
 
@@ -114,7 +114,7 @@ impl DriveApi for McpDriveApi {
 /// `RESOURCE_EXHAUSTED`), a server error, and a `403` that does not name the file, such as a
 /// token without the Drive scope, are about the caller: the file's text is still there for a
 /// later run. Google's daily limit never reaches here: the client fails it as its own error.
-pub(super) fn refused_for_the_file(error: &ToolError, id: &str) -> bool {
+fn refused_for_the_file(error: &ToolError, id: &str) -> bool {
     let code = error.code();
     let status = error.status();
     if matches!(code, Some(401 | 429))

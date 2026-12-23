@@ -7,8 +7,8 @@
 //! one directory: a fetch's is the data directory, which every machine that fetches the tree
 //! shares, and a resolve's is the state base, since a resolve never writes the data directory.
 //! Each change reads, changes and writes the file whole under an exclusive lock of a sibling file,
-//! [`LOCK_FILE`], so two sources counting at once each keep the other's count. `ctx status`
-//! ([`status`], [`print`]) adds up both directories' files for one date.
+//! `google-mcp-usage.lock`, so two sources counting at once each keep the other's count.
+//! `ctx status` ([`status`], [`print`]) adds up both directories' files for one date.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -27,7 +27,7 @@ use crate::source::{FetchRequest, ResolveRequest};
 /// The counts of one directory's sources.
 pub const FILE: &str = "google-mcp-usage.json";
 /// The file whose exclusive lock a change of [`FILE`] holds while it reads and writes it.
-pub const LOCK_FILE: &str = "google-mcp-usage.lock";
+const LOCK_FILE: &str = "google-mcp-usage.lock";
 /// Each write drops the dates more than this many days before the Pacific date it counts for, so
 /// the file keeps at least the last 30 days and grows no further.
 const KEPT_DAYS: i64 = 40;
@@ -68,12 +68,6 @@ impl Usage {
             .and_then(Path::parent)
             .unwrap_or(state_dir);
         Self::new(dir.to_path_buf(), source.to_owned())
-    }
-
-    /// The directory whose [`FILE`] holds the counts.
-    #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
     }
 
     /// The source whose requests these are.
@@ -141,15 +135,23 @@ impl Usage {
         today: NaiveDate,
         change: impl FnOnce(&mut Days) -> (T, bool),
     ) -> Result<T> {
-        fs::create_dir_all(&self.dir)
-            .with_context(|| format!("creating {}", self.dir.display()))?;
         let lock_path = self.dir.join(LOCK_FILE);
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .with_context(|| format!("opening {}", lock_path.display()))?;
+        let open = || {
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+        };
+        let lock = match open() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&self.dir)
+                    .with_context(|| format!("creating {}", self.dir.display()))?;
+                open()
+            }
+            opened => opened,
+        }
+        .with_context(|| format!("opening {}", lock_path.display()))?;
         fs2::FileExt::lock_exclusive(&lock)
             .with_context(|| format!("locking {}", lock_path.display()))?;
         let path = self.dir.join(FILE);
@@ -307,31 +309,17 @@ pub fn print(status: &Status, out: &mut dyn Write) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
+pub(super) mod tests {
     use serde_json::{json, Value};
 
     use super::*;
-
-    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
-
-    /// An empty directory of its own under the system's temporary directory.
-    fn scratch(label: &str) -> Result<PathBuf> {
-        let dir = std::env::temp_dir().join(format!(
-            "ctx-google-usage-{label}-{}-{}",
-            std::process::id(),
-            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        Ok(dir)
-    }
 
     fn date(text: &str) -> Result<NaiveDate> {
         Ok(NaiveDate::parse_from_str(text, "%Y-%m-%d")?)
     }
 
-    fn file(dir: &Path) -> Result<Value> {
+    /// The counts `dir`'s [`FILE`] holds.
+    pub(crate) fn file(dir: &Path) -> Result<Value> {
         Ok(serde_json::from_slice(&fs::read(dir.join(FILE))?)?)
     }
 
@@ -350,7 +338,7 @@ mod tests {
             "state_dir": "/srv/data/sources/gmail-work"
         }))?;
         let usage = Usage::for_fetch(&request);
-        assert_eq!(usage.dir(), Path::new("/srv/data"));
+        assert_eq!(usage.dir, Path::new("/srv/data"));
         assert_eq!(usage.source(), "gmail-work");
 
         let request: ResolveRequest = serde_json::from_value(json!({
@@ -361,7 +349,7 @@ mod tests {
             "state_dir": "/home/ada/.local/state/ctx/tree/sources/drive"
         }))?;
         let usage = Usage::for_resolve(&request);
-        assert_eq!(usage.dir(), Path::new("/home/ada/.local/state/ctx/tree"));
+        assert_eq!(usage.dir, Path::new("/home/ada/.local/state/ctx/tree"));
         assert_eq!(usage.source(), "drive");
         Ok(())
     }
@@ -370,19 +358,17 @@ mod tests {
     /// 40th. Control: before the write, the file holds both.
     #[test]
     fn a_write_drops_the_dates_more_than_forty_days_old() -> Result<()> {
-        let dir = scratch("prune")?;
+        let dir = tempfile::tempdir()?;
         let kept =
             json!({"0123456789ab": {"sources": ["gmail"], "products": {"gmail": {"requests": 7}}}});
         fs::write(
-            dir.join(FILE),
+            dir.path().join(FILE),
             serde_json::to_vec(&json!({"2026-11-11": kept, "2026-11-12": kept}))?,
         )?;
-        let before = file(&dir)?;
-        let usage = Usage::new(dir.clone(), "drive".to_owned());
+        let before = file(dir.path())?;
+        let usage = Usage::new(dir.path().to_path_buf(), "drive".to_owned());
         let charged = usage.charge("fedcba987654", Product::Drive, date("2026-12-22")?, 1);
-        let after = file(&dir);
-        fs::remove_dir_all(&dir)?;
-        let after = after?;
+        let after = file(dir.path())?;
 
         assert_eq!(charged?, None);
         assert!(before.get("2026-11-11").is_some(), "{before}");
@@ -399,26 +385,20 @@ mod tests {
     /// charge answers Google's words; another product of it, and the next date, are charged.
     #[test]
     fn a_marked_product_is_refused_its_date_and_counted_the_next() -> Result<()> {
-        let dir = scratch("mark")?;
-        let usage = Usage::new(dir.clone(), "gmail".to_owned());
+        let dir = tempfile::tempdir()?;
+        let usage = Usage::new(dir.path().to_path_buf(), "gmail".to_owned());
         let today = date("2026-12-22")?;
-        let answers = (|| -> Result<_> {
-            usage.charge("0123456789ab", Product::Gmail, today, 10)?;
-            usage.mark(
-                "0123456789ab",
-                Product::Gmail,
-                today,
-                "Queries per day spent",
-            )?;
-            Ok((
-                usage.charge("0123456789ab", Product::Gmail, today, 10)?,
-                usage.charge("0123456789ab", Product::Calendar, today, 1)?,
-                usage.charge("0123456789ab", Product::Gmail, date("2026-12-23")?, 10)?,
-                file(&dir)?,
-            ))
-        })();
-        fs::remove_dir_all(&dir)?;
-        let (refused, other, next, written) = answers?;
+        usage.charge("0123456789ab", Product::Gmail, today, 10)?;
+        usage.mark(
+            "0123456789ab",
+            Product::Gmail,
+            today,
+            "Queries per day spent",
+        )?;
+        let refused = usage.charge("0123456789ab", Product::Gmail, today, 10)?;
+        let other = usage.charge("0123456789ab", Product::Calendar, today, 1)?;
+        let next = usage.charge("0123456789ab", Product::Gmail, date("2026-12-23")?, 10)?;
+        let written = file(dir.path())?;
 
         assert_eq!(refused, Some("Queries per day spent".to_owned()));
         assert_eq!(other, None);
@@ -442,47 +422,43 @@ mod tests {
     /// product's count and the daily-limit mark; a date with no counts says so.
     #[test]
     fn status_adds_up_both_directories_and_prints_one_date() -> Result<()> {
-        let data = scratch("status-data")?;
-        let state = scratch("status-state")?;
+        let data_dir = tempfile::tempdir()?;
+        let state_dir = tempfile::tempdir()?;
+        let (data, state) = (data_dir.path(), state_dir.path());
         let today = date("2026-12-22")?;
-        let printed = (|| -> Result<_> {
-            let fetch = Usage::new(data.clone(), "gmail-work".to_owned());
-            fetch.charge("0123456789ab", Product::Gmail, today, 10)?;
-            fetch.charge("0123456789ab", Product::Gmail, date("2026-12-21")?, 10)?;
-            fetch.mark(
-                "0123456789ab",
-                Product::Gmail,
-                today,
-                "Queries per day spent",
-            )?;
-            Usage::new(data.clone(), "calendar".to_owned()).charge(
-                "0123456789ab",
-                Product::Calendar,
-                today,
-                1,
-            )?;
-            let resolve = Usage::new(state.clone(), "gmail-work".to_owned());
-            resolve.charge("0123456789ab", Product::Gmail, today, 1)?;
-            resolve.charge("fedcba987654", Product::Drive, today, 1)?;
-            resolve.charge("fedcba987654", Product::Drive, today, 1)?;
+        let fetch = Usage::new(data.to_path_buf(), "gmail-work".to_owned());
+        fetch.charge("0123456789ab", Product::Gmail, today, 10)?;
+        fetch.charge("0123456789ab", Product::Gmail, date("2026-12-21")?, 10)?;
+        fetch.mark(
+            "0123456789ab",
+            Product::Gmail,
+            today,
+            "Queries per day spent",
+        )?;
+        Usage::new(data.to_path_buf(), "calendar".to_owned()).charge(
+            "0123456789ab",
+            Product::Calendar,
+            today,
+            1,
+        )?;
+        let resolve = Usage::new(state.to_path_buf(), "gmail-work".to_owned());
+        resolve.charge("0123456789ab", Product::Gmail, today, 1)?;
+        resolve.charge("fedcba987654", Product::Drive, today, 1)?;
+        resolve.charge("fedcba987654", Product::Drive, today, 1)?;
 
-            let status = status(&[&data, &state, &data], today)?;
-            let mut text = Vec::new();
-            print(&status, &mut text)?;
-            let mut none = Vec::new();
-            print(
-                &super::status(&[&data, &state], date("2026-12-20")?)?,
-                &mut none,
-            )?;
-            Ok((
-                serde_json::to_value(&status)?,
-                String::from_utf8(text)?,
-                String::from_utf8(none)?,
-            ))
-        })();
-        fs::remove_dir_all(&data)?;
-        fs::remove_dir_all(&state)?;
-        let (json, text, none) = printed?;
+        let status = status(&[data, state, data], today)?;
+        let mut text = Vec::new();
+        print(&status, &mut text)?;
+        let mut none = Vec::new();
+        print(
+            &super::status(&[data, state], date("2026-12-20")?)?,
+            &mut none,
+        )?;
+        let (json, text, none) = (
+            serde_json::to_value(&status)?,
+            String::from_utf8(text)?,
+            String::from_utf8(none)?,
+        );
 
         assert_eq!(
             json,

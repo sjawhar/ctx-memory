@@ -468,8 +468,8 @@ pub fn cursor_time(cursor: &str) -> Option<DateTime<Utc>> {
     if let Some(seen) = SeenCursor::parse(cursor) {
         return Some(seen.through);
     }
-    if let Some(slice) = SliceCursor::parse(cursor) {
-        return Some(slice.through);
+    if let Some(through) = slice_through(cursor) {
+        return Some(through);
     }
     match TokenCursor::parse(cursor) {
         TokenCursor::Time(time) => Some(time),
@@ -563,8 +563,8 @@ pub fn window_start(
 /// A stream whose position is far behind its window end — after an outage, or on a first fetch
 /// with a long backfill — reads the gap a slice at a time, oldest first, and names the slice's
 /// end as its cursor, so one run's requests stay bounded and every run moves the stream on.
-/// Seven days is what the Gmail source read in one run when it followed Gmail's history, which
-/// Gmail keeps for about a week.
+/// Seven days bounds the listing pages and item reads one run asks of a stream that far behind,
+/// while a stream a month behind still catches up in five runs.
 pub const MAX_SLICE_DAYS: i64 = 7;
 
 /// Where the slice a run lists from `start` ends: `MAX_SLICE_DAYS` after `start`, or the window
@@ -652,41 +652,25 @@ const TAKEN_FIRST: char = '#';
 /// interval does.
 const BEGAN: char = '/';
 
-/// Where a stream that listed a long gap a slice at a time stood, as the Gmail and Drive sources
-/// of earlier builds and their rewinds wrote it: the time its slices reach, the token taken
-/// before the first slice, and, for a stream whose token could expire, the time the catch-up
-/// began.
+/// The time the slices of a stream that listed a long gap a slice at a time reach, as the Gmail
+/// and Drive sources of earlier builds and their rewinds wrote its cursor, or `None` for any
+/// other cursor.
 ///
-/// Written `<rfc3339>#<token>`, or `<began>/<rfc3339>#<token>` when it carries the start. No
-/// source writes it now: a Gmail, Drive or Calendar stream lists from the time it names
-/// ([`cursor_time`]).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SliceCursor<'a> {
-    /// The time the catch-up began, when the stream keeps it.
-    pub began: Option<DateTime<Utc>>,
-    /// The time the slices listed so far reach.
-    pub through: DateTime<Utc>,
-    /// The token taken before the first slice.
-    pub token: &'a str,
-}
-
-impl<'a> SliceCursor<'a> {
-    /// Reads a cursor of this form, or `None` for any other cursor.
-    #[must_use]
-    pub fn parse(cursor: &'a str) -> Option<Self> {
-        let (times, token) = cursor.split_once(TAKEN_FIRST)?;
-        if token.is_empty() {
-            return None;
+/// Written `<rfc3339>#<token>`, the time the slices listed so far reach and the token taken
+/// before the first slice, or `<began>/<rfc3339>#<token>` for a stream whose token could expire,
+/// with the time its catch-up began. No source writes it now: a Gmail, Drive or Calendar stream
+/// lists from the time it names ([`cursor_time`]).
+fn slice_through(cursor: &str) -> Option<DateTime<Utc>> {
+    let (times, token) = cursor.split_once(TAKEN_FIRST)?;
+    if token.is_empty() {
+        return None;
+    }
+    match times.split_once(BEGAN) {
+        Some((began, through)) => {
+            timestamp(began)?;
+            timestamp(through)
         }
-        let (began, through) = match times.split_once(BEGAN) {
-            Some((began, through)) => (Some(timestamp(began)?), timestamp(through)?),
-            None => (None, timestamp(times)?),
-        };
-        Some(Self {
-            began,
-            through,
-            token,
-        })
+        None => timestamp(times),
     }
 }
 
@@ -694,6 +678,12 @@ impl<'a> SliceCursor<'a> {
 const SEEN: char = ';';
 /// What separates one seen item from the next in a [`SeenCursor`].
 const SEEN_ITEM: char = ',';
+
+/// How long before the time a [`SeenCursor`] names a listing asks from. Google's search can name
+/// an item some minutes after its own date, a message's arrival or a file's modified time, so a
+/// listing that asked from that time alone could step over it; the cursor names the items the
+/// listing saw in this overlap, and the next listing skips them, so none is read twice.
+pub const OVERLAP: Duration = Duration::hours(1);
 
 /// Where a stream that lists by time with an overlap stands: the time it is stored through, and
 /// the items its last listing saw at or after that time less the overlap.
@@ -723,6 +713,19 @@ impl<'a> SeenCursor<'a> {
                 .split(SEEN_ITEM)
                 .filter(|item| !item.is_empty())
                 .collect(),
+        })
+    }
+
+    /// Reads any stored cursor as a listing cursor: one written by [`seen_cursor`] as itself, and
+    /// each older form that names a time ([`cursor_time`]) as that time with no item seen; `None`
+    /// for a cursor that names no time, as a bare token an earlier build wrote does.
+    #[must_use]
+    pub fn read(cursor: &'a str) -> Option<Self> {
+        Self::parse(cursor).or_else(|| {
+            cursor_time(cursor).map(|through| Self {
+                through,
+                seen: BTreeSet::new(),
+            })
         })
     }
 }

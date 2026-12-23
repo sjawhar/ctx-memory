@@ -266,7 +266,7 @@ fn a_file_an_excluded_address_owns_modified_or_is_shared_with_is_not_stored() ->
 
 /// While addresses are set, the record of a file kept stores no address of the person who last
 /// modified it, and that address is never its author, though the file names no modifier by
-/// name. Control (R9): with no address configured, the record keeps the last modifier's address,
+/// name. Control: with no address configured, the record keeps the last modifier's address,
 /// which is then the author.
 #[test]
 fn the_last_modifiers_address_is_kept_only_while_no_address_is_excluded() -> Result<()> {

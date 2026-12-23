@@ -2,20 +2,23 @@
 //! Drive MCP server's `search_files`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
-use anyhow::{bail, Context as _, Result};
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use anyhow::{Context as _, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
 
 use crate::record::Record;
 use crate::source::{
-    cursor_time, emit_stream_with_stop, seen_cursor, slice_end, window_start, FetchRequest,
-    Message, ResolveRequest, SeenCursor, Warning, MAX_SLICE_DAYS, PROTOCOL_VERSION,
+    emit_stream_with_stop, seen_cursor, slice_end, window_start, FetchRequest, Message,
+    ResolveRequest, SeenCursor, Warning, MAX_SLICE_DAYS, OVERLAP, PROTOCOL_VERSION,
 };
 
 use super::super::content_net::{self, Hit};
 use super::api::{Answer, DriveApi};
-use super::records::{file_timestamp, record_from_file, required_file_string, Bounds, Place, Read};
+use super::records::{
+    file_timestamp, mime_of, record_from_file, required_file_string, Bounds, Place, Read,
+};
 use super::DriveConfig;
 
 /// Everything the user can see.
@@ -26,11 +29,6 @@ pub(super) const STREAM_MEET: &str = "meet";
 const FOLDER: &str = "application/vnd.google-apps.folder";
 /// Drive entries that point at content instead of holding it.
 const REFERENCE_MIMES: [&str; 2] = [FOLDER, "application/vnd.google-apps.shortcut"];
-/// How long before the time its cursor names a stream lists again. Google's search can name a
-/// file some minutes after its modified time, so a listing that asked from that time alone could
-/// step over a file changed just before it; the cursor names the revisions the last listing saw
-/// in this stretch, and a listing skips them.
-pub(super) const OVERLAP: Duration = Duration::hours(1);
 
 fn shared_stream(drive: &str) -> String {
     format!("shared-drive:{drive}")
@@ -143,8 +141,7 @@ impl Collected {
             None => self.address_hit(file, run.api, run.config)?,
         };
         if let Some(hit) = hit {
-            content_net::withheld(&hit, &pointer());
-            self.handled.insert(revision);
+            self.withhold(&hit, &pointer(), revision);
             return Ok(());
         }
         let mut warnings = Vec::new();
@@ -161,22 +158,25 @@ impl Collected {
         let record = match read {
             Read::Kept(record) => record,
             Read::Withheld(hit) => {
-                content_net::withheld(&hit, &pointer());
-                self.handled.insert(revision);
+                self.withhold(&hit, &pointer(), revision);
                 return Ok(());
             }
         };
         if let Some(hit) = net.hit_in_record(&record) {
-            content_net::withheld(&hit, &record.pointer);
-            self.handled.insert(revision);
+            self.withhold(&hit, &record.pointer, revision);
             return Ok(());
         }
-        if !record.context {
-            self.handled.insert(revision);
-        }
+        self.handled.insert(revision);
         self.records.push(*record);
         self.warnings.extend(warnings);
         Ok(())
+    }
+
+    /// Logs that the content net withholds the file `pointer` names, for `hit`
+    /// ([`content_net::withheld`]), and takes its revision as handled for the window.
+    fn withhold(&mut self, hit: &Hit, pointer: &str, revision: String) {
+        content_net::withheld(hit, pointer);
+        self.handled.insert(revision);
     }
 
     /// Why the net withholds `file` by who takes part in it, while it names an address: one is
@@ -286,7 +286,7 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
         position(request, STREAM_DRIVE)
             .and_then(|position| list(&run, &covered, STREAM_DRIVE, None, &position))
     });
-    keep_in_window_then_newest_revisions(
+    keep_newest_revisions(
         meet.iter_mut()
             .chain(shared.iter_mut().map(|(_, collected)| collected))
             .chain(user.iter_mut())
@@ -328,15 +328,17 @@ fn emit(
     )
 }
 
-fn keep_in_window_then_newest_revisions<'a>(collections: impl Iterator<Item = &'a mut Collected>) {
+/// Keeps one record of each pointer the streams stored, the newest: the one with the latest
+/// time, or, of two at one time, the one a stream read first.
+fn keep_newest_revisions<'a>(collections: impl Iterator<Item = &'a mut Collected>) {
     let mut collections = collections.collect::<Vec<_>>();
     let mut keep = Vec::new();
     {
-        let mut latest = BTreeMap::<&str, ((bool, DateTime<Utc>), usize)>::new();
+        let mut latest = BTreeMap::<&str, (DateTime<Utc>, usize)>::new();
         for record in collections.iter().flat_map(|collected| &collected.records) {
             let index = keep.len();
             keep.push(true);
-            let rank = (!record.context, record.ts);
+            let rank = record.ts;
             if let Some((previous_rank, previous)) = latest.get_mut(record.pointer.as_str()) {
                 if rank > *previous_rank {
                     if let Some(previous) = keep.get_mut(*previous) {
@@ -390,22 +392,15 @@ fn position<'a>(request: &'a FetchRequest, stream: &str) -> Result<Position<'a>>
             seen: BTreeSet::new(),
         });
     };
-    if let Some(SeenCursor { through, seen }) = SeenCursor::parse(cursor) {
-        return Ok(Position {
-            through,
-            since: through - OVERLAP,
-            seen,
-        });
-    }
-    let Some(through) = cursor_time(cursor) else {
-        bail!(
+    let SeenCursor { through, seen } = SeenCursor::read(cursor).with_context(|| {
+        format!(
             "the cursor {cursor:?} names a Drive changes token and no time through which Drive is stored, and Drive's MCP server follows no changes feed; give the stream a time to list from with an [[ingest.rewind]] entry in ctx.toml, no later than the end of the window that set its cursor (ctx cursor show)"
-        );
-    };
+        )
+    })?;
     Ok(Position {
         through,
         since: through - OVERLAP,
-        seen: BTreeSet::new(),
+        seen,
     })
 }
 
@@ -529,17 +524,22 @@ fn list<C: DriveApi + ?Sized>(
 }
 
 /// The query of a listing of what changed after `since`, up to `until` when given, narrowed by
-/// `scope` when given.
+/// `scope` when given. It leaves out folders and shortcuts ([`REFERENCE_MIMES`]), which a listing
+/// drops before anything else.
 fn query(scope: Option<&str>, since: DateTime<Utc>, until: Option<DateTime<Utc>>) -> String {
     let time = |time: DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::Secs, true);
     let scope = scope.map_or_else(String::new, |scope| format!("{scope} and "));
     let until = until.map_or_else(String::new, |until| {
         format!(" and modifiedTime <= '{}'", time(until))
     });
-    format!(
+    let mut query = format!(
         "{scope}modifiedTime > '{}'{until} and trashed = false",
         time(since)
-    )
+    );
+    for mime in REFERENCE_MIMES {
+        let _ = write!(query, " and mimeType != '{mime}'");
+    }
+    query
 }
 
 /// The files of a listing, one per id, in the order Google listed them: Google may name a file
@@ -578,13 +578,11 @@ fn revision(id: &str, modified: DateTime<Utc>) -> String {
 
 /// A folder or a shortcut points at content rather than holding it.
 fn is_reference(file: &Value) -> bool {
-    file.get("mimeType")
-        .and_then(Value::as_str)
-        .is_some_and(|mime| REFERENCE_MIMES.contains(&mime))
+    REFERENCE_MIMES.contains(&mime_of(file))
 }
 
 fn is_folder(file: &Value) -> bool {
-    file.get("mimeType").and_then(Value::as_str) == Some(FOLDER)
+    mime_of(file) == FOLDER
 }
 
 /// Quotes one value inside a Drive query string.

@@ -215,6 +215,9 @@ pub(super) fn meet_listings(files: Vec<Value>) -> Vec<(String, Vec<Value>)> {
     ]
 }
 
+/// How the query of every listing by time ends: it leaves out folders and shortcuts.
+pub(super) const NO_REFERENCES: &str = " and mimeType != 'application/vnd.google-apps.folder' and mimeType != 'application/vnd.google-apps.shortcut'";
+
 /// A fetch at the window end 2026-10-25T18:00:00Z with 24 hours of backfill, reading `stream`
 /// from `cursor` when given.
 pub(super) fn request(config: Value, cursor: Option<(&str, &str)>) -> Result<FetchRequest> {

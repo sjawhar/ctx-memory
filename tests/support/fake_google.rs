@@ -313,6 +313,19 @@ impl FakeGoogle {
             .map_err(|error| anyhow!("reading fake Google MCP calls: {error}"))
     }
 
+    /// Every MCP `tools/call` of `tool` the server has answered so far, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the recording lock cannot be taken.
+    pub fn calls_of(&self, tool: &str) -> Result<Vec<McpCall>> {
+        Ok(self
+            .mcp_calls()?
+            .into_iter()
+            .filter(|call| call.tool == tool)
+            .collect())
+    }
+
     /// Points ctx at this server with a bare access token.
     pub fn use_in_environment(&self, token: &str) {
         std::env::set_var("CTX_GOOGLE_API_BASE", &self.base);

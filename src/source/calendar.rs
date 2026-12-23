@@ -9,7 +9,9 @@
 //! as cancelled ([`CANCELLED`]) and leaves the list. A record's timestamp is the event's start,
 //! so an event that starts after the window ends is a context record. An event whose text names a
 //! key of the content net ([`super::content_net`]) is never stored, and the list of recorded
-//! events does not name it.
+//! events does not name it; the list keeps it among the withheld with its `updated`, so a fetch
+//! judges and logs it again only once Google lists it changed. An event the deployment's patterns
+//! exclude is not rendered at all, since the fetch drops its record.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -258,6 +260,10 @@ const CANCELLED: &str = "[event cancelled]";
 /// The events a calendar's fetches recorded, by id.
 type Recorded = BTreeMap<String, Entry>;
 
+/// The events of a calendar the content net withheld, by id, each with Google's `updated` of the
+/// version it withheld.
+type Withheld = BTreeMap<String, String>;
+
 /// One event a calendar's fetches recorded: the latest start a record of it may have, and what
 /// the list knows of the version of the event that record carries.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -354,7 +360,7 @@ struct Emitted {
     calendars: BTreeMap<String, CalendarList>,
 }
 
-/// One calendar's entries.
+/// One calendar's entries, and the events the content net withheld.
 ///
 /// A fetch saves its entries before its window is stored, and a window may never be stored. So
 /// they are kept beside those of the windows known to be stored, with the cursor the fetch
@@ -365,12 +371,19 @@ struct Emitted {
 /// lists hold at different versions or only the unconfirmed one holds: a spurious
 /// `[event cancelled]` record, or a record the store holds already, costs less than a cancelled
 /// meeting the tree shows as still on, or a change it never shows.
+///
+/// A withheld event is never stored, whichever window the fetch that withheld it read, so the
+/// events withheld are kept once, as the last fetch's listing found them: a later fetch that
+/// lists one at the same `updated` neither judges nor logs it again. A list an earlier build
+/// wrote names none.
 #[derive(Deserialize, Serialize)]
 struct CalendarList {
     #[serde(default)]
     stored: Recorded,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proposed: Option<Proposed>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    withheld: Withheld,
 }
 
 /// The entries of the last fetch that saved them, and the cursor it proposed.
@@ -451,7 +464,8 @@ impl Emitted {
 }
 
 /// One calendar's records, warnings, and the cursor that follows them, whether its listing
-/// stopped short of the window end, and the events it has recorded since.
+/// stopped short of the window end, the events it has recorded since, and the events the content
+/// net withheld as the listing names them.
 #[derive(Default)]
 struct Collected {
     records: Vec<Record>,
@@ -459,6 +473,7 @@ struct Collected {
     cursor: String,
     stopped: bool,
     recorded: Recorded,
+    withheld: Withheld,
 }
 
 /// The start before which a recorded event is forgotten: [`HORIZON`] before the window end, so
@@ -480,7 +495,8 @@ fn fetch_with_api<C: CalendarApi + ?Sized>(
     }
     for calendar in planned(request, config)? {
         let cursor = request.cursors.get(calendar).map(String::as_str);
-        let held = emitted.calendars.get(calendar).map(|list| {
+        let list = emitted.calendars.get(calendar);
+        let held = list.map(|list| {
             let mut stored = list.stored_as_of(cursor);
             stored.retain(|_, entry| entry.start >= forget_before(request));
             stored
@@ -490,43 +506,39 @@ fn fetch_with_api<C: CalendarApi + ?Sized>(
                 "Calendar {calendar} has no list of the events it stored ({EMITTED_FILE}), as an earlier build kept none; a removal of an event stored before this fetch is not recorded, and every event it lists is recorded again"
             )
         });
+        let withheld = list.map(|list| &list.withheld);
         // The list is saved before any record is sent: a record stored without its entry would
         // leave its removal unrecorded, so a save that fails stores nothing and leaves the
         // cursor, and the next fetch reads the same events again.
-        let collected = collect_calendar(request, calendar, api, held.as_ref(), &config.net)
-            .and_then(|c| {
-                let mut recorded = c.recorded;
-                // The fetch drops the record of an excluded event, so this fetch's record of one is
-                // not listed; one listed before, whose record the tree may hold, stays as it was.
-                // This comes before the old entries are forgotten, so a move the fetch dropped does
-                // not make the tree's record forgotten either.
-                if !exclusion.is_empty() {
-                    let scheme = &request.source.scheme;
-                    let excluded =
-                        |id: &str| exclusion.matches(&format!("{scheme}:{calendar}/{id}"));
-                    recorded.retain(|id, _| !excluded(id.as_str()));
-                    if let Some(held) = &held {
-                        for (id, entry) in held.iter().filter(|(id, _)| excluded(id.as_str())) {
-                            recorded.insert(id.clone(), entry.clone());
-                        }
-                    }
-                }
-                recorded.retain(|_, entry| entry.start >= forget_before(request));
-                let list = CalendarList {
-                    stored: held.unwrap_or_default(),
-                    proposed: Some(Proposed {
-                        cursor: c.cursor.clone(),
-                        recorded,
-                    }),
-                };
-                Emitted::save(&request.state_dir, calendar, list)?;
-                let warnings: Vec<String> = missing.into_iter().chain(c.warnings).collect();
-                Ok(((warnings, c.records, c.cursor), c.stopped))
-            });
-        let (collected, stopped) = match collected {
-            Ok((collected, stopped)) => (Ok(collected), stopped),
-            Err(error) => (Err(error), false),
-        };
+        let collected = collect_calendar(
+            request,
+            calendar,
+            api,
+            held.as_ref(),
+            withheld,
+            &config.net,
+            &exclusion,
+        )
+        .and_then(|mut collected| {
+            let mut recorded = std::mem::take(&mut collected.recorded);
+            recorded.retain(|_, entry| entry.start >= forget_before(request));
+            let list = CalendarList {
+                stored: held.unwrap_or_default(),
+                proposed: Some(Proposed {
+                    cursor: collected.cursor.clone(),
+                    recorded,
+                }),
+                withheld: std::mem::take(&mut collected.withheld),
+            };
+            Emitted::save(&request.state_dir, calendar, list)?;
+            if let Some(missing) = missing {
+                collected.warnings.insert(0, missing);
+            }
+            Ok(collected)
+        });
+        let stopped = collected.as_ref().is_ok_and(|collected| collected.stopped);
+        let collected =
+            collected.map(|collected| (collected.warnings, collected.records, collected.cursor));
         super::emit_stream_with_stop(calendar, collected, stopped, sink)?;
     }
     Ok(())
@@ -613,29 +625,38 @@ impl Span {
 /// not hold. An event the list holds that the listing names cancelled, or that starts in the
 /// span the listing covers and is no longer named, is recorded as cancelled, at the start the
 /// list keeps, and leaves the list.
+///
+/// An event whose pointer the deployment's patterns name (`exclusion`) is neither rendered nor
+/// judged, since the fetch drops its record, and its entry stays as the list holds it: the tree
+/// may hold a record of it stored before it was excluded. An event the content net withheld
+/// (`withheld`) is off the list, so neither its absence nor its cancellation is recorded, and
+/// while Google lists it at the `updated` it was withheld at, it is neither judged nor logged
+/// again.
 fn collect_calendar<C: CalendarApi + ?Sized>(
     request: &FetchRequest,
     calendar: &str,
     api: &C,
     held: Option<&Recorded>,
+    withheld: Option<&Withheld>,
     net: &ContentNet,
+    exclusion: &Exclusion,
 ) -> Result<Collected> {
     let span = Span::of(request, calendar)?;
     let events = api.list_events(span.arguments(calendar))?;
+    let scheme = &request.source.scheme;
+    let excluded =
+        |id: &str| !exclusion.is_empty() && exclusion.matches(&format!("{scheme}:{calendar}/{id}"));
+    let withheld_at = |id: &str| withheld.and_then(|withheld| withheld.get(id));
+    let mut recorded = held.cloned().unwrap_or_default();
+    recorded.retain(|id, _| withheld_at(id).is_none() || excluded(id));
     let mut collected = Collected {
-        recorded: held.cloned().unwrap_or_default(),
+        recorded,
         cursor: span.cursor(request),
         stopped: span.sliced,
         ..Collected::default()
     };
     let record = |event: &Value, start: DateTime<Utc>| {
-        record_from_event(
-            event,
-            start,
-            calendar,
-            &request.source.scheme,
-            request.window_end,
-        )
+        record_from_event(event, start, calendar, scheme, request.window_end)
     };
     let cancelled = |event: &Value, start: DateTime<Utc>| {
         record(event, start).map(|mut record| {
@@ -647,11 +668,20 @@ fn collect_calendar<C: CalendarApi + ?Sized>(
     for event in &events {
         let id = required_event_string(event, "id")?;
         named.insert(id);
+        if excluded(id) {
+            continue;
+        }
         let listed = collected.recorded.get(id).cloned();
         if is_cancelled(event) {
             if let Some(listed) = listed {
                 collected.keep(net, cancelled(event, listed.start)?, event, None);
             }
+            continue;
+        }
+        if let Some(updated) =
+            updated(event).filter(|updated| withheld_at(id).is_some_and(|at| at == updated))
+        {
+            collected.withheld.insert(id.to_owned(), updated.to_owned());
             continue;
         }
         let start = event_start(event)?;
@@ -674,7 +704,9 @@ fn collect_calendar<C: CalendarApi + ?Sized>(
         .recorded
         .iter()
         .filter(|(id, entry)| {
-            (span.through..span.end).contains(&entry.start) && !named.contains(id.as_str())
+            (span.through..span.end).contains(&entry.start)
+                && !named.contains(id.as_str())
+                && !excluded(id)
         })
         .map(|(id, entry)| (id.clone(), entry.start))
         .collect();
@@ -725,7 +757,9 @@ impl Collected {
     /// address organizes, created or attends it, or the record names a key. Then the record is
     /// dropped, the drop is logged by its pointer ([`content_net::withheld`]), and the event is
     /// taken off the list, though a stored window listed it before, so nothing more of it is
-    /// recorded, its later removal included, while it is about a private project.
+    /// recorded, its later removal included, while it is about a private project. A version of
+    /// the event (`listed`) that Google names by its `updated` is kept among the withheld, so a
+    /// later fetch that lists it unchanged neither judges nor logs it again.
     fn keep(&mut self, net: &ContentNet, record: Record, event: &Value, listed: Option<Entry>) {
         let taken_part_in = ["organizer", "creator"]
             .iter()
@@ -749,6 +783,13 @@ impl Collected {
             content_net::withheld(&hit, &record.pointer);
             if let Some(id) = id {
                 self.recorded.remove(&id);
+                if let Some(Entry {
+                    version: Version::Updated(updated),
+                    ..
+                }) = listed
+                {
+                    self.withheld.insert(id, updated);
+                }
             }
             return;
         }

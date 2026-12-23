@@ -78,7 +78,7 @@ pub(super) fn header_line(message: &Value, name: &str) -> Option<String> {
     let addresses = super::ADDRESS_HEADERS
         .iter()
         .any(|header| header.eq_ignore_ascii_case(name));
-    if message.get("payload").is_some() || !addresses {
+    if super::is_rest_message(message) || !addresses {
         return super::header(message, name).map(str::to_owned);
     }
     let line = super::headers(message, name)
@@ -88,30 +88,26 @@ pub(super) fn header_line(message: &Value, name: &str) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
-/// The message's text: its `plaintextBody`, or, when it has none, its `htmlBody` with its tags
-/// taken out and its entities decoded.
+/// The message's text: its `plaintextBody` ([`plain_text`]), or, when it has none, its `htmlBody`
+/// with its tags taken out and its entities decoded.
 fn body(message: &Value) -> String {
+    plain_text(message).map_or_else(
+        || {
+            message
+                .get("htmlBody")
+                .and_then(Value::as_str)
+                .map_or_else(String::new, strip_tags)
+        },
+        str::to_owned,
+    )
+}
+
+/// The text Gmail gave the message: its `plaintextBody`, when it holds more than white space.
+pub(super) fn plain_text(message: &Value) -> Option<&str> {
     message
         .get("plaintextBody")
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty())
-        .map_or_else(
-            || {
-                message
-                    .get("htmlBody")
-                    .and_then(Value::as_str)
-                    .map_or_else(String::new, strip_tags)
-            },
-            str::to_owned,
-        )
-}
-
-/// Whether Gmail gave the message's text: a `plaintextBody` with more than white space.
-pub(super) fn has_text(message: &Value) -> bool {
-    message
-        .get("plaintextBody")
-        .and_then(Value::as_str)
-        .is_some_and(|text| !text.trim().is_empty())
 }
 
 fn strip_tags(html: &str) -> String {

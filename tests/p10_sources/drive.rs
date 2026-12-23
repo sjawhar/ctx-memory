@@ -17,6 +17,8 @@ use crate::support::fake_google::{
 };
 
 const PLAN: &str = "1QuarterlyPlanExample0000000";
+/// How the query of every listing by time ends: it leaves out folders and shortcuts.
+const NO_REFERENCES: &str = " and mimeType != 'application/vnd.google-apps.folder' and mimeType != 'application/vnd.google-apps.shortcut'";
 
 /// The query of a `search_files` call's arguments.
 fn query_of(arguments: &Value) -> &str {
@@ -45,7 +47,7 @@ fn nothing_else() -> McpRoute {
 }
 
 /// `reply` to every call of `tool` about the file `id`.
-fn about(tool: &str, id: &str, reply: McpReply) -> McpRoute {
+pub(super) fn about(tool: &str, id: &str, reply: McpReply) -> McpRoute {
     let id = json!(id);
     McpRoute::new("drive", tool, reply).when(move |arguments| arguments.get("fileId") == Some(&id))
 }
@@ -69,7 +71,7 @@ fn content_of(id: &str, bytes: &[u8]) -> McpRoute {
 }
 
 /// Drive's error result with `code`, `status`, the `ErrorInfo` reason when given, and `message`.
-fn refusal(code: i64, status: &str, reason: Option<&str>, message: &str) -> McpReply {
+pub(super) fn refusal(code: i64, status: &str, reason: Option<&str>, message: &str) -> McpReply {
     let mut error = json!({"code": code, "status": status, "message": message});
     if let (Some(reason), Some(fields)) = (reason, error.as_object_mut()) {
         fields.insert(
@@ -129,15 +131,6 @@ fn cursor_of(outcome: &SourceOutcome, stream: &str) -> Option<String> {
         .and_then(|stream| stream.cursor.clone())
 }
 
-/// The calls of `tool`.
-fn calls_of(server: &FakeGoogle, tool: &str) -> Result<Vec<McpCall>> {
-    Ok(server
-        .mcp_calls()?
-        .into_iter()
-        .filter(|call| call.tool == tool)
-        .collect())
-}
-
 /// The Drive requests the usage file under `data` counts, on whatever date and credential.
 fn drive_requests_counted(data: &Path) -> Result<u64> {
     let usage: Value = serde_json::from_slice(
@@ -173,21 +166,21 @@ fn drive_first_fetch_lists_by_time_and_reads_text() -> Result<()> {
     remove_scratch(&root)?;
 
     assert!(!outcome.has_errors(), "{:#?}", outcome.streams);
-    let searches = calls_of(&server, "search_files")?;
+    let searches = server.calls_of("search_files")?;
     let [search] = searches.as_slice() else {
         anyhow::bail!("want one listing, got {searches:?}");
     };
     assert_eq!(
         search.arguments,
         json!({
-            "query": "modifiedTime > '2026-10-24T18:00:00Z' and trashed = false",
+            "query": format!("modifiedTime > '2026-10-24T18:00:00Z' and trashed = false{NO_REFERENCES}"),
             "pageSize": 100,
             "orderBy": "modifiedTime asc",
             "excludeContentSnippets": true,
             "includeRichMetadata": true
         })
     );
-    let reads = calls_of(&server, "read_file_content")?;
+    let reads = server.calls_of("read_file_content")?;
     assert_eq!(
         reads.iter().map(|call| &call.arguments).collect::<Vec<_>>(),
         [&json!({ "fileId": PLAN })]
@@ -478,13 +471,14 @@ fn drive_cursors_an_earlier_build_wrote_list_from_an_hour_before_their_time() ->
     let outcome = run(&server, "shared_drives = [\"0AEXAMPLEDRIVE\"]\n", &request)?;
     remove_scratch(&root)?;
 
-    let queries = calls_of(&server, "search_files")?
+    let queries = server
+        .calls_of("search_files")?
         .iter()
         .map(|call| query_of(&call.arguments).to_owned())
         .collect::<Vec<_>>();
     for wanted in [
-        "modifiedTime > '2026-10-23T23:00:00Z' and trashed = false".to_owned(),
-        format!("'{meet_folder}' in ancestors and modifiedTime > '2026-10-23T23:00:00Z' and trashed = false"),
+        format!("modifiedTime > '2026-10-23T23:00:00Z' and trashed = false{NO_REFERENCES}"),
+        format!("'{meet_folder}' in ancestors and modifiedTime > '2026-10-23T23:00:00Z' and trashed = false{NO_REFERENCES}"),
     ] {
         assert!(queries.contains(&wanted), "{wanted}: {queries:?}");
     }
@@ -523,12 +517,12 @@ fn drive_cursors_an_earlier_build_wrote_list_from_an_hour_before_their_time() ->
     Ok(())
 }
 
-/// Each record a fetch stored, with whether it is context.
-fn carried(outcome: &SourceOutcome) -> Vec<(String, bool)> {
+/// The pointer of each record a fetch stored.
+fn carried(outcome: &SourceOutcome) -> Vec<String> {
     outcome
         .records
         .iter()
-        .map(|record| (record.pointer.clone(), record.context))
+        .map(|record| record.pointer.clone())
         .collect()
 }
 
@@ -576,16 +570,13 @@ fn a_drive_file_changed_after_the_window_reaches_the_next_window() -> Result<()>
     remove_scratch(&root)?;
 
     assert!(!first.has_errors(), "{:#?}", first.streams);
-    assert_eq!(carried(&first), [(format!("drive:{PLAN}"), false)]);
+    assert_eq!(carried(&first), [format!("drive:{PLAN}")]);
     assert_eq!(
         first_cursor,
         format!("2026-10-25T18:00:00Z;{PLAN}@2026-10-25T17:00:00Z")
     );
     assert!(!next.has_errors(), "{:#?}", next.streams);
-    assert_eq!(
-        carried(&next),
-        [("drive:1LaterEditExample00000000000".to_owned(), false)]
-    );
+    assert_eq!(carried(&next), ["drive:1LaterEditExample00000000000"]);
     assert_eq!(
         cursor_of(&next, "drive"),
         Some("2026-10-25T19:00:00Z;1LaterEditExample00000000000@2026-10-25T18:30:00Z".to_owned())
@@ -630,7 +621,7 @@ fn a_drive_file_dated_in_the_future_is_stored_and_the_cursor_moves() -> Result<(
         .iter()
         .find(|record| record.pointer == format!("drive:{skewed}"))
         .context("the future-dated file is stored")?;
-    assert_eq!((stored.ts, stored.context), (window_end, false));
+    assert_eq!(stored.ts, window_end);
     assert!(outcome
         .records
         .iter()
@@ -693,8 +684,8 @@ fn a_drive_listing_is_read_page_by_page_and_keeps_one_copy_per_file() -> Result<
         pointers,
         [format!("drive:{first}"), format!("drive:{second}")]
     );
-    assert_eq!(calls_of(&server, "search_files")?.len(), 2);
-    assert_eq!(calls_of(&server, "read_file_content")?.len(), 2);
+    assert_eq!(server.calls_of("search_files")?.len(), 2);
+    assert_eq!(server.calls_of("read_file_content")?.len(), 2);
     Ok(())
 }
 
@@ -859,7 +850,7 @@ fn a_configured_shared_drive_is_listed_through_its_ancestors() -> Result<()> {
             .first()
             .map(|call| query_of(&call.arguments).to_owned()),
         Some(format!(
-            "'{SHARED_DRIVE}' in ancestors and modifiedTime > '2026-10-24T18:00:00Z' and trashed = false"
+            "'{SHARED_DRIVE}' in ancestors and modifiedTime > '2026-10-24T18:00:00Z' and trashed = false{NO_REFERENCES}"
         ))
     );
 
@@ -871,7 +862,7 @@ fn a_configured_shared_drive_is_listed_through_its_ancestors() -> Result<()> {
     assert_eq!(only.tool, "search_files");
     assert_eq!(
         query_of(&only.arguments),
-        format!("'{SHARED_DRIVE}' in ancestors and modifiedTime > '2026-10-25T17:00:00Z' and trashed = false")
+        format!("'{SHARED_DRIVE}' in ancestors and modifiedTime > '2026-10-25T17:00:00Z' and trashed = false{NO_REFERENCES}")
     );
     assert_eq!(
         cursor_of(&later, SHARED_DRIVE_STREAM),

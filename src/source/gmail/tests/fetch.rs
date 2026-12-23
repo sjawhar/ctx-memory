@@ -223,7 +223,7 @@ fn a_thread_of_more_than_five_new_messages_is_read_whole() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let listed = all.iter().skip(2).collect::<Vec<_>>();
     let api = FakeGmailApi {
-        pages: vec![vec![thread(THREAD, 7, &listed)]],
+        found: vec![thread(THREAD, 7, &listed)],
         messages: by_id(&all)?,
         threads: BTreeMap::from([(THREAD.to_owned(), all.clone())]),
         ..FakeGmailApi::default()
@@ -247,7 +247,7 @@ fn a_thread_of_more_than_five_new_messages_is_read_whole() -> Result<()> {
     assert_eq!(api.calls(), calls);
 
     let api = FakeGmailApi {
-        pages: vec![vec![thread(THREAD, 7, &listed)]],
+        found: vec![thread(THREAD, 7, &listed)],
         messages: by_id(&all)?,
         threads: BTreeMap::from([(THREAD.to_owned(), all)]),
         ..FakeGmailApi::default()
@@ -291,10 +291,10 @@ fn a_fetch_with_nothing_new_makes_one_search_call() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let older = message("00000000000000f9", "2026-10-25T15:00:00Z", "older")?;
     let api = FakeGmailApi {
-        pages: vec![vec![
+        found: vec![
             thread(THREAD, 9, &seen.iter().collect::<Vec<_>>()),
             thread("dddddddddddddddd", 3, &[&older]),
-        ]],
+        ],
         messages: by_id(&seen)?,
         ..FakeGmailApi::default()
     };
@@ -326,22 +326,20 @@ fn a_fetch_with_nothing_new_costs_one_search_page_of_the_allowance() -> Result<(
         "search_threads",
         McpReply::Structured(json!({"threads": [thread(THREAD, 1, &[&seen])]})),
     )])?;
-    let dir = std::env::temp_dir().join(format!("ctx-gmail-nothing-new-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
+    let dir = tempfile::tempdir()?;
     let api = McpGmailApi::new(Mcp::for_test(
         Product::Gmail,
         server.base(),
         "ya29.test",
         "0123456789ab",
-        Usage::new(dir.clone(), "gmail".to_owned()),
+        Usage::new(dir.path().to_path_buf(), "gmail".to_owned()),
         || DateTime::from_timestamp(1_792_951_200, 0).unwrap_or_default(),
     ));
     let messages = run_fetch(
         &api,
         &fetch_request(Some("2026-10-25T17:45:00Z;00000000000000f1"))?,
     )?;
-    let counted: Value = serde_json::from_slice(&std::fs::read(dir.join(usage::FILE))?)?;
-    std::fs::remove_dir_all(&dir)?;
+    let counted: Value = serde_json::from_slice(&std::fs::read(dir.path().join(usage::FILE))?)?;
 
     assert_eq!(pointers(&messages), [] as [String; 0]);
     let calls = server.mcp_calls()?;
@@ -364,39 +362,6 @@ fn a_fetch_with_nothing_new_costs_one_search_page_of_the_allowance() -> Result<(
         counted.pointer("/2026-10-25/0123456789ab/products/gmail/requests"),
         Some(&json!(10)),
         "{counted}"
-    );
-    Ok(())
-}
-
-/// A search answered over several pages is read to its last page, each page after the first
-/// asked for by the token the one before gave.
-#[test]
-fn every_page_of_the_search_is_read() -> Result<()> {
-    let first = message("0000000000000101", "2026-10-25T17:10:00Z", "first")?;
-    let second = message("0000000000000102", "2026-10-25T17:20:00Z", "second")?;
-    let api = FakeGmailApi {
-        pages: vec![
-            vec![thread("thread-1", 1, &[&first])],
-            vec![thread("thread-2", 1, &[&second])],
-        ],
-        messages: by_id(&[first, second])?,
-        ..FakeGmailApi::default()
-    };
-    let messages = run_fetch(&api, &fetch_request(Some("2026-10-25T17:00:00Z;"))?)?;
-
-    assert_eq!(
-        pointers(&messages),
-        ["gmail:0000000000000101", "gmail:0000000000000102"]
-    );
-    let search = search("2026-10-25T16:00:00Z")?;
-    assert_eq!(
-        api.calls(),
-        [
-            search.clone(),
-            format!("{search} page 1"),
-            "message 0000000000000101 PLAIN_TEXT".to_owned(),
-            "message 0000000000000102 PLAIN_TEXT".to_owned(),
-        ]
     );
     Ok(())
 }

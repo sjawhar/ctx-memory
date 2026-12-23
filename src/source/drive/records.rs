@@ -99,10 +99,9 @@ fn stored_raw(file: &Value, strip_addresses: bool) -> Value {
 /// keeps of the file. [`Read::Withheld`] when the text, all of it Drive gives, names a key or
 /// term of `net`: the file is not stored, and no warning names it.
 ///
-/// A listing leaves a file changed after the window ends to the next window, so none reaches
-/// here; were one to, it would be a context record, since the window must not carry a record
-/// after its end. A file dated later than any clock has reached is stored at the window end,
-/// with a warning that names its date.
+/// A listing leaves a file changed after the window end to the next window, so none reaches
+/// here. A file dated later than any clock has reached is stored at the window end, with a
+/// warning that names its date.
 ///
 /// Each warning names the file by pointer and title ([`Warning::about`]), so a fetch that drops
 /// the file by an exclusion pattern drops its warnings from the window too; what Drive answered
@@ -125,7 +124,7 @@ pub(super) fn record_from_file<C: DriveApi + ?Sized>(
     let named = title.unwrap_or("(unnamed)");
     let pointer = format!("{scheme}:{id}");
     let text = if READ_MIMES.contains(&mime) {
-        match read_text(file, &pointer, api, warnings)? {
+        match read_text(id, named, mime, &pointer, api, warnings)? {
             Some(mut text) => {
                 if let Some(hit) = net.hit_in(&text) {
                     return Ok(Read::Withheld(hit));
@@ -167,18 +166,16 @@ pub(super) fn record_from_file<C: DriveApi + ?Sized>(
         ));
         metadata_text(named, mime)
     };
-    let (ts, context) = match bounds.place(modified) {
-        Place::Inside => (modified, false),
-        Place::After => (modified, true),
-        Place::Skewed => {
-            warnings.push(Warning::about(pointer.clone(), format!(
-                "{pointer} {named} is dated {}, more than {} minutes after both the window end and the time this fetch read it; the date is taken for a wrong clock, so this window stores the file at its end ({}) and its raw data keeps the date Drive gave",
-                modified.to_rfc3339_opts(SecondsFormat::Secs, true),
-                CLOCK_SKEW_MARGIN.num_minutes(),
-                bounds.window_end.to_rfc3339_opts(SecondsFormat::Secs, true)
-            )));
-            (bounds.window_end, false)
-        }
+    let ts = if bounds.place(modified) == Place::Skewed {
+        warnings.push(Warning::about(pointer.clone(), format!(
+            "{pointer} {named} is dated {}, more than {} minutes after both the window end and the time this fetch read it; the date is taken for a wrong clock, so this window stores the file at its end ({}) and its raw data keeps the date Drive gave",
+            modified.to_rfc3339_opts(SecondsFormat::Secs, true),
+            CLOCK_SKEW_MARGIN.num_minutes(),
+            bounds.window_end.to_rfc3339_opts(SecondsFormat::Secs, true)
+        )));
+        bounds.window_end
+    } else {
+        modified
     };
     let strip_addresses = net.has_addresses();
     Ok(Read::Kept(Box::new(Record {
@@ -196,13 +193,13 @@ pub(super) fn record_from_file<C: DriveApi + ?Sized>(
             .map(str::to_owned),
         text,
         aliases: vec![id.to_owned()],
-        context,
+        context: false,
         raw: stored_raw(file, strip_addresses),
     })))
 }
 
 /// The kind Drive names `file`, or nothing.
-fn mime_of(file: &Value) -> &str {
+pub(super) fn mime_of(file: &Value) -> &str {
     file.get("mimeType")
         .and_then(Value::as_str)
         .unwrap_or_default()
@@ -223,26 +220,24 @@ fn is_text(mime: &str, title: Option<&str>) -> bool {
                 }))
 }
 
-/// The whole text `read_file_content` makes of `file`, a Google document, sheet or presentation
-/// or a PDF; `None`, with one warning, when the file is stored as its metadata instead: Drive
-/// makes no text of it (`textFormattingNotSupported`), or refuses to read it for a reason that is
-/// the file itself, so one such file cannot stop the stream on every run.
+/// The whole text `read_file_content` makes of the file `id`, titled `named`, a Google document,
+/// sheet or presentation or a PDF of `mime`; `None`, with one warning, when the file is stored as
+/// its metadata instead: Drive makes no text of it (`textFormattingNotSupported`), or refuses to
+/// read it for a reason that is the file itself, so one such file cannot stop the stream on every
+/// run.
 ///
 /// # Errors
 ///
 /// Returns an error when the read fails for any other reason, so the stream ends before the
 /// file and its cursor stays.
 fn read_text<C: DriveApi + ?Sized>(
-    file: &Value,
+    id: &str,
+    named: &str,
+    mime: &str,
     pointer: &str,
     api: &C,
     warnings: &mut Vec<Warning>,
 ) -> Result<Option<String>> {
-    let id = required_file_string(file, "id")?;
-    let named = file
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or("(unnamed)");
     let mut answer = match api
         .read(id)
         .with_context(|| format!("reading {pointer} {named}"))?
@@ -261,8 +256,7 @@ fn read_text<C: DriveApi + ?Sized>(
         warnings.push(Warning::about(
             pointer.to_owned(),
             format!(
-                "{pointer} {named} is {}, of which Drive makes no text (textFormattingNotSupported); stored as metadata only",
-                mime_of(file)
+                "{pointer} {named} is {mime}, of which Drive makes no text (textFormattingNotSupported); stored as metadata only"
             ),
         ));
         return Ok(None);

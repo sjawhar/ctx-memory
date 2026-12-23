@@ -1,7 +1,7 @@
 //! Built-in Gmail source, which reads the mailbox through Gmail's MCP server.
 //!
 //! Gmail's MCP tools give no history and no change feed, so a fetch finds new mail by searching
-//! for the threads with mail after the time its cursor names, less an hour ([`fetch::OVERLAP`]),
+//! for the threads with mail after the time its cursor names, less an hour ([`super::OVERLAP`]),
 //! since Google's search can name a message some minutes after its date. The cursor names that
 //! time and the messages the last listing saw in its overlap, `<rfc3339>;<id>,<id>,…`
 //! ([`super::SeenCursor`]), so a message is read once. Every cursor an earlier build wrote, a
@@ -70,7 +70,7 @@ pub(crate) fn headers<'a: 'n, 'n>(
     raw: &'a Value,
     name: &'n str,
 ) -> impl Iterator<Item = &'a str> + 'n {
-    let fields = if raw.get("payload").is_some() {
+    let fields = if is_rest_message(raw) {
         None
     } else {
         mcp_field(name).and_then(|field| raw.get(field))
@@ -96,6 +96,12 @@ pub(crate) fn headers<'a: 'n, 'n>(
         )
 }
 
+/// Whether `raw` is a message of Gmail's REST API, which the store's earlier windows hold, rather
+/// than one of Gmail's MCP tools: it carries a `payload`.
+fn is_rest_message(raw: &Value) -> bool {
+    raw.get("payload").is_some()
+}
+
 /// The field of a message of Gmail's MCP tools that holds header `name`, compared without regard
 /// to ASCII case ([`headers`]).
 fn mcp_field(name: &str) -> Option<&'static str> {
@@ -117,7 +123,7 @@ const ADDRESS_HEADERS: [&str; 4] = ["From", "To", "Cc", "Bcc"];
 
 /// The display name a message of Gmail's MCP tools gives `address` in its `addressDisplayNames`,
 /// trimmed, when it gives one that is not empty.
-pub(crate) fn display_name<'a>(message: &'a Value, address: &str) -> Option<&'a str> {
+fn display_name<'a>(message: &'a Value, address: &str) -> Option<&'a str> {
     message
         .get("addressDisplayNames")
         .and_then(Value::as_array)

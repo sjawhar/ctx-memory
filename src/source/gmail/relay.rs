@@ -23,7 +23,7 @@ pub struct Relay {
 /// of that address, `'<Name>' via <Group>`, which the message's `addressDisplayNames` gives: such
 /// a message is a relay whose original sender is unknown ([`group_relay`]).
 pub(crate) fn relay(raw: &Value) -> Option<Relay> {
-    if raw.get("payload").is_none() && group_relay(raw) {
+    if !super::is_rest_message(raw) && group_relay(raw) {
         return Some(Relay { original: None });
     }
     // RFC 2369 allows one List-Post field. When a message repeats it, every posting address

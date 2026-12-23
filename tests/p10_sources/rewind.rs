@@ -16,9 +16,10 @@ use chrono::{DateTime, Duration, NaiveDateTime, SecondsFormat, SubsecRound as _,
 use ctx_memory::lease::Lease;
 use serde_json::{json, Value};
 
+use crate::credentials::calendar_listing;
 use crate::fixtures::{remove_scratch, scratch};
 use crate::support::fake_gcs::FakeGcs;
-use crate::support::fake_google::{FakeGoogle, McpReply, McpRoute};
+use crate::support::fake_google::{FakeGoogle, McpRoute};
 use crate::support::fake_http::FakeHttp;
 use crate::support::windows::published_manifests;
 
@@ -65,6 +66,18 @@ fn listed_from(arguments: &Value) -> Option<DateTime<Utc>> {
         .map(|start| start.and_utc())
 }
 
+/// The listing of `calendar` that answers `events` to each call whose arguments `reaches` takes
+/// too.
+fn listing(
+    calendar: &'static str,
+    events: &Value,
+    reaches: impl Fn(&Value) -> bool + Send + Sync + 'static,
+) -> McpRoute {
+    calendar_listing(events).when(move |arguments| {
+        arguments.get("calendarId") == Some(&json!(calendar)) && reaches(arguments)
+    })
+}
+
 /// The fake Google's Calendar MCP server for two calendars. Each listing names each calendar's
 /// recent event; a listing of `primary` that starts at or before its old event, dated after
 /// `from` and earlier than any fetch's listing reaches without a rewind, names that one too.
@@ -73,22 +86,13 @@ fn calendar_api(times: &Times) -> Result<FakeGoogle> {
     let old_start = times.from + Duration::hours(1);
     let old = event("EVENT-OLD", old_start);
     let team = event("EVENT-TEAM", times.ends[0] - Duration::hours(3));
-    let listing = |calendar: &'static str, events: Vec<Value>| {
-        McpRoute::new(
-            "calendar",
-            "list_events",
-            McpReply::Structured(json!({ "events": events })),
-        )
-        .when(move |arguments| arguments.get("calendarId") == Some(&json!(calendar)))
-    };
     FakeGoogle::start_mcp(vec![
         // Only a rewound listing reaches back to the old event; only `primary` is rewound here.
-        listing(PRIMARY, vec![old, recent.clone()]).when(move |arguments| {
-            arguments.get("calendarId") == Some(&json!(PRIMARY))
-                && listed_from(arguments).is_some_and(|start| start <= old_start)
+        listing(PRIMARY, &json!([old, recent.clone()]), move |arguments| {
+            listed_from(arguments).is_some_and(|start| start <= old_start)
         }),
-        listing(PRIMARY, vec![recent]),
-        listing(TEAM, vec![team]),
+        listing(PRIMARY, &json!([recent]), |_| true),
+        listing(TEAM, &json!([team]), |_| true),
     ])
 }
 

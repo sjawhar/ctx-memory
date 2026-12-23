@@ -15,7 +15,7 @@ use crate::support::fake_google::{
 use crate::support::fake_http::FakeHttp;
 
 /// The `list_events` route that answers every listing with `events`.
-fn calendar_listing(events: &Value) -> McpRoute {
+pub(super) fn calendar_listing(events: &Value) -> McpRoute {
     McpRoute::new(
         "calendar",
         "list_events",

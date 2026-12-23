@@ -53,15 +53,6 @@ fn fetch_at(
     Ok(command.output()?)
 }
 
-/// How many calls of `tool` the fake Google answered.
-fn calls_of(google: &FakeGoogle, tool: &str) -> Result<usize> {
-    Ok(google
-        .mcp_calls()?
-        .iter()
-        .filter(|call| call.tool == tool)
-        .count())
-}
-
 #[test]
 fn transient_matrix_gateway_page_with_non_json_body_is_retried() -> Result<()> {
     let api = FakeHttp::start()?;
@@ -187,7 +178,7 @@ fn transient_policy_preserves_a_sixty_second_drive_export() -> Result<()> {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(calls_of(&google, "read_file_content")?, 1);
+    assert_eq!(google.calls_of("read_file_content")?.len(), 1);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(
         report.pointer("/data/sources/drive/streams/drive/records"),
@@ -327,7 +318,7 @@ fn transient_calendar_gateway_page_with_non_json_body_is_retried() -> Result<()>
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(calls_of(&google, "list_events")?, 2);
+    assert_eq!(google.calls_of("list_events")?.len(), 2);
     Ok(())
 }
 
@@ -354,7 +345,7 @@ fn transient_calendar_backend_error_is_retried() -> Result<()> {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(calls_of(&google, "list_events")?, 2);
+    assert_eq!(google.calls_of("list_events")?.len(), 2);
     Ok(())
 }
 

@@ -19,15 +19,13 @@ pub(super) use super::super::*;
 /// The thread the fixture messages belong to.
 pub(super) const THREAD: &str = "cccccccccccccccc";
 
-/// A fake Gmail MCP server: its search pages, its messages and its threads, and every call the
-/// source made of it, as `search <query>[ page <token>]`, `thread ids <id>`, `message <id>
-/// <format>` and `thread <id>`.
+/// A fake Gmail MCP server: its search, its messages and its threads, and every call the source
+/// made of it, as `search <query>`, `thread ids <id>`, `message <id> <format>` and `thread <id>`.
 #[derive(Default)]
 pub(super) struct FakeGmailApi {
     pub(super) calls: RefCell<Vec<String>>,
-    /// The threads each search page lists, the first page first; each page after the first is
-    /// asked for by its index as the page token.
-    pub(super) pages: Vec<Vec<Value>>,
+    /// The threads the search finds, whatever its query.
+    pub(super) found: Vec<Value>,
     /// Each message as `get_message` gives it in either format, unless `full` names it.
     pub(super) messages: BTreeMap<String, Value>,
     /// The messages `get_message` gives otherwise with `FULL_CONTENT`.
@@ -48,7 +46,7 @@ impl FakeGmailApi {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
-            pages: vec![threads],
+            found: threads,
             messages: by_id(messages)?,
             threads: BTreeMap::from([(THREAD.to_owned(), messages.to_vec())]),
             ..Self::default()
@@ -62,23 +60,9 @@ impl FakeGmailApi {
 }
 
 impl GmailApi for FakeGmailApi {
-    fn search_page(&self, query: &str, page_token: Option<&str>) -> Result<Value> {
-        self.calls.borrow_mut().push(page_token.map_or_else(
-            || format!("search {query}"),
-            |token| format!("search {query} page {token}"),
-        ));
-        let index = page_token.map_or(Ok(0), str::parse::<usize>)?;
-        let Some(threads) = self.pages.get(index) else {
-            // Google's answer of no thread at all.
-            return Ok(json!({}));
-        };
-        let mut page = json!({ "threads": threads });
-        if index + 1 < self.pages.len() {
-            if let Some(fields) = page.as_object_mut() {
-                fields.insert("nextPageToken".to_owned(), json!((index + 1).to_string()));
-            }
-        }
-        Ok(page)
+    fn search(&self, query: &str) -> Result<Vec<Value>> {
+        self.calls.borrow_mut().push(format!("search {query}"));
+        Ok(self.found.clone())
     }
 
     fn thread_ids(&self, id: &str) -> Result<Vec<Value>> {
@@ -96,7 +80,7 @@ impl GmailApi for FakeGmailApi {
             .push(format!("message {id} {}", format.name()));
         let full = match format {
             Format::FullContent => self.full.get(id),
-            Format::PlainText => None,
+            Format::PlainText | Format::MetadataOnly => None,
         };
         // A message the mailbox does not hold is what Google answers `NOT_FOUND` for.
         Ok(full.or_else(|| self.messages.get(id)).cloned())

@@ -1,14 +1,15 @@
 //! The Gmail source against the fake Google's Gmail MCP server: its search, its cursor, message
 //! dates, list exclusions, thread resolution, and `ctx fetch` end to end.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
-use ctx_memory::source::{self, FetchRequest, Request, SourceOutcome, SourceRef};
+use ctx_memory::source::{self, Request, SourceOutcome};
 use serde_json::{json, Value};
 
-use crate::fixtures::{remove_scratch, run_conformance, scratch, source_spec, timestamp};
+use crate::fixtures::{
+    fetch_from, remove_scratch, run_conformance, scratch, source_spec, timestamp,
+};
 use crate::support::fake_google::{clear_google_environment, FakeGoogle, McpReply, McpRoute};
 
 /// A message as Gmail's MCP tools give it with `PLAIN_TEXT`, received at `time` (RFC 3339).
@@ -85,23 +86,8 @@ pub(super) fn mailbox(messages: &[&Value]) -> Vec<McpRoute> {
 /// A fetch of the built-in Gmail source from `cursor`, with the window ending at `window_end`
 /// and the source's state under `root`'s data directory, where its usage file goes.
 fn fetch(root: &Path, cursor: Option<&str>, window_end: &str) -> Result<Request> {
-    Ok(Request::Fetch(FetchRequest {
-        protocol: source::PROTOCOL_VERSION,
-        source: SourceRef {
-            id: "gmail".to_owned(),
-            kind: "gmail".to_owned(),
-            scheme: "gmail".to_owned(),
-        },
-        config: json!({}),
-        window_end: timestamp(window_end)?,
-        backfill_hours: 24,
-        cursors: cursor
-            .map(|cursor| BTreeMap::from([("me".to_owned(), cursor.to_owned())]))
-            .unwrap_or_default(),
-        discovered: Vec::new(),
-        state_dir: root.join("data").join("sources").join("gmail"),
-        exclude: Vec::new(),
-    }))
+    let cursors = cursor.map(|cursor| ("me", cursor));
+    fetch_from(root, "gmail", json!({}), cursors.as_slice(), window_end, 24)
 }
 
 /// Runs the built-in Gmail source on `request` against `server`.

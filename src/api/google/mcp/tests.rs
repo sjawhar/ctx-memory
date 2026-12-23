@@ -1,5 +1,5 @@
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -8,29 +8,8 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 
 use super::*;
-use crate::api::google::fake_google::{daily_limit_error, FakeGoogle, McpCall, McpReply, McpRoute};
-use crate::api::google::usage::FILE;
-
-static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
-
-/// A directory of its own under the system's temporary directory, removed when it is dropped.
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn scratch(label: &str) -> Result<Scratch> {
-    let dir = std::env::temp_dir().join(format!(
-        "ctx-google-mcp-{label}-{}-{}",
-        std::process::id(),
-        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(Scratch(dir))
-}
+use crate::api::google::fake_google::{daily_limit_error, FakeGoogle, McpReply, McpRoute};
+use crate::api::google::usage::tests::file as usage_file;
 
 /// A clock a test moves, in seconds since the epoch.
 #[derive(Clone)]
@@ -76,18 +55,6 @@ fn client(
     )
 }
 
-fn usage_file(dir: &Path) -> Result<Value> {
-    Ok(serde_json::from_slice(&std::fs::read(dir.join(FILE))?)?)
-}
-
-fn calls_of(server: &FakeGoogle, tool: &str) -> Result<Vec<McpCall>> {
-    Ok(server
-        .mcp_calls()?
-        .into_iter()
-        .filter(|call| call.tool == tool)
-        .collect())
-}
-
 /// A call is one JSON-RPC `tools/call` POST to the product's path, with the bearer, the JSON
 /// content type, both answer types accepted and the protocol version in its headers, and the
 /// protocol version, the client's name and version and the form capability in its own `_meta`;
@@ -100,13 +67,13 @@ fn a_call_is_a_json_rpc_post_with_the_four_headers_and_its_meta() -> Result<()> 
         "get_message",
         McpReply::Structured(message.clone()),
     )])?;
-    let dir = scratch("call")?;
+    let dir = tempfile::tempdir()?;
     let clock = Clock::at("2026-12-22T18:00:00Z")?;
     let mcp = client(
         &server,
         Product::Gmail,
         "0123456789ab",
-        &dir.0,
+        dir.path(),
         "gmail",
         &clock,
     );
@@ -177,13 +144,13 @@ fn an_answer_as_server_sent_events_is_the_response_to_the_request() -> Result<()
             McpReply::Structured(json!({"events": []})),
         ),
     ])?;
-    let dir = scratch("events")?;
+    let dir = tempfile::tempdir()?;
     let clock = Clock::at("2026-12-22T18:00:00Z")?;
     let mcp = client(
         &server,
         Product::Calendar,
         "0123456789ab",
-        &dir.0,
+        dir.path(),
         "calendar",
         &clock,
     );
@@ -227,13 +194,13 @@ fn structured_content_comes_first_and_text_is_read_as_json() -> Result<()> {
             McpReply::Text("{\"files\": [{\"id\": \"a\"}]}".to_owned()),
         ),
     ])?;
-    let dir = scratch("content")?;
+    let dir = tempfile::tempdir()?;
     let clock = Clock::at("2026-12-22T18:00:00Z")?;
     let mcp = client(
         &server,
         Product::Drive,
         "0123456789ab",
-        &dir.0,
+        dir.path(),
         "drive",
         &clock,
     );
@@ -281,13 +248,13 @@ fn a_call_held_for_approval_names_the_tool_and_googles_question() -> Result<()> 
             })),
         ),
     ])?;
-    let dir = scratch("approval")?;
+    let dir = tempfile::tempdir()?;
     let clock = Clock::at("2026-12-22T18:00:00Z")?;
     let mcp = client(
         &server,
         Product::Gmail,
         "0123456789ab",
-        &dir.0,
+        dir.path(),
         "gmail",
         &clock,
     );
@@ -332,13 +299,13 @@ fn a_json_rpc_error_names_the_tool_its_code_and_message() -> Result<()> {
         McpRoute::new("drive", "search_files", refusal.clone()),
         McpRoute::new("drive", "read_file_content", refusal.events()),
     ])?;
-    let dir = scratch("rpc-error")?;
+    let dir = tempfile::tempdir()?;
     let clock = Clock::at("2026-12-22T18:00:00Z")?;
     let mcp = client(
         &server,
         Product::Drive,
         "0123456789ab",
-        &dir.0,
+        dir.path(),
         "drive",
         &clock,
     );
@@ -376,13 +343,13 @@ fn an_error_result_names_the_tool_and_is_a_refusal_only_where_the_caller_says() 
             google_error: Some(google_error.clone()),
         },
     )])?;
-    let dir = scratch("tool-error")?;
+    let dir = tempfile::tempdir()?;
     let clock = Clock::at("2026-12-22T18:00:00Z")?;
     let mcp = client(
         &server,
         Product::Drive,
         "0123456789ab",
-        &dir.0,
+        dir.path(),
         "drive",
         &clock,
     );
@@ -457,13 +424,13 @@ fn the_daily_limit_is_marked_and_refuses_the_rest_of_the_pacific_date() -> Resul
     ] {
         let server = FakeGoogle::start_mcp(vec![McpRoute::new("gmail", "search_threads", reply)
             .then(McpReply::Structured(json!({"threads": []})))])?;
-        let dir = scratch("daily-limit")?;
+        let dir = tempfile::tempdir()?;
         let clock = Clock::at("2026-12-22T07:00:00Z")?;
         let mcp = client(
             &server,
             Product::Gmail,
             "0123456789ab",
-            &dir.0,
+            dir.path(),
             "gmail-wren",
             &clock,
         );
@@ -474,14 +441,14 @@ fn the_daily_limit_is_marked_and_refuses_the_rest_of_the_pacific_date() -> Resul
             .err()
             .with_context(|| format!("{form}: the daily limit succeeded"))?;
         let sent_first = server.mcp_calls()?.len();
-        let marked = usage_file(&dir.0)?;
+        let marked = usage_file(dir.path())?;
         clock.set("2026-12-22T07:59:59Z")?;
         let again = mcp.call("search_threads", arguments.clone()).err();
         let later = client(
             &server,
             Product::Gmail,
             "0123456789ab",
-            &dir.0,
+            dir.path(),
             "gmail-wren",
             &clock,
         )
@@ -570,13 +537,13 @@ fn each_attempt_is_counted_per_credential_and_product() -> Result<()> {
             McpReply::Structured(json!({"files": []})),
         ),
     ])?;
-    let dir = scratch("counts")?;
+    let dir = tempfile::tempdir()?;
     let clock = Clock::at("2026-12-22T18:00:00Z")?;
     let ada_gmail = client(
         &server,
         Product::Gmail,
         "aaaaaaaaaaaa",
-        &dir.0,
+        dir.path(),
         "gmail-ada",
         &clock,
     );
@@ -584,7 +551,7 @@ fn each_attempt_is_counted_per_credential_and_product() -> Result<()> {
         &server,
         Product::Drive,
         "aaaaaaaaaaaa",
-        &dir.0,
+        dir.path(),
         "drive",
         &clock,
     );
@@ -592,7 +559,7 @@ fn each_attempt_is_counted_per_credential_and_product() -> Result<()> {
         &server,
         Product::Gmail,
         "bbbbbbbbbbbb",
-        &dir.0,
+        dir.path(),
         "gmail-bob",
         &clock,
     );
@@ -604,9 +571,9 @@ fn each_attempt_is_counted_per_credential_and_product() -> Result<()> {
     bob_gmail.call("search_threads", json!({"query": "in:inbox"}))?;
 
     assert_eq!(message, json!({"id": "m1"}));
-    assert_eq!(calls_of(&server, "get_message")?.len(), 2);
+    assert_eq!(server.calls_of("get_message")?.len(), 2);
     assert_eq!(
-        usage_file(&dir.0)?,
+        usage_file(dir.path())?,
         json!({"2026-12-22": {
             "aaaaaaaaaaaa": {
                 "sources": ["drive", "gmail-ada"],
@@ -644,13 +611,13 @@ fn pages_follow_the_page_token_and_refuse_a_repeated_one() -> Result<()> {
             McpReply::Structured(json!({"files": [{"id": "a"}], "nextPageToken": "page-2"})),
         ),
     ])?;
-    let dir = scratch("pages")?;
+    let dir = tempfile::tempdir()?;
     let clock = Clock::at("2026-12-22T18:00:00Z")?;
     let mcp = client(
         &server,
         Product::Drive,
         "0123456789ab",
-        &dir.0,
+        dir.path(),
         "drive",
         &clock,
     );

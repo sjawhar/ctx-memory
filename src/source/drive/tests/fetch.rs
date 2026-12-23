@@ -30,7 +30,9 @@ fn a_first_fetch_lists_the_backfill_window_and_names_the_window_end() -> Result<
 
     assert_eq!(
         api.searches(),
-        ["modifiedTime > '2026-10-24T18:00:00Z' and trashed = false"]
+        [format!(
+            "modifiedTime > '2026-10-24T18:00:00Z' and trashed = false{NO_REFERENCES}"
+        )]
     );
     assert_eq!(pointers(&messages), [format!("drive:{PLAN}")]);
     assert_eq!(
@@ -94,7 +96,7 @@ fn every_cursor_an_earlier_build_wrote_lists_from_an_hour_before_its_time() -> R
             let label = format!("{stream} {cursor}");
             assert!(
                 api.searches().contains(&format!(
-                    "{scope}modifiedTime > '2026-10-23T23:00:00Z' and trashed = false"
+                    "{scope}modifiedTime > '2026-10-23T23:00:00Z' and trashed = false{NO_REFERENCES}"
                 )),
                 "{label}: {:?}",
                 api.searches()
@@ -132,8 +134,8 @@ fn the_cursors_a_deployment_holds_today_move_on_from_their_times() -> Result<()>
 
     let searches = api.searches();
     for query in [
-        format!("'{MEET_FOLDER}' in ancestors and modifiedTime > '2026-08-05T05:43:11Z' and modifiedTime <= '2026-08-12T06:43:11Z' and trashed = false"),
-        "modifiedTime > '2026-12-23T03:21:21Z' and trashed = false".to_owned(),
+        format!("'{MEET_FOLDER}' in ancestors and modifiedTime > '2026-08-05T05:43:11Z' and modifiedTime <= '2026-08-12T06:43:11Z' and trashed = false{NO_REFERENCES}"),
+        format!("modifiedTime > '2026-12-23T03:21:21Z' and trashed = false{NO_REFERENCES}"),
     ] {
         assert!(searches.contains(&query), "{query}: {searches:?}");
     }
@@ -216,7 +218,9 @@ fn a_listing_skips_a_seen_revision_and_reads_a_newer_one_of_the_same_file() -> R
 
     assert_eq!(
         api.searches(),
-        ["modifiedTime > '2026-10-25T16:30:00Z' and trashed = false"]
+        [format!(
+            "modifiedTime > '2026-10-25T16:30:00Z' and trashed = false{NO_REFERENCES}"
+        )]
     );
     assert!(!api.asked("read", first), "{:?}", api.calls.borrow());
     assert_eq!(
@@ -242,7 +246,9 @@ fn a_listing_skips_a_seen_revision_and_reads_a_newer_one_of_the_same_file() -> R
     assert_eq!(pointers(&messages), Vec::<String>::new());
     assert_eq!(
         *api.calls.borrow(),
-        ["search modifiedTime > '2026-10-25T17:00:00Z' and trashed = false"]
+        [format!(
+            "search modifiedTime > '2026-10-25T17:00:00Z' and trashed = false{NO_REFERENCES}"
+        )]
     );
     // The second file's revision is now more than an hour before the cursor's time.
     assert_eq!(
@@ -329,7 +335,6 @@ fn a_file_changed_after_the_window_is_stored_by_the_next_window() -> Result<()> 
         bail!("want the later file alone, got {records:?}");
     };
     assert_eq!(record.pointer, format!("drive:{LATER}"));
-    assert!(!record.context);
     assert!(!api.asked("read", PLAN), "{:?}", api.calls.borrow());
     assert_eq!(
         stream_cursor(&messages, STREAM_DRIVE),
@@ -369,7 +374,7 @@ fn a_file_dated_in_the_future_is_stored_once_and_does_not_hold_the_cursor() -> R
         .iter()
         .find(|record| record.pointer == format!("drive:{skewed}"))
         .context("the future-dated file is stored")?;
-    assert_eq!((stored.ts, stored.context), (request.window_end, false));
+    assert_eq!(stored.ts, request.window_end);
     assert_eq!(
         stored.raw.get("modifiedTime").and_then(Value::as_str),
         Some(FUTURE)
@@ -453,7 +458,7 @@ fn a_long_gap_is_listed_one_slice_at_a_time() -> Result<()> {
     assert_eq!(records(&messages).len(), 1);
     assert_eq!(
         api.searches(),
-        ["modifiedTime > '2026-09-25T18:00:00Z' and modifiedTime <= '2026-10-02T18:00:00Z' and trashed = false"]
+        [format!("modifiedTime > '2026-09-25T18:00:00Z' and modifiedTime <= '2026-10-02T18:00:00Z' and trashed = false{NO_REFERENCES}")]
     );
     let cursor = stream_cursor(&messages, STREAM_DRIVE).context("the slice moved on")?;
     assert_eq!(cursor, "2026-10-02T18:00:00Z;");
@@ -476,7 +481,7 @@ fn a_long_gap_is_listed_one_slice_at_a_time() -> Result<()> {
     let messages = run_fetch(&api, &next)?;
     assert_eq!(
         api.searches(),
-        ["modifiedTime > '2026-10-02T17:00:00Z' and modifiedTime <= '2026-10-09T18:00:00Z' and trashed = false"]
+        [format!("modifiedTime > '2026-10-02T17:00:00Z' and modifiedTime <= '2026-10-09T18:00:00Z' and trashed = false{NO_REFERENCES}")]
     );
     assert_eq!(
         stream_cursor(&messages, STREAM_DRIVE).as_deref(),
@@ -514,7 +519,7 @@ fn the_meet_folder_is_listed_through_its_ancestors() -> Result<()> {
         api.searches(),
         [
             "title = 'Google Meet' and mimeType = 'application/vnd.google-apps.folder' and trashed = false".to_owned(),
-            format!("'{MEET_FOLDER}' in ancestors and modifiedTime > '2026-10-24T18:00:00Z' and trashed = false"),
+            format!("'{MEET_FOLDER}' in ancestors and modifiedTime > '2026-10-24T18:00:00Z' and trashed = false{NO_REFERENCES}"),
         ]
     );
     let records = records(&messages);
@@ -542,7 +547,7 @@ fn the_meet_folder_is_listed_through_its_ancestors() -> Result<()> {
     run_fetch(&twice, &request(json!({"changes": false}), None)?)?;
     assert_eq!(
         twice.searches().get(1).map(String::as_str),
-        Some(format!("('{MEET_FOLDER}' in ancestors or '1OtherMeetFolderExample00000' in ancestors) and modifiedTime > '2026-10-24T18:00:00Z' and trashed = false").as_str())
+        Some(format!("('{MEET_FOLDER}' in ancestors or '1OtherMeetFolderExample00000' in ancestors) and modifiedTime > '2026-10-24T18:00:00Z' and trashed = false{NO_REFERENCES}").as_str())
     );
     Ok(())
 }
@@ -820,7 +825,6 @@ fn with_nothing_new_a_fetch_lists_each_stream_once_and_reads_nothing() -> Result
             "{made:?}"
         );
         assert_eq!(made.len(), calls, "{made:?}");
-        assert!(made.len() <= 5, "{made:?}");
     }
     Ok(())
 }

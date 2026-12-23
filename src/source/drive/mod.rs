@@ -1,15 +1,15 @@
 //! Built-in Google Drive source, read through Google's Drive MCP server.
 //!
 //! Every stream lists by time: `search_files` names the files changed since an hour before the
-//! time its cursor names ([`fetch::OVERLAP`]), the least recently changed first, every page,
-//! and the cursor names that time and the revisions (`<file id>@<modifiedTime>`) the listing saw
-//! in that hour, which the next listing skips ([`crate::source::SeenCursor`]). The `drive` stream
-//! lists everything the credential sees, the `meet` stream everything under the Meet artifacts
-//! folder, found by its title, and each shared drive in `shared_drives` is a stream of its own,
-//! `shared-drive:<id>`, listing everything under that drive. A first fetch lists the backfill
-//! window, a gap longer than `MAX_SLICE_DAYS` is listed a slice a run, and a listing that reaches
-//! the window end has no upper bound: a file changed after the window end is left for the next
-//! window, and one dated later than any clock has reached
+//! time its cursor names ([`crate::source::OVERLAP`]), the least recently changed first, every
+//! page, and the cursor names that time and the revisions (`<file id>@<modifiedTime>`) the
+//! listing saw in that hour, which the next listing skips ([`crate::source::SeenCursor`]). The
+//! `drive` stream lists everything the credential sees, the `meet` stream everything under the
+//! Meet artifacts folder, found by its title, and each shared drive in `shared_drives` is a
+//! stream of its own, `shared-drive:<id>`, listing everything under that drive. A first fetch
+//! lists the backfill window, a gap longer than `MAX_SLICE_DAYS` is listed a slice a run, and a
+//! listing that reaches the window end has no upper bound: a file changed after the window end is
+//! left for the next window, and one dated later than any clock has reached
 //! ([`crate::source::latest_believable`]) is stored at the window end with a warning, so a wrong
 //! date cannot hold the cursor. A cursor an earlier build wrote while it followed Drive's changes
 //! feed (`<token>@<rfc3339>`, or the sliced `[<began>/]<rfc3339>#<token>`), or a bare time, lists

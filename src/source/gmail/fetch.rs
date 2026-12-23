@@ -2,32 +2,28 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::{json, Value};
 
 use crate::api::google::{Mcp, Product, ToolError, Usage};
 use crate::source::{
-    cursor_time, emit_stream_with_stop, latest_believable, seen_cursor, slice_end, window_start,
+    emit_stream_with_stop, latest_believable, seen_cursor, slice_end, timestamp, window_start,
     FetchRequest, Message, ResolveRequest, SeenCursor, Warning, CLOCK_SKEW_MARGIN, MAX_SLICE_DAYS,
-    PROTOCOL_VERSION,
+    OVERLAP, PROTOCOL_VERSION,
 };
 
 use super::super::content_net::{self, ContentNet, Hit};
 use super::addresses::mailboxes;
 use super::lists::ExcludedLists;
 use super::render::{
-    has_text, message_timestamp, record_from_message_with_scheme, render_gmail, required_string,
+    message_timestamp, plain_text, record_from_message_with_scheme, render_gmail, required_string,
 };
 use super::{GmailConfig, STREAM};
 
 /// Labels never stored. Gmail's search leaves out mail in spam and the trash, but a thread it
 /// lists can hold such a message beside the ones it matched.
 const ALWAYS_EXCLUDED: [&str; 2] = ["SPAM", "TRASH"];
-/// How long before the time its cursor names a listing asks from. Google's search can name a
-/// message some minutes after its own date, so a listing from that time alone could step over
-/// it; the cursor names the messages the listing saw in this overlap, so none is read twice.
-pub(super) const OVERLAP: Duration = Duration::hours(1);
 /// Threads a search page asks for: the most `search_threads` gives.
 const SEARCH_PAGE_SIZE: u32 = 50;
 /// The most messages `search_threads` lists of one thread.
@@ -38,9 +34,11 @@ const THREAD_LISTS: usize = 5;
 /// its span ([`collect`]), so the date form stays exact.
 const SEARCH_IN_SECONDS: bool = true;
 
-/// How much of a message `get_message` gives.
+/// How much of a message `get_message` and `get_thread` give.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Format {
+    /// Its id, date and labels, without its text.
+    MetadataOnly,
     /// Its fields and its text, which Google converts from its HTML when it has no plain text.
     PlainText,
     /// Its fields, its text and its HTML.
@@ -48,9 +46,10 @@ pub(super) enum Format {
 }
 
 impl Format {
-    /// Its name in `get_message`'s `messageFormat`.
+    /// Its name in `messageFormat`.
     pub(super) const fn name(self) -> &'static str {
         match self {
+            Self::MetadataOnly => "METADATA_ONLY",
             Self::PlainText => "PLAIN_TEXT",
             Self::FullContent => "FULL_CONTENT",
         }
@@ -59,10 +58,9 @@ impl Format {
 
 /// What the source asks of Gmail's MCP server.
 pub(super) trait GmailApi {
-    /// One page of the threads `search_threads` finds for `query`, each with up to five of its
-    /// messages in metadata alone (`THREAD_VIEW_METADATA_ONLY`), from `page_token` when it is not
-    /// the first page.
-    fn search_page(&self, query: &str, page_token: Option<&str>) -> Result<Value>;
+    /// Every thread `search_threads` finds for `query`, from every page, each with up to five of
+    /// its messages in metadata alone (`THREAD_VIEW_METADATA_ONLY`).
+    fn search(&self, query: &str) -> Result<Vec<Value>>;
     /// Every message of thread `id` in metadata alone (`get_thread`, `METADATA_ONLY`): each
     /// message's id, date and labels among it.
     fn thread_ids(&self, id: &str) -> Result<Vec<Value>>;
@@ -91,13 +89,12 @@ impl McpGmailApi {
         Self { mcp }
     }
 
-    /// The messages of thread `id` in the `messageFormat` `format`, each naming the thread:
-    /// Google's message schema gives a message's `threadId`, and one it leaves out is the thread
-    /// asked for.
-    fn get_thread(&self, id: &str, format: &str) -> Result<Vec<Value>> {
+    /// The messages of thread `id` in `format`, each naming the thread: Google's message schema
+    /// gives a message's `threadId`, and one it leaves out is the thread asked for.
+    fn get_thread(&self, id: &str, format: Format) -> Result<Vec<Value>> {
         let mut thread = self.mcp.call(
             "get_thread",
-            json!({"threadId": id, "messageFormat": format}),
+            json!({"threadId": id, "messageFormat": format.name()}),
         )?;
         let Some(Value::Array(mut messages)) = thread.get_mut("messages").map(Value::take) else {
             return Ok(Vec::new());
@@ -112,20 +109,20 @@ impl McpGmailApi {
 }
 
 impl GmailApi for McpGmailApi {
-    fn search_page(&self, query: &str, page_token: Option<&str>) -> Result<Value> {
-        let mut arguments = json!({
-            "query": query,
-            "view": "THREAD_VIEW_METADATA_ONLY",
-            "pageSize": SEARCH_PAGE_SIZE
-        });
-        if let (Some(token), Some(fields)) = (page_token, arguments.as_object_mut()) {
-            fields.insert("pageToken".to_owned(), Value::from(token));
-        }
-        self.mcp.call("search_threads", arguments)
+    fn search(&self, query: &str) -> Result<Vec<Value>> {
+        self.mcp.pages(
+            "search_threads",
+            json!({
+                "query": query,
+                "view": "THREAD_VIEW_METADATA_ONLY",
+                "pageSize": SEARCH_PAGE_SIZE
+            }),
+            "threads",
+        )
     }
 
     fn thread_ids(&self, id: &str) -> Result<Vec<Value>> {
-        self.get_thread(id, "METADATA_ONLY")
+        self.get_thread(id, Format::MetadataOnly)
     }
 
     fn message(&self, id: &str, format: Format) -> Result<Option<Value>> {
@@ -141,7 +138,7 @@ impl GmailApi for McpGmailApi {
     }
 
     fn thread(&self, id: &str) -> Result<Vec<Value>> {
-        self.get_thread(id, Format::PlainText.name())
+        self.get_thread(id, Format::PlainText)
     }
 }
 
@@ -224,28 +221,23 @@ pub(super) fn fetch_with_api<C: GmailApi + ?Sized>(
 }
 
 /// The time a stored cursor says the mailbox is stored through, and the messages its last
-/// listing saw in its overlap.
+/// listing saw in its overlap ([`SeenCursor::read`]).
 ///
 /// A cursor an earlier build wrote names no seen message: a history ID with the time beside it
 /// (`<historyId>@<rfc3339>`), a sliced listing's (`[<began>/]<rfc3339>#<historyId>`) and a bare
-/// time each give their time ([`cursor_time`]), so the listing reads the overlap before it again
-/// and loses no mail between; a message of that hour may be stored once more, as a new version of
-/// its pointer.
+/// time each give their time, so the listing reads the overlap before it again and loses no mail
+/// between; a message of that hour may be stored once more, as a new version of its pointer.
 ///
 /// # Errors
 ///
 /// Returns an error for a bare history ID, which an older build wrote: it names no time, and
 /// Gmail's MCP tools keep no history to follow it from.
-fn read_cursor(cursor: &str) -> Result<(DateTime<Utc>, BTreeSet<&str>)> {
-    if let Some(seen) = SeenCursor::parse(cursor) {
-        return Ok((seen.through, seen.seen));
-    }
-    let Some(through) = cursor_time(cursor) else {
-        bail!(
+fn read_cursor(cursor: &str) -> Result<SeenCursor<'_>> {
+    SeenCursor::read(cursor).with_context(|| {
+        format!(
             "Gmail history {cursor} can no longer be followed, and the cursor names no time through which this mailbox is stored; give it a time to list from with an [[ingest.rewind]] entry in ctx.toml, no later than the end of the window that set its cursor (ctx cursor show)"
-        );
-    };
-    Ok((through, BTreeSet::new()))
+        )
+    })
 }
 
 /// Collects the messages of one fetch: the mail the search finds after the cursor's time, or the
@@ -266,18 +258,18 @@ fn collect<C: GmailApi + ?Sized>(
     request: &FetchRequest,
     warnings: &mut Vec<Warning>,
 ) -> Result<Collected> {
-    let (through, seen) = match request.cursors.get(STREAM) {
+    let SeenCursor { through, seen } = match request.cursors.get(STREAM) {
         Some(cursor) => read_cursor(cursor)?,
-        None => (
-            window_start(None, request.window_end, request.backfill_hours)?,
-            BTreeSet::new(),
-        ),
+        None => SeenCursor {
+            through: window_start(None, request.window_end, request.backfill_hours)?,
+            seen: BTreeSet::new(),
+        },
     };
     let from = through - OVERLAP;
     let end = slice_end(through, request.window_end);
     let sliced = end < request.window_end;
     let query = search_query(&config.query, from, sliced.then_some(end), &withheld.lists);
-    let threads = search(api, &query)?;
+    let threads = api.search(&query)?;
     // Taken just after the listing is read, as the bound asks. A slice stores nothing after its
     // end, which comes before any clock.
     let believable = (!sliced).then(|| latest_believable(end));
@@ -391,33 +383,6 @@ pub(super) fn time_terms(
     terms
 }
 
-/// Every thread `search_threads` finds for `query`, from every page.
-///
-/// # Errors
-///
-/// Returns an error when a page fails, or when Google repeats a page token.
-fn search<C: GmailApi + ?Sized>(api: &C, query: &str) -> Result<Vec<Value>> {
-    let mut threads = Vec::new();
-    let mut tokens: Vec<String> = Vec::new();
-    loop {
-        let mut page = api.search_page(query, tokens.last().map(String::as_str))?;
-        if let Some(Value::Array(listed)) = page.get_mut("threads").map(Value::take) {
-            threads.extend(listed);
-        }
-        let Some(next) = page
-            .get("nextPageToken")
-            .and_then(Value::as_str)
-            .filter(|next| !next.is_empty())
-        else {
-            return Ok(threads);
-        };
-        if tokens.iter().any(|token| token == next) {
-            bail!("Google's search_threads repeated page token {next:?}");
-        }
-        tokens.push(next.to_owned());
-    }
-}
-
 /// The messages the search listed, each once, in the order it listed them: those each thread
 /// lists, or, for a thread that holds more messages than it lists ([`holds_more`]) and whose
 /// listed messages are all candidates, every message of it, which `get_thread` names. A thread
@@ -476,8 +441,7 @@ fn listed_date(message: &Value) -> Option<DateTime<Utc>> {
     message
         .get("date")
         .and_then(Value::as_str)
-        .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
-        .map(|date| date.with_timezone(&Utc))
+        .and_then(timestamp)
 }
 
 /// Message `id` as `get_message` gives it with its text (`PLAIN_TEXT`), or with its HTML too
@@ -485,7 +449,7 @@ fn listed_date(message: &Value) -> Option<DateTime<Utc>> {
 /// Gmail answers that the mailbox no longer holds it.
 fn read_message<C: GmailApi + ?Sized>(api: &C, id: &str) -> Result<Option<Value>> {
     match api.message(id, Format::PlainText)? {
-        Some(message) if has_text(&message) => Ok(Some(message)),
+        Some(message) if plain_text(&message).is_some() => Ok(Some(message)),
         Some(_) => api.message(id, Format::FullContent),
         None => Ok(None),
     }

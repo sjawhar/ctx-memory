@@ -675,7 +675,6 @@ fn a_record_takes_its_fields_from_the_file_drive_lists() -> Result<()> {
     );
     assert_eq!(record.author.as_deref(), Some("Ada Lovelace"));
     assert_eq!(record.aliases, [PLAN]);
-    assert!(!record.context);
     assert_eq!(record.raw, listed);
     assert_eq!(
         stream_cursor(&messages, STREAM_DRIVE),
