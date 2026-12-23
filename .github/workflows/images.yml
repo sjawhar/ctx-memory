@@ -5,11 +5,11 @@ name: images
 # the version and each archive's SHA-256 from the release's SHA256SUMS, after this workflow has
 # checked that each archive is the release workflow's attested build of that tag.
 #
-# release.yml calls this workflow at each `v*` tag once the release exists. If a push fails,
-# rerun the failed jobs of that release. To rebuild both images from an existing release tag,
-# run `gh workflow run images.yml --ref v<version> -f tag=v<version>`. Use the same tag in
-# both places. Consumers that require attestations from the release tag cannot use images
-# published from `main`.
+# release.yml publishes images at each release tag. A rerun uses that tag's workflow.
+# To use the current publisher to repair just the agent image of an existing release, run
+# `gh workflow run images.yml --ref main -f tag=v<version> -f agent_only=true`.
+# The binary and share archives still come from the release tag. The image attestation
+# records the workflow ref: use a new release tag when consumers require tag provenance.
 # Each image is tagged with the release's version, and `latest` names the images of the
 # repository's latest release, so publishing an older release never moves `latest` back. A pull
 # request that changes the images builds and checks both against the latest release and pushes
@@ -30,6 +30,10 @@ on:
         description: The release tag to publish images of, such as v0.2.9
         type: string
         required: true
+      agent_only:
+        description: Publish just the agent image when the server image already exists
+        type: boolean
+        default: false
   pull_request:
     paths:
       - "images/**"
@@ -123,7 +127,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [server, agent]
+        image: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.agent_only && '["agent"]' || '["server", "agent"]') }}
     # A second run for the same release waits for the first, so two runs never push one tag at once.
     concurrency:
       group: images-${{ matrix.image }}-${{ needs.release.outputs.publish == 'true' && needs.release.outputs.version || github.ref }}
@@ -229,18 +233,25 @@ jobs:
         run: |
           repo="ghcr.io/${GITHUB_REPOSITORY,,}/$IMAGE"
           printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-          docker tag "$LOCAL" "$repo:$VERSION"
-          docker push "$repo:$VERSION"
-          # The digest is the registry's for the version tag. The local image, the one the smoke
-          # test ran, must be what was pushed there, because the attestation below names that
-          # digest.
-          digest="$(docker buildx imagetools inspect "$repo:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+          # Export the image that passed the smoke test. Skopeo precomputes the blob digests
+          # before uploading it, without using the Docker daemon's registry push path.
+          publish_dir="$(mktemp -d "$RUNNER_TEMP/ctx-image.XXXXXX")"
+          archive="$publish_dir/image.tar"
+          docker image save --output "$archive" "$LOCAL"
+          config_entry="$(tar -xOf "$archive" manifest.json | jq -er 'if length == 1 then .[0].Config else error("expected one image") end')"
+          config_sum="$(tar -xOf "$archive" "$config_entry" | sha256sum)"
+          skopeo copy --dest-precompute-digests --digestfile "$publish_dir/digest" \
+            "docker-archive:$archive" "docker://$repo:$VERSION"
+          digest="$(< "$publish_dir/digest")"
           if ! printf '%s\n' "$digest" | grep -qxE 'sha256:[0-9a-f]{64}'; then
-            echo "the registry reported no digest for $repo:$VERSION: '$digest'" >&2
+            echo "The publisher did not return a manifest digest for $repo:$VERSION" >&2
             exit 1
           fi
-          if ! docker image inspect --format '{{join .RepoDigests "\n"}}' "$LOCAL" | grep -qxF "$repo@$digest"; then
-            echo "$repo:$VERSION is $digest in the registry, which is not the image built here" >&2
+          manifest="$publish_dir/manifest.json"
+          skopeo inspect --raw "docker://$repo:$VERSION" > "$manifest"
+          printf '%s  %s\n' "${digest#sha256:}" "$manifest" | sha256sum --check --strict
+          if [ "$(jq -er '.config.digest' "$manifest")" != "sha256:${config_sum%% *}" ]; then
+            echo "$repo:$VERSION does not refer to the image that passed the smoke test" >&2
             exit 1
           fi
           printf 'name=%s\ndigest=%s\n' "$repo" "$digest" >> "$GITHUB_OUTPUT"
@@ -282,11 +293,11 @@ jobs:
           }
           for image in server agent; do
             repo="ghcr.io/${GITHUB_REPOSITORY,,}/$image"
-            # A newer release than this run's whose images are not pushed yet moves `latest` in its
-            # own run. This run's own release was pushed by the image job, so it must resolve.
+            # A newer release moves `latest` in its own run. This release must have both
+            # images, including the already-published server image in an agent-only repair.
             if ! digest="$(resolve "$repo:$version")"; then
               if [ "$version" = "$VERSION" ]; then
-                echo "$repo:$version, which this run pushed, does not resolve in the registry" >&2
+                echo "$repo:$version is required to update latest but does not resolve in the registry" >&2
                 exit 1
               fi
               echo "$repo:$version is not published yet; the run for $latest_tag moves latest"
