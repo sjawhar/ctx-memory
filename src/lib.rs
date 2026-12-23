@@ -24,6 +24,8 @@ pub mod lag;
 pub mod lease;
 pub mod ledger;
 pub mod marker;
+mod model_identity;
+mod model_proxy;
 pub mod open;
 pub mod output;
 pub mod plugin;

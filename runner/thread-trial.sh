@@ -81,13 +81,13 @@ runner="$(command -v run-cycle.sh || printf '%s/run-cycle.sh' "$script_dir")"
 # only, and stays root's, so ctx-agent can write nothing in it.
 scratch="$(mktemp -d)"
 chmod 0755 "$scratch"
-pid_main='' pid_w=''
+pid_main='' pid_w='' pid_proxy=''
 stop_server() {
     [ -n "$1" ] || return 0
     kill "$1" 2>/dev/null || :
     wait "$1" 2>/dev/null || :
 }
-cleanup() { stop_server "$pid_main"; stop_server "$pid_w"; rm -rf "$scratch"; }
+cleanup() { stop_server "$pid_proxy"; stop_server "$pid_main"; stop_server "$pid_w"; rm -rf "$scratch"; }
 trap 'cleanup' EXIT
 # Whether $1 is a line of the settling map; with $2 true, it may carry a third field `joined`
 # (contract.jq's settling_line, the one definition of the format).
@@ -685,6 +685,7 @@ resolved_messages() {
 # its answers cite.
 if [ -n "$c3" ]; then
     [ -x "$windows_root/bin/ctx" ] && [ -x "$windows_root/runner/run-cycle.sh" ] || fail 'the S1 release is missing under --windows-root'
+    [ -f "$windows_root/models.yml" ] || fail 'the windows models.yml is missing under --windows-root'
     : >"$scratch/settling-pointers"
     # Every source a control record cites is read from the share through server A before any run
     # spends, and each one the share does not hold is named, and the trial stops there. Each
@@ -805,6 +806,23 @@ if [ -n "$c3" ]; then
     git --git-dir="$scratch/w-tree.git" update-ref refs/heads/main "$base"
     start_server "$windows_root/bin/ctx" "$scratch/w-tree.git" W 8182 "$scratch/w-data" "$scratch/state-W"
     pid_w="$new_pid"
+    set --
+    if [ -z "${ANTHROPIC_API_KEY:-}" ] && [ "${CTX_MODEL_TOKEN:-}" = metadata ]; then
+        # W uses the archived runner, which requires a key. Only the loopback proxy
+        # sees that placeholder; the gateway sees the job's identity.
+        ctx model-proxy --listen 127.0.0.1:0 --upstream "$CTX_MODEL_BASE_URL" >"$scratch/model-proxy.port" &
+        pid_proxy=$!
+        attempts=0
+        until IFS= read -r proxy_port <"$scratch/model-proxy.port"; do
+            [ "$attempts" -lt 80 ] || fail 'the windows model proxy did not print a port'
+            kill -0 "$pid_proxy" 2>/dev/null || fail 'the windows model proxy exited before printing a port'
+            attempts=$((attempts + 1))
+            sleep 0.1
+        done
+        case "$proxy_port" in '' | *[!0-9]*) fail 'the windows model proxy did not print a port' ;; esac
+        set -- ANTHROPIC_API_KEY=ctx-model-proxy "CTX_MODEL_BASE_URL=http://127.0.0.1:$proxy_port" \
+            "CTX_MODELS_FILE=$windows_root/models.yml"
+    fi
     # W's exit is its end state: 0 when no window is left, 1 when windows are left, as when two
     # cycles in a row moved neither the marker nor its page. A cycle that failed and was followed
     # by one that drained the windows fails nothing; each cycle's exit is logged.
@@ -818,7 +836,7 @@ if [ -n "$c3" ]; then
         done
         cycles=$((cycles+1))
         cycle_exit=0
-        run_in_background env HOME=/home/ctx-agent-s1 CTX_RUNNER_ROOT="$windows_root/runner" PATH="$windows_root/bin:$PATH" \
+        run_in_background env "$@" HOME=/home/ctx-agent-s1 CTX_RUNNER_ROOT="$windows_root/runner" PATH="$windows_root/bin:$PATH" \
             CTX_INGEST_MODE=windows CTX_DATA_DIR="$scratch/w-data" CTX_SERVER=http://127.0.0.1:8182 \
             CTX_SERVER_AUDIENCE="${bucket:+http://127.0.0.1:8182}" CTX_EXECUTION=trial-W \
             "$windows_root/runner/run-cycle.sh" || cycle_exit=$?

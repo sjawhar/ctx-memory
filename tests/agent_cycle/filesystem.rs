@@ -668,6 +668,27 @@ fn the_cycle_refuses_a_model_provider_file_that_routes_a_call_or_a_key_elsewhere
     result
 }
 
+#[test]
+fn the_cycle_reaches_the_server_with_metadata_and_refuses_without_a_credential() -> Result<()> {
+    let rig = CycleRig::new("model-identity")?;
+    rig.pretend_root()?;
+    let example = runner("models.example.yml")?;
+    rig.replace_models(&example.replace("!cat /run/ctx-agent/model-key", "!ctx-gateway-token"))?;
+    let output = rig
+        .command()?
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("CTX_MODEL_TOKEN")
+        .output()?;
+    assert_refused(&rig, &output, "ANTHROPIC_API_KEY")?;
+    let output = rig
+        .command()?
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("CTX_MODEL_TOKEN", "metadata")
+        .output()?;
+    assert_refused(&rig, &output, "can write")?;
+    Ok(())
+}
+
 /// The address is written into the models.yml the session reads, so only an http or https origin
 /// is taken: a value with no scheme, another scheme, a user, a path, a query, a port that is not
 /// one run of digits, or a character that would end the YAML string or the substitution that

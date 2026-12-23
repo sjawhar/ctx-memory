@@ -280,6 +280,13 @@ pub enum Command {
     /// Extract threads through the server: build each thread's unit, make one model call,
     /// check the answer and write the thread's records in one stamped change.
     Extract(ExtractArgs),
+    /// Forward requests on loopback to a model gateway using the job's identity.
+    ModelProxy {
+        #[arg(long)]
+        listen: std::net::SocketAddr,
+        #[arg(long)]
+        upstream: reqwest::Url,
+    },
     /// Serve read commands and record writes over HTTP.
     Serve(server::ServeArgs),
     /// Print the protocol version this ctx speaks to a server and, when a server is configured,
@@ -658,6 +665,7 @@ impl Command {
                 ..
             }) => "extract filter".to_owned(),
             Self::Extract(_) => "extract".to_owned(),
+            Self::ModelProxy { .. } => "model-proxy".to_owned(),
             Self::Serve(_) => "serve".to_owned(),
             Self::Settle(_) => "settle".to_owned(),
             Self::Protocol => "protocol".to_owned(),
@@ -773,6 +781,7 @@ impl Command {
             // The database is this machine's own connection, never a server's.
             | Self::Db { .. }
             | Self::Extract(_)
+            | Self::ModelProxy { .. }
             | Self::Serve(_)
             // Its check flags name files on the caller's machine, which a server must never
             // read as its own.
@@ -1066,6 +1075,9 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
     if let Command::Extract(arguments) = &cli.command {
         return crate::extract::run(arguments, sink);
     }
+    if let Command::ModelProxy { listen, upstream } = &cli.command {
+        return crate::model_proxy::run(*listen, upstream, sink.out);
+    }
 
     if let Some(outcome) = remote::run(cli, sink)? {
         return Ok(outcome);
@@ -1309,6 +1321,9 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
             "db commands are dispatched before the tree commands"
         )),
         Command::Extract(_) => Err(anyhow!("extract is dispatched before the tree commands")),
+        Command::ModelProxy { .. } => Err(anyhow!(
+            "model-proxy is dispatched before the tree commands"
+        )),
         Command::Serve(_) => Err(anyhow!("serve is dispatched before the tree commands")),
         Command::Protocol => Err(anyhow!("protocol is dispatched before the tree commands")),
         Command::External(_) => Err(anyhow!("external command dispatch failed")),

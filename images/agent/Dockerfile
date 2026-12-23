@@ -104,6 +104,7 @@ RUN --mount=type=secret,id=github_token set -eu; \
     rm /tmp/ctx.tar.gz /tmp/share.tar.gz; \
     chmod 0755 /out/bin/ctx; \
     install -m 0755 /tmp/share/runner/run-cycle.sh /out/bin/; \
+    if /out/bin/ctx model-proxy --help >/dev/null 2>&1; then install -m 0755 /tmp/share/runner/ctx-gateway-token /out/bin/; fi; \
     library="$(sed -n 's/^RUNNER_LIBRARY="\(.*\)"$/\1/p' /tmp/share/runner/run-cycle.sh)"; \
     if [ -n "$library" ] || [ -e /tmp/share/runner/lib ] || grep -q RUNNER_LIBRARY /tmp/share/runner/run-cycle.sh; then \
         test -n "$library" || { echo "run-cycle.sh has a library, but no line RUNNER_LIBRARY=\"<files>\" names it" >&2; exit 1; }; \
@@ -146,7 +147,7 @@ LABEL org.opencontainers.image.source=https://github.com/sjawhar/ctx-memory \
 # is util-linux's, and timeout and tail are coreutils'; all three are in the base image already.
 # ctx-agent has a fixed uid and gid, 10001, so a deployment can grant it read access to the share.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git jq \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 ctx-agent \
     && useradd --system --uid 10001 --gid 10001 --create-home --home-dir /home/ctx-agent \

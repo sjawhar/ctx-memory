@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+host="${GCE_METADATA_HOST:-metadata.google.internal}"
+case "$host" in
+    http://* | https://*) ;;
+    *) host="http://$host" ;;
+esac
+exec curl --disable --fail --silent --show-error --noproxy '*' --proto '=http,https' --max-time 8 \
+    --header 'Metadata-Flavor: Google' -- \
+    "${host%/}/computeMetadata/v1/instance/service-accounts/default/identity?audience=model-gateway-gce&format=full"

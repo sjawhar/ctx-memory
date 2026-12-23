@@ -242,6 +242,7 @@ mod driver {
     struct Rig {
         root: PathBuf,
         overlay_commit: String,
+        script: PathBuf,
         /// The `--c3-expected` the trial is given: how many C3 records its settling map holds
         /// with the overlay's private rows merged in, 2 unless a test says otherwise; none
         /// leaves the flag out.
@@ -335,13 +336,31 @@ mod driver {
             write_executable(&root.join("bin/run-cycle.sh"), RUNNER)?;
             write_executable(&root.join("s1/bin/ctx"), CTX)?;
             write_executable(&root.join("s1/runner/run-cycle.sh"), RUNNER)?;
+            std::fs::write(root.join("s1/models.yml"), runner("models.example.yml")?)?;
             write_executable(&root.join("extract-stand-in"), EXTRACT_STAND_IN)?;
             write_executable(&root.join("write-records"), WRITE_RECORDS)?;
             Ok(Self {
                 root,
                 overlay_commit,
+                script: repo().join("runner/thread-trial.sh"),
                 c3_expected: Some(2),
             })
+        }
+        fn remove_model_proxy_wiring(&mut self) -> Result<()> {
+            let trial = runner("thread-trial.sh")?;
+            let (before, after) = trial
+                .split_once("    set --\n    if [ -z \"${ANTHROPIC_API_KEY:-}\" ] && [ \"${CTX_MODEL_TOKEN:-}\" = metadata ]; then\n")
+                .context("start of the proxy wiring")?;
+            let (_, after) = after
+                .split_once("    # W's exit is its end state:")
+                .context("end of the proxy wiring")?;
+            self.script = self.root.join("thread-trial-without-proxy.sh");
+            std::fs::write(
+                &self.script,
+                format!("{before}    set --\n    # W's exit is its end state:{after}"),
+            )?;
+            std::os::unix::fs::symlink(repo().join("runner/lib"), self.root.join("lib"))?;
+            Ok(())
         }
         /// The trial over this rig: `commit_c` makes run C extract every thread again, so it
         /// commits, and `lease` passes a lease bucket and the principal its servers admit.
@@ -379,7 +398,7 @@ mod driver {
                 "[ -z \"${TEST_UMASK-}\" ] || umask \"$TEST_UMASK\"; exec sh \"$@\"",
                 "sh",
             ])
-            .arg(repo().join("runner/thread-trial.sh"))
+            .arg(&self.script)
             .arg("--tree-remote")
             .arg(self.root.join("base"))
             .arg("--data")
@@ -508,6 +527,7 @@ memory=
 if [ "${1-}" = --memory ]; then memory="$2";shift 2;fi
 [ "${1-}" != --json ] || shift
 case "$1" in
+model-proxy) exec "$TEST_CTX_BIN" "$@" ;;
 lease) while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;;
 rules)
  if [ -n "${CTX_MEMORY_REMOTE-}" ]; then git clone -q "$CTX_MEMORY_REMOTE" "$memory"; echo '{"data":{}}'; exit 0; fi
@@ -1441,9 +1461,47 @@ exec /usr/bin/jq "$@"
     #[test]
     #[ignore = "makes and removes the user ctx-agent: runs as root only with CI=true or CTX_TEST_THROWAWAY_MACHINE=1"]
     fn thread_trial_starts_each_runners_session_as_root() -> Result<()> {
+        trial_starts_each_runner(false, true)
+    }
+
+    #[test]
+    #[ignore = "makes and removes the user ctx-agent: runs as root only with CI=true or CTX_TEST_THROWAWAY_MACHINE=1"]
+    fn thread_trial_metadata_starts_the_archived_windows_runner_as_root() -> Result<()> {
+        trial_starts_each_runner(true, false)?;
+        trial_starts_each_runner(true, true)
+    }
+
+    fn install_trial_models(root: &Path, key_file: &Path, metadata: bool) -> Result<PathBuf> {
+        let opt = root.join("opt");
+        std::fs::create_dir_all(&opt)?;
+        let keyed_models = runner("models.example.yml")?
+            .replace("/run/ctx-agent/model-key", &key_file.display().to_string());
+        let models = if metadata {
+            keyed_models.replace(
+                &format!("!cat {}", key_file.display()),
+                "!ctx-gateway-token",
+            )
+        } else {
+            keyed_models.clone()
+        };
+        for (path, content) in [
+            (opt.join("models.yml"), models),
+            (root.join("s1/models.yml"), keyed_models),
+        ] {
+            std::fs::write(&path, content)?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444))?;
+        }
+        std::fs::set_permissions(&opt, std::fs::Permissions::from_mode(0o555))?;
+        Ok(opt)
+    }
+
+    fn trial_starts_each_runner(metadata: bool, wire_proxy: bool) -> Result<()> {
         let _user = AgentUser::make()?;
         let _home = S1Home::make()?;
-        let rig = Rig::new()?;
+        let mut rig = Rig::new()?;
+        if !wire_proxy {
+            rig.remove_model_proxy_wiring()?;
+        }
         let root = &rig.root;
         let key_file = root.join("run/model-key");
         let script = runner("run-cycle.sh")?.replace(
@@ -1455,18 +1513,7 @@ exec /usr/bin/jq "$@"
         install_runner(&root.join("bin"), &script)?;
         install_s1_runner(&root.join("s1/runner"), &key_file)?;
         make_runner_root(&root.join("runner"))?;
-        let opt = root.join("opt");
-        std::fs::create_dir_all(&opt)?;
-        std::fs::write(
-            opt.join("models.yml"),
-            runner("models.example.yml")?
-                .replace("/run/ctx-agent/model-key", &key_file.display().to_string()),
-        )?;
-        std::fs::set_permissions(
-            opt.join("models.yml"),
-            std::fs::Permissions::from_mode(0o444),
-        )?;
-        std::fs::set_permissions(&opt, std::fs::Permissions::from_mode(0o555))?;
+        let opt = install_trial_models(root, &key_file, metadata)?;
         close_home(&root.join("home"))?;
         let closed = [
             "workspace",
@@ -1495,8 +1542,8 @@ exec /usr/bin/jq "$@"
                 root.join("agent-log/started").display()
             ),
         )?;
-        let out = rig
-            .command(false, false)?
+        let mut command = rig.command(false, false)?;
+        command
             .env("TEST_UMASK", "077")
             .current_dir(root.join("workspace"))
             .env("PWD", root.join("workspace"))
@@ -1508,19 +1555,32 @@ exec /usr/bin/jq "$@"
             .env("CTX_MODELS_FILE", opt.join("models.yml"))
             .env("CTX_MODEL", EXAMPLE_MODEL)
             .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
-            .env("ANTHROPIC_API_KEY", "not-a-key")
+            .env_remove("CTX_MODEL_TOKEN")
             .env("CTX_RUNNER_ROOT", root.join("runner"))
             .env_remove("CLOUD_RUN_EXECUTION")
             .env_remove("CLOUD_RUN_TASK_ATTEMPT")
             .env_remove("CLOUD_RUN_JOB")
             .env_remove("CTX_LEASE_BUCKET")
             .env_remove("CTX_RUN_CYCLE_LEASED")
-            .output()?;
+            .env_remove("ANTHROPIC_API_KEY");
+        if metadata {
+            command.env("CTX_MODEL_TOKEN", "metadata");
+        } else {
+            command.env("ANTHROPIC_API_KEY", "not-a-key");
+        }
+        let out = command.output()?;
         let said = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        if !wire_proxy {
+            ensure!(
+                said.contains("ANTHROPIC_API_KEY must hold the key"),
+                "the archived runner did not refuse W at its key check without proxy wiring: {said}"
+            );
+            return Ok(());
+        }
         let started = std::fs::read_to_string(root.join("agent-log/started")).unwrap_or_default();
         let extracts = std::fs::read_to_string(root.join("extracts")).unwrap_or_default();
         sessions_were_started_by_mode(&started, &extracts, &said)
