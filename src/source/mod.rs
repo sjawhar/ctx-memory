@@ -449,47 +449,25 @@ pub fn check_rewind_stream_read(spec: &SourceConfig, stream: &str) -> Result<()>
 /// The cursor a rewind ([`crate::rewind`]) hands a stream of a source of `kind`, whose stored
 /// cursor is `stored`, so it reads from `from`.
 ///
-/// A Drive, Gmail or Calendar stream keeps the token its stored cursor carries, written as a
-/// [`SliceCursor`] that reaches `from` and began at `from`, or at the start of the catch-up the
-/// stream was in when that is earlier. The source lists by time from `from` under that token and
-/// follows it once its listing reaches the window end, so what changed since the last fetch that
-/// no listing by time names — a file shared with an old modified time, mail imported with an old
-/// date, an event moved out of the span — is read too; a token that expires lists again from
-/// where the slices began. A GitHub stream keeps the head it held and compares from it once its
-/// history since `from` is read ([`github::rewind_cursor`]). Any other stream — a Slack channel
-/// or the Drive Meet folder, whose cursor is a time — and one whose cursor carries no token, is
-/// handed the bare time.
+/// A GitHub stream keeps the head it held and compares from it once its history since `from` is
+/// read ([`github::rewind_cursor`]). Every other stream is handed the bare time: a Gmail, Drive or
+/// Calendar stream lists by time through Google's MCP tools, which keep no token a rewind could
+/// carry, and a Slack channel's cursor is a time.
 #[must_use]
 pub fn rewind_cursor(kind: &str, stored: Option<&str>, from: DateTime<Utc>) -> String {
     if kind == "github" {
         return github::rewind_cursor(stored, from);
     }
-    let kept = stored.filter(|_| matches!(kind, "drive" | "gmail" | "calendar"));
-    let Some(token) = kept.and_then(cursor_token) else {
-        return from.to_rfc3339_opts(SecondsFormat::AutoSi, true);
-    };
-    let began = kept
-        .and_then(SliceCursor::parse)
-        .and_then(|slice| slice.began)
-        .map_or(from, |began| began.min(from));
-    slice_cursor(Some(began), from, token)
+    from.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
-/// The token a stored cursor carries, when it carries one.
-fn cursor_token(cursor: &str) -> Option<&str> {
-    if let Some(slice) = SliceCursor::parse(cursor) {
-        return Some(slice.token);
-    }
-    match TokenCursor::parse(cursor) {
-        TokenCursor::Token { token, .. } => Some(token),
-        TokenCursor::Time(_) => None,
-    }
-}
-
-/// The time a stored cursor says its stream is read through, when it names one: where a sliced
-/// listing's slices reach, a bare time, or the time beside a token.
+/// The time a stored cursor says its stream is read through, when it names one: the time of a
+/// [`SeenCursor`], where a sliced listing's slices reach, a bare time, or the time beside a token.
 #[must_use]
 pub fn cursor_time(cursor: &str) -> Option<DateTime<Utc>> {
+    if let Some(seen) = SeenCursor::parse(cursor) {
+        return Some(seen.through);
+    }
     if let Some(slice) = SliceCursor::parse(cursor) {
         return Some(slice.through);
     }
@@ -731,6 +709,59 @@ pub fn slice_cursor(began: Option<DateTime<Utc>>, through: DateTime<Utc>, token:
             )
         },
     )
+}
+
+/// What separates the time a listing reaches from the items it saw last, in a [`SeenCursor`].
+const SEEN: char = ';';
+/// What separates one seen item from the next in a [`SeenCursor`].
+const SEEN_ITEM: char = ',';
+
+/// Where a stream that lists by time with an overlap stands: the time it is stored through, and
+/// the items its last listing saw at or after that time less the overlap.
+///
+/// Google's MCP tools give no change feed and no history, so a Gmail or Drive stream finds what
+/// is new by listing what changed after a time. A listing asks from a little before the time its
+/// cursor names, since Google's search can name an item some minutes after its own date, and
+/// skips the items the cursor names, which an earlier fetch read. Written
+/// `<rfc3339>;<item>,<item>,…`, with nothing after the `;` when no item was seen; no build before
+/// these sources wrote a `;` in a cursor, so every older form reads as before ([`cursor_time`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SeenCursor<'a> {
+    /// The time the stream is stored through.
+    pub through: DateTime<Utc>,
+    /// The items the last listing saw in its overlap.
+    pub seen: BTreeSet<&'a str>,
+}
+
+impl<'a> SeenCursor<'a> {
+    /// Reads a cursor written by [`seen_cursor`], or `None` for any other cursor.
+    #[must_use]
+    pub fn parse(cursor: &'a str) -> Option<Self> {
+        let (time, seen) = cursor.split_once(SEEN)?;
+        Some(Self {
+            through: timestamp(time)?,
+            seen: seen
+                .split(SEEN_ITEM)
+                .filter(|item| !item.is_empty())
+                .collect(),
+        })
+    }
+}
+
+/// Writes the cursor of a stream stored through `through` whose last listing saw `seen` in its
+/// overlap. An item holds neither `;` nor `,`: a Gmail message id, or a Drive file id and its
+/// modified time.
+#[must_use]
+pub fn seen_cursor<'s>(through: DateTime<Utc>, seen: impl IntoIterator<Item = &'s str>) -> String {
+    let mut cursor = through.to_rfc3339_opts(SecondsFormat::Secs, true);
+    cursor.push(SEEN);
+    for (index, item) in seen.into_iter().enumerate() {
+        if index > 0 {
+            cursor.push(SEEN_ITEM);
+        }
+        cursor.push_str(item);
+    }
+    cursor
 }
 
 fn timestamp(value: &str) -> Option<DateTime<Utc>> {
