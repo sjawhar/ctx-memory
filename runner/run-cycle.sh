@@ -87,8 +87,8 @@
 #                        elsewhere
 #   CTX_MODELS_FILE      the model provider file, by absolute path: an omp models.yml naming the
 #                        one provider the session may call, whose one baseUrl is the placeholder
-#                        "@CTX_MODEL_BASE_URL@" and whose one apiKey reads the key file this
-#                        script writes (runner/models.example.yml shows both lines). Neither the
+#                        "@CTX_MODEL_BASE_URL@" and whose one apiKey reads the key file or runs
+#                        ctx-gateway-token (runner/models.example.yml). Neither the
 #                        file nor a directory above it may be ctx-agent's or writable by group or
 #                        others, or no session runs.
 #   CTX_MODEL            the model the session selects, <provider>/<model id> of that file, as
@@ -114,6 +114,8 @@
 #                        calls around the sessions end 30 seconds before it (job_ctx)
 #   ANTHROPIC_API_KEY    the key the session's model calls carry, as a secret environment
 #                        variable of the job; this script moves it to a file and unsets it
+#   CTX_MODEL_TOKEN      metadata, to use the job's Google identity without a key file;
+#                        ANTHROPIC_API_KEY takes precedence when set
 #   CTX_EXECUTION        a name unique to this execution, which names the session directory and,
 #                        as CTX_SESSION, every commit the session makes and every request this
 #                        execution sends the server: letters, digits, '_' and '-', starting with a
@@ -338,7 +340,14 @@ check_model_settings() {
 	[ -n "${CTX_MODEL_BASE_URL:-}" ] || refuse "CTX_MODEL_BASE_URL must name the model API the session calls"
 	[ -n "${CTX_MODELS_FILE:-}" ] || refuse "CTX_MODELS_FILE must name the model provider file the session reads"
 	[ -n "${CTX_MODEL:-}" ] || refuse "CTX_MODEL must name the model the session selects, <provider>/<model id>"
-	[ -n "${ANTHROPIC_API_KEY:-}" ] || refuse "ANTHROPIC_API_KEY must hold the key the model calls carry"
+	if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+		unset CTX_MODEL_TOKEN
+		api_key_command="!cat $KEY_FILE"
+	elif [ "${CTX_MODEL_TOKEN:-}" = metadata ]; then
+		api_key_command="!ctx-gateway-token"
+	else
+		refuse "ANTHROPIC_API_KEY or CTX_MODEL_TOKEN=metadata must supply the model credential"
+	fi
 	case "$CTX_MODEL_BASE_URL" in
 	http://*) model_host="${CTX_MODEL_BASE_URL#http://}" ;;
 	https://*) model_host="${CTX_MODEL_BASE_URL#https://}" ;;
@@ -362,16 +371,16 @@ check_model_settings() {
 		! printf '%s\n' "$models_text" | grep -qxF '    baseUrl: "@CTX_MODEL_BASE_URL@"'; then
 		refuse "CTX_MODELS_FILE must hold one address, the line '    baseUrl: \"@CTX_MODEL_BASE_URL@\"', and no other baseUrl: $CTX_MODELS_FILE"
 	fi
-	if [ "$(printf '%s\n' "$models_text" | grep -c -e "apiKey[\"']*[[:space:]]*:" -e "$KEY_FILE")" -ne 1 ] ||
-		! printf '%s\n' "$models_text" | grep -qxF "    apiKey: \"!cat $KEY_FILE\""; then
-		refuse "CTX_MODELS_FILE must take its one apiKey from the key file this script writes, as runner/models.example.yml does, and name that file nowhere else: $CTX_MODELS_FILE"
+	if [ "$(printf '%s\n' "$models_text" | grep -c -e "apiKey[\"']*[[:space:]]*:" -e "$KEY_FILE" -e "ctx-gateway-token")" -ne 1 ] ||
+		! printf '%s\n' "$models_text" | grep -qxF "    apiKey: \"$api_key_command\""; then
+		refuse "CTX_MODELS_FILE must take its one apiKey from the configured credential command shown in runner/models.example.yml: $CTX_MODELS_FILE"
 	fi
 }
 [ "$settle_only" = true ] || check_model_settings
 
-# The model key is passed in a file: a windows session reads it through models.yml, and ctx
-# extract through CTX_MODEL_KEY_FILE.
+# Only a keyed job writes a file for the model credential.
 prepare_model_key() {
+	[ "${CTX_MODEL_TOKEN:-}" != metadata ] || return 0
 	mkdir -p "$(dirname "$KEY_FILE")"
 	# Replaced, not truncated: the file this writes is read-only, and a second run in one container
 	# would otherwise write into a file it no longer owns.
@@ -606,12 +615,16 @@ if [ -z "$pass" ] && [ -z "$replay_file" ]; then
 fi
 
 # Thread mode makes no agent sessions. Its workers read and write through ctx; only the runner
-# moves the marker, after checking the server's ledger entries. ctx extract reads the model key
-# from the file CTX_MODEL_KEY_FILE names, the one prepare_model_key writes.
+# moves the marker, after checking the server's ledger entries.
 if [ "$CTX_INGEST_MODE" = threads ] && [ -z "$pass" ]; then
 	prepare_model_key
-	CTX_MODEL_KEY_FILE="$KEY_FILE"
-	export CTX_MODEL_KEY_FILE
+	if [ "${CTX_MODEL_TOKEN:-}" = metadata ]; then
+		unset CTX_MODEL_KEY_FILE
+		export CTX_MODEL_TOKEN
+	else
+		CTX_MODEL_KEY_FILE="$KEY_FILE"
+		export CTX_MODEL_KEY_FILE
+	fi
 	[ -z "$replay_file" ] || read_replay_threads "$replay_file"
 	run_threads
 	exit $?
@@ -975,10 +988,8 @@ if as_agent_user /usr/bin/test -w "$MODELS_FILE"; then
 	refuse "$AGENT_USER can rewrite $MODELS_FILE"
 fi
 
-# The model key leaves the environment: omp reads it from this file when a request needs it (the
-# apiKey line of CTX_MODELS_FILE), so no process the session starts inherits it and it is not in
-# the session's own /proc/<pid>/environ. The file is readable only by the user the session runs
-# as.
+# A keyed job moves the key out of the environment before the session. A metadata job writes
+# nothing here: omp resolves its apiKey command when it needs to authenticate.
 prepare_model_key
 
 # The session wraps the window text it repeats in a tag whose name carries this nonce. It is

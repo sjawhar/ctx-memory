@@ -12,6 +12,60 @@ use super::{
     REPLY_Q, ROOT_Q, W1,
 };
 
+#[test]
+fn metadata_extract_retries_a_refused_token_and_writes_the_answer() -> Result<()> {
+    use crate::support::fake_http::{serve, Response};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let mut world = World::new("extract-metadata")?;
+    question_thread(&world)?;
+    world.start()?;
+    std::fs::remove_file(world.root.join("model-key"))?;
+
+    let minted = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::clone(&minted);
+    let expires = chrono::Utc::now().timestamp() + 3600;
+    let identity = serve("metadata identity", move |request, _| {
+        anyhow::ensure!(request.target == "/computeMetadata/v1/instance/service-accounts/default/identity?audience=model-gateway-gce&format=full");
+        anyhow::ensure!(
+            request.headers.get("metadata-flavor").map(String::as_str) == Some("Google")
+        );
+        let id = requests.fetch_add(1, Ordering::SeqCst) + 1;
+        let claims = URL_SAFE_NO_PAD.encode(json!({"exp": expires}).to_string());
+        Ok(Response::json(200, format!("fixture.{claims}.token{id}")))
+    })?;
+    world.model.raw(401, json!({"error": "expired"}))?;
+    world.model.answer(&answered())?;
+    let output = world.extract_at(
+        &world.origin()?,
+        &["--session", "test-run", ROOT_Q],
+        &[
+            ("CTX_MODEL_TOKEN", "metadata"),
+            ("GCE_METADATA_HOST", &identity.to_string()),
+        ],
+    )?;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    assert_eq!(outcome(&output, ROOT_Q)?, "written");
+    assert_eq!(minted.load(Ordering::SeqCst), 2);
+    let model = world.model.lock()?;
+    let [(first, first_body), (second, second_body)] = model.requests.as_slice() else {
+        anyhow::bail!("expected two model calls");
+    };
+    assert_eq!(first_body, second_body);
+    for (request, id) in [(first, 1), (second, 2)] {
+        let claims = URL_SAFE_NO_PAD.encode(json!({"exp": expires}).to_string());
+        assert_eq!(
+            request.headers.get("authorization"),
+            Some(&format!("Bearer fixture.{claims}.token{id}"))
+        );
+    }
+    Ok(())
+}
+
 /// A settled question is written in one change: the record's status, its new quote with the
 /// colleague's tier, and one `## Changes` line; the change carries the stamp, so the server
 /// writes the thread's `written` entry with the commit, whose trailers name the thread and the

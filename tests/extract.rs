@@ -367,6 +367,8 @@ impl World {
             ("CTX_MODEL", MODEL.to_owned()),
             ("CTX_MODELS_FILE", text(models_file())?),
             ("CTX_MODEL_KEY_FILE", text(self.root.join("model-key"))?),
+            ("ANTHROPIC_API_KEY", String::new()),
+            ("CTX_MODEL_TOKEN", String::new()),
         ])
     }
 

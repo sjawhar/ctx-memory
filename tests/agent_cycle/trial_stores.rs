@@ -359,6 +359,10 @@ impl Trial {
                 "@LEDGER@",
                 &repo().join("runner/lib/ledger.sh").display().to_string(),
             );
+        std::fs::copy(
+            repo().join("runner/models.example.yml"),
+            root.join("s1/models.yml"),
+        )?;
         write_executable(&root.join("bin/ctx"), &ctx)?;
         write_executable(&root.join("s1/bin/ctx"), &ctx)?;
         write_executable(&root.join("bin/run-cycle.sh"), &runner)?;

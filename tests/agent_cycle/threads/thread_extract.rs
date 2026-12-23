@@ -8,7 +8,7 @@ use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 
 use super::harness::{preamble, Harness, W1};
-use crate::fixtures::{remove_scratch, scratch};
+use crate::fixtures::{remove_scratch, runner, scratch};
 
 const W2: &str = "20261030T121500Z-0000";
 const A: &str = "echo:A";
@@ -369,6 +369,38 @@ fn thread_mode_names_the_key_file_for_ctx_extract() -> Result<()> {
         String::from_utf8(output.stdout)?,
         "/run/ctx-agent/model-key"
     );
+    Ok(())
+}
+
+#[test]
+fn thread_mode_passes_the_metadata_switch_not_a_key_file() -> Result<()> {
+    let branch = thread_branch()?;
+    let source = runner("run-cycle.sh")?;
+    let (_, prepare) = source
+        .split_once("prepare_model_key() {\n")
+        .context("key preparation")?;
+    let (prepare, _) = prepare
+        .split_once("\n}\n")
+        .context("end of key preparation")?;
+    let root = scratch("metadata-key-file")?;
+    let key_file = root.join("model-key");
+    let program = format!(
+        "set -eu\nCTX_INGEST_MODE=threads\npass=\nreplay_file=\n\
+         CTX_MODEL_TOKEN=metadata\n\
+         unset ANTHROPIC_API_KEY CTX_MODEL_KEY_FILE\n\
+         prepare_model_key() {{\n{prepare}\n}}\n\
+         run_threads() {{ sh -c 'printf \"%s:%s\" \"$CTX_MODEL_TOKEN\" \"${{CTX_MODEL_KEY_FILE-unset}}\"'; }}\n{branch}\n"
+    );
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(program)
+        .env("KEY_FILE", &key_file)
+        .output()?;
+    let wrote_key = key_file.exists();
+    remove_scratch(&root)?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8(output.stdout)?, "metadata:unset");
+    assert!(!wrote_key, "metadata authentication wrote a key file");
     Ok(())
 }
 
