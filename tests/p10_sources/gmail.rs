@@ -1,54 +1,91 @@
-//! The Gmail source: its history, its listings, message dates and thread resolution.
+//! The Gmail source against the fake Google's Gmail MCP server: its search, its cursor, message
+//! dates, list exclusions, thread resolution, and `ctx fetch` end to end.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use anyhow::{Context as _, Result};
-use ctx_memory::source::{self, FetchRequest, Request, SourceRef};
+use ctx_memory::source::{self, FetchRequest, Request, SourceOutcome, SourceRef};
 use serde_json::{json, Value};
 
-use crate::fixtures::{
-    fetch_from, fetch_request, remove_scratch, run_conformance, scratch, source_spec, timestamp,
-};
-use crate::support;
-use crate::support::fake_google::{clear_google_environment, FakeGoogle};
+use crate::fixtures::{remove_scratch, run_conformance, scratch, source_spec, timestamp};
+use crate::support::fake_google::{clear_google_environment, FakeGoogle, McpReply, McpRoute};
 
-#[test]
-fn a_gmail_history_entry_whose_message_is_gone_is_skipped() -> Result<()> {
-    if !crate::support::test_environment::isolate()? {
-        return Ok(());
+/// A message as Gmail's MCP tools give it with `PLAIN_TEXT`, received at `time` (RFC 3339).
+fn gmail_message(id: &str, time: &str, subject: &str, body: &str) -> Result<Value> {
+    Ok(json!({
+        "id": id,
+        "threadId": "cccccccccccccccc",
+        "internalDate": timestamp(time)?.timestamp_millis().to_string(),
+        "date": time,
+        "subject": subject,
+        "sender": "ada@example.org",
+        "toRecipients": ["grace@example.org"],
+        "addressDisplayNames": [{"emailAddress": "ada@example.org", "displayName": "Ada"}],
+        "labelIds": ["INBOX"],
+        "plaintextBody": body
+    }))
+}
+
+/// GitHub's notification mail about a repository, as Gmail's MCP tools give it: no
+/// `X-GitHub-*` header, since they give none.
+fn github_mail(id: &str, subject: &str) -> Result<Value> {
+    let mut message = gmail_message(id, "2026-10-25T16:00:00Z", subject, "@example-person")?;
+    if let Some(fields) = message.as_object_mut() {
+        fields.insert("sender".to_owned(), json!("notifications@github.com"));
+        fields.insert("addressDisplayNames".to_owned(), json!([]));
     }
-    let root = scratch("gmail-gone")?;
-    let server = FakeGoogle::start(vec![
-        (
-            "/gmail/v1/users/me/history",
-            json!({
-                "history": [{"id": "900", "messagesAdded": [
-                    {"message": {"id": "aaaaaaaaaaaaaaaa"}},
-                    {"message": {"id": "bbbbbbbbbbbbbbbb"}}
-                ]}],
-                "historyId": "1000"
-            }),
-        ),
-        (
-            // The second message was deleted after the history named it, so Gmail answers
-            // its route with 404; this server answers an unregistered route the same way.
-            "/gmail/v1/users/me/messages/aaaaaaaaaaaaaaaa",
-            json!({
-                "id": "aaaaaaaaaaaaaaaa",
-                "threadId": "cccccccccccccccc",
-                "internalDate": "1792944000000",
-                "payload": {
-                    "headers": [{"name": "Subject", "value": "An example"}],
-                    "mimeType": "text/plain",
-                    "body": {"data": "Zmlyc3Q="}
-                }
-            }),
-        ),
-    ])?;
-    server.use_in_environment("ya29.gmail-test");
+    Ok(message)
+}
 
-    let spec = source_spec("gmail", "")?;
-    let request = Request::Fetch(FetchRequest {
+/// What `search_threads` lists of `messages`: each a thread of its own, with the message's
+/// metadata.
+fn search_page(messages: &[&Value]) -> Value {
+    let threads = messages
+        .iter()
+        .map(|message| {
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            json!({
+                "id": format!("thread-{}", id.as_str().unwrap_or_default()),
+                "messageCount": 1,
+                "messages": [{
+                    "id": id,
+                    "date": message.get("date"),
+                    "labelIds": message.get("labelIds"),
+                    "sender": message.get("sender")
+                }]
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({ "threads": threads })
+}
+
+/// The MCP routes of a mailbox whose search lists `messages` and whose `get_message` answers
+/// each of them.
+fn mailbox(messages: &[&Value]) -> Vec<McpRoute> {
+    let mut routes = vec![McpRoute::new(
+        "gmail",
+        "search_threads",
+        McpReply::Structured(search_page(messages)),
+    )];
+    for message in messages {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        routes.push(
+            McpRoute::new(
+                "gmail",
+                "get_message",
+                McpReply::Structured((*message).clone()),
+            )
+            .when(move |arguments| arguments.get("messageId") == Some(&id)),
+        );
+    }
+    routes
+}
+
+/// A fetch of the built-in Gmail source from `cursor`, with the window ending at `window_end`
+/// and the source's state under `root`'s data directory, where its usage file goes.
+fn fetch(root: &Path, cursor: Option<&str>, window_end: &str) -> Result<Request> {
+    Ok(Request::Fetch(FetchRequest {
         protocol: source::PROTOCOL_VERSION,
         source: SourceRef {
             id: "gmail".to_owned(),
@@ -56,27 +93,150 @@ fn a_gmail_history_entry_whose_message_is_gone_is_skipped() -> Result<()> {
             scheme: "gmail".to_owned(),
         },
         config: json!({}),
-        window_end: timestamp("2026-10-25T18:00:00Z")?,
+        window_end: timestamp(window_end)?,
         backfill_hours: 24,
-        cursors: BTreeMap::from([("me".to_owned(), "850@2026-10-24T00:00:00Z".to_owned())]),
+        cursors: cursor
+            .map(|cursor| BTreeMap::from([("me".to_owned(), cursor.to_owned())]))
+            .unwrap_or_default(),
         discovered: Vec::new(),
-        state_dir: root.join("state"),
+        state_dir: root.join("data").join("sources").join("gmail"),
         exclude: Vec::new(),
-    });
-    let source = source::open(&spec, "gmail")?;
-    let outcome = run_conformance(source.as_ref(), &request);
+    }))
+}
 
+/// Runs the built-in Gmail source on `request` against `server`.
+fn run(server: &FakeGoogle, request: &Request) -> Result<SourceOutcome> {
+    server.use_in_environment("ya29.gmail-test");
+    let source = source::open(&source_spec("gmail", "")?, "gmail")?;
+    let outcome = run_conformance(source.as_ref(), request);
     clear_google_environment();
-    remove_scratch(&root)?;
+    Ok(outcome)
+}
 
-    // One message gone does not stop the stream, and its history is still walked to the end.
-    assert!(!outcome.has_errors(), "{:#?}", outcome.error);
-    let pointers: Vec<String> = outcome
+fn record_pointers(outcome: &SourceOutcome) -> Vec<String> {
+    outcome
         .records
         .iter()
         .map(|record| record.pointer.clone())
-        .collect();
-    assert_eq!(pointers, vec!["gmail:aaaaaaaaaaaaaaaa".to_owned()]);
+        .collect()
+}
+
+fn cursor(outcome: &SourceOutcome) -> Option<String> {
+    outcome
+        .streams
+        .get("me")
+        .and_then(|stream| stream.cursor.clone())
+}
+
+/// The cursor v0.4.22 wrote, a history ID with the time beside it, moves to the seen form on
+/// the first fetch through Gmail's MCP server: one `search_threads` call, of metadata alone, 50
+/// threads a page, from an hour before that time, then one `get_message` of `PLAIN_TEXT` for
+/// each new message. Every request goes to the Gmail MCP server's path.
+#[test]
+fn a_history_id_cursor_moves_to_the_seen_form_on_the_first_mcp_fetch() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let root = scratch("gmail-mcp-migrate")?;
+    let overlap = gmail_message(
+        "00000000000000a1",
+        "2026-10-25T11:30:00Z",
+        "Overlap",
+        "first",
+    )?;
+    let late = gmail_message("00000000000000a2", "2026-10-25T17:30:00Z", "Late", "second")?;
+    let server = FakeGoogle::start_mcp(mailbox(&[&overlap, &late]))?;
+    let outcome = run(
+        &server,
+        &fetch(
+            &root,
+            Some("13451822@2026-10-25T12:00:00Z"),
+            "2026-10-25T18:00:00Z",
+        )?,
+    )?;
+    let calls = server.mcp_calls()?;
+    let requests = server.requests()?;
+    remove_scratch(&root)?;
+
+    assert!(!outcome.has_errors(), "{:#?}", outcome.streams);
+    assert_eq!(
+        record_pointers(&outcome),
+        ["gmail:00000000000000a1", "gmail:00000000000000a2"]
+    );
+    assert_eq!(
+        cursor(&outcome).as_deref(),
+        Some("2026-10-25T18:00:00Z;00000000000000a2")
+    );
+    let tools = calls
+        .iter()
+        .map(|call| (call.tool.as_str(), call.arguments.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        tools,
+        [
+            (
+                "search_threads",
+                json!({
+                    "query": format!(
+                        "-category:promotions -category:social after:{}",
+                        timestamp("2026-10-25T11:00:00Z")?.timestamp()
+                    ),
+                    "view": "THREAD_VIEW_METADATA_ONLY",
+                    "pageSize": 50
+                })
+            ),
+            (
+                "get_message",
+                json!({"messageId": "00000000000000a1", "messageFormat": "PLAIN_TEXT"})
+            ),
+            (
+                "get_message",
+                json!({"messageId": "00000000000000a2", "messageFormat": "PLAIN_TEXT"})
+            ),
+        ]
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request == "POST /gmailmcp/mcp/v1"),
+        "{requests:?}"
+    );
+    Ok(())
+}
+
+/// A message the search names and Google answers it does not hold (an error result of code
+/// `404`, `NOT_FOUND`) is skipped with a warning, and the stream reads on to the window end.
+#[test]
+fn a_gmail_message_google_no_longer_holds_is_skipped() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let root = scratch("gmail-gone")?;
+    let gone = gmail_message("00000000000000b1", "2026-10-25T17:10:00Z", "Gone", "gone")?;
+    let kept = gmail_message("00000000000000b2", "2026-10-25T17:20:00Z", "Kept", "kept")?;
+    let mut routes = vec![McpRoute::new(
+        "gmail",
+        "get_message",
+        McpReply::ToolError {
+            text: "Requested entity was not found.".to_owned(),
+            google_error: Some(json!({
+                "code": 404,
+                "message": "Requested entity was not found.",
+                "status": "NOT_FOUND"
+            })),
+        },
+    )
+    .when(|arguments| arguments.get("messageId") == Some(&json!("00000000000000b1")))];
+    routes.extend(mailbox(&[&gone, &kept]));
+    let server = FakeGoogle::start_mcp(routes)?;
+    let outcome = run(
+        &server,
+        &fetch(&root, Some("2026-10-25T17:00:00Z;"), "2026-10-25T18:00:00Z")?,
+    )?;
+    remove_scratch(&root)?;
+
+    assert!(!outcome.has_errors(), "{:#?}", outcome.error);
+    assert_eq!(record_pointers(&outcome), ["gmail:00000000000000b2"]);
     assert!(
         outcome
             .warnings
@@ -86,421 +246,48 @@ fn a_gmail_history_entry_whose_message_is_gone_is_skipped() -> Result<()> {
         outcome.warnings
     );
     assert_eq!(
-        outcome
-            .streams
-            .get("me")
-            .and_then(|stream| stream.cursor.clone()),
-        Some("1000@2026-10-25T18:00:00Z".to_owned())
+        cursor(&outcome).as_deref(),
+        Some("2026-10-25T18:00:00Z;00000000000000b1,00000000000000b2")
     );
     Ok(())
 }
 
-/// A Gmail message in `full` format, dated `internal_date` in epoch milliseconds.
-fn gmail_message(id: &str, internal_date: &str) -> Value {
-    json!({
-        "id": id,
-        "threadId": "cccccccccccccccc",
-        "internalDate": internal_date,
-        "payload": {
-            "headers": [{"name": "Subject", "value": id}],
-            "mimeType": "text/plain",
-            "body": {"data": "Zmlyc3Q="}
-        }
-    })
-}
-
-/// `gmail_message` with the `List-Id` GitHub gives a repository's notification mail.
-fn notification(id: &str, internal_date: &str) -> Value {
-    let mut message = gmail_message(id, internal_date);
-    if let Some(headers) = message
-        .pointer_mut("/payload/headers")
-        .and_then(Value::as_array_mut)
-    {
-        headers.push(json!({
-            "name": "List-ID",
-            "value": "example-org/private <private.example-org.github.com>"
-        }));
-    }
-    message
-}
-
-/// With `CTX_GMAIL_EXCLUDE_LIST_IDS` naming a repository's List-ID, the built-in source stores
-/// none of that repository's notification mail from the history, and the cursor moves past it.
-/// Control: the same history without the variable stores it.
+/// Only Google's own answer that a message does not exist skips it. An HTTP `404` from
+/// something in front of the server, or an error result about the call, ends the stream with an
+/// error that names the message, and its cursor stays where it was.
 #[test]
-fn mail_from_a_list_the_environment_excludes_is_not_fetched() -> Result<()> {
+fn a_gmail_error_that_is_not_not_found_ends_the_stream_and_holds_its_cursor() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    for excluded in [true, false] {
-        let root = scratch(&format!("gmail-list-{excluded}"))?;
-        let server = FakeGoogle::start(vec![
-            (
-                "/gmail/v1/users/me/history",
-                json!({
-                    "history": [{"id": "900", "messagesAdded": [
-                        {"message": {"id": "dddddddddddddddd"}},
-                        {"message": {"id": "aaaaaaaaaaaaaaaa"}}
-                    ]}],
-                    "historyId": "1000"
-                }),
-            ),
-            (
-                "/gmail/v1/users/me/messages/dddddddddddddddd",
-                notification("dddddddddddddddd", "1792944000000"),
-            ),
-            (
-                "/gmail/v1/users/me/messages/aaaaaaaaaaaaaaaa",
-                gmail_message("aaaaaaaaaaaaaaaa", "1792944000000"),
-            ),
-        ])?;
-        server.use_in_environment("ya29.gmail-test");
-        ctx_memory::source::enable_content_net();
-        if excluded {
-            std::env::set_var(
-                "CTX_GMAIL_EXCLUDE_LIST_IDS",
-                "other.example-org.github.com,private.example-org.github.com",
-            );
-        }
-
-        let spec = source_spec("gmail", "")?;
-        let request = Request::Fetch(FetchRequest {
-            protocol: source::PROTOCOL_VERSION,
-            source: SourceRef {
-                id: "gmail".to_owned(),
-                kind: "gmail".to_owned(),
-                scheme: "gmail".to_owned(),
+    let message = gmail_message("00000000000000c1", "2026-10-25T17:10:00Z", "Held", "held")?;
+    for (case, reply) in [
+        ("an HTTP 404", McpReply::http(404, "")),
+        (
+            "a refusal of the call",
+            McpReply::ToolError {
+                text: "Insufficient Permission".to_owned(),
+                google_error: Some(json!({
+                    "code": 403,
+                    "message": "Insufficient Permission",
+                    "status": "PERMISSION_DENIED"
+                })),
             },
-            config: json!({}),
-            window_end: timestamp("2026-10-25T18:00:00Z")?,
-            backfill_hours: 24,
-            cursors: BTreeMap::from([("me".to_owned(), "850@2026-10-24T00:00:00Z".to_owned())]),
-            discovered: Vec::new(),
-            state_dir: root.join("state"),
-            exclude: Vec::new(),
-        });
-        let source = source::open(&spec, "gmail")?;
-        let outcome = run_conformance(source.as_ref(), &request);
-
-        std::env::remove_var("CTX_GMAIL_EXCLUDE_LIST_IDS");
-        clear_google_environment();
-        remove_scratch(&root)?;
-
-        assert!(!outcome.has_errors(), "{:#?}", outcome.error);
-        let pointers: Vec<String> = outcome
-            .records
-            .iter()
-            .map(|record| record.pointer.clone())
-            .collect();
-        let stored = if excluded {
-            vec!["gmail:aaaaaaaaaaaaaaaa".to_owned()]
-        } else {
-            vec![
-                "gmail:dddddddddddddddd".to_owned(),
-                "gmail:aaaaaaaaaaaaaaaa".to_owned(),
-            ]
-        };
-        assert_eq!(pointers, stored, "excluded: {excluded}");
-        assert_eq!(
-            outcome
-                .streams
-                .get("me")
-                .and_then(|stream| stream.cursor.clone()),
-            Some("1000@2026-10-25T18:00:00Z".to_owned())
-        );
-    }
-    Ok(())
-}
-
-/// Runs the `ctx` binary against a tree whose one source is the built-in Gmail source, with
-/// `arguments` after the tree, the fake Google at `base` and `environment` set.
-fn run_ctx(
-    root: &std::path::Path,
-    base: &str,
-    arguments: &[&str],
-    environment: &[(&str, &str)],
-) -> Result<std::process::Output> {
-    let tree = root.join("tree");
-    if !tree.exists() {
-        std::fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
-        std::fs::write(
-            tree.join("ctx.toml"),
-            "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"gmail\"\nkind = \"gmail\"\n",
-        )?;
-    }
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ctx"));
-    command
-        .args([
-            "--json",
-            "--memory",
-            tree.to_str().context("tree path is not valid UTF-8")?,
-        ])
-        .args(arguments)
-        .env("CTX_STATE_DIR", root.join("state"))
-        .env("CTX_DATA_DIR", root.join("data"))
-        .env("CTX_GOOGLE_API_BASE", base)
-        .env("CTX_CREDENTIAL_GOOGLE", "ya29.gmail-test");
-    for variable in ctx_memory::source::EXCLUSION_VARIABLES {
-        command.env_remove(variable);
-    }
-    for (name, value) in environment {
-        command.env(name, value);
-    }
-    command.output().context("running ctx")
-}
-
-/// `ctx --content-net resolve` of a thread, as the server runs it for a caller, answers none of
-/// the mail `CTX_GMAIL_EXCLUDE_LIST_IDS` names in the environment of the process that resolves,
-/// and the rest of the thread as before, and logs the drop to standard error by its pointer
-/// alone. Controls: without the variable it answers the whole thread and logs nothing; with the
-/// variable and without `--content-net` it refuses, naming the argument.
-#[test]
-fn a_resolve_answers_no_mail_from_a_list_the_environment_excludes() -> Result<()> {
-    for (excluded, content_net) in [(true, true), (false, false), (true, false)] {
-        let root = scratch(&format!("gmail-resolve-list-{excluded}-{content_net}"))?;
-        let server = FakeGoogle::start(vec![(
-            "/gmail/v1/users/me/threads/cccccccccccccccc",
-            json!({"messages": [
-                notification("dddddddddddddddd", "1792944000000"),
-                gmail_message("aaaaaaaaaaaaaaaa", "1792947600000"),
-            ]}),
-        )])?;
-        let mut arguments = vec!["resolve", "gmail:thread/cccccccccccccccc"];
-        if content_net {
-            arguments.insert(0, "--content-net");
-        }
-        let environment: &[(&str, &str)] = if excluded {
-            &[(
-                "CTX_GMAIL_EXCLUDE_LIST_IDS",
-                "Private.Example-Org.github.com",
-            )]
-        } else {
-            &[]
-        };
-        let output = run_ctx(&root, server.base(), &arguments, environment)?;
-        remove_scratch(&root)?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        if excluded && !content_net {
-            let said = format!("{stderr}{}", String::from_utf8_lossy(&output.stdout));
-            assert!(!output.status.success(), "{said}");
-            assert!(said.contains("--content-net"), "{said}");
-            continue;
-        }
-        assert!(output.status.success(), "{stderr}");
-        let response: Value = serde_json::from_slice(&output.stdout)?;
-        let text = response
-            .pointer("/data/results/0/text")
-            .and_then(Value::as_str)
-            .context("Gmail thread resolution returned text")?;
-        assert!(text.contains("Message-Id: aaaaaaaaaaaaaaaa"), "{text}");
-        assert_eq!(
-            text.contains("Message-Id: dddddddddddddddd"),
-            !excluded,
-            "excluded: {excluded}: {text}"
-        );
-        let logged = stderr
-            .lines()
-            .filter(|line| line.contains("\"withheld\""))
-            .collect::<Vec<_>>();
-        if excluded {
-            assert_eq!(
-                logged,
-                [
-                    r#"{"event":"withheld","reason":"private-list-id","pointer":"gmail:dddddddddddddddd"}"#
-                ]
-            );
-            assert!(!stderr.contains("example-org/private"), "{stderr}");
-        } else {
-            assert!(logged.is_empty(), "{stderr}");
-        }
-    }
-    Ok(())
-}
-
-/// `ctx fetch` given an exclusion variable that names anything, and no `--content-net`, stops
-/// before it reads anything, naming the variable and the argument, so a deployment that sets
-/// one never runs a ctx that would store what it excludes. Control: a value that names nothing,
-/// `,`, as a secret with no address yet holds, is no setting, and the fetch does not stop for it.
-#[test]
-fn a_fetch_given_an_exclusion_without_content_net_stops_before_it_reads() -> Result<()> {
-    for variable in ctx_memory::source::EXCLUSION_VARIABLES {
-        for (value, refused) in [("SYNTH", true), (",", false)] {
-            let root = scratch(&format!("fetch-gate-{variable}-{refused}"))?;
-            let server = FakeGoogle::start(Vec::new())?;
-            let output = run_ctx(&root, server.base(), &["fetch"], &[(variable, value)])?;
-            let requests = server.requests()?;
-            remove_scratch(&root)?;
-            let said = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stderr),
-                String::from_utf8_lossy(&output.stdout)
-            );
-            if refused {
-                assert!(!output.status.success(), "{variable}: {said}");
-                assert!(
-                    said.contains("--content-net") && said.contains(variable),
-                    "{said}"
-                );
-                assert!(requests.is_empty(), "{variable}: {requests:?}");
-            } else {
-                assert!(!said.contains("--content-net"), "{variable}: {said}");
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn a_gmail_history_id_that_expires_mid_catch_up_lists_again_from_the_start() -> Result<()> {
-    if !crate::support::test_environment::isolate()? {
-        return Ok(());
-    }
-    // 2026-10-06T12:00:00Z, in the first of three slices from 2026-10-05T18:00:00Z.
-    let early = ("00000000000000c1", "1791288000000");
-    // 2026-10-08T12:00:00Z: imported during the catch-up with its old date.
-    let imported = ("00000000000000c2", "1791460800000");
-    let spec = source_spec("gmail", "")?;
-
-    let root = scratch("gmail-expired-catch-up")?;
-    let server = FakeGoogle::start(vec![
-        (
-            "/gmail/v1/users/me/profile",
-            json!({"emailAddress": "ada@example.com", "historyId": "4242"}),
-        ),
-        (
-            "/gmail/v1/users/me/messages/00000000000000c1",
-            gmail_message(early.0, early.1),
-        ),
-        (
-            "/gmail/v1/users/me/messages?",
-            json!({"messages": [{"id": early.0}]}),
-        ),
-    ])?;
-    server.use_in_environment("ya29.gmail-test");
-    let first = fetch_from(
-        &root,
-        "gmail",
-        json!({}),
-        &[],
-        "2026-10-25T18:00:00Z",
-        20 * 24,
-    )?;
-    let outcome = run_conformance(source::open(&spec, "gmail")?.as_ref(), &first);
-    clear_google_environment();
-    remove_scratch(&root)?;
-    assert!(!outcome.has_errors(), "{:#?}", outcome.streams);
-    let cursor = outcome
-        .streams
-        .get("me")
-        .and_then(|stream| stream.cursor.clone())
-        .context("the first slice proposed a cursor")?;
-
-    // Gmail then drops history ID 4242, so no history will name the imported mail.
-    let root = scratch("gmail-expired-catch-up")?;
-    let server = FakeGoogle::start_answering(vec![
-        (
-            "/gmail/v1/users/me/history?startHistoryId=4242",
-            404,
-            support::fake_google::not_found("Requested entity was not found."),
-        ),
-        (
-            "/gmail/v1/users/me/profile",
-            200,
-            json!({"emailAddress": "ada@example.com", "historyId": "4400"}).to_string(),
-        ),
-        (
-            "/gmail/v1/users/me/messages/00000000000000c1",
-            200,
-            gmail_message(early.0, early.1).to_string(),
-        ),
-        (
-            "/gmail/v1/users/me/messages/00000000000000c2",
-            200,
-            gmail_message(imported.0, imported.1).to_string(),
-        ),
-        (
-            "/gmail/v1/users/me/messages?",
-            200,
-            json!({"messages": [{"id": early.0}, {"id": imported.0}]}).to_string(),
-        ),
-    ])?;
-    server.use_in_environment("ya29.gmail-test");
-    let second = fetch_from(
-        &root,
-        "gmail",
-        json!({}),
-        &[("me", &cursor)],
-        "2026-10-25T19:00:00Z",
-        20 * 24,
-    )?;
-    let outcome = run_conformance(source::open(&spec, "gmail")?.as_ref(), &second);
-    clear_google_environment();
-    remove_scratch(&root)?;
-
-    assert!(!outcome.has_errors(), "{:#?}", outcome.streams);
-    let pointers: Vec<&str> = outcome
-        .records
-        .iter()
-        .map(|record| record.pointer.as_str())
-        .collect();
-    assert!(
-        pointers.contains(&"gmail:00000000000000c2"),
-        "the imported mail was never read: {pointers:?}"
-    );
-    assert_eq!(
-        outcome
-            .streams
-            .get("me")
-            .and_then(|stream| stream.cursor.clone()),
-        Some("2026-10-05T18:00:00Z/2026-10-12T18:00:00Z#4400".to_owned())
-    );
-    Ok(())
-}
-
-#[test]
-fn a_gmail_404_that_is_not_gmails_not_found_ends_the_stream_and_holds_its_cursor() -> Result<()> {
-    if !crate::support::test_environment::isolate()? {
-        return Ok(());
-    }
-    // Only Gmail's `notFound` says a message is gone. An empty 404 or one with no reason came
-    // from something else, and skipping the message would move the cursor past mail still there.
-    for (case, body) in [
-        ("an empty body", String::new()),
-        (
-            "no reason",
-            json!({"error": {"code": 404, "message": "Not Found"}}).to_string(),
         ),
     ] {
         let root = scratch("gmail-foreign-404")?;
-        let server = FakeGoogle::start_answering(vec![
-            (
-                "/gmail/v1/users/me/history",
-                200,
-                json!({
-                    "history": [{"id": "900", "messagesAdded": [
-                        {"message": {"id": "bbbbbbbbbbbbbbbb"}}
-                    ]}],
-                    "historyId": "1000"
-                })
-                .to_string(),
+        let server = FakeGoogle::start_mcp(vec![
+            McpRoute::new(
+                "gmail",
+                "search_threads",
+                McpReply::Structured(search_page(&[&message])),
             ),
-            ("/gmail/v1/users/me/messages/bbbbbbbbbbbbbbbb", 404, body),
+            McpRoute::new("gmail", "get_message", reply),
         ])?;
-        server.use_in_environment("ya29.gmail-test");
-
-        let spec = source_spec("gmail", "")?;
-        let Request::Fetch(mut fetch) = fetch_request(&root, "gmail", "gmail", json!({}))? else {
-            anyhow::bail!("fetch_request builds a fetch");
-        };
-        fetch
-            .cursors
-            .insert("me".to_owned(), "850@2026-10-24T00:00:00Z".to_owned());
-        let request = Request::Fetch(fetch);
-        let source = source::open(&spec, "gmail")?;
-        let outcome = run_conformance(source.as_ref(), &request);
-
-        clear_google_environment();
+        let outcome = run(
+            &server,
+            &fetch(&root, Some("2026-10-25T17:00:00Z;"), "2026-10-25T18:00:00Z")?,
+        )?;
         remove_scratch(&root)?;
 
         let stream = outcome
@@ -512,52 +299,33 @@ fn a_gmail_404_that_is_not_gmails_not_found_ends_the_stream_and_holds_its_cursor
             stream
                 .error
                 .as_deref()
-                .is_some_and(|error| error.contains("bbbbbbbbbbbbbbbb")),
+                .is_some_and(|error| error.contains("00000000000000c1")),
             "{case}: {stream:?}"
         );
     }
     Ok(())
 }
 
+/// A message dated later than any clock has reached is stored at the window end, and the cursor
+/// moves past it.
 #[test]
 fn a_gmail_message_dated_in_the_future_is_stored_and_the_cursor_moves() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
     let root = scratch("gmail-future-dated")?;
-    let server = FakeGoogle::start(vec![
-        (
-            "/gmail/v1/users/me/history",
-            json!({
-                "history": [
-                    {"id": "900", "messagesAdded": [{"message": {"id": "eeeeeeeeeeeeeeee"}}]},
-                    {"id": "950", "messagesAdded": [{"message": {"id": "aaaaaaaaaaaaaaaa"}}]}
-                ],
-                "historyId": "1000"
-            }),
-        ),
-        (
-            "/gmail/v1/users/me/messages/eeeeeeeeeeeeeeee",
-            gmail_message("eeeeeeeeeeeeeeee", "4102444800000"),
-        ),
-        (
-            "/gmail/v1/users/me/messages/aaaaaaaaaaaaaaaa",
-            gmail_message("aaaaaaaaaaaaaaaa", "1792944000000"),
-        ),
-    ])?;
-    server.use_in_environment("ya29.gmail-test");
-
-    let spec = source_spec("gmail", "")?;
-    let request = fetch_from(
-        &root,
-        "gmail",
-        json!({}),
-        &[("me", "850@2026-10-24T00:00:00Z")],
-        "2026-10-25T18:00:00Z",
-        24,
+    let skewed = gmail_message(
+        "eeeeeeeeeeeeeeee",
+        "2100-01-01T00:00:00Z",
+        "Skewed",
+        "skewed",
     )?;
-    let outcome = run_conformance(source::open(&spec, "gmail")?.as_ref(), &request);
-    clear_google_environment();
+    let first = gmail_message("aaaaaaaaaaaaaaaa", "2026-10-25T16:00:00Z", "First", "first")?;
+    let server = FakeGoogle::start_mcp(mailbox(&[&skewed, &first]))?;
+    let outcome = run(
+        &server,
+        &fetch(&root, Some("2026-10-25T00:00:00Z;"), "2026-10-25T18:00:00Z")?,
+    )?;
     remove_scratch(&root)?;
 
     assert!(!outcome.has_errors(), "{:#?}", outcome.streams);
@@ -581,63 +349,134 @@ fn a_gmail_message_dated_in_the_future_is_stored_and_the_cursor_moves() -> Resul
         ]
     );
     assert_eq!(
-        outcome
-            .streams
-            .get("me")
-            .and_then(|stream| stream.cursor.clone()),
-        Some("1000@2026-10-25T18:00:00Z".to_owned())
+        cursor(&outcome).as_deref(),
+        Some("2026-10-25T18:00:00Z;eeeeeeeeeeeeeeee")
     );
     Ok(())
 }
 
+/// With `CTX_GMAIL_EXCLUDE_LIST_IDS` naming List-IDs, the built-in source's search leaves each
+/// list's mail out with a `-list:` term, since no MCP tool gives a message's `List-Id`. Control:
+/// without the variable the search has no such term.
 #[test]
-fn gmail_thread_resolution_works_without_a_slack_token_and_orders_messages() -> Result<()> {
-    let root = scratch("gmail-resolve")?;
-    let server = FakeGoogle::start(vec![(
-        "/gmail/v1/users/me/threads/cccccccccccccccc",
-        json!({"messages": [
-            {
-                "id": "bbbbbbbbbbbbbbbb",
-                "threadId": "cccccccccccccccc",
-                "internalDate": "1792947600000",
-                "payload": {
-                    "headers": [{"name": "Subject", "value": "Second message"}],
-                    "mimeType": "text/plain",
-                    "body": {"data": "c2Vjb25kIEdtYWlsIG1lc3NhZ2U"}
-                }
-            },
-            {
-                "id": "aaaaaaaaaaaaaaaa",
-                "threadId": "cccccccccccccccc",
-                "internalDate": "1792944000000",
-                "payload": {
-                    "headers": [{"name": "Subject", "value": "First message"}],
-                    "mimeType": "text/plain",
-                    "body": {"data": "Zmlyc3QgR21haWwgbWVzc2FnZQ"}
-                }
-            }
-        ]}),
-    )])?;
+fn mail_from_a_list_the_environment_excludes_is_left_out_of_the_search() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    ctx_memory::source::enable_content_net();
+    for excluded in [true, false] {
+        let root = scratch(&format!("gmail-list-{excluded}"))?;
+        let server = FakeGoogle::start_mcp(mailbox(&[]))?;
+        if excluded {
+            std::env::set_var(
+                "CTX_GMAIL_EXCLUDE_LIST_IDS",
+                "other.example-org.github.com,Private.Example-Org.github.com",
+            );
+        }
+        let outcome = run(
+            &server,
+            &fetch(&root, Some("2026-10-25T17:00:00Z;"), "2026-10-25T18:00:00Z")?,
+        )?;
+        std::env::remove_var("CTX_GMAIL_EXCLUDE_LIST_IDS");
+        let calls = server.mcp_calls()?;
+        remove_scratch(&root)?;
+
+        assert!(!outcome.has_errors(), "{:#?}", outcome.error);
+        let after = timestamp("2026-10-25T16:00:00Z")?.timestamp();
+        let query = if excluded {
+            format!("-category:promotions -category:social after:{after} -list:other.example-org.github.com -list:private.example-org.github.com")
+        } else {
+            format!("-category:promotions -category:social after:{after}")
+        };
+        let queries = calls
+            .iter()
+            .map(|call| call.arguments.get("query").cloned())
+            .collect::<Vec<_>>();
+        assert_eq!(queries, [Some(json!(query))], "excluded: {excluded}");
+    }
+    Ok(())
+}
+
+/// Runs the `ctx` binary against a tree whose one source is the built-in Gmail source, with
+/// `arguments` after the tree, the fake Google at `base` and `environment` set.
+fn run_ctx(
+    root: &Path,
+    base: &str,
+    arguments: &[&str],
+    environment: &[(&str, &str)],
+) -> Result<std::process::Output> {
     let tree = root.join("tree");
-    std::fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
-    std::fs::write(
-        tree.join("ctx.toml"),
-        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"gmail\"\nkind = \"gmail\"\n",
-    )?;
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ctx"))
+    if !tree.exists() {
+        std::fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
+        std::fs::write(
+            tree.join("ctx.toml"),
+            "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"gmail\"\nkind = \"gmail\"\n",
+        )?;
+    }
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ctx"));
+    command
         .args([
             "--json",
             "--memory",
             tree.to_str().context("tree path is not valid UTF-8")?,
-            "resolve",
-            "gmail:thread/cccccccccccccccc",
         ])
+        .args(arguments)
         .env("CTX_STATE_DIR", root.join("state"))
-        .env("CTX_GOOGLE_API_BASE", server.base())
+        .env("CTX_DATA_DIR", root.join("data"))
+        .env("CTX_GOOGLE_API_BASE", base)
         .env("CTX_CREDENTIAL_GOOGLE", "ya29.gmail-test")
-        .env_remove("SLACK_TOKEN")
-        .output()
-        .context("running Gmail thread resolution")?;
+        .env_remove("SLACK_TOKEN");
+    for variable in ctx_memory::source::EXCLUSION_VARIABLES {
+        command.env_remove(variable);
+    }
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    command.output().context("running ctx")
+}
+
+/// The MCP route of a thread whose `get_thread` answers `messages`.
+fn thread_route(messages: &[Value]) -> McpRoute {
+    McpRoute::new(
+        "gmail",
+        "get_thread",
+        McpReply::Structured(json!({
+            "id": "cccccccccccccccc",
+            "messageCount": messages.len(),
+            "messages": messages
+        })),
+    )
+    .when(|arguments| {
+        arguments == &json!({"threadId": "cccccccccccccccc", "messageFormat": "PLAIN_TEXT"})
+    })
+}
+
+/// `ctx resolve` of a thread reads it with one `get_thread` of `PLAIN_TEXT`, without a Slack
+/// token, and answers its messages in time order.
+#[test]
+fn gmail_thread_resolution_works_without_a_slack_token_and_orders_messages() -> Result<()> {
+    let root = scratch("gmail-resolve")?;
+    let server = FakeGoogle::start_mcp(vec![thread_route(&[
+        gmail_message(
+            "bbbbbbbbbbbbbbbb",
+            "2026-10-25T17:00:00Z",
+            "Second message",
+            "second Gmail message",
+        )?,
+        gmail_message(
+            "aaaaaaaaaaaaaaaa",
+            "2026-10-25T16:00:00Z",
+            "First message",
+            "first Gmail message",
+        )?,
+    ])])?;
+    let output = run_ctx(
+        &root,
+        server.base(),
+        &["resolve", "gmail:thread/cccccccccccccccc"],
+        &[],
+    )?;
+    let calls = server.mcp_calls()?;
     remove_scratch(&root)?;
 
     assert!(
@@ -645,13 +484,16 @@ fn gmail_thread_resolution_works_without_a_slack_token_and_orders_messages() -> 
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call.tool.as_str())
+            .collect::<Vec<_>>(),
+        ["get_thread"]
+    );
     let response: Value = serde_json::from_slice(&output.stdout)?;
     let text = response
-        .get("data")
-        .and_then(|data| data.get("results"))
-        .and_then(Value::as_array)
-        .and_then(|results| results.first())
-        .and_then(|result| result.get("text"))
+        .pointer("/data/results/0/text")
         .and_then(Value::as_str)
         .context("Gmail thread resolution returned text")?;
     let first = text
@@ -661,68 +503,196 @@ fn gmail_thread_resolution_works_without_a_slack_token_and_orders_messages() -> 
         .find("second Gmail message")
         .context("second message present")?;
     assert!(first < second);
+    assert!(text.contains("Message-Id: aaaaaaaaaaaaaaaa"), "{text}");
     Ok(())
 }
 
-/// `gmail_message` as GitHub's notification mail: why GitHub sent it, and who acted.
-fn github_mail(id: &str, reason: &str, sender: &str) -> Value {
-    let mut message = gmail_message(id, "1792944000000");
-    if let Some(headers) = message
-        .pointer_mut("/payload/headers")
-        .and_then(Value::as_array_mut)
-    {
-        headers.push(json!({"name": "X-GitHub-Reason", "value": reason}));
-        headers.push(json!({"name": "X-GitHub-Sender", "value": sender}));
+/// `ctx resolve` given `CTX_GMAIL_EXCLUDE_LIST_IDS` refuses without `--content-net`, naming
+/// the argument. With it, the resolve answers the whole thread: a resolve cannot tell a
+/// message's list, which only a fetch's search leaves out, and nothing is logged as withheld.
+#[test]
+fn a_resolve_given_an_excluded_list_needs_content_net_and_cannot_apply_it() -> Result<()> {
+    for content_net in [false, true] {
+        let root = scratch(&format!("gmail-resolve-list-{content_net}"))?;
+        let server = FakeGoogle::start_mcp(vec![thread_route(&[
+            gmail_message(
+                "dddddddddddddddd",
+                "2026-10-25T16:00:00Z",
+                "[example-org/private] CI failed",
+                "listed",
+            )?,
+            gmail_message(
+                "aaaaaaaaaaaaaaaa",
+                "2026-10-25T17:00:00Z",
+                "Lunch",
+                "unlisted",
+            )?,
+        ])])?;
+        let mut arguments = vec!["resolve", "gmail:thread/cccccccccccccccc"];
+        if content_net {
+            arguments.insert(0, "--content-net");
+        }
+        let output = run_ctx(
+            &root,
+            server.base(),
+            &arguments,
+            &[(
+                "CTX_GMAIL_EXCLUDE_LIST_IDS",
+                "private.example-org.github.com",
+            )],
+        )?;
+        remove_scratch(&root)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if !content_net {
+            let said = format!("{stderr}{}", String::from_utf8_lossy(&output.stdout));
+            assert!(!output.status.success(), "{said}");
+            assert!(said.contains("--content-net"), "{said}");
+            continue;
+        }
+        assert!(output.status.success(), "{stderr}");
+        let response: Value = serde_json::from_slice(&output.stdout)?;
+        let text = response
+            .pointer("/data/results/0/text")
+            .and_then(Value::as_str)
+            .context("Gmail thread resolution returned text")?;
+        assert!(text.contains("Message-Id: aaaaaaaaaaaaaaaa"), "{text}");
+        assert!(text.contains("Message-Id: dddddddddddddddd"), "{text}");
+        assert!(!stderr.contains("\"withheld\""), "{stderr}");
     }
-    message
+    Ok(())
 }
 
-/// With `github_notification_rule = "eligible-only"`, `ctx fetch` stores GitHub's notification
-/// mail only when it names or needs the GitHub source's person, or a person wrote on a thread
-/// the person is in, whether the thread lists one reason or several; a bot's mail on that thread
-/// is not stored. Control: without the key the same fetch stores every mail.
+/// `ctx fetch` given an exclusion variable that names anything, and no `--content-net`, stops
+/// before it reads anything, naming the variable and the argument, so a deployment that sets
+/// one never runs a ctx that would store what it excludes. Control: a value that names nothing,
+/// `,`, as a secret with no address yet holds, is no setting, and the fetch does not stop for it.
 #[test]
-fn a_github_notification_mail_is_stored_only_when_it_needs_the_person() -> Result<()> {
+fn a_fetch_given_an_exclusion_without_content_net_stops_before_it_reads() -> Result<()> {
+    for variable in ctx_memory::source::EXCLUSION_VARIABLES {
+        for (value, refused) in [("SYNTH", true), (",", false)] {
+            let root = scratch(&format!("fetch-gate-{variable}-{refused}"))?;
+            let server = FakeGoogle::start_mcp(mailbox(&[]))?;
+            let output = run_ctx(&root, server.base(), &["fetch"], &[(variable, value)])?;
+            let requests = server.requests()?;
+            remove_scratch(&root)?;
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stderr),
+                String::from_utf8_lossy(&output.stdout)
+            );
+            if refused {
+                assert!(!output.status.success(), "{variable}: {said}");
+                assert!(
+                    said.contains("--content-net") && said.contains(variable),
+                    "{said}"
+                );
+                assert!(requests.is_empty(), "{variable}: {requests:?}");
+            } else {
+                assert!(!said.contains("--content-net"), "{variable}: {said}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The pointers of the records every window under `windows` holds, sorted.
+fn window_pointers(windows: &Path) -> Result<Vec<String>> {
+    let mut pointers = Vec::new();
+    for entry in std::fs::read_dir(windows)
+        .with_context(|| format!("reading {}", windows.display()))?
+        .filter_map(Result::ok)
+    {
+        let Ok(text) = std::fs::read_to_string(entry.path().join("records.jsonl")) else {
+            continue;
+        };
+        for line in text.lines() {
+            let value: Value = serde_json::from_str(line)?;
+            pointers.extend(
+                value
+                    .pointer("/record/pointer")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+    }
+    pointers.sort();
+    Ok(pointers)
+}
+
+/// `ctx fetch` reads Gmail through its MCP server alone: no request reaches a path of Gmail's
+/// REST API, the usage file in the data directory counts each call (10 for the one search page,
+/// 1 for each `get_message`) for the source's credential, and the stream's cursor is the seen
+/// form.
+#[test]
+fn ctx_fetch_reads_gmail_through_mcp_alone_and_counts_its_calls() -> Result<()> {
+    let root = scratch("gmail-fetch-mcp")?;
+    let first = gmail_message("aaaaaaaaaaaaaaaa", "2026-10-25T16:00:00Z", "First", "first")?;
+    let second = gmail_message(
+        "bbbbbbbbbbbbbbbb",
+        "2026-10-25T17:30:00Z",
+        "Second",
+        "second",
+    )?;
+    let server = FakeGoogle::start_mcp(mailbox(&[&first, &second]))?;
+    let output = run_ctx(
+        &root,
+        server.base(),
+        &["fetch", "--window-end", "2026-10-25T18:00:00Z"],
+        &[],
+    )?;
+    let stored = window_pointers(&root.join("data/windows"));
+    let usage = std::fs::read(root.join("data/google-mcp-usage.json"));
+    let cursors = std::fs::read(root.join("data/cursors.json"));
+    let requests = server.requests()?;
+    remove_scratch(&root)?;
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stored?,
+        ["gmail:aaaaaaaaaaaaaaaa", "gmail:bbbbbbbbbbbbbbbb"]
+    );
+    assert_eq!(
+        requests, ["POST /gmailmcp/mcp/v1"; 3],
+        "every request is a call of the Gmail MCP server"
+    );
+    let usage: Value = serde_json::from_slice(&usage?)?;
+    let days = usage.as_object().context("the usage file is per date")?;
+    assert_eq!(days.len(), 1, "one Pacific date: {usage}");
+    let spent = days
+        .values()
+        .filter_map(Value::as_object)
+        .flat_map(|credentials| credentials.values())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        spent,
+        [&json!({"sources": ["gmail"], "products": {"gmail": {"requests": 12}}})],
+        "one credential: {usage}"
+    );
+    let cursors: Value = serde_json::from_slice(&cursors?)?;
+    assert_eq!(
+        cursors.pointer("/sources/gmail/me/cursor"),
+        Some(&json!("2026-10-25T18:00:00Z;bbbbbbbbbbbbbbbb")),
+        "{cursors}"
+    );
+    Ok(())
+}
+
+/// With `github_notification_rule = "eligible-only"`, GitHub's notification mail read through
+/// Gmail's MCP tools is kept: they give no `X-GitHub-Reason`, which the rule judges a mail by.
+/// Control: without the key the same fetch stores the same mail.
+#[test]
+fn github_notification_mail_read_through_mcp_is_kept_under_eligible_only() -> Result<()> {
     for ruled in [true, false] {
         let root = scratch(&format!("gmail-eligible-{ruled}"))?;
-        // The fake answers the first route a request line holds, so each message comes before
-        // the listing whose path it extends.
-        let server = FakeGoogle::start(vec![
-            (
-                "/gmail/v1/users/me/profile",
-                json!({"emailAddress": "ada@example.com", "historyId": "4242"}),
-            ),
-            (
-                "/gmail/v1/users/me/messages/aaaaaaaaaaaaaaaa",
-                github_mail("aaaaaaaaaaaaaaaa", "author", "ada"),
-            ),
-            (
-                "/gmail/v1/users/me/messages/bbbbbbbbbbbbbbbb",
-                github_mail("bbbbbbbbbbbbbbbb", "author", "example-implementer[bot]"),
-            ),
-            (
-                "/gmail/v1/users/me/messages/dddddddddddddddd",
-                github_mail("dddddddddddddddd", "comment; author", "ada"),
-            ),
-            (
-                "/gmail/v1/users/me/messages/eeeeeeeeeeeeeeee",
-                github_mail("eeeeeeeeeeeeeeee", "mention", "ada"),
-            ),
-            (
-                "/gmail/v1/users/me/messages/ffffffffffffffff",
-                github_mail("ffffffffffffffff", "subscribed", "ada"),
-            ),
-            (
-                "/gmail/v1/users/me/messages",
-                json!({"messages": [
-                    {"id": "aaaaaaaaaaaaaaaa"},
-                    {"id": "bbbbbbbbbbbbbbbb"},
-                    {"id": "dddddddddddddddd"},
-                    {"id": "eeeeeeeeeeeeeeee"},
-                    {"id": "ffffffffffffffff"}
-                ]}),
-            ),
-        ])?;
+        let mention = github_mail("aaaaaaaaaaaaaaaa", "Re: [example-org/repo] Fix (#1)")?;
+        let followed = github_mail("bbbbbbbbbbbbbbbb", "Re: [example-org/repo] Docs (#2)")?;
+        let server = FakeGoogle::start_mcp(mailbox(&[&mention, &followed]))?;
         let tree = root.join("tree");
         std::fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
         let rule = if ruled {
@@ -756,46 +726,11 @@ fn a_github_notification_mail_is_stored_only_when_it_needs_the_person() -> Resul
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        let expected = if ruled {
-            vec![
-                "gmail:aaaaaaaaaaaaaaaa".to_owned(),
-                "gmail:dddddddddddddddd".to_owned(),
-                "gmail:eeeeeeeeeeeeeeee".to_owned(),
-            ]
-        } else {
-            vec![
-                "gmail:aaaaaaaaaaaaaaaa".to_owned(),
-                "gmail:bbbbbbbbbbbbbbbb".to_owned(),
-                "gmail:dddddddddddddddd".to_owned(),
-                "gmail:eeeeeeeeeeeeeeee".to_owned(),
-                "gmail:ffffffffffffffff".to_owned(),
-            ]
-        };
-        assert_eq!(stored?, expected, "ruled: {ruled}");
+        assert_eq!(
+            stored?,
+            ["gmail:aaaaaaaaaaaaaaaa", "gmail:bbbbbbbbbbbbbbbb"],
+            "ruled: {ruled}"
+        );
     }
     Ok(())
-}
-
-/// The pointers of the records every window under `windows` holds, sorted.
-fn window_pointers(windows: &std::path::Path) -> Result<Vec<String>> {
-    let mut pointers = Vec::new();
-    for entry in std::fs::read_dir(windows)
-        .with_context(|| format!("reading {}", windows.display()))?
-        .filter_map(Result::ok)
-    {
-        let Ok(text) = std::fs::read_to_string(entry.path().join("records.jsonl")) else {
-            continue;
-        };
-        for line in text.lines() {
-            let value: Value = serde_json::from_str(line)?;
-            pointers.extend(
-                value
-                    .pointer("/record/pointer")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            );
-        }
-    }
-    pointers.sort();
-    Ok(pointers)
 }

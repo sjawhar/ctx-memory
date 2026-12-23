@@ -1,283 +1,189 @@
-//! The Gmail source's history walks, listings and resolves.
+//! The Gmail source's listings through Gmail's MCP tools, its cursor, its records and its
+//! resolves.
 
 use super::fixtures::*;
 
-#[test]
-fn gmail_uses_history_id_cursor() -> Result<()> {
-    let api = FakeGmailApi {
-        history: Some(History {
-            entries: vec![HistoryEntry {
-                id: "900".to_owned(),
-                added: vec!["aaaaaaaaaaaaaaaa".to_owned()],
-            }],
-            latest: Some("1000".to_owned()),
-        }),
-        messages: BTreeMap::from([(
-            "aaaaaaaaaaaaaaaa".to_owned(),
-            message("aaaaaaaaaaaaaaaa", "1792944000000", "Zmlyc3Q="),
-        )]),
-        ..FakeGmailApi::default()
-    };
-    let request = fetch_request(Some("850@2026-10-24T00:00:00Z"))?;
-    let messages = run_fetch(&api, &request)?;
-
-    assert_eq!(pointers(&messages), vec!["gmail:aaaaaaaaaaaaaaaa"]);
-    // The cursor carries the time through which the mailbox is stored beside the history
-    // ID, so a run whose history Gmail no longer holds knows where to list from.
-    assert_eq!(
-        stream_end(&messages),
-        Some((
-            StreamStatus::Ok,
-            Some("1000@2026-10-25T18:00:00Z".to_owned())
-        ))
-    );
-    // The walk read every change Gmail named: the stream read to the window end.
-    assert_eq!(stopped(&messages), Some(false));
-    // Control: a stream that read to the window end is 0 s behind, however long ago it last
-    // did.
-    let six_hours_before =
-        DateTime::parse_from_rfc3339("2026-10-25T12:00:00Z")?.with_timezone(&Utc);
-    assert_eq!(
-        crate::lag::testing::lag_after(&request, &messages, six_hours_before)?
-            .map(|lag| lag.seconds),
-        Some(0)
-    );
-    assert_eq!(
-        api.calls.into_inner(),
-        vec!["history 850", "messages get aaaaaaaaaaaaaaaa"]
-    );
-    Ok(())
+/// The search of a listing from `from` with the default query.
+fn search(from: &str) -> Result<String> {
+    Ok(format!(
+        "search -category:promotions -category:social after:{}",
+        seconds(from)?
+    ))
 }
 
+/// Every cursor an earlier build wrote moves to the seen form on the first fetch, listing from an
+/// hour before the time it names and losing no mail between: `<historyId>@<t>` (0.3.9's and
+/// v0.4.22's cursor once a history walk or a listing reached the window end), the sliced
+/// `<t>#<historyId>` and `<began>/<t>#<historyId>` (a catch-up, or a rewind of one), and a bare
+/// time (a rewind's, and an earlier build's). The overlap's mail and the mail after `t` are read
+/// and stored; mail older than the overlap, which the search can still list in a thread, is not
+/// read. The new cursor names the window end and the mail of the hour before it.
 #[test]
-fn gmail_without_a_cursor_lists_the_window_and_keeps_the_history_id() -> Result<()> {
-    let api = FakeGmailApi {
-        candidates: vec![json!({"id": "aaaaaaaaaaaaaaaa"})],
-        messages: BTreeMap::from([(
-            "aaaaaaaaaaaaaaaa".to_owned(),
-            message("aaaaaaaaaaaaaaaa", "1792944000000", "Zmlyc3Q="),
-        )]),
-        latest_history_id: "4242".to_owned(),
-        ..FakeGmailApi::default()
-    };
-    let request = fetch_request(None)?;
-    let messages = run_fetch(&api, &request)?;
+fn every_older_cursor_lists_from_an_hour_before_its_time() -> Result<()> {
+    let older = message("00000000000000a1", "2026-10-25T10:30:00Z", "older")?;
+    let overlap = message("00000000000000a2", "2026-10-25T11:30:00Z", "overlap")?;
+    let between = message("00000000000000a3", "2026-10-25T15:00:00Z", "between")?;
+    let late = message("00000000000000a4", "2026-10-25T17:30:00Z", "late")?;
+    for cursor in [
+        "13451822@2026-10-25T12:00:00Z",
+        "2026-10-25T12:00:00Z#13451822",
+        "2026-10-20T00:00:00Z/2026-10-25T12:00:00Z#13451822",
+        "2026-10-25T12:00:00Z",
+    ] {
+        let api = FakeGmailApi::listing(&[
+            older.clone(),
+            overlap.clone(),
+            between.clone(),
+            late.clone(),
+        ])?;
+        let messages = run_fetch(&api, &fetch_request(Some(cursor))?)?;
 
-    assert_eq!(pointers(&messages), vec!["gmail:aaaaaaaaaaaaaaaa"]);
-    assert_eq!(
-        stream_end(&messages),
-        Some((
-            StreamStatus::Ok,
-            Some("4242@2026-10-25T18:00:00Z".to_owned())
-        ))
-    );
-    let calls = api.calls.into_inner();
-    assert_eq!(calls.first().map(String::as_str), Some("profile"));
-    assert!(
-        calls
-            .iter()
-            .any(|call| call.contains("-category:promotions -category:social")),
-        "{calls:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn gmail_skips_promotions_and_spam() -> Result<()> {
-    let promoted = labelled_message(
-        "bbbbbbbbbbbbbbbb",
-        "1792944000000",
-        "Zmlyc3Q=",
-        &["CATEGORY_PROMOTIONS"],
-    );
-    let api = FakeGmailApi {
-        history: Some(History {
-            entries: vec![HistoryEntry {
-                id: "900".to_owned(),
-                added: vec!["bbbbbbbbbbbbbbbb".to_owned()],
-            }],
-            latest: Some("1000".to_owned()),
-        }),
-        messages: BTreeMap::from([("bbbbbbbbbbbbbbbb".to_owned(), promoted)]),
-        ..FakeGmailApi::default()
-    };
-    let request = fetch_request(Some("850"))?;
-    let messages = run_fetch(&api, &request)?;
-
-    assert_eq!(pointers(&messages), [] as [String; 0]);
-    // A cursor an earlier build wrote carries no time; the first finished run adds one.
-    assert_eq!(
-        stream_end(&messages),
-        Some((
-            StreamStatus::Ok,
-            Some("1000@2026-10-25T18:00:00Z".to_owned())
-        ))
-    );
-    Ok(())
-}
-
-#[test]
-fn gmail_holds_the_cursor_for_a_message_newer_than_the_window() -> Result<()> {
-    let api = FakeGmailApi {
-        history: Some(History {
-            entries: vec![HistoryEntry {
-                id: "900".to_owned(),
-                added: vec!["cccccccccccccccc".to_owned()],
-            }],
-            latest: Some("1000".to_owned()),
-        }),
-        messages: BTreeMap::from([(
-            "cccccccccccccccc".to_owned(),
-            // 2026-10-25T18:30:00Z, after the window end.
-            message("cccccccccccccccc", "1792989000000", "Zmlyc3Q="),
-        )]),
-        ..FakeGmailApi::default()
-    };
-    let request = fetch_request(Some("850"))?;
-    let messages = run_fetch(&api, &request)?;
-
-    assert_eq!(pointers(&messages), [] as [String; 0]);
-    assert_eq!(
-        stream_end(&messages),
-        Some((StreamStatus::Ok, Some("850".to_owned())))
-    );
-    // A message after the window end belongs to the next window; the stream read to this
-    // window's end.
-    assert_eq!(stopped(&messages), Some(false));
-    Ok(())
-}
-
-#[test]
-fn gmail_falls_back_to_a_listing_when_the_history_id_is_too_old() -> Result<()> {
-    let api = FakeGmailApi {
-        candidates: vec![json!({"id": "aaaaaaaaaaaaaaaa"})],
-        messages: BTreeMap::from([(
-            "aaaaaaaaaaaaaaaa".to_owned(),
-            message("aaaaaaaaaaaaaaaa", "1792944000000", "Zmlyc3Q="),
-        )]),
-        latest_history_id: "4242".to_owned(),
-        history: None,
-        ..FakeGmailApi::default()
-    };
-    let request = fetch_request(Some("1@2026-10-20T00:00:00Z"))?;
-    let messages = run_fetch(&api, &request)?;
-
-    assert_eq!(pointers(&messages), vec!["gmail:aaaaaaaaaaaaaaaa"]);
-    assert_eq!(
-        stream_end(&messages),
-        Some((
-            StreamStatus::Ok,
-            Some("4242@2026-10-25T18:00:00Z".to_owned())
-        ))
-    );
-    assert_eq!(warnings(&messages).len(), 1);
-    // The listing starts at the time the cursor names, not at the backfill window, so the
-    // days between the two are not stepped over.
-    let calls = api.calls.into_inner();
-    assert!(
-        calls.iter().any(|call| call.contains("after:2026/10/19")),
-        "{calls:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn gmail_lists_the_window_again_when_mail_arrives_after_it() -> Result<()> {
-    let api = FakeGmailApi {
-        candidates: vec![
-            json!({"id": "aaaaaaaaaaaaaaaa"}),
-            json!({"id": "dddddddddddddddd"}),
-        ],
-        messages: BTreeMap::from([
-            (
-                "aaaaaaaaaaaaaaaa".to_owned(),
-                message("aaaaaaaaaaaaaaaa", "1792944000000", "Zmlyc3Q="),
-            ),
-            (
-                // 2026-10-25T18:30:00Z, after the window end.
-                "dddddddddddddddd".to_owned(),
-                message("dddddddddddddddd", "1792989000000", "bGF0ZXI="),
-            ),
-        ]),
-        latest_history_id: "4242".to_owned(),
-        ..FakeGmailApi::default()
-    };
-    let request = fetch_request(None)?;
-    let messages = run_fetch(&api, &request)?;
-
-    // The history ID was read before the listing, so it may already cover the mail that
-    // arrived after the window ended and this window must not carry. Naming it would skip
-    // that mail for good, so the stream names the window's end, carries the ID, and lists
-    // again next run.
-    assert_eq!(pointers(&messages), vec!["gmail:aaaaaaaaaaaaaaaa"]);
-    assert_eq!(
-        stream_end(&messages),
-        Some((
-            StreamStatus::Ok,
-            Some("2026-10-24T18:00:00Z/2026-10-25T18:00:00Z#4242".to_owned())
-        ))
-    );
-    Ok(())
-}
-
-/// 2100-01-01T00:00:00Z: an arrival date this far ahead can only come from a wrong clock.
-const FUTURE_MILLIS: &str = "4102444800000";
-
-/// Each record's pointer, time, and whether it is context.
-fn dated(messages: &[Message]) -> Vec<(String, DateTime<Utc>, bool)> {
-    messages
-        .iter()
-        .filter_map(|message| match message {
-            Message::Record(record) => Some((record.pointer.clone(), record.ts, record.context)),
-            _ => None,
-        })
-        .collect()
-}
-
-#[test]
-fn a_message_dated_in_the_future_is_stored_and_does_not_hold_the_history_cursor() -> Result<()> {
-    let api = FakeGmailApi {
-        history: Some(History {
-            entries: vec![
-                HistoryEntry {
-                    id: "900".to_owned(),
-                    added: vec!["eeeeeeeeeeeeeeee".to_owned()],
-                },
-                HistoryEntry {
-                    id: "950".to_owned(),
-                    added: vec!["aaaaaaaaaaaaaaaa".to_owned()],
-                },
+        assert_eq!(
+            pointers(&messages),
+            [
+                "gmail:00000000000000a2",
+                "gmail:00000000000000a3",
+                "gmail:00000000000000a4"
             ],
-            latest: Some("1000".to_owned()),
-        }),
-        messages: BTreeMap::from([
-            (
-                "eeeeeeeeeeeeeeee".to_owned(),
-                message("eeeeeeeeeeeeeeee", FUTURE_MILLIS, "c2tld2Vk"),
-            ),
-            (
-                "aaaaaaaaaaaaaaaa".to_owned(),
-                message("aaaaaaaaaaaaaaaa", "1792944000000", "Zmlyc3Q="),
-            ),
-        ]),
-        ..FakeGmailApi::default()
-    };
-    let request = fetch_request(Some("850@2026-10-24T00:00:00Z"))?;
+            "{cursor}"
+        );
+        assert_eq!(
+            stream_end(&messages),
+            Some((
+                StreamStatus::Ok,
+                Some("2026-10-25T18:00:00Z;00000000000000a4".to_owned())
+            )),
+            "{cursor}"
+        );
+        assert_eq!(stopped(&messages), Some(false), "{cursor}");
+        assert_eq!(
+            api.calls(),
+            [
+                search("2026-10-25T11:00:00Z")?,
+                "message 00000000000000a2 PLAIN_TEXT".to_owned(),
+                "message 00000000000000a3 PLAIN_TEXT".to_owned(),
+                "message 00000000000000a4 PLAIN_TEXT".to_owned(),
+            ],
+            "{cursor}"
+        );
+    }
+    Ok(())
+}
+
+/// A bare history ID, which an older build wrote, names no time to list from, and Gmail's MCP
+/// tools keep no history to follow it: the stream stops before it calls Gmail, its cursor kept,
+/// with the error that asks for an `[[ingest.rewind]]`.
+#[test]
+fn a_bare_history_id_stops_the_stream_until_a_rewind_names_a_time() -> Result<()> {
+    let api = FakeGmailApi::listing(&[message(
+        "00000000000000a1",
+        "2026-10-25T17:30:00Z",
+        "first",
+    )?])?;
+    let messages = run_fetch(&api, &fetch_request(Some("13451822"))?)?;
+
+    assert_eq!(pointers(&messages), [] as [String; 0]);
+    assert_eq!(stream_end(&messages), Some((StreamStatus::Error, None)));
+    let error = stream_error(&messages).unwrap_or_default();
+    assert!(
+        error.contains("13451822") && error.contains("[[ingest.rewind]]"),
+        "{error}"
+    );
+    assert_eq!(api.calls(), [] as [String; 0]);
+    Ok(())
+}
+
+/// A fetch lists from an hour before its cursor's time, reads a message of that hour the cursor
+/// does not name, and skips one it names without reading it. Its cursor names the messages
+/// dated within the hour before the new window end, the one it skipped among them, and no longer
+/// one dated before that hour.
+#[test]
+fn the_overlap_reads_a_new_message_and_skips_one_already_seen() -> Result<()> {
+    let before = message("00000000000000b0", "2026-10-25T16:00:00Z", "before")?;
+    let early = message("00000000000000b1", "2026-10-25T16:40:00Z", "early")?;
+    let seen = message("00000000000000b2", "2026-10-25T17:10:00Z", "seen")?;
+    let new = message("00000000000000b3", "2026-10-25T17:20:00Z", "new")?;
+    let api = FakeGmailApi::listing(&[before, early, seen, new])?;
+    let request = fetch_request(Some(
+        "2026-10-25T17:30:00Z;00000000000000b1,00000000000000b2",
+    ))?;
     let messages = run_fetch(&api, &request)?;
 
-    // Waiting for the clock to pass the date would hold every later message behind it. The
-    // window stores the message at its end, and its raw data keeps its own date.
+    assert_eq!(pointers(&messages), ["gmail:00000000000000b3"]);
     assert_eq!(
-        dated(&messages),
-        vec![
+        stream_end(&messages),
+        Some((
+            StreamStatus::Ok,
+            Some("2026-10-25T18:00:00Z;00000000000000b2,00000000000000b3".to_owned())
+        ))
+    );
+    assert_eq!(
+        api.calls(),
+        [
+            search("2026-10-25T16:30:00Z")?,
+            "message 00000000000000b3 PLAIN_TEXT".to_owned()
+        ]
+    );
+    Ok(())
+}
+
+/// A message that arrived after the window end, at a time a clock has reached, is not stored
+/// and not seen, so the cursor does not name it; the next fetch, which lists from an hour before
+/// this window's end, reads and stores it.
+#[test]
+fn a_message_after_the_window_end_is_held_for_the_next_fetch() -> Result<()> {
+    let after = message("00000000000000c1", "2026-10-25T18:30:00Z", "after")?;
+    let api = FakeGmailApi::listing(std::slice::from_ref(&after))?;
+    let messages = run_fetch(&api, &fetch_request(Some("2026-10-25T17:00:00Z;"))?)?;
+
+    assert_eq!(pointers(&messages), [] as [String; 0]);
+    let Some((StreamStatus::Ok, Some(cursor))) = stream_end(&messages) else {
+        bail!("the fetch proposed no cursor: {messages:?}");
+    };
+    assert_eq!(cursor, "2026-10-25T18:00:00Z;");
+    assert_eq!(stopped(&messages), Some(false));
+
+    let api = FakeGmailApi::listing(&[after])?;
+    let mut request = fetch_request(Some(&cursor))?;
+    request.window_end = time("2026-10-25T19:00:00Z")?;
+    let messages = run_fetch(&api, &request)?;
+    assert_eq!(pointers(&messages), ["gmail:00000000000000c1"]);
+    assert_eq!(
+        stream_end(&messages),
+        Some((
+            StreamStatus::Ok,
+            Some("2026-10-25T19:00:00Z;00000000000000c1".to_owned())
+        ))
+    );
+    Ok(())
+}
+
+/// A message dated later than any clock has reached did not arrive after the window: its date is
+/// wrong. The window stores it at its end with a warning that names it and its date, and the
+/// cursor names it as seen, so the next fetch does not store it again.
+#[test]
+fn a_message_dated_in_the_future_is_stored_at_the_window_end() -> Result<()> {
+    let api = FakeGmailApi::listing(&[
+        message("00000000000000d1", "2100-01-01T00:00:00Z", "skewed")?,
+        message("00000000000000d2", "2026-10-25T16:00:00Z", "first")?,
+    ])?;
+    let request = fetch_request(None)?;
+    let messages = run_fetch(&api, &request)?;
+
+    assert_eq!(
+        records(&messages)
+            .iter()
+            .map(|record| (record.pointer.clone(), record.ts, record.context))
+            .collect::<Vec<_>>(),
+        [
             (
-                "gmail:eeeeeeeeeeeeeeee".to_owned(),
+                "gmail:00000000000000d1".to_owned(),
                 request.window_end,
                 false
             ),
             (
-                "gmail:aaaaaaaaaaaaaaaa".to_owned(),
-                DateTime::parse_from_rfc3339("2026-10-25T16:00:00Z")?.with_timezone(&Utc),
+                "gmail:00000000000000d2".to_owned(),
+                time("2026-10-25T16:00:00Z")?,
                 false
             ),
         ]
@@ -286,13 +192,13 @@ fn a_message_dated_in_the_future_is_stored_and_does_not_hold_the_history_cursor(
         stream_end(&messages),
         Some((
             StreamStatus::Ok,
-            Some("1000@2026-10-25T18:00:00Z".to_owned())
+            Some("2026-10-25T18:00:00Z;00000000000000d1".to_owned())
         ))
     );
     assert!(
         warnings(&messages)
             .iter()
-            .any(|warning| warning.contains("eeeeeeeeeeeeeeee")
+            .any(|warning| warning.contains("00000000000000d1")
                 && warning.contains("2100-01-01T00:00:00Z")),
         "{:?}",
         warnings(&messages)
@@ -300,621 +206,526 @@ fn a_message_dated_in_the_future_is_stored_and_does_not_hold_the_history_cursor(
     Ok(())
 }
 
+/// A thread holding more messages than the search lists of it, whose listed messages are all
+/// candidates, is read whole with `get_thread`, so its new mail beyond the five listed is
+/// stored. Control: when one of the listed messages was seen, the thread lists the newest of its
+/// mail, and `get_thread` is not called.
 #[test]
-fn a_message_minutes_after_a_window_that_ends_now_still_holds_the_history_cursor() -> Result<()> {
-    // The run reads the message moments after the window ends: its date is believable, so
-    // it belongs to the next window and the cursor holds.
-    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).context("the time now")?;
-    let later = (now + Duration::minutes(5)).timestamp_millis().to_string();
+fn a_thread_of_more_than_five_new_messages_is_read_whole() -> Result<()> {
+    let all = (1..=7)
+        .map(|index| {
+            message(
+                &format!("00000000000000e{index}"),
+                &format!("2026-10-25T17:0{index}:00Z"),
+                "reply",
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let listed = all.iter().skip(2).collect::<Vec<_>>();
     let api = FakeGmailApi {
-        history: Some(History {
-            entries: vec![HistoryEntry {
-                id: "900".to_owned(),
-                added: vec!["cccccccccccccccc".to_owned()],
-            }],
-            latest: Some("1000".to_owned()),
-        }),
-        messages: BTreeMap::from([(
-            "cccccccccccccccc".to_owned(),
-            message("cccccccccccccccc", &later, "Zmlyc3Q="),
-        )]),
+        pages: vec![vec![thread(THREAD, 7, &listed)]],
+        messages: by_id(&all)?,
+        threads: BTreeMap::from([(THREAD.to_owned(), all.clone())]),
         ..FakeGmailApi::default()
     };
-    let mut request = fetch_request(Some("850@2026-10-24T00:00:00Z"))?;
-    request.window_end = now;
-    let messages = run_fetch(&api, &request)?;
+    let messages = run_fetch(&api, &fetch_request(Some("2026-10-25T17:00:00Z;"))?)?;
 
-    assert_eq!(pointers(&messages), [] as [String; 0]);
-    assert_eq!(
-        stream_end(&messages),
-        Some((
-            StreamStatus::Ok,
-            Some("850@2026-10-24T00:00:00Z".to_owned())
-        ))
-    );
-    Ok(())
-}
-
-#[test]
-fn a_listing_stores_a_message_dated_in_the_future_and_names_the_history_id() -> Result<()> {
-    let api = FakeGmailApi {
-        candidates: vec![
-            json!({"id": "aaaaaaaaaaaaaaaa"}),
-            json!({"id": "eeeeeeeeeeeeeeee"}),
-        ],
-        messages: BTreeMap::from([
-            (
-                "aaaaaaaaaaaaaaaa".to_owned(),
-                message("aaaaaaaaaaaaaaaa", "1792944000000", "Zmlyc3Q="),
-            ),
-            (
-                "eeeeeeeeeeeeeeee".to_owned(),
-                message("eeeeeeeeeeeeeeee", FUTURE_MILLIS, "c2tld2Vk"),
-            ),
-        ]),
-        latest_history_id: "4242".to_owned(),
-        ..FakeGmailApi::default()
-    };
-    let request = fetch_request(None)?;
-    let messages = run_fetch(&api, &request)?;
-
-    // A message no clock has reached yet did not arrive after the window: holding the
-    // cursor at the window end for it would list it again on every run until 2100.
+    let ids = (1..=7)
+        .map(|index| format!("00000000000000e{index}"))
+        .collect::<Vec<_>>();
     assert_eq!(
         pointers(&messages),
-        vec!["gmail:aaaaaaaaaaaaaaaa", "gmail:eeeeeeeeeeeeeeee"]
+        ids.iter()
+            .map(|id| format!("gmail:{id}"))
+            .collect::<Vec<_>>()
     );
-    assert!(dated(&messages)
-        .iter()
-        .all(|(_, ts, context)| *ts <= request.window_end && !context));
+    let mut calls = vec![
+        search("2026-10-25T16:00:00Z")?,
+        format!("thread ids {THREAD}"),
+    ];
+    calls.extend(ids.iter().map(|id| format!("message {id} PLAIN_TEXT")));
+    assert_eq!(api.calls(), calls);
+
+    let api = FakeGmailApi {
+        pages: vec![vec![thread(THREAD, 7, &listed)]],
+        messages: by_id(&all)?,
+        threads: BTreeMap::from([(THREAD.to_owned(), all)]),
+        ..FakeGmailApi::default()
+    };
+    let messages = run_fetch(
+        &api,
+        &fetch_request(Some("2026-10-25T17:00:00Z;00000000000000e3"))?,
+    )?;
     assert_eq!(
-        stream_end(&messages),
-        Some((
-            StreamStatus::Ok,
-            Some("4242@2026-10-25T18:00:00Z".to_owned())
-        ))
+        pointers(&messages),
+        [
+            "gmail:00000000000000e4",
+            "gmail:00000000000000e5",
+            "gmail:00000000000000e6",
+            "gmail:00000000000000e7"
+        ]
     );
-    // The listing that reaches the window end has no upper bound, so it names mail dated
-    // any time after its start.
-    let calls = api.calls.into_inner();
-    let listing = calls
-        .iter()
-        .find(|call| call.starts_with("list "))
-        .context("the run listed the mailbox")?;
-    assert!(!listing.contains("before:"), "{listing}");
+    assert!(
+        !api.calls()
+            .iter()
+            .any(|call| call.starts_with("thread ids")),
+        "{:?}",
+        api.calls()
+    );
     Ok(())
 }
 
+/// With nothing new, a fetch makes one call: one page of `search_threads`. A thread that holds
+/// more messages than it lists, whose listed messages were all seen, is not read with
+/// `get_thread`, and a message dated before the overlap is not read.
 #[test]
-fn gmail_errors_when_an_expired_history_names_no_stored_time() -> Result<()> {
+fn a_fetch_with_nothing_new_makes_one_search_call() -> Result<()> {
+    let seen = (1..=5)
+        .map(|index| {
+            message(
+                &format!("00000000000000f{index}"),
+                &format!("2026-10-25T17:1{index}:00Z"),
+                "seen",
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let older = message("00000000000000f9", "2026-10-25T15:00:00Z", "older")?;
     let api = FakeGmailApi {
-        candidates: vec![json!({"id": "aaaaaaaaaaaaaaaa"})],
-        messages: BTreeMap::from([(
-            "aaaaaaaaaaaaaaaa".to_owned(),
-            message("aaaaaaaaaaaaaaaa", "1792944000000", "Zmlyc3Q="),
-        )]),
-        latest_history_id: "4242".to_owned(),
-        history: None,
+        pages: vec![vec![
+            thread(THREAD, 9, &seen.iter().collect::<Vec<_>>()),
+            thread("dddddddddddddddd", 3, &[&older]),
+        ]],
+        messages: by_id(&seen)?,
         ..FakeGmailApi::default()
     };
-    // A cursor an earlier build wrote names no time, so nothing says how far back the
-    // listing must reach. The stream stops rather than write a cursor over that gap.
-    let request = fetch_request(Some("1"))?;
-    let messages = run_fetch(&api, &request)?;
+    let cursor = "2026-10-25T17:45:00Z;00000000000000f1,00000000000000f2,00000000000000f3,00000000000000f4,00000000000000f5";
+    let messages = run_fetch(&api, &fetch_request(Some(cursor))?)?;
 
     assert_eq!(pointers(&messages), [] as [String; 0]);
-    assert_eq!(stream_end(&messages), Some((StreamStatus::Error, None)));
-    Ok(())
-}
-
-#[test]
-fn gmail_skips_a_message_the_history_names_and_gmail_no_longer_holds() -> Result<()> {
-    let api = FakeGmailApi {
-        history: Some(History {
-            entries: vec![HistoryEntry {
-                id: "900".to_owned(),
-                added: vec!["eeeeeeeeeeeeeeee".to_owned(), "aaaaaaaaaaaaaaaa".to_owned()],
-            }],
-            latest: Some("1000".to_owned()),
-        }),
-        // The first message was deleted after the history named it, so Gmail answers 404.
-        messages: BTreeMap::from([(
-            "aaaaaaaaaaaaaaaa".to_owned(),
-            message("aaaaaaaaaaaaaaaa", "1792944000000", "Zmlyc3Q="),
-        )]),
-        ..FakeGmailApi::default()
-    };
-    let request = fetch_request(Some("850@2026-10-24T00:00:00Z"))?;
-    let messages = run_fetch(&api, &request)?;
-
-    assert_eq!(pointers(&messages), vec!["gmail:aaaaaaaaaaaaaaaa"]);
+    assert_eq!(api.calls(), [search("2026-10-25T16:45:00Z")?]);
     assert_eq!(
         stream_end(&messages),
         Some((
             StreamStatus::Ok,
-            Some("1000@2026-10-25T18:00:00Z".to_owned())
+            Some("2026-10-25T18:00:00Z;00000000000000f1,00000000000000f2,00000000000000f3,00000000000000f4,00000000000000f5".to_owned())
         ))
     );
+    Ok(())
+}
+
+/// Through Gmail's MCP server, that one call is one `search_threads` POST of metadata alone, 50
+/// threads a page, which the usage file counts as 10 requests of the day's allowance.
+#[test]
+fn a_fetch_with_nothing_new_costs_one_search_page_of_the_allowance() -> Result<()> {
+    use crate::api::google::fake_google::{FakeGoogle, McpReply, McpRoute};
+    use crate::api::google::{usage, Mcp, Product, Usage};
+
+    let seen = message("00000000000000f1", "2026-10-25T17:10:00Z", "seen")?;
+    let server = FakeGoogle::start_mcp(vec![McpRoute::new(
+        "gmail",
+        "search_threads",
+        McpReply::Structured(json!({"threads": [thread(THREAD, 1, &[&seen])]})),
+    )])?;
+    let dir = std::env::temp_dir().join(format!("ctx-gmail-nothing-new-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let api = McpGmailApi::new(Mcp::for_test(
+        Product::Gmail,
+        server.base(),
+        "ya29.test",
+        "0123456789ab",
+        Usage::new(dir.clone(), "gmail".to_owned()),
+        || DateTime::from_timestamp(1_792_951_200, 0).unwrap_or_default(),
+    ));
+    let messages = run_fetch(
+        &api,
+        &fetch_request(Some("2026-10-25T17:45:00Z;00000000000000f1"))?,
+    )?;
+    let counted: Value = serde_json::from_slice(&std::fs::read(dir.join(usage::FILE))?)?;
+    std::fs::remove_dir_all(&dir)?;
+
+    assert_eq!(pointers(&messages), [] as [String; 0]);
+    let calls = server.mcp_calls()?;
+    let [call] = calls.as_slice() else {
+        bail!("one call was expected: {calls:?}");
+    };
+    assert_eq!(call.tool, "search_threads");
+    assert_eq!(
+        call.arguments,
+        json!({
+            "query": format!(
+                "-category:promotions -category:social after:{}",
+                seconds("2026-10-25T16:45:00Z")?
+            ),
+            "view": "THREAD_VIEW_METADATA_ONLY",
+            "pageSize": 50
+        })
+    );
+    assert_eq!(
+        counted.pointer("/2026-10-25/0123456789ab/products/gmail/requests"),
+        Some(&json!(10)),
+        "{counted}"
+    );
+    Ok(())
+}
+
+/// A search answered over several pages is read to its last page, each page after the first
+/// asked for by the token the one before gave.
+#[test]
+fn every_page_of_the_search_is_read() -> Result<()> {
+    let first = message("0000000000000101", "2026-10-25T17:10:00Z", "first")?;
+    let second = message("0000000000000102", "2026-10-25T17:20:00Z", "second")?;
+    let api = FakeGmailApi {
+        pages: vec![
+            vec![thread("thread-1", 1, &[&first])],
+            vec![thread("thread-2", 1, &[&second])],
+        ],
+        messages: by_id(&[first, second])?,
+        ..FakeGmailApi::default()
+    };
+    let messages = run_fetch(&api, &fetch_request(Some("2026-10-25T17:00:00Z;"))?)?;
+
+    assert_eq!(
+        pointers(&messages),
+        ["gmail:0000000000000101", "gmail:0000000000000102"]
+    );
+    let search = search("2026-10-25T16:00:00Z")?;
+    assert_eq!(
+        api.calls(),
+        [
+            search.clone(),
+            format!("{search} page 1"),
+            "message 0000000000000101 PLAIN_TEXT".to_owned(),
+            "message 0000000000000102 PLAIN_TEXT".to_owned(),
+        ]
+    );
+    Ok(())
+}
+
+/// A listed message carrying a label the configured query excludes (`-category:promotions`),
+/// or `SPAM` or `TRASH`, is dropped by its labels without being read, and the cursor names it
+/// as seen.
+#[test]
+fn a_message_with_an_excluded_label_is_dropped_unread() -> Result<()> {
+    let promoted = with(
+        message("0000000000000201", "2026-10-25T17:10:00Z", "sale")?,
+        "labelIds",
+        json!(["CATEGORY_PROMOTIONS"]),
+    );
+    let spam = with(
+        message("0000000000000202", "2026-10-25T17:20:00Z", "spam")?,
+        "labelIds",
+        json!(["SPAM"]),
+    );
+    let api = FakeGmailApi::listing(&[promoted, spam])?;
+    let messages = run_fetch(&api, &fetch_request(Some("2026-10-25T17:00:00Z;"))?)?;
+
+    assert_eq!(pointers(&messages), [] as [String; 0]);
+    assert_eq!(api.calls(), [search("2026-10-25T16:00:00Z")?]);
+    assert_eq!(
+        stream_end(&messages),
+        Some((
+            StreamStatus::Ok,
+            Some("2026-10-25T18:00:00Z;0000000000000201,0000000000000202".to_owned())
+        ))
+    );
+    Ok(())
+}
+
+/// A message the search names and Gmail answers is gone is skipped with a warning, and the
+/// stream reads on to the window end.
+#[test]
+fn a_message_gmail_no_longer_holds_is_skipped_with_a_warning() -> Result<()> {
+    let gone = message("0000000000000301", "2026-10-25T17:10:00Z", "gone")?;
+    let kept = message("0000000000000302", "2026-10-25T17:20:00Z", "kept")?;
+    let mut api = FakeGmailApi::listing(&[gone, kept])?;
+    api.messages.remove("0000000000000301");
+    let messages = run_fetch(&api, &fetch_request(Some("2026-10-25T17:00:00Z;"))?)?;
+
+    assert_eq!(pointers(&messages), ["gmail:0000000000000302"]);
+    assert!(matches!(
+        stream_end(&messages),
+        Some((StreamStatus::Ok, Some(_)))
+    ));
     assert!(
         warnings(&messages)
             .iter()
-            .any(|warning| warning.contains("1 message")),
+            .any(|warning| warning.contains("1 message(s)")),
         "{:?}",
         warnings(&messages)
     );
     Ok(())
 }
 
+/// A message Gmail gives without the date its record's time comes from ends the stream with no
+/// cursor, so the stored one stands and the next fetch reads it again.
 #[test]
-fn gmail_lists_a_long_gap_one_slice_at_a_time() -> Result<()> {
-    let early = "00000000000000a1";
-    let late = "00000000000000a2";
-    let api = FakeGmailApi {
-        candidates: vec![json!({"id": early}), json!({"id": late})],
-        messages: BTreeMap::from([
-            // 2026-10-03T12:00:00Z, inside the first slice.
-            (
-                early.to_owned(),
-                message(early, "1791028800000", "Zmlyc3Q="),
-            ),
-            // 2026-10-20T12:00:00Z, in a later slice.
-            (late.to_owned(), message(late, "1792497600000", "bGF0ZXI=")),
-        ]),
-        latest_history_id: "4242".to_owned(),
-        ..FakeGmailApi::default()
-    };
-    // The mailbox is stored through October 1st, more than three weeks before the window
-    // ends, so this run lists the first seven days and the next one lists on from there. A
-    // bare time is what an earlier build wrote, so the run reads a history ID first.
-    let request = fetch_request(Some("2026-10-01T00:00:00Z"))?;
+fn a_message_without_its_date_ends_the_stream_and_keeps_the_cursor() -> Result<()> {
+    let dated = message("0000000000000401", "2026-10-25T17:10:00Z", "dated")?;
+    let undated = without(
+        message("0000000000000402", "2026-10-25T17:20:00Z", "undated")?,
+        "internalDate",
+    );
+    let api = FakeGmailApi::listing(&[dated, undated])?;
+    let messages = run_fetch(&api, &fetch_request(Some("2026-10-25T17:00:00Z;"))?)?;
+
+    assert_eq!(pointers(&messages), [] as [String; 0]);
+    assert_eq!(stream_end(&messages), Some((StreamStatus::Error, None)));
+    assert!(
+        stream_error(&messages).is_some_and(|error| error.contains("internalDate")),
+        "{messages:?}"
+    );
+    Ok(())
+}
+
+/// A cursor more than seven days before the window end lists one slice: from an hour before its
+/// time to seven days after it, in the same term form, and names the slice's end. The stream
+/// stopped short of the window end, so the fetch counts its lag on from the last window it read
+/// to its end.
+#[test]
+fn a_long_gap_is_listed_one_slice_at_a_time() -> Result<()> {
+    let early = message("0000000000000501", "2026-10-03T12:00:00Z", "early")?;
+    let late = message("0000000000000502", "2026-10-20T12:00:00Z", "late")?;
+    let api = FakeGmailApi::listing(&[early, late])?;
+    let request = fetch_request(Some("2026-10-01T00:00:00Z;"))?;
     let messages = run_fetch(&api, &request)?;
 
-    assert_eq!(pointers(&messages), vec![format!("gmail:{early}")]);
+    assert_eq!(pointers(&messages), ["gmail:0000000000000501"]);
     assert_eq!(
         stream_end(&messages),
-        Some((
-            StreamStatus::Ok,
-            Some("2026-10-01T00:00:00Z/2026-10-08T00:00:00Z#4242".to_owned())
+        Some((StreamStatus::Ok, Some("2026-10-08T00:00:00Z;".to_owned())))
+    );
+    assert_eq!(stopped(&messages), Some(true));
+    assert_eq!(
+        api.calls().first(),
+        Some(&format!(
+            "search -category:promotions -category:social after:{} before:{}",
+            seconds("2026-09-30T23:00:00Z")?,
+            seconds("2026-10-08T00:00:00Z")?
         ))
     );
-    // The slice ends before the window end, so the stream stopped short of it.
-    assert_eq!(stopped(&messages), Some(true));
-    // So the fetch counts its lag on from the last window it read to its end.
-    let six_hours_before =
-        DateTime::parse_from_rfc3339("2026-10-25T12:00:00Z")?.with_timezone(&Utc);
+    assert!(
+        warnings(&messages)
+            .iter()
+            .any(|warning| warning.contains("through 2026-10-08T00:00:00Z")),
+        "{:?}",
+        warnings(&messages)
+    );
+    let six_hours_before = time("2026-10-25T12:00:00Z")?;
     assert_eq!(
         crate::lag::testing::lag_after(&request, &messages, six_hours_before)?
             .map(|lag| lag.seconds),
         Some(21_600)
     );
-    let calls = api.calls.into_inner();
-    assert_eq!(calls.first().map(String::as_str), Some("profile"));
-    assert!(
-        calls
-            .iter()
-            .any(|call| call.starts_with("list after:2026/09/30 before:2026/10/09")),
-        "{calls:?}"
-    );
     Ok(())
 }
 
-/// Runs one fetch at `window_end` from `cursor`, returning its records' pointers and the
-/// cursor it proposed.
-fn run_at(
-    api: &FakeGmailApi,
-    cursor: Option<&str>,
-    window_end: &str,
-    backfill_hours: u32,
-) -> Result<(Vec<String>, String)> {
-    let mut request = fetch_request(cursor)?;
-    request.window_end = DateTime::parse_from_rfc3339(window_end)?.with_timezone(&Utc);
-    request.backfill_hours = backfill_hours;
-    let messages = run_fetch(api, &request)?;
-    let Some((StreamStatus::Ok, Some(cursor))) = stream_end(&messages) else {
-        bail!("the run proposed no cursor: {messages:?}");
-    };
-    Ok((pointers(&messages), cursor))
-}
-
+/// The search's time terms are in seconds since the epoch; the other form, by date, lists from
+/// the day before the start's date and up to two days after the end's, so the midnights Gmail
+/// reads the dates as cover the span in any time zone.
 #[test]
-fn mail_imported_during_a_sliced_catch_up_with_an_old_date_is_read_by_the_next_run() -> Result<()> {
-    let early = "00000000000000b1";
-    let imported = "00000000000000b2";
-    let late = "00000000000000b3";
-    // Ten days of backfill: the first run lists the oldest seven days.
-    let first = FakeGmailApi {
-        candidates: vec![json!({"id": early})],
-        // 2026-10-16T12:00:00Z, inside the first slice.
-        messages: BTreeMap::from([(
-            early.to_owned(),
-            message(early, "1792152000000", "Zmlyc3Q="),
-        )]),
-        latest_history_id: "4242".to_owned(),
-        ..FakeGmailApi::default()
-    };
-    let (_, cursor) = run_at(&first, None, "2026-10-25T18:00:00Z", 10 * 24)?;
-
-    // Then mail is imported with its old date, 2026-10-18, behind the slice the next run
-    // lists. Gmail's history names it after the first ID, and an ID read now follows it.
-    let last = FakeGmailApi {
-        candidates: vec![json!({"id": late})],
-        // 2026-10-24T12:00:00Z, inside the last slice.
-        messages: BTreeMap::from([(late.to_owned(), message(late, "1792843200000", "bGF0ZQ=="))]),
-        latest_history_id: "4400".to_owned(),
-        ..FakeGmailApi::default()
-    };
-    let (listed, cursor) = run_at(&last, Some(&cursor), "2026-10-25T19:00:00Z", 10 * 24)?;
-    assert_eq!(listed, vec![format!("gmail:{late}")]);
-
-    let walk = FakeGmailApi {
-        histories: BTreeMap::from([
-            (
-                "4242".to_owned(),
-                History {
-                    entries: vec![HistoryEntry {
-                        id: "4300".to_owned(),
-                        added: vec![imported.to_owned()],
-                    }],
-                    latest: Some("4500".to_owned()),
-                },
-            ),
-            (
-                "4400".to_owned(),
-                History {
-                    entries: Vec::new(),
-                    latest: Some("4500".to_owned()),
-                },
-            ),
-        ]),
-        messages: BTreeMap::from([(
-            imported.to_owned(),
-            message(imported, "1792324800000", "aW1wb3J0ZWQ="),
-        )]),
-        ..FakeGmailApi::default()
-    };
-    let (walked, cursor) = run_at(&walk, Some(&cursor), "2026-10-25T20:00:00Z", 10 * 24)?;
+fn the_time_terms_name_seconds_or_dates_that_cover_the_span() -> Result<()> {
+    let from = time("2026-10-25T00:30:00Z")?;
+    let end = time("2026-11-01T23:30:00Z")?;
     assert_eq!(
-        walked,
-        vec![format!("gmail:{imported}")],
-        "the imported mail was never read"
+        time_terms(true, from, Some(end)),
+        format!("after:{} before:{}", from.timestamp(), end.timestamp())
     );
-    assert_eq!(cursor, "4500@2026-10-25T20:00:00Z");
+    assert_eq!(
+        time_terms(true, from, None),
+        format!("after:{}", from.timestamp())
+    );
+    assert_eq!(
+        time_terms(false, from, Some(end)),
+        "after:2026/10/24 before:2026/11/03"
+    );
+    assert_eq!(time_terms(false, from, None), "after:2026/10/24");
     Ok(())
 }
 
+/// A record takes its fields from the message `get_message` gives: the pointer and thread from
+/// its ids, the author from its sender with the name Google gives it, the title from its subject,
+/// the time from `internalDate` (not its `date`), the message itself as its raw data, and a text
+/// of today's layout: its ids, `From`, `To` and `Cc` written as headers write them, a name that
+/// holds a comma quoted, `Subject`, `Date`, a blank line and its text.
 #[test]
-fn an_expired_history_id_mid_catch_up_lists_again_from_the_start_and_loses_no_mail() -> Result<()> {
-    let early = "00000000000000c1";
-    let imported = "00000000000000c2";
-    let middle = "00000000000000c3";
-    // Twenty days of backfill, from 2026-10-05T18:00Z: three slices. The first run lists
-    // the oldest seven days and reads history ID 4242.
-    let first = FakeGmailApi {
-        candidates: vec![json!({"id": early})],
-        // 2026-10-06T12:00:00Z, inside the first slice.
-        messages: BTreeMap::from([(
-            early.to_owned(),
-            message(early, "1791288000000", "Zmlyc3Q="),
-        )]),
-        latest_history_id: "4242".to_owned(),
-        ..FakeGmailApi::default()
-    };
-    let (_, cursor) = run_at(&first, None, "2026-10-25T18:00:00Z", 20 * 24)?;
-    assert_eq!(
-        cursor, "2026-10-05T18:00:00Z/2026-10-12T18:00:00Z#4242",
-        "the cursor carries where the catch-up began"
-    );
-
-    // Then mail is imported with its old date, 2026-10-08, behind the next slice, and Gmail
-    // drops history ID 4242, so no history will ever name that mail.
-    let all = BTreeMap::from([
-        (
-            early.to_owned(),
-            message(early, "1791288000000", "Zmlyc3Q="),
-        ),
-        (
-            imported.to_owned(),
-            message(imported, "1791460800000", "aW1wb3J0ZWQ="),
-        ),
-        // 2026-10-14T12:00:00Z, inside the second slice.
-        (
-            middle.to_owned(),
-            message(middle, "1791979200000", "bWlkZGxl"),
-        ),
-    ]);
-    let candidates = vec![
-        json!({"id": early}),
-        json!({"id": imported}),
-        json!({"id": middle}),
-    ];
-    let restart = FakeGmailApi {
-        candidates: candidates.clone(),
-        messages: all.clone(),
-        expired: BTreeSet::from(["4242".to_owned()]),
-        latest_history_id: "4400".to_owned(),
-        ..FakeGmailApi::default()
-    };
-    let mut request = fetch_request(Some(&cursor))?;
-    request.window_end = DateTime::parse_from_rfc3339("2026-10-25T19:00:00Z")?.with_timezone(&Utc);
-    request.backfill_hours = 20 * 24;
-    let messages = run_fetch(&restart, &request)?;
-    assert_eq!(
-        pointers(&messages),
-        vec![format!("gmail:{early}"), format!("gmail:{imported}")],
-        "the listing starts again from where the catch-up began"
-    );
-    assert_eq!(
-        stream_end(&messages),
-        Some((
-            StreamStatus::Ok,
-            Some("2026-10-05T18:00:00Z/2026-10-12T18:00:00Z#4400".to_owned())
-        ))
-    );
-    assert!(
-        warnings(&messages)
-            .iter()
-            .any(|warning| warning.contains("4242") && warning.contains("2026-10-05T18:00:00Z")),
-        "{:?}",
-        warnings(&messages)
-    );
-    // The new ID is read before the listing it follows.
-    let calls = restart.calls.into_inner();
-    assert_eq!(
-        calls.get(..2),
-        Some(&["holds 4242".to_owned(), "profile".to_owned()][..])
-    );
-
-    // The catch-up then goes on under the new ID, which Gmail still holds.
-    let on = FakeGmailApi {
-        candidates: candidates.clone(),
-        messages: all.clone(),
-        ..FakeGmailApi::default()
-    };
-    let (listed, cursor) = run_at(
-        &on,
-        Some("2026-10-05T18:00:00Z/2026-10-12T18:00:00Z#4400"),
-        "2026-10-25T20:00:00Z",
-        20 * 24,
-    )?;
-    assert_eq!(listed, vec![format!("gmail:{middle}")]);
-    assert_eq!(cursor, "2026-10-05T18:00:00Z/2026-10-19T18:00:00Z#4400");
-    let (listed, cursor) = run_at(&on, Some(&cursor), "2026-10-25T21:00:00Z", 20 * 24)?;
-    assert_eq!(listed, [] as [String; 0]);
-    assert_eq!(cursor, "4400@2026-10-25T21:00:00Z");
-    Ok(())
-}
-
-/// A rewind ([`crate::rewind`]) of a mailbox in the middle of a catch-up keeps the catch-up's
-/// start when its `from` is later, so a kept history ID that Gmail no longer holds lists again
-/// from that start and loses nothing the catch-up had not reached. The warning says the ID was
-/// read before the listing or before the rewind, not when the rewound listing began.
-#[test]
-fn a_rewound_mailbox_whose_kept_history_expired_lists_again_from_the_earlier_start() -> Result<()> {
-    let from = DateTime::parse_from_rfc3339("2026-10-10T00:00:00Z")?.with_timezone(&Utc);
-    let cursor = crate::source::rewind_cursor(
-        "gmail",
-        Some("2026-10-05T18:00:00Z/2026-10-12T18:00:00Z#4242"),
-        from,
-    );
-    assert_eq!(cursor, "2026-10-05T18:00:00Z/2026-10-10T00:00:00Z#4242");
-    let api = FakeGmailApi {
-        expired: BTreeSet::from(["4242".to_owned()]),
-        latest_history_id: "4400".to_owned(),
-        ..FakeGmailApi::default()
-    };
-    let mut request = fetch_request(Some(&cursor))?;
-    request.window_end = DateTime::parse_from_rfc3339("2026-10-25T19:00:00Z")?.with_timezone(&Utc);
-    request.backfill_hours = 20 * 24;
-    let messages = run_fetch(&api, &request)?;
-    assert_eq!(
-        stream_end(&messages),
-        Some((
-            StreamStatus::Ok,
-            Some("2026-10-05T18:00:00Z/2026-10-12T18:00:00Z#4400".to_owned())
-        ))
-    );
-    assert!(
-        warnings(&messages).iter().any(|warning| warning.contains(
-            "Gmail history 4242, read before this listing began at 2026-10-05T18:00:00Z or before the rewind that started it, is no longer available"
-        )),
-        "{:?}",
-        warnings(&messages)
-    );
-    Ok(())
-}
-
-#[test]
-fn gmail_walks_a_long_history_a_bounded_number_of_messages_at_a_time() -> Result<()> {
-    let count = MAX_HISTORY_MESSAGES + 1;
-    let ids: Vec<String> = (0..count).map(|index| format!("{index:016x}")).collect();
-    let api = FakeGmailApi {
-        history: Some(History {
-            entries: ids
-                .iter()
-                .enumerate()
-                .map(|(index, id)| HistoryEntry {
-                    id: (1000 + index).to_string(),
-                    added: vec![id.clone()],
-                })
-                .collect(),
-            latest: Some("9999".to_owned()),
-        }),
-        messages: ids
-            .iter()
-            .map(|id| (id.clone(), message(id, "1792944000000", "Zmlyc3Q=")))
-            .collect(),
-        ..FakeGmailApi::default()
-    };
-    let request = fetch_request(Some("850@2026-10-24T00:00:00Z"))?;
-    let messages = run_fetch(&api, &request)?;
-
-    assert_eq!(pointers(&messages).len(), MAX_HISTORY_MESSAGES);
-    // The cursor names the last change the run finished, with the time the mailbox was
-    // stored through before: the walk did not reach the window end.
-    assert_eq!(
-        stream_end(&messages),
-        Some((
-            StreamStatus::Ok,
-            Some(format!(
-                "{}@2026-10-24T00:00:00Z",
-                1000 + MAX_HISTORY_MESSAGES - 1
-            ))
-        ))
-    );
-    assert_eq!(stopped(&messages), Some(true));
-    let last = ids.last().context("the history names messages")?;
-    assert!(!api.calls.borrow().contains(&format!("messages get {last}")));
-    Ok(())
-}
-
-#[test]
-fn gmail_decodes_non_utf8_charset() -> Result<()> {
-    // "Café" in ISO-8859-1, base64url encoded.
-    let record = record_from_message(&json!({
-        "id": "aaaaaaaaaaaaaaaa",
-        "threadId": "cccccccccccccccc",
+fn a_record_takes_its_fields_from_the_mcp_message() -> Result<()> {
+    let message = json!({
+        "id": "0000000000000601",
+        "threadId": "eeeeeeeeeeeeeeee",
         "internalDate": "1792944000000",
-        "payload": {
-            "mimeType": "text/plain",
-            "headers": [
-                {"name": "Content-Type", "value": "text/plain; charset=\"ISO-8859-1\""}
-            ],
-            "body": {"data": "Q2Fm6Q=="}
-        }
-    }))?;
-
-    assert!(record.text.contains("Café"), "{}", record.text);
-    Ok(())
-}
-
-#[test]
-fn resolving_a_thread_uses_the_threads_endpoint_and_sorts_messages() -> Result<()> {
-    let api = FakeGmailApi {
-        threads: BTreeMap::from([(
-            "cccccccccccccccc".to_owned(),
-            vec![
-                message("bbbbbbbbbbbbbbbb", "1792947600000", "c2Vjb25k"),
-                message("aaaaaaaaaaaaaaaa", "1792944000000", "Zmlyc3Q="),
-            ],
-        )]),
-        ..FakeGmailApi::default()
-    };
-    let request = ResolveRequest {
-        protocol: PROTOCOL_VERSION,
-        source: crate::source::SourceRef {
-            id: "gmail".to_owned(),
-            kind: "gmail".to_owned(),
-            scheme: "gmail".to_owned(),
-        },
-        config: json!({}),
-        pointers: vec!["gmail:thread/cccccccccccccccc".to_owned()],
-        state_dir: std::env::temp_dir(),
-    };
-    let mut output = Vec::new();
-    resolve_with_api(&request, &Withheld::default(), &api, &mut |message| {
-        output.push(message);
-        Ok(())
-    })?;
-
-    assert_eq!(api.calls.into_inner(), vec!["threads get cccccccccccccccc"]);
-    assert_eq!(
-        pointers(&output),
-        vec!["gmail:aaaaaaaaaaaaaaaa", "gmail:bbbbbbbbbbbbbbbb"]
-    );
-    Ok(())
-}
-
-#[test]
-fn fetch_rejects_a_message_without_a_timestamp() -> Result<()> {
-    let api = FakeGmailApi {
-        candidates: vec![json!({"id": "aaaaaaaaaaaaaaaa"})],
-        messages: BTreeMap::from([(
-            "aaaaaaaaaaaaaaaa".to_owned(),
-            json!({"id": "aaaaaaaaaaaaaaaa", "threadId": "cccccccccccccccc"}),
-        )]),
-        ..FakeGmailApi::default()
-    };
-    let start = DateTime::parse_from_rfc3339("2026-10-25T17:00:00Z")?.with_timezone(&Utc);
-    let end = DateTime::parse_from_rfc3339("2026-10-25T18:00:00Z")?.with_timezone(&Utc);
-    let error = fetch_messages(
-        &api,
-        start,
-        Reach::WindowEnd(end),
-        "",
-        &Excluded {
-            labels: excluded_labels(""),
-            withheld: &Withheld::default(),
-            scheme: "gmail",
-        },
-        &mut Vec::new(),
-    )
-    .err()
-    .context("Gmail fetch accepted a message without internalDate")?;
-
-    assert!(format!("{error:#}").contains("internalDate"));
-    Ok(())
-}
-
-#[test]
-fn html_body_is_used_when_plain_text_is_absent() -> Result<()> {
-    let record = record_from_message(&json!({
-        "id": "aaaaaaaaaaaaaaaa",
-        "threadId": "cccccccccccccccc",
-        "internalDate": "1792944000000",
-        "payload": {
-            "mimeType": "text/html",
-            "body": {"data": "PHA-SGVsbG8gJmFtcDsgZ29vZGJ5ZTwvcD4"}
-        }
-    }))?;
-
-    assert!(record.text.contains("Hello & goodbye"));
-    Ok(())
-}
-
-#[test]
-fn a_failure_part_way_through_the_history_leaves_the_cursor_alone() -> Result<()> {
-    let api = FakeGmailApi {
-        history: Some(History {
-            entries: vec![HistoryEntry {
-                id: "900".to_owned(),
-                added: vec!["aaaaaaaaaaaaaaaa".to_owned(), "bbbbbbbbbbbbbbbb".to_owned()],
-            }],
-            latest: Some("1000".to_owned()),
-        }),
-        messages: BTreeMap::from([
-            (
-                "aaaaaaaaaaaaaaaa".to_owned(),
-                message("aaaaaaaaaaaaaaaa", "1792944000000", "Zmlyc3Q="),
-            ),
-            (
-                // Gmail answered without the field the record's timestamp comes from.
-                "bbbbbbbbbbbbbbbb".to_owned(),
-                json!({"id": "bbbbbbbbbbbbbbbb", "threadId": "cccccccccccccccc"}),
-            ),
-        ]),
-        ..FakeGmailApi::default()
-    };
-    let request = fetch_request(Some("850@2026-10-24T00:00:00Z"))?;
-    let messages = run_fetch(&api, &request)?;
-
-    // The run stopped inside the window, so it proposes no cursor and the stored one
-    // stands: the next fetch reads that history again from where it was.
-    assert_eq!(pointers(&messages), [] as [String; 0]);
-    assert_eq!(stream_end(&messages), Some((StreamStatus::Error, None)));
-    Ok(())
-}
-
-#[test]
-fn gmail_author_header_names_are_case_insensitive() -> Result<()> {
-    let message = with_header(
-        message("aaaaaaaaaaaaaaaa", "1792944000000", "dGV4dA"),
-        "fRoM",
-        "Person <person@example.com>",
-    );
+        "date": "2026-10-25T16:00:05Z",
+        "subject": "Quarterly plan",
+        "snippet": "Ship it Friday.",
+        "sender": "ada@example.org",
+        "toRecipients": ["grace@example.org", "team@example.org"],
+        "ccRecipients": ["lin@example.org"],
+        "bccRecipients": ["boss@example.org"],
+        "addressDisplayNames": [
+            {"emailAddress": "ada@example.org", "displayName": "Ada Lovelace"},
+            {"emailAddress": "grace@example.org", "displayName": "Hopper, Grace"}
+        ],
+        "labelIds": ["INBOX"],
+        "plaintextBody": "Ship it Friday.",
+        "viewUrl": "https://mail.google.com/mail/u/0/#all/0000000000000601"
+    });
     let record = record_from_message(&message)?;
+
+    assert_eq!(record.pointer, "gmail:0000000000000601");
+    assert_eq!(
+        record.thread.as_deref(),
+        Some("gmail:thread/eeeeeeeeeeeeeeee")
+    );
+    assert_eq!(record.aliases, ["0000000000000601", "eeeeeeeeeeeeeeee"]);
     assert_eq!(
         record.author.as_deref(),
-        Some("Person <person@example.com>")
+        Some("Ada Lovelace <ada@example.org>")
+    );
+    assert_eq!(record.title.as_deref(), Some("Quarterly plan"));
+    assert_eq!(record.ts, time("2026-10-25T16:00:00Z")?);
+    assert_eq!(record.label.as_deref(), Some("gmail"));
+    assert_eq!(record.raw, message);
+    assert_eq!(
+        record.text,
+        "Message-Id: 0000000000000601\n\
+         Thread-Id: eeeeeeeeeeeeeeee\n\
+         From: Ada Lovelace <ada@example.org>\n\
+         To: \"Hopper, Grace\" <grace@example.org>, team@example.org\n\
+         Cc: lin@example.org\n\
+         Subject: Quarterly plan\n\
+         Date: 2026-10-25T16:00:05Z\n\
+         \n\
+         Ship it Friday."
+    );
+    assert_eq!(
+        single_mailbox(record.author.as_deref().unwrap_or_default()).as_deref(),
+        Some("ada@example.org")
+    );
+    Ok(())
+}
+
+/// A message whose `PLAIN_TEXT` answer holds no text is read again with `FULL_CONTENT`, and its
+/// record's text is the HTML with its tags taken out and its entities decoded.
+#[test]
+fn a_message_without_plain_text_is_read_with_its_html() -> Result<()> {
+    let plain = without(
+        message("0000000000000701", "2026-10-25T17:10:00Z", "")?,
+        "plaintextBody",
+    );
+    let full = with(
+        plain.clone(),
+        "htmlBody",
+        json!("<p>Hello &amp; goodbye</p>"),
+    );
+    let mut api = FakeGmailApi::listing(&[plain])?;
+    api.full = by_id(std::slice::from_ref(&full))?;
+    let messages = run_fetch(&api, &fetch_request(Some("2026-10-25T17:00:00Z;"))?)?;
+
+    let [record] = records(&messages)
+        .try_into()
+        .map_err(|records: Vec<_>| anyhow::anyhow!("one record was expected: {records:?}"))?;
+    assert!(
+        record.text.ends_with("\n\nHello & goodbye"),
+        "{}",
+        record.text
+    );
+    assert_eq!(record.raw, full);
+    assert_eq!(
+        api.calls(),
+        [
+            search("2026-10-25T16:00:00Z")?,
+            "message 0000000000000701 PLAIN_TEXT".to_owned(),
+            "message 0000000000000701 FULL_CONTENT".to_owned(),
+        ]
+    );
+    Ok(())
+}
+
+/// `header` and `headers` read both shapes of message the store holds: a REST message's
+/// `payload.headers`, the name compared without regard to case, and an MCP message's fields,
+/// `From` its sender's address, `To`, `Cc` and `Bcc` one value for each recipient, `Subject` and
+/// `Date`; an MCP message has no other header.
+#[test]
+fn header_reads_a_rest_message_and_an_mcp_message() {
+    let rest = json!({
+        "id": "0000000000000801",
+        "payload": {"headers": [
+            {"name": "fRoM", "value": "Person <person@example.com>"},
+            {"name": "To", "value": "ada@example.org, grace@example.org"},
+            {"name": "List-Id", "value": "<busy.example-org.github.com>"},
+            {"name": "X-GitHub-Reason", "value": "mention"},
+            {"name": "X-GitHub-Reason", "value": "author"}
+        ]}
+    });
+    assert_eq!(header(&rest, "From"), Some("Person <person@example.com>"));
+    assert_eq!(
+        header(&rest, "to"),
+        Some("ada@example.org, grace@example.org")
+    );
+    assert_eq!(
+        header(&rest, "List-ID"),
+        Some("<busy.example-org.github.com>")
+    );
+    assert_eq!(
+        headers(&rest, "X-GitHub-Reason").collect::<Vec<_>>(),
+        ["mention", "author"]
+    );
+    assert_eq!(header(&rest, "Subject"), None);
+
+    let mcp = json!({
+        "id": "0000000000000802",
+        "subject": "Plan",
+        "date": "2026-10-25T16:00:00Z",
+        "sender": "ada@example.org",
+        "toRecipients": ["grace@example.org", "team@example.org"],
+        "ccRecipients": ["lin@example.org"],
+        "bccRecipients": ["boss@example.org"],
+        "addressDisplayNames": [{"emailAddress": "ada@example.org", "displayName": "Ada"}]
+    });
+    assert_eq!(header(&mcp, "from"), Some("ada@example.org"));
+    assert_eq!(
+        headers(&mcp, "To").collect::<Vec<_>>(),
+        ["grace@example.org", "team@example.org"]
+    );
+    assert_eq!(header(&mcp, "CC"), Some("lin@example.org"));
+    assert_eq!(header(&mcp, "Bcc"), Some("boss@example.org"));
+    assert_eq!(header(&mcp, "Subject"), Some("Plan"));
+    assert_eq!(header(&mcp, "Date"), Some("2026-10-25T16:00:00Z"));
+    for absent in ["List-Id", "Reply-To", "Message-Id", "X-GitHub-Reason"] {
+        assert_eq!(header(&mcp, absent), None, "{absent}");
+    }
+}
+
+/// A resolve reads `gmail:<id>` with `get_message` and `gmail:thread/<id>` with `get_thread`,
+/// and answers their records in time order.
+#[test]
+fn a_resolve_reads_a_message_and_a_thread() -> Result<()> {
+    let first = message("0000000000000901", "2026-10-25T16:00:00Z", "first")?;
+    let second = message("0000000000000902", "2026-10-25T17:00:00Z", "second")?;
+    let api = FakeGmailApi {
+        messages: by_id(std::slice::from_ref(&first))?,
+        threads: BTreeMap::from([(THREAD.to_owned(), vec![second, first])]),
+        ..FakeGmailApi::default()
+    };
+    let output = run_resolve(
+        &api,
+        &json!({}),
+        &["gmail:0000000000000901", "gmail:thread/cccccccccccccccc"],
+    )?;
+
+    assert_eq!(
+        api.calls(),
+        [
+            "message 0000000000000901 PLAIN_TEXT",
+            "thread cccccccccccccccc"
+        ]
+    );
+    assert_eq!(
+        pointers(&output),
+        [
+            "gmail:0000000000000901",
+            "gmail:0000000000000901",
+            "gmail:0000000000000902"
+        ]
     );
     Ok(())
 }

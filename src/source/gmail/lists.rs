@@ -3,12 +3,12 @@
 //! A mailing list's messages carry its identifier in their `List-Id` header (RFC 2919), such
 //! as GitHub's notification mail about one repository, `List-Id: example-org/busy
 //! <busy.example-org.github.com>`. Nothing in the message's pointer, `gmail:<message id>`, names
-//! the list, so no pointer pattern can exclude it: the source reads the header itself.
+//! the list, so no pointer pattern can exclude it, and Gmail's MCP tools give no `List-Id`: the
+//! fetch's search leaves the list out with Gmail's `-list:` operator ([`ExcludedLists::terms`]).
 
 use std::collections::BTreeSet;
 
 use anyhow::{bail, Result};
-use serde_json::Value;
 
 /// The environment variable that adds List-IDs, one per comma, to the source's
 /// `exclude_list_ids`.
@@ -49,51 +49,16 @@ impl ExcludedLists {
         }
         Ok(Self(ids))
     }
+
     /// Whether this names no list.
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    /// Whether `message`, a Gmail API message in `full` format, came from a list this names: one
-    /// of its `List-Id` headers, the name read whatever its case, carries one of the identifiers.
-    pub(super) fn names(&self, message: &Value) -> bool {
-        if self.0.is_empty() {
-            return false;
-        }
-        message
-            .pointer("/payload/headers")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|header| {
-                header
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| name.eq_ignore_ascii_case("list-id"))
-            })
-            .filter_map(|header| header.get("value").and_then(Value::as_str))
-            .any(|value| {
-                let mut id = list_id(value);
-                id.make_ascii_lowercase();
-                self.0.contains(&id)
-            })
+    /// The search terms that leave each list's mail out, `-list:<id>`, in the order of the ids.
+    pub(super) fn terms(&self) -> impl Iterator<Item = String> + '_ {
+        self.0.iter().map(|id| format!("-list:{id}"))
     }
-}
-
-/// The identifier a `List-Id` header value carries: what its last `<…>` holds, after the
-/// optional description (`example-org/busy <busy.example-org.github.com>`), or the whole value
-/// when it has no angle brackets, with every whitespace character taken out. RFC 2919 §3 has a
-/// reader ignore whitespace inside the brackets, which a header folded across lines, or a
-/// transport that breaks one, puts there (`<busy.\r\n\texample-org.github.com>`).
-fn list_id(value: &str) -> String {
-    value
-        .rsplit_once('<')
-        .map_or(value, |(_, bracketed)| {
-            bracketed.split_once('>').map_or(bracketed, |(id, _)| id)
-        })
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect()
 }
 
 /// Whether `id` is a List-ID of RFC 2919's form: at most 255 octets (§2) of

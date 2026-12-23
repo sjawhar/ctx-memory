@@ -9,7 +9,7 @@ use ctx_memory::source;
 use serde_json::{json, Value};
 
 use crate::fixtures::{fetch_request, remove_scratch, run_conformance, scratch, source_spec};
-use crate::support::fake_google::{clear_google_environment, FakeGoogle};
+use crate::support::fake_google::{clear_google_environment, FakeGoogle, McpReply, McpRoute};
 use crate::support::fake_http::FakeHttp;
 
 #[test]
@@ -349,22 +349,26 @@ fn a_google_fetch_saves_the_cursor_each_api_gave_it() -> Result<()> {
         tree.join("ctx.toml"),
         "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"gmail\"\nkind = \"gmail\"\n\n[[sources]]\nid = \"drive\"\nkind = \"drive\"\nmeet = false\n\n[[sources]]\nid = \"calendar\"\nkind = \"calendar\"\ncalendars = [\"primary\"]\n",
     )?;
-    let server = FakeGoogle::start(vec![
-        (
-            "/gmail/v1/users/me/profile",
-            json!({"emailAddress": "ada@example.com", "historyId": "185843"}),
-        ),
-        ("/gmail/v1/users/me/messages", json!({"messages": []})),
-        (
-            "/drive/v3/changes/startPageToken",
-            json!({"startPageToken": "4897"}),
-        ),
-        ("/drive/v3/files", json!({"files": []})),
-        (
-            "/calendar/v3/calendars/primary/events",
-            json!({"items": [], "nextSyncToken": "sync-2"}),
-        ),
-    ])?;
+    let server = FakeGoogle::start_with(
+        vec![
+            (
+                "/drive/v3/changes/startPageToken",
+                200,
+                json!({"startPageToken": "4897"}).to_string(),
+            ),
+            ("/drive/v3/files", 200, json!({"files": []}).to_string()),
+            (
+                "/calendar/v3/calendars/primary/events",
+                200,
+                json!({"items": [], "nextSyncToken": "sync-2"}).to_string(),
+            ),
+        ],
+        vec![McpRoute::new(
+            "gmail",
+            "search_threads",
+            McpReply::Structured(json!({})),
+        )],
+    )?;
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
 
     let fetched = std::process::Command::new(env!("CARGO_BIN_EXE_ctx"))
@@ -385,9 +389,18 @@ fn a_google_fetch_saves_the_cursor_each_api_gave_it() -> Result<()> {
 
     // The fetch itself moves each stream's cursor; there is no separate advance command.
     // Each cursor names what its API gave, and the time the stream is stored through, which a
-    // run whose history, sync token or changes token the API refuses lists from.
+    // run whose sync token or changes token the API refuses lists from. Gmail's names the time
+    // its search reached and the messages it saw in the hour before, none here.
+    let gmail = cursors
+        .pointer("/sources/gmail/me/cursor")
+        .and_then(Value::as_str)
+        .with_context(|| format!("the gmail cursor is saved: {cursors}"))?;
+    let (through, seen) = gmail
+        .split_once(';')
+        .with_context(|| format!("{gmail} names the messages it saw"))?;
+    assert_eq!(seen, "", "{cursors}");
+    DateTime::parse_from_rfc3339(through).with_context(|| format!("parsing {through}"))?;
     for (path, token) in [
-        ("/sources/gmail/me/cursor", "185843"),
         ("/sources/calendar/primary/cursor", "sync-2"),
         ("/sources/drive/drive/cursor", "4897"),
     ] {

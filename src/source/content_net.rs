@@ -94,8 +94,6 @@ pub(super) enum Hit {
     Address,
     /// Who holds a permission on it could not be read, so no address could be checked.
     PermissionsUnread,
-    /// It came from a mailing list the deployment excludes.
-    ListId,
     /// It is a repository the deployment excludes by id.
     RepositoryId,
 }
@@ -109,7 +107,6 @@ pub(super) fn withheld(hit: &Hit, pointer: &str) {
         Hit::Term => ("private-term", None),
         Hit::Address => ("private-address", None),
         Hit::PermissionsUnread => ("permissions-unread", None),
-        Hit::ListId => ("private-list-id", None),
         Hit::RepositoryId => ("private-repository-id", None),
     };
     let key = key.map_or_else(String::new, |key| format!(r#","key":{}"#, Value::from(key)));

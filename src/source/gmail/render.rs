@@ -1,6 +1,4 @@
-//! Gmail MIME decoding and message-to-record rendering.
-
-use std::collections::BTreeMap;
+//! Gmail message-to-record rendering.
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, TimeZone as _, Utc};
@@ -11,7 +9,8 @@ use crate::record::Record;
 
 use super::STREAM;
 
-/// Converts one Gmail API message into a normalized source record.
+/// Converts one message, as Gmail's MCP tools `get_message` and `get_thread` give it, into a
+/// normalized source record.
 ///
 /// # Errors
 ///
@@ -23,18 +22,15 @@ pub fn record_from_message(message: &Value) -> Result<Record> {
 pub(super) fn record_from_message_with_scheme(message: &Value, scheme: &str) -> Result<Record> {
     let id = required_string(message, "id", "Gmail message")?;
     let thread_id = required_string(message, "threadId", "Gmail message")?;
-    let headers = gmail_headers(message);
-    let author = super::header(message, "From").map(str::to_owned);
-    let title = headers.get("Subject").cloned();
     Ok(Record {
         pointer: format!("{scheme}:{id}"),
         stream: STREAM.to_owned(),
         ts: message_timestamp(message)?,
         label: Some("gmail".to_owned()),
-        author,
+        author: header_line(message, "From"),
         author_id: None,
         thread: Some(format!("{scheme}:thread/{thread_id}")),
-        title,
+        title: super::header(message, "Subject").map(str::to_owned),
         url: None,
         text: render_gmail(message),
         aliases: vec![id.to_owned(), thread_id.to_owned()],
@@ -51,6 +47,7 @@ pub(super) fn required_string<'a>(message: &'a Value, field: &str, label: &str) 
         .ok_or_else(|| anyhow!("{label} is missing {field}"))
 }
 
+/// When Gmail received the message: its `internalDate`, in milliseconds since the epoch.
 pub(super) fn message_timestamp(message: &Value) -> Result<DateTime<Utc>> {
     let millis = message_millis(message)?;
     Utc.timestamp_millis_opt(millis)
@@ -73,205 +70,48 @@ fn message_millis(message: &Value) -> Result<i64> {
     }
 }
 
-fn gmail_headers(message: &Value) -> BTreeMap<String, String> {
-    part_headers(message.get("payload"))
-}
-
-fn part_headers(part: Option<&Value>) -> BTreeMap<String, String> {
-    part.and_then(|part| part.get("headers"))
-        .and_then(Value::as_array)
-        .map_or_else(BTreeMap::new, |headers| {
-            headers
-                .iter()
-                .filter_map(|header| {
-                    let name = header.get("name").and_then(Value::as_str)?;
-                    let value = header.get("value").and_then(Value::as_str)?;
-                    Some((name.to_owned(), value.to_owned()))
-                })
-                .collect()
-        })
-}
-
-fn base64url_decode(data: &str) -> Vec<u8> {
-    fn value(character: u8) -> Option<u32> {
-        match character {
-            b'A'..=b'Z' => Some(u32::from(character - b'A')),
-            b'a'..=b'z' => Some(u32::from(character - b'a') + 26),
-            b'0'..=b'9' => Some(u32::from(character - b'0') + 52),
-            b'-' | b'+' => Some(62),
-            b'_' | b'/' => Some(63),
-            _ => None,
-        }
-    }
-
-    let mut output = Vec::with_capacity(data.len() * 3 / 4);
-    let mut accumulator = 0_u32;
-    let mut bits = 0_u32;
-    for character in data.bytes() {
-        if matches!(character, b'=' | b'\n' | b'\r') {
-            continue;
-        }
-        let Some(value) = value(character) else {
-            return Vec::new();
-        };
-        accumulator = (accumulator << 6) | value;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "the value is masked to one byte"
-            )]
-            output.push(((accumulator >> bits) & 0xff) as u8);
-        }
-    }
-    output
-}
-
-/// The character set a part declares, from its own `Content-Type` header.
-fn part_charset(part: &Value) -> Option<String> {
-    let headers = part_headers(Some(part));
-    let content_type = headers
+/// The value the record gives header `name`: the header itself in a message the store kept from
+/// Gmail's REST API, and in a message of Gmail's MCP tools its field ([`super::headers`]), the
+/// addresses of an address header each written as a mailbox ([`super::mailbox`]) and joined by
+/// commas, as the header lists them.
+pub(super) fn header_line(message: &Value, name: &str) -> Option<String> {
+    let addresses = super::ADDRESS_HEADERS
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .map(|(_, value)| value.clone())?;
-    content_type.split(';').skip(1).find_map(|parameter| {
-        let (name, value) = parameter.split_once('=')?;
-        name.trim()
-            .eq_ignore_ascii_case("charset")
-            .then(|| value.trim().trim_matches('"').to_owned())
-    })
+        .any(|header| header.eq_ignore_ascii_case(name));
+    if message.get("payload").is_some() || !addresses {
+        return super::header(message, name).map(str::to_owned);
+    }
+    let line = super::headers(message, name)
+        .map(|address| super::mailbox(message, address))
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!line.is_empty()).then_some(line)
 }
 
-/// Decodes part bytes with the declared character set, falling back to UTF-8.
-fn decode_part(bytes: &[u8], charset: Option<&str>) -> String {
-    let encoding = charset
-        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
-        .unwrap_or(encoding_rs::UTF_8);
-    encoding.decode(bytes).0.into_owned()
-}
-
-fn gmail_body(message: &Value) -> String {
-    fn find_part<'a>(part: &'a Value, wanted: &str, found: &mut Option<&'a Value>) {
-        if found.is_some() {
-            return;
-        }
-        if part.get("mimeType").and_then(Value::as_str) == Some(wanted)
-            && part.pointer("/body/data").and_then(Value::as_str).is_some()
-        {
-            *found = Some(part);
-            return;
-        }
-        if let Some(parts) = part.get("parts").and_then(Value::as_array) {
-            for child in parts {
-                find_part(child, wanted, found);
-            }
-        }
-    }
-
-    fn decoded(part: &Value) -> String {
-        let data = part
-            .pointer("/body/data")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        decode_body(part, data)
-    }
-
-    let Some(payload) = message.get("payload") else {
-        return String::new();
-    };
-    let mut plain = None;
-    find_part(payload, "text/plain", &mut plain);
-    if let Some(part) = plain {
-        return decoded(part);
-    }
-    let mut html = None;
-    find_part(payload, "text/html", &mut html);
-    html.map_or_else(String::new, |part| strip_tags(&decoded(part)))
-}
-
-/// The first of `find`'s answers for a part of `message` that Gmail sends inline, whatever its
-/// type (`text/plain`, `text/html`, `text/x-amp-html`, `text/calendar`, `application/json`,
-/// `message/delivery-status` and the rest), each body read as [`readings`] gives it. It stops at
-/// the first part `find` answers for.
-pub(super) fn find_in_inline_parts<T>(
-    message: &Value,
-    find: &impl Fn(&str) -> Option<T>,
-) -> Option<T> {
-    fn in_part<T>(part: &Value, find: &impl Fn(&str) -> Option<T>) -> Option<T> {
-        part.pointer("/body/data")
-            .and_then(Value::as_str)
-            .and_then(|data| readings(part, data).iter().find_map(|text| find(text)))
-            .or_else(|| {
-                part.get("parts")
-                    .and_then(Value::as_array)?
-                    .iter()
-                    .find_map(|child| in_part(child, find))
-            })
-    }
+/// The message's text: its `plaintextBody`, or, when it has none, its `htmlBody` with its tags
+/// taken out and its entities decoded.
+fn body(message: &Value) -> String {
     message
-        .get("payload")
-        .and_then(|payload| in_part(payload, find))
-}
-
-/// The text parts of `message` whose body Gmail keeps apart from it, under `body.attachmentId`:
-/// an attached text file, or a part too large to send inline. A part of any other type, such as
-/// a PDF or an image, is not text ctx reads.
-pub(super) fn external_text_parts(message: &Value) -> Vec<&Value> {
-    fn walk<'a>(part: &'a Value, found: &mut Vec<&'a Value>) {
-        if is_text(part)
-            && part.pointer("/body/data").is_none()
-            && part
-                .pointer("/body/attachmentId")
-                .and_then(Value::as_str)
-                .is_some()
-        {
-            found.push(part);
-        }
-        for child in part
-            .get("parts")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            walk(child, found);
-        }
-    }
-    let mut found = Vec::new();
-    if let Some(payload) = message.get("payload") {
-        walk(payload, &mut found);
-    }
-    found
-}
-
-/// One part's body `data`, base64url as Gmail sends it, decoded with the part's character set,
-/// or as UTF-8, lossily.
-pub(super) fn decode_body(part: &Value, data: &str) -> String {
-    decode_part(&base64url_decode(data), part_charset(part).as_deref())
-}
-
-/// Each way the content net reads one part's body `data`: decoded with the character set the part
-/// declares, and, when that is not UTF-8, also as UTF-8, lossily, since a sender may declare one
-/// character set over the bytes of another.
-pub(super) fn readings(part: &Value, data: &str) -> Vec<String> {
-    let bytes = base64url_decode(data);
-    let charset = part_charset(part);
-    let declared = decode_part(&bytes, charset.as_deref());
-    let other = charset
-        .as_deref()
-        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
-        .is_some_and(|encoding| encoding != encoding_rs::UTF_8);
-    if other {
-        vec![declared, String::from_utf8_lossy(&bytes).into_owned()]
-    } else {
-        vec![declared]
-    }
-}
-
-fn is_text(part: &Value) -> bool {
-    part.get("mimeType")
+        .get("plaintextBody")
         .and_then(Value::as_str)
-        .is_some_and(|mime| mime.starts_with("text/"))
+        .filter(|text| !text.trim().is_empty())
+        .map_or_else(
+            || {
+                message
+                    .get("htmlBody")
+                    .and_then(Value::as_str)
+                    .map_or_else(String::new, strip_tags)
+            },
+            str::to_owned,
+        )
+}
+
+/// Whether Gmail gave the message's text: a `plaintextBody` with more than white space.
+pub(super) fn has_text(message: &Value) -> bool {
+    message
+        .get("plaintextBody")
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty())
 }
 
 fn strip_tags(html: &str) -> String {
@@ -288,8 +128,9 @@ fn strip_tags(html: &str) -> String {
     html_unescape(&text)
 }
 
+/// The record's text: the message's id and thread, its `From`, `To`, `Cc`, `Subject` and `Date`
+/// ([`header_line`]), a blank line, and its text ([`body`]).
 pub(super) fn render_gmail(message: &Value) -> String {
-    let headers = gmail_headers(message);
     let mut lines = vec![
         format!(
             "Message-Id: {}",
@@ -307,11 +148,11 @@ pub(super) fn render_gmail(message: &Value) -> String {
         ),
     ];
     for name in ["From", "To", "Cc", "Subject", "Date"] {
-        if let Some(value) = headers.get(name) {
+        if let Some(value) = header_line(message, name) {
             lines.push(format!("{name}: {value}"));
         }
     }
     lines.push(String::new());
-    lines.push(gmail_body(message));
+    lines.push(body(message));
     lines.join("\n")
 }

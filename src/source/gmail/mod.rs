@@ -1,21 +1,24 @@
-//! Built-in Gmail source.
+//! Built-in Gmail source, which reads the mailbox through Gmail's MCP server.
 //!
-//! The cursor is the mailbox history ID: a fetch asks `users.history.list` for what changed
-//! since the last run, and a first fetch reads the mailbox's current history ID, lists the
-//! backfill window, and stores that ID. A history walk fetches at most `MAX_HISTORY_MESSAGES`
-//! messages a run, and a listing reads at most `MAX_SLICE_DAYS` a run, carrying the history ID
-//! it read first and the time it began in the cursor until a slice reaches the window end, so a
-//! long gap takes several runs. A carried ID Gmail no longer holds starts the listing again.
+//! Gmail's MCP tools give no history and no change feed, so a fetch finds new mail by searching
+//! for the threads with mail after the time its cursor names, less an hour ([`fetch::OVERLAP`]),
+//! since Google's search can name a message some minutes after its date. The cursor names that
+//! time and the messages the last listing saw in its overlap, `<rfc3339>;<id>,<id>,…`
+//! ([`super::SeenCursor`]), so a message is read once. Every cursor an earlier build wrote, a
+//! history ID with the time beside it, a sliced listing's, or a bare time, gives its time and no
+//! seen message, so the first fetch lists that hour again and loses no mail between; a bare
+//! history ID, which names no time, stops the stream until a rewind gives it one. A listing reads
+//! at most `MAX_SLICE_DAYS` a run and names the slice's end, so a long gap takes several runs.
 //!
 //! Mail that arrived after the window end waits for the next window. Mail dated later than any
 //! clock has reached ([`crate::source::latest_believable`]) is stored at the window end with a warning,
 //! so a wrong date cannot hold the cursor.
 //!
-//! Mail from a mailing list the deployment excludes by its `List-Id` ([`lists`]), mail whose
-//! text names a key of the content net ([`super::content_net`]), and mail from, to, cc or
-//! reply-to an address of the net, is never stored, on any path that makes a record of a
-//! message: a history walk, a listing, and a resolve. Each drop is logged to standard error by
-//! its pointer ([`super::content_net::withheld`]).
+//! Mail from a mailing list the deployment excludes ([`lists`]) is left out of the search by
+//! its List-ID, since no MCP tool gives a message's `List-Id`. Mail whose text names a key of the
+//! content net ([`super::content_net`]), and mail from, to or cc an address of the net, is never
+//! stored, on any path that makes a record of a message: a listing and a resolve. Each drop is
+//! logged to standard error by its pointer ([`super::content_net::withheld`]).
 
 mod addresses;
 mod fetch;
@@ -27,13 +30,13 @@ use anyhow::{bail, Context as _, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::api::google::Usage;
 use crate::config::SourceConfig;
 
 use super::content_net::{ContentNet, NetLists};
 use super::{Message, Op, Request, Source};
 use fetch::{
-    emit_fetch_hello, emit_resolve_hello, fetch_with_api, resolve_with_api, GoogleGmailApi,
-    Withheld,
+    emit_fetch_hello, emit_resolve_hello, fetch_with_api, resolve_with_api, McpGmailApi, Withheld,
 };
 use lists::ExcludedLists;
 pub(super) use lists::EXCLUDE_LIST_IDS_ENV;
@@ -55,11 +58,23 @@ pub(crate) fn header<'a>(raw: &'a Value, name: &str) -> Option<&'a str> {
 }
 
 /// Every value of a Gmail header, in order, with its field name compared without regard to ASCII
-/// case.
+/// case, in either shape of message the store holds.
+///
+/// A message of Gmail's REST API, which the store's earlier windows hold, carries its headers in
+/// `payload.headers`. A message of Gmail's MCP tools carries six of them as fields: `From` is its
+/// `sender`, the address alone; `To`, `Cc` and `Bcc` are its `toRecipients`, `ccRecipients` and
+/// `bccRecipients`, one value for each address; `Subject` is its `subject` and `Date` its `date`.
+/// Google's tools give no other header, such as `List-Id`, `Reply-To` or GitHub's `X-GitHub-*`,
+/// so such a message has none of them.
 pub(crate) fn headers<'a: 'n, 'n>(
     raw: &'a Value,
     name: &'n str,
 ) -> impl Iterator<Item = &'a str> + 'n {
+    let fields = if raw.get("payload").is_some() {
+        None
+    } else {
+        mcp_field(name).and_then(|field| raw.get(field))
+    };
     raw.pointer("/payload/headers")
         .and_then(Value::as_array)
         .into_iter()
@@ -70,6 +85,67 @@ pub(crate) fn headers<'a: 'n, 'n>(
                 .then(|| header.get("value").and_then(Value::as_str))
                 .flatten()
         })
+        .chain(
+            fields
+                .into_iter()
+                .flat_map(|field| match field {
+                    Value::Array(values) => values.as_slice(),
+                    value => std::slice::from_ref(value),
+                })
+                .filter_map(Value::as_str),
+        )
+}
+
+/// The field of a message of Gmail's MCP tools that holds header `name`, compared without regard
+/// to ASCII case ([`headers`]).
+fn mcp_field(name: &str) -> Option<&'static str> {
+    [
+        ("From", "sender"),
+        ("To", "toRecipients"),
+        ("Cc", "ccRecipients"),
+        ("Bcc", "bccRecipients"),
+        ("Subject", "subject"),
+        ("Date", "date"),
+    ]
+    .into_iter()
+    .find(|(header, _)| header.eq_ignore_ascii_case(name))
+    .map(|(_, field)| field)
+}
+
+/// The headers whose value is a list of mailboxes, which Gmail's MCP tools give as addresses.
+const ADDRESS_HEADERS: [&str; 4] = ["From", "To", "Cc", "Bcc"];
+
+/// `address`, an address of a message of Gmail's MCP tools, written as a header names its
+/// mailbox: `Name <address>` when the message's `addressDisplayNames` gives the address a name,
+/// quoted when it holds a character RFC 5322 allows in a display name only inside quotes, and the
+/// address alone otherwise.
+fn mailbox(message: &Value, address: &str) -> String {
+    let name = message
+        .get("addressDisplayNames")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|named| {
+            named
+                .get("emailAddress")
+                .and_then(Value::as_str)
+                .is_some_and(|named| named.eq_ignore_ascii_case(address))
+        })
+        .and_then(|named| named.get("displayName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let Some(name) = name else {
+        return address.to_owned();
+    };
+    let quoted = name.len() > 1 && name.starts_with('"') && name.ends_with('"');
+    if quoted || !name.contains(|c: char| "()<>[]:;@\\,.\"".contains(c)) {
+        return format!("{name} <{address}>");
+    }
+    format!(
+        "\"{}\" <{address}>",
+        name.replace('\\', "\\\\").replace('"', "\\\"")
+    )
 }
 
 /// The operations this source's hello declares, for a fetch and a resolve alike.
@@ -83,7 +159,7 @@ const DEFAULT_QUERY: &str = "-category:promotions -category:social";
 pub struct GmailSource;
 
 impl GmailSource {
-    /// Creates a Gmail source that calls the Gmail API.
+    /// Creates a Gmail source that calls Gmail's MCP server.
     #[must_use]
     pub const fn new() -> Self {
         Self
@@ -103,14 +179,14 @@ impl Source for GmailSource {
                 let config = parse_config(&request.config)?;
                 let withheld = withheld(&config)?;
                 emit_fetch_hello(request, sink)?;
-                let api = GoogleGmailApi::load()?;
+                let api = McpGmailApi::load(Usage::for_fetch(request))?;
                 fetch_with_api(request, &config, &withheld, &api, sink)
             }
             Request::Resolve(request) => {
                 let config = parse_config(&request.config)?;
                 let withheld = withheld(&config)?;
                 emit_resolve_hello(request, sink)?;
-                let api = GoogleGmailApi::load()?;
+                let api = McpGmailApi::load(Usage::for_resolve(request))?;
                 resolve_with_api(request, &withheld, &api, sink)
             }
         }
@@ -134,7 +210,7 @@ struct GmailConfig {
     /// Repositories of the content net, `owner/name`: mail whose text names one is never stored.
     #[serde(default)]
     exclude_repositories: Vec<String>,
-    /// Addresses of the content net: mail from, to, cc or reply-to one is never stored.
+    /// Addresses of the content net: mail from, to or cc one is never stored.
     #[serde(default)]
     exclude_emails: Vec<String>,
     /// Which of GitHub's notification mail is stored. The fetch reads it through the
@@ -188,7 +264,7 @@ pub(super) fn validate_config(value: &Value) -> Result<()> {
 }
 
 /// Checks that `stream` is the mailbox's one stream, whose cursor reads a bare RFC 3339 time as
-/// the time to list from (`collect` in `fetch.rs`, `TokenCursor::Time`).
+/// the time to list from (`read_cursor` in `fetch.rs`).
 pub(super) fn check_rewind_stream(stream: &str) -> Result<()> {
     if stream == STREAM {
         return Ok(());
@@ -216,8 +292,9 @@ fn excluded_lists(config: &GmailConfig, environment: Option<&str>) -> Result<Exc
 /// The mail this source never stores, by its list, its text and its addresses: the
 /// configuration's `exclude_list_ids` and the content net's lists, and what
 /// [`EXCLUDE_LIST_IDS_ENV`] and the net's variables add, read in the environment of the process
-/// that runs the source, the fetch or the server, and never a caller's. Refused while
-/// `--content-net` did not turn the settings on.
+/// that runs the source, the fetch or the server, and never a caller's. A fetch's search leaves
+/// the lists out; a resolve cannot tell a message's list. Refused while `--content-net` did not
+/// turn the settings on.
 fn withheld(config: &GmailConfig) -> Result<Withheld> {
     let environment = super::environment(EXCLUDE_LIST_IDS_ENV)?;
     let lists = excluded_lists(config, environment.as_deref())?;
