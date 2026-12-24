@@ -4,9 +4,15 @@
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
-use axum::{extract::RawQuery, http::StatusCode, routing::post, Router};
+use axum::{
+    extract::RawQuery,
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+    Router,
+};
 use chrono::{TimeDelta, Timelike};
 
+use super::super::bus::{Liveness, Mode};
 use super::super::records::{
     comment_built, commit_built, issue_built, review_built, review_comment_built, Built,
 };
@@ -150,15 +156,7 @@ fn scenario_mode<T: Into<Option<DateTime<Utc>>>>(
         }),
     );
     runtime.spawn(async move { axum::serve(listener, server).await });
-    let output = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            &format!(
-                "{}::{name}",
-                module_path!().trim_start_matches("ctx_memory::")
-            ),
-            "--nocapture",
-        ])
+    let output = child(name)?
         .env(CHILD, stamp(now))
         .env("CTX_GITHUB_EVENTS", mode)
         .env("CTX_GITHUB_EVENTS_URL", url)
@@ -864,5 +862,277 @@ fn records_equal_rest_records() -> Result<()> {
             Ok(())
         },
     )?;
+    Ok(())
+}
+
+/// This test binary, set to run only the test `name` of this module, for a child that reads
+/// the environment it is given.
+fn child(name: &str) -> Result<std::process::Command> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.args([
+        "--exact",
+        &format!(
+            "{}::{name}",
+            module_path!().trim_start_matches("ctx_memory::")
+        ),
+        "--nocapture",
+    ]);
+    Ok(command)
+}
+
+const IDENTITY: &str = "/computeMetadata/v1/instance/service-accounts/default/identity";
+const TOKEN: &str = "fake-identity-token";
+const AUDIENCE: &str = "CTX_GITHUB_EVENTS_AUDIENCE";
+const ADDRESS: &str = "CTX_GITHUB_EVENTS_ADDRESS";
+
+/// A request one of the [`Fakes`] received: its `Authorization` and `Metadata-Flavor` headers
+/// and its query.
+struct Received {
+    authorization: Option<String>,
+    flavor: Option<String>,
+    query: BTreeMap<String, String>,
+}
+
+type Log = Arc<Mutex<Vec<Received>>>;
+
+fn record(log: &Log, headers: &HeaderMap, query: Option<String>) {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    let query = reqwest::Url::parse(&format!(
+        "http://example.invalid/?{}",
+        query.unwrap_or_default()
+    ))
+    .map(|url| url.query_pairs().into_owned().collect())
+    .unwrap_or_default();
+    if let Ok(mut log) = log.lock() {
+        log.push(Received {
+            authorization: header("authorization"),
+            flavor: header("metadata-flavor"),
+            query,
+        });
+    }
+}
+
+/// One local server that is both the event store, answering every query at `/` with a live
+/// bounds row, and the metadata server, answering [`IDENTITY`] with [`TOKEN`]. Each logs what
+/// it received.
+struct Fakes {
+    _runtime: tokio::runtime::Runtime,
+    address: std::net::SocketAddr,
+    store: Log,
+    metadata: Log,
+}
+
+impl Fakes {
+    fn start() -> Result<Self> {
+        let now = Utc::now();
+        let format = "%Y-%m-%d %H:%M:%S%.3f";
+        let bounds = format!(
+            "{}\n",
+            json!({"newest": (now - TimeDelta::seconds(90)).format(format).to_string(),
+            "oldest": (now - TimeDelta::hours(1)).format(format).to_string()})
+        );
+        let store = Log::default();
+        let metadata = Log::default();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let address = listener.local_addr()?;
+        let (to_store, to_metadata) = (Arc::clone(&store), Arc::clone(&metadata));
+        let server = Router::new()
+            .route(
+                "/",
+                post(move |headers: HeaderMap, RawQuery(query): RawQuery| {
+                    record(&to_store, &headers, query);
+                    let bounds = bounds.clone();
+                    async move { bounds }
+                }),
+            )
+            .route(
+                IDENTITY,
+                get(move |headers: HeaderMap, RawQuery(query): RawQuery| {
+                    record(&to_metadata, &headers, query);
+                    async move { TOKEN }
+                }),
+            );
+        runtime.spawn(async move { axum::serve(listener, server).await });
+        Ok(Self {
+            _runtime: runtime,
+            address,
+            store,
+            metadata,
+        })
+    }
+
+    /// Runs the test `name` in a child that reads the store's bounds with `environment`, the
+    /// metadata server this one, and no other event-store setting.
+    fn read(&self, name: &str, environment: &[(&str, String)]) -> Result<()> {
+        let output = child(name)?
+            .env(CHILD, stamp(Utc::now()))
+            .env("CTX_GITHUB_EVENTS", "on")
+            .env("GCE_METADATA_HOST", self.address.to_string())
+            .env_remove("CTX_GITHUB_EVENTS_URL")
+            .env_remove("CTX_GITHUB_EVENTS_PROXY")
+            .env_remove(AUDIENCE)
+            .env_remove(ADDRESS)
+            .envs(
+                environment
+                    .iter()
+                    .map(|(name, value)| (*name, value.as_str())),
+            )
+            .output()?;
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{stderr}"
+        );
+        Ok(())
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}/", self.address)
+    }
+
+    /// The `Authorization` header of each query the store received, oldest first.
+    fn authorizations(&self) -> Result<Vec<Option<String>>> {
+        Ok(self
+            .store
+            .lock()
+            .map_err(|_| anyhow!("the event store's log was poisoned"))?
+            .iter()
+            .map(|received| received.authorization.clone())
+            .collect())
+    }
+}
+
+/// The child's side of the tests below: the store loads, and two reads of its bounds find it
+/// live, so a token minted for the first must serve the second.
+fn reads_bounds_twice() -> Result<()> {
+    let Mode::Events(store) = Mode::load()? else {
+        return Err(anyhow!("CTX_GITHUB_EVENTS=on did not load the event store"));
+    };
+    for _ in 0..2 {
+        assert!(matches!(store.bounds(Utc::now())?, Liveness::Live(_)));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_audience_sends_a_metadata_identity_token_to_the_store() -> Result<()> {
+    if std::env::var(CHILD).is_ok() {
+        return reads_bounds_twice();
+    }
+    let fakes = Fakes::start()?;
+    fakes.read(
+        "an_audience_sends_a_metadata_identity_token_to_the_store",
+        &[
+            ("CTX_GITHUB_EVENTS_URL", fakes.url()),
+            (AUDIENCE, "event-store".to_owned()),
+        ],
+    )?;
+    let bearer = Some(format!("Bearer {TOKEN}"));
+    assert_eq!(fakes.authorizations()?, [bearer.clone(), bearer]);
+    let metadata = fakes
+        .metadata
+        .lock()
+        .map_err(|_| anyhow!("the metadata server's log was poisoned"))?;
+    // One token serves both reads.
+    assert_eq!(metadata.len(), 1);
+    for received in metadata.iter() {
+        assert_eq!(received.flavor.as_deref(), Some("Google"));
+        assert_eq!(
+            received.query,
+            BTreeMap::from([
+                ("audience".to_owned(), "event-store".to_owned()),
+                ("format".to_owned(), "full".to_owned()),
+            ])
+        );
+        assert_eq!(received.authorization, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn no_audience_sends_no_authorization() -> Result<()> {
+    if std::env::var(CHILD).is_ok() {
+        return reads_bounds_twice();
+    }
+    let fakes = Fakes::start()?;
+    fakes.read(
+        "no_audience_sends_no_authorization",
+        &[("CTX_GITHUB_EVENTS_URL", fakes.url())],
+    )?;
+    assert_eq!(fakes.authorizations()?, [None::<String>, None]);
+    assert!(fakes
+        .metadata
+        .lock()
+        .map_err(|_| anyhow!("the metadata server's log was poisoned"))?
+        .is_empty());
+    Ok(())
+}
+
+/// A host name only the address setting resolves: `.invalid` never resolves in DNS.
+#[test]
+fn an_address_pins_the_store_host() -> Result<()> {
+    if std::env::var(CHILD).is_ok() {
+        return reads_bounds_twice();
+    }
+    let fakes = Fakes::start()?;
+    let port = fakes.address.port();
+    fakes.read(
+        "an_address_pins_the_store_host",
+        &[
+            (
+                "CTX_GITHUB_EVENTS_URL",
+                format!("http://events.invalid:{port}/"),
+            ),
+            (ADDRESS, "127.0.0.1".to_owned()),
+        ],
+    )?;
+    assert_eq!(fakes.authorizations()?.len(), 2);
+    // An address with a port overrides the URL's port too.
+    fakes.read(
+        "an_address_pins_the_store_host",
+        &[
+            ("CTX_GITHUB_EVENTS_URL", "http://events.invalid/".to_owned()),
+            (ADDRESS, format!("127.0.0.1:{port}")),
+        ],
+    )?;
+    assert_eq!(fakes.authorizations()?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn an_address_that_is_not_an_ip_is_refused() -> Result<()> {
+    if std::env::var(CHILD).is_ok() {
+        let error = Mode::load()
+            .err()
+            .context("an address that is not an IP was accepted")?;
+        assert!(format!("{error:#}").contains(ADDRESS), "{error:#}");
+        return Ok(());
+    }
+    let fakes = Fakes::start()?;
+    for address in [
+        "events.example.org",
+        "127.0.0.1:port",
+        "",
+        "127.0.0.1:443:1",
+    ] {
+        fakes.read(
+            "an_address_that_is_not_an_ip_is_refused",
+            &[
+                ("CTX_GITHUB_EVENTS_URL", fakes.url()),
+                (ADDRESS, address.to_owned()),
+            ],
+        )?;
+    }
+    assert!(fakes.authorizations()?.is_empty());
     Ok(())
 }
