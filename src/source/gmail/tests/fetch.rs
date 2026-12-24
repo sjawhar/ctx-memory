@@ -127,6 +127,43 @@ fn the_overlap_reads_a_new_message_and_skips_one_already_seen() -> Result<()> {
     Ok(())
 }
 
+/// Gmail's search reads `after:<t>` as a second and also answers a message dated at second
+/// `t - 1` (seen live on 2026-12-24: a message at 21:40:05Z came back for `after:…405` and
+/// `after:…406`, not for `after:…407`). Such a message is older than the overlap, so the
+/// fetch stores it no second time and reads none of it, whether or not the cursor still names
+/// it; only the one new message of the hour is read.
+#[test]
+fn a_message_dated_a_second_before_the_search_cutoff_is_not_stored_again() -> Result<()> {
+    let edge = message("00000000000000d1", "2026-10-25T16:29:59Z", "edge")?;
+    let new = message("00000000000000d2", "2026-10-25T17:20:00Z", "new")?;
+    for cursor in [
+        "2026-10-25T17:30:00Z;00000000000000d1",
+        "2026-10-25T17:30:00Z;",
+    ] {
+        let api = FakeGmailApi::listing(&[edge.clone(), new.clone()])?;
+        let messages = run_fetch(&api, &fetch_request(Some(cursor))?)?;
+
+        assert_eq!(pointers(&messages), ["gmail:00000000000000d2"], "{cursor}");
+        assert_eq!(
+            api.calls(),
+            [
+                search("2026-10-25T16:30:00Z")?,
+                "message 00000000000000d2 PLAIN_TEXT".to_owned()
+            ],
+            "{cursor}"
+        );
+        assert_eq!(
+            stream_end(&messages),
+            Some((
+                StreamStatus::Ok,
+                Some("2026-10-25T18:00:00Z;00000000000000d2".to_owned())
+            )),
+            "{cursor}"
+        );
+    }
+    Ok(())
+}
+
 /// A message that arrived after the window end, at a time a clock has reached, is not stored
 /// and not seen, so the cursor does not name it; the next fetch, which lists from an hour before
 /// this window's end, reads and stores it.
