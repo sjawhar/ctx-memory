@@ -355,6 +355,7 @@ fn facts_after_stop(stopped: bool, budget: u32) -> Result<FactObservation> {
         super::super::facts::ItemReads {
             active: &numbers,
             parents: &[],
+            event_only: false,
         },
         &mut facts,
         at(WINDOW_END)?,

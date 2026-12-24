@@ -18,9 +18,21 @@
 //! remaining rate limit bounds the reads for each installation. A stopped stream keeps where
 //! its feed resumes and the time it is stored through (`<resume>@<stored>`). The next run
 //! starts where the whole-run budget stopped, not where a repository used its own budget.
+//!
+//! With `CTX_GITHUB_EVENTS=on`, one paged `ClickHouse` window covers the configured installations.
+//! Each stream reopens a ten-minute overlap and keeps delivery keys alongside its published
+//! cursor. Records use the same builders as the REST path. The last version of an item in the
+//! window wins; a deletion drops an earlier version from this window and does not write a
+//! tombstone for content already stored. A marker reads only the named object. Missing bodies,
+//! incomplete backfills and gaps before the first retained event use the REST path for that
+//! repository. A stale store holds cursors without fetching; a quiet installed repository
+//! makes neither REST nor GraphQL requests. Public repositories without an installation still
+//! use REST. Shadow mode compares against the same REST run without changing its output or
+//! writing any event cursor.
 
 mod activity;
 mod api;
+mod bus;
 pub(crate) mod capture;
 mod collect;
 mod comments;
@@ -436,28 +448,34 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     out: &mut Out<'_>,
     governor: &mut Governor,
 ) -> Result<()> {
+    let Some((planned, mode)) =
+        source_plan(request, config, installations, excluded, api, out, governor)?
+    else {
+        return Ok(());
+    };
     let Planned {
         repos,
         public_ids,
+        uninstalled_ids,
         withheld,
         any_throttled,
         listing_unread,
         streams,
         unreached,
         mut state,
-    } = plan(
-        request,
-        config,
-        installations,
-        excluded,
-        api,
-        out.sink,
-        governor,
-    )?;
+    } = planned;
     let rule = config.rule()?;
     let asked = rule.as_ref().map_or(Asked::All, |_| Asked::ItemsOnly);
-    let unchanged =
-        unchanged_repositories(&repos, request, &state, api, out.sink, asked, governor)?;
+    let unchanged = if matches!(mode, ReadMode::Events(_)) {
+        let public: Vec<_> = repos
+            .iter()
+            .filter(|(_, repo)| uninstalled_ids.contains(&repo.id))
+            .cloned()
+            .collect();
+        unchanged_repositories(&public, request, &state, api, out.sink, asked, governor)?
+    } else {
+        unchanged_repositories(&repos, request, &state, api, out.sink, asked, governor)?
+    };
     if rule.is_some() {
         for gap in listing_unread {
             (out.log)(Event::FactsUnread(gap));
@@ -481,13 +499,15 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     // A start at a repository the deployment excludes is no start: that repository is not read.
     let unplanned = previous.filter(|first| !streams.contains(first) && !withheld.contains(first));
     let first_stopped = read_repositories(
-        &RepositoryPass {
+        &mut RepositoryPass {
             repos: &repos,
             public_ids: &public_ids,
             unchanged: &unchanged,
             start,
             repo_budget: config.repo_budget,
             config,
+            uninstalled_ids: &uninstalled_ids,
+            mode,
         },
         &hold,
         api,
@@ -508,6 +528,203 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     )
 }
 
+enum ReadMode {
+    Rest,
+    Events(bus::Run),
+    Shadow(bus::Shadow),
+}
+
+type SourcePlan = (Planned, ReadMode);
+
+fn source_plan<C: GithubApi + ?Sized>(
+    request: &FetchRequest,
+    config: &GithubConfig,
+    installations: &[u64],
+    excluded: &Excluded,
+    api: &C,
+    out: &mut Out<'_>,
+    governor: &mut Governor,
+) -> Result<Option<SourcePlan>> {
+    let mode = bus::Mode::load()?;
+    if let bus::Mode::Events(store) = mode {
+        let window = match store.bounds(chrono::Utc::now())? {
+            bus::Liveness::Live(mut window) => {
+                window.to = window.to.min(request.window_end);
+                window
+            }
+            bus::Liveness::Stale(newest) => {
+                hold_stale(request, excluded, newest, out)?;
+                return Ok(None);
+            }
+        };
+        let (planned, batch) = plan_event_run(
+            request,
+            config,
+            installations,
+            excluded,
+            api,
+            out,
+            EventPlan {
+                governor,
+                store,
+                window,
+            },
+        )?;
+        return Ok(Some((
+            planned,
+            ReadMode::Events(bus::Run::new(window, batch)),
+        )));
+    }
+    let planned = plan(
+        request,
+        config,
+        installations,
+        excluded,
+        api,
+        out.sink,
+        governor,
+    )?;
+    let mode = match mode {
+        bus::Mode::Shadow(store) => ReadMode::Shadow(bus::Shadow::open(
+            store,
+            &planned,
+            request,
+            chrono::Utc::now(),
+        )),
+        _ => ReadMode::Rest,
+    };
+    Ok(Some((planned, mode)))
+}
+
+struct EventPlan<'a> {
+    governor: &'a mut Governor,
+    store: bus::Store,
+    window: bus::Window,
+}
+
+fn plan_event_run<C: GithubApi + ?Sized>(
+    request: &FetchRequest,
+    config: &GithubConfig,
+    installations: &[u64],
+    excluded: &Excluded,
+    api: &C,
+    out: &mut Out<'_>,
+    plan: EventPlan<'_>,
+) -> Result<(Planned, bus::Batch)> {
+    let EventPlan {
+        governor,
+        store,
+        window,
+    } = plan;
+    let (mut state, warnings) = State::load(&request.state_dir)?;
+    let scope = bus::scope(&store, installations, request, excluded)?;
+    if state
+        .catalog
+        .as_ref()
+        .is_some_and(|catalog| catalog.scope != scope)
+    {
+        state.events.clear();
+        state.catalog = None;
+    }
+    let existing = state
+        .catalog
+        .as_ref()
+        .filter(|catalog| catalog.scope == scope && window.can_resume(catalog.checked));
+    let options = if let Some(catalog) = existing {
+        let repos = catalog.repos.values().flatten();
+        let from = window.start(request, &state, repos.clone());
+        let batch = store.window(window, from, bus::owners(repos))?;
+        let reuse = !batch.refreshes(installations, catalog, request, window.to);
+        Some((batch, reuse))
+    } else {
+        None
+    };
+    let reuse = options.as_ref().is_some_and(|(_, reuse)| *reuse);
+    let planned = planning::plan_events(
+        request,
+        config,
+        installations,
+        excluded,
+        api,
+        out.sink,
+        bus::Discovery {
+            governor,
+            state,
+            warnings,
+            scope,
+            to: window.to,
+            reuse,
+        },
+    )?;
+    let batch = if let Some((batch, _)) = options {
+        batch
+    } else {
+        let repos = planned
+            .repos
+            .iter()
+            .filter(|(_, repo)| !planned.uninstalled_ids.contains(&repo.id))
+            .map(|(_, repo)| repo);
+        let from = window.start(request, &planned.state, repos.clone());
+        store.window(window, from, bus::owners(repos))?
+    };
+    Ok((planned, batch))
+}
+
+fn hold_stale(
+    request: &FetchRequest,
+    excluded: &Excluded,
+    newest: Option<chrono::DateTime<chrono::Utc>>,
+    out: &mut Out<'_>,
+) -> Result<()> {
+    let since = newest.map_or_else(|| "unknown".to_owned(), |time| time.to_rfc3339());
+    eprintln!("ctx fetch: source github: stale since {since}");
+    eprintln!("ctx fetch: source github: events=0 rest=0");
+    let (state, _) = State::load(&request.state_dir)?;
+    let patterns = planning::Patterns::new(request)?;
+    let streams: Vec<_> = request
+        .cursors
+        .keys()
+        .filter(|stream| {
+            stream
+                .strip_prefix("github:")
+                .is_some_and(|repo| !patterns.exclude_whole(repo))
+                && (excluded.ids.is_empty()
+                    || state
+                        .ids
+                        .get(*stream)
+                        .is_some_and(|id| !excluded.ids.contains(id)))
+        })
+        .cloned()
+        .collect();
+    (out.sink)(Message::Hello {
+        protocol: PROTOCOL_VERSION,
+        scheme: request.source.scheme.clone(),
+        ops: OPS.to_vec(),
+        verbatim: true,
+        unlisted: streams.is_empty(),
+        streams: streams.clone(),
+    })?;
+    for stream in streams {
+        log_request_counts(
+            out,
+            &stream,
+            (RestCounts::default(), 0),
+            Some("event-store-stale"),
+        );
+        let cursor = request
+            .cursors
+            .get(&stream)
+            .context("stale stream has no stored cursor")?;
+        super::emit_stream_with_stop(
+            &stream,
+            Ok((Vec::<Warning>::new(), Vec::new(), cursor.clone())),
+            true,
+            out.sink,
+        )?;
+    }
+    Ok(())
+}
+
 struct RepositoryPass<'a> {
     repos: &'a [(u64, Repo)],
     public_ids: &'a BTreeSet<u64>,
@@ -515,10 +732,12 @@ struct RepositoryPass<'a> {
     start: usize,
     repo_budget: u32,
     config: &'a GithubConfig,
+    uninstalled_ids: &'a BTreeSet<u64>,
+    mode: ReadMode,
 }
 
-impl RepositoryPass<'_> {
-    fn comment_mode(&self, repo: &Repo, stream: &str) -> collect::CommentMode<'_> {
+impl<'a> RepositoryPass<'a> {
+    fn comment_mode(&self, repo: &Repo, stream: &str) -> collect::CommentMode<'a> {
         if self.config.reads_repository_comments(repo) {
             collect::CommentMode::Repository {
                 unchanged: self.unchanged.get(stream),
@@ -541,8 +760,9 @@ fn refresh_installation<C: GithubApi + ?Sized>(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)] // One loop owns the token, quota and terminal message for each repository.
 fn read_repositories<C: GithubApi + ?Sized>(
-    pass: &RepositoryPass<'_>,
+    pass: &mut RepositoryPass<'_>,
     hold: &Hold<'_>,
     api: &C,
     governor: &mut Governor,
@@ -577,6 +797,13 @@ fn read_repositories<C: GithubApi + ?Sized>(
         } else {
             Vec::new()
         };
+        let selection = match &pass.mode {
+            ReadMode::Events(events) if !pass.uninstalled_ids.contains(&repo.id) => Some((
+                events.select(repo, request, &state.events),
+                events.window.to,
+            )),
+            _ => None,
+        };
         let result = if let Some(reason) = blocked {
             held_after_limit(hold, repo, kept, reason, None)
         } else if let Some(head) = head {
@@ -587,6 +814,22 @@ fn read_repositories<C: GithubApi + ?Sized>(
                 repo,
                 &mut reader,
             ))
+        } else if let Some((selected, to)) = selection
+            .as_ref()
+            .filter(|(selected, _)| !selected.fallback)
+        {
+            collect_bus_repo(
+                repo,
+                collect::RepoWindow {
+                    request,
+                    exclusion: hold.exclusion,
+                    comment_mode,
+                },
+                selected,
+                *to,
+                facts,
+                &mut reader,
+            )
         } else {
             refresh_installation(api, &mut reading, *installation).and_then(|()| {
                 collect_repo(
@@ -605,6 +848,19 @@ fn read_repositories<C: GithubApi + ?Sized>(
             })
         };
         let counts = (reader.rest_counts, reader.graphql_items);
+        let (event_count, checkpoint) = events_checkpoint(
+            selection,
+            &result,
+            request.cursors.get(&stream),
+            matches!(facts, Facts::Held) || reader.globally_stopped(),
+        );
+        if let ReadMode::Events(events) = &mut pass.mode {
+            events.count += event_count;
+            events.rest += u64::from(counts.0.total());
+        }
+        if let Some(checkpoint) = checkpoint {
+            state.events.insert(stream.clone(), checkpoint);
+        }
         let collected = match result {
             Err(error) if !pass.public_ids.contains(&repo.id) => {
                 match error.downcast::<RepositoryReadMissing>() {
@@ -632,6 +888,11 @@ fn read_repositories<C: GithubApi + ?Sized>(
             _ => collected,
         };
         let facts_held = blocked.is_none() && matches!(facts, Facts::Held);
+        if let (ReadMode::Shadow(shadow), Ok(collected)) = (&mut pass.mode, &collected) {
+            if !pass.uninstalled_ids.contains(&repo.id) {
+                shadow.compare(repo, request, hold.exclusion, collected);
+            }
+        }
         state.note_comment_coverage(&stream, comment_mode, collected.as_ref().ok(), out.log);
         log_request_counts(
             out,
@@ -648,7 +909,76 @@ fn read_repositories<C: GithubApi + ?Sized>(
         emit_repository(&stream, collected, facts_held, out)?;
     }
     finish_missing_reads(missing, api, governor, state, facts, out)?;
+    match std::mem::replace(&mut pass.mode, ReadMode::Rest) {
+        ReadMode::Events(events) => eprintln!(
+            "ctx fetch: source github: events={} rest={}",
+            events.count, events.rest
+        ),
+        ReadMode::Shadow(shadow) => shadow.report(),
+        ReadMode::Rest => {}
+    }
     Ok(first_stopped)
+}
+
+fn collect_bus_repo<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    window: collect::RepoWindow<'_>,
+    selected: &bus::Selection<'_>,
+    to: chrono::DateTime<chrono::Utc>,
+    facts: &mut Facts<'_>,
+    reader: &mut Reader<'_, C>,
+) -> Result<Collected> {
+    let cursor = window
+        .request
+        .cursors
+        .get(&stream_id(repo))
+        .context("event stream has no stored cursor")?;
+    let since = selected
+        .position
+        .as_ref()
+        .context("event stream has no REST position")?
+        .stored;
+    let (mut collected, head) = collect::collect_events(
+        bus::changes::Projection {
+            repo,
+            window,
+            since,
+            resumes_events: selected.resumes_events(),
+        },
+        &selected.events,
+        cursor,
+        facts,
+        reader,
+    )?;
+    if event_complete(&collected) && !matches!(facts, Facts::Held) {
+        collected.cursor = selected.cursor(to, head);
+    }
+    Ok(collected)
+}
+
+fn events_checkpoint(
+    selection: Option<(bus::Selection<'_>, chrono::DateTime<chrono::Utc>)>,
+    result: &Result<Collected>,
+    given: Option<&String>,
+    held: bool,
+) -> (usize, Option<cursor_state::EventCursor>) {
+    let Some((selected, to)) = selection else {
+        return (0, None);
+    };
+    let checkpoint = result
+        .as_ref()
+        .ok()
+        .filter(|collected| {
+            !held
+                && event_complete(collected)
+                && (given != Some(&collected.cursor) || collected.records.is_empty())
+        })
+        .map(|collected| selected.checkpoint(&collected.cursor, to));
+    (selected.events.len(), checkpoint)
+}
+
+fn event_complete(collected: &Collected) -> bool {
+    collected.stop.is_none() && collected.held == 0 && !collected.facts_left
 }
 
 fn emit_unchanged(

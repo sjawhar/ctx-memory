@@ -552,7 +552,7 @@ impl App {
 }
 
 /// One repository the app may read, with the branch its commits follow.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct Repo {
     /// GitHub's numeric id of the repository, which a rename or a transfer does not change.
     pub id: u64,
@@ -1287,7 +1287,8 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
             && number
                 .parse::<u64>()
                 .is_ok_and(|number| body.get("number").and_then(Value::as_u64) == Some(number))
-    }) {
+    }) || named_followup(body, url)
+    {
         return Ok(Payload {
             items: vec![body.clone()],
             total: None,
@@ -1295,6 +1296,24 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
         });
     }
     bail!("GitHub answered an unrecognized page body, to GET {url}")
+}
+
+fn named_followup(body: &Value, url: &str) -> bool {
+    let Some((path, id)) = url.rsplit_once('/') else {
+        return false;
+    };
+    let matched = path.ends_with("/issues/comments")
+        || path.ends_with("/pulls/comments")
+        || path
+            .strip_suffix("/reviews")
+            .and_then(|path| path.rsplit_once('/'))
+            .is_some_and(|(parent, number)| {
+                parent.ends_with("/pulls") && number.parse::<u64>().is_ok()
+            });
+    matched
+        && id
+            .parse::<u64>()
+            .is_ok_and(|id| body.get("id").and_then(Value::as_u64) == Some(id))
 }
 
 /// Reads a REST response once. Gateways can send JSON, plain text, or no complete body.
@@ -1576,6 +1595,29 @@ mod tests {
         }
         map
     }
+    #[test]
+    fn named_issue_comment_is_read_as_one_item() -> anyhow::Result<()> {
+        named_object("issues/comments/8")
+    }
+
+    #[test]
+    fn named_pull_request_review_is_read_as_one_item() -> anyhow::Result<()> {
+        named_object("pulls/7/reviews/8")
+    }
+
+    #[test]
+    fn named_review_comment_is_read_as_one_item() -> anyhow::Result<()> {
+        named_object("pulls/comments/8")
+    }
+
+    fn named_object(path: &str) -> anyhow::Result<()> {
+        let url = format!("https://api.github.com/repos/example-org/tasks/{path}");
+        let item = serde_json::json!({"id": 8, "body": "an example"});
+        assert!(super::page_payload(&serde_json::json!({"id": 9}), &url).is_err());
+        assert_eq!(super::page_payload(&item, &url)?.items, vec![item]);
+        Ok(())
+    }
+
     #[test]
     fn a_graphql_200_secondary_limit_is_throttled() {
         let body =

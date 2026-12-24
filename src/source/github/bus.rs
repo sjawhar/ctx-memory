@@ -1,0 +1,716 @@
+//! The read-only `ClickHouse` endpoint and the GitHub delivery envelope it stores.
+
+pub(super) mod changes;
+mod shadow;
+pub(super) use shadow::Shadow;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader};
+use std::time::Duration;
+
+use anyhow::{bail, Context as _, Result};
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
+use reqwest::blocking::Client;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+
+use crate::api::github::Repo;
+
+use super::cursor_state::Position;
+use super::public::Named;
+use super::{records::stream_id, FetchRequest};
+
+const ENABLE: &str = "CTX_GITHUB_EVENTS";
+const URL: &str = "CTX_GITHUB_EVENTS_URL";
+const PROXY: &str = "CTX_GITHUB_EVENTS_PROXY";
+const PREFIX: &str = "notifications.github.";
+const PAGE: usize = 20_000;
+pub(super) const OVERLAP: TimeDelta = TimeDelta::minutes(10);
+const DELAY: TimeDelta = TimeDelta::minutes(1);
+// Two ordinary 15-minute fetch intervals, plus the separate replay overlap.
+const MAX_CATCH_UP: TimeDelta = TimeDelta::minutes(30);
+
+// The global lane is also the liveness signal: a quiet owner is not a stale store. Read the
+// first row using the table order, independently of the one-hour filter on the latest write.
+const BOUNDS_SQL: &str = "SELECT toString(maxOrNull(written_at)) AS newest, \
+    toString((SELECT written_at FROM events.github_lane ORDER BY written_at LIMIT 1)) AS oldest \
+    FROM events.github_lane WHERE written_at > now64(3, 'UTC') - INTERVAL 1 HOUR FORMAT JSONEachRow";
+
+pub(super) enum Mode {
+    Rest,
+    Events(Store),
+    Shadow(Result<Store>),
+}
+
+impl Mode {
+    pub(super) fn load() -> Result<Self> {
+        let setting = super::super::environment(ENABLE)?;
+        let shadow = setting.as_deref() == Some("shadow");
+        if !shadow && setting.as_deref() != Some("on") {
+            return Ok(Self::Rest);
+        }
+        if shadow {
+            Ok(Self::Shadow(Store::load()))
+        } else {
+            Store::load().map(Self::Events)
+        }
+    }
+}
+
+pub(super) struct Store {
+    client: Client,
+    url: reqwest::Url,
+}
+
+impl Store {
+    fn load() -> Result<Self> {
+        let url =
+            super::super::environment(URL)?.with_context(|| format!("set {URL} for {ENABLE}"))?;
+        let url = reqwest::Url::parse(&url)
+            .ok()
+            .filter(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+            .with_context(|| {
+                format!("{URL} must be an HTTP endpoint without credentials, a query or a fragment")
+            })?;
+        let mut client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(75));
+        if let Some(proxy) = super::super::environment(PROXY)? {
+            let proxy =
+                reqwest::Proxy::all(proxy).map_err(|_| anyhow::anyhow!("invalid {PROXY}"))?;
+            client = client.proxy(proxy);
+        }
+        Ok(Self {
+            client: client
+                .build()
+                .context("opening GitHub event-store HTTP client")?,
+            url,
+        })
+    }
+
+    fn query(
+        &self,
+        sql: &str,
+        params: &[(String, String)],
+    ) -> Result<impl Iterator<Item = Result<String>>> {
+        let response = self
+            .client
+            .post(self.url.clone())
+            .query(params)
+            .body(sql.to_owned())
+            .send()
+            .map_err(reqwest::Error::without_url)
+            .context("reading GitHub event store")?;
+        if !response.status().is_success() {
+            bail!("GitHub event store returned HTTP {}", response.status());
+        }
+        Ok(BufReader::new(response)
+            .lines()
+            .map(|line| line.context("reading an event-store row")))
+    }
+
+    pub(super) fn bounds(&self, now: DateTime<Utc>) -> Result<Liveness> {
+        let mut lines = self.query(BOUNDS_SQL, &[])?;
+        let line = lines
+            .next()
+            .context("event store did not return a liveness row")??;
+        let bounds: Bounds = serde_json::from_str(&line).context("reading event-store bounds")?;
+        let Some(newest) = bounds.newest.filter(|newest| *newest >= now - OVERLAP) else {
+            return Ok(Liveness::Stale(bounds.newest));
+        };
+        let oldest = bounds
+            .oldest
+            .context("event store returned a newest row with no oldest row")?;
+        Ok(Liveness::Live(Window {
+            oldest,
+            to: (now - DELAY).min(newest),
+        }))
+    }
+
+    /// Reads the owners together, not one query per repository. When a full page ends on a
+    /// repeated sort key, reread that boundary from before the key; do not skip tied rows.
+    pub(super) fn window(
+        &self,
+        window: Window,
+        from: DateTime<Utc>,
+        owners: BTreeSet<String>,
+    ) -> Result<Batch> {
+        let mut sql = String::from("SELECT subject, toString(written_at) AS written_at, body FROM events.github_lane WHERE (\
+            subject IN ('notifications.github.unknown.unknown.installation', 'notifications.github.unknown.unknown.installation_repositories')");
+        let mut params = vec![
+            ("param_last_w".to_owned(), sql_time(from)),
+            ("param_last_s".to_owned(), String::new()),
+            ("param_to".to_owned(), sql_time(window.to)),
+        ];
+        for (index, owner) in owners.into_iter().enumerate() {
+            write!(
+                sql,
+                " OR startsWith(lowerASCII(subject), {{owner{index}:String}})"
+            )?;
+            params.push((
+                format!("param_owner{index}"),
+                format!("{PREFIX}{}.", owner.to_ascii_lowercase()),
+            ));
+        }
+        write!(sql, ") AND (written_at, subject) > ({{last_w:DateTime64(3, 'UTC')}}, {{last_s:String}}) \
+            AND written_at <= {{to:DateTime64(3, 'UTC')}} ORDER BY written_at, subject LIMIT {PAGE} FORMAT JSONEachRow")?;
+        let mut batch = Batch::default();
+        let mut seen = BTreeSet::new();
+        loop {
+            // Decode the page incrementally. Keep only the last group until we know whether
+            // the SQL LIMIT cut it in half; the next page rereads that group if it did.
+            let mut current = None;
+            let mut group = Vec::new();
+            let mut count = 0;
+            let mut resume = None;
+            for line in self.query(&sql, &params)? {
+                let row: Row =
+                    serde_json::from_str(&line?).context("reading GitHub event-store row")?;
+                let key = (row.written_at, row.subject);
+                if current.as_ref() != Some(&key) {
+                    if let Some(previous) = current.replace(key) {
+                        resume = Some(previous);
+                        batch.add(&mut seen, group.drain(..));
+                    }
+                }
+                if let Some(event) = Event::parse(
+                    current.as_ref().context("missing event sort key")?,
+                    &row.body,
+                )? {
+                    group.push(event);
+                }
+                count += 1;
+            }
+            if count < PAGE {
+                batch.add(&mut seen, group);
+                break;
+            }
+            let (time, subject) = resume.context("too many GitHub lane rows with one sort key")?;
+            let mut first = params.iter_mut();
+            first.next().context("missing time parameter")?.1 = sql_time(time);
+            first.next().context("missing subject parameter")?.1 = subject;
+        }
+        Ok(batch)
+    }
+}
+
+fn sql_time(time: DateTime<Utc>) -> String {
+    time.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+}
+
+fn time(raw: &str) -> Result<DateTime<Utc>, chrono::ParseError> {
+    NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f").map(|value| value.and_utc())
+}
+
+fn read_time<'de, D: Deserializer<'de>>(d: D) -> Result<DateTime<Utc>, D::Error> {
+    time(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+}
+
+fn optional_time<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DateTime<Utc>>, D::Error> {
+    Option::<String>::deserialize(d)?
+        .as_deref()
+        .map(time)
+        .transpose()
+        .map_err(serde::de::Error::custom)
+}
+
+#[derive(Deserialize)]
+struct Bounds {
+    #[serde(deserialize_with = "optional_time")]
+    newest: Option<DateTime<Utc>>,
+    #[serde(deserialize_with = "optional_time")]
+    oldest: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Window {
+    pub(super) oldest: DateTime<Utc>,
+    pub(super) to: DateTime<Utc>,
+}
+
+impl Window {
+    pub(super) fn can_resume(self, cursor: DateTime<Utc>) -> bool {
+        cursor >= self.oldest && cursor >= self.to - MAX_CATCH_UP
+    }
+
+    pub(super) fn start<'a>(
+        self,
+        request: &FetchRequest,
+        state: &super::State,
+        repos: impl IntoIterator<Item = &'a Repo>,
+    ) -> DateTime<Utc> {
+        let catalog = state.catalog.as_ref().map(|catalog| catalog.checked);
+        repos
+            .into_iter()
+            .filter_map(|repo| {
+                let stream = stream_id(repo);
+                let cursor = request.cursors.get(&stream)?;
+                state
+                    .events
+                    .get(&stream)
+                    .filter(|event| &event.cursor == cursor)
+                    .map(|event| event.to)
+                    .or_else(|| super::super::cursor_time(cursor))
+            })
+            .chain(catalog)
+            .filter(|cursor| self.can_resume(*cursor))
+            .fold(self.to, DateTime::min)
+            - OVERLAP
+    }
+}
+
+pub(super) enum Liveness {
+    Live(Window),
+    Stale(Option<DateTime<Utc>>),
+}
+
+#[derive(Deserialize)]
+struct Row {
+    subject: String,
+    #[serde(deserialize_with = "read_time")]
+    written_at: DateTime<Utc>,
+    body: String,
+}
+
+#[derive(Default, Deserialize)]
+struct Payload {
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    installation_id: String,
+    #[serde(default)]
+    repository_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PayloadWire {
+    Text(String),
+    Map(Payload),
+}
+
+#[derive(Deserialize)]
+struct Envelope {
+    source: String,
+    dedupe_key: String,
+    #[serde(default)]
+    github_event: String,
+    github_body: Option<String>,
+    github_body_omitted: Option<Omitted>,
+    payload: Option<PayloadWire>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Omitted {
+    pub(super) repository: String,
+    pub(super) event: String,
+    #[serde(default)]
+    pub(super) action: String,
+    #[serde(default)]
+    pub(super) object_id: String,
+    #[serde(default)]
+    pub(super) object_name: String,
+    #[serde(default)]
+    pub(super) number: Option<MarkerNumber>,
+    #[serde(default)]
+    pub(super) head_sha: String,
+    #[serde(default)]
+    pub(super) before: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum MarkerNumber {
+    Number(u64),
+    Text(String),
+}
+
+impl MarkerNumber {
+    pub(super) fn value(&self) -> Option<u64> {
+        match self {
+            Self::Number(number) => Some(*number),
+            Self::Text(number) => number.parse().ok(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Issue,
+    Pull,
+    Comment,
+    Review,
+    ReviewComment,
+    Push,
+    SubIssue,
+    Check,
+    Repository,
+    Installation,
+    Other,
+}
+
+impl Kind {
+    fn webhook(kind: &str) -> Self {
+        match kind {
+            "issues" => Self::Issue,
+            "pull_request" => Self::Pull,
+            "issue_comment" => Self::Comment,
+            "pull_request_review" => Self::Review,
+            "pull_request_review_comment" => Self::ReviewComment,
+            "push" => Self::Push,
+            "sub_issues" => Self::SubIssue,
+            "repository" => Self::Repository,
+            "installation" | "installation_repositories" => Self::Installation,
+            _ => Self::Other,
+        }
+    }
+}
+
+pub(super) struct Event {
+    pub(super) key: String,
+    pub(super) at: DateTime<Utc>,
+    pub(super) kind: Kind,
+    pub(super) body: Option<Value>,
+    pub(super) omitted: Option<Omitted>,
+    pub(super) repo: Option<Named>,
+    pub(super) repo_id: Option<u64>,
+    pub(super) installation: Option<u64>,
+    pub(super) check_item: Option<u64>,
+}
+
+impl Event {
+    fn parse((at, subject): &(DateTime<Utc>, String), row: &str) -> Result<Option<Self>> {
+        let envelope: Envelope =
+            serde_json::from_str(row).context("reading a GitHub event envelope")?;
+        if envelope.source != "github" || envelope.dedupe_key.is_empty() {
+            return Ok(None);
+        }
+        let mut topic = subject.strip_prefix(PREFIX).unwrap_or_default().split('.');
+        let (owner, repository) = (
+            topic.next().unwrap_or_default(),
+            topic.next().unwrap_or_default(),
+        );
+        let subject_kind = topic.next().unwrap_or_default();
+        let topic_number = topic.next().and_then(|value| value.parse().ok());
+        let tail = topic.next();
+        let github_kind = envelope
+            .github_body_omitted
+            .as_ref()
+            .map_or(envelope.github_event.as_str(), |marker| {
+                marker.event.as_str()
+            });
+        let payload = match envelope.payload {
+            Some(PayloadWire::Text(text)) => serde_json::from_str(&text).unwrap_or_default(),
+            Some(PayloadWire::Map(map)) => map,
+            None => Payload::default(),
+        };
+        let body = envelope
+            .github_body
+            .as_deref()
+            .map(serde_json::from_str::<Value>)
+            .transpose()
+            .context("reading the body of a GitHub delivery")?;
+        let kind = if github_kind.is_empty() {
+            match (payload.kind.as_str(), subject_kind, tail) {
+                (_, "pr", Some("checks")) => Kind::Check,
+                ("repository", _, _) => Kind::Repository,
+                ("installation" | "installation_repositories", _, _) => Kind::Installation,
+                ("ci" | "checks" | "stream" | "workflow" | "job", _, _) => Kind::Other,
+                (_, "issue", _) => Kind::Issue,
+                (_, "pr", _) => Kind::Pull,
+                (_, "mention", _) => Kind::Comment,
+                (_, "push", _) => Kind::Push,
+                _ => Kind::Other,
+            }
+        } else {
+            Kind::webhook(github_kind)
+        };
+        if kind == Kind::Other {
+            return Ok(None);
+        }
+        let full_name = body
+            .as_ref()
+            .and_then(|body| body.pointer("/repository/full_name"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                envelope
+                    .github_body_omitted
+                    .as_ref()
+                    .map(|marker| marker.repository.as_str())
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&payload.repo);
+        let repo = Named::parse(full_name).ok().or_else(|| {
+            // Old envelopes without normalized repository metadata can only name an unambiguous
+            // repository via the subject. A body or marker supplies the real spelling.
+            (repository != "unknown")
+                .then(|| Named::parse(&format!("{owner}/{repository}")).ok())
+                .flatten()
+        });
+        let repo_id = body
+            .as_ref()
+            .and_then(|body| body.pointer("/repository/id"))
+            .and_then(Value::as_u64)
+            .or_else(|| payload.repository_id.parse().ok());
+        let installation = body
+            .as_ref()
+            .and_then(|body| body.pointer("/installation/id"))
+            .and_then(Value::as_u64)
+            .or_else(|| payload.installation_id.parse().ok());
+        Ok(Some(Self {
+            key: envelope.dedupe_key,
+            at: *at,
+            kind,
+            body,
+            omitted: envelope.github_body_omitted,
+            repo,
+            repo_id,
+            installation,
+            check_item: (kind == Kind::Check).then_some(topic_number).flatten(),
+        }))
+    }
+
+    pub(super) fn belongs_to(&self, repo: &Repo) -> bool {
+        self.repo_id.is_none_or(|id| id == repo.id)
+    }
+
+    pub(super) fn missing_body(&self) -> bool {
+        self.body.is_none()
+            && self.omitted.is_none()
+            && !matches!(
+                self.kind,
+                Kind::Repository | Kind::Installation | Kind::Check
+            )
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Batch {
+    repos: BTreeMap<String, Vec<Event>>,
+    authority: Vec<Event>,
+}
+
+impl Batch {
+    fn add(&mut self, seen: &mut BTreeSet<String>, events: impl IntoIterator<Item = Event>) {
+        for event in events {
+            if !seen.insert(event.key.clone()) {
+                continue;
+            }
+            if matches!(event.kind, Kind::Installation | Kind::Repository) {
+                self.authority.push(event);
+            } else if let Some(named) = &event.repo {
+                self.repos
+                    .entry(named.stream().to_ascii_lowercase())
+                    .or_default()
+                    .push(event);
+            }
+        }
+    }
+
+    pub(super) fn events(&self, repo: &Repo) -> &[Event] {
+        self.repos
+            .get(&stream_id(repo).to_ascii_lowercase())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn refreshes(
+        &self,
+        installations: &[u64],
+        catalog: &super::cursor_state::Catalog,
+        request: &FetchRequest,
+        to: DateTime<Utc>,
+    ) -> bool {
+        self.authority.iter().any(|event| {
+            event.at > catalog.checked
+                && (event.kind == Kind::Repository
+                    || event
+                        .installation
+                        .is_some_and(|id| installations.contains(&id)))
+        }) || self.repos.iter().any(|(stream, events)| {
+            !catalog
+                .repos
+                .values()
+                .flatten()
+                .any(|repo| stream_id(repo).eq_ignore_ascii_case(stream))
+                && !request
+                    .cursors
+                    .keys()
+                    .any(|known| known.eq_ignore_ascii_case(stream))
+                && events.iter().any(|event| {
+                    event.at > catalog.checked
+                        && event.at <= to
+                        && event
+                            .installation
+                            .is_some_and(|id| installations.contains(&id))
+                })
+        })
+    }
+}
+
+pub(super) fn position(request: &FetchRequest, repo: &Repo) -> Option<Position> {
+    let cursor = request.cursors.get(&stream_id(repo))?;
+    Position::read(Some(cursor), request.window_end, request.backfill_hours).ok()
+}
+
+pub(super) struct Discovery<'a> {
+    pub(super) governor: &'a mut super::Governor,
+    pub(super) state: super::State,
+    pub(super) warnings: Vec<super::Warning>,
+    pub(super) scope: String,
+    pub(super) to: DateTime<Utc>,
+    pub(super) reuse: bool,
+}
+
+pub(super) fn owners<'a>(repos: impl IntoIterator<Item = &'a Repo>) -> BTreeSet<String> {
+    repos
+        .into_iter()
+        .map(|repo| repo.owner.to_ascii_lowercase())
+        .collect()
+}
+
+pub(super) fn scope(
+    store: &Store,
+    installations: &[u64],
+    request: &FetchRequest,
+    excluded: &super::Excluded,
+) -> Result<String> {
+    use sha2::{Digest as _, Sha256};
+    let bytes = serde_json::to_vec(&(
+        store.url.as_str(),
+        installations,
+        &request.exclude,
+        &excluded.ids,
+        &excluded.list_ids,
+    ))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+pub(super) struct Run {
+    pub(super) window: Window,
+    pub(super) batch: Batch,
+    pub(super) count: usize,
+    pub(super) rest: u64,
+}
+
+pub(super) struct Selection<'a> {
+    pub(super) position: Option<Position>,
+    previous: Option<&'a super::cursor_state::EventCursor>,
+    pub(super) events: Vec<&'a Event>,
+    pub(super) fallback: bool,
+}
+
+impl Run {
+    pub(super) fn new(window: Window, batch: Batch) -> Self {
+        Self {
+            window,
+            batch,
+            count: 0,
+            rest: 0,
+        }
+    }
+
+    pub(super) fn select<'a>(
+        &'a self,
+        repo: &Repo,
+        request: &FetchRequest,
+        saved: &'a BTreeMap<String, super::cursor_state::EventCursor>,
+    ) -> Selection<'a> {
+        let stream = stream_id(repo);
+        let position = position(request, repo);
+        let previous = saved
+            .get(&stream)
+            .filter(|state| request.cursors.get(&stream) == Some(&state.cursor));
+        let watermark = previous
+            .map(|cursor| cursor.to)
+            .or_else(|| position.as_ref().map(|position| position.stored));
+        let from = watermark.unwrap_or(self.window.to) - OVERLAP;
+        let events: Vec<_> = self
+            .batch
+            .events(repo)
+            .iter()
+            .filter(|event| {
+                event.at >= from
+                    && event.at <= self.window.to
+                    && event.belongs_to(repo)
+                    && !previous.is_some_and(|previous| previous.seen.contains_key(&event.key))
+            })
+            .collect();
+        let fallback = watermark.is_none_or(|watermark| !self.window.can_resume(watermark))
+            || position.as_ref().is_some_and(|position| {
+                position.after.is_some()
+                    || position.past != 0
+                    || position.reading.is_some()
+                    || position.rewound
+                    || position.resume != position.stored
+            })
+            || events.iter().any(|event| event.missing_body());
+        Selection {
+            position,
+            previous,
+            events,
+            fallback,
+        }
+    }
+}
+
+impl Selection<'_> {
+    pub(super) const fn resumes_events(&self) -> bool {
+        self.previous.is_some()
+    }
+
+    pub(super) fn checkpoint(
+        &self,
+        cursor: &str,
+        to: DateTime<Utc>,
+    ) -> super::cursor_state::EventCursor {
+        let to = self.previous.map_or(to, |previous| previous.to.max(to));
+        let keep = to - OVERLAP;
+        let mut seen = BTreeMap::new();
+        if let Some(previous) = self.previous {
+            seen.extend(
+                previous
+                    .seen
+                    .iter()
+                    .filter(|(_, at)| **at >= keep)
+                    .map(|(key, at)| (key.clone(), *at)),
+            );
+        }
+        seen.extend(
+            self.events
+                .iter()
+                .filter(|event| event.at >= keep)
+                .map(|event| (event.key.clone(), event.at)),
+        );
+        super::cursor_state::EventCursor {
+            cursor: cursor.to_owned(),
+            to,
+            seen,
+        }
+    }
+
+    pub(super) fn cursor(&self, to: DateTime<Utc>, head: Option<String>) -> String {
+        let time = self
+            .position
+            .as_ref()
+            .map_or(to, |position| position.stored.max(to));
+        let at = time.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+        head.or_else(|| {
+            self.position
+                .as_ref()
+                .and_then(|position| position.head.clone())
+        })
+        .map_or_else(|| at.clone(), |head| format!("feed={at},head={head}@{at}"))
+    }
+}

@@ -48,6 +48,26 @@ pub(super) struct State {
     pub(super) comment_holds: BTreeMap<String, CommentHold>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) comment_parents: BTreeMap<String, CommentParents>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) catalog: Option<Catalog>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) events: BTreeMap<String, EventCursor>,
+}
+
+/// The installation allowlist, never populated from an event alone.
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct Catalog {
+    pub(super) scope: String,
+    pub(super) checked: DateTime<Utc>,
+    pub(super) repos: BTreeMap<u64, Vec<crate::api::github::Repo>>,
+}
+
+/// Overlap keys are useful only after the fetch published the associated stream cursor.
+#[derive(Deserialize, Serialize)]
+pub(super) struct EventCursor {
+    pub(super) cursor: String,
+    pub(super) to: DateTime<Utc>,
+    pub(super) seen: BTreeMap<String, DateTime<Utc>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -138,6 +158,7 @@ impl State {
         self.skips.remove(stream);
         self.comment_holds.remove(stream);
         self.comment_parents.remove(stream);
+        self.events.remove(stream);
     }
 
     /// Forgets every stream this run did not plan, such as a repository the app has left.
@@ -150,6 +171,7 @@ impl State {
             .retain(|stream, _| planned.contains(&**stream));
         self.comment_parents
             .retain(|stream, _| planned.contains(&**stream));
+        self.events.retain(|stream, _| planned.contains(&**stream));
     }
 
     pub(super) fn note_comment_coverage(
