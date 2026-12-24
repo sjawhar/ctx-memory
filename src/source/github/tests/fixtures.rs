@@ -19,6 +19,7 @@ pub(super) use crate::pointer::Schemes;
 pub(super) use super::super::super::{
     FetchRequest, Session, SourceOutcome, SourceRef, StreamStatus,
 };
+use super::super::bus::{Batch, Lane, Liveness, Window};
 use super::super::collect::Governor;
 pub(super) use super::super::cursor_state::{Position, Reading, OLD_ETAGS_FILE, STATE_FILE};
 pub(super) use super::super::events::Event;
@@ -529,6 +530,33 @@ pub(super) fn next_request(earlier: &TestRequest, outcome: &SourceOutcome) -> Re
     Ok(next)
 }
 
+/// A live lane whose first row is later than every time these tests use, as a lane is that
+/// began after their cursors: each installed repository with a cursor is read by its REST
+/// backfill, on every run, and no delivery comes from the lane.
+pub(super) struct LaneAfterTheTests;
+
+impl Lane for LaneAfterTheTests {
+    fn bounds(&self, _now: DateTime<Utc>) -> Result<Liveness> {
+        Ok(Liveness::Live(Window {
+            oldest: DateTime::<Utc>::MAX_UTC,
+            to: DateTime::<Utc>::MAX_UTC,
+        }))
+    }
+
+    fn window(
+        &self,
+        _window: Window,
+        _from: DateTime<Utc>,
+        _owners: BTreeSet<String>,
+    ) -> Result<Batch> {
+        Ok(Batch::default())
+    }
+
+    fn name(&self) -> &str {
+        "a lane after the tests"
+    }
+}
+
 pub(super) fn run(
     api: &FakeGithub,
     request: &TestRequest,
@@ -543,6 +571,26 @@ pub(super) fn run_declaring(
     request: &TestRequest,
     config: &GithubConfig,
     list_ids: Option<&str>,
+) -> Result<SourceOutcome> {
+    run_with(api, request, config, list_ids, &LaneAfterTheTests)
+}
+
+/// [`run`], reading `lane`.
+pub(super) fn run_reading(
+    api: &FakeGithub,
+    request: &TestRequest,
+    config: &GithubConfig,
+    lane: &dyn Lane,
+) -> Result<SourceOutcome> {
+    run_with(api, request, config, None, lane)
+}
+
+fn run_with(
+    api: &FakeGithub,
+    request: &TestRequest,
+    config: &GithubConfig,
+    list_ids: Option<&str>,
+    lane: &dyn Lane,
 ) -> Result<SourceOutcome> {
     let installations = installations(config)?;
     let excluded = Excluded {
@@ -564,6 +612,7 @@ pub(super) fn run_declaring(
         &installations,
         &excluded,
         api,
+        lane,
         &mut Out {
             sink: &mut |message| session.accept(message).map(|_| ()),
             log: &mut |event| api.logged.borrow_mut().push(event),

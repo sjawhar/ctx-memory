@@ -12,7 +12,7 @@ use axum::{
 };
 use chrono::{TimeDelta, Timelike};
 
-use super::super::bus::{Liveness, Mode};
+use super::super::bus::{Lane as _, Liveness, Store};
 use super::super::records::{
     comment_built, commit_built, issue_built, review_built, review_comment_built, Built,
 };
@@ -98,7 +98,12 @@ fn scenario<T: Into<Option<DateTime<Utc>>>>(
     clock: impl FnOnce(DateTime<Utc>) -> (T, Vec<Value>),
     exercise: impl FnOnce(DateTime<Utc>) -> Result<()>,
 ) -> Result<String> {
-    scenario_mode(name, Some("on"), clock, exercise)
+    scenario_mode(name, None, clock, exercise)
+}
+
+/// The fixtures' `run`, in a child, reading the event store its environment names.
+fn run(git: &FakeGithub, request: &TestRequest, config: &GithubConfig) -> Result<SourceOutcome> {
+    run_reading(git, request, config, &Store::load()?)
 }
 
 /// [`scenario`], with the retired `CTX_GITHUB_EVENTS` set to `setting`, or unset.
@@ -960,7 +965,6 @@ impl Fakes {
     fn read(&self, name: &str, environment: &[(&str, String)]) -> Result<()> {
         let output = child(name)?
             .env(CHILD, stamp(Utc::now()))
-            .env("CTX_GITHUB_EVENTS", "on")
             .env("GCE_METADATA_HOST", self.address.to_string())
             .env_remove("CTX_GITHUB_EVENTS_URL")
             .env_remove("CTX_GITHUB_EVENTS_PROXY")
@@ -1000,9 +1004,7 @@ impl Fakes {
 /// The child's side of the tests below: the store loads, and two reads of its bounds find it
 /// live, so a token minted for the first must serve the second.
 fn reads_bounds_twice() -> Result<()> {
-    let Mode::Events(store) = Mode::load()? else {
-        return Err(anyhow!("CTX_GITHUB_EVENTS=on did not load the event store"));
-    };
+    let store = Store::load()?;
     for _ in 0..2 {
         assert!(matches!(store.bounds(Utc::now())?, Liveness::Live(_)));
     }
@@ -1097,7 +1099,7 @@ fn an_address_pins_the_store_host() -> Result<()> {
 #[test]
 fn an_address_that_is_not_an_ip_is_refused() -> Result<()> {
     if std::env::var(CHILD).is_ok() {
-        let error = Mode::load()
+        let error = Store::load()
             .err()
             .context("an address that is not an IP was accepted")?;
         assert!(format!("{error:#}").contains(ADDRESS), "{error:#}");
@@ -1118,6 +1120,25 @@ fn an_address_that_is_not_an_ip_is_refused() -> Result<()> {
             ],
         )?;
     }
+    assert_eq!(fakes.authorizations()?, Vec::<Option<String>>::new());
+    Ok(())
+}
+
+/// Without `CTX_GITHUB_EVENTS_URL` no store loads, and the error names the setting.
+#[test]
+fn no_url_is_refused() -> Result<()> {
+    if std::env::var(CHILD).is_ok() {
+        let error = Store::load()
+            .err()
+            .context("a store loaded without CTX_GITHUB_EVENTS_URL")?;
+        assert!(
+            format!("{error:#}").contains("CTX_GITHUB_EVENTS_URL"),
+            "{error:#}"
+        );
+        return Ok(());
+    }
+    let fakes = Fakes::start()?;
+    fakes.read("no_url_is_refused", &[])?;
     assert_eq!(fakes.authorizations()?, Vec::<Option<String>>::new());
     Ok(())
 }

@@ -7,6 +7,7 @@ pub mod fake_gcs;
 pub mod fake_github;
 pub mod fake_google;
 pub mod fake_http;
+pub mod fake_lane;
 pub mod fake_matrix;
 pub mod fake_tailscaled;
 #[cfg(target_os = "linux")]

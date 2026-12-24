@@ -111,6 +111,7 @@ fn real_github_fill(facts: FillFacts) -> Result<(Fixture, Output)> {
     let output = fixture
         .driver_command(Path::new(env!("CARGO_BIN_EXE_ctx")), arguments, None)
         .env("CTX_GITHUB_API", api.url(""))
+        .env("CTX_GITHUB_EVENTS_URL", support::fake_lane::url()?)
         .env(
             "CTX_CREDENTIAL_GITHUB_APP",
             support::fake_github::FakeGithub::app_credential(),

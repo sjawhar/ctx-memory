@@ -4,7 +4,7 @@ use anyhow::{ensure, Context as _, Result};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Timelike, Utc};
 use serde_json::{json, Value};
 
-use super::fixtures::{ctx_fetch_in, fetched_window};
+use super::fixtures::{ctx_fetch_in, fetch_command, fetched_window};
 use super::support::fake_http::{self, FakeHttp, Response};
 
 const STREAM: &str = "github:example-org/tasks";
@@ -100,7 +100,9 @@ fn ctx_fetch_without_an_event_store_fails_the_github_source() -> Result<()> {
     let cursor_file = root.path().join("data/cursors.json");
     std::fs::create_dir_all(cursor_file.parent().context("cursor directory")?)?;
     std::fs::write(&cursor_file, json!({"version":1,"sources":{"github":{STREAM:{"cursor":time(5),"window":"20261026T000000Z-0000"}}}}).to_string())?;
-    let output = ctx_fetch_in(github.address(), root.path(), "", &time(0), &[], &[])?;
+    let output = fetch_command(github.address(), root.path(), "github", "", &time(0), &[])?
+        .env_remove("CTX_GITHUB_EVENTS_URL")
+        .output()?;
     let said = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -122,14 +124,7 @@ fn fetch(
     now: &str,
     url: &str,
 ) -> Result<std::process::Output> {
-    ctx_fetch_in(
-        api,
-        root,
-        "",
-        now,
-        &[],
-        &[("CTX_GITHUB_EVENTS", "on"), ("CTX_GITHUB_EVENTS_URL", url)],
-    )
+    ctx_fetch_in(api, root, "", now, &[], &[("CTX_GITHUB_EVENTS_URL", url)])
 }
 
 fn store(now: DateTime<Utc>, stale: bool) -> Result<String> {

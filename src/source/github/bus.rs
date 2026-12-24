@@ -1,8 +1,6 @@
 //! The read-only `ClickHouse` endpoint and the GitHub delivery envelope it stores.
 
 pub(super) mod changes;
-mod shadow;
-pub(super) use shadow::Shadow;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -24,7 +22,6 @@ use super::cursor_state::Position;
 use super::public::Named;
 use super::{records::stream_id, FetchRequest};
 
-const ENABLE: &str = "CTX_GITHUB_EVENTS";
 const URL: &str = "CTX_GITHUB_EVENTS_URL";
 const PROXY: &str = "CTX_GITHUB_EVENTS_PROXY";
 const AUDIENCE: &str = "CTX_GITHUB_EVENTS_AUDIENCE";
@@ -35,8 +32,6 @@ const PREFIX: &str = "notifications.github.";
 const PAGE: usize = 20_000;
 pub(super) const OVERLAP: TimeDelta = TimeDelta::minutes(10);
 const DELAY: TimeDelta = TimeDelta::minutes(1);
-// Two ordinary 15-minute fetch intervals, plus the separate replay overlap.
-const MAX_CATCH_UP: TimeDelta = TimeDelta::minutes(30);
 
 // The global lane is also the liveness signal: a quiet owner is not a stale store. Read the
 // first row using the table order, independently of the one-hour filter on the latest write.
@@ -44,25 +39,24 @@ const BOUNDS_SQL: &str = "SELECT toString(maxOrNull(written_at)) AS newest, \
     toString((SELECT written_at FROM events.github_lane ORDER BY written_at LIMIT 1)) AS oldest \
     FROM events.github_lane WHERE written_at > now64(3, 'UTC') - INTERVAL 1 HOUR FORMAT JSONEachRow";
 
-pub(super) enum Mode {
-    Rest,
-    Events(Store),
-    Shadow(Result<Store>),
-}
+/// Where a run reads the GitHub deliveries of the repositories its installations list: the
+/// event store ([`Store`]), the only one a deployment has.
+pub(super) trait Lane {
+    /// Whether the lane is live, and then the window it holds.
+    fn bounds(&self, now: DateTime<Utc>) -> Result<Liveness>;
 
-impl Mode {
-    pub(super) fn load() -> Result<Self> {
-        let setting = super::super::environment(ENABLE)?;
-        let shadow = setting.as_deref() == Some("shadow");
-        if !shadow && setting.as_deref() != Some("on") {
-            return Ok(Self::Rest);
-        }
-        if shadow {
-            Ok(Self::Shadow(Store::load()))
-        } else {
-            Store::load().map(Self::Events)
-        }
-    }
+    /// The deliveries of `owners`' repositories written after `from` and by `window.to`, with
+    /// the installation deliveries of the same time.
+    fn window(
+        &self,
+        window: Window,
+        from: DateTime<Utc>,
+        owners: BTreeSet<String>,
+    ) -> Result<Batch>;
+
+    /// What names the lane in a catalog's scope, so a catalog read from another lane is not
+    /// reused.
+    fn name(&self) -> &str;
 }
 
 pub(super) struct Store {
@@ -95,9 +89,15 @@ impl Identity {
 }
 
 impl Store {
-    fn load() -> Result<Self> {
-        let url =
-            super::super::environment(URL)?.with_context(|| format!("set {URL} for {ENABLE}"))?;
+    /// The store `CTX_GITHUB_EVENTS_URL` names, which every run that reads an installation
+    /// needs: without it the GitHub source fails rather than poll GitHub.
+    pub(super) fn load() -> Result<Self> {
+        let url = super::super::environment(URL)?.with_context(|| {
+            format!(
+                "set {URL}: the GitHub source reads the repositories its installations list \
+                 from the GitHub event store"
+            )
+        })?;
         let url = reqwest::Url::parse(&url)
             .ok()
             .filter(|url| {
@@ -176,8 +176,10 @@ impl Store {
             .lines()
             .map(|line| line.context("reading an event-store row")))
     }
+}
 
-    pub(super) fn bounds(&self, now: DateTime<Utc>) -> Result<Liveness> {
+impl Lane for Store {
+    fn bounds(&self, now: DateTime<Utc>) -> Result<Liveness> {
         let mut lines = self.query(BOUNDS_SQL, &[])?;
         let line = lines
             .next()
@@ -197,7 +199,7 @@ impl Store {
 
     /// Reads the owners together, not one query per repository. When a full page ends on a
     /// repeated sort key, reread that boundary from before the key; do not skip tied rows.
-    pub(super) fn window(
+    fn window(
         &self,
         window: Window,
         from: DateTime<Utc>,
@@ -260,6 +262,10 @@ impl Store {
         }
         Ok(batch)
     }
+
+    fn name(&self) -> &str {
+        self.url.as_str()
+    }
 }
 
 fn sql_time(time: DateTime<Utc>) -> String {
@@ -297,8 +303,10 @@ pub(super) struct Window {
 }
 
 impl Window {
+    /// Whether the lane holds everything after `cursor`, so the lane alone can read a stream
+    /// from it: it does unless `cursor` is older than the lane's first row.
     pub(super) fn can_resume(self, cursor: DateTime<Utc>) -> bool {
-        cursor >= self.oldest && cursor >= self.to - MAX_CATCH_UP
+        cursor >= self.oldest
     }
 
     pub(super) fn start<'a>(
@@ -639,14 +647,14 @@ pub(super) fn owners<'a>(repos: impl IntoIterator<Item = &'a Repo>) -> BTreeSet<
 }
 
 pub(super) fn scope(
-    store: &Store,
+    lane: &dyn Lane,
     installations: &[u64],
     request: &FetchRequest,
     excluded: &super::Excluded,
 ) -> Result<String> {
     use sha2::{Digest as _, Sha256};
     let bytes = serde_json::to_vec(&(
-        store.url.as_str(),
+        lane.name(),
         installations,
         &request.exclude,
         &excluded.ids,
@@ -679,6 +687,12 @@ impl Run {
         }
     }
 
+    /// The deliveries the run reads for `repo`, from its watermark: the event checkpoint the
+    /// published cursor still matches, or else the cursor's own time. The repository is read
+    /// through the REST feed instead ([`Selection::fallback`]) only where the lane cannot
+    /// serve it: it has no cursor, its watermark is older than the lane's first row, a REST
+    /// read of it stopped part way or a rewind asked for one, or a delivery in its window has
+    /// neither a body nor an omission marker.
     pub(super) fn select<'a>(
         &'a self,
         repo: &Repo,

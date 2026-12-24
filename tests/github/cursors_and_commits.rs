@@ -64,6 +64,7 @@ fn a_run_the_budget_stopped_reads_the_follow_up_it_did_not_reach_next_time() -> 
         "private_key": include_str!("../fixtures/jwt-signing-key.pem"),
     })
     .to_string();
+    crate::support::fake_lane::set_for_this_process()?;
     std::env::set_var("CTX_GITHUB_API", api.url(""));
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 
@@ -195,6 +196,7 @@ fn a_review_held_past_the_window_is_read_by_the_next_run_whatever_graphql_says()
         "private_key": include_str!("../fixtures/jwt-signing-key.pem"),
     })
     .to_string();
+    crate::support::fake_lane::set_for_this_process()?;
     std::env::set_var("CTX_GITHUB_API", api.url(""));
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 

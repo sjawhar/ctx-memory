@@ -88,7 +88,8 @@ fn fetch_configured(
         .env("CTX_STATE_DIR", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("CTX_GITHUB_API", api.url(""))
-        .env("CTX_CREDENTIAL_GITHUB_APP", credential);
+        .env("CTX_CREDENTIAL_GITHUB_APP", credential)
+        .env("CTX_GITHUB_EVENTS_URL", crate::support::fake_lane::url()?);
     for name in [
         "CTX_SERVER",
         "CTX_MEMORY",

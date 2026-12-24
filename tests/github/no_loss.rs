@@ -339,6 +339,7 @@ fn scenario_command(
         .env("CTX_GITHUB_API", format!("http://{address}"))
         .env("CTX_CREDENTIAL_GITHUB_APP", credential)
         .env("CTX_GITHUB_INSTALLATIONS", "1000002")
+        .env("CTX_GITHUB_EVENTS_URL", crate::support::fake_lane::url()?)
         .env("PATH", path);
     for name in [
         "CTX_SERVER",
@@ -743,6 +744,7 @@ fn two_github_sources(throttle: Vec<Throttle>) -> Result<(usize, Vec<Arrival>)> 
         .env("CTX_GITHUB_API", format!("http://{}", served.address))
         .env("CTX_CREDENTIAL_GITHUB_APP", credential)
         .env("CTX_GITHUB_INSTALLATIONS", "1000002")
+        .env("CTX_GITHUB_EVENTS_URL", crate::support::fake_lane::url()?)
         .env_remove("CTX_SECRET_GITHUB_APP")
         .env_remove("CTX_CREDENTIAL_GITHUB_APP_FILE")
         .env_remove("CTX_LEASE_BUCKET")

@@ -289,7 +289,7 @@ impl Scenario {
         Ok(path)
     }
 
-    fn environment(&self, command: &mut Command) {
+    fn environment(&self, command: &mut Command) -> Result<()> {
         command
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("CTX_GITHUB_API", format!("http://{}", self.api))
@@ -297,7 +297,8 @@ impl Scenario {
                 "CTX_CREDENTIAL_GITHUB_APP",
                 support::fake_github::FakeGithub::app_credential(),
             )
-            .env("CTX_GITHUB_INSTALLATIONS", "1000002");
+            .env("CTX_GITHUB_INSTALLATIONS", "1000002")
+            .env("CTX_GITHUB_EVENTS_URL", support::fake_lane::url()?);
         for name in [
             "CTX_SERVER",
             "CTX_SERVER_AUDIENCE",
@@ -317,6 +318,7 @@ impl Scenario {
         for name in ctx_memory::source::EXCLUSION_VARIABLES {
             command.env_remove(name);
         }
+        Ok(())
     }
 
     /// One `ctx fetch --source github` on the data directory, as the driver runs it, for the
@@ -336,7 +338,7 @@ impl Scenario {
         if seeded {
             command.arg("--watch-items").arg(&self.seed);
         }
-        self.environment(&mut command);
+        self.environment(&mut command)?;
         let output = command.output().context("running ctx fetch")?;
         let requests = self
             .github()?
@@ -381,7 +383,7 @@ impl Scenario {
             .arg(&self.seed)
             .args(["--fill-runs", &fill_runs.to_string()])
             .env("CTX_BIN", env!("CARGO_BIN_EXE_ctx"));
-        self.environment(&mut command);
+        self.environment(&mut command)?;
         let output = command
             .output()
             .context("running scripts/eligibility-check")?;
