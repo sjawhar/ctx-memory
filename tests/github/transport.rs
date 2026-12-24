@@ -376,14 +376,31 @@ fn transient_503_then_forbidden_or_not_found_stops_without_another_try() -> Resu
     Ok(())
 }
 
+/// The pre-pass asks only about public repositories, so this repository is one: no
+/// installation lists it, and the configuration names it.
 #[test]
 fn transient_graphql_prepass_retries_the_same_query() -> Result<()> {
     let api = FakeHttp::start()?;
     let root = scratch("transient-graphql")?;
     let name = github_with_one_repository(&api, 250)?;
+    api.json(
+        "/installation/repositories",
+        200,
+        &json!({ "total_count": 0, "repositories": [] }).to_string(),
+    )?;
+    api.json(
+        &format!("/repos/{OWNER}/{name}"),
+        200,
+        &json!({ "id": 1006, "full_name": format!("{OWNER}/{name}"), "private": false,
+            "default_branch": "main" })
+        .to_string(),
+    )?;
+    let public = format!("public_repositories = [\"{OWNER}/{name}\"]\n");
     let path = feed_path(&name);
     api.json(&path, 200, "[]")?;
-    assert!(fetch(&api, &root)?.status.success());
+    assert!(fetch_configured(&api, &root, &public, WINDOW_END)?
+        .status
+        .success());
     api.json("/graphql", 503, "unavailable")?;
     api.then_json(
         "/graphql",
@@ -394,7 +411,7 @@ fn transient_graphql_prepass_retries_the_same_query() -> Result<()> {
         }}})
         .to_string(),
     )?;
-    let output = fetch_configured(&api, &root, "", "2026-10-27T00:15:00Z")?;
+    let output = fetch_configured(&api, &root, &public, "2026-10-27T00:15:00Z")?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     let queries: Vec<_> = api
