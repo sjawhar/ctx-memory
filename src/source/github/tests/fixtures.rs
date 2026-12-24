@@ -552,7 +552,7 @@ impl Lane for LaneAfterTheTests {
         Ok(Batch::default())
     }
 
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "a lane after the tests"
     }
 }
