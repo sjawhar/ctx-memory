@@ -7,15 +7,18 @@ pub(super) use shadow::Shadow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader};
-use std::time::Duration;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::api::github::Repo;
+use crate::credentials::{self, Secret};
 
 use super::cursor_state::Position;
 use super::public::Named;
@@ -24,6 +27,10 @@ use super::{records::stream_id, FetchRequest};
 const ENABLE: &str = "CTX_GITHUB_EVENTS";
 const URL: &str = "CTX_GITHUB_EVENTS_URL";
 const PROXY: &str = "CTX_GITHUB_EVENTS_PROXY";
+const AUDIENCE: &str = "CTX_GITHUB_EVENTS_AUDIENCE";
+const ADDRESS: &str = "CTX_GITHUB_EVENTS_ADDRESS";
+// A Google identity token lasts an hour; a store keeps one for 45 minutes.
+const TOKEN_AGE: Duration = Duration::from_secs(45 * 60);
 const PREFIX: &str = "notifications.github.";
 const PAGE: usize = 20_000;
 pub(super) const OVERLAP: TimeDelta = TimeDelta::minutes(10);
@@ -61,6 +68,30 @@ impl Mode {
 pub(super) struct Store {
     client: Client,
     url: reqwest::Url,
+    identity: Option<Identity>,
+}
+
+/// The Google identity token a store behind a token-checking front door is sent, minted by the
+/// metadata server for `audience` on the first query and again once it is [`TOKEN_AGE`] old.
+struct Identity {
+    audience: String,
+    minted: Mutex<Option<(Instant, Secret)>>,
+}
+
+impl Identity {
+    fn token(&self) -> Result<Secret> {
+        let mut minted = self
+            .minted
+            .lock()
+            .map_err(|_| anyhow!("the GitHub event-store token lock was poisoned"))?;
+        if let Some((_, token)) = minted.as_ref().filter(|(at, _)| at.elapsed() < TOKEN_AGE) {
+            return Ok(token.clone());
+        }
+        let token = credentials::metadata_identity_token(&self.audience)
+            .with_context(|| format!("minting the GitHub event-store token for {AUDIENCE}"))?;
+        *minted = Some((Instant::now(), token.clone()));
+        Ok(token)
+    }
 }
 
 impl Store {
@@ -90,11 +121,34 @@ impl Store {
                 reqwest::Proxy::all(proxy).map_err(|_| anyhow::anyhow!("invalid {PROXY}"))?;
             client = client.proxy(proxy);
         }
+        if let Some(address) = super::super::environment(ADDRESS)? {
+            let host = url
+                .host_str()
+                .with_context(|| format!("{URL} has no host"))?;
+            // Port 0 leaves the port to the URL: its own, or its scheme's.
+            let address = address
+                .parse::<SocketAddr>()
+                .or_else(|_| address.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 0)))
+                .map_err(|_| {
+                    anyhow!(
+                        "{ADDRESS} must be an IP address or an IP address and port, such as \
+                         192.0.2.1 or 192.0.2.1:443"
+                    )
+                })?;
+            client = client.resolve(host, address);
+        }
+        let identity = super::super::environment(AUDIENCE)?
+            .filter(|audience| !audience.trim().is_empty())
+            .map(|audience| Identity {
+                audience,
+                minted: Mutex::new(None),
+            });
         Ok(Self {
             client: client
                 .build()
                 .context("opening GitHub event-store HTTP client")?,
             url,
+            identity,
         })
     }
 
@@ -103,11 +157,15 @@ impl Store {
         sql: &str,
         params: &[(String, String)],
     ) -> Result<impl Iterator<Item = Result<String>>> {
-        let response = self
+        let mut request = self
             .client
             .post(self.url.clone())
             .query(params)
-            .body(sql.to_owned())
+            .body(sql.to_owned());
+        if let Some(identity) = &self.identity {
+            request = request.bearer_auth(identity.token()?.expose());
+        }
+        let response = request
             .send()
             .map_err(reqwest::Error::without_url)
             .context("reading GitHub event store")?;
