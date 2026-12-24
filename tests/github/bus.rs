@@ -77,6 +77,45 @@ fn ctx_fetch_stores_the_named_event_record_and_holds_the_cursor_when_stale() -> 
     Ok(())
 }
 
+/// Without `CTX_GITHUB_EVENTS_URL` the GitHub source cannot read the repositories its
+/// installation lists, so it fails, naming the setting, and polls no GitHub feed instead.
+#[test]
+fn ctx_fetch_without_an_event_store_fails_the_github_source() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let github = FakeHttp::start()?;
+    github.json(
+        "/app/installations/1000002/access_tokens",
+        201,
+        r#"{"token":"ghs_example","expires_at":"2099-01-01T00:00:00Z"}"#,
+    )?;
+    github.json(
+        "/installation/repositories",
+        200,
+        r#"{"total_count":1,"repositories":[{"id":123,"full_name":"example-org/tasks","default_branch":"main"}]}"#,
+    )?;
+    let now = Utc::now()
+        .with_nanosecond(0)
+        .context("the clock has seconds")?;
+    let time = |age| (now - TimeDelta::minutes(age)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let cursor_file = root.path().join("data/cursors.json");
+    std::fs::create_dir_all(cursor_file.parent().context("cursor directory")?)?;
+    std::fs::write(&cursor_file, json!({"version":1,"sources":{"github":{STREAM:{"cursor":time(5),"window":"20261026T000000Z-0000"}}}}).to_string())?;
+    let output = ctx_fetch_in(github.address(), root.path(), "", &time(0), &[], &[])?;
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(said.contains("CTX_GITHUB_EVENTS_URL"), "{said}");
+    let polled: Vec<_> = github
+        .requests()?
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert!(polled.is_empty(), "{polled:?}");
+    Ok(())
+}
+
 fn fetch(
     api: std::net::SocketAddr,
     root: &std::path::Path,
