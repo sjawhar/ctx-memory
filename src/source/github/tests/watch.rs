@@ -26,9 +26,11 @@ fn seed_watch_merges_items_and_the_next_run_reads_their_facts() -> Result<()> {
 
     assert_eq!(labelled(&outcome, "review-request").len(), 1);
     // A repository the app does not read leaves the list once every installation answered.
+    // The item read keeps the head and base it was read with.
     assert_eq!(
         watch_file(&first)?,
-        json!({"version": 1, "items": {"github:example-org/tasks": [58]}})
+        json!({"version": 1, "items": {"github:example-org/tasks": [58]},
+            "pulls": {"github:example-org/tasks": {"58": {"head": HEAD, "base": "main"}}}})
     );
     Ok(())
 }

@@ -1081,18 +1081,18 @@ fn rule_exclusion(request: &FetchRequest, ruled: bool) -> Result<Exclusion> {
         .with_github_schemes([request.source.scheme.clone()]))
 }
 
-fn watched_items(facts: &mut Facts<'_>, stream: &str) -> Vec<u64> {
+fn watched_items(facts: &mut Facts<'_>, stream: &str) -> Vec<(u64, Option<watch::Pull>)> {
     facts
         .run()
-        .map(|facts| facts.watch.items(stream).collect())
+        .map(|facts| facts.watch.entries(stream))
         .unwrap_or_default()
 }
 
 /// A held stream drops its records, so items watched before the read must be revisited.
-fn restore_watched(facts: &mut Facts<'_>, stream: &str, watched: &[u64]) {
+fn restore_watched(facts: &mut Facts<'_>, stream: &str, watched: &[(u64, Option<watch::Pull>)]) {
     if let Some(facts) = facts.run() {
-        for &number in watched {
-            facts.watch.keep(stream, number);
+        for (number, pull) in watched {
+            facts.watch.restore(stream, *number, pull.clone());
         }
     }
 }

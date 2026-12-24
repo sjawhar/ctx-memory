@@ -15,6 +15,7 @@ use super::super::records::{
     comment_built, commit_built, commits_url, compare_url, issue_built, pull_as_issue,
     push_as_commit, review_built, review_comment_built, Built,
 };
+use super::super::watch::Signals;
 use super::{Event, Kind, Omitted};
 
 #[derive(Clone, Copy)]
@@ -32,6 +33,8 @@ pub(in super::super) struct Projected {
     records: BTreeMap<String, Record>,
     deleted: BTreeSet<String>,
     pub(in super::super) numbers: BTreeSet<u64>,
+    /// What the window says about watched items it does not name.
+    pub(in super::super) signals: Signals,
     pub(in super::super) held: bool,
     pub(in super::super) head: Option<String>,
 }
@@ -65,6 +68,9 @@ impl Projection<'_> {
         let scheme = &self.window.request.source.scheme;
         let repository = format!("{}/{}", self.repo.owner, self.repo.name);
         if event.kind == Kind::Push {
+            if let Some(base) = Push::new(event).and_then(|push| push.owners_branch()) {
+                projected.signals.bases.insert(base.to_owned());
+            }
             if !self
                 .window
                 .exclusion
@@ -72,6 +78,20 @@ impl Projection<'_> {
             {
                 self.push(event, projected, read)?;
             }
+            return Ok(());
+        }
+        if event.kind == Kind::Rules {
+            projected.signals.rules = true;
+            return Ok(());
+        }
+        if event.kind == Kind::HeadCheck {
+            let (head, numbers) = head_check(event, self.repo.id);
+            projected.signals.heads.extend(head);
+            projected
+                .numbers
+                .extend(numbers.into_iter().filter(|number| {
+                    !excludes_issue(self.window.exclusion, scheme, &repository, *number)
+                }));
             return Ok(());
         }
         if event.kind == Kind::Check {
@@ -323,7 +343,11 @@ struct Push<'a> {
     after: &'a str,
     commits: Option<&'a [Value]>,
     minimum: usize,
+    forced: bool,
 }
+
+/// The paths GitHub reads a branch's code owners from.
+const CODE_OWNERS: [&str; 3] = ["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"];
 
 impl<'a> Push<'a> {
     fn new(event: &'a Event) -> Option<Self> {
@@ -340,6 +364,7 @@ impl<'a> Push<'a> {
                 after: head_sha,
                 commits: None,
                 minimum: 0,
+                forced: false,
             });
         }
         let body = event.body.as_ref()?;
@@ -358,6 +383,7 @@ impl<'a> Push<'a> {
                 .and_then(Value::as_array)
                 .map(Vec::as_slice),
             minimum,
+            forced: body.get("forced").and_then(Value::as_bool) == Some(true),
         })
     }
 
@@ -365,6 +391,74 @@ impl<'a> Push<'a> {
         self.commits
             .filter(|commits| commits.len() >= self.minimum && commits.len() < 2048)
     }
+
+    /// The branch whose code owners the push may have changed: one of its commits touches a
+    /// code-owners file, or the push does not list every file it changed. A forced push can
+    /// drop commits the list does not show.
+    fn owners_branch(&self) -> Option<&'a str> {
+        let branch = self.branch.strip_prefix("refs/heads/")?;
+        if self.after.bytes().all(|byte| byte == b'0') {
+            return None;
+        }
+        let unlisted = self.forced
+            || self.complete().is_none_or(|commits| {
+                commits
+                    .iter()
+                    .any(|commit| touches_code_owners(commit) != Some(false))
+            });
+        unlisted.then_some(branch)
+    }
+}
+
+/// Whether a pushed commit changes a code-owners file, or `None` when it does not list its
+/// files.
+fn touches_code_owners(commit: &Value) -> Option<bool> {
+    let mut touched = false;
+    for key in ["added", "removed", "modified"] {
+        touched |= commit.get(key)?.as_array()?.iter().any(|path| {
+            path.as_str()
+                .is_some_and(|path| CODE_OWNERS.contains(&path))
+        });
+    }
+    Some(touched)
+}
+
+/// The commit a check run, check suite or commit status names, and the pull requests of
+/// `repo_id` a check names.
+fn head_check(event: &Event, repo_id: u64) -> (Option<String>, Vec<u64>) {
+    if let Some(marker) = &event.omitted {
+        let number = marker
+            .number
+            .as_ref()
+            .and_then(super::MarkerNumber::value)
+            .filter(|number| *number != 0);
+        let head = is_sha(&marker.head_sha).then(|| marker.head_sha.to_ascii_lowercase());
+        return (head, number.into_iter().collect());
+    }
+    let Some(body) = &event.body else {
+        return (None, Vec::new());
+    };
+    let (head, pulls) = match ["check_run", "check_suite"]
+        .into_iter()
+        .find_map(|key| body.get(key))
+    {
+        Some(check) => (
+            text(check, "head_sha"),
+            check.get("pull_requests").and_then(Value::as_array),
+        ),
+        None => (text(body, "sha"), None),
+    };
+    let numbers = pulls
+        .into_iter()
+        .flatten()
+        .filter(|pull| {
+            pull.pointer("/base/repo/id")
+                .and_then(Value::as_u64)
+                .is_none_or(|id| id == repo_id)
+        })
+        .filter_map(|pull| pull.get("number").and_then(Value::as_u64))
+        .collect();
+    (is_sha(head).then(|| head.to_ascii_lowercase()), numbers)
 }
 
 fn text<'a>(body: &'a Value, key: &str) -> &'a str {

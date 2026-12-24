@@ -59,6 +59,14 @@
           3
         ]
       },
+      "pulls": {
+        "github:example-org/gamma": {
+          "3": {
+            "base": "main",
+            "head": "1111111111111111111111111111111111111111"
+          }
+        }
+      },
       "version": 1
     },
     "windows": [
