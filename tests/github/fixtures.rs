@@ -756,6 +756,9 @@ pub(super) fn ctx_fetch_source(
         "CTX_EMBED_MODEL",
         "CTX_SECRET_GITHUB_APP",
         "CTX_CREDENTIAL_GITHUB_APP_FILE",
+        "CTX_GITHUB_EVENTS",
+        "CTX_GITHUB_EVENTS_URL",
+        "CTX_GITHUB_EVENTS_PROXY",
     ] {
         command.env_remove(name);
     }

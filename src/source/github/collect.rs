@@ -18,6 +18,7 @@ use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::Warning;
 
+use super::bus::{changes, Event as Delivery};
 use super::comments::{self, Comments, Kind as CommentKind};
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
 use super::events::{RequestLine, RestCounts, Unread, UnreadReason};
@@ -188,6 +189,83 @@ pub(super) struct RepoWindow<'a> {
     pub(super) request: &'a FetchRequest,
     pub(super) exclusion: &'a Exclusion,
     pub(super) comment_mode: CommentMode<'a>,
+}
+
+/// A partial recovery never certifies the delivery window. The next run tries it from the
+/// same cursor; unlike an issue feed there is no partial REST position to publish.
+pub(super) fn collect_events<C: GithubApi + ?Sized>(
+    projection: changes::Projection<'_>,
+    events: &[&Delivery],
+    cursor: &str,
+    facts: &mut Facts<'_>,
+    reader: &mut Reader<'_, C>,
+) -> Result<(Collected, Option<String>)> {
+    let mut collected = Collected::new(cursor.to_owned());
+    let mut projected = changes::Projected::default();
+    for event in events {
+        projection.apply(event, &mut projected, &mut |lookup| {
+            let (items, stop) = recover_event(lookup, reader)?;
+            collected.stop = stop;
+            Ok(items)
+        })?;
+        if collected.stop.is_some() {
+            return Ok((collected, None));
+        }
+    }
+    let head = projected.head.take();
+    collected.held = usize::from(projected.held);
+    let numbers: Vec<_> = projected.numbers.iter().copied().collect();
+    collected.records = projected.records().into_values().collect();
+    if let Some(facts) = facts.run().filter(|_| !numbers.is_empty()) {
+        let scheme = &projection.window.request.source.scheme;
+        let followed = follow_items(
+            projection.repo,
+            scheme,
+            super::facts::ItemReads {
+                active: &numbers,
+                parents: &[],
+                event_only: true,
+            },
+            facts,
+            projection.window.request.window_end,
+            reader,
+        );
+        collected.add_facts(projection.repo, scheme, followed);
+    }
+    if collected.facts_left || collected.held > 0 || matches!(facts, Facts::Held) {
+        collected.records.clear();
+    }
+    Ok((collected, head))
+}
+
+fn recover_event<C: GithubApi + ?Sized>(
+    lookup: changes::Lookup,
+    reader: &mut Reader<'_, C>,
+) -> Result<(Vec<Value>, Option<Stop>)> {
+    let mut next = Some(lookup.url);
+    let mut items = Vec::new();
+    let mut minimum = lookup.minimum;
+    while let Some(url) = next {
+        let page = match reader.page(&url, 0, true)? {
+            Ok(page) => page,
+            Err(stop) => return Ok((Vec::new(), Some(stop))),
+        };
+        match page.kind {
+            PageKind::Missing if lookup.kind == changes::LookupKind::Object => break,
+            PageKind::Items => {}
+            _ => bail!("GitHub could not recover a webhook's named object"),
+        }
+        if let Some(total) = page.total.and_then(|total| usize::try_from(total).ok()) {
+            minimum = minimum.max(total);
+        }
+        items.extend(page.items);
+        next = page.next;
+    }
+    anyhow::ensure!(
+        items.len() >= minimum,
+        "GitHub returned an incomplete push comparison"
+    );
+    Ok((items, None))
 }
 
 fn finish_commits<C: GithubApi + ?Sized>(
@@ -531,6 +609,7 @@ fn read_listed_facts<C: GithubApi + ?Sized>(
         super::facts::ItemReads {
             active: &numbers,
             parents,
+            event_only: false,
         },
         facts,
         request.window_end,

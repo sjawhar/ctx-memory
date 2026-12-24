@@ -108,6 +108,7 @@ pub(super) struct Followed {
 pub(super) struct ItemReads<'a> {
     pub(super) active: &'a [u64],
     pub(super) parents: &'a [u64],
+    pub(super) event_only: bool,
 }
 
 impl ItemReads<'_> {
@@ -116,7 +117,7 @@ impl ItemReads<'_> {
             .active
             .iter()
             .copied()
-            .chain(watch.items(stream))
+            .chain(watch.items(stream).filter(|_| !self.event_only))
             .collect();
         let mut asked: Vec<_> = active
             .iter()

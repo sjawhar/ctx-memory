@@ -27,6 +27,8 @@ pub(super) struct Listed {
     pub(super) repos: Vec<(u64, Repo)>,
     /// IDs explicitly configured as public, even if an installation also lists them.
     public_ids: BTreeSet<u64>,
+    uninstalled_ids: BTreeSet<u64>,
+    complete: bool,
     /// The streams of the repositories the deployment excludes, by id or by a pointer pattern
     /// that names each of their pointers ([`Patterns::exclude_whole`]), as GitHub names them
     /// now.
@@ -109,9 +111,31 @@ pub(super) fn list_repositories<C: GithubApi + ?Sized>(
     api: &C,
     governor: &mut Governor,
 ) -> Result<Listed> {
+    list_with(
+        installations,
+        excluded,
+        patterns,
+        public,
+        api,
+        governor,
+        None,
+    )
+}
+
+fn list_with<C: GithubApi + ?Sized>(
+    installations: &[u64],
+    excluded: &Excluded,
+    patterns: &Patterns,
+    public: &[public::Named],
+    api: &C,
+    governor: &mut Governor,
+    cached: Option<&super::cursor_state::Catalog>,
+) -> Result<Listed> {
     let mut listed = Listed {
         repos: Vec::new(),
         public_ids: BTreeSet::new(),
+        uninstalled_ids: BTreeSet::new(),
+        complete: true,
         withheld: BTreeSet::new(),
         any_throttled: false,
         warnings: Vec::new(),
@@ -119,13 +143,21 @@ pub(super) fn list_repositories<C: GithubApi + ?Sized>(
     };
     let mut unidentified = Vec::new();
     for &installation in installations {
-        let listing = Reader::new(api, installation, governor)
-            .repositories()
-            .with_context(|| format!("listing repositories for installation {installation}"))?;
+        let listing = match cached.and_then(|catalog| catalog.repos.get(&installation)) {
+            Some(repos) => Some(crate::api::github::Listing {
+                repos: repos.clone(),
+                without_id: 0,
+                complete: true,
+            }),
+            None => Reader::new(api, installation, governor)
+                .repositories()
+                .with_context(|| format!("listing repositories for installation {installation}"))?,
+        };
         // GitHub refused to say what this installation covers, so none of its streams are known
         // this run. Their stored cursors stand untouched and the next fetch asks again.
         let Some(listing) = listing else {
             listed.any_throttled = true;
+            listed.complete = false;
             let gap = Unread::new(None, UnreadReason::UnreadRepositoryListing, None);
             listed.warnings.push(Warning::new(gap.warning(&format!(
                 concat!(
@@ -137,6 +169,7 @@ pub(super) fn list_repositories<C: GithubApi + ?Sized>(
             listed.unread.push(gap);
             continue;
         };
+        listed.complete &= listing.complete;
         if listing.without_id > 0 {
             unidentified.push((installation, listing.without_id));
         }
@@ -173,6 +206,7 @@ pub(super) fn list_repositories<C: GithubApi + ?Sized>(
                 }
                 public::Public::Read(repo) => {
                     listed.public_ids.insert(repo.id);
+                    listed.uninstalled_ids.insert(repo.id);
                     listed.repos.push((first, repo));
                 }
                 public::Public::Unreadable(gap, warning) => {
@@ -228,6 +262,7 @@ fn warn(sink: &mut dyn FnMut(Message) -> Result<()>, warnings: Vec<Warning>) -> 
 pub(super) struct Planned {
     pub(super) repos: Vec<(u64, Repo)>,
     pub(super) public_ids: BTreeSet<u64>,
+    pub(super) uninstalled_ids: BTreeSet<u64>,
     pub(super) withheld: BTreeSet<String>,
     pub(super) any_throttled: bool,
     pub(super) listing_unread: Vec<Unread>,
@@ -251,14 +286,7 @@ pub(super) fn plan<C: GithubApi + ?Sized>(
     governor: &mut Governor,
 ) -> Result<Planned> {
     let patterns = Patterns::new(request)?;
-    let Listed {
-        repos,
-        public_ids,
-        withheld,
-        any_throttled,
-        warnings: listing_warnings,
-        unread: listing_unread,
-    } = list_repositories(
+    let listed = list_repositories(
         installations,
         excluded,
         &patterns,
@@ -266,8 +294,90 @@ pub(super) fn plan<C: GithubApi + ?Sized>(
         api,
         governor,
     )?;
+    finish_plan(
+        request,
+        excluded,
+        sink,
+        &patterns,
+        listed,
+        State::load(&request.state_dir),
+    )
+}
+
+pub(super) fn plan_events<C: GithubApi + ?Sized>(
+    request: &FetchRequest,
+    config: &GithubConfig,
+    installations: &[u64],
+    excluded: &Excluded,
+    api: &C,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+    discovery: super::bus::Discovery<'_>,
+) -> Result<Planned> {
+    let super::bus::Discovery {
+        governor,
+        mut state,
+        warnings,
+        scope,
+        to,
+        reuse,
+    } = discovery;
+    let patterns = Patterns::new(request)?;
+    let listed = list_with(
+        installations,
+        excluded,
+        &patterns,
+        &config.public_repositories,
+        api,
+        governor,
+        if reuse { state.catalog.as_ref() } else { None },
+    )?;
+    if let Some(catalog) = state.catalog.as_mut().filter(|_| reuse && listed.complete) {
+        catalog.checked = catalog.checked.max(to);
+    } else if listed.complete {
+        let mut repos: BTreeMap<_, Vec<_>> =
+            installations.iter().map(|&id| (id, Vec::new())).collect();
+        for (installation, repo) in &listed.repos {
+            if !listed.uninstalled_ids.contains(&repo.id) {
+                repos.entry(*installation).or_default().push(repo.clone());
+            }
+        }
+        state.catalog = Some(super::cursor_state::Catalog {
+            scope,
+            checked: to,
+            repos,
+        });
+    } else {
+        state.catalog = None;
+    }
+    finish_plan(
+        request,
+        excluded,
+        sink,
+        &patterns,
+        listed,
+        Ok((state, warnings)),
+    )
+}
+
+fn finish_plan(
+    request: &FetchRequest,
+    excluded: &Excluded,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+    patterns: &Patterns,
+    listed: Listed,
+    loaded: Result<(State, Vec<Warning>)>,
+) -> Result<Planned> {
+    let Listed {
+        repos,
+        public_ids,
+        uninstalled_ids,
+        withheld,
+        any_throttled,
+        warnings: listing_warnings,
+        unread: listing_unread,
+        ..
+    } = listed;
     let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
-    let loaded = State::load(&request.state_dir);
     let known = loaded.as_ref().ok().map(|(state, _)| &state.ids);
     let unreached = unreached_streams(
         request,
@@ -275,16 +385,17 @@ pub(super) fn plan<C: GithubApi + ?Sized>(
         &streams,
         known,
         &excluded.ids,
-        &patterns,
+        patterns,
     );
     hello_declaring(request, &streams, &unreached, any_throttled, sink)?;
     warn(sink, listing_warnings)?;
     let (mut state, warnings) = loaded?;
-    note_ids(&mut state, &repos, &excluded.ids, &patterns);
+    note_ids(&mut state, &repos, &excluded.ids, patterns);
     warn(sink, warnings)?;
     Ok(Planned {
         repos,
         public_ids,
+        uninstalled_ids,
         withheld,
         any_throttled,
         listing_unread,

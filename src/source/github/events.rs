@@ -312,6 +312,25 @@ fn zero(count: &u32) -> bool {
 }
 
 impl RestCounts {
+    pub(super) fn total(self) -> u32 {
+        [
+            self.issue_feed,
+            self.issue_comments,
+            self.reviews,
+            self.review_comments,
+            self.repository_issue_comments,
+            self.repository_review_comments,
+            self.comment_parent,
+            self.branch_rules,
+            self.commit_status,
+            self.commits,
+            self.compare,
+            self.other,
+        ]
+        .into_iter()
+        .sum()
+    }
+
     /// Pagination links can name the same repository by numeric ID rather than owner and name.
     pub(super) fn charge(&mut self, url: &str) {
         let path = url

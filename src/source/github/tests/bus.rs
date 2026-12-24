@@ -1,0 +1,782 @@
+//! Synthetic GitHub webhook and REST pairs. The event store speaks HTTP; GitHub uses the
+//! same fake as the REST source tests. Each test runs in a child with its own environment.
+
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
+
+use axum::{extract::RawQuery, http::StatusCode, routing::post, Router};
+use chrono::{TimeDelta, Timelike};
+
+use super::super::records::{
+    comment_built, commit_built, issue_built, review_built, review_comment_built, Built,
+};
+use super::fixtures::*;
+
+const STREAM: &str = "github:example-org/tasks";
+const QUIET: &str = "github:example-org/quiet";
+const CHILD: &str = "CTX_TEST_GITHUB_EVENTS_NOW";
+const BEFORE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const AFTER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn stamp(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn row(at: DateTime<Utc>, subject: &str, key: &str, event: &str, body: Value) -> Value {
+    let mut envelope = serde_json::Map::new();
+    envelope.insert("source".to_owned(), json!("github"));
+    envelope.insert("source_event_id".to_owned(), json!(key));
+    envelope.insert("dedupe_key".to_owned(), json!(format!("github.{key}")));
+    envelope.insert("github_event".to_owned(), json!(event));
+    envelope.insert("issued_at".to_owned(), json!(at.timestamp_millis()));
+    if let Value::Object(body) = body {
+        envelope.insert(
+            "github_body".to_owned(),
+            json!(Value::Object(body).to_string()),
+        );
+    }
+    json!({"subject":format!("notifications.github.example-org.tasks.{subject}"),
+        "written_at":at.format("%Y-%m-%d %H:%M:%S%.3f").to_string(), "body":Value::Object(envelope).to_string()})
+}
+
+fn with_field(mut object: Value, field: &str, value: Value) -> Value {
+    if let Some(fields) = object.as_object_mut() {
+        fields.insert(field.to_owned(), value);
+    }
+    object
+}
+
+fn repository() -> Value {
+    json!({"id":123, "name":"tasks", "full_name":"example-org/tasks",
+        "default_branch":"main", "owner":{"login":"example-org"}})
+}
+
+fn commented(now: DateTime<Utc>) -> Value {
+    row(
+        now - TimeDelta::minutes(2),
+        "issue.7.comment.8",
+        "delivery-comment",
+        "issue_comment",
+        json!({"action":"created", "issue":{"number":7}, "repository":repository(),
+            "installation":{"id":42}, "comment":comment(8, &stamp(now - TimeDelta::minutes(3)))}),
+    )
+}
+
+fn fixture(now: DateTime<Utc>) -> Result<(TestRequest, FakeGithub)> {
+    let cursor = stamp(now - TimeDelta::minutes(5));
+    let mut request = request(BTreeMap::from([
+        (STREAM.to_owned(), cursor.clone()),
+        (QUIET.to_owned(), cursor.clone()),
+    ]))?;
+    request.window_end = now;
+    let mut repo = repo("example-org", "tasks");
+    repo.id = 123;
+    let quiet_repo = Repo {
+        id: 124,
+        name: "quiet".to_owned(),
+        ..repo.clone()
+    };
+    let git = FakeGithub {
+        repos: BTreeMap::from([(42, vec![repo.clone(), quiet_repo.clone()])]),
+        ..FakeGithub::default()
+    };
+    for subject in [&repo, &quiet_repo] {
+        git.page(&issues_url(&api_base(), subject, &cursor), page(Vec::new()));
+        git.page(&head_url(&api_base(), subject), page(Vec::new()));
+    }
+    Ok((request, git))
+}
+
+fn scenario<T: Into<Option<DateTime<Utc>>>>(
+    name: &str,
+    clock: impl FnOnce(DateTime<Utc>) -> (T, Vec<Value>),
+    exercise: impl FnOnce(DateTime<Utc>) -> Result<()>,
+) -> Result<String> {
+    scenario_mode(name, "on", clock, exercise)
+}
+
+fn scenario_mode<T: Into<Option<DateTime<Utc>>>>(
+    name: &str,
+    mode: &str,
+    clock: impl FnOnce(DateTime<Utc>) -> (T, Vec<Value>),
+    exercise: impl FnOnce(DateTime<Utc>) -> Result<()>,
+) -> Result<String> {
+    if let Ok(now) = std::env::var(CHILD) {
+        exercise(at(&now)?)?;
+        return Ok(String::new());
+    }
+    let now = Utc::now()
+        .with_nanosecond(0)
+        .context("rounding the test clock")?;
+    let (newest, rows) = clock(now);
+    let newest = format!(
+        "{}\n",
+        json!({"newest":newest.into().map(|time| time.format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
+        "oldest":(now - TimeDelta::hours(1)).format("%Y-%m-%d %H:%M:%S%.3f").to_string()})
+    );
+    let rows = Arc::new(rows);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    let url = format!("http://{}/", listener.local_addr()?);
+    let seen = Arc::clone(&sent);
+    let server = Router::new().route(
+        "/",
+        post(move |RawQuery(query): RawQuery, sql: String| {
+            let oldest = newest.clone();
+            let rows = Arc::clone(&rows);
+            let seen = Arc::clone(&seen);
+            async move {
+                let query = query.unwrap_or_default();
+                if let Ok(mut seen) = seen.lock() {
+                    seen.push((sql.clone(), query.clone()));
+                }
+                if sql.contains("maxOrNull(written_at)") {
+                    (StatusCode::OK, oldest)
+                } else if sql.contains("events.github_lane")
+                    && sql.contains("ORDER BY written_at, subject")
+                {
+                    fake_page(&rows, &query, &sql).map_or_else(
+                        |error| (StatusCode::BAD_REQUEST, error.to_string()),
+                        |page| (StatusCode::OK, page),
+                    )
+                } else {
+                    (StatusCode::BAD_REQUEST, String::new())
+                }
+            }
+        }),
+    );
+    runtime.spawn(async move { axum::serve(listener, server).await });
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            &format!(
+                "{}::{name}",
+                module_path!().trim_start_matches("ctx_memory::")
+            ),
+            "--nocapture",
+        ])
+        .env(CHILD, stamp(now))
+        .env("CTX_GITHUB_EVENTS", mode)
+        .env("CTX_GITHUB_EVENTS_URL", url)
+        .env_remove("CTX_GITHUB_EVENTS_PROXY")
+        .output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{stderr}"
+    );
+    let sent = sent
+        .lock()
+        .map_err(|_| anyhow!("event store query log was poisoned"))?;
+    assert!(
+        sent.iter()
+            .any(|(sql, _)| sql.contains("maxOrNull(written_at)")),
+        "event store did not receive its liveness query"
+    );
+    for (_, query) in sent
+        .iter()
+        .filter(|(sql, _)| sql.contains("ORDER BY written_at, subject"))
+    {
+        assert!(
+            query.contains("param_last_w=")
+                && query.contains("param_last_s=")
+                && query.contains("param_to="),
+            "window bounds must be ClickHouse query parameters"
+        );
+    }
+    Ok(stderr)
+}
+
+fn live(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - TimeDelta::seconds(90)
+}
+
+#[test]
+fn two_subjects_one_delivery_one_record() -> Result<()> {
+    scenario(
+        "two_subjects_one_delivery_one_record",
+        |now| {
+            let row = commented(now);
+            let mention = with_field(
+                row.clone(),
+                "subject",
+                json!("notifications.github.example-org.tasks.issue.7.mention.ada"),
+            );
+            (live(now), vec![row, mention])
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert_eq!(read.records.len(), 1, "one comment delivery");
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([format!("{STREAM}#7/comment/8")])
+            );
+            assert!(git.get_log.borrow().is_empty());
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn marker_reads_the_named_object_once() -> Result<()> {
+    scenario(
+        "marker_reads_the_named_object_once",
+        |now| {
+            let row = with_field(commented(now), "body", json!(json!({"source":"github", "dedupe_key":"github.marked", "github_event":"issue_comment",
+            "github_body_omitted":{"body_omitted":"size", "body_bytes":1_000_000, "event":"issue_comment", "action":"created",
+                "delivery":"marked", "repository":"example-org/tasks", "object_id":"8", "number":"7"}}).to_string()));
+            (live(now), vec![row])
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            let url = format!("{}/repos/example-org/tasks/issues/comments/8", api_base());
+            git.page(
+                &url,
+                page(vec![comment(8, &stamp(now - TimeDelta::minutes(3)))]),
+            );
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert_eq!(*git.get_log.borrow(), [url]);
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([format!("{STREAM}#7/comment/8")])
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn push_over_twenty_reads_compare_once() -> Result<()> {
+    scenario(
+        "push_over_twenty_reads_compare_once",
+        |now| {
+            (
+                live(now),
+                vec![row(
+                    now - TimeDelta::minutes(2),
+                    "push.main",
+                    "push",
+                    "push",
+                    json!({
+            "repository":repository(), "ref":"refs/heads/main", "before":BEFORE, "after":AFTER,
+            "size":21, "commits":(1..=20).map(|n| json!({"id":format!("{n:040x}")})).collect::<Vec<_>>() }),
+                )],
+            )
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            let repo = repo("example-org", "tasks");
+            let url = compare_url(&api_base(), &repo, BEFORE, AFTER);
+            git.page(
+                &url,
+                page(
+                    (1..=21)
+                        .map(|n| commit(&format!("{n:040x}"), &stamp(now - TimeDelta::minutes(3))))
+                        .collect(),
+                ),
+            );
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert_eq!(*git.get_log.borrow(), [url]);
+            assert_eq!(read.records.len(), 21);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn missing_body_falls_back_to_rest_for_that_repo() -> Result<()> {
+    scenario(
+        "missing_body_falls_back_to_rest_for_that_repo",
+        |now| {
+            let old = row(
+                now - TimeDelta::minutes(2),
+                "issue.7",
+                "old",
+                "issues",
+                Value::Null,
+            );
+            (live(now), vec![old.clone(), old, commented(now)])
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            let task = repo("example-org", "tasks");
+            let feed = issues_url(&api_base(), &task, &stamp(now - TimeDelta::minutes(5)));
+            let comments = issue_comments_url(&api_base(), &task, 7);
+            git.page(
+                &feed,
+                page(vec![issue(7, &stamp(now - TimeDelta::minutes(3)))]),
+            );
+            git.page(&comments, page(Vec::new()));
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            let calls = git.get_log.borrow();
+            assert_eq!(calls.iter().filter(|url| **url == feed).count(), 1);
+            assert!(!calls.iter().any(|url| url.contains("/quiet/")));
+            assert_eq!(pointers(&read), BTreeSet::from([format!("{STREAM}#7")]));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+fn fake_page(rows: &[Value], query: &str, sql: &str) -> Result<String> {
+    let url = reqwest::Url::parse(&format!("http://example.invalid/?{query}"))?;
+    let params: BTreeMap<_, _> = url.query_pairs().collect();
+    let from = params
+        .get("param_last_w")
+        .context("missing time lower bound")?;
+    let after = params
+        .get("param_last_s")
+        .context("missing subject lower bound")?;
+    let to = params.get("param_to").context("missing upper bound")?;
+    let limit = sql
+        .split_once(" LIMIT ")
+        .and_then(|(_, tail)| tail.split_whitespace().next())
+        .context("missing page limit")?
+        .parse()?;
+    let mut selected = Vec::new();
+    for row in rows {
+        let at = row
+            .get("written_at")
+            .and_then(Value::as_str)
+            .context("row time")?;
+        let subject = row
+            .get("subject")
+            .and_then(Value::as_str)
+            .context("row subject")?;
+        if (at, subject) > (from.as_ref(), after.as_ref())
+            && at <= to.as_ref()
+            && params.iter().any(|(key, prefix)| {
+                key.starts_with("param_owner") && subject.starts_with(prefix.as_ref())
+            })
+        {
+            selected.push(((at, subject), row));
+        }
+    }
+    selected.sort_by_key(|(key, _)| *key);
+    let mut text = String::new();
+    for (_, row) in selected.into_iter().take(limit) {
+        writeln!(text, "{row}")?;
+    }
+    Ok(text)
+}
+
+#[test]
+fn a_page_boundary_does_not_drop_rows_with_one_sort_key() -> Result<()> {
+    scenario(
+        "a_page_boundary_does_not_drop_rows_with_one_sort_key",
+        |now| {
+            let earlier = row(
+                now - TimeDelta::minutes(4),
+                "stream",
+                "unrelated",
+                "workflow_run",
+                Value::Null,
+            );
+            let first = commented(now);
+            let second = row(
+                now - TimeDelta::minutes(2),
+                "issue.7.comment.8",
+                "delivery-second",
+                "issue_comment",
+                json!({"action":"created","issue":{"number":7},"repository":repository(),
+                "comment":comment(9, &stamp(now - TimeDelta::minutes(3)))}),
+            );
+            let mut rows = vec![earlier; 19_999];
+            rows.extend([first, second]);
+            (live(now), rows)
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([
+                    format!("{STREAM}#7/comment/8"),
+                    format!("{STREAM}#7/comment/9")
+                ])
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn quiet_repository_costs_no_request() -> Result<()> {
+    scenario(
+        "quiet_repository_costs_no_request",
+        |now| (live(now), Vec::new()),
+        |now| {
+            let (request, git) = fixture(now)?;
+            let config = config(vec![42], 60, 0);
+            let first = run(&git, &request, &config)?;
+            let mut next = next_request(&request, &first)?;
+            next.window_end = now;
+            let second = run(&git, &next, &config)?;
+            assert!(second.records.is_empty());
+            assert!(git.get_log.borrow().is_empty());
+            assert!(git.graphql_log.borrow().is_empty());
+            assert_eq!(*git.installations_called.borrow(), [42]);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn overlap_dedupes_across_runs() -> Result<()> {
+    let stderr = scenario(
+        "overlap_dedupes_across_runs",
+        |now| (live(now), vec![commented(now)]),
+        |now| {
+            let (request, git) = fixture(now)?;
+            let config = config(vec![42], 60, 0);
+            let first = run(&git, &request, &config)?;
+            assert_eq!(first.records.len(), 1);
+            let mut next = next_request(&request, &first)?;
+            next.window_end = now;
+            let second = run(&git, &next, &config)?;
+            assert!(
+                second.records.is_empty(),
+                "overlap redelivered a stored record"
+            );
+            assert!(git.get_log.borrow().is_empty());
+            Ok(())
+        },
+    )?;
+    if std::env::var(CHILD).is_err() {
+        assert!(stderr.contains("events=1 rest=0"), "{stderr}");
+        assert!(
+            stderr.contains("events=0 rest=0"),
+            "a seen key reached projection: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_store_holds_the_cursor() -> Result<()> {
+    stale_response("stale_store_holds_the_cursor", true)
+}
+
+#[test]
+fn null_newest_holds_the_cursor() -> Result<()> {
+    stale_response("null_newest_holds_the_cursor", false)
+}
+
+fn stale_response(name: &str, has_row: bool) -> Result<()> {
+    let stderr = scenario(
+        name,
+        |now| (has_row.then(|| now - TimeDelta::minutes(11)), Vec::new()),
+        stale,
+    )?;
+    if std::env::var(CHILD).is_err() {
+        assert!(
+            stderr.contains("ctx fetch: source github: stale since"),
+            "{stderr}"
+        );
+    }
+    Ok(())
+}
+
+fn stale(now: DateTime<Utc>) -> Result<()> {
+    let (request, git) = fixture(now)?;
+    let read = run(&git, &request, &config(vec![42], 60, 0))?;
+    assert!(read.records.is_empty());
+    assert_eq!(
+        cursor_of(&read, STREAM)?.as_ref(),
+        request.cursors.get(STREAM)
+    );
+    assert!(git.get_log.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn shadow_matches_without_extra_github_calls() -> Result<()> {
+    shadow_case("shadow_matches_without_extra_github_calls", true)
+}
+
+#[test]
+fn shadow_logs_the_missing_record_id_without_content() -> Result<()> {
+    shadow_case("shadow_logs_the_missing_record_id_without_content", false)
+}
+
+fn shadow_case(name: &str, has_comment: bool) -> Result<()> {
+    let stderr = scenario_mode(
+        name,
+        "shadow",
+        |now| {
+            let mut rows = vec![row(
+                now - TimeDelta::minutes(2),
+                "issue.7",
+                "issue",
+                "issues",
+                json!({"action":"opened", "repository":repository(), "issue":issue(7, &stamp(now - TimeDelta::minutes(3)))}),
+            )];
+            if has_comment {
+                rows.push(commented(now));
+            }
+            (live(now), rows)
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            let task = repo("example-org", "tasks");
+            let quiet = repo("example-org", "quiet");
+            let since = stamp(now - TimeDelta::minutes(5));
+            let feed = issues_url(&api_base(), &task, &since);
+            let comments = issue_comments_since_url(
+                &api_base(),
+                &task,
+                7,
+                &stamp(now - TimeDelta::minutes(5) - TimeDelta::seconds(1)),
+            );
+            let head = head_url(&api_base(), &task);
+            git.page(
+                &feed,
+                page(vec![issue(7, &stamp(now - TimeDelta::minutes(3)))]),
+            );
+            git.page(
+                &comments,
+                page(vec![comment(8, &stamp(now - TimeDelta::minutes(3)))]),
+            );
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([format!("{STREAM}#7"), format!("{STREAM}#7/comment/8")])
+            );
+            assert_eq!(
+                *git.get_log.borrow(),
+                [
+                    feed,
+                    comments,
+                    head,
+                    issues_url(&api_base(), &quiet, &since),
+                    head_url(&api_base(), &quiet)
+                ]
+            );
+            assert_eq!(cursor_of(&read, STREAM)?, Some(stamp(now)));
+            Ok(())
+        },
+    )?;
+    if std::env::var(CHILD).is_err() {
+        if has_comment {
+            assert!(
+                stderr.contains("shadow events=2 matched=2 missing=0 extra=0 differing=0 recent=0"),
+                "{stderr}"
+            );
+        } else {
+            assert!(
+                stderr.contains("shadow events=1 matched=1 missing=1 extra=0 differing=0 recent=0"),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("missing {STREAM}#7/comment/8")),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("a comment"), "{stderr}");
+        }
+    }
+    Ok(())
+}
+
+fn pull(now: DateTime<Utc>) -> Value {
+    json!({"number":9, "state":"open", "title":"Example change", "body":"A small change.",
+        "updated_at":stamp(now - TimeDelta::minutes(3)), "html_url":"https://github.com/example-org/tasks/pull/9",
+        "user":{"login":"a-dev", "id":12, "type":"User"}, "assignees":[{"login":"a-dev"}],
+        "base":{"ref":"main"}, "head":{"sha":AFTER}})
+}
+
+fn pull_rest(now: DateTime<Utc>) -> Value {
+    json!({"number":9, "state":"open", "title":"Example change", "body":"A small change.",
+        "updated_at":stamp(now - TimeDelta::minutes(3)), "html_url":"https://github.com/example-org/tasks/pull/9",
+        "user":{"login":"a-dev", "id":12, "type":"User"}, "assignees":[{"login":"a-dev"}],
+        "pull_request":{"url":"https://api.github.com/repos/example-org/tasks/pulls/9"}})
+}
+
+fn pull_row(now: DateTime<Utc>) -> Value {
+    row(
+        now - TimeDelta::minutes(2),
+        "pr.9",
+        "pull",
+        "pull_request",
+        json!({"action":"opened",
+        "number":9, "repository":repository(), "pull_request":pull(now)}),
+    )
+}
+
+fn built_json(built: Built) -> Result<Value> {
+    let Built::Record(record) = built else {
+        return Err(anyhow!("REST fixture did not build a record"));
+    };
+    Ok(serde_json::to_value(record)?)
+}
+
+#[test]
+fn pull_request_event_equals_rest_issue_record() -> Result<()> {
+    scenario(
+        "pull_request_event_equals_rest_issue_record",
+        |now| (live(now), vec![pull_row(now)]),
+        |now| {
+            let (request, git) = fixture(now)?;
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert_eq!(
+                serde_json::to_value(read.records)?,
+                json!([built_json(issue_built(
+                    &pull_rest(now),
+                    &repo("example-org", "tasks"),
+                    "github",
+                    now
+                ))?])
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+fn review(now: DateTime<Utc>, state: &str) -> Value {
+    json!({"id":10,"state":state,"submitted_at":stamp(now - TimeDelta::minutes(3)),"body":"Looks good.",
+        "html_url":"https://github.com/example-org/tasks/pull/9#pullrequestreview-10",
+        "user":{"id":13,"login":"a-reviewer","type":"User"}})
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Keep the fixture inputs beside their independent REST equivalents.
+fn records_equal_rest_records() -> Result<()> {
+    scenario(
+        "records_equal_rest_records",
+        |now| {
+            let written = now - TimeDelta::minutes(2);
+            let changed = stamp(now - TimeDelta::minutes(3));
+            let payload = |body: Value| with_field(body, "repository", repository());
+            (
+                live(now),
+                vec![
+                    commented(now),
+                    row(
+                        written,
+                        "issue.7",
+                        "issue",
+                        "issues",
+                        payload(json!({"action":"opened","issue":issue(7, &changed)})),
+                    ),
+                    row(
+                        written,
+                        "pr.9.review.10",
+                        "review",
+                        "pull_request_review",
+                        payload(
+                            json!({"action":"submitted","pull_request":pull(now),"review":review(now, "approved")}),
+                        ),
+                    ),
+                    row(
+                        written,
+                        "pr.9.comment.11",
+                        "review-comment",
+                        "pull_request_review_comment",
+                        payload(
+                            json!({"action":"created","pull_request":pull(now),"comment":comment(11, &changed)}),
+                        ),
+                    ),
+                    row(
+                        written,
+                        "push.main",
+                        "push",
+                        "push",
+                        payload(
+                            json!({"before":BEFORE,"after":AFTER,"ref":"refs/heads/main", "commits":[{"id":AFTER,"timestamp":changed,
+                "message":format!("commit {AFTER}"),"author":{"name":"Ada","username":"ada"},"url":format!("https://github.com/example-org/tasks/commit/{AFTER}")}]}),
+                        ),
+                    ),
+                    row(
+                        written,
+                        "issue.7.comment.12",
+                        "new-comment",
+                        "issue_comment",
+                        payload(
+                            json!({"action":"created","issue":{"number":7},"comment":comment(12, &changed)}),
+                        ),
+                    ),
+                    row(
+                        written,
+                        "issue.7.comment.12",
+                        "deleted-comment",
+                        "issue_comment",
+                        payload(
+                            json!({"action":"deleted","issue":{"number":7},"comment":comment(12, &changed)}),
+                        ),
+                    ),
+                ],
+            )
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            let task = repo("example-org", "tasks");
+            let changed = stamp(now - TimeDelta::minutes(3));
+            let rest_commit = with_field(
+                commit(AFTER, &changed),
+                "html_url",
+                json!(format!(
+                    "https://github.com/example-org/tasks/commit/{AFTER}"
+                )),
+            );
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            let by_pointer = |records: Vec<Value>| -> BTreeMap<String, Value> {
+                records
+                    .into_iter()
+                    .map(|record| {
+                        (
+                            record
+                                .get("pointer")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            record,
+                        )
+                    })
+                    .collect()
+            };
+            assert_eq!(read.records.len(), 5);
+            assert_eq!(
+                by_pointer(serde_json::from_value(serde_json::to_value(read.records)?)?),
+                by_pointer(vec![
+                    built_json(issue_built(&issue(7, &changed), &task, "github", now))?,
+                    built_json(comment_built(
+                        &comment(8, &changed),
+                        &task,
+                        "github",
+                        7,
+                        now
+                    ))?,
+                    built_json(review_built(
+                        &review(now, "APPROVED"),
+                        &task,
+                        "github",
+                        9,
+                        now
+                    ))?,
+                    built_json(review_comment_built(
+                        &comment(11, &changed),
+                        &task,
+                        "github",
+                        9,
+                        now
+                    ))?,
+                    built_json(commit_built(&rest_commit, &task, "github", now))?,
+                ])
+            );
+            assert!(git.get_log.borrow().is_empty());
+            Ok(())
+        },
+    )?;
+    Ok(())
+}

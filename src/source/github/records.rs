@@ -107,6 +107,36 @@ pub(super) fn issue_built(
     )))
 }
 
+/// A pull webhook names a pull object; the REST issue feed names these fields instead.
+pub(super) fn pull_as_issue(pull: &Value) -> Value {
+    serde_json::json!({
+        "number": pull["number"],
+        "updated_at": pull["updated_at"],
+        "title": pull["title"],
+        "html_url": pull["html_url"],
+        "body": pull["body"],
+        "user": pull["user"],
+        "state": pull["state"],
+        "assignees": pull["assignees"],
+        "pull_request": { "url": pull["url"] },
+    })
+}
+
+/// Push commits give a git author, not the REST response's linked GitHub account. The REST
+/// record builder already uses that git name; neither its raw data nor its author id uses the
+/// outer REST `author` object.
+pub(super) fn push_as_commit(commit: &Value) -> Value {
+    serde_json::json!({
+        "sha": commit["id"],
+        "html_url": commit["url"],
+        "commit": {
+            "message": commit["message"],
+            "author": { "name": commit.pointer("/author/name"), "date": commit["timestamp"] },
+            "committer": { "date": commit["timestamp"] },
+        },
+    })
+}
+
 pub(super) fn comment_built(
     item: &Value,
     repo: &Repo,
