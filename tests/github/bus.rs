@@ -4,7 +4,7 @@ use anyhow::{ensure, Context as _, Result};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Timelike, Utc};
 use serde_json::{json, Value};
 
-use super::fixtures::{ctx_fetch_in, fetched_window};
+use super::fixtures::{ctx_fetch_in, fetch_command, fetched_window};
 use super::support::fake_http::{self, FakeHttp, Response};
 
 const STREAM: &str = "github:example-org/tasks";
@@ -77,20 +77,54 @@ fn ctx_fetch_stores_the_named_event_record_and_holds_the_cursor_when_stale() -> 
     Ok(())
 }
 
+/// Without `CTX_GITHUB_EVENTS_URL` the GitHub source cannot read the repositories its
+/// installation lists, so it fails, naming the setting, and polls no GitHub feed instead.
+#[test]
+fn ctx_fetch_without_an_event_store_fails_the_github_source() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let github = FakeHttp::start()?;
+    github.json(
+        "/app/installations/1000002/access_tokens",
+        201,
+        r#"{"token":"ghs_example","expires_at":"2099-01-01T00:00:00Z"}"#,
+    )?;
+    github.json(
+        "/installation/repositories",
+        200,
+        r#"{"total_count":1,"repositories":[{"id":123,"full_name":"example-org/tasks","default_branch":"main"}]}"#,
+    )?;
+    let now = Utc::now()
+        .with_nanosecond(0)
+        .context("the clock has seconds")?;
+    let time = |age| (now - TimeDelta::minutes(age)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let cursor_file = root.path().join("data/cursors.json");
+    std::fs::create_dir_all(cursor_file.parent().context("cursor directory")?)?;
+    std::fs::write(&cursor_file, json!({"version":1,"sources":{"github":{STREAM:{"cursor":time(5),"window":"20261026T000000Z-0000"}}}}).to_string())?;
+    let output = fetch_command(github.address(), root.path(), "github", "", &time(0), &[])?
+        .env_remove("CTX_GITHUB_EVENTS_URL")
+        .output()?;
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(said.contains("CTX_GITHUB_EVENTS_URL"), "{said}");
+    let polled: Vec<_> = github
+        .requests()?
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert!(polled.is_empty(), "{polled:?}");
+    Ok(())
+}
+
 fn fetch(
     api: std::net::SocketAddr,
     root: &std::path::Path,
     now: &str,
     url: &str,
 ) -> Result<std::process::Output> {
-    ctx_fetch_in(
-        api,
-        root,
-        "",
-        now,
-        &[],
-        &[("CTX_GITHUB_EVENTS", "on"), ("CTX_GITHUB_EVENTS_URL", url)],
-    )
+    ctx_fetch_in(api, root, "", now, &[], &[("CTX_GITHUB_EVENTS_URL", url)])
 }
 
 fn store(now: DateTime<Utc>, stale: bool) -> Result<String> {

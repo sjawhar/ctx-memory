@@ -12,7 +12,7 @@ use axum::{
 };
 use chrono::{TimeDelta, Timelike};
 
-use super::super::bus::{Liveness, Mode};
+use super::super::bus::{Batch, Lane, Liveness, Store, Window, CATCH_UP, OVERLAP};
 use super::super::records::{
     comment_built, commit_built, issue_built, review_built, review_comment_built, Built,
 };
@@ -98,12 +98,18 @@ fn scenario<T: Into<Option<DateTime<Utc>>>>(
     clock: impl FnOnce(DateTime<Utc>) -> (T, Vec<Value>),
     exercise: impl FnOnce(DateTime<Utc>) -> Result<()>,
 ) -> Result<String> {
-    scenario_mode(name, "on", clock, exercise)
+    scenario_mode(name, None, clock, exercise)
 }
 
+/// The fixtures' `run`, in a child, reading the event store its environment names.
+fn run(git: &FakeGithub, request: &TestRequest, config: &GithubConfig) -> Result<SourceOutcome> {
+    run_reading(git, request, config, &Store::load()?)
+}
+
+/// [`scenario`], with the retired `CTX_GITHUB_EVENTS` set to `setting`, or unset.
 fn scenario_mode<T: Into<Option<DateTime<Utc>>>>(
     name: &str,
-    mode: &str,
+    setting: Option<&str>,
     clock: impl FnOnce(DateTime<Utc>) -> (T, Vec<Value>),
     exercise: impl FnOnce(DateTime<Utc>) -> Result<()>,
 ) -> Result<String> {
@@ -156,14 +162,19 @@ fn scenario_mode<T: Into<Option<DateTime<Utc>>>>(
         }),
     );
     runtime.spawn(async move { axum::serve(listener, server).await });
-    let output = child(name)?
+    let mut command = child(name)?;
+    command
         .env(CHILD, stamp(now))
-        .env("CTX_GITHUB_EVENTS", mode)
         .env("CTX_GITHUB_EVENTS_URL", url)
         .env_remove("CTX_GITHUB_EVENTS_PROXY")
         .env_remove(AUDIENCE)
-        .env_remove(ADDRESS)
-        .output()?;
+        .env_remove(ADDRESS);
+    if let Some(setting) = setting {
+        command.env("CTX_GITHUB_EVENTS", setting);
+    } else {
+        command.env_remove("CTX_GITHUB_EVENTS");
+    }
+    let output = command.output()?;
     let stdout = String::from_utf8(output.stdout)?;
     let stderr = String::from_utf8(output.stderr)?;
     assert!(
@@ -528,14 +539,148 @@ fn review_sub_issue_delivery_reads_the_parent_in_its_repository() -> Result<()> 
     Ok(())
 }
 
+/// The lane keeps an hour here, so a cursor 45 minutes behind the window is inside it: the run
+/// reads the lane from the cursor and polls no GitHub feed. The comment 44 minutes back is
+/// found only by a read that starts at the cursor, not 40 minutes back.
 #[test]
-fn review_old_cursor_is_recovered_without_scanning_the_whole_lane() -> Result<()> {
+fn a_cursor_45_minutes_behind_reads_the_lane_not_rest() -> Result<()> {
     scenario(
-        "review_old_cursor_is_recovered_without_scanning_the_whole_lane",
+        "a_cursor_45_minutes_behind_reads_the_lane_not_rest",
+        |now| {
+            let early = now - TimeDelta::minutes(44);
+            let early_comment = row(
+                early,
+                "issue.7.comment.9",
+                "delivery-comment-early",
+                "issue_comment",
+                json!({"action":"created", "issue":{"number":7}, "repository":repository(),
+                    "installation":{"id":42}, "comment":comment(9, &stamp(early))}),
+            );
+            (live(now), vec![early_comment, commented(now)])
+        },
+        |now| {
+            let (mut request, git) = fixture(now)?;
+            request
+                .cursors
+                .insert(STREAM.to_owned(), stamp(now - TimeDelta::minutes(45)));
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([
+                    format!("{STREAM}#7/comment/8"),
+                    format!("{STREAM}#7/comment/9")
+                ])
+            );
+            assert!(
+                git.get_log.borrow().is_empty(),
+                "{:?}",
+                git.get_log.borrow()
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// Each lane query: where it starts, where it ends, and the owners it reads.
+type LaneRead = (DateTime<Utc>, DateTime<Utc>, BTreeSet<String>);
+
+/// A live lane that keeps six hours and holds no delivery, and records each query.
+struct RecordingLane {
+    to: DateTime<Utc>,
+    reads: std::cell::RefCell<Vec<LaneRead>>,
+}
+
+impl Lane for RecordingLane {
+    fn bounds(&self, _now: DateTime<Utc>) -> Result<Liveness> {
+        Ok(Liveness::Live(Window {
+            oldest: self.to - TimeDelta::hours(6),
+            to: self.to,
+        }))
+    }
+
+    fn window(
+        &self,
+        window: Window,
+        from: DateTime<Utc>,
+        owners: BTreeSet<String>,
+    ) -> Result<Batch> {
+        self.reads.borrow_mut().push((from, window.to, owners));
+        Ok(Batch::default())
+    }
+
+    fn name(&self) -> &'static str {
+        "a recording lane"
+    }
+}
+
+/// One repository three hours behind does not widen the read of the others: their owners'
+/// query starts at their own watermark, and the repository behind reads one bounded hour of
+/// its owner's deliveries, to which its cursor moves.
+#[test]
+fn a_repository_hours_behind_reads_a_bounded_span_of_its_owner_alone() -> Result<()> {
+    let now = Utc::now()
+        .with_nanosecond(0)
+        .context("rounding the test clock")?;
+    let (mut request, mut git) = fixture(now)?;
+    let behind = Repo {
+        id: 125,
+        ..repo("other-org", "behind")
+    };
+    let behind_stream = stream_id(&behind);
+    let lagging = now - TimeDelta::hours(3);
+    request
+        .cursors
+        .insert(behind_stream.clone(), stamp(lagging));
+    git.repos.entry(42).or_default().push(behind);
+    let lane = RecordingLane {
+        to: now,
+        reads: std::cell::RefCell::new(Vec::new()),
+    };
+    let read = run_reading(&git, &request, &config(vec![42], 60, 0), &lane)?;
+
+    let watermark = now - TimeDelta::minutes(5);
+    assert_eq!(
+        *lane.reads.borrow(),
+        vec![
+            (
+                watermark - OVERLAP,
+                now,
+                BTreeSet::from(["example-org".to_owned(), "other-org".to_owned()])
+            ),
+            (
+                lagging - OVERLAP,
+                lagging + CATCH_UP,
+                BTreeSet::from(["other-org".to_owned()])
+            ),
+        ]
+    );
+    assert_eq!(
+        cursor_of(&read, &behind_stream)?,
+        Some(stamp(lagging + CATCH_UP))
+    );
+    assert_eq!(cursor_of(&read, STREAM)?, Some(stamp(now)));
+    assert!(
+        !git.get_log
+            .borrow()
+            .iter()
+            .any(|url| url.contains("/issues")),
+        "{:?}",
+        git.get_log.borrow()
+    );
+    Ok(())
+}
+
+/// A cursor older than the lane's first row is the one case the lane cannot serve: that
+/// repository is read once through the REST feed.
+#[test]
+fn a_cursor_before_the_lane_is_backfilled_through_rest() -> Result<()> {
+    scenario(
+        "a_cursor_before_the_lane_is_backfilled_through_rest",
         |now| (live(now), vec![commented(now)]),
         |now| {
             let (mut request, git) = fixture(now)?;
-            let older = stamp(now - TimeDelta::minutes(45));
+            let older = stamp(now - TimeDelta::hours(2));
             let task = repo("example-org", "tasks");
             let feed = issues_url(&api_base(), &task, &older);
             request.cursors.insert(STREAM.to_owned(), older);
@@ -543,6 +688,41 @@ fn review_old_cursor_is_recovered_without_scanning_the_whole_lane() -> Result<()
             let read = run(&git, &request, &config(vec![42], 60, 0))?;
             assert!(read.records.is_empty());
             assert_eq!(*git.get_log.borrow(), [feed, head_url(&api_base(), &task)]);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// `CTX_GITHUB_EVENTS` no longer picks a path: unset, or set to `shadow`, the run reads the
+/// lane and polls no GitHub feed.
+#[test]
+fn ctx_github_events_unset_reads_the_lane() -> Result<()> {
+    reads_the_lane_whatever_the_setting("ctx_github_events_unset_reads_the_lane", None)
+}
+
+#[test]
+fn ctx_github_events_shadow_reads_the_lane() -> Result<()> {
+    reads_the_lane_whatever_the_setting("ctx_github_events_shadow_reads_the_lane", Some("shadow"))
+}
+
+fn reads_the_lane_whatever_the_setting(name: &str, setting: Option<&str>) -> Result<()> {
+    scenario_mode(
+        name,
+        setting,
+        |now| (live(now), vec![commented(now)]),
+        |now| {
+            let (request, git) = fixture(now)?;
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([format!("{STREAM}#7/comment/8")])
+            );
+            assert!(
+                git.get_log.borrow().is_empty(),
+                "{:?}",
+                git.get_log.borrow()
+            );
             Ok(())
         },
     )?;
@@ -583,94 +763,6 @@ fn stale(now: DateTime<Utc>) -> Result<()> {
         request.cursors.get(STREAM)
     );
     assert!(git.get_log.borrow().is_empty());
-    Ok(())
-}
-
-#[test]
-fn shadow_matches_without_extra_github_calls() -> Result<()> {
-    shadow_case("shadow_matches_without_extra_github_calls", true)
-}
-
-#[test]
-fn shadow_logs_the_missing_record_id_without_content() -> Result<()> {
-    shadow_case("shadow_logs_the_missing_record_id_without_content", false)
-}
-
-fn shadow_case(name: &str, has_comment: bool) -> Result<()> {
-    let stderr = scenario_mode(
-        name,
-        "shadow",
-        |now| {
-            let mut rows = vec![row(
-                now - TimeDelta::minutes(2),
-                "issue.7",
-                "issue",
-                "issues",
-                json!({"action":"opened", "repository":repository(), "issue":issue(7, &stamp(now - TimeDelta::minutes(3)))}),
-            )];
-            if has_comment {
-                rows.push(commented(now));
-            }
-            (live(now), rows)
-        },
-        |now| {
-            let (request, git) = fixture(now)?;
-            let task = repo("example-org", "tasks");
-            let quiet = repo("example-org", "quiet");
-            let since = stamp(now - TimeDelta::minutes(5));
-            let feed = issues_url(&api_base(), &task, &since);
-            let comments = issue_comments_since_url(
-                &api_base(),
-                &task,
-                7,
-                &stamp(now - TimeDelta::minutes(5) - TimeDelta::seconds(1)),
-            );
-            let head = head_url(&api_base(), &task);
-            git.page(
-                &feed,
-                page(vec![issue(7, &stamp(now - TimeDelta::minutes(3)))]),
-            );
-            git.page(
-                &comments,
-                page(vec![comment(8, &stamp(now - TimeDelta::minutes(3)))]),
-            );
-            let read = run(&git, &request, &config(vec![42], 60, 0))?;
-            assert_eq!(
-                pointers(&read),
-                BTreeSet::from([format!("{STREAM}#7"), format!("{STREAM}#7/comment/8")])
-            );
-            assert_eq!(
-                *git.get_log.borrow(),
-                [
-                    feed,
-                    comments,
-                    head,
-                    issues_url(&api_base(), &quiet, &since),
-                    head_url(&api_base(), &quiet)
-                ]
-            );
-            assert_eq!(cursor_of(&read, STREAM)?, Some(stamp(now)));
-            Ok(())
-        },
-    )?;
-    if std::env::var(CHILD).is_err() {
-        if has_comment {
-            assert!(
-                stderr.contains("shadow events=2 matched=2 missing=0 extra=0 differing=0 recent=0"),
-                "{stderr}"
-            );
-        } else {
-            assert!(
-                stderr.contains("shadow events=1 matched=1 missing=1 extra=0 differing=0 recent=0"),
-                "{stderr}"
-            );
-            assert!(
-                stderr.contains(&format!("missing {STREAM}#7/comment/8")),
-                "{stderr}"
-            );
-            assert!(!stderr.contains("a comment"), "{stderr}");
-        }
-    }
     Ok(())
 }
 
@@ -977,7 +1069,6 @@ impl Fakes {
     fn read(&self, name: &str, environment: &[(&str, String)]) -> Result<()> {
         let output = child(name)?
             .env(CHILD, stamp(Utc::now()))
-            .env("CTX_GITHUB_EVENTS", "on")
             .env("GCE_METADATA_HOST", self.address.to_string())
             .env_remove("CTX_GITHUB_EVENTS_URL")
             .env_remove("CTX_GITHUB_EVENTS_PROXY")
@@ -1017,9 +1108,7 @@ impl Fakes {
 /// The child's side of the tests below: the store loads, and two reads of its bounds find it
 /// live, so a token minted for the first must serve the second.
 fn reads_bounds_twice() -> Result<()> {
-    let Mode::Events(store) = Mode::load()? else {
-        return Err(anyhow!("CTX_GITHUB_EVENTS=on did not load the event store"));
-    };
+    let store = Store::load()?;
     for _ in 0..2 {
         assert!(matches!(store.bounds(Utc::now())?, Liveness::Live(_)));
     }
@@ -1114,7 +1203,7 @@ fn an_address_pins_the_store_host() -> Result<()> {
 #[test]
 fn an_address_that_is_not_an_ip_is_refused() -> Result<()> {
     if std::env::var(CHILD).is_ok() {
-        let error = Mode::load()
+        let error = Store::load()
             .err()
             .context("an address that is not an IP was accepted")?;
         assert!(format!("{error:#}").contains(ADDRESS), "{error:#}");
@@ -1135,6 +1224,25 @@ fn an_address_that_is_not_an_ip_is_refused() -> Result<()> {
             ],
         )?;
     }
+    assert_eq!(fakes.authorizations()?, Vec::<Option<String>>::new());
+    Ok(())
+}
+
+/// Without `CTX_GITHUB_EVENTS_URL` no store loads, and the error names the setting.
+#[test]
+fn no_url_is_refused() -> Result<()> {
+    if std::env::var(CHILD).is_ok() {
+        let error = Store::load()
+            .err()
+            .context("a store loaded without CTX_GITHUB_EVENTS_URL")?;
+        assert!(
+            format!("{error:#}").contains("CTX_GITHUB_EVENTS_URL"),
+            "{error:#}"
+        );
+        return Ok(());
+    }
+    let fakes = Fakes::start()?;
+    fakes.read("no_url_is_refused", &[])?;
     assert_eq!(fakes.authorizations()?, Vec::<Option<String>>::new());
     Ok(())
 }

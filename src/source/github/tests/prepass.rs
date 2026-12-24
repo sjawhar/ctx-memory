@@ -1,16 +1,14 @@
-//! The pre-pass asks for only the changes the configured source can store.
+//! The pre-pass, which asks only about public repositories, asks for only the changes the
+//! configured source can store.
 use super::fixtures::*;
 
 fn after_first(ruled: bool, item_changed: bool) -> Result<(FakeGithub, Repo, SourceOutcome)> {
     let subject = repo("example-org", "tasks");
-    let fake = FakeGithub {
-        repos: BTreeMap::from([(1, vec![subject.clone()])]),
-        ..FakeGithub::default()
-    };
+    let fake = public_github(&[&subject]);
     let base = api_base();
     quiet(&fake, &subject);
     fake.changed(&subject, "2026-10-20T00:00:00Z");
-    let mut configured = config(vec![1], 600, 2000);
+    let mut configured = reading_public(config(vec![1], 600, 2000), &[&subject])?;
     if ruled {
         configured.person_login = Some("example-person".into());
     }
