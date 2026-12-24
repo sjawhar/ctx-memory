@@ -344,16 +344,18 @@ impl Window {
             .catalog
             .as_ref()
             .map(|catalog| catalog.checked)
-            .filter(|checked| self.recent(*checked))
+            .filter(|checked| self.can_resume(*checked) && self.recent(*checked))
             .unwrap_or(self.to);
         let mut lagging = BTreeSet::new();
         for repo in repos {
-            let Some(watermark) = watermark(request, &state.events, repo) else {
+            let Some(watermark) = watermark(request, &state.events, repo)
+                .filter(|watermark| self.can_resume(*watermark))
+            else {
                 continue;
             };
             if self.recent(watermark) {
                 from = from.min(watermark);
-            } else if self.can_resume(watermark) {
+            } else {
                 lagging.insert((repo.owner.to_ascii_lowercase(), watermark));
             }
         }

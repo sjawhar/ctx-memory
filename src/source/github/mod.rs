@@ -623,10 +623,11 @@ fn plan_event_run<C: GithubApi + ?Sized>(
     }
     // A catalog checked longer ago than the shared read reaches is listed again, so the read
     // never widens to find the installation deliveries since.
-    let existing = state
-        .catalog
-        .as_ref()
-        .filter(|catalog| catalog.scope == scope && window.recent(catalog.checked));
+    let existing = state.catalog.as_ref().filter(|catalog| {
+        catalog.scope == scope
+            && window.can_resume(catalog.checked)
+            && window.recent(catalog.checked)
+    });
     let options = if let Some(catalog) = existing {
         let repos = catalog.repos.values().flatten();
         let reads = window.reads(request, &state, repos.clone());
