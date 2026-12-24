@@ -6,11 +6,12 @@
 //! The emulated GitHub holds three repositories in one installation, listed in this order:
 //! `example-org/alpha`, unchanged unless a test changes it; `example-org/busy`, whose issues
 //! feed lists five pull requests changed after the setup run, each costing three follow-up
-//! listings; and `example-org/quiet`, which the GraphQL pre-pass finds unchanged, whose pull
-//! request #601 is on the watch list and asks the person for a code-owner review, so its facts
-//! need one REST read of the base branch's rules. A budget of 10 requests pays for busy's feed
-//! and the follow-ups of #1 to #3, and stops the run with one line for busy's stopped feed and
-//! one for #601's unread facts.
+//! listings; and `example-org/quiet`, with no change after the setup run, whose pull request
+//! #601 is on the watch list and asks the person for a code-owner review, so its facts need one
+//! REST read of the base branch's rules. Each is read through its REST backfill, since the
+//! tests' event lane begins after every cursor. A budget of 10 requests pays for busy's feed and
+//! the follow-ups of #1 to #3, and stops the run with one line for busy's stopped feed, one for
+//! #601's unread facts and one for quiet's held feed.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -33,6 +34,9 @@ const PERSON: &str = "example-person";
 const BUSY_STOPPED: &str = r#"{"event":"facts-unread","stream":"github:example-org/busy","reason":"rest-budget","count":null,"retryable":true}"#;
 /// The line a fetch logs for #601, whose base branch's rules the budget left unread.
 const QUIET_UNREAD: &str = r#"{"event":"facts-unread","stream":"github:example-org/quiet","reason":"rest-budget","count":1,"retryable":true}"#;
+/// The line a fetch logs for quiet's feed, which the budget held before it was read: the
+/// pre-pass asks only about public repositories, so an installed one is read through REST.
+const QUIET_STOPPED: &str = r#"{"event":"facts-unread","stream":"github:example-org/quiet","reason":"rest-budget","count":null,"retryable":true}"#;
 
 /// The emulated GitHub's data, and every request it received, as `<method> <target>`.
 #[derive(Default)]
@@ -255,14 +259,15 @@ impl Scenario {
     }
 
     /// A [`Scenario::settled`] scenario after its first fetch, at a budget of 10 and seeded with
-    /// #601, which the budget stops with the lines [`BUSY_STOPPED`] and [`QUIET_UNREAD`].
+    /// #601, which the budget stops with the lines [`BUSY_STOPPED`], [`QUIET_UNREAD`] and
+    /// [`QUIET_STOPPED`].
     fn stopped(label: &str) -> Result<(Self, Fetch)> {
         let scenario = Self::settled(label)?;
         let first = scenario.fetch(10, FIRST_END, true)?;
         assert!(first.output.status.success(), "{}", first.stderr());
         assert_eq!(
             first.lines("facts-unread"),
-            [BUSY_STOPPED, QUIET_UNREAD],
+            [BUSY_STOPPED, QUIET_UNREAD, QUIET_STOPPED],
             "{}",
             first.stderr()
         );
@@ -575,7 +580,11 @@ fn the_driver_fills_again_after_a_rest_budget_stop_and_runs_the_check() -> Resul
     let scenario = Scenario::settled("rest-budget-driver")?;
     let driver = scenario.driver(10, 5)?;
     let printed = stdout(&driver.output);
-    assert_eq!(driver.unread(1)?, [BUSY_STOPPED, QUIET_UNREAD], "{printed}");
+    assert_eq!(
+        driver.unread(1)?,
+        [BUSY_STOPPED, QUIET_UNREAD, QUIET_STOPPED],
+        "{printed}"
+    );
     assert_eq!(driver.unread(2)?, Vec::<String>::new(), "{printed}");
     // An empty list of unread facts is no reading of #601 unless the fill logged its request.
     let requests = driver.events(2, "review-request")?;
