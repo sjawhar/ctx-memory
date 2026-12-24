@@ -121,7 +121,7 @@ impl Comparison {
             resumes_events: false,
         };
         let mut projected = changes::Projected::default();
-        for event in self.batch.events(repo).iter().filter(|event| {
+        for event in self.batch.events(repo).filter(|event| {
             event.at >= since && event.at <= self.window.to && event.belongs_to(repo)
         }) {
             self.tally.events += 1;

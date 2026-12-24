@@ -1138,3 +1138,296 @@ fn an_address_that_is_not_an_ip_is_refused() -> Result<()> {
     assert_eq!(fakes.authorizations()?, Vec::<Option<String>>::new());
     Ok(())
 }
+
+const PERSON_LOGIN: &str = "example-person";
+
+fn quiet_repository() -> Value {
+    json!({"id":124, "name":"quiet", "full_name":"example-org/quiet",
+        "default_branch":"main", "owner":{"login":"example-org"}})
+}
+
+/// A delivery on `subject`, the full subject after `notifications.github.`.
+fn delivery(at: DateTime<Utc>, subject: &str, key: &str, event: &str, body: Value) -> Value {
+    with_field(
+        row(at, "unused", key, event, body),
+        "subject",
+        json!(format!("notifications.github.{subject}")),
+    )
+}
+
+fn watching_config() -> GithubConfig {
+    GithubConfig {
+        person_login: Some(PERSON_LOGIN.to_owned()),
+        ..config(vec![42], 60, 0)
+    }
+}
+
+fn watching(request: &FetchRequest, file: &Value) -> Result<()> {
+    std::fs::write(request.state_dir.join("watch.json"), file.to_string())?;
+    Ok(())
+}
+
+/// How many item-fact queries asked GitHub for `number` in `name` of example-org.
+fn item_reads(git: &FakeGithub, name: &str, number: u64) -> usize {
+    git.graphql_log
+        .borrow()
+        .iter()
+        .filter(|request| {
+            request["query"]
+                .as_str()
+                .is_some_and(|query| query.contains("issueOrPullRequest"))
+                && request.pointer("/variables/n").and_then(Value::as_str) == Some(name)
+                && request["variables"].as_object().is_some_and(|variables| {
+                    variables
+                        .iter()
+                        .any(|(key, value)| key.starts_with('i') && value.as_u64() == Some(number))
+                })
+        })
+        .count()
+}
+
+#[test]
+fn a_ruleset_delivery_rereads_each_watched_item_of_its_repository_once() -> Result<()> {
+    scenario(
+        "a_ruleset_delivery_rereads_each_watched_item_of_its_repository_once",
+        |now| {
+            let ruleset = row(
+                now - TimeDelta::minutes(3),
+                "repository_ruleset",
+                "delivery-ruleset",
+                "repository_ruleset",
+                json!({"action":"edited", "repository_ruleset":{"id":7, "name":"main",
+                    "target":"branch", "source_type":"Repository", "source":"example-org/tasks"},
+                    "repository":repository(), "installation":{"id":42}}),
+            );
+            let protection = row(
+                now - TimeDelta::minutes(2),
+                "branch_protection_rule",
+                "delivery-protection",
+                "branch_protection_rule",
+                json!({"action":"edited", "rule":{"id":8, "name":"main"},
+                    "repository":repository(), "installation":{"id":42}}),
+            );
+            (live(now), vec![ruleset, protection])
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            watching(
+                &request,
+                &json!({"version":1, "items":{STREAM:[58, 59], QUIET:[5]}}),
+            )?;
+            run(&git, &request, &watching_config())?;
+            assert_eq!(item_reads(&git, "tasks", 58), 1);
+            assert_eq!(item_reads(&git, "tasks", 59), 1);
+            assert_eq!(item_reads(&git, "quiet", 5), 0, "another repository's rule");
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn an_organization_ruleset_delivery_rereads_watched_items_of_each_repository_it_owns() -> Result<()>
+{
+    scenario(
+        "an_organization_ruleset_delivery_rereads_watched_items_of_each_repository_it_owns",
+        |now| {
+            let ruleset = delivery(
+                now - TimeDelta::minutes(2),
+                "example-org.unknown.repository_ruleset",
+                "delivery-org-ruleset",
+                "repository_ruleset",
+                json!({"action":"created", "repository_ruleset":{"id":9,
+                    "source_type":"Organization", "source":"example-org"},
+                    "organization":{"login":"example-org", "id":5}, "installation":{"id":42}}),
+            );
+            let elsewhere = delivery(
+                now - TimeDelta::minutes(2),
+                "other-org.unknown.repository_ruleset",
+                "delivery-other-org-ruleset",
+                "repository_ruleset",
+                json!({"action":"created", "repository_ruleset":{"id":10,
+                    "source_type":"Organization", "source":"other-org"},
+                    "organization":{"login":"other-org", "id":6}, "installation":{"id":42}}),
+            );
+            (live(now), vec![ruleset, elsewhere])
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            watching(
+                &request,
+                &json!({"version":1, "items":{STREAM:[58], QUIET:[5]}}),
+            )?;
+            run(&git, &request, &watching_config())?;
+            assert_eq!(item_reads(&git, "tasks", 58), 1);
+            assert_eq!(item_reads(&git, "quiet", 5), 1);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn a_check_delivery_without_a_number_rereads_the_watched_item_with_its_head() -> Result<()> {
+    scenario(
+        "a_check_delivery_without_a_number_rereads_the_watched_item_with_its_head",
+        |now| {
+            let at = now - TimeDelta::minutes(2);
+            let run = row(
+                at,
+                "ci",
+                "delivery-check-run",
+                "check_run",
+                json!({"action":"completed", "check_run":{"id":1, "head_sha":AFTER,
+                    "status":"completed", "conclusion":"success", "pull_requests":[]},
+                    "repository":repository(), "installation":{"id":42}}),
+            );
+            let suite = row(
+                at,
+                "ci",
+                "delivery-check-suite",
+                "check_suite",
+                json!({"action":"completed", "check_suite":{"id":3, "head_sha":AFTER,
+                    "pull_requests":[]}, "repository":repository(), "installation":{"id":42}}),
+            );
+            let status = row(
+                at,
+                "status",
+                "delivery-status",
+                "status",
+                json!({"id":2, "sha":AFTER, "state":"success", "context":"ci",
+                    "repository":repository(), "installation":{"id":42}}),
+            );
+            let quiet_status = delivery(
+                at,
+                "example-org.quiet.status",
+                "delivery-quiet-status",
+                "status",
+                json!({"id":4, "sha":AFTER, "state":"success", "context":"ci",
+                    "repository":quiet_repository(), "installation":{"id":42}}),
+            );
+            (live(now), vec![run, suite, status, quiet_status])
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            watching(
+                &request,
+                &json!({"version":1, "items":{STREAM:[58, 59, 61], QUIET:[5]},
+                    "pulls":{
+                        STREAM:{"58":{"head":AFTER, "base":"main"}, "59":{"head":BEFORE, "base":"main"}},
+                        QUIET:{"5":{"head":BEFORE, "base":"main"}}}}),
+            )?;
+            run(&git, &request, &watching_config())?;
+            assert_eq!(item_reads(&git, "tasks", 58), 1, "the head the checks name");
+            assert_eq!(item_reads(&git, "tasks", 59), 0, "another head");
+            assert_eq!(
+                item_reads(&git, "tasks", 61),
+                1,
+                "a watched item with no stored head"
+            );
+            assert_eq!(item_reads(&git, "quiet", 5), 0, "another head");
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn a_delivery_naming_a_watched_pull_rereads_it_once() -> Result<()> {
+    scenario(
+        "a_delivery_naming_a_watched_pull_rereads_it_once",
+        |now| {
+            let reviewed = row(
+                now - TimeDelta::minutes(3),
+                "pr.58.review",
+                "delivery-review-58",
+                "pull_request_review",
+                json!({"action":"submitted", "pull_request":{"number":58},
+                    "review":review(now, "approved"), "repository":repository(),
+                    "installation":{"id":42}}),
+            );
+            let settled = row(
+                now - TimeDelta::minutes(2),
+                "pr.58.checks",
+                "delivery-checks-58",
+                "",
+                Value::Null,
+            );
+            (live(now), vec![reviewed, settled])
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            watching(&request, &json!({"version":1, "items":{STREAM:[58, 59]}}))?;
+            run(&git, &request, &watching_config())?;
+            assert_eq!(item_reads(&git, "tasks", 58), 1);
+            assert_eq!(item_reads(&git, "tasks", 59), 0, "no delivery names it");
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn a_codeowners_push_to_a_base_rereads_the_watched_items_on_it() -> Result<()> {
+    scenario(
+        "a_codeowners_push_to_a_base_rereads_the_watched_items_on_it",
+        |now| {
+            let at = now - TimeDelta::minutes(2);
+            let push = |branch: &str, key: &str, files: Value| {
+                row(
+                    at,
+                    &format!("push.branch.{branch}"),
+                    key,
+                    "push",
+                    json!({"ref":format!("refs/heads/{branch}"), "before":BEFORE, "after":AFTER,
+                        "size":1, "distinct_size":1, "forced":false,
+                        "commits":[with_field(json!({"id":AFTER, "message":"change",
+                            "timestamp":stamp(at), "author":{"name":"ada"},
+                            "added":[], "removed":[]}), "modified", files)],
+                        "repository":repository(), "installation":{"id":42}}),
+                )
+            };
+            let owners = push("main", "delivery-push-main", json!([".github/CODEOWNERS"]));
+            let readme = push("release", "delivery-push-release", json!(["README.md"]));
+            let marked = with_field(
+                row(
+                    at,
+                    "push.branch.develop",
+                    "delivery-push-develop",
+                    "push",
+                    Value::Null,
+                ),
+                "body",
+                json!(
+                    json!({"source":"github", "dedupe_key":"github.push-develop",
+                    "github_event":"push", "github_body_omitted":{"body_omitted":"size",
+                    "body_bytes":1_000_000, "event":"push", "delivery":"push-develop",
+                    "repository":"example-org/tasks", "object_name":"refs/heads/develop",
+                    "head_sha":AFTER, "before":BEFORE}})
+                    .to_string()
+                ),
+            );
+            (live(now), vec![owners, readme, marked])
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            watching(
+                &request,
+                &json!({"version":1, "items":{STREAM:[58, 59, 60]},
+                    "pulls":{STREAM:{"58":{"head":BEFORE, "base":"main"},
+                        "59":{"head":BEFORE, "base":"release"},
+                        "60":{"head":BEFORE, "base":"develop"}}}}),
+            )?;
+            run(&git, &request, &watching_config())?;
+            assert_eq!(
+                item_reads(&git, "tasks", 58),
+                1,
+                "CODEOWNERS changed on main"
+            );
+            assert_eq!(item_reads(&git, "tasks", 59), 0, "no owner file changed");
+            assert_eq!(item_reads(&git, "tasks", 60), 1, "the push lists no files");
+            Ok(())
+        },
+    )?;
+    Ok(())
+}

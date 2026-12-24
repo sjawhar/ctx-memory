@@ -13,6 +13,7 @@ use crate::pointer::github_item_in_stream;
 use crate::record::Record;
 
 use super::events::{Unread, UnreadReason};
+use super::pulls::ItemFacts;
 
 pub(super) const WATCH_FILE: &str = "watch.json";
 const WATCH_VERSION: u32 = 1;
@@ -24,6 +25,31 @@ struct WatchFile {
     items: BTreeMap<String, BTreeSet<u64>>,
     #[serde(default)]
     resume: Option<(String, u64)>,
+    /// The head commit and base branch each watched item had when it was last read. A file
+    /// written before this field, or an item only seeded, has no entry for the item.
+    #[serde(default)]
+    pulls: BTreeMap<String, BTreeMap<u64, Pull>>,
+}
+
+/// A watched item's head commit and base branch when it was last read; an issue has neither.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Pull {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
+}
+
+/// What a repository's deliveries say about watched items they do not name.
+#[derive(Debug, Default)]
+pub(super) struct Signals {
+    /// A branch protection rule or ruleset that may govern the repository changed.
+    pub(super) rules: bool,
+    /// Commits whose checks or statuses changed.
+    pub(super) heads: BTreeSet<String>,
+    /// Branches whose code owners may have changed.
+    pub(super) bases: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +71,34 @@ impl Watch {
         self.file.items.get(stream).into_iter().flatten().copied()
     }
 
+    /// The watched items of `stream` that `signals` may concern, each once. An item with no
+    /// stored head or base may have any, so a check or a base push follows it.
+    pub(super) fn follows(&self, stream: &str, signals: &Signals) -> Vec<u64> {
+        let pulls = self.file.pulls.get(stream);
+        self.items(stream)
+            .filter(|number| {
+                let pull = pulls.and_then(|pulls| pulls.get(number));
+                signals.rules
+                    || signals
+                        .heads
+                        .iter()
+                        .any(|head| pull.is_none_or(|pull| pull.head.as_ref() == Some(head)))
+                    || signals
+                        .bases
+                        .iter()
+                        .any(|base| pull.is_none_or(|pull| pull.base.as_ref() == Some(base)))
+            })
+            .collect()
+    }
+
+    /// Each watched item of `stream`, with its stored head and base when it has them.
+    pub(super) fn entries(&self, stream: &str) -> Vec<(u64, Option<Pull>)> {
+        let pulls = self.file.pulls.get(stream);
+        self.items(stream)
+            .map(|number| (number, pulls.and_then(|pulls| pulls.get(&number)).cloned()))
+            .collect()
+    }
+
     pub(super) fn resume(&self) -> Option<(&str, u64)> {
         self.file
             .resume
@@ -56,12 +110,41 @@ impl Watch {
         self.file.resume = resume;
     }
 
+    /// Keeps an item, and whatever head and base it already had.
     pub(super) fn keep(&mut self, stream: &str, number: u64) {
         self.file
             .items
             .entry(stream.to_owned())
             .or_default()
             .insert(number);
+    }
+
+    /// Keeps an item just read, with its head commit and base branch.
+    pub(super) fn keep_read(&mut self, stream: &str, item: &ItemFacts) {
+        self.keep(stream, item.number);
+        let pull = Pull {
+            head: item.head.clone(),
+            base: item.base.clone(),
+        };
+        self.file
+            .pulls
+            .entry(stream.to_owned())
+            .or_default()
+            .insert(item.number, pull);
+    }
+
+    /// Keeps an item, with the head and base `pull` stored for it before unless a later read
+    /// stored others.
+    pub(super) fn restore(&mut self, stream: &str, number: u64, pull: Option<Pull>) {
+        self.keep(stream, number);
+        if let Some(pull) = pull {
+            self.file
+                .pulls
+                .entry(stream.to_owned())
+                .or_default()
+                .entry(number)
+                .or_insert(pull);
+        }
     }
 
     pub(super) fn forget(&mut self, stream: &str, number: u64) {
@@ -71,16 +154,26 @@ impl Watch {
                 self.file.items.remove(stream);
             }
         }
+        if let Some(pulls) = self.file.pulls.get_mut(stream) {
+            pulls.remove(&number);
+            if pulls.is_empty() {
+                self.file.pulls.remove(stream);
+            }
+        }
     }
 
     pub(super) fn forget_stream(&mut self, stream: &str) {
         self.file.items.remove(stream);
+        self.file.pulls.remove(stream);
     }
 
     pub(super) fn retain_streams(&mut self, streams: &[String]) {
         let planned: BTreeSet<&str> = streams.iter().map(String::as_str).collect();
         self.file
             .items
+            .retain(|stream, _| planned.contains(stream.as_str()));
+        self.file
+            .pulls
             .retain(|stream, _| planned.contains(stream.as_str()));
         if self
             .file
@@ -119,11 +212,14 @@ fn write(dir: &Path, file: &WatchFile) -> Result<()> {
         items: &'a BTreeMap<String, BTreeSet<u64>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         resume: &'a Option<(String, u64)>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        pulls: &'a BTreeMap<String, BTreeMap<u64, Pull>>,
     }
     let bytes = serde_json::to_vec(&Saved {
         version: WATCH_VERSION,
         items: &file.items,
         resume: &file.resume,
+        pulls: &file.pulls,
     })
     .context("serializing the GitHub watch list")?;
     write_private(&dir.join(WATCH_FILE), &bytes)

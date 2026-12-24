@@ -413,7 +413,12 @@ pub(super) enum Kind {
     ReviewComment,
     Push,
     SubIssue,
+    /// The relay's settlement of a pull request's checks, which its subject numbers.
     Check,
+    /// GitHub's own check run, check suite or commit status, which names a commit.
+    HeadCheck,
+    /// A branch protection rule or ruleset changed.
+    Rules,
     Repository,
     Installation,
     Other,
@@ -429,6 +434,10 @@ impl Kind {
             "pull_request_review_comment" => Self::ReviewComment,
             "push" => Self::Push,
             "sub_issues" => Self::SubIssue,
+            "check_run" | "check_suite" | "status" => Self::HeadCheck,
+            "branch_protection_rule" | "branch_protection_configuration" | "repository_ruleset" => {
+                Self::Rules
+            }
             "repository" => Self::Repository,
             "installation" | "installation_repositories" => Self::Installation,
             _ => Self::Other,
@@ -446,6 +455,8 @@ pub(super) struct Event {
     pub(super) repo_id: Option<u64>,
     pub(super) installation: Option<u64>,
     pub(super) check_item: Option<u64>,
+    /// The organization a rule delivery that names no repository governs.
+    organization: Option<String>,
 }
 
 impl Event {
@@ -527,6 +538,11 @@ impl Event {
             .and_then(|body| body.pointer("/installation/id"))
             .and_then(Value::as_u64)
             .or_else(|| payload.installation_id.parse().ok());
+        let organization = if kind == Kind::Rules && repo.is_none() {
+            organization(body.as_ref(), owner)
+        } else {
+            None
+        };
         Ok(Some(Self {
             key: envelope.dedupe_key,
             at: *at,
@@ -537,6 +553,7 @@ impl Event {
             repo_id,
             installation,
             check_item: (kind == Kind::Check).then_some(topic_number).flatten(),
+            organization,
         }))
     }
 
@@ -544,19 +561,32 @@ impl Event {
         self.repo_id.is_none_or(|id| id == repo.id)
     }
 
+    /// Whether the window cannot project the delivery without its body. A rule delivery needs
+    /// none: it concerns every watched item of its repository whatever its body says.
     pub(super) fn missing_body(&self) -> bool {
         self.body.is_none()
             && self.omitted.is_none()
             && !matches!(
                 self.kind,
-                Kind::Repository | Kind::Installation | Kind::Check
+                Kind::Repository | Kind::Installation | Kind::Check | Kind::Rules
             )
     }
+}
+
+/// The lower-case login of the organization a delivery names, else of its subject's owner.
+fn organization(body: Option<&Value>, owner: &str) -> Option<String> {
+    body.and_then(|body| body.pointer("/organization/login"))
+        .and_then(Value::as_str)
+        .or((owner != "unknown").then_some(owner))
+        .filter(|login| !login.is_empty())
+        .map(str::to_ascii_lowercase)
 }
 
 #[derive(Default)]
 pub(super) struct Batch {
     repos: BTreeMap<String, Vec<Event>>,
+    /// Rule deliveries that name an organization and no repository, by lower-case login.
+    organizations: BTreeMap<String, Vec<Event>>,
     authority: Vec<Event>,
 }
 
@@ -573,14 +603,26 @@ impl Batch {
                     .entry(named.stream().to_ascii_lowercase())
                     .or_default()
                     .push(event);
+            } else if let Some(organization) = &event.organization {
+                self.organizations
+                    .entry(organization.clone())
+                    .or_default()
+                    .push(event);
             }
         }
     }
 
-    pub(super) fn events(&self, repo: &Repo) -> &[Event] {
-        self.repos
+    /// The repository's deliveries, then the rule deliveries of the organization that owns it.
+    pub(super) fn events<'a>(&'a self, repo: &Repo) -> impl Iterator<Item = &'a Event> {
+        let own = self
+            .repos
             .get(&stream_id(repo).to_ascii_lowercase())
-            .map_or(&[], Vec::as_slice)
+            .map_or(&[][..], Vec::as_slice);
+        let organization = self
+            .organizations
+            .get(&repo.owner.to_ascii_lowercase())
+            .map_or(&[][..], Vec::as_slice);
+        own.iter().chain(organization)
     }
 
     pub(super) fn refreshes(
@@ -697,7 +739,6 @@ impl Run {
         let events: Vec<_> = self
             .batch
             .events(repo)
-            .iter()
             .filter(|event| {
                 event.at >= from
                     && event.at <= self.window.to
