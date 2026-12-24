@@ -9,9 +9,9 @@
 //! listings; and `example-org/quiet`, with no change after the setup run, whose pull request
 //! #601 is on the watch list and asks the person for a code-owner review, so its facts need one
 //! REST read of the base branch's rules. Each is read through its REST backfill, since the
-//! tests' event lane begins after every cursor. A budget of 10 requests pays for busy's feed and
-//! the follow-ups of #1 to #3, and stops the run with one line for busy's stopped feed, one for
-//! #601's unread facts and one for quiet's held feed.
+//! tests' event lane begins after every cursor. A budget of 11 requests pays for alpha's feed,
+//! busy's feed and the follow-ups of #1 to #3, and stops the run with one line for busy's stopped
+//! feed, one for #601's unread facts and one for quiet's held feed.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -258,12 +258,12 @@ impl Scenario {
         Ok(scenario)
     }
 
-    /// A [`Scenario::settled`] scenario after its first fetch, at a budget of 10 and seeded with
+    /// A [`Scenario::settled`] scenario after its first fetch, at a budget of 11 and seeded with
     /// #601, which the budget stops with the lines [`BUSY_STOPPED`], [`QUIET_UNREAD`] and
     /// [`QUIET_STOPPED`].
     fn stopped(label: &str) -> Result<(Self, Fetch)> {
         let scenario = Self::settled(label)?;
-        let first = scenario.fetch(10, FIRST_END, true)?;
+        let first = scenario.fetch(11, FIRST_END, true)?;
         assert!(first.output.status.success(), "{}", first.stderr());
         assert_eq!(
             first.lines("facts-unread"),
@@ -462,7 +462,7 @@ impl Driver {
 #[test]
 fn the_next_fetch_reads_on_after_a_rest_budget_stop() -> Result<()> {
     let (scenario, first) = Scenario::stopped("rest-budget-reads-on")?;
-    assert_eq!(first.requests.len(), 10, "{:#?}", first.requests);
+    assert_eq!(first.requests.len(), 11, "{:#?}", first.requests);
     for number in 1..=3 {
         assert_eq!(
             count(&first.requests, &format!("/busy/issues/{number}/comments")),
@@ -523,7 +523,7 @@ fn the_next_fetch_starts_at_the_repository_the_budget_stopped() -> Result<()> {
     let (scenario, first) = Scenario::stopped("rest-budget-start")?;
     assert_eq!(
         count(&first.requests, "/alpha/"),
-        0,
+        1,
         "{:#?}",
         first.requests
     );
@@ -578,7 +578,7 @@ fn a_next_fetch_short_of_budget_still_leaves_facts_unread() -> Result<()> {
 #[test]
 fn the_driver_fills_again_after_a_rest_budget_stop_and_runs_the_check() -> Result<()> {
     let scenario = Scenario::settled("rest-budget-driver")?;
-    let driver = scenario.driver(10, 5)?;
+    let driver = scenario.driver(11, 5)?;
     let printed = stdout(&driver.output);
     assert_eq!(
         driver.unread(1)?,
