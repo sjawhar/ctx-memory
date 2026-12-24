@@ -413,7 +413,7 @@ pub(super) enum Kind {
     ReviewComment,
     Push,
     SubIssue,
-    /// Envoy's settlement of a pull request's checks, which its subject numbers.
+    /// The relay's settlement of a pull request's checks, which its subject numbers.
     Check,
     /// GitHub's own check run, check suite or commit status, which names a commit.
     HeadCheck,
