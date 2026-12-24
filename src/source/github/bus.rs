@@ -28,6 +28,8 @@ const PREFIX: &str = "notifications.github.";
 const PAGE: usize = 20_000;
 pub(super) const OVERLAP: TimeDelta = TimeDelta::minutes(10);
 const DELAY: TimeDelta = TimeDelta::minutes(1);
+// Two ordinary 15-minute fetch intervals, plus the separate replay overlap.
+const MAX_CATCH_UP: TimeDelta = TimeDelta::minutes(30);
 
 // The global lane is also the liveness signal: a quiet owner is not a stale store. Read the
 // first row using the table order, independently of the one-hour filter on the latest write.
@@ -237,6 +239,10 @@ pub(super) struct Window {
 }
 
 impl Window {
+    pub(super) fn can_resume(self, cursor: DateTime<Utc>) -> bool {
+        cursor >= self.oldest && cursor >= self.to - MAX_CATCH_UP
+    }
+
     pub(super) fn start<'a>(
         self,
         request: &FetchRequest,
@@ -257,7 +263,7 @@ impl Window {
                     .or_else(|| super::super::cursor_time(cursor))
             })
             .chain(catalog)
-            .filter(|cursor| *cursor >= self.oldest)
+            .filter(|cursor| self.can_resume(*cursor))
             .fold(self.to, DateTime::min)
             - OVERLAP
     }
@@ -641,7 +647,7 @@ impl Run {
                     && !previous.is_some_and(|previous| previous.seen.contains_key(&event.key))
             })
             .collect();
-        let fallback = watermark.is_none_or(|watermark| watermark < self.window.oldest)
+        let fallback = watermark.is_none_or(|watermark| !self.window.can_resume(watermark))
             || position.as_ref().is_some_and(|position| {
                 position.after.is_some()
                     || position.past != 0
@@ -660,6 +666,10 @@ impl Run {
 }
 
 impl Selection<'_> {
+    pub(super) const fn resumes_events(&self) -> bool {
+        self.previous.is_some()
+    }
+
     pub(super) fn checkpoint(
         &self,
         cursor: &str,

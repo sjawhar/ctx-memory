@@ -22,6 +22,9 @@ pub(in super::super) struct Projection<'a> {
     pub(in super::super) repo: &'a Repo,
     pub(in super::super) window: RepoWindow<'a>,
     pub(in super::super) since: DateTime<Utc>,
+    /// In an event window the delivery cursor, not the date of the GitHub object, proves
+    /// whether a record was seen. Only the transition from a REST cursor filters object dates.
+    pub(in super::super) resumes_events: bool,
 }
 
 #[derive(Default)]
@@ -137,7 +140,7 @@ impl Projection<'_> {
 
     fn add(&self, projected: &mut Projected, built: Built, commit: bool) {
         match built {
-            Built::Record(record) if commit || record.ts >= self.since => {
+            Built::Record(record) if commit || self.resumes_events || record.ts >= self.since => {
                 let entry = projected.records.entry(record.pointer.clone());
                 match entry {
                     std::collections::btree_map::Entry::Vacant(slot) => {
@@ -254,7 +257,10 @@ impl<'a> Item<'a> {
             Kind::Comment => ("issue", Some("comment")),
             Kind::Review => ("pull_request", Some("review")),
             Kind::ReviewComment => ("pull_request", Some("comment")),
-            Kind::SubIssue => ("sub_issue", None),
+            Kind::SubIssue if text(body, "action").starts_with("parent_issue_") => {
+                ("sub_issue", None)
+            }
+            Kind::SubIssue => ("parent_issue", None),
             _ => return Ok(None),
         };
         let item = body

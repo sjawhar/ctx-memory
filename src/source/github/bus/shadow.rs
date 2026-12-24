@@ -118,6 +118,7 @@ impl Comparison {
                 comment_mode: CommentMode::Item,
             },
             since,
+            resumes_events: false,
         };
         let mut projected = changes::Projected::default();
         for event in self.batch.events(repo).iter().filter(|event| {

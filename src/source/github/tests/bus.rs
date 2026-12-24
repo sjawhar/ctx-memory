@@ -464,6 +464,92 @@ fn overlap_dedupes_across_runs() -> Result<()> {
 }
 
 #[test]
+fn review_late_row_with_a_timestamp_before_the_published_cursor() -> Result<()> {
+    scenario(
+        "review_late_row_with_a_timestamp_before_the_published_cursor",
+        |now| {
+            (
+                live(now),
+                vec![row(
+                    now - TimeDelta::minutes(2),
+                    "issue.7.comment",
+                    "late",
+                    "issue_comment",
+                    json!({"action":"created","issue":{"number":7},"repository":repository(),
+                   "comment":comment(8, &stamp(now - TimeDelta::minutes(4)))}),
+                )],
+            )
+        },
+        |now| {
+            let (mut request, git) = fixture(now)?;
+            request.window_end = now - TimeDelta::minutes(3);
+            let config = config(vec![42], 60, 0);
+            let first = run(&git, &request, &config)?;
+            assert!(first.records.is_empty());
+            assert_eq!(cursor_of(&first, STREAM)?, Some(stamp(request.window_end)));
+            let mut second = next_request(&request, &first)?;
+            second.window_end = now;
+            let second = run(&git, &second, &config)?;
+            assert_eq!(
+                pointers(&second),
+                BTreeSet::from([format!("{STREAM}#7/comment/8")])
+            );
+            assert!(git.get_log.borrow().is_empty());
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn review_sub_issue_delivery_reads_the_parent_in_its_repository() -> Result<()> {
+    scenario(
+        "review_sub_issue_delivery_reads_the_parent_in_its_repository",
+        |now| {
+            (
+                live(now),
+                vec![row(
+                    now - TimeDelta::minutes(2),
+                    "issue.7.sub_issue",
+                    "parent",
+                    "sub_issues",
+                    json!({"action":"sub_issue_added","repository":repository(),"parent_issue":issue(7, &stamp(now - TimeDelta::minutes(3)))}),
+                )],
+            )
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert_eq!(pointers(&read), BTreeSet::from([format!("{STREAM}#7")]));
+            assert!(git.get_log.borrow().is_empty());
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn review_old_cursor_is_recovered_without_scanning_the_whole_lane() -> Result<()> {
+    scenario(
+        "review_old_cursor_is_recovered_without_scanning_the_whole_lane",
+        |now| (live(now), vec![commented(now)]),
+        |now| {
+            let (mut request, git) = fixture(now)?;
+            let older = stamp(now - TimeDelta::minutes(45));
+            let task = repo("example-org", "tasks");
+            let feed = issues_url(&api_base(), &task, &older);
+            request.cursors.insert(STREAM.to_owned(), older);
+            git.page(&feed, page(Vec::new()));
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert!(read.records.is_empty());
+            assert_eq!(*git.get_log.borrow(), [feed, head_url(&api_base(), &task)]);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
 fn stale_store_holds_the_cursor() -> Result<()> {
     stale_response("stale_store_holds_the_cursor", true)
 }

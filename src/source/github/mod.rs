@@ -629,7 +629,7 @@ fn plan_event_run<C: GithubApi + ?Sized>(
     let existing = state
         .catalog
         .as_ref()
-        .filter(|catalog| catalog.scope == scope && catalog.checked >= window.oldest);
+        .filter(|catalog| catalog.scope == scope && window.can_resume(catalog.checked));
     let options = if let Some(catalog) = existing {
         let repos = catalog.repos.values().flatten();
         let from = window.start(request, &state, repos.clone());
@@ -943,6 +943,7 @@ fn collect_bus_repo<C: GithubApi + ?Sized>(
             repo,
             window,
             since,
+            resumes_events: selected.resumes_events(),
         },
         &selected.events,
         cursor,
