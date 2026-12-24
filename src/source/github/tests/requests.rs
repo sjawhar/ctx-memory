@@ -277,7 +277,8 @@ fn a_ready_code_owner_request_becomes_a_review_request_record() -> Result<()> {
 
 #[test]
 fn a_not_ready_code_owner_request_is_watched_and_emitted_once_ready() -> Result<()> {
-    let fake = fake();
+    let fake = public_github(&[&tasks()]);
+    let configured = reading_public(ruled(60), &[&tasks()])?;
     feed(&fake, vec![rest_pull(58)]);
     knows(
         &fake,
@@ -286,7 +287,7 @@ fn a_not_ready_code_owner_request_is_watched_and_emitted_once_ready() -> Result<
         Some(fact_head(HEAD, "IN_PROGRESS", None)),
     );
     let first = first_request()?;
-    let waiting = run(&fake, &first, &ruled(60))?;
+    let waiting = run(&fake, &first, &configured)?;
     assert!(labelled(&waiting, "review-request").is_empty());
     assert_eq!(
         watch_file(&first)?,
@@ -304,7 +305,7 @@ fn a_not_ready_code_owner_request_is_watched_and_emitted_once_ready() -> Result<
     );
     fake.get_log.borrow_mut().clear();
     let second_request = next_request(&first, &waiting)?;
-    let ready = run(&fake, &second_request, &ruled(60))?;
+    let ready = run(&fake, &second_request, &configured)?;
 
     assert!(
         fake.get_log

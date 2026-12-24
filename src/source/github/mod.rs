@@ -1103,8 +1103,10 @@ fn finish_source_run(
     facts: Facts<'_>,
     state_dir: &std::path::Path,
 ) -> Result<()> {
+    // The state never names a repository the deployment excludes, its event checkpoint included.
     for stream in withheld {
         state.unsettle(stream);
+        state.events.remove(stream);
     }
     if !any_throttled {
         state.retain(streams);
