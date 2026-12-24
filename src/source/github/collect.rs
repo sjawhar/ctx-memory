@@ -214,7 +214,17 @@ pub(super) fn collect_events<C: GithubApi + ?Sized>(
     }
     let head = projected.head.take();
     collected.held = usize::from(projected.held);
-    let numbers: Vec<_> = projected.numbers.iter().copied().collect();
+    let mut numbers = std::mem::take(&mut projected.numbers);
+    if let Some(facts) = facts.run() {
+        // A watched item the window does not name is read when a delivery concerns it: a
+        // check of its head, a rule of its repository, or a code-owner change on its base.
+        numbers.extend(
+            facts
+                .watch
+                .follows(&stream_id(projection.repo), &projected.signals),
+        );
+    }
+    let numbers: Vec<_> = numbers.into_iter().collect();
     collected.records = projected.records().into_values().collect();
     if let Some(facts) = facts.run().filter(|_| !numbers.is_empty()) {
         let scheme = &projection.window.request.source.scheme;

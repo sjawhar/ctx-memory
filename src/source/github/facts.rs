@@ -108,6 +108,9 @@ pub(super) struct Followed {
 pub(super) struct ItemReads<'a> {
     pub(super) active: &'a [u64],
     pub(super) parents: &'a [u64],
+    /// Whether `active` is every item to read. An event window names the watched items its
+    /// deliveries concern itself ([`super::watch::Watch::follows`]); a REST window reads the
+    /// whole watch list too.
     pub(super) event_only: bool,
 }
 
@@ -237,7 +240,9 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
                 &item, &found, repo, scheme, person, window_end,
             ));
             if watched(&item, person) {
-                facts.watch.keep(&stream, *number);
+                facts
+                    .watch
+                    .keep_read(&stream, *number, item.head.as_deref(), item.base.as_deref());
             } else {
                 facts.watch.forget(&stream, *number);
             }

@@ -290,7 +290,8 @@ fn a_not_ready_code_owner_request_is_watched_and_emitted_once_ready() -> Result<
     assert!(labelled(&waiting, "review-request").is_empty());
     assert_eq!(
         watch_file(&first)?,
-        json!({"version": 1, "items": {"github:example-org/tasks": [58]}})
+        json!({"version": 1, "items": {"github:example-org/tasks": [58]},
+            "pulls": {"github:example-org/tasks": {"58": {"head": HEAD, "base": "main"}}}})
     );
 
     // GitHub moves no `updatedAt` for a check result, so the pre-pass finds the repository

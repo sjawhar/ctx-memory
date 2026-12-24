@@ -1382,7 +1382,8 @@ fn a_codeowners_push_to_a_base_rereads_the_watched_items_on_it() -> Result<()> {
                     json!({"ref":format!("refs/heads/{branch}"), "before":BEFORE, "after":AFTER,
                         "size":1, "distinct_size":1, "forced":false,
                         "commits":[with_field(json!({"id":AFTER, "message":"change",
-                            "timestamp":stamp(at), "author":{"name":"ada"}}), "modified", files)],
+                            "timestamp":stamp(at), "author":{"name":"ada"},
+                            "added":[], "removed":[]}), "modified", files)],
                         "repository":repository(), "installation":{"id":42}}),
                 )
             };
