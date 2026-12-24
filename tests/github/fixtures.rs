@@ -759,6 +759,8 @@ pub(super) fn ctx_fetch_source(
         "CTX_GITHUB_EVENTS",
         "CTX_GITHUB_EVENTS_URL",
         "CTX_GITHUB_EVENTS_PROXY",
+        "CTX_GITHUB_EVENTS_AUDIENCE",
+        "CTX_GITHUB_EVENTS_ADDRESS",
     ] {
         command.env_remove(name);
     }

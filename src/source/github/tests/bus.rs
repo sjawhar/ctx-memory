@@ -161,6 +161,8 @@ fn scenario_mode<T: Into<Option<DateTime<Utc>>>>(
         .env("CTX_GITHUB_EVENTS", mode)
         .env("CTX_GITHUB_EVENTS_URL", url)
         .env_remove("CTX_GITHUB_EVENTS_PROXY")
+        .env_remove(AUDIENCE)
+        .env_remove(ADDRESS)
         .output()?;
     let stdout = String::from_utf8(output.stdout)?;
     let stderr = String::from_utf8(output.stderr)?;
@@ -930,11 +932,11 @@ struct Fakes {
 impl Fakes {
     fn start() -> Result<Self> {
         let now = Utc::now();
-        let format = "%Y-%m-%d %H:%M:%S%.3f";
+        let layout = "%Y-%m-%d %H:%M:%S%.3f";
         let bounds = format!(
             "{}\n",
-            json!({"newest": (now - TimeDelta::seconds(90)).format(format).to_string(),
-            "oldest": (now - TimeDelta::hours(1)).format(format).to_string()})
+            json!({"newest": (now - TimeDelta::seconds(90)).format(layout).to_string(),
+            "oldest": (now - TimeDelta::hours(1)).format(layout).to_string()})
         );
         let store = Log::default();
         let metadata = Log::default();
@@ -1133,6 +1135,6 @@ fn an_address_that_is_not_an_ip_is_refused() -> Result<()> {
             ],
         )?;
     }
-    assert!(fakes.authorizations()?.is_empty());
+    assert_eq!(fakes.authorizations()?, Vec::<Option<String>>::new());
     Ok(())
 }
