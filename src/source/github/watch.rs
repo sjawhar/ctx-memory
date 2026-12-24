@@ -13,6 +13,7 @@ use crate::pointer::github_item_in_stream;
 use crate::record::Record;
 
 use super::events::{Unread, UnreadReason};
+use super::pulls::ItemFacts;
 
 pub(super) const WATCH_FILE: &str = "watch.json";
 const WATCH_VERSION: u32 = 1;
@@ -119,25 +120,17 @@ impl Watch {
     }
 
     /// Keeps an item just read, with its head commit and base branch.
-    pub(super) fn keep_read(
-        &mut self,
-        stream: &str,
-        number: u64,
-        head: Option<&str>,
-        base: Option<&str>,
-    ) {
-        self.keep(stream, number);
+    pub(super) fn keep_read(&mut self, stream: &str, item: &ItemFacts) {
+        self.keep(stream, item.number);
+        let pull = Pull {
+            head: item.head.clone(),
+            base: item.base.clone(),
+        };
         self.file
             .pulls
             .entry(stream.to_owned())
             .or_default()
-            .insert(
-                number,
-                Pull {
-                    head: head.map(str::to_owned),
-                    base: base.map(str::to_owned),
-                },
-            );
+            .insert(item.number, pull);
     }
 
     /// Keeps an item, with the head and base `pull` stored for it before unless a later read

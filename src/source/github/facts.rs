@@ -240,9 +240,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
                 &item, &found, repo, scheme, person, window_end,
             ));
             if watched(&item, person) {
-                facts
-                    .watch
-                    .keep_read(&stream, *number, item.head.as_deref(), item.base.as_deref());
+                facts.watch.keep_read(&stream, &item);
             } else {
                 facts.watch.forget(&stream, *number);
             }
