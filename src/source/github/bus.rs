@@ -32,6 +32,12 @@ const PREFIX: &str = "notifications.github.";
 const PAGE: usize = 20_000;
 pub(super) const OVERLAP: TimeDelta = TimeDelta::minutes(10);
 const DELAY: TimeDelta = TimeDelta::minutes(1);
+/// How far behind the window a watermark may be for the shared read of every owner to reach
+/// it: two ordinary 15-minute fetch intervals.
+const RECENT: TimeDelta = TimeDelta::minutes(30);
+/// How much of the lane one run reads for a repository whose watermark is further behind,
+/// through a query of its owner's deliveries alone.
+pub(super) const CATCH_UP: TimeDelta = TimeDelta::hours(1);
 
 // The global lane is also the liveness signal: a quiet owner is not a stale store. Read the
 // first row using the table order, independently of the one-hour filter on the latest write.
@@ -309,30 +315,95 @@ impl Window {
         cursor >= self.oldest
     }
 
-    pub(super) fn start<'a>(
+    /// Whether the shared read of every owner reaches `watermark` ([`RECENT`]).
+    pub(super) fn recent(self, watermark: DateTime<Utc>) -> bool {
+        watermark >= self.to - RECENT
+    }
+
+    /// Where a run's read of a repository whose watermark is `watermark` ends: the window's
+    /// end, or, for a watermark further behind than [`RECENT`], [`CATCH_UP`] after it.
+    pub(super) fn end(self, watermark: DateTime<Utc>) -> DateTime<Utc> {
+        if self.recent(watermark) {
+            self.to
+        } else {
+            (watermark + CATCH_UP).min(self.to)
+        }
+    }
+
+    /// What the run reads of the lane for `repos`: one shared query of every owner from the
+    /// earliest recent watermark, and, for each repository further behind, a query of its
+    /// owner alone from its watermark to [`Window::end`]. A catalog checked longer ago than
+    /// [`RECENT`] does not widen the shared query; the run lists the installations again.
+    pub(super) fn reads<'a>(
         self,
         request: &FetchRequest,
         state: &super::State,
         repos: impl IntoIterator<Item = &'a Repo>,
-    ) -> DateTime<Utc> {
-        let catalog = state.catalog.as_ref().map(|catalog| catalog.checked);
-        repos
-            .into_iter()
-            .filter_map(|repo| {
-                let stream = stream_id(repo);
-                let cursor = request.cursors.get(&stream)?;
-                state
-                    .events
-                    .get(&stream)
-                    .filter(|event| &event.cursor == cursor)
-                    .map(|event| event.to)
-                    .or_else(|| super::super::cursor_time(cursor))
-            })
-            .chain(catalog)
-            .filter(|cursor| self.can_resume(*cursor))
-            .fold(self.to, DateTime::min)
-            - OVERLAP
+    ) -> Reads {
+        let mut from = state
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.checked)
+            .filter(|checked| self.recent(*checked))
+            .unwrap_or(self.to);
+        let mut lagging = BTreeSet::new();
+        for repo in repos {
+            let Some(watermark) = watermark(request, &state.events, repo) else {
+                continue;
+            };
+            if self.recent(watermark) {
+                from = from.min(watermark);
+            } else if self.can_resume(watermark) {
+                lagging.insert((repo.owner.to_ascii_lowercase(), watermark));
+            }
+        }
+        Reads {
+            from: from - OVERLAP,
+            lagging,
+        }
     }
+}
+
+/// The lane queries of one run ([`Window::reads`]).
+pub(super) struct Reads {
+    /// Where the shared query of every owner starts.
+    from: DateTime<Utc>,
+    /// The owner and watermark of each repository further behind than [`RECENT`].
+    lagging: BTreeSet<(String, DateTime<Utc>)>,
+}
+
+/// Reads `owners`' deliveries as `reads` plans them, into one batch.
+pub(super) fn read_lane(
+    lane: &dyn Lane,
+    window: Window,
+    reads: Reads,
+    owners: BTreeSet<String>,
+) -> Result<Batch> {
+    let mut batch = lane.window(window, reads.from, owners)?;
+    for (owner, watermark) in reads.lagging {
+        let bounded = Window {
+            to: window.end(watermark),
+            ..window
+        };
+        batch.merge(lane.window(bounded, watermark - OVERLAP, BTreeSet::from([owner]))?);
+    }
+    Ok(batch)
+}
+
+/// Where the run reads `repo` from: the event checkpoint its published cursor still matches,
+/// or else the time its cursor is stored through.
+fn watermark(
+    request: &FetchRequest,
+    saved: &BTreeMap<String, super::cursor_state::EventCursor>,
+    repo: &Repo,
+) -> Option<DateTime<Utc>> {
+    let stream = stream_id(repo);
+    let cursor = request.cursors.get(&stream)?;
+    saved
+        .get(&stream)
+        .filter(|event| &event.cursor == cursor)
+        .map(|event| event.to)
+        .or_else(|| position(request, repo).map(|position| position.stored))
 }
 
 pub(super) enum Liveness {
@@ -585,6 +656,26 @@ impl Batch {
         }
     }
 
+    /// Adds the deliveries of `other` this batch lacks, each repository's in the order they
+    /// were written.
+    fn merge(&mut self, other: Self) {
+        let mut seen = self
+            .repos
+            .values()
+            .flatten()
+            .chain(&self.authority)
+            .map(|event| event.key.clone())
+            .collect();
+        self.add(
+            &mut seen,
+            other.repos.into_values().flatten().chain(other.authority),
+        );
+        for events in self.repos.values_mut() {
+            events.sort_by_key(|event| event.at);
+        }
+        self.authority.sort_by_key(|event| event.at);
+    }
+
     pub(super) fn events(&self, repo: &Repo) -> &[Event] {
         self.repos
             .get(&stream_id(repo).to_ascii_lowercase())
@@ -675,6 +766,8 @@ pub(super) struct Selection<'a> {
     previous: Option<&'a super::cursor_state::EventCursor>,
     pub(super) events: Vec<&'a Event>,
     pub(super) fallback: bool,
+    /// Where the run's read of the repository ends ([`Window::end`]), and so its cursor.
+    pub(super) end: DateTime<Utc>,
 }
 
 impl Run {
@@ -688,11 +781,11 @@ impl Run {
     }
 
     /// The deliveries the run reads for `repo`, from its watermark: the event checkpoint the
-    /// published cursor still matches, or else the cursor's own time. The repository is read
-    /// through the REST feed instead ([`Selection::fallback`]) only where the lane cannot
-    /// serve it: it has no cursor, its watermark is older than the lane's first row, a REST
-    /// read of it stopped part way or a rewind asked for one, or a delivery in its window has
-    /// neither a body nor an omission marker.
+    /// published cursor still matches, or else the cursor's own time, to [`Window::end`]. The
+    /// repository is read through the REST feed instead ([`Selection::fallback`]) only where
+    /// the lane cannot serve it: it has no cursor, its watermark is older than the lane's first
+    /// row, a REST read of it stopped part way or a rewind asked for one, or a delivery in its
+    /// window has neither a body nor an omission marker.
     pub(super) fn select<'a>(
         &'a self,
         repo: &Repo,
@@ -704,17 +797,17 @@ impl Run {
         let previous = saved
             .get(&stream)
             .filter(|state| request.cursors.get(&stream) == Some(&state.cursor));
-        let watermark = previous
-            .map(|cursor| cursor.to)
-            .or_else(|| position.as_ref().map(|position| position.stored));
+        // The watermark `Window::reads` planned the lane queries from.
+        let watermark = watermark(request, saved, repo);
         let from = watermark.unwrap_or(self.window.to) - OVERLAP;
+        let end = watermark.map_or(self.window.to, |watermark| self.window.end(watermark));
         let events: Vec<_> = self
             .batch
             .events(repo)
             .iter()
             .filter(|event| {
                 event.at >= from
-                    && event.at <= self.window.to
+                    && event.at <= end
                     && event.belongs_to(repo)
                     && !previous.is_some_and(|previous| previous.seen.contains_key(&event.key))
             })
@@ -733,6 +826,7 @@ impl Run {
             previous,
             events,
             fallback,
+            end,
         }
     }
 }

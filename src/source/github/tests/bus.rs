@@ -12,7 +12,7 @@ use axum::{
 };
 use chrono::{TimeDelta, Timelike};
 
-use super::super::bus::{Lane as _, Liveness, Store};
+use super::super::bus::{Batch, Lane, Liveness, Store, Window, CATCH_UP, OVERLAP};
 use super::super::records::{
     comment_built, commit_built, issue_built, review_built, review_comment_built, Built,
 };
@@ -540,12 +540,24 @@ fn review_sub_issue_delivery_reads_the_parent_in_its_repository() -> Result<()> 
 }
 
 /// The lane keeps an hour here, so a cursor 45 minutes behind the window is inside it: the run
-/// reads the lane from the cursor and polls no GitHub feed.
+/// reads the lane from the cursor and polls no GitHub feed. The comment 44 minutes back is
+/// found only by a read that starts at the cursor, not 40 minutes back.
 #[test]
 fn a_cursor_45_minutes_behind_reads_the_lane_not_rest() -> Result<()> {
     scenario(
         "a_cursor_45_minutes_behind_reads_the_lane_not_rest",
-        |now| (live(now), vec![commented(now)]),
+        |now| {
+            let early = now - TimeDelta::minutes(44);
+            let early_comment = row(
+                early,
+                "issue.7.comment.9",
+                "delivery-comment-early",
+                "issue_comment",
+                json!({"action":"created", "issue":{"number":7}, "repository":repository(),
+                    "installation":{"id":42}, "comment":comment(9, &stamp(early))}),
+            );
+            (live(now), vec![early_comment, commented(now)])
+        },
         |now| {
             let (mut request, git) = fixture(now)?;
             request
@@ -554,7 +566,10 @@ fn a_cursor_45_minutes_behind_reads_the_lane_not_rest() -> Result<()> {
             let read = run(&git, &request, &config(vec![42], 60, 0))?;
             assert_eq!(
                 pointers(&read),
-                BTreeSet::from([format!("{STREAM}#7/comment/8")])
+                BTreeSet::from([
+                    format!("{STREAM}#7/comment/8"),
+                    format!("{STREAM}#7/comment/9")
+                ])
             );
             assert!(
                 git.get_log.borrow().is_empty(),
@@ -564,6 +579,95 @@ fn a_cursor_45_minutes_behind_reads_the_lane_not_rest() -> Result<()> {
             Ok(())
         },
     )?;
+    Ok(())
+}
+
+/// Each lane query: where it starts, where it ends, and the owners it reads.
+type LaneRead = (DateTime<Utc>, DateTime<Utc>, BTreeSet<String>);
+
+/// A live lane that keeps six hours and holds no delivery, and records each query.
+struct RecordingLane {
+    to: DateTime<Utc>,
+    reads: std::cell::RefCell<Vec<LaneRead>>,
+}
+
+impl Lane for RecordingLane {
+    fn bounds(&self, _now: DateTime<Utc>) -> Result<Liveness> {
+        Ok(Liveness::Live(Window {
+            oldest: self.to - TimeDelta::hours(6),
+            to: self.to,
+        }))
+    }
+
+    fn window(
+        &self,
+        window: Window,
+        from: DateTime<Utc>,
+        owners: BTreeSet<String>,
+    ) -> Result<Batch> {
+        self.reads.borrow_mut().push((from, window.to, owners));
+        Ok(Batch::default())
+    }
+
+    fn name(&self) -> &'static str {
+        "a recording lane"
+    }
+}
+
+/// One repository three hours behind does not widen the read of the others: their owners'
+/// query starts at their own watermark, and the repository behind reads one bounded hour of
+/// its owner's deliveries, to which its cursor moves.
+#[test]
+fn a_repository_hours_behind_reads_a_bounded_span_of_its_owner_alone() -> Result<()> {
+    let now = Utc::now()
+        .with_nanosecond(0)
+        .context("rounding the test clock")?;
+    let (mut request, mut git) = fixture(now)?;
+    let behind = Repo {
+        id: 125,
+        ..repo("other-org", "behind")
+    };
+    let behind_stream = stream_id(&behind);
+    let lagging = now - TimeDelta::hours(3);
+    request
+        .cursors
+        .insert(behind_stream.clone(), stamp(lagging));
+    git.repos.entry(42).or_default().push(behind);
+    let lane = RecordingLane {
+        to: now,
+        reads: std::cell::RefCell::new(Vec::new()),
+    };
+    let read = run_reading(&git, &request, &config(vec![42], 60, 0), &lane)?;
+
+    let watermark = now - TimeDelta::minutes(5);
+    assert_eq!(
+        *lane.reads.borrow(),
+        vec![
+            (
+                watermark - OVERLAP,
+                now,
+                BTreeSet::from(["example-org".to_owned(), "other-org".to_owned()])
+            ),
+            (
+                lagging - OVERLAP,
+                lagging + CATCH_UP,
+                BTreeSet::from(["other-org".to_owned()])
+            ),
+        ]
+    );
+    assert_eq!(
+        cursor_of(&read, &behind_stream)?,
+        Some(stamp(lagging + CATCH_UP))
+    );
+    assert_eq!(cursor_of(&read, STREAM)?, Some(stamp(now)));
+    assert!(
+        !git.get_log
+            .borrow()
+            .iter()
+            .any(|url| url.contains("/issues")),
+        "{:?}",
+        git.get_log.borrow()
+    );
     Ok(())
 }
 

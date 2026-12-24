@@ -621,14 +621,16 @@ fn plan_event_run<C: GithubApi + ?Sized>(
         state.events.clear();
         state.catalog = None;
     }
+    // A catalog checked longer ago than the shared read reaches is listed again, so the read
+    // never widens to find the installation deliveries since.
     let existing = state
         .catalog
         .as_ref()
-        .filter(|catalog| catalog.scope == scope && window.can_resume(catalog.checked));
+        .filter(|catalog| catalog.scope == scope && window.recent(catalog.checked));
     let options = if let Some(catalog) = existing {
         let repos = catalog.repos.values().flatten();
-        let from = window.start(request, &state, repos.clone());
-        let batch = lane.window(window, from, bus::owners(repos))?;
+        let reads = window.reads(request, &state, repos.clone());
+        let batch = bus::read_lane(lane, window, reads, bus::owners(repos))?;
         let reuse = !batch.refreshes(installations, catalog, request, window.to);
         Some((batch, reuse))
     } else {
@@ -659,8 +661,8 @@ fn plan_event_run<C: GithubApi + ?Sized>(
             .iter()
             .filter(|(_, repo)| !planned.uninstalled_ids.contains(&repo.id))
             .map(|(_, repo)| repo);
-        let from = window.start(request, &planned.state, repos.clone());
-        lane.window(window, from, bus::owners(repos))?
+        let reads = window.reads(request, &planned.state, repos.clone());
+        bus::read_lane(lane, window, reads, bus::owners(repos))?
     };
     Ok((planned, batch))
 }
@@ -795,10 +797,9 @@ fn read_repositories<C: GithubApi + ?Sized>(
         let selection = if pass.uninstalled_ids.contains(&repo.id) {
             None
         } else {
-            Some((
-                pass.events.select(repo, request, &state.events),
-                pass.events.window.to,
-            ))
+            let selected = pass.events.select(repo, request, &state.events);
+            let end = selected.end;
+            Some((selected, end))
         };
         let result = if let Some(reason) = blocked {
             held_after_limit(hold, repo, kept, reason, None)
