@@ -23,6 +23,7 @@ use super::super::bus::{Batch, Lane, Liveness, Window};
 use super::super::collect::Governor;
 pub(super) use super::super::cursor_state::{Position, Reading, OLD_ETAGS_FILE, STATE_FILE};
 pub(super) use super::super::events::Event;
+pub(super) use super::super::public::Named;
 pub(super) use super::super::records::{
     commits_url, compare_url, head_url, issue_comments_since_url, issue_comments_url, issues_url,
     pull_review_comments_url, pull_reviews_url, stream_id,
@@ -714,6 +715,34 @@ pub(super) fn config(installations: Vec<u64>, budget: u32, floor: u32) -> Github
         public_repositories: Vec::new(),
         repository_comment_reads: Vec::new(),
     }
+}
+
+/// A GitHub whose installation 1 lists no repository and which shows each of `subjects` as a
+/// public repository, as a test of the GraphQL pre-pass needs: the pre-pass asks only about
+/// public repositories, since the lane says what changed in an installed one.
+pub(super) fn public_github(subjects: &[&Repo]) -> FakeGithub {
+    FakeGithub {
+        repos: BTreeMap::from([(1, Vec::new())]),
+        public: subjects
+            .iter()
+            .zip(5001_u64..)
+            .map(|(subject, id)| {
+                let full_name = format!("{}/{}", subject.owner, subject.name);
+                let answer = json!({"id": id, "full_name": full_name, "private": false});
+                (full_name, (200, answer))
+            })
+            .collect(),
+        ..FakeGithub::default()
+    }
+}
+
+/// `config`, reading each of `subjects` as a public repository ([`public_github`]).
+pub(super) fn reading_public(mut config: GithubConfig, subjects: &[&Repo]) -> Result<GithubConfig> {
+    for subject in subjects {
+        let full_name = format!("{}/{}", subject.owner, subject.name);
+        config.public_repositories.push(Named::parse(&full_name)?);
+    }
+    Ok(config)
 }
 
 pub(super) fn pointers(outcome: &SourceOutcome) -> BTreeSet<String> {
