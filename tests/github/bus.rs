@@ -108,7 +108,7 @@ fn store(now: DateTime<Utc>, stale: bool) -> Result<String> {
             "updated_at":now - TimeDelta::minutes(3)}});
     let row = format!(
         "{}\n",
-        json!({"subject":"notifications.github.example-org.tasks.issue.7.comment","written_at":clickhouse_time(2),"body":json!({
+        json!({"subject":"notifications.github.example-org.tasks.issue.7.comment","written_at_text":clickhouse_time(2),"body":json!({
         "github_event":"issue_comment","github_body":body.to_string(),"dedupe_key":"github.example-delivery","source":"github"
     }).to_string()})
     );

@@ -203,7 +203,11 @@ impl Store {
         from: DateTime<Utc>,
         owners: BTreeSet<String>,
     ) -> Result<Batch> {
-        let mut sql = String::from("SELECT subject, toString(written_at) AS written_at, body FROM events.github_lane WHERE (\
+        // The text form is named apart from the column: ClickHouse lets an alias stand for the
+        // column of its name in WHERE and ORDER BY too, so `toString(written_at) AS written_at`
+        // made the comparison with the DateTime64 bounds compare a string, which ClickHouse
+        // refuses. toString keeps the form `time` reads whatever date_time_output_format says.
+        let mut sql = String::from("SELECT subject, toString(written_at) AS written_at_text, body FROM events.github_lane WHERE (\
             subject IN ('notifications.github.unknown.unknown.installation', 'notifications.github.unknown.unknown.installation_repositories')");
         let mut params = vec![
             ("param_last_w".to_owned(), sql_time(from)),
@@ -336,7 +340,7 @@ pub(super) enum Liveness {
 #[derive(Deserialize)]
 struct Row {
     subject: String,
-    #[serde(deserialize_with = "read_time")]
+    #[serde(rename = "written_at_text", deserialize_with = "read_time")]
     written_at: DateTime<Utc>,
     body: String,
 }
