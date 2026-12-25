@@ -210,10 +210,11 @@ impl Store {
             ("param_last_s".to_owned(), String::new()),
             ("param_to".to_owned(), sql_time(window.to)),
         ];
+        // ClickHouse's lower() changes ASCII letters only, as `to_ascii_lowercase` does.
         for (index, owner) in owners.into_iter().enumerate() {
             write!(
                 sql,
-                " OR startsWith(lowerASCII(subject), {{owner{index}:String}})"
+                " OR startsWith(lower(subject), {{owner{index}:String}})"
             )?;
             params.push((
                 format!("param_owner{index}"),
