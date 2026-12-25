@@ -5,8 +5,10 @@
 //! <busy.example-org.github.com>`. Nothing in the message's pointer, `gmail:<message id>`, names
 //! the list, so no pointer pattern can exclude it, and Gmail's MCP tools give no `List-Id`: the
 //! fetch's search leaves the list out with Gmail's `-list:` operator ([`ExcludedLists::terms`]),
-//! and a search for the lists' mail ([`ExcludedLists::any_term`]) names the threads that hold
-//! it, whose other messages a fetch or a resolve withholds too.
+//! and a search for the lists' mail ([`ExcludedLists::any_term`]) names the threads whose list
+//! mail is dated in the fetch's span, whose candidates the fetch withholds too
+//! (`Withheld::list_threads` in `fetch.rs`). A resolve cannot tell a message's list, so it
+//! answers the lists' mail.
 
 use std::collections::BTreeSet;
 
@@ -30,10 +32,11 @@ impl ExcludedLists {
     ///
     /// Returns an error when an entry is not a List-ID of RFC 2919's form: at most 255 octets of
     /// two or more labels joined by dots, each of one or more of the characters a dot-atom allows
-    /// (letters, digits and ``!#$%&'*+-/=?^_`{|}~``), such as `busy.example-org.github.com`. An
-    /// empty entry in the configuration, a whole header value, `busy..example-org.github.com` or
-    /// `busy.example-org.github.com;` would match no message, so the mail it was meant to exclude
-    /// would be stored.
+    /// but `{` and `}` (letters, digits and ``!#$%&'*+-/=?^_`|~``), such as
+    /// `busy.example-org.github.com`. An empty entry in the configuration, a whole header value,
+    /// `busy..example-org.github.com` or `busy.example-org.github.com;` would match no message,
+    /// so the mail it was meant to exclude would be stored, and a `{` or `}` would break the
+    /// group of several lists' search term ([`ExcludedLists::any_term`]).
     pub(super) fn from_parts(configured: &[String], environment: Option<&str>) -> Result<Self> {
         let listed = environment
             .into_iter()
@@ -81,9 +84,10 @@ impl ExcludedLists {
 
 /// Whether `id` is a List-ID of RFC 2919's form: at most 255 octets (§2) of
 /// `list-label "." list-id-namespace`, two or more dot-atom labels, each one or more `atext`
-/// characters (RFC 5322 §3.2.3).
+/// characters (RFC 5322 §3.2.3) but `{` and `}`, which no real List-ID holds and which would
+/// close or open the group of several lists' search term ([`ExcludedLists::any_term`]).
 fn is_list_id(id: &str) -> bool {
-    let atext = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-/=?^_`{|}~".contains(c);
+    let atext = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-/=?^_`|~".contains(c);
     id.len() <= 255
         && id.contains('.')
         && id

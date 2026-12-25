@@ -119,6 +119,8 @@ fn the_environment_adds_list_ids_to_the_configurations() -> Result<()> {
         ExcludedLists::from_parts(&[], Some("private..example-org.github.com")),
         ExcludedLists::from_parts(&[], Some("not-a-list-id")),
         ExcludedLists::from_parts(&[], Some(".example-org.github.com")),
+        ExcludedLists::from_parts(&[], Some("{private.example-org.github.com")),
+        ExcludedLists::from_parts(&["private.example-org}.github.com".to_owned()], None),
     ] {
         assert!(refused.is_err(), "{refused:?}");
     }
@@ -137,10 +139,11 @@ fn a_list_id_longer_than_255_octets_is_refused() {
 /// search matched, which the `-list:` terms leave out alone: here GitHub's notification and a
 /// person's direct reply to it. While a list is excluded and mail is left to read, one more
 /// search over the fetch's span, `list:<id>` for one list and `{list:<id> list:<id>}` for
-/// several, names the threads that hold the lists' mail, and every message of such a thread is
-/// withheld unread, logged by its pointer, and named as seen by the cursor; the message of
-/// another thread is stored. Control: with no list excluded, no such search is made, and the
-/// whole thread is stored.
+/// several, with `in:anywhere`, so a list's mail in the trash or spam counts too, names the
+/// threads that hold the lists' mail, and every message of such a thread is withheld unread,
+/// logged by its pointer, and named as seen by the cursor; the message of another thread is
+/// stored. Control: with no list excluded, no such search is made, and the whole thread is
+/// stored.
 #[test]
 fn a_fetch_withholds_every_message_of_a_thread_that_holds_an_excluded_lists_mail() -> Result<()> {
     let [notification, reply, other] = list_thread()?;
@@ -176,7 +179,7 @@ fn a_fetch_withholds_every_message_of_a_thread_that_holds_an_excluded_lists_mail
         }
         let mut calls = vec![main];
         let stored: &[&str] = if let Some(list_search) = &list_search {
-            calls.push(format!("search {list_search} after:{after}"));
+            calls.push(format!("search {list_search} in:anywhere after:{after}"));
             &["0000000000000a03"]
         } else {
             &ids
@@ -259,77 +262,109 @@ fn a_fetch_with_nothing_new_makes_no_search_for_the_lists_threads() -> Result<()
     Ok(())
 }
 
-/// A resolve withholds every message of a thread that holds an excluded list's mail too. One
-/// more search, for the lists' mail over the span of the messages the pointer names, from a
-/// second before the earliest to a second after the latest (of a message alone, its own
-/// second), names the thread, so a resolve of the thread answers neither message and a resolve
-/// of the list's message answers nothing; each is logged by its pointer. Control: when that
-/// search names no thread, both resolves answer, and with no list excluded no such search is
-/// made.
+/// A candidate dated after the window end waits for the next fetch, even in a thread that holds
+/// an excluded list's mail: here GitHub's notification, dated in the fetch's span, and a
+/// person's direct reply to it, dated after the window end. The notification is withheld, and
+/// the reply is neither withheld, read, stored nor named as seen. The next fetch, whose window
+/// ends later, judges the reply by its own search for the lists' mail, which no longer names
+/// the thread, since the notification is dated before that fetch's span, so it reads and stores
+/// the reply.
 #[test]
-fn a_resolve_withholds_a_thread_that_holds_an_excluded_lists_mail() -> Result<()> {
-    let [notification, reply, _] = list_thread()?;
-    let span = |from: &str, to: &str| -> Result<String> {
-        Ok(format!(
-            "search list:{PRIVATE_LIST} after:{} before:{}",
-            seconds(from)?,
-            seconds(to)?
-        ))
+fn a_reply_after_the_window_end_in_a_lists_thread_waits_for_the_next_fetch() -> Result<()> {
+    let notification = with(
+        message("0000000000000a01", "2026-10-25T16:30:00Z", "CI failed")?,
+        "sender",
+        json!("notifications@github.com"),
+    );
+    let reply = message("0000000000000a02", "2026-10-25T18:30:00Z", "Looking at it")?;
+    let searches = |from: &str| -> Result<[String; 2]> {
+        let after = seconds(from)?;
+        Ok([
+            format!(
+                "search -category:promotions -category:social after:{after} -list:{PRIVATE_LIST}"
+            ),
+            format!("search list:{PRIVATE_LIST} in:anywhere after:{after}"),
+        ])
     };
-    let of_thread = span("2026-10-25T17:09:59Z", "2026-10-25T17:20:01Z")?;
-    let of_message = span("2026-10-25T17:09:59Z", "2026-10-25T17:10:01Z")?;
-    let excluded = json!({"exclude_list_ids": [PRIVATE_LIST]});
-    let found = vec![thread(THREAD, 2, &[&notification])];
-    for (case, config, list_found, answered) in [
-        ("found", &excluded, found.clone(), false),
-        ("not found", &excluded, Vec::new(), true),
-        ("no list", &json!({}), found, true),
-    ] {
-        let api = FakeGmailApi {
+    let mailbox = |list_found: Vec<Value>| -> Result<FakeGmailApi> {
+        Ok(FakeGmailApi {
+            found: vec![thread(THREAD, 2, &[&notification, &reply])],
             list_found,
-            messages: by_id(std::slice::from_ref(&notification))?,
-            threads: BTreeMap::from([(
-                THREAD.to_owned(),
-                vec![notification.clone(), reply.clone()],
-            )]),
+            messages: by_id(&[notification.clone(), reply.clone()])?,
             ..FakeGmailApi::default()
-        };
-        crate::source::content_net::tests::take_logged();
-        let of_the_thread = run_resolve(&api, config, &[&format!("gmail:thread/{THREAD}")])?;
-        let of_the_message = run_resolve(&api, config, &["gmail:0000000000000a01"])?;
-        let logged = crate::source::content_net::tests::take_logged();
+        })
+    };
+    let config = json!({"exclude_list_ids": [PRIVATE_LIST]});
 
-        let searched = config.get("exclude_list_ids").is_some();
-        let mut calls = vec![format!("thread {THREAD}")];
-        calls.extend(searched.then(|| of_thread.clone()));
-        calls.push("message 0000000000000a01 PLAIN_TEXT".to_owned());
-        calls.extend(searched.then(|| of_message.clone()));
-        assert_eq!(api.calls(), calls, "{case}");
-        if answered {
-            assert_eq!(
-                pointers(&of_the_thread),
-                ["gmail:0000000000000a01", "gmail:0000000000000a02"],
-                "{case}"
-            );
-            assert_eq!(
-                pointers(&of_the_message),
-                ["gmail:0000000000000a01"],
-                "{case}"
-            );
-            assert_eq!(logged, [] as [String; 0], "{case}");
-        } else {
-            assert_eq!(pointers(&of_the_thread), [] as [String; 0], "{case}");
-            assert_eq!(pointers(&of_the_message), [] as [String; 0], "{case}");
-            assert_eq!(
-                logged,
-                [
-                    withheld_for_its_list("0000000000000a01"),
-                    withheld_for_its_list("0000000000000a02"),
-                    withheld_for_its_list("0000000000000a01"),
-                ],
-                "{case}"
-            );
-        }
-    }
+    let api = mailbox(vec![thread(THREAD, 2, &[&notification])])?;
+    let mut request = fetch_request(Some("2026-10-25T17:00:00Z;"))?;
+    request.config = config.clone();
+    crate::source::content_net::tests::take_logged();
+    let messages = run_fetch(&api, &request)?;
+    let logged = crate::source::content_net::tests::take_logged();
+
+    assert_eq!(pointers(&messages), [] as [String; 0]);
+    assert_eq!(api.calls(), searches("2026-10-25T16:00:00Z")?);
+    assert_eq!(logged, [withheld_for_its_list("0000000000000a01")]);
+    let Some((StreamStatus::Ok, Some(cursor))) = stream_end(&messages) else {
+        bail!("the fetch proposed no cursor: {messages:?}");
+    };
+    assert_eq!(cursor, "2026-10-25T18:00:00Z;");
+
+    let api = mailbox(Vec::new())?;
+    let mut request = fetch_request(Some(&cursor))?;
+    request.config = config;
+    request.window_end = time("2026-10-25T19:00:00Z")?;
+    let messages = run_fetch(&api, &request)?;
+    let logged = crate::source::content_net::tests::take_logged();
+
+    assert_eq!(pointers(&messages), ["gmail:0000000000000a02"]);
+    let mut calls = searches("2026-10-25T17:00:00Z")?.to_vec();
+    calls.push("message 0000000000000a02 PLAIN_TEXT".to_owned());
+    assert_eq!(api.calls(), calls);
+    assert_eq!(logged, [] as [String; 0]);
+    assert_eq!(
+        stream_end(&messages),
+        Some((
+            StreamStatus::Ok,
+            Some("2026-10-25T19:00:00Z;0000000000000a02".to_owned())
+        ))
+    );
+    Ok(())
+}
+
+/// A resolve cannot tell a message's list, since Google's tools give no `List-Id`, so it makes
+/// no search for the lists' mail and answers an excluded list's mail as any other: a resolve of
+/// the thread answers GitHub's notification and the reply to it, a resolve of the notification
+/// answers it, and nothing is logged as withheld, although a search for the list's mail would
+/// name the thread.
+#[test]
+fn a_resolve_answers_mail_of_an_excluded_list() -> Result<()> {
+    let [notification, reply, _] = list_thread()?;
+    let api = FakeGmailApi {
+        list_found: vec![thread(THREAD, 2, &[&notification])],
+        messages: by_id(std::slice::from_ref(&notification))?,
+        threads: BTreeMap::from([(THREAD.to_owned(), vec![notification.clone(), reply])]),
+        ..FakeGmailApi::default()
+    };
+    let config = json!({"exclude_list_ids": [PRIVATE_LIST]});
+    crate::source::content_net::tests::take_logged();
+    let of_the_thread = run_resolve(&api, &config, &[&format!("gmail:thread/{THREAD}")])?;
+    let of_the_message = run_resolve(&api, &config, &["gmail:0000000000000a01"])?;
+    let logged = crate::source::content_net::tests::take_logged();
+
+    assert_eq!(
+        api.calls(),
+        [
+            format!("thread {THREAD}"),
+            "message 0000000000000a01 PLAIN_TEXT".to_owned()
+        ]
+    );
+    assert_eq!(
+        pointers(&of_the_thread),
+        ["gmail:0000000000000a01", "gmail:0000000000000a02"]
+    );
+    assert_eq!(pointers(&of_the_message), ["gmail:0000000000000a01"]);
+    assert_eq!(logged, [] as [String; 0]);
     Ok(())
 }
