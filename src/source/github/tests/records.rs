@@ -238,10 +238,8 @@ fn the_pre_pass_reads_a_repository_whose_head_moved_to_an_older_commit() -> Resu
     let base = api_base();
     let steady = repo("example-org", "steady");
     let pushed = repo("example-org", "pushed");
-    let fake = FakeGithub {
-        repos: BTreeMap::from([(1, vec![steady.clone(), pushed.clone()])]),
-        ..FakeGithub::default()
-    };
+    let fake = public_github(&[&steady, &pushed]);
+    let configured = reading_public(config(vec![1], 600, 2000), &[&steady, &pushed])?;
     let head = commit("aaaaaaa1", "2026-10-25T09:00:00Z");
     for subject in [&steady, &pushed] {
         quiet(&fake, subject);
@@ -257,7 +255,7 @@ fn the_pre_pass_reads_a_repository_whose_head_moved_to_an_older_commit() -> Resu
             .map(|subject| (stream_id(subject), CURSOR.to_owned()))
             .collect(),
     )?;
-    let first = run(&fake, &first_request, &config(vec![1], 600, 2000))?;
+    let first = run(&fake, &first_request, &configured)?;
 
     // Every time GitHub reports predates the cursor, but one branch was pushed to a commit
     // made before it: only the head's id tells.
@@ -273,11 +271,7 @@ fn the_pre_pass_reads_a_repository_whose_head_moved_to_an_older_commit() -> Resu
         page(vec![older]),
     );
     fake.get_log.borrow_mut().clear();
-    let second = run(
-        &fake,
-        &next_request(&first_request, &first)?,
-        &config(vec![1], 600, 2000),
-    )?;
+    let second = run(&fake, &next_request(&first_request, &first)?, &configured)?;
 
     let read = fake.get_log.borrow().clone();
     assert!(
