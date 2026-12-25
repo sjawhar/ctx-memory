@@ -42,7 +42,7 @@ fn row(at: DateTime<Utc>, subject: &str, key: &str, event: &str, body: Value) ->
         );
     }
     json!({"subject":format!("notifications.github.example-org.tasks.{subject}"),
-        "written_at":at.format("%Y-%m-%d %H:%M:%S%.3f").to_string(), "body":Value::Object(envelope).to_string()})
+        "written_at_text":at.format("%Y-%m-%d %H:%M:%S%.3f").to_string(), "body":Value::Object(envelope).to_string()})
 }
 
 fn with_field(mut object: Value, field: &str, value: Value) -> Value {
@@ -345,7 +345,7 @@ fn fake_page(rows: &[Value], query: &str, sql: &str) -> Result<String> {
     let mut selected = Vec::new();
     for row in rows {
         let at = row
-            .get("written_at")
+            .get("written_at_text")
             .and_then(Value::as_str)
             .context("row time")?;
         let subject = row

@@ -32,7 +32,7 @@ const ADDRESS: &str = "CTX_GITHUB_EVENTS_ADDRESS";
 // A Google identity token lasts an hour; a store keeps one for 45 minutes.
 const TOKEN_AGE: Duration = Duration::from_mins(45);
 const PREFIX: &str = "notifications.github.";
-const PAGE: usize = 20_000;
+pub(super) const PAGE: usize = 20_000;
 pub(super) const OVERLAP: TimeDelta = TimeDelta::minutes(10);
 const DELAY: TimeDelta = TimeDelta::minutes(1);
 // Two ordinary 15-minute fetch intervals, plus the separate replay overlap.
@@ -203,17 +203,22 @@ impl Store {
         from: DateTime<Utc>,
         owners: BTreeSet<String>,
     ) -> Result<Batch> {
-        let mut sql = String::from("SELECT subject, toString(written_at) AS written_at, body FROM events.github_lane WHERE (\
+        // The text form is named apart from the column: ClickHouse lets an alias stand for the
+        // column of its name in WHERE and ORDER BY too, so `toString(written_at) AS written_at`
+        // made the comparison with the DateTime64 bounds compare a string, which ClickHouse
+        // refuses. toString keeps the form `time` reads whatever date_time_output_format says.
+        let mut sql = String::from("SELECT subject, toString(written_at) AS written_at_text, body FROM events.github_lane WHERE (\
             subject IN ('notifications.github.unknown.unknown.installation', 'notifications.github.unknown.unknown.installation_repositories')");
         let mut params = vec![
             ("param_last_w".to_owned(), sql_time(from)),
             ("param_last_s".to_owned(), String::new()),
             ("param_to".to_owned(), sql_time(window.to)),
         ];
+        // ClickHouse's lower() changes ASCII letters only, as `to_ascii_lowercase` does.
         for (index, owner) in owners.into_iter().enumerate() {
             write!(
                 sql,
-                " OR startsWith(lowerASCII(subject), {{owner{index}:String}})"
+                " OR startsWith(lower(subject), {{owner{index}:String}})"
             )?;
             params.push((
                 format!("param_owner{index}"),
@@ -335,7 +340,7 @@ pub(super) enum Liveness {
 #[derive(Deserialize)]
 struct Row {
     subject: String,
-    #[serde(deserialize_with = "read_time")]
+    #[serde(rename = "written_at_text", deserialize_with = "read_time")]
     written_at: DateTime<Utc>,
     body: String,
 }
