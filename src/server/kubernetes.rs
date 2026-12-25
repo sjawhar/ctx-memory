@@ -1,6 +1,7 @@
 //! The ingress listener's opt-in Kubernetes service-account bearer authentication.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ pub struct Args {
     /// HTTPS origin of the Kubernetes API. Enables Kubernetes session authentication on --listen.
     #[arg(long = "kube-api", env = "CTX_SERVER_KUBE_API", requires = "listen", requires_all = [
         "issuer", "kube_audience", "namespaces", "service_account", "marker_label", "marker_value",
-        "owner_label", "owner_domain"
+        "owner_label", "owner_domain", "relay_principal"
     ])]
     api: Option<Url>,
     /// Exact issuer of the projected Kubernetes token; used only to select the verifier.
@@ -87,6 +88,15 @@ pub struct Args {
         requires = "api"
     )]
     ca_file: Option<PathBuf>,
+    /// Email of the Google account the session relay runs as. A session token counts only in a
+    /// request that carries this account's identity token and the sending Pod's address beside
+    /// it, and only when that address is the address of the Pod the token is bound to.
+    #[arg(
+        long = "kube-relay-principal",
+        env = "CTX_SERVER_KUBE_RELAY_PRINCIPAL",
+        requires = "api"
+    )]
+    relay_principal: Option<String>,
 }
 
 impl Args {
@@ -135,6 +145,13 @@ impl Args {
             domain.len() <= 253 && domain.contains('.') && domain.split('.').all(dns_label),
             "--kube-owner-domain must be a DNS domain"
         );
+        let relay_principal = required(self.relay_principal.as_deref(), "--kube-relay-principal")?;
+        ensure!(
+            relay_principal
+                .split_once('@')
+                .is_some_and(|(local, host)| !local.is_empty() && host.contains('.')),
+            "--kube-relay-principal must be the relay account's email"
+        );
         let mut client = direct().https_only(true);
         if let Some(path) = &self.ca_file {
             client = client.tls_certs_only(credentials::ca_bundle(path)?);
@@ -161,6 +178,7 @@ impl Args {
                 .build()
                 .context("building the reviewer metadata client")?,
             metadata_endpoint,
+            relay_principal: relay_principal.to_owned(),
         }))
     }
 }
@@ -193,6 +211,7 @@ pub(super) struct Verifier {
     api_client: Client,
     metadata_client: Client,
     metadata_endpoint: String,
+    relay_principal: String,
 }
 
 impl Verifier {
@@ -214,7 +233,14 @@ impl Verifier {
         }
     }
 
-    pub(super) async fn caller(&self, token: &str) -> Result<Caller> {
+    /// The email of the account the session relay runs as.
+    pub(super) fn relay_principal(&self) -> &str {
+        &self.relay_principal
+    }
+
+    /// The person a session token names, when `peer`, the address the relay saw the request
+    /// come from, is an address of the Pod the token is bound to.
+    pub(super) async fn caller(&self, token: &str, peer: IpAddr) -> Result<Caller> {
         let reviewer = self.reviewer_token().await?;
         let review: Review = receive(
             self.api_client
@@ -252,6 +278,15 @@ impl Verifier {
             "Kubernetes Pod lookup",
         )
         .await?;
+        let addresses: Vec<IpAddr> = pod
+            .status
+            .pod_ips
+            .iter()
+            .map(|address| address.ip.as_str())
+            .chain(std::iter::once(pod.status.pod_ip.as_str()))
+            .filter_map(|address| address.parse::<IpAddr>().ok())
+            .map(|address| address.to_canonical())
+            .collect();
         let metadata = pod.metadata;
         ensure!(
             metadata.namespace == *namespace
@@ -271,6 +306,10 @@ impl Verifier {
             .get(&self.owner_label)
             .filter(|owner| owner_name(owner))
             .ok_or_else(|| anyhow!("the session pod does not name a valid owner"))?;
+        ensure!(
+            addresses.contains(&peer),
+            "the session token did not come from its pod's address"
+        );
         Ok(Caller {
             name: owner.clone(),
             email: format!("{owner}@{}", self.domain),
@@ -393,6 +432,15 @@ struct PodSpec {
 struct PodStatus {
     #[serde(default)]
     phase: String,
+    #[serde(default, rename = "podIP")]
+    pod_ip: String,
+    #[serde(default, rename = "podIPs")]
+    pod_ips: Vec<PodAddress>,
+}
+
+#[derive(Deserialize)]
+struct PodAddress {
+    ip: String,
 }
 
 fn single_extra<'a>(extra: &'a HashMap<String, Vec<String>>, key: &str) -> Option<&'a str> {

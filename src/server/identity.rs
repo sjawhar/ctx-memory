@@ -1,7 +1,9 @@
 //! Who called the server, and how they proved it.
 //!
 //! Three ports, three rules. Cloud Run ingress checks a Google identity token against Google's
-//! keys or a session token against the configured Kubernetes API. It trusts no identity header.
+//! keys or a session token against the configured Kubernetes API. It trusts no identity header;
+//! a session token's sending address counts only beside the relay's own Google identity token,
+//! checked against Google's keys like any other.
 //! The loopback port behind the Tailscale sidecar carries the login header
 //! Tailscale Serve sets for a signed-in user device and strips for a tagged one. A tagged node
 //! is identified, when the deployment allows its tag, by asking tailscaled's local API who the
@@ -15,7 +17,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context as _, Result};
+use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
 use axum::http::HeaderMap;
 use jsonwebtoken::jwk::JwkSet;
@@ -45,6 +47,14 @@ const WHOIS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a fetched key set is used before it is fetched again.
 const KEYS_LIFETIME: Duration = Duration::from_secs(3600);
+
+/// The header that carries the session relay's own Google identity token for this server.
+/// Cloud Run forwards `X-Serverless-Authorization` with its signature removed, so the relay
+/// sends an intact copy here, which the server checks against Google's keys.
+pub const RELAY_AUTHORIZATION_HEADER: &str = "X-Ctx-Relay-Authorization";
+
+/// The header in which the session relay names the address its client connected from.
+pub const SESSION_PEER_HEADER: &str = "X-Ctx-Session-Peer";
 
 /// Who asked for a command, and how they proved it.
 #[derive(Clone, Debug)]
@@ -230,7 +240,13 @@ impl Ingress {
         }
         let token = bearer(headers)?;
         if kubernetes.selects(token)? {
-            return kubernetes.caller(token).await.map_err(|cause| {
+            let checked = async {
+                let peer = self
+                    .relayed_peer(headers, kubernetes.relay_principal())
+                    .await?;
+                kubernetes.caller(token, peer).await
+            };
+            return checked.await.map_err(|cause| {
                 eprintln!(
                     "checking Kubernetes session identity: {}",
                     crate::redact::one_line(&format!("{cause:#}"))
@@ -239,6 +255,45 @@ impl Ingress {
             });
         }
         self.google.verify_token(token).await
+    }
+
+    /// The address a session token was sent from, as the relay named it. Only the relay's own
+    /// identity token makes that header count: a session that reached this server any other
+    /// way could write it.
+    async fn relayed_peer(&self, headers: &HeaderMap, relay: &str) -> Result<IpAddr> {
+        let mut proofs = headers.get_all(RELAY_AUTHORIZATION_HEADER).iter();
+        let proof = proofs
+            .next()
+            .ok_or_else(|| anyhow!("the request carries no relay identity token"))?;
+        ensure!(
+            proofs.next().is_none(),
+            "the request carries more than one relay identity token"
+        );
+        let proof = proof
+            .to_str()
+            .context("the relay identity token is not text")?
+            .strip_prefix("Bearer ")
+            .ok_or_else(|| anyhow!("the relay identity token is not a bearer token"))?
+            .trim();
+        let (email, _) = self.google.verified_email(proof).await?;
+        ensure!(
+            email == relay,
+            "the relay identity token names {email}, not the configured relay"
+        );
+        let mut peers = headers.get_all(SESSION_PEER_HEADER).iter();
+        let peer = peers
+            .next()
+            .ok_or_else(|| anyhow!("the relay named no session address"))?;
+        ensure!(
+            peers.next().is_none(),
+            "the request names more than one session address"
+        );
+        let peer: IpAddr = peer
+            .to_str()
+            .context("the session address is not text")?
+            .parse()
+            .context("the session address is not an IP address")?;
+        Ok(peer.to_canonical())
     }
 }
 
@@ -300,6 +355,21 @@ impl Google {
     }
 
     async fn verify_token(&self, token: &str) -> Result<Caller> {
+        let (email, name) = self.verified_email(token).await?;
+        if !self.allowed.admits(&email) {
+            bail!("{email} is not allowed to call this server");
+        }
+        let name = name.unwrap_or_else(|| local_part(&email).to_owned());
+        Ok(Caller {
+            name,
+            email,
+            via: Via::GoogleToken,
+        })
+    }
+
+    /// The verified email and the name of a Google identity token for this server's audience,
+    /// whoever it names: the allow list is the caller's to apply.
+    async fn verified_email(&self, token: &str) -> Result<(String, Option<String>)> {
         let header = decode_header(token).context("reading the token header")?;
         if header.alg != Algorithm::RS256 {
             bail!("identity tokens must be signed with RS256");
@@ -319,22 +389,11 @@ impl Google {
             .email
             .ok_or_else(|| anyhow!("the identity token carries no email"))?;
         // Google states for itself whether it checked the address. An unchecked one names
-        // nobody, and the allow list below is read against the name.
+        // nobody, and the allow list and the relay check are read against the name.
         if decoded.claims.email_verified != Some(true) {
             bail!("the identity token's email is not verified");
         }
-        if !self.allowed.admits(&email) {
-            bail!("{email} is not allowed to call this server");
-        }
-        let name = decoded
-            .claims
-            .name
-            .unwrap_or_else(|| local_part(&email).to_owned());
-        Ok(Caller {
-            name,
-            email,
-            via: Via::GoogleToken,
-        })
+        Ok((email, decoded.claims.name))
     }
 
     /// The signing key with this id, fetching the key set when it is missing or stale.
