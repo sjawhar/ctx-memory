@@ -292,7 +292,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "ctx $VERSION" --generate-notes \
+            --title "ctx $VERSION" --generate-notes --prerelease \
             release/ctx-*.tar.gz release/SHA256SUMS
 
   # Build the server and agent images from the published release archives (images.yml).
