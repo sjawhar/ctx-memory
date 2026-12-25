@@ -1,4 +1,4 @@
-//! Mailing lists whose mail the Gmail source never stores, by the list's identifier.
+//! Mailing lists whose mail a Gmail fetch never stores, by the list's identifier.
 //!
 //! A mailing list's messages carry its identifier in their `List-Id` header (RFC 2919), such
 //! as GitHub's notification mail about one repository, `List-Id: example-org/busy
@@ -18,7 +18,7 @@ use anyhow::{bail, Result};
 /// `exclude_list_ids`.
 pub(in crate::source) const EXCLUDE_LIST_IDS_ENV: &str = "CTX_GMAIL_EXCLUDE_LIST_IDS";
 
-/// The List-IDs whose mail is never stored, lowercased: a List-ID is a domain-like name, so
+/// The List-IDs whose mail a fetch never stores, lowercased: a List-ID is a domain-like name, so
 /// `Busy.Example-Org.github.com` and `busy.example-org.github.com` are one list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ExcludedLists(BTreeSet<String>);

@@ -212,7 +212,7 @@ impl Source for GmailSource {
 struct GmailConfig {
     #[serde(default = "default_query")]
     query: String,
-    /// List-IDs whose mail is never stored ([`lists`]).
+    /// List-IDs whose mail a fetch never stores ([`lists`]).
     #[serde(default)]
     exclude_list_ids: Vec<String>,
     /// Keys of the content net: mail whose text names one is never stored.
@@ -303,13 +303,13 @@ fn excluded_lists(config: &GmailConfig, environment: Option<&str>) -> Result<Exc
         .context("reading Gmail exclude_list_ids")
 }
 
-/// The mail this source never stores, by its list, its text and its addresses: the
-/// configuration's `exclude_list_ids` and the content net's lists, and what
-/// [`EXCLUDE_LIST_IDS_ENV`] and the net's variables add, read in the environment of the process
-/// that runs the source, the fetch or the server, and never a caller's. A fetch's search leaves
-/// the lists out, and a fetch withholds the candidates of a thread whose list mail is dated in
-/// its span (`Withheld::list_threads` in `fetch.rs`); a resolve cannot tell a message's list and
-/// answers it. Refused while `--content-net` did not turn the settings on.
+/// The mail this source never stores, by its text and its addresses, and the mail a fetch never
+/// stores, by its list: the configuration's `exclude_list_ids` and the content net's lists, and
+/// what [`EXCLUDE_LIST_IDS_ENV`] and the net's variables add, read in the environment of the
+/// process that runs the source, the fetch or the server, and never a caller's. A fetch's search
+/// leaves the lists out, and a fetch withholds the candidates of a thread whose list mail is dated
+/// in its span (`Withheld::list_threads` in `fetch.rs`); a resolve cannot tell a message's list
+/// and answers it. Refused while `--content-net` did not turn the settings on.
 fn withheld(config: &GmailConfig) -> Result<Withheld> {
     let environment = super::environment(EXCLUDE_LIST_IDS_ENV)?;
     let lists = excluded_lists(config, environment.as_deref())?;

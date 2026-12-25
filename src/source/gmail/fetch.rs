@@ -245,12 +245,14 @@ fn read_cursor(cursor: &str) -> Result<SeenCursor<'_>> {
 /// [`MAX_SLICE_DAYS`] away, up to the end of one slice, which the cursor then names.
 ///
 /// A listed message is a candidate when it is dated at or after that start, the cursor does not
-/// name it as seen and its labels do not drop it. One listed as dated after the window end, or
-/// after the slice's, is not, unless it is dated later than any clock has reached: it is neither
+/// name it as seen and its labels do not drop it. One dated after a slice's end is not, and nor
+/// is one dated after the window end at a time a clock has reached: such a message is neither
 /// withheld, stored nor seen, so the next fetch, which lists from an hour before this one's end,
-/// judges it. While a list is excluded and a candidate is left to read, one more search over the
-/// same span names the threads that hold the lists' mail ([`Withheld::list_threads`]), and every
-/// candidate of such a thread is withheld unread. Any other is read with `get_message`
+/// judges it. One dated after the window end and later than any clock has reached
+/// ([`latest_believable`]) is a candidate, its date taken for a wrong clock's. While a list is
+/// excluded and a candidate is left to read, one more search over the same span names the threads
+/// that hold the lists' mail ([`Withheld::list_threads`]), and every candidate of such a thread,
+/// a wrong clock's included, is withheld unread. Any other is read with `get_message`
 /// ([`read_message`]) and stored unless the deployment withholds it. One that arrived after the
 /// window end, or after the slice's, is neither stored nor seen, so the next fetch reads it; one
 /// dated later than any clock has reached is stored at the window end ([`skewed_warning`]). The
@@ -302,8 +304,9 @@ fn collect<C: GmailApi + ?Sized>(
             see(id, date);
             continue;
         }
-        // Mail dated after the end, at a time a clock has reached, is the next fetch's to judge,
-        // by that fetch's own search for the lists' threads; withheld here, it would be seen.
+        // Mail dated after a slice's end, or after the window end at a time a clock has reached,
+        // is the next fetch's to judge, by that fetch's own search for the lists' threads;
+        // withheld here, it would be seen. A slice has no clock bound (`believable` is `None`).
         if date.is_some_and(|date| date > end && believable.is_none_or(|latest| date <= latest)) {
             continue;
         }
