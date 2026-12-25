@@ -100,6 +100,11 @@ jobs:
             echo "::error::scripts/test-pg left CTX_TEST_DATABASE_URL or CTX_TEST_DATABASE_CA_FILE empty"
             exit 1
           fi
+      # The event-store test sends the GitHub event store's queries to a real ClickHouse 26.8 as a
+      # read-only user; scripts/test-clickhouse starts the server and prints the URL the test
+      # reads, and the test fails under CI without it.
+      - name: Start the test ClickHouse
+        run: scripts/test-clickhouse >> "$GITHUB_ENV"
       - run: cargo test --locked
       - name: fetch report under jaq
         run: |
@@ -143,11 +148,12 @@ jobs:
       # entrypoint, the library it sources from runner/lib, the trial and its report; so are the
       # driver that runs the eligibility check on a copy of the data directory, the one that reads
       # how long the fetch job's runs take, the script that reads and checks the Rust version,
-      # the one that starts the test Postgres, and the one that sets a release pull request's
-      # `test` status. The tests' shell fixtures that run the runner's library are checked too:
+      # the one that starts the test Postgres, the one that starts the test ClickHouse, and the one
+      # that sets a release pull request's `test` status. The tests' shell fixtures that run the
+      # runner's library are checked too:
       # the release baseline's capture, which sources its release.sh (-x), and the thread
       # runner's setup, which a test prepends to its own sh.
       - run: |
-          shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/remote-smoke.sh scripts/sweep-runs scripts/test-pg scripts/release-pr-status
+          shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/remote-smoke.sh scripts/sweep-runs scripts/test-pg scripts/test-clickhouse scripts/release-pr-status
           shellcheck -x tests/fixtures/release-baseline/capture.sh tests/fixtures/release-baseline/release.sh
           shellcheck -s sh tests/fixtures/thread-runner.sh

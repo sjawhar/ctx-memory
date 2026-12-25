@@ -32,7 +32,7 @@ const ADDRESS: &str = "CTX_GITHUB_EVENTS_ADDRESS";
 // A Google identity token lasts an hour; a store keeps one for 45 minutes.
 const TOKEN_AGE: Duration = Duration::from_mins(45);
 const PREFIX: &str = "notifications.github.";
-const PAGE: usize = 20_000;
+pub(super) const PAGE: usize = 20_000;
 pub(super) const OVERLAP: TimeDelta = TimeDelta::minutes(10);
 const DELAY: TimeDelta = TimeDelta::minutes(1);
 // Two ordinary 15-minute fetch intervals, plus the separate replay overlap.

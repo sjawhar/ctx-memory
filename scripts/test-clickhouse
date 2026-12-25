@@ -1,0 +1,58 @@
+#!/bin/sh
+# Starts the test ClickHouse, the release the GitHub event store runs, on a free loopback port
+# and prints the variable the event-store test reads (src/source/github/tests/clickhouse.rs):
+#
+#   CTX_TEST_CLICKHOUSE_URL=http://default:<password>@127.0.0.1:<port>/
+#
+# The URL's user may create databases, tables, users and settings profiles: the test makes the
+# store's table and a read-only user like the store's own, and sends the store's queries as that
+# user. CI appends the output to $GITHUB_ENV; a shell exports it, as README.md shows for
+# scripts/test-pg. The container removes itself when it stops: `docker stop <name>`, with the
+# name this prints on standard error.
+set -eu
+
+image=clickhouse/clickhouse-server:26.8.34.13@sha256:8b28eb09479c36c4533eec7a6268917d04ba3a6fd90e3f4205f70e761b6d7779
+password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+name=ctx-test-clickhouse-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+# CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT lets the default user make users and settings profiles.
+docker run --detach --rm --name "$name" --label ctx-memory-test-clickhouse=1 \
+	--env CLICKHOUSE_PASSWORD="$password" --env CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
+	--publish 127.0.0.1::8123 "$image" >/dev/null
+
+cleanup() {
+	status=$?
+	if [ "$status" -ne 0 ]; then
+		docker logs "$name" >&2 || :
+		docker stop "$name" >/dev/null || :
+	fi
+}
+trap cleanup 0
+trap 'exit 1' HUP INT TERM
+
+binding=$(docker port "$name" 8123/tcp)
+port=${binding#127.0.0.1:}
+case "$binding" in
+	127.0.0.1:*) ;;
+	*) port='' ;;
+esac
+case "$port" in
+	''|*[!0-9]*)
+		echo "test-clickhouse: docker published no loopback port for $name" >&2
+		exit 1
+		;;
+esac
+
+# Ready means the server answers a query, as the default user with its password, through the
+# published port.
+tries=0
+until [ "$(curl --silent --user "default:$password" --data-binary 'SELECT 1' "http://127.0.0.1:$port/" || :)" = 1 ]; do
+	tries=$((tries + 1))
+	if [ "$tries" -ge 60 ]; then
+		echo "test-clickhouse: $name did not answer within 60 seconds; its log follows" >&2
+		exit 1
+	fi
+	sleep 1
+done
+
+echo "test-clickhouse: $name answers on 127.0.0.1:$port; stop it with: docker stop $name" >&2
+printf 'CTX_TEST_CLICKHOUSE_URL=http://default:%s@127.0.0.1:%s/\n' "$password" "$port"
