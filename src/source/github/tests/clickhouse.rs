@@ -3,8 +3,10 @@
 //! a read-only settings profile whose limits a query cannot change, and `SELECT` on
 //! `events.github_lane` alone. The client sends no `ClickHouse` credentials, so a front door in
 //! the test signs each query in as that user, as the store's front door does.
-//! `scripts/test-clickhouse` starts the server and prints `CTX_TEST_CLICKHOUSE_URL`. Without that
-//! variable the test says it skipped and passes, but under `CI` it fails.
+//! The test makes the database `events` and the login, and fails on a server that has either, so
+//! it needs a server of its own: each run of `scripts/test-clickhouse` starts one and prints
+//! `CTX_TEST_CLICKHOUSE_URL`. Without that variable the test says it skipped and passes, but
+//! under `CI` it fails.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -25,7 +27,7 @@ const USER: &str = "ctx_fetch";
 
 /// The fetch login's settings profile: read-only, at most 20,000 result rows, and no setting a
 /// query may change.
-const PROFILE: &str = "CREATE SETTINGS PROFILE OR REPLACE ctx_fetch SETTINGS \
+const PROFILE: &str = "CREATE SETTINGS PROFILE ctx_fetch SETTINGS \
     readonly = 1 READONLY, max_execution_time = 60 READONLY, \
     timeout_overflow_mode = 'throw' READONLY, max_threads = 2 READONLY, \
     max_memory_usage = 2000000000 READONLY, max_bytes_to_read = 2000000000 READONLY, \
@@ -93,9 +95,10 @@ fn reads_the_lane(now: DateTime<Utc>) -> Result<()> {
     let Liveness::Live(window) = store.bounds(now)? else {
         return Err(anyhow!("the event store read as stale"));
     };
-    // The oldest row of the whole lane, though over an hour old, and the newest row.
+    // The oldest row of the whole lane, though over an hour old; the newest row, 30 seconds old,
+    // is live, and the window ends a minute before the clock.
     assert_eq!(window.oldest, now - TimeDelta::hours(2));
-    assert_eq!(window.to, now - TimeDelta::seconds(90));
+    assert_eq!(window.to, now - TimeDelta::minutes(1));
     let tasks = repo("Example-Org", "tasks");
     let bulk = repo("example-org", "bulk");
     let other = repo("other-org", "tasks");
@@ -104,7 +107,7 @@ fn reads_the_lane(now: DateTime<Utc>) -> Result<()> {
         now - TimeDelta::minutes(30),
         owners([&tasks, &bulk]),
     )?;
-    // The owner's rows in either spelling of its name, and none before the window.
+    // The owner's rows in either spelling of its name, and none before or after the window.
     let keys: BTreeSet<_> = batch
         .events(&tasks)
         .map(|event| event.key.as_str())
@@ -166,8 +169,9 @@ fn lane_row(
 }
 
 /// The lane's rows beside the bulk: those the window returns, from the owner under two spellings
-/// of its name and from an installation, and those it does not, from before the window and from
-/// another owner. The oldest is two hours old and the newest 90 seconds.
+/// of its name and from an installation, and those it does not, from before the window, from
+/// another owner and from after the window's end. The oldest is two hours old and the newest 30
+/// seconds, so the window ends a minute before the clock.
 fn rows(now: DateTime<Utc>) -> Vec<Value> {
     let installation = json!({"action": "created", "installation": {"id": 42}}).to_string();
     vec![
@@ -211,6 +215,13 @@ fn rows(now: DateTime<Utc>) -> Vec<Value> {
             "Example-Org.Tasks.issue.7.comment.8",
             "mixed-case-owner",
             "issue_comment",
+            None,
+        ),
+        lane_row(
+            now - TimeDelta::seconds(30),
+            "example-org.tasks.issue.11",
+            "after-the-window",
+            "issues",
             None,
         ),
     ]
@@ -282,10 +293,14 @@ impl Server {
     }
 
     /// Makes the store's lane, with [`rows`] and a page of one owner's rows, and the fetch login,
-    /// whose password is `key`.
+    /// whose password is `key`. Each statement creates and none drops or replaces, so on a server
+    /// that already holds the database `events`, the fetch login or its profile, the test fails
+    /// and leaves them as they were.
     fn load(&self, now: DateTime<Utc>, key: &str) -> Result<()> {
-        self.run("CREATE DATABASE IF NOT EXISTS events", &[])?;
-        self.run("DROP TABLE IF EXISTS events.github_lane SYNC", &[])?;
+        self.run("CREATE DATABASE events", &[]).context(
+            "the test makes the database events, so it needs a ClickHouse of its own, as each \
+             run of scripts/test-clickhouse starts",
+        )?;
         // The store's columns and sort order.
         self.run(
             "CREATE TABLE events.github_lane (subject String, written_at DateTime64(3, 'UTC'), \
@@ -312,7 +327,7 @@ impl Server {
         self.run(PROFILE, &[])?;
         self.run(
             &format!(
-                "CREATE USER OR REPLACE {USER} IDENTIFIED WITH sha256_password BY '{key}' \
+                "CREATE USER {USER} IDENTIFIED WITH sha256_password BY '{key}' \
                  SETTINGS PROFILE '{USER}'"
             ),
             &[],

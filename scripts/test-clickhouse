@@ -1,12 +1,13 @@
 #!/bin/sh
-# Starts the test ClickHouse, the release the GitHub event store runs, on a free loopback port
-# and prints the variable the event-store test reads (src/source/github/tests/clickhouse.rs):
+# Starts a new test ClickHouse 26.8 on a free loopback port and prints the variable the
+# event-store test reads (src/source/github/tests/clickhouse.rs):
 #
 #   CTX_TEST_CLICKHOUSE_URL=http://default:<password>@127.0.0.1:<port>/
 #
 # The URL's user may create databases, tables, users and settings profiles: the test makes the
 # store's table and a read-only user like the store's own, and sends the store's queries as that
-# user. CI appends the output to $GITHUB_ENV; a shell exports it, as README.md shows for
+# user. It fails on a server that already holds them, so each test run needs a new server from
+# this script. CI appends the output to $GITHUB_ENV; a shell exports it, as README.md shows for
 # scripts/test-pg. The container removes itself when it stops: `docker stop <name>`, with the
 # name this prints on standard error.
 set -eu
@@ -43,12 +44,12 @@ case "$port" in
 esac
 
 # Ready means the server answers a query, as the default user with its password, through the
-# published port.
+# published port. Each probe gives up after two seconds.
 tries=0
-until [ "$(curl --silent --user "default:$password" --data-binary 'SELECT 1' "http://127.0.0.1:$port/" || :)" = 1 ]; do
+until [ "$(curl --silent --max-time 2 --noproxy '*' --user "default:$password" --data-binary 'SELECT 1' "http://127.0.0.1:$port/" || :)" = 1 ]; do
 	tries=$((tries + 1))
 	if [ "$tries" -ge 60 ]; then
-		echo "test-clickhouse: $name did not answer within 60 seconds; its log follows" >&2
+		echo "test-clickhouse: $name did not answer 60 probes, a second apart; its log follows" >&2
 		exit 1
 	fi
 	sleep 1
