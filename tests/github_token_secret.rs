@@ -421,6 +421,7 @@ fn ctx_without_the_token_secret(
         .env("CTX_GITHUB_API", stand.base())
         .env("GCE_METADATA_HOST", stand.address.to_string())
         .env("CTX_SECRET_MANAGER_URL", stand.base())
+        .env("CTX_GITHUB_EVENTS_URL", support::fake_lane::url()?)
         .envs(extra.iter().copied())
         .arg("--memory")
         .arg(tree)

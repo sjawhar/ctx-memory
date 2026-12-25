@@ -478,14 +478,11 @@ fn a_fact_retry_after_a_401_is_charged_before_sending() -> Result<()> {
 #[test]
 fn a_prepass_401_retries_without_spending_the_fact_budget() -> Result<()> {
     let subject = repo("example-org", "tasks");
-    let fake = FakeGithub {
-        repos: BTreeMap::from([(1, vec![subject.clone()])]),
-        ..FakeGithub::default()
-    };
+    let fake = public_github(&[&subject]);
     quiet(&fake, &subject);
     fake.changed(&subject, "2026-10-20T00:00:00Z");
     let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
-    let mut configured = config(vec![1], 600, 2000);
+    let mut configured = reading_public(config(vec![1], 600, 2000), &[&subject])?;
     configured.person_login = Some("example-person".into());
     configured.facts_query_budget = 0;
     let first = run(&fake, &request, &configured)?;
@@ -746,10 +743,7 @@ fn a_fact_query_stop_logs_throttled_for_each_held_stream() -> Result<()> {
 fn a_prepass_stop_logs_throttled_for_each_held_stream() -> Result<()> {
     let first = repo("example-org", "first");
     let second = repo("example-org", "second");
-    let fake = FakeGithub {
-        repos: BTreeMap::from([(1, vec![first.clone(), second.clone()])]),
-        ..FakeGithub::default()
-    };
+    let fake = public_github(&[&first, &second]);
     for subject in [&first, &second] {
         quiet(&fake, subject);
         fake.changed(subject, "2026-10-20T00:00:00Z");
@@ -758,7 +752,7 @@ fn a_prepass_stop_logs_throttled_for_each_held_stream() -> Result<()> {
         (stream_id(&first), CURSOR.to_owned()),
         (stream_id(&second), CURSOR.to_owned()),
     ]))?;
-    let mut configured = config(vec![1], 600, 2000);
+    let mut configured = reading_public(config(vec![1], 600, 2000), &[&first, &second])?;
     configured.person_login = Some("example-person".into());
     let initial = run(&fake, &request, &configured)?;
     fake.prepass_throttles
