@@ -14,6 +14,16 @@ const MARKER: &str = "ctx.example.com/access";
 const OWNER: &str = "session.example.com/owner";
 const SEARCH: &str = "/v1/command";
 const PUT: &str = "/v1/records/put";
+const RELAY: &str = "relay@example.com";
+const ADDRESS_A: &str = "10.0.0.1";
+const ADDRESS_B: &str = "10.0.0.2";
+
+fn relay_bearer() -> Result<String> {
+    Ok(format!(
+        "Bearer {}",
+        support::google_token(AUDIENCE, RELAY)?
+    ))
+}
 
 fn review(namespace: &str, pod: &str, uid: &str) -> Value {
     json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "status": {
@@ -29,11 +39,12 @@ fn pod_path(namespace: &str, name: &str) -> String {
     format!("/api/v1/namespaces/{namespace}/pods/{name}")
 }
 
-fn pod(namespace: &str, name: &str, uid: &str, owner: &str) -> Value {
+fn pod(namespace: &str, name: &str, uid: &str, owner: &str, address: &str) -> Value {
     json!({"apiVersion": "v1", "kind": "Pod", "metadata": {
         "namespace": namespace, "name": name, "uid": uid,
         "labels": {MARKER: "session", OWNER: owner}
-    }, "spec": {"serviceAccountName": "session"}, "status": {"phase": "Running"}})
+    }, "spec": {"serviceAccountName": "session"},
+    "status": {"phase": "Running", "podIP": address, "podIPs": [{"ip": address}]}})
 }
 
 fn token(issuer: &str, audience: &str, expired: bool) -> Result<String> {
@@ -74,6 +85,7 @@ fn start(
             ("CTX_SERVER_KUBE_OWNER_LABEL", OWNER),
             ("CTX_SERVER_KUBE_OWNER_DOMAIN", "example.com"),
             ("CTX_SERVER_KUBE_CA_FILE", ca),
+            ("CTX_SERVER_KUBE_RELAY_PRINCIPAL", RELAY),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value.to_owned())),
@@ -113,13 +125,14 @@ fn session_identity_authenticates_both_namespaces_and_checks_live_pods() -> Resu
     let addr = server.ingress_address()?;
     let good_token = token(ISSUER, POD_AUDIENCE, false)?;
     let bearer = format!("Bearer {good_token}");
+    let relay = relay_bearer()?;
     let authorization = ("Authorization", bearer.as_str());
+    let relayed = ("X-Ctx-Relay-Authorization", relay.as_str());
     let forged = ("Tailscale-User-Login", "forged@example.com");
-    let headers = [authorization, forged];
     let read = json!({"argv": ["search", "cadence"]});
     let review_ok = review("team-a", "worker-a", "uid-a");
     let a_path = pod_path("team-a", "worker-a");
-    let a_pod = pod("team-a", "worker-a", "uid-a", "ada");
+    let a_pod = pod("team-a", "worker-a", "uid-a", "ada", ADDRESS_A);
     api.json(REVIEW, 201, &review_ok.to_string())?;
     api.json(&a_path, 200, &a_pod.to_string())?;
     let duplicate = server.post(addr, SEARCH, &read, &[authorization, authorization])?;
@@ -131,7 +144,12 @@ fn session_identity_authenticates_both_namespaces_and_checks_live_pods() -> Resu
         addr,
         PUT,
         &put_a,
-        &[authorization, ("Ctx-Actor", "bea@example.com")],
+        &[
+            authorization,
+            relayed,
+            ("X-Ctx-Session-Peer", ADDRESS_A),
+            ("Ctx-Actor", "bea@example.com"),
+        ],
     )?;
     assert_eq!(mismatch.status, 403, "{}", mismatch.body);
     assert_eq!(
@@ -141,16 +159,36 @@ fn session_identity_authenticates_both_namespaces_and_checks_live_pods() -> Resu
     assert_eq!(support::git(&tree, &["rev-parse", "HEAD"])?, initial);
     assert!(!tree.join("decisions/first.md").exists());
 
-    for (namespace, name, uid, owner, path) in [
-        ("team-a", "worker-a", "uid-a", "ada", "decisions/first.md"),
-        ("team-b", "worker-b", "uid-b", "bea", "decisions/second.md"),
+    for (namespace, name, uid, owner, address, path) in [
+        (
+            "team-a",
+            "worker-a",
+            "uid-a",
+            "ada",
+            ADDRESS_A,
+            "decisions/first.md",
+        ),
+        (
+            "team-b",
+            "worker-b",
+            "uid-b",
+            "bea",
+            ADDRESS_B,
+            "decisions/second.md",
+        ),
     ] {
         api.json(REVIEW, 201, &review(namespace, name, uid).to_string())?;
         api.json(
             &pod_path(namespace, name),
             200,
-            &pod(namespace, name, uid, owner).to_string(),
+            &pod(namespace, name, uid, owner, address).to_string(),
         )?;
+        let headers = [
+            authorization,
+            relayed,
+            ("X-Ctx-Session-Peer", address),
+            forged,
+        ];
         let reply = server.post(
             addr,
             PUT,
@@ -172,7 +210,8 @@ fn session_identity_authenticates_both_namespaces_and_checks_live_pods() -> Resu
     }
 
     assert_reviewer_exchange(&api, &metadata, &good_token, &a_path)?;
-    assert_kubernetes_refusals(&server, &api, &metadata, &good_token)?;
+    assert_kubernetes_refusals(&server, &api, &good_token)?;
+    assert_relay_refusals(&server, &api, &bare, &good_token)?;
     assert_legacy_doors(&server, &bearer)
 }
 
@@ -219,17 +258,13 @@ fn assert_reviewer_exchange(
 
 type Deny<'a> = dyn Fn(&str, &str, Option<&Value>, Option<(u16, &Value)>) -> Result<()> + 'a;
 
-fn assert_kubernetes_refusals(
-    server: &Server,
-    api: &FakeHttp,
-    metadata: &FakeHttp,
-    good_token: &str,
-) -> Result<()> {
+fn assert_kubernetes_refusals(server: &Server, api: &FakeHttp, good_token: &str) -> Result<()> {
     let addr = server.ingress_address()?;
     let read = json!({"argv":["rules"]});
     let review_ok = review("team-a", "worker-a", "uid-a");
     let a_path = pod_path("team-a", "worker-a");
-    let a_pod = pod("team-a", "worker-a", "uid-a", "ada");
+    let a_pod = pod("team-a", "worker-a", "uid-a", "ada", ADDRESS_A);
+    let relay = relay_bearer()?;
     let deny = |label: &str,
                 bad: &str,
                 review_reply: Option<&Value>,
@@ -245,6 +280,8 @@ fn assert_kubernetes_refusals(
             &read,
             &[
                 ("Authorization", &format!("Bearer {bad}")),
+                ("X-Ctx-Relay-Authorization", &relay),
+                ("X-Ctx-Session-Peer", ADDRESS_A),
                 ("Tailscale-User-Login", "forged@example.com"),
             ],
         )?;
@@ -269,10 +306,10 @@ fn assert_kubernetes_refusals(
             reviews + pods,
             "{label}: unexpected request"
         );
-        assert_eq!(
-            metadata.hits("/certs")?,
-            0,
-            "{label}: Kubernetes failure fell back to Google"
+        assert!(
+            !reply.text("error")?.contains("identity token"),
+            "{label}: Kubernetes failure fell back to Google: {}",
+            reply.body
         );
         Ok(())
     };
@@ -377,7 +414,169 @@ fn assert_pod_refusals(deny: &Deny<'_>, token: &str, pod: &Value) -> Result<()> 
         "deletionTimestamp".to_owned(),
         json!("2020-01-01T00:00:00Z"),
     );
-    deny("terminating", token, None, Some((200, &terminating)))
+    deny("terminating", token, None, Some((200, &terminating)))?;
+    let moved = change_fields(
+        pod,
+        [
+            ("/status/podIP", json!("10.0.0.9")),
+            ("/status/podIPs", json!([{"ip": "10.0.0.9"}])),
+        ],
+    )?;
+    deny(
+        "restarted at another address",
+        token,
+        None,
+        Some((200, &moved)),
+    )?;
+    let unaddressed = change_fields(
+        pod,
+        [("/status/podIP", json!("")), ("/status/podIPs", json!([]))],
+    )?;
+    deny("reports no address", token, None, Some((200, &unaddressed)))
+}
+
+/// The relay's proof and the address it names are checked before Kubernetes is asked, and a
+/// token bound to one Pod does not count from another Pod's address.
+fn assert_relay_refusals(
+    server: &Server,
+    api: &FakeHttp,
+    bare: &std::path::Path,
+    good_token: &str,
+) -> Result<()> {
+    let addr = server.ingress_address()?;
+    let bearer = format!("Bearer {good_token}");
+    let relay = relay_bearer()?;
+    let other_caller = format!(
+        "Bearer {}",
+        support::google_token(AUDIENCE, "allowed@example.com")?
+    );
+    let other_audience = format!(
+        "Bearer {}",
+        support::google_token("https://another.example.invalid", RELAY)?
+    );
+    let unsigned = format!(
+        "{}.SIGNATURE_REMOVED_BY_GOOGLE",
+        relay
+            .rsplit_once('.')
+            .context("the relay fixture is a JWT")?
+            .0
+    );
+    let read = json!({"argv":["rules"]});
+    api.json(
+        REVIEW,
+        201,
+        &review("team-a", "worker-a", "uid-a").to_string(),
+    )?;
+    api.json(
+        &pod_path("team-a", "worker-a"),
+        200,
+        &pod("team-a", "worker-a", "uid-a", "ada", ADDRESS_A).to_string(),
+    )?;
+    let authorization = ("Authorization", bearer.as_str());
+    for (label, headers) in [
+        (
+            "no relay identity token",
+            vec![authorization, ("X-Ctx-Session-Peer", ADDRESS_A)],
+        ),
+        (
+            "the address from a caller that is not the relay",
+            vec![
+                authorization,
+                ("X-Ctx-Relay-Authorization", other_caller.as_str()),
+                ("X-Ctx-Session-Peer", ADDRESS_A),
+            ],
+        ),
+        (
+            "a relay token for another audience",
+            vec![
+                authorization,
+                ("X-Ctx-Relay-Authorization", other_audience.as_str()),
+                ("X-Ctx-Session-Peer", ADDRESS_A),
+            ],
+        ),
+        (
+            "a relay token without its signature",
+            vec![
+                authorization,
+                ("X-Ctx-Relay-Authorization", unsigned.as_str()),
+                ("X-Ctx-Session-Peer", ADDRESS_A),
+            ],
+        ),
+        (
+            "no address",
+            vec![authorization, ("X-Ctx-Relay-Authorization", relay.as_str())],
+        ),
+        (
+            "two addresses",
+            vec![
+                authorization,
+                ("X-Ctx-Relay-Authorization", relay.as_str()),
+                ("X-Ctx-Session-Peer", ADDRESS_A),
+                ("X-Ctx-Session-Peer", ADDRESS_B),
+            ],
+        ),
+        (
+            "an address that is no address",
+            vec![
+                authorization,
+                ("X-Ctx-Relay-Authorization", relay.as_str()),
+                ("X-Ctx-Session-Peer", "worker-a"),
+            ],
+        ),
+    ] {
+        let before = api.requests()?.len();
+        let reply = server.post(addr, SEARCH, &read, &headers)?;
+        assert_eq!(reply.status, 401, "{label}: {}", reply.body);
+        assert_eq!(
+            reply.text("error")?,
+            "Kubernetes session authentication failed",
+            "{label}"
+        );
+        assert_eq!(
+            api.requests()?.len(),
+            before,
+            "{label}: Kubernetes was asked before the relay was checked"
+        );
+    }
+
+    // Pod A's address with Pod B's token: Kubernetes confirms the token is B's, and B lives at
+    // another address, so nothing is written as B's owner.
+    api.json(
+        REVIEW,
+        201,
+        &review("team-b", "worker-b", "uid-b").to_string(),
+    )?;
+    api.json(
+        &pod_path("team-b", "worker-b"),
+        200,
+        &pod("team-b", "worker-b", "uid-b", "bea", ADDRESS_B).to_string(),
+    )?;
+    let head = support::git(bare, &["rev-parse", "refs/heads/main"])?;
+    let stolen = server.post(
+        addr,
+        PUT,
+        &json!({"path": "decisions/stolen.md", "content": support::cited_record()}),
+        &[
+            authorization,
+            ("X-Ctx-Relay-Authorization", relay.as_str()),
+            ("X-Ctx-Session-Peer", ADDRESS_A),
+        ],
+    )?;
+    assert_eq!(stolen.status, 401, "{}", stolen.body);
+    assert_eq!(support::git(bare, &["rev-parse", "refs/heads/main"])?, head);
+    // The control: the same token from B's own address is B's.
+    let own = server.post(
+        addr,
+        SEARCH,
+        &read,
+        &[
+            authorization,
+            ("X-Ctx-Relay-Authorization", relay.as_str()),
+            ("X-Ctx-Session-Peer", ADDRESS_B),
+        ],
+    )?;
+    assert_eq!(own.status, 200, "{}", own.body);
+    Ok(())
 }
 
 fn change_fields<const N: usize>(value: &Value, fields: [(&str, Value); N]) -> Result<Value> {
@@ -405,6 +604,7 @@ fn assert_legacy_doors(server: &Server, pod_bearer: &str) -> Result<()> {
             &[
                 ("Authorization", &format!("Bearer {google}")),
                 ("X-Ctx-Protocol", "4"),
+                ("X-Ctx-Session-Peer", "10.9.9.9"),
             ],
         )?;
         assert_eq!(reply.status, status, "{}", reply.body);
