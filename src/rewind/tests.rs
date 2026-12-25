@@ -107,9 +107,9 @@ fn cursor_of(cursors: &Cursors) -> Option<(&str, &str)> {
     cursor_in(cursors, "drive", DRIVE_STREAM)
 }
 
-/// The fetch whose window ends at `at` hands the stream a cursor that reads it from `from`,
-/// keeping the changes token its stored cursor carries, and says which window set the cursor it
-/// replaces. Control: a stream no rewind names keeps its cursor.
+/// The fetch whose window ends at `at` hands the stream a cursor that reads it from `from`, and
+/// says which window set the cursor it replaces. Control: a stream no rewind names keeps its
+/// cursor.
 #[test]
 fn the_first_window_at_or_after_at_reads_the_stream_from_its_time() -> Result<()> {
     let rewinds = [rewind()];
@@ -134,10 +134,7 @@ fn the_first_window_at_or_after_at_reads_the_stream_from_its_time() -> Result<()
         &window,
         everywhere,
     )?;
-    assert_eq!(
-        cursor_of(&cursors),
-        Some(("2026-11-01T00:00:00Z/2026-11-01T00:00:00Z#4021", AT))
-    );
+    assert_eq!(cursor_of(&cursors), Some(("2026-11-01T00:00:00Z", AT)));
     assert_eq!(cursor_in(&cursors, "drive", "drive"), Some((TOKEN, BEFORE)));
     let lines = rewound
         .applied
@@ -154,37 +151,42 @@ fn the_first_window_at_or_after_at_reads_the_stream_from_its_time() -> Result<()
     Ok(())
 }
 
-/// A Drive, Gmail or Calendar stream keeps the token its cursor carries, and a GitHub stream the
-/// head it held, so what changed since the last fetch that no listing by time names is still
-/// read. A stream rewound in the middle of a catch-up keeps that catch-up's start when it is
-/// earlier than `from`, for a token that expires to list again from. Control: a Slack channel,
-/// whose cursor is a time, is handed the bare time.
+/// A GitHub stream keeps the head it held, so what changed since the last fetch that no listing
+/// by time names is still read. A Drive, Gmail or Calendar stream lists by time through Google's
+/// MCP tools and is handed the bare time, whatever token or seen items its stored cursor carries,
+/// as a Slack channel, whose cursor is a time, is.
 #[test]
-fn a_rewind_keeps_the_token_of_a_stream_whose_cursor_carries_one() -> Result<()> {
+fn a_rewind_hands_a_google_stream_the_bare_time_and_keeps_a_github_head() -> Result<()> {
     let cases = [
         (
             "drive",
             DRIVE_STREAM,
             "token-9@2026-11-30T23:45:00Z",
-            "2026-11-01T00:00:00Z/2026-11-01T00:00:00Z#token-9",
+            "2026-11-01T00:00:00Z",
         ),
         (
             "gmail",
             "me",
             "9001@2026-11-30T23:45:00Z",
-            "2026-11-01T00:00:00Z/2026-11-01T00:00:00Z#9001",
+            "2026-11-01T00:00:00Z",
         ),
         (
             "calendar",
             "primary",
             "sync-2@2026-11-30T23:45:00Z",
-            "2026-11-01T00:00:00Z/2026-11-01T00:00:00Z#sync-2",
+            "2026-11-01T00:00:00Z",
         ),
         (
             "gmail",
             "me",
             "2026-10-25T00:00:00Z/2026-11-28T00:00:00Z#9001",
-            "2026-10-25T00:00:00Z/2026-11-01T00:00:00Z#9001",
+            "2026-11-01T00:00:00Z",
+        ),
+        (
+            "gmail",
+            "me",
+            "2026-11-30T23:45:00Z;18d0a1,18d0a2",
+            "2026-11-01T00:00:00Z",
         ),
         (
             "github",

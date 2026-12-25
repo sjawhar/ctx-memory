@@ -5,13 +5,12 @@
 //! stream of one source, the time to read it from (`from`), and the time it takes effect (`at`).
 //! The first fetch whose window ends at or after `at` hands the source a cursor that reads the
 //! stream from `from` in place of its stored one ([`crate::source::rewind_cursor`]): the bare
-//! time, or a cursor that keeps what the stored one names that a listing by time cannot stand
-//! in for — the token of a Drive, Gmail or Calendar stream, the head of a GitHub stream — so what
-//! changed since the last fetch that no listing by time names is still read. A Slack channel and
-//! the Drive Meet folder have a time for a cursor and are handed the bare time. A Matrix source
-//! is never rewound: a room's timeline order and its message dates disagree when a bridge
-//! delivers late, so a rewind could not promise to lose nothing. Loading the tree refuses such
-//! an entry, and a fetch would leave one alone.
+//! time, or, for a GitHub stream, a cursor that keeps the head the stored one names, so what
+//! changed since the last fetch that no listing by time names is still read. A Gmail, Drive or
+//! Calendar stream and a Slack channel have a time for a cursor and are handed the bare time. A
+//! Matrix source is never rewound: a room's timeline order and its message dates disagree when a
+//! bridge delivers late, so a rewind could not promise to lose nothing. Loading the tree refuses
+//! such an entry, and a fetch would leave one alone.
 //!
 //! A fetch leaves an entry alone, saying why, when applying it would lose messages: its window
 //! is older than the one that set the stream's cursor (the cursor move would be refused, and the

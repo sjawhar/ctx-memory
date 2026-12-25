@@ -5,7 +5,6 @@
 //! limit or a `Link` header without a second request.
 
 use std::fmt::Write as _;
-use std::io::Read as _;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -185,69 +184,6 @@ pub(crate) fn finish_read_json((status, headers, body): JsonAnswer) -> Result<Js
     Ok((status, headers, body))
 }
 
-/// `GET url` returning at most `limit` bytes of a success and `error_limit` bytes of any other
-/// answer, and whether the body was longer than that.
-///
-/// # Errors
-///
-/// Returns an error when the request cannot be sent or the body cannot be read.
-pub fn get_bytes(
-    url: &str,
-    bearer: &str,
-    query: &[(&str, String)],
-    limit: usize,
-    error_limit: usize,
-) -> Result<(StatusCode, HeaderMap, Vec<u8>, bool)> {
-    get_read_bytes(
-        url,
-        bearer,
-        query,
-        limit,
-        error_limit,
-        Instant::now() + READ_DEADLINE,
-    )
-}
-
-pub(crate) fn get_read_bytes(
-    url: &str,
-    bearer: &str,
-    query: &[(&str, String)],
-    limit: usize,
-    error_limit: usize,
-    deadline: Instant,
-) -> Result<(StatusCode, HeaderMap, Vec<u8>, bool)> {
-    let request = authorized(read_client()?.get(url), bearer).query(query);
-    let response = send_read(request, "GET", url, deadline, READ_DEADLINE)?;
-    let status = response.status();
-    let headers = response.headers().clone();
-    let limit = if status.is_success() {
-        limit
-    } else {
-        error_limit
-    };
-    let ceiling = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    let mut bytes = Vec::new();
-    response
-        .take(ceiling)
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            let request = format!("reading the body of GET {}", without_query(url));
-            if status.is_success() {
-                no_answer(&error, &request)
-            } else {
-                let error = anyhow!("{status}: {}, {request}", root_cause(&error));
-                if is_gateway(status) {
-                    gateway_error(&headers, error)
-                } else {
-                    error
-                }
-            }
-        })?;
-    let truncated = bytes.len() > limit;
-    bytes.truncate(limit);
-    Ok((status, headers, bytes, truncated))
-}
-
 /// `POST url` with a form-encoded body and no credential, parsed as JSON.
 ///
 /// OAuth token endpoints take their parameters this way.
@@ -307,6 +243,31 @@ pub(crate) fn post_read_json(
         "POST",
         Answer::Data,
     )?)
+}
+
+/// Sends one JSON POST that the caller knows is read-only, with `headers` beside the bearer, and
+/// answers as [`get_read_json_answer`] does. An answer of Server-Sent Events
+/// (`text/event-stream`), which a Model Context Protocol server may send in place of JSON, is the
+/// array of the JSON values its events carry ([`event_data`]), in the order they came. One
+/// attempt may take as long as the whole read deadline, since a tool such as a document's text
+/// can export the document before it answers.
+pub(crate) fn post_read_json_answer(
+    url: &str,
+    bearer: &str,
+    body: &Value,
+    headers: &[(&str, String)],
+    deadline: Instant,
+) -> Result<JsonAnswer> {
+    let mut request = authorized(read_client()?.post(url), bearer).json(body);
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    body_answer(
+        send_read(request, "POST", url, deadline, READ_DEADLINE)?,
+        "POST",
+        Answer::Data,
+        true,
+    )
 }
 
 /// Percent-encodes `value` for a URL path segment or query value, so every byte outside
@@ -466,6 +427,17 @@ fn json_reply(response: Response, method: &str, answer: Answer) -> Result<JsonRe
 /// What [`json_reply`] answers, with the body's own failure kept beside the status and headers:
 /// only a success whose body ended early, a [`NoAnswer`], is the error.
 fn json_answer(response: Response, method: &str, answer: Answer) -> Result<JsonAnswer> {
+    body_answer(response, method, answer, false)
+}
+
+/// What [`json_answer`] answers; with `events`, an answer whose content type is
+/// `text/event-stream` is read as [`event_data`] reads it, and any other as JSON.
+fn body_answer(
+    response: Response,
+    method: &str,
+    answer: Answer,
+    events: bool,
+) -> Result<JsonAnswer> {
     let status = response.status();
     let headers = response.headers().clone();
     let url = response.url().clone();
@@ -495,8 +467,59 @@ fn json_answer(response: Response, method: &str, answer: Answer) -> Result<JsonA
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("no content type");
-    let value = parse_json(&body, status, &request, answer, content_type);
+    let value = if events && is_event_stream(content_type) {
+        event_data(&body, status, &request)
+    } else {
+        parse_json(&body, status, &request, answer, content_type)
+    };
     Ok((status, headers, value))
+}
+
+/// Whether `content_type` names Server-Sent Events, whatever parameters follow it.
+fn is_event_stream(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+/// The JSON values the events of the event stream `body` carry, as an array in the order they
+/// came. An event is the lines before a blank line, and its data the values of its `data:` lines
+/// joined by newlines, each without the one space after the colon, as the Server-Sent Events
+/// format defines them; a comment line (`:`) and the other fields (`event:`, `id:`, `retry:`)
+/// carry nothing read here, and an event whose data is blank is none. The last event counts even
+/// when no blank line ends it. An event whose data is not JSON fails the answer as a body that is
+/// not JSON does ([`parse_json`]).
+fn event_data(body: &str, status: StatusCode, request: &str) -> Result<Value> {
+    let mut values = Vec::new();
+    let mut data: Option<String> = None;
+    for line in body.lines().chain(std::iter::once("")) {
+        if line.is_empty() {
+            if let Some(event) = data.take().filter(|event| !event.trim().is_empty()) {
+                values.push(parse_json(
+                    &event,
+                    status,
+                    request,
+                    Answer::Data,
+                    "text/event-stream",
+                )?);
+            }
+            continue;
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        if field != "data" {
+            continue;
+        }
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match &mut data {
+            Some(event) => {
+                event.push('\n');
+                event.push_str(value);
+            }
+            None => data = Some(value.to_owned()),
+        }
+    }
+    Ok(Value::Array(values))
 }
 
 /// `body` as JSON; an empty body is `null`. A body that is not JSON says so first, then which
@@ -532,7 +555,7 @@ fn parse_json(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
     use std::net::{TcpListener, TcpStream};
     use std::thread::JoinHandle;
 
@@ -717,47 +740,6 @@ mod tests {
             &received.head,
             "If-None-Match: \"etag-example\""
         ));
-        Ok(())
-    }
-
-    #[test]
-    fn get_bytes_stops_at_the_limit_and_reports_truncation() -> Result<()> {
-        let server = FakeServer::start("200 OK", vec![b'x'; 4096])?;
-        let (status, _headers, bytes, truncated) =
-            get_bytes(&server.url, "token-example", &[], 128, 128)?;
-        server.received()?;
-
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(bytes.len(), 128);
-        assert!(truncated);
-        Ok(())
-    }
-
-    #[test]
-    fn get_bytes_reports_a_complete_body() -> Result<()> {
-        let server = FakeServer::start("200 OK", b"short".to_vec())?;
-        let (_status, _headers, bytes, truncated) =
-            get_bytes(&server.url, "token-example", &[], 128, 128)?;
-        server.received()?;
-
-        assert_eq!(bytes, b"short");
-        assert!(!truncated);
-        Ok(())
-    }
-
-    /// An error reply is read to its own limit, whatever a success may hold: a body of 4 KiB
-    /// answered `403` under a success limit of 1 MiB is read to 128 bytes. Control: a success
-    /// is read to its limit, above.
-    #[test]
-    fn get_bytes_reads_an_error_body_to_its_own_limit() -> Result<()> {
-        let server = FakeServer::start("403 Forbidden", vec![b'x'; 4096])?;
-        let (status, _headers, bytes, truncated) =
-            get_bytes(&server.url, "token-example", &[], 1 << 20, 128)?;
-        server.received()?;
-
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(bytes.len(), 128);
-        assert!(truncated);
         Ok(())
     }
 

@@ -252,3 +252,36 @@ fn a_hello_lists_its_streams_unless_it_says_they_are_unlisted() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_listing_cursor_names_its_time_and_the_items_its_overlap_saw() -> Result<()> {
+    let through = Utc
+        .with_ymd_and_hms(2026, 12, 23, 4, 21, 21)
+        .single()
+        .context("constructing test timestamp")?;
+    let cursor = super::seen_cursor(through, ["18d0a1", "18d0a2"]);
+    assert_eq!(cursor, "2026-12-23T04:21:21Z;18d0a1,18d0a2");
+    let read = super::SeenCursor::parse(&cursor).context("reading the cursor back")?;
+    assert_eq!(read.through, through);
+    assert_eq!(
+        read.seen.into_iter().collect::<Vec<_>>(),
+        ["18d0a1", "18d0a2"]
+    );
+    let empty = super::seen_cursor(through, []);
+    assert_eq!(empty, "2026-12-23T04:21:21Z;");
+    assert!(super::SeenCursor::parse(&empty).is_some_and(|read| read.seen.is_empty()));
+    // Every form a build before the MCP sources wrote reads as no listing cursor, and each still
+    // names the time its stream is stored through.
+    for older in [
+        "13451822@2026-12-23T04:21:21Z",
+        "2026-12-23T04:21:21Z#13451822",
+        "2026-12-01T00:00:00Z/2026-12-23T04:21:21Z#13451822",
+        "2026-12-23T04:21:21Z",
+    ] {
+        assert_eq!(super::SeenCursor::parse(older), None, "{older}");
+        assert_eq!(super::cursor_time(older), Some(through), "{older}");
+    }
+    assert_eq!(super::cursor_time(&cursor), Some(through));
+    assert_eq!(super::cursor_time("13451822"), None);
+    Ok(())
+}
