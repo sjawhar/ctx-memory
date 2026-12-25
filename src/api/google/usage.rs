@@ -4,8 +4,9 @@
 //! midnight in Mountain View, so the counts are kept per Pacific date (`America/Los_Angeles`), per
 //! credential and per product. A credential is named by its fingerprint ([`super::Mcp`] makes
 //! it), never by itself. One file, [`FILE`], holds the counts of every source that writes into
-//! one directory: a fetch's is the data directory, which every machine that fetches the tree
-//! shares, and a resolve's is the state base, since a resolve never writes the data directory.
+//! one directory, the grandparent of the request's `state_dir`: a fetch's under `ctx fetch` is
+//! the data directory, which every machine that fetches the tree shares, and a resolve's, and a
+//! fetch's under `ctx source run`, is the state base, since neither writes the data directory.
 //! Each change reads, changes and writes the file whole under an exclusive lock of a sibling file,
 //! `google-mcp-usage.lock`, so two sources counting at once each keep the other's count.
 //! `ctx status` ([`status`], [`print`]) adds up both directories' files for one date.
@@ -46,8 +47,9 @@ impl Usage {
         Self { dir, source }
     }
 
-    /// Where a fetch counts: the data directory, the grandparent of its `state_dir`
-    /// (`<data_dir>/sources/<id>`).
+    /// Where a fetch counts: the grandparent of its `state_dir`, which is the data directory
+    /// under `ctx fetch` (`<data_dir>/sources/<id>`) and the state base under
+    /// `ctx source run <id> --op fetch` (`<state_dir>/sources/<id>`); `ctx status` reads both.
     #[must_use]
     pub fn for_fetch(request: &FetchRequest) -> Self {
         Self::above(&request.state_dir, &request.source.id)

@@ -731,3 +731,43 @@ fn a_resolve_reads_a_message_and_a_thread() -> Result<()> {
     );
     Ok(())
 }
+
+/// A thread resolve reads every message of the thread with `get_thread` (`PLAIN_TEXT`), which
+/// gives a message that is HTML alone no text, so such a message is read again with
+/// `FULL_CONTENT`, as a fetch reads it, and its record's text is the HTML with its tags taken
+/// out and its entities decoded. A message with text is not read again.
+#[test]
+fn a_thread_resolve_reads_a_message_without_plain_text_with_its_html() -> Result<()> {
+    let plain = without(
+        message("0000000000000903", "2026-10-25T16:00:00Z", "")?,
+        "plaintextBody",
+    );
+    let full = with(
+        plain.clone(),
+        "htmlBody",
+        json!("<p>Hello &amp; goodbye</p>"),
+    );
+    let text = message("0000000000000904", "2026-10-25T17:00:00Z", "Plain words")?;
+    let api = FakeGmailApi {
+        full: by_id(std::slice::from_ref(&full))?,
+        threads: BTreeMap::from([(THREAD.to_owned(), vec![plain, text])]),
+        ..FakeGmailApi::default()
+    };
+    let output = run_resolve(&api, &json!({}), &["gmail:thread/cccccccccccccccc"])?;
+
+    let [html, plain] = records(&output)
+        .try_into()
+        .map_err(|records: Vec<_>| anyhow::anyhow!("two records were expected: {records:?}"))?;
+    assert_eq!(html.pointer, "gmail:0000000000000903");
+    assert!(html.text.ends_with("\n\nHello & goodbye"), "{}", html.text);
+    assert_eq!(html.raw, full);
+    assert!(plain.text.ends_with("\n\nPlain words"), "{}", plain.text);
+    assert_eq!(
+        api.calls(),
+        [
+            "thread cccccccccccccccc",
+            "message 0000000000000903 FULL_CONTENT"
+        ]
+    );
+    Ok(())
+}

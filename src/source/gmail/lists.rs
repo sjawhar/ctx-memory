@@ -4,7 +4,9 @@
 //! as GitHub's notification mail about one repository, `List-Id: example-org/busy
 //! <busy.example-org.github.com>`. Nothing in the message's pointer, `gmail:<message id>`, names
 //! the list, so no pointer pattern can exclude it, and Gmail's MCP tools give no `List-Id`: the
-//! fetch's search leaves the list out with Gmail's `-list:` operator ([`ExcludedLists::terms`]).
+//! fetch's search leaves the list out with Gmail's `-list:` operator ([`ExcludedLists::terms`]),
+//! and a search for the lists' mail ([`ExcludedLists::any_term`]) names the threads that hold
+//! it, whose other messages a fetch or a resolve withholds too.
 
 use std::collections::BTreeSet;
 
@@ -58,6 +60,22 @@ impl ExcludedLists {
     /// The search terms that leave each list's mail out, `-list:<id>`, in the order of the ids.
     pub(super) fn terms(&self) -> impl Iterator<Item = String> + '_ {
         self.0.iter().map(|id| format!("-list:{id}"))
+    }
+
+    /// The search term that finds the mail of any of the lists: `list:<id>` for one, and for
+    /// several `{list:<id> list:<id> …}`, which Gmail's search reads as any of them; none when
+    /// this names no list.
+    pub(super) fn any_term(&self) -> Option<String> {
+        let mut term = String::new();
+        for id in &self.0 {
+            term.push_str(if term.is_empty() { "list:" } else { " list:" });
+            term.push_str(id);
+        }
+        match self.0.len() {
+            0 => None,
+            1 => Some(term),
+            _ => Some(format!("{{{term}}}")),
+        }
     }
 }
 

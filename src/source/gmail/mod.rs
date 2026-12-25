@@ -15,10 +15,12 @@
 //! so a wrong date cannot hold the cursor.
 //!
 //! Mail from a mailing list the deployment excludes ([`lists`]) is left out of the search by
-//! its List-ID, since no MCP tool gives a message's `List-Id`. Mail whose text names a key of the
-//! content net ([`super::content_net`]), and mail from, to or cc an address of the net, is never
-//! stored, on any path that makes a record of a message: a listing and a resolve. Each drop is
-//! logged to standard error by its pointer ([`super::content_net::withheld`]).
+//! its List-ID, since no MCP tool gives a message's `List-Id`, and one more search for the
+//! lists' mail names the threads that hold it, every message of which is withheld too. Mail
+//! whose text names a key of the content net ([`super::content_net`]), and mail from, to or cc
+//! an address of the net, is never stored either. Both hold on any path that makes a record of
+//! a message: a listing and a resolve. Each drop is logged to standard error by its pointer
+//! ([`super::content_net::withheld`]).
 
 mod addresses;
 mod fetch;
@@ -304,8 +306,8 @@ fn excluded_lists(config: &GmailConfig, environment: Option<&str>) -> Result<Exc
 /// configuration's `exclude_list_ids` and the content net's lists, and what
 /// [`EXCLUDE_LIST_IDS_ENV`] and the net's variables add, read in the environment of the process
 /// that runs the source, the fetch or the server, and never a caller's. A fetch's search leaves
-/// the lists out; a resolve cannot tell a message's list. Refused while `--content-net` did not
-/// turn the settings on.
+/// the lists out, and a fetch and a resolve withhold every message of a thread that holds their
+/// mail. Refused while `--content-net` did not turn the settings on.
 fn withheld(config: &GmailConfig) -> Result<Withheld> {
     let environment = super::environment(EXCLUDE_LIST_IDS_ENV)?;
     let lists = excluded_lists(config, environment.as_deref())?;

@@ -96,6 +96,9 @@ pub(super) enum Hit {
     PermissionsUnread,
     /// It is a repository the deployment excludes by id.
     RepositoryId,
+    /// It is in a thread that holds mail of a mailing list the deployment excludes by its
+    /// List-ID, which the log does not name, since a List-ID may name a private repository.
+    ListId,
 }
 
 /// Logs to standard error that the item at `pointer` was withheld, and why: one JSON line that
@@ -108,6 +111,7 @@ pub(super) fn withheld(hit: &Hit, pointer: &str) {
         Hit::Address => ("private-address", None),
         Hit::PermissionsUnread => ("permissions-unread", None),
         Hit::RepositoryId => ("private-repository-id", None),
+        Hit::ListId => ("private-list-id", None),
     };
     let key = key.map_or_else(String::new, |key| format!(r#","key":{}"#, Value::from(key)));
     let line = format!(

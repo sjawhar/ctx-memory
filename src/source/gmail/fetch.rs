@@ -245,12 +245,15 @@ fn read_cursor(cursor: &str) -> Result<SeenCursor<'_>> {
 /// [`MAX_SLICE_DAYS`] away, up to the end of one slice, which the cursor then names.
 ///
 /// A listed message is a candidate when it is dated at or after that start and the cursor does
-/// not name it as seen. A candidate that carries an excluded label is dropped by its labels; any
-/// other is read with `get_message` ([`read_message`]) and stored unless the deployment withholds
-/// it. One that arrived after the window end, or after the slice's, is neither stored nor seen,
-/// so the next fetch, which lists from an hour before this one's end, reads it; one dated later
-/// than any clock has reached is stored at the window end ([`skewed_warning`]). The cursor names
-/// the end and every listed message, stored or dropped, dated within the hour before it.
+/// not name it as seen. A candidate that carries an excluded label is dropped by its labels.
+/// While a list is excluded and a candidate is left to read, one more search over the same span
+/// names the threads that hold the lists' mail ([`Withheld::list_threads`]), and every candidate
+/// of such a thread is withheld unread. Any other is read with `get_message` ([`read_message`])
+/// and stored unless the deployment withholds it. One that arrived after the window end, or
+/// after the slice's, is neither stored nor seen, so the next fetch, which lists from an hour
+/// before this one's end, reads it; one dated later than any clock has reached is stored at the
+/// window end ([`skewed_warning`]). The cursor names the end and every listed message, stored or
+/// dropped, dated within the hour before it.
 fn collect<C: GmailApi + ?Sized>(
     api: &C,
     config: &GmailConfig,
@@ -268,7 +271,8 @@ fn collect<C: GmailApi + ?Sized>(
     let from = through - OVERLAP;
     let end = slice_end(through, request.window_end);
     let sliced = end < request.window_end;
-    let query = search_query(&config.query, from, sliced.then_some(end), &withheld.lists);
+    let before = sliced.then_some(end);
+    let query = search_query(&config.query, from, before, &withheld.lists);
     let threads = api.search(&query)?;
     // Taken just after the listing is read, as the bound asks. A slice stores nothing after its
     // end, which comes before any clock.
@@ -279,32 +283,49 @@ fn collect<C: GmailApi + ?Sized>(
         scheme: &request.source.scheme,
     };
     let next_from = end - OVERLAP;
-    let mut messages = Vec::new();
-    let mut skewed = BTreeSet::new();
     let mut saw = BTreeSet::new();
-    let mut gone = 0_usize;
+    let mut see = |id: &str, date: Option<DateTime<Utc>>| {
+        if date.is_none_or(|date| date >= next_from) {
+            saw.insert(id.to_owned());
+        }
+    };
+    let mut candidates = Vec::new();
     for listed in listed_messages(api, threads, from, &seen)? {
         let id = required_string(&listed, "id", "Gmail message")?;
         let date = listed_date(&listed);
         if date.is_some_and(|date| date < from) {
             continue;
         }
-        let mut see = || {
-            if date.is_none_or(|date| date >= next_from) {
-                saw.insert(id.to_owned());
-            }
-        };
         if seen.contains(id) || has_label(&listed, &excluded.labels) {
-            see();
+            see(id, date);
+            continue;
+        }
+        candidates.push(listed);
+    }
+    // Only a fetch with mail to read searches for the lists' threads, so one with nothing new
+    // makes its one search alone.
+    let list_threads = if candidates.is_empty() {
+        BTreeSet::new()
+    } else {
+        withheld.list_threads(api, from, before)?
+    };
+    let mut messages = Vec::new();
+    let mut skewed = BTreeSet::new();
+    let mut gone = 0_usize;
+    for listed in candidates {
+        let id = required_string(&listed, "id", "Gmail message")?;
+        let date = listed_date(&listed);
+        if withheld_by_list(&listed, &list_threads, excluded.scheme)? {
+            see(id, date);
             continue;
         }
         let Some(message) = read_message(api, id)? else {
             gone += 1;
-            see();
+            see(id, date);
             continue;
         };
         if excluded.message(&message)? {
-            see();
+            see(id, date);
             continue;
         }
         let arrived = message_timestamp(&message)?;
@@ -314,7 +335,7 @@ fn collect<C: GmailApi + ?Sized>(
         } else if arrived > end {
             continue;
         }
-        see();
+        see(id, date);
         messages.push(message);
     }
     if gone > 0 {
@@ -387,7 +408,8 @@ pub(super) fn time_terms(
 /// lists, or, for a thread that holds more messages than it lists ([`holds_more`]) and whose
 /// listed messages are all candidates, every message of it, which `get_thread` names. A thread
 /// whose listing holds a message dated before the listing's start, or one already seen, lists
-/// the newest of its mail, so what it does not list was read before.
+/// the newest of its mail, so what it does not list was read before. Each names its thread
+/// (`threadId`), which the search gives beside the messages rather than in them.
 fn listed_messages<C: GmailApi + ?Sized>(
     api: &C,
     threads: Vec<Value>,
@@ -401,6 +423,7 @@ fn listed_messages<C: GmailApi + ?Sized>(
             Some(Value::Array(shown)) => shown,
             _ => Vec::new(),
         };
+        let thread_id = required_string(&thread, "id", "Gmail thread")?;
         let all_candidates = !shown.is_empty()
             && shown.iter().all(|message| {
                 listed_date(message).is_none_or(|date| date >= from)
@@ -410,14 +433,20 @@ fn listed_messages<C: GmailApi + ?Sized>(
                         .is_some_and(|id| !seen.contains(id))
             });
         let messages = if all_candidates && holds_more(&thread, shown.len()) {
-            api.thread_ids(required_string(&thread, "id", "Gmail thread")?)?
+            api.thread_ids(thread_id)?
         } else {
             shown
         };
-        for message in messages {
-            if ids.insert(required_string(&message, "id", "Gmail message")?.to_owned()) {
-                listed.push(message);
+        for mut message in messages {
+            if !ids.insert(required_string(&message, "id", "Gmail message")?.to_owned()) {
+                continue;
             }
+            if let Some(fields) = message.as_object_mut() {
+                fields
+                    .entry("threadId")
+                    .or_insert_with(|| Value::from(thread_id));
+            }
+            listed.push(message);
         }
     }
     Ok(listed)
@@ -445,14 +474,26 @@ fn listed_date(message: &Value) -> Option<DateTime<Utc>> {
 }
 
 /// Message `id` as `get_message` gives it with its text (`PLAIN_TEXT`), or with its HTML too
-/// (`FULL_CONTENT`) when that answer has no text, so the record can take the HTML's; `None` when
-/// Gmail answers that the mailbox no longer holds it.
+/// when that answer has no text ([`with_html`]); `None` when Gmail answers that the mailbox no
+/// longer holds it.
 fn read_message<C: GmailApi + ?Sized>(api: &C, id: &str) -> Result<Option<Value>> {
     match api.message(id, Format::PlainText)? {
-        Some(message) if plain_text(&message).is_some() => Ok(Some(message)),
-        Some(_) => api.message(id, Format::FullContent),
+        Some(message) => with_html(api, message),
         None => Ok(None),
     }
+}
+
+/// `message`, as `get_message` or `get_thread` gave it with its text (`PLAIN_TEXT`), or, when
+/// that answer holds no text, as `get_message` gives it with its HTML too (`FULL_CONTENT`), so
+/// the record can take the HTML's; `None` when Gmail answers that the mailbox no longer holds it.
+fn with_html<C: GmailApi + ?Sized>(api: &C, message: Value) -> Result<Option<Value>> {
+    if plain_text(&message).is_some() {
+        return Ok(Some(message));
+    }
+    api.message(
+        required_string(&message, "id", "Gmail message")?,
+        Format::FullContent,
+    )
 }
 
 /// The warning for a message dated later than [`latest_believable`]. No clock has
@@ -494,8 +535,10 @@ pub(super) fn excluded_labels(query: &str) -> BTreeSet<String> {
 /// resolve's.
 #[derive(Default)]
 pub(super) struct Withheld {
-    /// Mail from one of these mailing lists, which a fetch's search leaves out. A resolve cannot
-    /// tell a message's list: Google's tools give no `List-Id`.
+    /// Mail of one of these mailing lists, and every message of a thread that holds such mail
+    /// in the span a fetch or a resolve reads: Google's tools give no `List-Id`, so a fetch's
+    /// search leaves the lists' own mail out with `-list:` terms, and one more search names the
+    /// threads that hold it ([`Withheld::list_threads`]).
     pub(super) lists: ExcludedLists,
     /// Mail whose text names one of these keys, or that one of these addresses takes part in.
     pub(super) net: ContentNet,
@@ -554,6 +597,71 @@ impl Withheld {
         content_net::withheld(&hit, &pointer);
         Ok(true)
     }
+
+    /// The threads that hold mail of an excluded list dated from `from`, and up to `before` when
+    /// it is given, by their ids: those one more search finds, every page, for the lists' term
+    /// ([`ExcludedLists::any_term`]) and the span's time terms ([`time_terms`]). A thread a
+    /// fetch's search finds can hold such mail beside the message the search matched, which is
+    /// not of the list, such as a person's direct reply to GitHub's notification mail, and a
+    /// resolve reads any message; each message of such a thread is withheld
+    /// ([`withheld_by_list`]). No search is made while no list is excluded.
+    fn list_threads<C: GmailApi + ?Sized>(
+        &self,
+        api: &C,
+        from: DateTime<Utc>,
+        before: Option<DateTime<Utc>>,
+    ) -> Result<BTreeSet<String>> {
+        let Some(term) = self.lists.any_term() else {
+            return Ok(BTreeSet::new());
+        };
+        let query = format!("{term} {}", time_terms(SEARCH_IN_SECONDS, from, before));
+        api.search(&query)?
+            .iter()
+            .map(|thread| required_string(thread, "id", "Gmail thread").map(str::to_owned))
+            .collect()
+    }
+
+    /// [`Withheld::list_threads`] over the span of `messages`, the messages a resolve read: from
+    /// a second before the earliest `internalDate` of them to a second after the latest, so the
+    /// search, which reads its times to the second, finds the lists' mail of the first second
+    /// and of the last; of one message, the second it is dated. No search is made for no
+    /// message.
+    fn list_threads_around<C: GmailApi + ?Sized>(
+        &self,
+        api: &C,
+        messages: &[Value],
+    ) -> Result<BTreeSet<String>> {
+        if self.lists.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut dates = messages.iter().map(message_timestamp);
+        let Some(first) = dates.next().transpose()? else {
+            return Ok(BTreeSet::new());
+        };
+        let (earliest, latest) = dates.try_fold((first, first), |(earliest, latest), date| {
+            date.map(|date| (earliest.min(date), latest.max(date)))
+        })?;
+        let second = Duration::seconds(1);
+        self.list_threads(api, earliest - second, Some(latest + second))
+    }
+}
+
+/// Whether `message` is of one of `threads`, the threads that hold mail of an excluded list
+/// ([`Withheld::list_threads`]), logged by `scheme`'s pointer of the message when it is
+/// ([`content_net::withheld`]).
+fn withheld_by_list(message: &Value, threads: &BTreeSet<String>, scheme: &str) -> Result<bool> {
+    let listed = message
+        .get("threadId")
+        .and_then(Value::as_str)
+        .is_some_and(|thread| threads.contains(thread));
+    if listed {
+        let pointer = format!(
+            "{scheme}:{}",
+            required_string(message, "id", "Gmail message")?
+        );
+        content_net::withheld(&Hit::ListId, &pointer);
+    }
+    Ok(listed)
 }
 
 /// The mail a fetch never stores.
@@ -590,9 +698,12 @@ fn has_label(message: &Value, labels: &BTreeSet<String>) -> bool {
 }
 
 /// Resolves each pointer to its message, or to every message of its thread. A message the
-/// deployment withholds by its text or its addresses is no answer, as it is never fetched, so a
-/// live resolve, the server's among them, stores and prints none of it. A resolve cannot tell a
-/// message's list, which only a fetch's search leaves out.
+/// deployment withholds is no answer, as it is never fetched, so a live resolve, the server's
+/// among them, stores and prints none of it: a message of a thread that holds an excluded
+/// list's mail in the span of the messages the pointer names, which one more search finds
+/// ([`Withheld::list_threads_around`]), and a message whose text or addresses the content net
+/// names. A message whose `PLAIN_TEXT` answer holds no text, as `get_thread` gives a message
+/// that is HTML alone, is read again with its HTML ([`with_html`]), as a fetch reads it.
 pub(super) fn resolve_with_api<C: GmailApi + ?Sized>(
     request: &ResolveRequest,
     withheld: &Withheld,
@@ -617,11 +728,20 @@ pub(super) fn resolve_with_api<C: GmailApi + ?Sized>(
             if locator.is_empty() {
                 continue;
             }
-            read_message(api, locator)?.into_iter().collect()
+            api.message(locator, Format::PlainText)?
+                .into_iter()
+                .collect()
         };
-        for message in &messages {
-            if !withheld.withholds(message, scheme)? {
-                records.push(record_from_message_with_scheme(message, scheme)?);
+        let list_threads = withheld.list_threads_around(api, &messages)?;
+        for message in messages {
+            if withheld_by_list(&message, &list_threads, scheme)? {
+                continue;
+            }
+            let Some(message) = with_html(api, message)? else {
+                continue;
+            };
+            if !withheld.withholds(&message, scheme)? {
+                records.push(record_from_message_with_scheme(&message, scheme)?);
             }
         }
     }

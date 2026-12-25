@@ -24,8 +24,11 @@ pub(super) const THREAD: &str = "cccccccccccccccc";
 #[derive(Default)]
 pub(super) struct FakeGmailApi {
     pub(super) calls: RefCell<Vec<String>>,
-    /// The threads the search finds, whatever its query.
+    /// The threads the search finds, unless it searches for the excluded lists' mail.
     pub(super) found: Vec<Value>,
+    /// The threads a search for the excluded lists' mail finds: one whose query starts with a
+    /// `list:` term, or with the `{` that joins several.
+    pub(super) list_found: Vec<Value>,
     /// Each message as `get_message` gives it in either format, unless `full` names it.
     pub(super) messages: BTreeMap<String, Value>,
     /// The messages `get_message` gives otherwise with `FULL_CONTENT`.
@@ -62,7 +65,8 @@ impl FakeGmailApi {
 impl GmailApi for FakeGmailApi {
     fn search(&self, query: &str) -> Result<Vec<Value>> {
         self.calls.borrow_mut().push(format!("search {query}"));
-        Ok(self.found.clone())
+        let lists = query.starts_with("list:") || query.starts_with("{list:");
+        Ok(if lists { &self.list_found } else { &self.found }.clone())
     }
 
     fn thread_ids(&self, id: &str) -> Result<Vec<Value>> {
