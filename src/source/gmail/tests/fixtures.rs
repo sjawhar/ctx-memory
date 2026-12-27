@@ -1,7 +1,7 @@
 //! Fixtures the Gmail source's unit tests share.
 
 pub(super) use std::cell::RefCell;
-pub(super) use std::collections::BTreeMap;
+pub(super) use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) use anyhow::bail;
 pub(super) use chrono::{DateTime, Utc};
@@ -26,8 +26,10 @@ pub(super) struct FakeGmailApi {
     pub(super) calls: RefCell<Vec<String>>,
     /// The threads the search finds, unless it searches for the excluded lists' mail.
     pub(super) found: Vec<Value>,
-    /// The threads a search for the excluded lists' mail finds: one whose query starts with a
-    /// `list:` term, or with the `{` that joins several.
+    /// The threads that hold the excluded lists' mail, each listing that mail alone. A search for
+    /// the lists' mail, one whose query starts with a `list:` term or with the `{` that joins
+    /// several, finds each of them that lists a message dated in a span its time terms name
+    /// ([`spans_of`]).
     pub(super) list_found: Vec<Value>,
     /// Each message as `get_message` gives it in either format, unless `full` names it.
     pub(super) messages: BTreeMap<String, Value>,
@@ -35,6 +37,12 @@ pub(super) struct FakeGmailApi {
     pub(super) full: BTreeMap<String, Value>,
     /// Each thread's messages, as `get_thread` gives them.
     pub(super) threads: BTreeMap<String, Vec<Value>>,
+    /// The raw MIME message `get_message` gives with `RAW` of each message it names; any other
+    /// message it holds is given the headers its fields write ([`raw_of`]).
+    pub(super) raw: BTreeMap<String, String>,
+    /// The messages whose `RAW` Google refuses, as it refuses one that is more than its body:
+    /// `get_message` with `RAW` answers such a message's id alone, with no `raw`.
+    pub(super) raw_refused: BTreeSet<String>,
 }
 
 impl FakeGmailApi {
@@ -60,13 +68,31 @@ impl FakeGmailApi {
     pub(super) fn calls(&self) -> Vec<String> {
         self.calls.borrow().clone()
     }
+
+    /// Message `id`, as `messages` or one of `threads` holds it.
+    fn held(&self, id: &str) -> Option<&Value> {
+        self.messages.get(id).or_else(|| {
+            self.threads
+                .values()
+                .flatten()
+                .find(|message| message.get("id").and_then(Value::as_str) == Some(id))
+        })
+    }
 }
 
 impl GmailApi for FakeGmailApi {
     fn search(&self, query: &str) -> Result<Vec<Value>> {
         self.calls.borrow_mut().push(format!("search {query}"));
-        let lists = query.starts_with("list:") || query.starts_with("{list:");
-        Ok(if lists { &self.list_found } else { &self.found }.clone())
+        if !(query.starts_with("list:") || query.starts_with("{list:")) {
+            return Ok(self.found.clone());
+        }
+        let spans = spans_of(query);
+        Ok(self
+            .list_found
+            .iter()
+            .filter(|thread| lists_mail_in(thread, &spans))
+            .cloned()
+            .collect())
     }
 
     fn thread_ids(&self, id: &str) -> Result<Vec<Value>> {
@@ -82,9 +108,20 @@ impl GmailApi for FakeGmailApi {
         self.calls
             .borrow_mut()
             .push(format!("message {id} {}", format.name()));
+        if format.name() == "RAW" {
+            // A message the mailbox does not hold is what Google answers `NOT_FOUND` for.
+            let Some(message) = self.held(id) else {
+                return Ok(None);
+            };
+            if self.raw_refused.contains(id) {
+                return Ok(Some(json!({"id": id})));
+            }
+            let raw = self.raw.get(id).cloned().unwrap_or_else(|| raw_of(message));
+            return Ok(Some(json!({"id": id, "raw": raw})));
+        }
         let full = match format {
             Format::FullContent => self.full.get(id),
-            Format::PlainText | Format::MetadataOnly => None,
+            _ => None,
         };
         // A message the mailbox does not hold is what Google answers `NOT_FOUND` for.
         Ok(full.or_else(|| self.messages.get(id)).cloned())
@@ -94,6 +131,100 @@ impl GmailApi for FakeGmailApi {
         self.calls.borrow_mut().push(format!("thread {id}"));
         Ok(self.threads.get(id).cloned().unwrap_or_default())
     }
+}
+
+/// The spans the time terms of a search name, in seconds since the epoch: each `after:` opens
+/// one, which the `before:` after it closes, and one no `before:` closes runs on.
+pub(super) fn spans_of(query: &str) -> Vec<(i64, Option<i64>)> {
+    let mut spans: Vec<(i64, Option<i64>)> = Vec::new();
+    for term in query.split(|c: char| c.is_whitespace() || "(){}".contains(c)) {
+        if let Some(after) = term
+            .strip_prefix("after:")
+            .and_then(|seconds| seconds.parse::<i64>().ok())
+        {
+            spans.push((after, None));
+        } else if let Some(before) = term
+            .strip_prefix("before:")
+            .and_then(|seconds| seconds.parse().ok())
+        {
+            if let Some(last) = spans.last_mut() {
+                last.1 = Some(before);
+            }
+        }
+    }
+    spans
+}
+
+/// Whether `thread` lists a message dated in one of `spans` ([`spans_of`]), or `spans` names
+/// none.
+fn lists_mail_in(thread: &Value, spans: &[(i64, Option<i64>)]) -> bool {
+    spans.is_empty()
+        || thread
+            .get("messages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|message| message.get("date").and_then(Value::as_str))
+            .filter_map(|date| DateTime::parse_from_rfc3339(date).ok())
+            .any(|date| {
+                let at = date.timestamp();
+                spans
+                    .iter()
+                    .any(|(after, before)| at >= *after && before.is_none_or(|before| at < before))
+            })
+}
+
+/// The raw MIME message of `message` as `get_message` gives it with `RAW`: the headers its
+/// fields write, `From`, `To`, `Cc`, `Bcc`, `Subject` and `Date`, then its text.
+pub(super) fn raw_of(message: &Value) -> String {
+    raw_with(message, &[])
+}
+
+/// [`raw_of`] with the header lines `extra`, each `Name: value` as written, after those the
+/// message's fields write.
+pub(super) fn raw_with(message: &Value, extra: &[&str]) -> String {
+    let text = |name: &str| {
+        message
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let list = |name: &str| {
+        message
+            .get(name)
+            .and_then(Value::as_array)
+            .map_or_else(String::new, |values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+    };
+    let mut raw = String::new();
+    for (name, value) in [
+        ("From", text("sender")),
+        ("To", list("toRecipients")),
+        ("Cc", list("ccRecipients")),
+        ("Bcc", list("bccRecipients")),
+        ("Subject", text("subject")),
+        ("Date", text("date")),
+    ] {
+        if !value.is_empty() {
+            raw.push_str(name);
+            raw.push_str(": ");
+            raw.push_str(&value);
+            raw.push_str("\r\n");
+        }
+    }
+    for line in extra {
+        raw.push_str(line);
+        raw.push_str("\r\n");
+    }
+    raw.push_str("\r\n");
+    raw.push_str(&text("plaintextBody"));
+    raw
 }
 
 /// `time`, RFC 3339, as a time.
@@ -313,17 +444,24 @@ pub(super) fn warnings(messages: &[Message]) -> Vec<String> {
         })
         .collect()
 }
-
 /// What each path that reads a message stores of `messages` under `config`: a fetch's listing,
 /// a resolve of each message, and a resolve of their thread.
 pub(super) fn stored_on_each_path(
     config: &Value,
     messages: &[Value],
 ) -> Result<Vec<(&'static str, Vec<String>)>> {
-    let api = FakeGmailApi::listing(messages)?;
+    stored_on_each_path_of(config, &FakeGmailApi::listing(messages)?, messages)
+}
+
+/// [`stored_on_each_path`] of the mailbox `api`, whose listing lists `messages`.
+pub(super) fn stored_on_each_path_of(
+    config: &Value,
+    api: &FakeGmailApi,
+    messages: &[Value],
+) -> Result<Vec<(&'static str, Vec<String>)>> {
     let mut request = fetch_request(None)?;
     request.config = config.clone();
-    let fetched = run_fetch(&api, &request)?;
+    let fetched = run_fetch(api, &request)?;
     assert!(
         matches!(stream_end(&fetched), Some((StreamStatus::Ok, Some(_)))),
         "listing: {:?}",
@@ -339,10 +477,10 @@ pub(super) fn stored_on_each_path(
     let thread = format!("gmail:thread/{THREAD}");
     Ok(vec![
         ("listing", pointers(&fetched)),
-        ("resolve", pointers(&run_resolve(&api, config, &ids)?)),
+        ("resolve", pointers(&run_resolve(api, config, &ids)?)),
         (
             "thread resolve",
-            pointers(&run_resolve(&api, config, &[&thread])?),
+            pointers(&run_resolve(api, config, &[&thread])?),
         ),
     ])
 }
