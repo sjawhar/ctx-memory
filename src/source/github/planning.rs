@@ -273,38 +273,10 @@ pub(super) struct Planned {
     pub(super) state: State,
 }
 
-/// Lists the repositories ([`list_repositories`]), sends the hello that plans their streams
-/// and those the run could not list, then the listings' warnings, and reads the state, whose
-/// warnings it sends too.
+/// Lists the repositories, or takes the catalog's list when `discovery` may reuse it, sends the
+/// hello that plans their streams and those the run could not list, then the listings'
+/// warnings and the state's.
 pub(super) fn plan<C: GithubApi + ?Sized>(
-    request: &FetchRequest,
-    config: &GithubConfig,
-    installations: &[u64],
-    excluded: &Excluded,
-    api: &C,
-    sink: &mut dyn FnMut(Message) -> Result<()>,
-    governor: &mut Governor,
-) -> Result<Planned> {
-    let patterns = Patterns::new(request)?;
-    let listed = list_repositories(
-        installations,
-        excluded,
-        &patterns,
-        &config.public_repositories,
-        api,
-        governor,
-    )?;
-    finish_plan(
-        request,
-        excluded,
-        sink,
-        &patterns,
-        listed,
-        State::load(&request.state_dir),
-    )
-}
-
-pub(super) fn plan_events<C: GithubApi + ?Sized>(
     request: &FetchRequest,
     config: &GithubConfig,
     installations: &[u64],
@@ -355,7 +327,7 @@ pub(super) fn plan_events<C: GithubApi + ?Sized>(
         sink,
         &patterns,
         listed,
-        Ok((state, warnings)),
+        (state, warnings),
     )
 }
 
@@ -365,7 +337,7 @@ fn finish_plan(
     sink: &mut dyn FnMut(Message) -> Result<()>,
     patterns: &Patterns,
     listed: Listed,
-    loaded: Result<(State, Vec<Warning>)>,
+    (mut state, warnings): (State, Vec<Warning>),
 ) -> Result<Planned> {
     let Listed {
         repos,
@@ -378,7 +350,7 @@ fn finish_plan(
         ..
     } = listed;
     let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
-    let known = loaded.as_ref().ok().map(|(state, _)| &state.ids);
+    let known = Some(&state.ids);
     let unreached = unreached_streams(
         request,
         any_throttled,
@@ -389,7 +361,6 @@ fn finish_plan(
     );
     hello_declaring(request, &streams, &unreached, any_throttled, sink)?;
     warn(sink, listing_warnings)?;
-    let (mut state, warnings) = loaded?;
     note_ids(&mut state, &repos, &excluded.ids, patterns);
     warn(sink, warnings)?;
     Ok(Planned {

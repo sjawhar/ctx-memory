@@ -16,7 +16,7 @@ use anyhow::ensure;
 use axum::{extract::RawQuery, http::StatusCode, routing::post, Router};
 use chrono::{TimeDelta, Timelike};
 
-use super::super::bus::{owners, Liveness, Mode, PAGE};
+use super::super::bus::{owners, Lane as _, Liveness, Store, PAGE};
 use super::super::cursor_state::Catalog;
 use super::fixtures::*;
 
@@ -67,7 +67,6 @@ fn the_store_queries_answer_on_clickhouse_as_a_read_only_user() -> Result<()> {
             CHILD,
             now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         )
-        .env("CTX_GITHUB_EVENTS", "on")
         .env("CTX_GITHUB_EVENTS_URL", &door.url)
         .env_remove("CTX_GITHUB_EVENTS_PROXY")
         .env_remove("CTX_GITHUB_EVENTS_AUDIENCE")
@@ -89,9 +88,7 @@ fn the_store_queries_answer_on_clickhouse_as_a_read_only_user() -> Result<()> {
 /// The child's side: the store loads from the environment and reads its bounds, then the window
 /// of the last 30 minutes for the owner `example-org`, as a fetch does.
 fn reads_the_lane(now: DateTime<Utc>) -> Result<()> {
-    let Mode::Events(store) = Mode::load()? else {
-        return Err(anyhow!("CTX_GITHUB_EVENTS=on did not load the event store"));
-    };
+    let store = Store::load()?;
     let Liveness::Live(window) = store.bounds(now)? else {
         return Err(anyhow!("the event store read as stale"));
     };

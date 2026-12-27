@@ -11,24 +11,31 @@
 //! with the first installation's token, as GitHub lets any token read public data ([`public`]):
 //! no other token, permission or installation is needed, and no organization is searched.
 //!
-//! The run guards the App's rate limit, which other clients of the App share, three ways. A
-//! GraphQL pre-pass asks, for 50 repositories a query, when each last changed, so a repository
-//! with nothing new since its stream's stored time costs no REST request. Request budgets
-//! bound the REST reads for the run and for each repository. A floor under GitHub's reported
-//! remaining rate limit bounds the reads for each installation. A stopped stream keeps where
-//! its feed resumes and the time it is stored through (`<resume>@<stored>`). The next run
-//! starts where the whole-run budget stopped, not where a repository used its own budget.
+//! The run reads the repositories the installations list from the GitHub event store
+//! (`CTX_GITHUB_EVENTS_URL`): one paged `ClickHouse` window covers the configured
+//! installations. Each stream reopens a ten-minute overlap and keeps delivery keys alongside
+//! its published cursor. Records use the same builders as the REST reads. The last version of
+//! an item in the window wins; a deletion drops an earlier version from this window and does
+//! not write a tombstone for content already stored. A stale store holds cursors without
+//! fetching; a quiet installed repository makes neither REST nor GraphQL requests. A run
+//! without the store's setting fails rather than poll GitHub.
 //!
-//! With `CTX_GITHUB_EVENTS=on`, one paged `ClickHouse` window covers the configured installations.
-//! Each stream reopens a ten-minute overlap and keeps delivery keys alongside its published
-//! cursor. Records use the same builders as the REST path. The last version of an item in the
-//! window wins; a deletion drops an earlier version from this window and does not write a
-//! tombstone for content already stored. A marker reads only the named object. Missing bodies,
-//! incomplete backfills and gaps before the first retained event use the REST path for that
-//! repository. A stale store holds cursors without fetching; a quiet installed repository
-//! makes neither REST nor GraphQL requests. Public repositories without an installation still
-//! use REST. Shadow mode compares against the same REST run without changing its output or
-//! writing any event cursor.
+//! GitHub's REST API is read for an installed repository only where the lane cannot serve it
+//! ([`bus::Run::select`]): a one-time backfill of a stream with no cursor or a cursor older than
+//! the lane's first row, which goes on until that read finishes; a rewind; a window holding a
+//! delivery with neither a body nor an omission marker; the facts of the items a delivery
+//! names; the object an omission marker names; and the commits of a push the delivery truncates
+//! or that starts a branch. Public repositories that no installation lists are read through
+//! REST as before.
+//!
+//! For those REST reads the run guards the App's rate limit, which other clients of the App
+//! share, three ways. A GraphQL pre-pass asks, for 50 public repositories a query, when each
+//! last changed, so a repository with nothing new since its stream's stored time costs no REST
+//! request. Request budgets bound the REST reads for the run and for each repository. A floor
+//! under GitHub's reported remaining rate limit bounds the reads for each installation. A
+//! stopped stream keeps where its feed resumes and the time it is stored through
+//! (`<resume>@<stored>`). The next run starts where the whole-run budget stopped, not where a
+//! repository used its own budget.
 
 mod activity;
 mod api;
@@ -73,7 +80,7 @@ pub use events::{
     Event, RequestLine, RequestTo, RequestVerdict, RestCounts, Unread, UnreadReason, Why,
 };
 use facts::{follow_items, Facts, FactsBudget, FactsRun, Followed};
-use planning::{declared_list_ids, hold_unreached, plan, Planned};
+use planning::{declared_list_ids, hold_unreached, Planned};
 pub(crate) use public::open_requests_in_run;
 pub use public::{open_requests, OpenRequests};
 pub use pulls::Wait;
@@ -135,6 +142,7 @@ pub(crate) fn run_with_limit(
             let installations = installations(&config)?;
             let excluded = excluded(&config)?;
             let client = GithubClient::load(&credentials::Config::new())?;
+            let lane = bus::Store::load()?;
             limit.govern(config.request_budget, config.rate_limit_floor, |governor| {
                 capture::run(&client, &request.source.scheme, capture, |api| {
                     fetch_with_api(
@@ -143,6 +151,7 @@ pub(crate) fn run_with_limit(
                         &installations,
                         &excluded,
                         api,
+                        &lane,
                         &mut Out {
                             sink,
                             log: &mut |event| eprintln!("{}", event.line()),
@@ -437,19 +446,33 @@ fn facts_run<'a>(
     }))
 }
 
-/// Reads every repository the installations list, a stream each. Under the eligibility rule,
-/// each set of facts the run leaves unread is logged (`out.log`) beside its warning.
+/// Reads every repository the installations list, a stream each, from `lane`. Under the
+/// eligibility rule, each set of facts the run leaves unread is logged (`out.log`) beside its
+/// warning.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one run's whole context: what it reads, where from, and where it writes"
+)]
 fn fetch_with_api<C: GithubApi + ?Sized>(
     request: &FetchRequest,
     config: &GithubConfig,
     installations: &[u64],
     excluded: &Excluded,
     api: &C,
+    lane: &dyn bus::Lane,
     out: &mut Out<'_>,
     governor: &mut Governor,
 ) -> Result<()> {
-    let Some((planned, mode)) =
-        source_plan(request, config, installations, excluded, api, out, governor)?
+    let Some((planned, events)) = source_plan(
+        request,
+        config,
+        installations,
+        excluded,
+        api,
+        lane,
+        out,
+        governor,
+    )?
     else {
         return Ok(());
     };
@@ -466,16 +489,14 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     } = planned;
     let rule = config.rule()?;
     let asked = rule.as_ref().map_or(Asked::All, |_| Asked::ItemsOnly);
-    let unchanged = if matches!(mode, ReadMode::Events(_)) {
-        let public: Vec<_> = repos
-            .iter()
-            .filter(|(_, repo)| uninstalled_ids.contains(&repo.id))
-            .cloned()
-            .collect();
-        unchanged_repositories(&public, request, &state, api, out.sink, asked, governor)?
-    } else {
-        unchanged_repositories(&repos, request, &state, api, out.sink, asked, governor)?
-    };
+    // The lane says what changed in an installed repository; only public ones are asked.
+    let public: Vec<_> = repos
+        .iter()
+        .filter(|(_, repo)| uninstalled_ids.contains(&repo.id))
+        .cloned()
+        .collect();
+    let unchanged =
+        unchanged_repositories(&public, request, &state, api, out.sink, asked, governor)?;
     if rule.is_some() {
         for gap in listing_unread {
             (out.log)(Event::FactsUnread(gap));
@@ -507,7 +528,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             repo_budget: config.repo_budget,
             config,
             uninstalled_ids: &uninstalled_ids,
-            mode,
+            events,
         },
         &hold,
         api,
@@ -528,77 +549,51 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     )
 }
 
-enum ReadMode {
-    Rest,
-    Events(bus::Run),
-    Shadow(bus::Shadow),
-}
-
-type SourcePlan = (Planned, ReadMode);
-
+/// What the run reads: the plan its listings make, and the lane's window. A stale lane holds
+/// every cursor instead, and plans nothing.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one run's whole context: what it reads, where from, and where it writes"
+)]
 fn source_plan<C: GithubApi + ?Sized>(
     request: &FetchRequest,
     config: &GithubConfig,
     installations: &[u64],
     excluded: &Excluded,
     api: &C,
+    lane: &dyn bus::Lane,
     out: &mut Out<'_>,
     governor: &mut Governor,
-) -> Result<Option<SourcePlan>> {
-    let mode = bus::Mode::load()?;
-    if let bus::Mode::Events(store) = mode {
-        let window = match store.bounds(chrono::Utc::now())? {
-            bus::Liveness::Live(mut window) => {
-                window.to = window.to.min(request.window_end);
-                window
-            }
-            bus::Liveness::Stale(newest) => {
-                hold_stale(request, excluded, newest, out)?;
-                return Ok(None);
-            }
-        };
-        let (planned, batch) = plan_event_run(
-            request,
-            config,
-            installations,
-            excluded,
-            api,
-            out,
-            EventPlan {
-                governor,
-                store,
-                window,
-            },
-        )?;
-        return Ok(Some((
-            planned,
-            ReadMode::Events(bus::Run::new(window, batch)),
-        )));
-    }
-    let planned = plan(
+) -> Result<Option<(Planned, bus::Run)>> {
+    let window = match lane.bounds(chrono::Utc::now())? {
+        bus::Liveness::Live(mut window) => {
+            window.to = window.to.min(request.window_end);
+            window
+        }
+        bus::Liveness::Stale(newest) => {
+            hold_stale(request, excluded, newest, out)?;
+            return Ok(None);
+        }
+    };
+    let (planned, batch) = plan_event_run(
         request,
         config,
         installations,
         excluded,
         api,
-        out.sink,
-        governor,
+        out,
+        EventPlan {
+            governor,
+            lane,
+            window,
+        },
     )?;
-    let mode = match mode {
-        bus::Mode::Shadow(store) => ReadMode::Shadow(bus::Shadow::open(
-            store,
-            &planned,
-            request,
-            chrono::Utc::now(),
-        )),
-        _ => ReadMode::Rest,
-    };
-    Ok(Some((planned, mode)))
+    Ok(Some((planned, bus::Run::new(window, batch))))
 }
 
 struct EventPlan<'a> {
     governor: &'a mut Governor,
-    store: bus::Store,
+    lane: &'a dyn bus::Lane,
     window: bus::Window,
 }
 
@@ -613,11 +608,11 @@ fn plan_event_run<C: GithubApi + ?Sized>(
 ) -> Result<(Planned, bus::Batch)> {
     let EventPlan {
         governor,
-        store,
+        lane,
         window,
     } = plan;
     let (mut state, warnings) = State::load(&request.state_dir)?;
-    let scope = bus::scope(&store, installations, request, excluded)?;
+    let scope = bus::scope(lane, installations, request, excluded)?;
     if state
         .catalog
         .as_ref()
@@ -626,21 +621,24 @@ fn plan_event_run<C: GithubApi + ?Sized>(
         state.events.clear();
         state.catalog = None;
     }
-    let existing = state
-        .catalog
-        .as_ref()
-        .filter(|catalog| catalog.scope == scope && window.can_resume(catalog.checked));
+    // A catalog checked longer ago than the shared read reaches is listed again, so the read
+    // never widens to find the installation deliveries since.
+    let existing = state.catalog.as_ref().filter(|catalog| {
+        catalog.scope == scope
+            && window.can_resume(catalog.checked)
+            && window.recent(catalog.checked)
+    });
     let options = if let Some(catalog) = existing {
         let repos = catalog.repos.values().flatten();
-        let from = window.start(request, &state, repos.clone());
-        let batch = store.window(window, from, bus::owners(repos))?;
+        let reads = window.reads(request, &state, repos.clone());
+        let batch = bus::read_lane(lane, window, reads, bus::owners(repos))?;
         let reuse = !batch.refreshes(installations, catalog, request, window.to);
         Some((batch, reuse))
     } else {
         None
     };
     let reuse = options.as_ref().is_some_and(|(_, reuse)| *reuse);
-    let planned = planning::plan_events(
+    let planned = planning::plan(
         request,
         config,
         installations,
@@ -664,8 +662,8 @@ fn plan_event_run<C: GithubApi + ?Sized>(
             .iter()
             .filter(|(_, repo)| !planned.uninstalled_ids.contains(&repo.id))
             .map(|(_, repo)| repo);
-        let from = window.start(request, &planned.state, repos.clone());
-        store.window(window, from, bus::owners(repos))?
+        let reads = window.reads(request, &planned.state, repos.clone());
+        bus::read_lane(lane, window, reads, bus::owners(repos))?
     };
     Ok((planned, batch))
 }
@@ -733,7 +731,7 @@ struct RepositoryPass<'a> {
     repo_budget: u32,
     config: &'a GithubConfig,
     uninstalled_ids: &'a BTreeSet<u64>,
-    mode: ReadMode,
+    events: bus::Run,
 }
 
 impl<'a> RepositoryPass<'a> {
@@ -797,12 +795,12 @@ fn read_repositories<C: GithubApi + ?Sized>(
         } else {
             Vec::new()
         };
-        let selection = match &pass.mode {
-            ReadMode::Events(events) if !pass.uninstalled_ids.contains(&repo.id) => Some((
-                events.select(repo, request, &state.events),
-                events.window.to,
-            )),
-            _ => None,
+        let selection = if pass.uninstalled_ids.contains(&repo.id) {
+            None
+        } else {
+            let selected = pass.events.select(repo, request, &state.events);
+            let end = selected.end;
+            Some((selected, end))
         };
         let result = if let Some(reason) = blocked {
             held_after_limit(hold, repo, kept, reason, None)
@@ -854,10 +852,8 @@ fn read_repositories<C: GithubApi + ?Sized>(
             request.cursors.get(&stream),
             matches!(facts, Facts::Held) || reader.globally_stopped(),
         );
-        if let ReadMode::Events(events) = &mut pass.mode {
-            events.count += event_count;
-            events.rest += u64::from(counts.0.total());
-        }
+        pass.events.count += event_count;
+        pass.events.rest += u64::from(counts.0.total());
         if let Some(checkpoint) = checkpoint {
             state.events.insert(stream.clone(), checkpoint);
         }
@@ -888,11 +884,6 @@ fn read_repositories<C: GithubApi + ?Sized>(
             _ => collected,
         };
         let facts_held = blocked.is_none() && matches!(facts, Facts::Held);
-        if let (ReadMode::Shadow(shadow), Ok(collected)) = (&mut pass.mode, &collected) {
-            if !pass.uninstalled_ids.contains(&repo.id) {
-                shadow.compare(repo, request, hold.exclusion, collected);
-            }
-        }
         state.note_comment_coverage(&stream, comment_mode, collected.as_ref().ok(), out.log);
         log_request_counts(
             out,
@@ -909,14 +900,10 @@ fn read_repositories<C: GithubApi + ?Sized>(
         emit_repository(&stream, collected, facts_held, out)?;
     }
     finish_missing_reads(missing, api, governor, state, facts, out)?;
-    match std::mem::replace(&mut pass.mode, ReadMode::Rest) {
-        ReadMode::Events(events) => eprintln!(
-            "ctx fetch: source github: events={} rest={}",
-            events.count, events.rest
-        ),
-        ReadMode::Shadow(shadow) => shadow.report(),
-        ReadMode::Rest => {}
-    }
+    eprintln!(
+        "ctx fetch: source github: events={} rest={}",
+        pass.events.count, pass.events.rest
+    );
     Ok(first_stopped)
 }
 
@@ -1118,8 +1105,10 @@ fn finish_source_run(
     facts: Facts<'_>,
     state_dir: &std::path::Path,
 ) -> Result<()> {
+    // The state never names a repository the deployment excludes, its event checkpoint included.
     for stream in withheld {
         state.unsettle(stream);
+        state.events.remove(stream);
     }
     if !any_throttled {
         state.retain(streams);

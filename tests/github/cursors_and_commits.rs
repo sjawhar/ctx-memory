@@ -64,6 +64,7 @@ fn a_run_the_budget_stopped_reads_the_follow_up_it_did_not_reach_next_time() -> 
         "private_key": include_str!("../fixtures/jwt-signing-key.pem"),
     })
     .to_string();
+    crate::support::fake_lane::set_for_this_process()?;
     std::env::set_var("CTX_GITHUB_API", api.url(""));
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 
@@ -195,6 +196,7 @@ fn a_review_held_past_the_window_is_read_by_the_next_run_whatever_graphql_says()
         "private_key": include_str!("../fixtures/jwt-signing-key.pem"),
     })
     .to_string();
+    crate::support::fake_lane::set_for_this_process()?;
     std::env::set_var("CTX_GITHUB_API", api.url(""));
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 
@@ -251,66 +253,6 @@ fn activity(newest: &str) -> Value {
         "issues": { "nodes": [{ "updatedAt": newest }] },
         "pullRequests": { "nodes": [{ "updatedAt": newest }] },
     })
-}
-
-/// GitHub ties an `ETag` to the token that read the page, and every fetch mints its own
-/// installation token, so no stored `ETag` ever answered `304` on a later run: hundreds of
-/// conditional requests got no `304`. An unchanged repository must still cost no REST request on
-/// the next run: the GraphQL pre-pass says nothing changed since its cursor. With no condition
-/// sent any more, the test asserts that the second run sends no REST request at all.
-#[test]
-fn an_unchanged_listing_costs_nothing_on_the_next_run_under_its_new_token() -> Result<()> {
-    if !crate::support::test_environment::isolate()? {
-        return Ok(());
-    }
-    let busy = Busy {
-        activity: Some(activity("2026-10-20T00:00:00Z")),
-        ..Busy::default()
-    };
-    let (address, shared) = busy.serve()?;
-
-    let outcome = against(address, || {
-        let state = scratch("unchanged")?;
-        let first = run_fetch(
-            json!({ "installations": [1_000_002] }),
-            state.to_path_buf(),
-            BTreeMap::new(),
-        )?;
-        let cursor = proposed(&first, BUSY_STREAM).context("the first run proposed a cursor")?;
-        let boundary = shared
-            .lock()
-            .map_err(|_| anyhow!("the emulated GitHub was poisoned"))?
-            .requests
-            .len();
-        let second = run_fetch_until(
-            json!({ "installations": [1_000_002] }),
-            state.to_path_buf(),
-            BTreeMap::from([(BUSY_STREAM.to_owned(), cursor)]),
-            "2026-10-27T00:15:00Z",
-        )?;
-        Ok((boundary, second))
-    });
-
-    let (boundary, second) = outcome?;
-    let busy = shared
-        .lock()
-        .map_err(|_| anyhow!("the emulated GitHub was poisoned"))?;
-    assert_eq!(busy.minted, 2, "each run minted its own token");
-    let later: Vec<&String> = busy.requests.iter().skip(boundary).collect();
-    assert!(
-        later.iter().any(|target| target.starts_with("/graphql")),
-        "the second run asked when the repository last changed: {later:?}"
-    );
-    assert!(
-        !later.iter().any(|target| target.starts_with("/repos/")),
-        "the second run paid for listings that had not changed: {later:?}"
-    );
-    assert_eq!(
-        proposed(&second, BUSY_STREAM).as_deref(),
-        Some("2026-10-27T00:15:00Z"),
-        "the unchanged stream's cursor moves to the second run's window end"
-    );
-    Ok(())
 }
 
 /// A linear history `c000001` … of `count` commits, one minute apart from 2026-10-25T08:01,

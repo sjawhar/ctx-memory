@@ -230,6 +230,7 @@ fn fetch(
         ),
     )?;
     command(root, api)
+        .env("CTX_GITHUB_EVENTS_URL", support::fake_lane::url()?)
         .args(["fetch", "--window-end", WINDOW_END])
         .output()
         .context("running ctx fetch")

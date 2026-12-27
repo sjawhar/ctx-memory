@@ -110,6 +110,7 @@ fn readiness_fill(case: Readiness) -> Result<(Fixture, Output, support::fake_htt
             None,
         )
         .env("CTX_GITHUB_API", api.url(""))
+        .env("CTX_GITHUB_EVENTS_URL", support::fake_lane::url()?)
         .env(
             "CTX_CREDENTIAL_GITHUB_APP",
             support::fake_github::FakeGithub::app_credential(),

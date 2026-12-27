@@ -64,6 +64,7 @@ fn mints_read_only_tokens_per_installation() -> Result<()> {
         "private_key": include_str!("../fixtures/jwt-signing-key.pem"),
     })
     .to_string();
+    crate::support::fake_lane::set_for_this_process()?;
     std::env::set_var("CTX_GITHUB_API", api.url(""));
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 
@@ -173,6 +174,7 @@ fn empty_repository_commits_409_is_not_a_stream_error() -> Result<()> {
         "private_key": include_str!("../fixtures/jwt-signing-key.pem"),
     })
     .to_string();
+    crate::support::fake_lane::set_for_this_process()?;
     std::env::set_var("CTX_GITHUB_API", api.url(""));
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 
@@ -248,6 +250,7 @@ fn a_repository_listed_without_an_id_is_not_read_and_a_warning_says_so() -> Resu
         "private_key": include_str!("../fixtures/jwt-signing-key.pem"),
     })
     .to_string();
+    crate::support::fake_lane::set_for_this_process()?;
     std::env::set_var("CTX_GITHUB_API", api.url(""));
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
     let outcome = (|| -> Result<Vec<Message>> {
@@ -325,6 +328,7 @@ fn an_empty_repository_is_a_quiet_stream_whose_cursor_moves() -> Result<()> {
         "private_key": include_str!("../fixtures/jwt-signing-key.pem"),
     })
     .to_string();
+    crate::support::fake_lane::set_for_this_process()?;
     std::env::set_var("CTX_GITHUB_API", api.url(""));
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 
@@ -399,6 +403,7 @@ fn a_rate_limited_listing_holds_its_cursor_instead_of_erroring() -> Result<()> {
         "private_key": include_str!("../fixtures/jwt-signing-key.pem"),
     })
     .to_string();
+    crate::support::fake_lane::set_for_this_process()?;
     std::env::set_var("CTX_GITHUB_API", api.url(""));
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 
@@ -486,6 +491,7 @@ fn a_throttled_repository_listing_skips_one_installation_only() -> Result<()> {
         "private_key": include_str!("../fixtures/jwt-signing-key.pem"),
     })
     .to_string();
+    crate::support::fake_lane::set_for_this_process()?;
     std::env::set_var("CTX_GITHUB_API", api.url(""));
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 
@@ -565,6 +571,7 @@ fn a_plus_in_the_default_branch_reaches_github_percent_encoded() -> Result<()> {
         "private_key": include_str!("../fixtures/jwt-signing-key.pem"),
     })
     .to_string();
+    crate::support::fake_lane::set_for_this_process()?;
     std::env::set_var("CTX_GITHUB_API", api.url(""));
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 

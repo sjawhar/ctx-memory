@@ -8,8 +8,8 @@ const EXCLUDED_ID: u64 = 9_000_000_001;
 const KEPT_ID: u64 = 9_000_000_002;
 
 /// One installation holding two repositories, each with one issue: the one whose id is
-/// `EXCLUDED_ID`, `owner/name` now, and `kept`. The pre-pass knows both as unchanged since long
-/// before the window, so a settled stream of either is asked about and not read through REST.
+/// `EXCLUDED_ID`, `owner/name` now, and `kept`. Each is read through its REST backfill, since
+/// the tests' lane begins after every cursor.
 fn installation(owner: &str, name: &str) -> (FakeGithub, Repo, Repo) {
     let base = api_base();
     let excluded = Repo {
@@ -147,10 +147,9 @@ fn asked_about(fake: &FakeGithub, owner: &str, name: &str) -> bool {
 /// name GitHub gives it after a rename or a transfer to another owner. A first run, with no id
 /// excluded, reads both repositories and settles their streams. The second, with the id excluded,
 /// lists no stream for the repository, asks the GraphQL pre-pass nothing of it, sends no REST
-/// request about it and keeps no settled state for it, though a second installation's refused
-/// listing keeps the run from forgetting the streams it did not plan, so none of its issues
-/// becomes a record. Control: a second run with no id excluded asks the pre-pass about it and
-/// lists its stream.
+/// request about it and keeps no state for it, though a second installation's refused listing
+/// keeps the run from forgetting the streams it did not plan, so none of its issues becomes a
+/// record. Control: a second run with no id excluded reads it and lists its stream.
 #[test]
 fn a_repository_excluded_by_id_is_never_read_under_any_name() -> Result<()> {
     for (owner, name) in [
@@ -194,10 +193,7 @@ fn a_repository_excluded_by_id_is_never_read_under_any_name() -> Result<()> {
             let settled = std::fs::read_to_string(first_request.state_dir.join(STATE_FILE))?;
             let case = format!("{owner}/{name}, excluded {}", !exclude.is_empty());
             if exclude.is_empty() {
-                assert!(
-                    asked_about(&fake, owner, name),
-                    "{case}: the pre-pass is reached"
-                );
+                assert!(read_by_rest, "{case}: the repository is read");
                 assert!(
                     streams.contains(&stream_id(&excluded)),
                     "{case}: {streams:?}"

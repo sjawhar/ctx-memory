@@ -37,7 +37,8 @@ fn seed_watch_merges_items_and_the_next_run_reads_their_facts() -> Result<()> {
 
 #[test]
 fn a_settled_stream_writes_its_watched_requests_under_the_configured_scheme() -> Result<()> {
-    let fake = fake();
+    let fake = public_github(&[&tasks()]);
+    let configured = reading_public(ruled(60), &[&tasks()])?;
     feed(&fake, vec![rest_pull(61)]);
     fake.page(&head_url(&api_base(), &tasks()), page(Vec::new()));
     fake.changed(&tasks(), UPDATED);
@@ -54,13 +55,13 @@ fn a_settled_stream_writes_its_watched_requests_under_the_configured_scheme() ->
         ),
         None,
     );
-    let first = run(&fake, &first_request, &ruled(60))?;
+    let first = run(&fake, &first_request, &configured)?;
     assert!(first.error.is_none(), "{:?}", first.error);
     assert_eq!(watched_numbers(&first_request)?, vec![61]);
     fake.get_log.borrow_mut().clear();
     fake.graphql_log.borrow_mut().clear();
     let next = next_request(&first_request, &first)?;
-    let second = run(&fake, &next, &ruled(60))?;
+    let second = run(&fake, &next, &configured)?;
 
     assert!(second.error.is_none(), "{:?}", second.error);
     assert!(fake
@@ -147,7 +148,8 @@ fn a_record_under_a_configured_scheme_names_its_github_item() -> Result<()> {
 
 #[test]
 fn a_later_watched_request_is_reached_while_earlier_requests_stay_open() -> Result<()> {
-    let fake = fake();
+    let fake = public_github(&[&tasks()]);
+    let configured = reading_public(ruled(2), &[&tasks()])?;
     feed(&fake, Vec::new());
     let first = first_request()?;
     seed_watch(
@@ -178,7 +180,7 @@ fn a_later_watched_request_is_reached_while_earlier_requests_stay_open() -> Resu
     let mut seen = BTreeSet::new();
     let mut request = first.clone();
     for _ in 0..4 {
-        let outcome = run(&fake, &request, &ruled(2))?;
+        let outcome = run(&fake, &request, &configured)?;
         seen.extend(
             labelled(&outcome, "review-request")
                 .into_iter()

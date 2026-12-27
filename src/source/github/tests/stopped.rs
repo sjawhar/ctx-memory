@@ -193,15 +193,13 @@ fn a_stream_a_limited_rate_holds_names_no_excluded_issue() -> Result<()> {
     let held_repo = repo("example-org", "held");
     let held = stream_id(&held_repo);
     for patterned in [false, true] {
-        let fake = FakeGithub {
-            repos: BTreeMap::from([(1, vec![settled_repo.clone(), held_repo.clone()])]),
-            ..FakeGithub::default()
-        };
+        let fake = public_github(&[&settled_repo, &held_repo]);
         for subject in [&settled_repo, &held_repo] {
             quiet(&fake, subject);
             fake.changed(subject, "2026-10-20T00:00:00Z");
         }
-        let mut configured = config(vec![1], 600, 2000);
+        let mut configured =
+            reading_public(config(vec![1], 600, 2000), &[&settled_repo, &held_repo])?;
         configured.person_login = Some("example-person".into());
         let settling = request(
             [&settled_repo, &held_repo]
@@ -522,19 +520,27 @@ fn a_run_that_can_list_no_repository_says_its_streams_are_unlisted() -> Result<(
 /// leaves some of them for a later run stopped short of the window end all the same.
 #[test]
 fn an_unchanged_stream_whose_fact_budget_ran_out_ends_stopped() -> Result<()> {
-    let fake = fake();
+    let fake = public_github(&[&tasks()]);
     feed(&fake, Vec::new());
     fake.page(&head_url(&api_base(), &tasks()), page(Vec::new()));
     fake.changed(&tasks(), UPDATED);
     let first_request = first_request()?;
-    let first = run(&fake, &first_request, &ruled(60))?;
+    let first = run(
+        &fake,
+        &first_request,
+        &reading_public(ruled(60), &[&tasks()])?,
+    )?;
     assert!(!stopped_of(&first, &stream_id(&tasks()))?);
     seed_watch(
         &first_request.state_dir,
         &BTreeMap::from([(stream_id(&tasks()), (1..=12).collect())]),
     )?;
     fake.get_log.borrow_mut().clear();
-    let second = run(&fake, &next_request(&first_request, &first)?, &ruled(1))?;
+    let second = run(
+        &fake,
+        &next_request(&first_request, &first)?,
+        &reading_public(ruled(1), &[&tasks()])?,
+    )?;
 
     assert!(
         !fake
@@ -554,16 +560,24 @@ fn an_unchanged_stream_whose_fact_budget_ran_out_ends_stopped() -> Result<()> {
 /// of its watched items: it ends `stopped`, as the same stream read through REST does.
 #[test]
 fn an_unchanged_stream_while_the_watch_list_is_unreadable_ends_stopped() -> Result<()> {
-    let fake = fake();
+    let fake = public_github(&[&tasks()]);
     feed(&fake, Vec::new());
     fake.page(&head_url(&api_base(), &tasks()), page(Vec::new()));
     fake.changed(&tasks(), UPDATED);
     let first_request = first_request()?;
-    let first = run(&fake, &first_request, &ruled(60))?;
+    let first = run(
+        &fake,
+        &first_request,
+        &reading_public(ruled(60), &[&tasks()])?,
+    )?;
     assert!(!stopped_of(&first, &stream_id(&tasks()))?);
     std::fs::write(first_request.state_dir.join("watch.json"), b"{unreadable")?;
     fake.get_log.borrow_mut().clear();
-    let second = run(&fake, &next_request(&first_request, &first)?, &ruled(60))?;
+    let second = run(
+        &fake,
+        &next_request(&first_request, &first)?,
+        &reading_public(ruled(60), &[&tasks()])?,
+    )?;
 
     assert!(
         !fake
