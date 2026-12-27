@@ -507,8 +507,9 @@ fn a_kept_bot_without_a_person_reason_fails_the_control() -> Result<()> {
 }
 
 /// A rule that read a signed comment as the person's own kept it for nothing that needs them, and
-/// one that dropped a signed comment that names them lost it: the check reports both, with the
-/// signature read by itself and not from the report.
+/// one that dropped a signed comment that names them lost it: the check reports both, whatever
+/// author the report names. Only GitHub's text is signed, so a Slack message with the same last
+/// line is still a person's.
 #[test]
 fn a_signed_comment_is_checked_as_an_agent_s() -> Result<()> {
     let signed = PersonRule {
@@ -545,12 +546,16 @@ fn a_signed_comment_is_checked_as_an_agent_s() -> Result<()> {
             .collect();
         assert_eq!(found, vec![check], "{text:?}");
     }
-    let unsigned = judge(
-        &[comment("Approved.", Reason::Person)],
-        &signed,
-        &Expectations::default(),
+    let slack = row(
+        "slack:C0EXAMPLE01/1792951800.000100",
+        "Ada Lovelace",
+        "Deployed.\n-- an agent",
+        Reason::NotRuled,
     );
-    assert_eq!(unsigned.outcome, Outcome::Passed);
+    for item in [comment("Approved.", Reason::Person), slack] {
+        let report = judge(&[item], &signed, &Expectations::default());
+        assert_eq!(report.outcome, Outcome::Passed, "{report:?}");
+    }
     Ok(())
 }
 

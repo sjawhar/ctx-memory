@@ -268,6 +268,9 @@ fn a_message_that_only_mentions_a_signature_is_a_person_s() -> Result<()> {
         format!("> Approved.\n> {SIGNATURE}\n\nI disagree."),
         format!("> {SIGNATURE}"),
         format!("End each post with {SIGNATURE}"),
+        format!("End each post with this line:\n\n    {SIGNATURE}\n"),
+        format!("End each post with this line:\n\n \t{SIGNATURE}"),
+        format!("End each post with this line:\n```\n{SIGNATURE}\n```"),
         format!("{SIGNATURE}\nI took this over."),
         SIGNATURE.to_uppercase(),
         String::new(),
@@ -300,10 +303,26 @@ fn an_unjudged_github_source_reads_the_one_person_s_signatures() -> Result<()> {
     Ok(())
 }
 
+/// GitHub ends each notification mail with its own footer, so mail is told by its sender alone,
+/// even a mail whose text ends with a signature.
+#[test]
+fn a_signature_signs_no_mail() -> Result<()> {
+    let rule = Eligibility::configured(&tree_config(&format!(
+        "{RULED}agent_signatures = [\"{SIGNATURE}\"]\n\n[[sources]]\nid = \"mail\"\nkind = \"gmail\"\n"
+    ))?)?;
+    let mut mail = from("ada");
+    mail.text = format!("Approved.\n{SIGNATURE}");
+    assert_eq!(
+        rule.verdict(&mail),
+        verdict(true, Reason::NotRuled, AuthorKind::Person)
+    );
+    Ok(())
+}
+
 /// A signature that no trimmed line can equal signs nothing, so the tree is refused.
 #[test]
 fn a_signature_no_line_can_equal_is_refused() -> Result<()> {
-    for bad in ["", "  ", " -- agent", "-- agent ", "a\\nb"] {
+    for bad in ["", "  ", " -- agent", "-- agent ", "a\\nb", "a\\rb"] {
         let config = tree_config(&format!("{RULED}agent_signatures = [\"{bad}\"]\n"))?;
         let error = Eligibility::configured(&config)
             .err()

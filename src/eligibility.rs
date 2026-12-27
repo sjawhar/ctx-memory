@@ -18,7 +18,8 @@
 //! Each verdict also says who wrote the message ([`AuthorKind`]), and readers write it in the
 //! slot before each author (`record::render`). Every Slack, GitHub and Gmail scheme tells its
 //! author one way, whether the rule judges it or not: a Slack message by what Slack says of its
-//! sender, and a GitHub record or GitHub's notification mail by one test of the account.
+//! sender, a GitHub record by its account and by the line that ends its text, and GitHub's
+//! notification mail by its sender's account.
 
 #[cfg(test)]
 mod author_tests;
@@ -156,17 +157,17 @@ impl PersonRule {
     ///
     /// # Errors
     ///
-    /// Returns an error when the person or an agent pattern is empty, or when no line of a text
-    /// can be one of the signatures: it is empty, starts or ends with white space, or holds a
-    /// line break.
+    /// Returns an error when the person or an agent pattern is empty, or when a signature is not
+    /// a line a text can end with: it is empty, starts or ends with white space, or holds a line
+    /// break or another control character.
     pub fn people(&self) -> Result<People> {
         let mut people = People::new(&self.person_login, &self.agent_logins)?;
         for signature in &self.agent_signatures {
-            if last_line(signature) != Some(signature) {
+            if last_line(signature) != Some(signature) || signature.contains(char::is_control) {
                 bail!(
                     concat!(
-                        "an agent_signatures entry must be one line with no white space at ",
-                        "either end: {:?}"
+                        "an agent_signatures entry must be one line with no control character ",
+                        "and no white space at either end: {:?}"
                     ),
                     signature
                 );
@@ -770,12 +771,13 @@ fn text_kind(account: AuthorKind, signatures: &[String], text: &str) -> AuthorKi
     }
 }
 
-/// The last line of `text` that is not blank, without the white space at its ends.
+/// The last line of `text` that is not blank, without the white space at its ends, and none when
+/// Markdown shows that line as code, after a tab or four spaces: it is an example of a line.
 fn last_line(text: &str) -> Option<&str> {
-    text.lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
+    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
+    let unspaced = line.trim_start_matches(' ');
+    let code = line.len() - unspaced.len() >= 4 || unspaced.starts_with('\t');
+    (!code).then(|| line.trim())
 }
 
 /// Slackbot's user id: Slack's own messages, a reminder among them, name it with no `bot_id`.

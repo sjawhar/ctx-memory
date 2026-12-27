@@ -202,8 +202,8 @@ fn is_kept(row: &Row) -> bool {
 
 /// Who wrote `row`, judged apart from the report's own answer: for GitHub's notification mail
 /// the account its `X-GitHub-Sender` names, since its author is the mail's `From`; for any other
-/// row the record's author, the account kind it carries and the line that ends its text, whatever
-/// its label says.
+/// row the record's author and the account kind it carries, whatever its label says, and for a
+/// GitHub row also the line that ends its text, since no other source's text is signed.
 fn author_kind(row: &Row, people: &People) -> AuthorKind {
     if row.notification_mail {
         let sender = super::header(&row.record.raw, "X-GitHub-Sender").map(str::trim);
@@ -214,7 +214,11 @@ fn author_kind(row: &Row, people: &People) -> AuthorKind {
         row.record.author.as_deref(),
         accounts.author_type.or(accounts.actor_type).as_deref(),
     );
-    super::text_kind(account, &people.rule.agent_signatures, &row.record.text)
+    if github_row(row) {
+        super::text_kind(account, &people.rule.agent_signatures, &row.record.text)
+    } else {
+        account
+    }
 }
 
 /// Whether `row` was written by a bot or an agent.
