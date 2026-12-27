@@ -161,13 +161,29 @@ fn the_fingerprint_is_fixed_and_follows_every_setting() -> Result<()> {
     let other_agents = of(&RULED.replace("[\"*-agent\"]", "[\"*-bot\"]"))?;
     let more_agents = of(&RULED.replace("[\"*-agent\"]", "[\"*-agent\", \"*-bot\"]"))?;
     let with_mail = of(RULED_WITH_MAIL)?;
+    let signed = |lines: &str| of(&format!("{RULED}agent_signatures = {lines}\n"));
+    let signature = signed("[\"*-bot\"]")?;
+    let other_signature = signed("[\"-- an agent\"]")?;
 
+    assert_eq!(
+        signed("[]")?,
+        ruled,
+        "no signature is the rule without the setting"
+    );
     assert_eq!(
         ruled, 0xa11c_6508_fc20_6876,
         "the fingerprint of RULED, which no build may change"
     );
     assert_eq!(of(GITHUB_ONLY)?, 0, "the rule that keeps everything");
-    let all = [ruled, other_person, other_agents, more_agents, with_mail];
+    let all = [
+        ruled,
+        other_person,
+        other_agents,
+        more_agents,
+        with_mail,
+        signature,
+        other_signature,
+    ];
     let distinct = all.iter().collect::<std::collections::BTreeSet<_>>();
     assert_eq!(distinct.len(), all.len(), "{all:x?}");
     Ok(())

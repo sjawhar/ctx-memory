@@ -711,6 +711,7 @@ pub(super) fn config(installations: Vec<u64>, budget: u32, floor: u32) -> Github
         exclude_repository_ids: Vec::new(),
         person_login: None,
         agent_logins: Vec::new(),
+        agent_signatures: Vec::new(),
         facts_query_budget: 60,
         public_repositories: Vec::new(),
         repository_comment_reads: Vec::new(),
