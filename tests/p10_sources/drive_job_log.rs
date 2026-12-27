@@ -8,8 +8,9 @@ use std::process::Command;
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
+use crate::drive::{about, refusal, text_of};
 use crate::fixtures::{remove_scratch, scratch};
-use crate::support::fake_google::{FakeGoogle, Route};
+use crate::support::fake_google::{FakeGoogle, McpReply, McpRoute};
 use crate::support::windows::published_manifest;
 
 /// The window every fetch here reads up to.
@@ -51,16 +52,16 @@ impl Fetched {
 }
 
 /// Runs a text-mode `ctx fetch` of one Drive source, `meet = false` and `settings`, against
-/// `routes`, for the window that ends at [`WINDOW_END`], with `arguments` after `fetch` and
-/// `environment` set.
+/// `routes` of Google's Drive MCP server, for the window that ends at [`WINDOW_END`], with
+/// `arguments` after `fetch` and `environment` set.
 fn fetch(
     label: &str,
-    routes: Vec<Route>,
+    routes: Vec<McpRoute>,
     settings: &str,
     arguments: &[&str],
     environment: &[(&str, &str)],
 ) -> Result<Fetched> {
-    let server = FakeGoogle::start_answering(routes)?;
+    let server = FakeGoogle::start_mcp(routes)?;
     let root = scratch(label)?;
     let fetched = fetch_under(&root, &server, settings, arguments, environment);
     remove_scratch(&root)?;
@@ -121,37 +122,26 @@ fn fetch_under(
     })
 }
 
-/// A Drive error reply as Google writes it, with its reason beside the message.
-fn drive_error(status: u16, reason: &str, message: &str) -> String {
-    json!({"error": {
-        "code": status,
-        "errors": [{"domain": "global", "reason": reason, "message": message}],
-        "message": message
-    }})
-    .to_string()
-}
-
-/// A file of `mime` modified at `modified`, as a Drive listing names it.
-fn file(id: &str, name: &str, mime: &str, modified: &str) -> Value {
-    json!({"id": id, "name": name, "mimeType": mime, "modifiedTime": modified})
+/// A file of `mime` modified at `modified`, as `search_files` names it.
+fn file(id: &str, title: &str, mime: &str, modified: &str) -> Value {
+    json!({"id": id, "title": title, "mimeType": mime, "modifiedTime": modified})
 }
 
 const DOCUMENT: &str = "application/vnd.google-apps.document";
 
-/// The routes of a first fetch whose listing names `files`, each export in `exports` answered
-/// with its status and body, any other export with a short text.
-fn first_fetch(files: &[Value], exports: Vec<Route>) -> Vec<Route> {
-    let mut routes = vec![(
-        "/drive/v3/changes/startPageToken",
-        200,
-        json!({"startPageToken": "token-1"}).to_string(),
-    )];
-    routes.extend(exports);
-    routes.push(("/export", 200, json!("Notes of the meeting.").to_string()));
-    routes.push((
-        "/drive/v3/files?",
-        200,
-        json!({ "files": files }).to_string(),
+/// The routes of a first fetch whose listing names `files`, each read in `reads` answered as it
+/// says, any other read with a short text.
+fn first_fetch(files: &[Value], reads: Vec<McpRoute>) -> Vec<McpRoute> {
+    let mut routes = reads;
+    routes.push(McpRoute::new(
+        "drive",
+        "read_file_content",
+        McpReply::Structured(json!({"fileContent": "Notes of the meeting."})),
+    ));
+    routes.push(McpRoute::new(
+        "drive",
+        "search_files",
+        McpReply::Structured(json!({ "files": files })),
     ));
     routes
 }
@@ -159,7 +149,7 @@ fn first_fetch(files: &[Value], exports: Vec<Route>) -> Vec<Route> {
 /// The files of [`a_drive_files_warnings_leave_the_window_with_the_file`], with their pointers
 /// and titles: a kept document, and four files whose ids start `1Falcon`, each of which raises a
 /// warning of its own, and the routes of a first fetch of them.
-fn falcon_files() -> ([(&'static str, &'static str); 4], Vec<Route>) {
+fn falcon_files() -> ([(&'static str, &'static str); 4], Vec<McpRoute>) {
     let excluded = [
         ("drive:1FalconRefusedExample0000000", "Falcon roadmap"),
         (
@@ -197,37 +187,35 @@ fn falcon_files() -> ([(&'static str, &'static str); 4], Vec<Route>) {
             "2099-01-01T00:00:00Z",
         ),
     ];
-    let refusal = drive_error(
-        403,
-        "cannotExportFile",
-        "This file cannot be exported by the user.",
-    );
-    let exports = vec![
-        (
-            "/drive/v3/files/1FalconRefusedExample0000000/export",
-            403,
-            refusal,
+    let reads = vec![
+        about(
+            "read_file_content",
+            "1FalconRefusedExample0000000",
+            refusal(
+                403,
+                "PERMISSION_DENIED",
+                Some("cannotExportFile"),
+                "This file cannot be exported by the user.",
+            ),
         ),
-        (
-            "/drive/v3/files/1FalconNotesExample000000000/export",
-            200,
-            json!("The notes of the meeting run on. ".repeat(20)).to_string(),
+        text_of(
+            "1FalconNotesExample000000000",
+            &"The notes of the meeting run on. ".repeat(20),
         ),
-        (
-            "/drive/v3/files/1QuarterlyPlanExample0000000/export",
-            200,
-            json!("The plan is to ship in March. ".repeat(20)).to_string(),
+        text_of(
+            "1QuarterlyPlanExample0000000",
+            &"The plan is to ship in March. ".repeat(20),
         ),
     ];
-    (excluded, first_fetch(&files, exports))
+    (excluded, first_fetch(&files, reads))
 }
 
-/// Each warning a Drive record can raise names its file by pointer and title: an export Drive
-/// refuses, a file that is not a Google document, an export longer than `max_export_bytes`, and
-/// a date later than any clock. Files the deployment excludes by pointer pattern are dropped
-/// from the window, and so are those warnings: neither the window's manifest nor the fetch's
-/// standard output names such a file, and the job log names each, with its warning whole.
-/// Control: with no pattern, each warning is in the window, naming its file.
+/// Each warning a Drive record can raise names its file by pointer and title: a read Drive
+/// refuses, a file that is neither a Google document, a PDF nor text, a text longer than
+/// `max_export_bytes`, and a date later than any clock. Files the deployment excludes by pointer
+/// pattern are dropped from the window, and so are those warnings: neither the window's manifest
+/// nor the fetch's standard output names such a file, and the job log names each, with its
+/// warning whole. Control: with no pattern, each warning is in the window, naming its file.
 #[test]
 fn a_drive_files_warnings_leave_the_window_with_the_file() -> Result<()> {
     for patterned in [false, true] {
@@ -286,12 +274,12 @@ fn a_drive_files_warnings_leave_the_window_with_the_file() -> Result<()> {
 }
 
 /// What Google answers about a file is Google's words, which can name anything, a key the
-/// deployment excludes among them: the export refusal's message never reaches the window's
+/// deployment excludes among them: the read refusal's message never reaches the window's
 /// manifest or the fetch's standard output, and the job log carries it. Control: with the key
-/// not excluded, the window keeps the warning that the file could not be exported.
+/// not excluded, the window keeps the warning that the file could not be read.
 #[test]
 fn googles_answer_about_a_file_reaches_the_job_log_and_not_the_window() -> Result<()> {
-    let refusal = "Export of SYNTH-12 planning notes is restricted.";
+    let answer = "Export of SYNTH-12 planning notes is restricted.";
     for excluded in [false, true] {
         let routes = first_fetch(
             &[file(
@@ -300,10 +288,10 @@ fn googles_answer_about_a_file_reaches_the_job_log_and_not_the_window() -> Resul
                 DOCUMENT,
                 "2026-10-25T17:00:00Z",
             )],
-            vec![(
-                "/drive/v3/files/1QuarterlyPlanExample0000000/export",
-                403,
-                drive_error(403, "cannotExportFile", refusal),
+            vec![about(
+                "read_file_content",
+                "1QuarterlyPlanExample0000000",
+                refusal(403, "PERMISSION_DENIED", Some("cannotExportFile"), answer),
             )],
         );
         let (arguments, environment): (&[&str], &[(&str, &str)]) = if excluded {
@@ -327,7 +315,7 @@ fn googles_answer_about_a_file_reaches_the_job_log_and_not_the_window() -> Resul
                 fetched.manifest
             );
             assert!(
-                fetched.stderr.lines().any(|line| line.contains(refusal)
+                fetched.stderr.lines().any(|line| line.contains(answer)
                     && line.contains("drive:1QuarterlyPlanExample0000000")),
                 "{}",
                 fetched.stderr
@@ -335,9 +323,8 @@ fn googles_answer_about_a_file_reaches_the_job_log_and_not_the_window() -> Resul
         }
         let warnings = fetched.warnings()?;
         assert!(
-            warnings.iter().any(|warning| warning.contains(
-                "drive:1QuarterlyPlanExample0000000 Quarterly plan could not be exported"
-            )),
+            warnings.iter().any(|warning| warning
+                .contains("drive:1QuarterlyPlanExample0000000 Quarterly plan could not be read")),
             "excluded {excluded}: {warnings:?}"
         );
     }
@@ -345,10 +332,10 @@ fn googles_answer_about_a_file_reaches_the_job_log_and_not_the_window() -> Resul
 }
 
 /// A built-in source's error carries the words of the code that raised it, which can name the
-/// item it was reading: a Drive export refused for the caller, not the file, ends the stream
-/// with an error that names the file. For a file the deployment excludes by pointer pattern,
-/// neither the window's manifest nor the fetch's standard output names it, and the job log
-/// does. Control: the manifest still says the stream failed.
+/// item it was reading: a Drive read refused for the caller, a token without Drive's scope, not
+/// the file, ends the stream with an error that names the file. For a file the deployment
+/// excludes by pointer pattern, neither the window's manifest nor the fetch's standard output
+/// names it, and the job log does. Control: the manifest still says the stream failed.
 #[test]
 fn a_built_in_sources_error_reaches_the_job_log_and_not_the_window() -> Result<()> {
     let routes = first_fetch(
@@ -358,10 +345,15 @@ fn a_built_in_sources_error_reaches_the_job_log_and_not_the_window() -> Result<(
             DOCUMENT,
             "2026-10-25T17:00:00Z",
         )],
-        vec![(
-            "/drive/v3/files/1FalconRefusedExample0000000/export",
-            403,
-            drive_error(403, "dailyLimitExceeded", "Daily Limit Exceeded"),
+        vec![about(
+            "read_file_content",
+            "1FalconRefusedExample0000000",
+            refusal(
+                403,
+                "PERMISSION_DENIED",
+                Some("ACCESS_TOKEN_SCOPE_INSUFFICIENT"),
+                "Request had insufficient authentication scopes.",
+            ),
         )],
     );
     let fetched = fetch(

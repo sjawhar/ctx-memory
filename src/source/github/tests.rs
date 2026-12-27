@@ -2,6 +2,7 @@
 
 mod backoff;
 mod bus;
+mod clickhouse;
 mod collect;
 mod cursor_state;
 mod excluded;

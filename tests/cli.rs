@@ -524,6 +524,100 @@ fn cursors_are_printed_without_control_characters() -> Result<()> {
     Ok(())
 }
 
+/// `ctx status --date` adds up the Google MCP counts of the data directory and the state base for
+/// that Pacific date: each credential with the sources that used it, each product's requests and
+/// the daily limit Google answered, as text and with `--json` as data. A date with none says so,
+/// and a date not written `YYYY-MM-DD` is refused.
+#[test]
+fn status_prints_the_google_mcp_counts_of_a_pacific_date() -> Result<()> {
+    let tree = fixture_tree()?;
+    std::fs::write(tree.join("ctx.toml"), "version = 1\nid = \"status-test\"\n")?;
+    let data = tree.join("data");
+    let state = tree.join("state");
+    std::fs::create_dir_all(state.join("status-test"))?;
+    std::fs::create_dir(&data)?;
+    std::fs::write(
+        data.join("google-mcp-usage.json"),
+        serde_json::json!({
+            "2026-12-21": {"0123456789ab": {"sources": ["gmail-work"],
+                "products": {"gmail": {"requests": 990}}}},
+            "2026-12-22": {"0123456789ab": {"sources": ["calendar", "gmail-work"], "products": {
+                "calendar": {"requests": 3},
+                "gmail": {"requests": 1000, "daily_limit": "Queries per day exhausted."}
+            }}}
+        })
+        .to_string(),
+    )?;
+    std::fs::write(
+        state.join("status-test/google-mcp-usage.json"),
+        serde_json::json!({"2026-12-22": {"0123456789ab": {"sources": ["gmail-work"],
+            "products": {"gmail": {"requests": 1}}}}})
+        .to_string(),
+    )?;
+    let status = |arguments: &[&str]| {
+        let tree = tree.to_str().context("test tree path is not valid UTF-8")?;
+        binary()
+            .args(["--memory", tree])
+            .args(arguments)
+            .env("CTX_DATA_DIR", &data)
+            .env("CTX_STATE_DIR", &state)
+            .env_remove("CTX_SERVER")
+            .output()
+            .context("running ctx status")
+    };
+    let outputs = [
+        status(&["status", "--date", "2026-12-22"]),
+        status(&["--json", "status", "--date", "2026-12-22"]),
+        status(&["status", "--date", "2026-12-20"]),
+        status(&["status", "--date", "22/12/2026"]),
+    ];
+    remove_scratch(&tree)?;
+    let [text, json, none, refused] = outputs;
+    let (text, json, none, refused) = (text?, json?, none?, refused?);
+
+    let stdout =
+        |output: &std::process::Output| String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(
+        text.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert_eq!(
+        stdout(&text),
+        "Google MCP requests on 2026-12-22 (Pacific):\n\
+         credential 0123456789ab: calendar, gmail-work\n  \
+         calendar 3 requests\n  \
+         gmail 1001 requests; daily limit reached: Queries per day exhausted.\n"
+    );
+    let json: Value = serde_json::from_slice(&json.stdout)?;
+    assert_eq!(json.get("command"), Some(&Value::from("status")));
+    assert_eq!(
+        json.get("data"),
+        Some(
+            &serde_json::json!({"date": "2026-12-22", "credentials": {"0123456789ab": {
+                "sources": ["calendar", "gmail-work"],
+                "products": {
+                    "calendar": {"requests": 3},
+                    "gmail": {"requests": 1001, "daily_limit": "Queries per day exhausted."}
+                }
+            }}})
+        )
+    );
+    assert_eq!(none.status.code(), Some(0));
+    assert_eq!(
+        stdout(&none),
+        "No Google MCP requests are counted for 2026-12-20 (Pacific).\n"
+    );
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("a date is written YYYY-MM-DD"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    Ok(())
+}
+
 /// Runs `ctx` on a tree, whatever its exit code, with no server configured.
 fn ctx_output(tree: &Path, arguments: &[&str]) -> Result<std::process::Output> {
     let tree = tree.to_str().context("test tree path is not valid UTF-8")?;

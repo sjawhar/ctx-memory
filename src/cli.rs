@@ -7,11 +7,11 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Context as _, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
-use crate::api::github;
+use crate::api::{github, google};
 use crate::context::Context;
 use crate::context_source::Scope;
 use crate::cursor::{self, AdvanceOutcome, Cursors};
@@ -292,6 +292,14 @@ pub enum Command {
     /// Print the protocol version this ctx speaks to a server and, when a server is configured,
     /// the one that server speaks (0 for a server older than the version header).
     Protocol,
+    /// Print the Google MCP requests each credential made on a Pacific date, the sources that
+    /// made them, and any daily limit Google answered, from the usage files of the data
+    /// directory and the state base.
+    Status {
+        /// The Pacific date (`America/Los_Angeles`); today's when omitted.
+        #[arg(long, value_name = "YYYY-MM-DD", value_parser = parse_date)]
+        date: Option<NaiveDate>,
+    },
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
@@ -669,6 +677,7 @@ impl Command {
             Self::Serve(_) => "serve".to_owned(),
             Self::Settle(_) => "settle".to_owned(),
             Self::Protocol => "protocol".to_owned(),
+            Self::Status { .. } => "status".to_owned(),
             Self::External(arguments) => arguments
                 .first()
                 .and_then(|argument| argument.to_str())
@@ -775,6 +784,8 @@ impl Command {
             | Self::Source { .. }
             | Self::Cursor { .. }
             | Self::State { .. }
+            // The usage files it reads are this machine's data directory and state base.
+            | Self::Status { .. }
             | Self::Slack { .. }
             // `lease run` takes a lease and runs a program on this machine.
             | Self::Lease { .. }
@@ -1306,6 +1317,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         Command::State {
             command: StateCommand::Path,
         } => run_state_path(run),
+        Command::Status { date } => run_status(run, *date),
         Command::Record {
             command: RecordCommand::Show { path },
         } => run_record_show(run, path),
@@ -2149,6 +2161,23 @@ fn run_state_path(run: &mut Run<'_, '_>) -> Result<Outcome> {
         writeln!(out, "{}", payload.data_dir)
     })?;
     Ok(Outcome::Pass)
+}
+
+/// `ctx status`: the Google MCP requests of the Pacific date `date`, today's when it is `None`,
+/// as the usage files of the data directory and the state base count them.
+fn run_status(run: &mut Run<'_, '_>, date: Option<NaiveDate>) -> Result<Outcome> {
+    let date = date.unwrap_or_else(|| google::pacific_date(Utc::now()));
+    let data_dir = run.context.data()?.root().to_path_buf();
+    let state_dir = run.context.state()?.root().to_path_buf();
+    let status = google::usage::status(&[&data_dir, &state_dir], date)?;
+    run.emit("status", &status, google::usage::print)?;
+    Ok(Outcome::Pass)
+}
+
+/// `--date`: a date written `YYYY-MM-DD`.
+fn parse_date(value: &str) -> std::result::Result<NaiveDate, String> {
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|error| format!("a date is written YYYY-MM-DD: {error}"))
 }
 
 fn parse_window_end(value: &str) -> std::result::Result<DateTime<Utc>, String> {

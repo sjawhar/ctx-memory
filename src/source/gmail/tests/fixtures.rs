@@ -1,109 +1,184 @@
 //! Fixtures the Gmail source's unit tests share.
 
 pub(super) use std::cell::RefCell;
-pub(super) use std::collections::{BTreeMap, BTreeSet};
+pub(super) use std::collections::BTreeMap;
 
 pub(super) use anyhow::bail;
-pub(super) use chrono::{DateTime, Duration, Utc};
+pub(super) use chrono::{DateTime, Utc};
 pub(super) use serde_json::json;
 
 pub(super) use super::super::super::content_net::ContentNet;
 pub(super) use super::super::super::{
     FetchRequest, ResolveRequest, StreamStatus, PROTOCOL_VERSION,
 };
-pub(super) use super::super::fetch::{
-    excluded_labels, fetch_messages, Excluded, GmailApi, History, HistoryEntry, Reach, Withheld,
-    MAX_HISTORY_MESSAGES,
-};
+pub(super) use super::super::fetch::{time_terms, Format, GmailApi, McpGmailApi, Withheld};
 pub(super) use super::super::lists::ExcludedLists;
 pub(super) use super::super::render::required_string;
 pub(super) use super::super::*;
 
+/// The thread the fixture messages belong to.
+pub(super) const THREAD: &str = "cccccccccccccccc";
+
+/// A fake Gmail MCP server: its search, its messages and its threads, and every call the source
+/// made of it, as `search <query>`, `thread ids <id>`, `message <id> <format>` and `thread <id>`.
 #[derive(Default)]
 pub(super) struct FakeGmailApi {
     pub(super) calls: RefCell<Vec<String>>,
-    pub(super) candidates: Vec<Value>,
+    /// The threads the search finds, unless it searches for the excluded lists' mail.
+    pub(super) found: Vec<Value>,
+    /// The threads a search for the excluded lists' mail finds: one whose query starts with a
+    /// `list:` term, or with the `{` that joins several.
+    pub(super) list_found: Vec<Value>,
+    /// Each message as `get_message` gives it in either format, unless `full` names it.
     pub(super) messages: BTreeMap<String, Value>,
+    /// The messages `get_message` gives otherwise with `FULL_CONTENT`.
+    pub(super) full: BTreeMap<String, Value>,
+    /// Each thread's messages, as `get_thread` gives them.
     pub(super) threads: BTreeMap<String, Vec<Value>>,
-    pub(super) history: Option<History>,
-    /// The history each start ID opens, where a test names one; any other ID opens
-    /// `history`.
-    pub(super) histories: BTreeMap<String, History>,
-    /// History IDs Gmail no longer holds.
-    pub(super) expired: BTreeSet<String>,
-    pub(super) latest_history_id: String,
-    /// The body of each part Gmail keeps apart, base64url, by message and attachment id.
-    pub(super) attachments: BTreeMap<(String, String), String>,
+}
+
+impl FakeGmailApi {
+    /// A mailbox whose search lists each of `messages` as a thread of its own, and whose one
+    /// thread, [`THREAD`], a resolve reads, holds them all.
+    pub(super) fn listing(messages: &[Value]) -> Result<Self> {
+        let threads = messages
+            .iter()
+            .map(|message| {
+                let id = required_string(message, "id", "test message")?;
+                Ok(thread(&format!("thread-{id}"), 1, &[message]))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            found: threads,
+            messages: by_id(messages)?,
+            threads: BTreeMap::from([(THREAD.to_owned(), messages.to_vec())]),
+            ..Self::default()
+        })
+    }
+
+    /// The calls the source made, oldest first.
+    pub(super) fn calls(&self) -> Vec<String> {
+        self.calls.borrow().clone()
+    }
 }
 
 impl GmailApi for FakeGmailApi {
-    fn list_messages(&self, query: &str) -> Result<Vec<Value>> {
-        self.calls.borrow_mut().push(format!("list {query}"));
-        Ok(self.candidates.clone())
+    fn search(&self, query: &str) -> Result<Vec<Value>> {
+        self.calls.borrow_mut().push(format!("search {query}"));
+        let lists = query.starts_with("list:") || query.starts_with("{list:");
+        Ok(if lists { &self.list_found } else { &self.found }.clone())
     }
 
-    fn message(&self, id: &str) -> Result<Option<Value>> {
-        self.calls.borrow_mut().push(format!("messages get {id}"));
-        // A message the mailbox no longer holds is what Gmail answers 404 for.
-        Ok(self.messages.get(id).cloned())
+    fn thread_ids(&self, id: &str) -> Result<Vec<Value>> {
+        self.calls.borrow_mut().push(format!("thread ids {id}"));
+        Ok(self
+            .threads
+            .get(id)
+            .map(|messages| messages.iter().map(stub).collect())
+            .unwrap_or_default())
+    }
+
+    fn message(&self, id: &str, format: Format) -> Result<Option<Value>> {
+        self.calls
+            .borrow_mut()
+            .push(format!("message {id} {}", format.name()));
+        let full = match format {
+            Format::FullContent => self.full.get(id),
+            Format::PlainText | Format::MetadataOnly => None,
+        };
+        // A message the mailbox does not hold is what Google answers `NOT_FOUND` for.
+        Ok(full.or_else(|| self.messages.get(id)).cloned())
     }
 
     fn thread(&self, id: &str) -> Result<Vec<Value>> {
-        self.calls.borrow_mut().push(format!("threads get {id}"));
+        self.calls.borrow_mut().push(format!("thread {id}"));
         Ok(self.threads.get(id).cloned().unwrap_or_default())
     }
-
-    fn history(&self, start: &str) -> Result<Option<History>> {
-        self.calls.borrow_mut().push(format!("history {start}"));
-        Ok(self
-            .histories
-            .get(start)
-            .cloned()
-            .or_else(|| self.history.clone()))
-    }
-
-    fn holds_history(&self, start: &str) -> Result<bool> {
-        self.calls.borrow_mut().push(format!("holds {start}"));
-        Ok(!self.expired.contains(start))
-    }
-
-    fn latest_history_id(&self) -> Result<String> {
-        self.calls.borrow_mut().push("profile".to_owned());
-        Ok(self.latest_history_id.clone())
-    }
-
-    fn attachment(&self, message: &str, attachment: &str) -> Result<String> {
-        self.calls
-            .borrow_mut()
-            .push(format!("attachments get {message} {attachment}"));
-        self.attachments
-            .get(&(message.to_owned(), attachment.to_owned()))
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing fake attachment {attachment} of {message}"))
-    }
 }
 
-pub(super) fn message(id: &str, internal_date: &str, body: &str) -> Value {
-    labelled_message(id, internal_date, body, &[])
+/// `time`, RFC 3339, as a time.
+pub(super) fn time(time: &str) -> Result<DateTime<Utc>> {
+    Ok(DateTime::parse_from_rfc3339(time)?.with_timezone(&Utc))
 }
 
-pub(super) fn labelled_message(
-    id: &str,
-    internal_date: &str,
-    body: &str,
-    labels: &[&str],
-) -> Value {
-    json!({
-        "labelIds": labels,
+/// `time`, RFC 3339, in seconds since the epoch, as a search term names it.
+pub(super) fn seconds(time: &str) -> Result<i64> {
+    Ok(self::time(time)?.timestamp())
+}
+
+/// A message as Gmail's MCP tools give it with `PLAIN_TEXT`: received at `time`, from
+/// `ada@example.org`, its subject its id and its text `body`.
+pub(super) fn message(id: &str, time: &str, body: &str) -> Result<Value> {
+    Ok(json!({
         "id": id,
-        "threadId": "cccccccccccccccc",
-        "internalDate": internal_date,
-        "payload": {
-            "headers": [{"name": "Subject", "value": id}],
-            "mimeType": "text/plain",
-            "body": {"data": body}
+        "threadId": THREAD,
+        "internalDate": self::time(time)?.timestamp_millis().to_string(),
+        "date": time,
+        "subject": id,
+        "sender": "ada@example.org",
+        "toRecipients": ["grace@example.org"],
+        "labelIds": ["INBOX"],
+        "plaintextBody": body
+    }))
+}
+
+/// `message` with `field` set to `value`.
+pub(super) fn with(mut message: Value, field: &str, value: Value) -> Value {
+    if let Some(fields) = message.as_object_mut() {
+        fields.insert(field.to_owned(), value);
+    }
+    message
+}
+
+/// `message` without `field`.
+pub(super) fn without(mut message: Value, field: &str) -> Value {
+    if let Some(fields) = message.as_object_mut() {
+        fields.remove(field);
+    }
+    message
+}
+
+/// What the search and `get_thread`'s `METADATA_ONLY` list of `message`: its id, date, labels
+/// and addresses.
+pub(super) fn stub(message: &Value) -> Value {
+    let mut stub = json!({});
+    for field in [
+        "id",
+        "date",
+        "labelIds",
+        "sender",
+        "toRecipients",
+        "ccRecipients",
+        "bccRecipients",
+        "addressDisplayNames",
+    ] {
+        if let (Some(value), Some(fields)) = (message.get(field), stub.as_object_mut()) {
+            fields.insert(field.to_owned(), value.clone());
         }
+    }
+    stub
+}
+
+/// A thread the search lists: `id`, holding `count` messages, of which it lists `messages`.
+pub(super) fn thread(id: &str, count: usize, messages: &[&Value]) -> Value {
+    json!({
+        "id": id,
+        "messageCount": count,
+        "messages": messages.iter().map(|message| stub(message)).collect::<Vec<_>>()
     })
+}
+
+/// `messages` by their ids.
+pub(super) fn by_id(messages: &[Value]) -> Result<BTreeMap<String, Value>> {
+    messages
+        .iter()
+        .map(|message| {
+            Ok((
+                required_string(message, "id", "test message")?.to_owned(),
+                message.clone(),
+            ))
+        })
+        .collect()
 }
 
 pub(super) fn fetch_request(cursor: Option<&str>) -> Result<FetchRequest> {
@@ -119,13 +194,30 @@ pub(super) fn fetch_request(cursor: Option<&str>) -> Result<FetchRequest> {
             scheme: "gmail".to_owned(),
         },
         config: json!({}),
-        window_end: DateTime::parse_from_rfc3339("2026-10-25T18:00:00Z")?.with_timezone(&Utc),
+        window_end: time("2026-10-25T18:00:00Z")?,
         backfill_hours: 24,
         cursors,
         discovered: Vec::new(),
         state_dir: std::env::temp_dir(),
         exclude: Vec::new(),
     })
+}
+
+pub(super) fn resolve_request(config: &Value, pointers: &[&str]) -> ResolveRequest {
+    ResolveRequest {
+        protocol: PROTOCOL_VERSION,
+        source: crate::source::SourceRef {
+            id: "gmail".to_owned(),
+            kind: "gmail".to_owned(),
+            scheme: "gmail".to_owned(),
+        },
+        config: config.clone(),
+        pointers: pointers
+            .iter()
+            .map(|pointer| (*pointer).to_owned())
+            .collect(),
+        state_dir: std::env::temp_dir(),
+    }
 }
 
 /// The mail the source withholds under `config`, read with no environment.
@@ -139,7 +231,7 @@ pub(super) fn withheld_by(config: &Value) -> Result<Withheld> {
 
 /// Runs a fetch with the request's configuration, `exclude_list_ids` and `exclude_keys` among
 /// it, and no environment.
-pub(super) fn run_fetch(api: &FakeGmailApi, request: &FetchRequest) -> Result<Vec<Message>> {
+pub(super) fn run_fetch(api: &dyn GmailApi, request: &FetchRequest) -> Result<Vec<Message>> {
     let config = parse_config(&request.config)?;
     let withheld = withheld_by(&request.config)?;
     let mut messages = Vec::new();
@@ -148,6 +240,25 @@ pub(super) fn run_fetch(api: &FakeGmailApi, request: &FetchRequest) -> Result<Ve
         Ok(())
     })?;
     Ok(messages)
+}
+
+/// Runs a resolve of `pointers` under `config`, with no environment.
+pub(super) fn run_resolve(
+    api: &dyn GmailApi,
+    config: &Value,
+    pointers: &[&str],
+) -> Result<Vec<Message>> {
+    let mut output = Vec::new();
+    resolve_with_api(
+        &resolve_request(config, pointers),
+        &withheld_by(config)?,
+        api,
+        &mut |message| {
+            output.push(message);
+            Ok(())
+        },
+    )?;
+    Ok(output)
 }
 
 pub(super) fn pointers(messages: &[Message]) -> Vec<String> {
@@ -177,6 +288,14 @@ pub(super) fn stream_end(messages: &[Message]) -> Option<(StreamStatus, Option<S
     })
 }
 
+/// The error the stream ended with, if it ended with one.
+pub(super) fn stream_error(messages: &[Message]) -> Option<String> {
+    messages.iter().find_map(|message| match message {
+        Message::StreamEnd { error, .. } => error.clone(),
+        _ => None,
+    })
+}
+
 /// Whether the stream's end says it stopped before it read to the window end.
 pub(super) fn stopped(messages: &[Message]) -> Option<bool> {
     messages.iter().find_map(|message| match message {
@@ -195,94 +314,37 @@ pub(super) fn warnings(messages: &[Message]) -> Vec<String> {
         .collect()
 }
 
-/// A message that carries `header` (its name and value) beside its subject.
-pub(super) fn with_header(mut message: Value, name: &str, value: &str) -> Value {
-    if let Some(headers) = message
-        .pointer_mut("/payload/headers")
-        .and_then(Value::as_array_mut)
-    {
-        headers.push(json!({"name": name, "value": value}));
-    }
-    message
-}
-
-/// What each path that reads a message stores of `messages` under `config`: a history walk, a
-/// listing, a resolve of each message, and a resolve of their thread.
+/// What each path that reads a message stores of `messages` under `config`: a fetch's listing,
+/// a resolve of each message, and a resolve of their thread.
 pub(super) fn stored_on_each_path(
     config: &Value,
     messages: &[Value],
 ) -> Result<Vec<(&'static str, Vec<String>)>> {
-    stored_on_each_path_with(config, messages, BTreeMap::new())
-}
-
-/// [`stored_on_each_path`], with Gmail keeping `attachments` apart from the messages.
-pub(super) fn stored_on_each_path_with(
-    config: &Value,
-    messages: &[Value],
-    attachments: BTreeMap<(String, String), String>,
-) -> Result<Vec<(&'static str, Vec<String>)>> {
+    let api = FakeGmailApi::listing(messages)?;
+    let mut request = fetch_request(None)?;
+    request.config = config.clone();
+    let fetched = run_fetch(&api, &request)?;
+    assert!(
+        matches!(stream_end(&fetched), Some((StreamStatus::Ok, Some(_)))),
+        "listing: {:?}",
+        stream_end(&fetched)
+    );
     let ids = messages
         .iter()
-        .map(|message| required_string(message, "id", "test message").map(str::to_owned))
+        .map(|message| {
+            required_string(message, "id", "test message").map(|id| format!("gmail:{id}"))
+        })
         .collect::<Result<Vec<_>>>()?;
-    let api = FakeGmailApi {
-        history: Some(History {
-            entries: vec![HistoryEntry {
-                id: "900".to_owned(),
-                added: ids.clone(),
-            }],
-            latest: Some("1000".to_owned()),
-        }),
-        candidates: ids.iter().map(|id| json!({ "id": id })).collect(),
-        messages: ids.iter().cloned().zip(messages.iter().cloned()).collect(),
-        threads: BTreeMap::from([("cccccccccccccccc".to_owned(), messages.to_vec())]),
-        latest_history_id: "4242".to_owned(),
-        attachments,
-        ..FakeGmailApi::default()
-    };
-    let mut stored = Vec::new();
-    for (path, cursor) in [
-        ("history", Some("850@2026-10-24T00:00:00Z")),
-        ("listing", None),
-    ] {
-        let mut request = fetch_request(cursor)?;
-        request.config = config.clone();
-        let messages = run_fetch(&api, &request)?;
-        assert!(
-            matches!(stream_end(&messages), Some((StreamStatus::Ok, Some(_)))),
-            "{path}: {:?}",
-            stream_end(&messages)
-        );
-        stored.push((path, pointers(&messages)));
-    }
-    let resolve = |pointers: Vec<String>| -> Result<Vec<String>> {
-        let request = ResolveRequest {
-            protocol: PROTOCOL_VERSION,
-            source: crate::source::SourceRef {
-                id: "gmail".to_owned(),
-                kind: "gmail".to_owned(),
-                scheme: "gmail".to_owned(),
-            },
-            config: config.clone(),
-            pointers,
-            state_dir: std::env::temp_dir(),
-        };
-        let mut output = Vec::new();
-        resolve_with_api(&request, &withheld_by(config)?, &api, &mut |message| {
-            output.push(message);
-            Ok(())
-        })?;
-        Ok(self::pointers(&output))
-    };
-    stored.push((
-        "resolve",
-        resolve(ids.iter().map(|id| format!("gmail:{id}")).collect())?,
-    ));
-    stored.push((
-        "thread resolve",
-        resolve(vec!["gmail:thread/cccccccccccccccc".to_owned()])?,
-    ));
-    Ok(stored)
+    let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+    let thread = format!("gmail:thread/{THREAD}");
+    Ok(vec![
+        ("listing", pointers(&fetched)),
+        ("resolve", pointers(&run_resolve(&api, config, &ids)?)),
+        (
+            "thread resolve",
+            pointers(&run_resolve(&api, config, &[&thread])?),
+        ),
+    ])
 }
 
 /// Asserts that every path stores exactly `want` of the messages.

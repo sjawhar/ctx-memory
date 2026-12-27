@@ -18,7 +18,7 @@ use ctx_memory::{
     store::Store,
 };
 use serde_json::Value;
-use support::fake_google::FakeGoogle;
+use support::fake_google::{FakeGoogle, McpReply, McpRoute};
 
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -791,31 +791,31 @@ fn live_verification_fills_a_partially_stored_gmail_thread() -> Result<()> {
     let root = scratch("quote-live-gmail-thread")?;
     let tree = root.join("tree");
     let state_base = root.join("state");
-    let server = FakeGoogle::start(vec![(
-        "/gmail/v1/users/me/threads/cccccccccccccccc",
-        serde_json::json!({"messages": [
-            {
-                "id": "aaaaaaaaaaaaaaaa",
-                "threadId": "cccccccccccccccc",
-                "internalDate": "1792944000000",
-                "payload": {
-                    "headers": [{"name": "Subject", "value": "First message"}],
-                    "mimeType": "text/plain",
-                    "body": {"data": "bG9jYWwgcGFyZW50"}
-                }
-            },
-            {
-                "id": "bbbbbbbbbbbbbbbb",
-                "threadId": "cccccccccccccccc",
-                "internalDate": "1792947600000",
-                "payload": {
-                    "headers": [{"name": "Subject", "value": "Second message"}],
-                    "mimeType": "text/plain",
-                    "body": {"data": "bGl2ZSBHbWFpbCBzaWJsaW5n"}
-                }
-            }
-        ]}),
-    )])?;
+    let message = |id: &str, internal_date: &str, subject: &str, body: &str| {
+        serde_json::json!({
+            "id": id,
+            "threadId": "cccccccccccccccc",
+            "internalDate": internal_date,
+            "subject": subject,
+            "sender": "ada@example.org",
+            "labelIds": ["INBOX"],
+            "plaintextBody": body
+        })
+    };
+    let server = FakeGoogle::start_mcp(vec![McpRoute::new(
+        "gmail",
+        "get_thread",
+        McpReply::Structured(serde_json::json!({"id": "cccccccccccccccc", "messages": [
+            message("aaaaaaaaaaaaaaaa", "1792944000000", "First message", "local parent"),
+            message(
+                "bbbbbbbbbbbbbbbb",
+                "1792947600000",
+                "Second message",
+                "live Gmail sibling",
+            ),
+        ]})),
+    )
+    .when(|arguments| arguments.get("threadId") == Some(&serde_json::json!("cccccccccccccccc")))])?;
     std::fs::create_dir(&tree)?;
     std::fs::write(
         tree.join("ctx.toml"),

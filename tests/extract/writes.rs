@@ -519,7 +519,9 @@ fn a_gmail_thread_over_two_months_is_linked_from_its_newest_month() -> Result<()
     Ok(())
 }
 
-/// Extraction writes the outside sender's tier, not the list's configured domain.
+/// Extraction writes the outside sender's tier, not the list's configured domain. The relay is a
+/// record a window stored from Gmail's REST API, whose raw message keeps the headers a relay is
+/// read by.
 #[test]
 fn a_gmail_relay_writes_the_original_senders_tier() -> Result<()> {
     use base64::Engine as _;
@@ -527,22 +529,34 @@ fn a_gmail_relay_writes_the_original_senders_tier() -> Result<()> {
     let mut world = World::new("extract-gmail-relay-tier")?;
     let pointer = "gmail:0000000000000001";
     let quote = "I will publish the release notes by November 6";
-    let message = json!({
-        "id": "0000000000000001",
-        "threadId": "cccccccccccccccc",
-        "internalDate": "1793350800000",
-        "payload": {
-            "mimeType": "text/plain",
-            "headers": [
-                {"name": "From", "value": "'Outside' via List <announcements@example.com>"},
-                {"name": "List-Id", "value": "<announcements.example.com>"},
-                {"name": "X-Original-From", "value": "Outside <outside@partner.example>"}
-            ],
-            "body": {"data": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(quote)}
+    let from = "'Outside' via List <announcements@example.com>";
+    let record = json!({
+        "pointer": pointer,
+        "stream": "me",
+        "ts": "2026-10-30T09:00:00Z",
+        "label": "gmail",
+        "author": from,
+        "thread": "gmail:thread/cccccccccccccccc",
+        "text": format!(
+            "Message-Id: 0000000000000001\nThread-Id: cccccccccccccccc\nFrom: {from}\n\n{quote}"
+        ),
+        "aliases": ["0000000000000001", "cccccccccccccccc"],
+        "raw": {
+            "id": "0000000000000001",
+            "threadId": "cccccccccccccccc",
+            "internalDate": "1793350800000",
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    {"name": "From", "value": from},
+                    {"name": "List-Id", "value": "<announcements.example.com>"},
+                    {"name": "X-Original-From", "value": "Outside <outside@partner.example>"}
+                ],
+                "body": {"data": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(quote)}
+            }
         }
     });
-    let record = ctx_memory::source::gmail::record_from_message(&message)?;
-    world.window(W1, &[("gmail", serde_json::to_value(record)?)])?;
+    world.window(W1, &[("gmail", record)])?;
     world.start()?;
     world.model.answer(&json!({
         "records": [],
