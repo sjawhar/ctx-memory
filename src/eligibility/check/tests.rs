@@ -8,7 +8,7 @@ use super::{judge, mentions_person, Check, Expectations, Outcome, RequestLine, R
 use crate::config::TreeConfig;
 use crate::eligibility::report::MessageReport;
 use crate::eligibility::tests::MAIL_WITH_ITS_OWN_SCHEME;
-use crate::eligibility::{AuthorKind, Eligibility, People, Reason};
+use crate::eligibility::{AuthorKind, Eligibility, People, PersonRule, Reason};
 use crate::record::Record;
 use crate::source::github::{RequestTo, RequestVerdict, Wait, Why};
 
@@ -503,6 +503,54 @@ fn a_kept_bot_without_a_person_reason_fails_the_control() -> Result<()> {
             .any(|finding| finding.check == Check::BotsKeptOnlyForThePerson),
         "{report:?}"
     );
+    Ok(())
+}
+
+/// A rule that read a signed comment as the person's own kept it for nothing that needs them, and
+/// one that dropped a signed comment that names them lost it: the check reports both, with the
+/// signature read by itself and not from the report.
+#[test]
+fn a_signed_comment_is_checked_as_an_agent_s() -> Result<()> {
+    let signed = PersonRule {
+        person_login: "example-person".to_owned(),
+        agent_signatures: vec!["-- an agent".to_owned()],
+        ..PersonRule::default()
+    }
+    .people()?;
+    let comment = |text: &str, reason| {
+        row(
+            "github:example-org/tasks#7/comment/1",
+            "example-person",
+            text,
+            reason,
+        )
+    };
+    for (text, reason, check) in [
+        (
+            "Approved.\n-- an agent",
+            Reason::Person,
+            Check::BotsKeptOnlyForThePerson,
+        ),
+        (
+            "@example-person please look.\n-- an agent",
+            Reason::Agent,
+            Check::MentionsKept,
+        ),
+    ] {
+        let report = judge(&[comment(text, reason)], &signed, &Expectations::default());
+        let found: Vec<Check> = report
+            .findings
+            .iter()
+            .map(|finding| finding.check)
+            .collect();
+        assert_eq!(found, vec![check], "{text:?}");
+    }
+    let unsigned = judge(
+        &[comment("Approved.", Reason::Person)],
+        &signed,
+        &Expectations::default(),
+    );
+    assert_eq!(unsigned.outcome, Outcome::Passed);
     Ok(())
 }
 

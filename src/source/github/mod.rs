@@ -194,6 +194,9 @@ pub(super) struct GithubConfig {
     /// Logins that are agents, `*` standing for any run of characters.
     #[serde(default)]
     agent_logins: Vec<String>,
+    /// The lines an agent that posts from a person's login ends its texts with.
+    #[serde(default)]
+    agent_signatures: Vec<String>,
     /// GraphQL fact queries one run may send under the eligibility rule.
     #[serde(default = "default_facts_queries")]
     facts_query_budget: u32,
@@ -229,6 +232,7 @@ impl GithubConfig {
                 let rule = PersonRule {
                     person_login: person_login.clone(),
                     agent_logins: self.agent_logins.clone(),
+                    agent_signatures: self.agent_signatures.clone(),
                 };
                 Ok(SourceRule {
                     people: rule.people()?,
@@ -265,6 +269,7 @@ pub(super) fn parse_config(value: &Value) -> Result<GithubConfig> {
             exclude_repository_ids: Vec::new(),
             person_login: None,
             agent_logins: Vec::new(),
+            agent_signatures: Vec::new(),
             facts_query_budget: DEFAULT_FACTS_QUERIES,
             public_repositories: Vec::new(),
             repository_comment_reads: Vec::new(),

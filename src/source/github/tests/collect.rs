@@ -7,9 +7,11 @@ fn the_eligibility_keys_parse() -> Result<()> {
     let config = parse_config(&json!({
         "person_login": "example-person",
         "agent_logins": ["*-agent"],
+        "agent_signatures": ["-- an agent"],
     }))?;
     assert_eq!(config.person_login.as_deref(), Some("example-person"));
     assert_eq!(config.agent_logins, vec!["*-agent".to_owned()]);
+    assert_eq!(config.agent_signatures, vec!["-- an agent".to_owned()]);
     assert!(parse_config(&json!({"person": "example-person"})).is_err());
     Ok(())
 }

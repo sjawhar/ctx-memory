@@ -72,11 +72,13 @@ pub struct Eligibility {
 }
 
 /// How a configured Slack, GitHub or Gmail scheme's messages tell who wrote them, with the
-/// agent patterns its accounts are tested against, and the rule that judges them, if any.
+/// agent patterns its accounts are tested against, the signatures an agent ends its texts with, and
+/// the rule that judges them, if any.
 enum Scheme {
     Slack,
     Github {
         agents: Vec<String>,
+        signatures: Vec<String>,
         rule: Option<People>,
     },
     Mail {
@@ -107,8 +109,9 @@ enum Ruled<'s, 'r> {
 }
 
 /// A GitHub source's eligibility settings: `person_login`, the person whose work the rule
-/// keeps, and `agent_logins`, the logins that are agents, `*` standing for any run of
-/// characters. Every reader of the settings reads them as this, and the rule's fingerprint reads
+/// keeps, `agent_logins`, the logins that are agents, `*` standing for any run of characters,
+/// and `agent_signatures`, the last lines by which a text posted from a person's login says an
+/// agent wrote it. Every reader of the settings reads them as this, and the rule's fingerprint reads
 /// each field by name, so a setting that changes verdicts changes the fingerprint too, and a
 /// field added here is a compile error there until the fingerprint reads it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -116,6 +119,8 @@ pub struct PersonRule {
     pub person_login: String,
     #[serde(default)]
     pub agent_logins: Vec<String>,
+    #[serde(default)]
+    pub agent_signatures: Vec<String>,
 }
 
 impl PersonRule {
@@ -123,13 +128,13 @@ impl PersonRule {
     ///
     /// # Errors
     ///
-    /// Returns an error when `person_login` is not a string or `agent_logins` is not a list
-    /// of strings.
+    /// Returns an error when `person_login` is not a string, or `agent_logins` or
+    /// `agent_signatures` is not a list of strings.
     pub fn of(source: &SourceConfig) -> Result<Option<Self>> {
         if source.kind != "github" || !source.settings.contains_key("person_login") {
             return Ok(None);
         }
-        let settings: toml::Table = ["person_login", "agent_logins"]
+        let settings: toml::Table = ["person_login", "agent_logins", "agent_signatures"]
             .into_iter()
             .filter_map(|key| Some((key.to_owned(), source.settings.get(key)?.clone())))
             .collect();
@@ -138,7 +143,10 @@ impl PersonRule {
             .map(Some)
             .with_context(|| {
                 format!(
-                    "source {}: person_login must be a string and agent_logins a list of strings",
+                    concat!(
+                        "source {}: person_login must be a string, and agent_logins and ",
+                        "agent_signatures each a list of strings"
+                    ),
                     source.id
                 )
             })
@@ -148,13 +156,31 @@ impl PersonRule {
     ///
     /// # Errors
     ///
-    /// Returns an error when the person or an agent pattern is empty.
+    /// Returns an error when the person or an agent pattern is empty, or when no line of a text
+    /// can be one of the signatures: it is empty, starts or ends with white space, or holds a
+    /// line break.
     pub fn people(&self) -> Result<People> {
-        People::new(&self.person_login, &self.agent_logins)
+        let mut people = People::new(&self.person_login, &self.agent_logins)?;
+        for signature in &self.agent_signatures {
+            if last_line(signature) != Some(signature) {
+                bail!(
+                    concat!(
+                        "an agent_signatures entry must be one line with no white space at ",
+                        "either end: {:?}"
+                    ),
+                    signature
+                );
+            }
+        }
+        people
+            .rule
+            .agent_signatures
+            .clone_from(&self.agent_signatures);
+        Ok(people)
     }
 }
 
-/// The person whose work the rule keeps, and the logins that are agents.
+/// The person whose work the rule keeps, and how an agent's messages are told from people's.
 #[derive(Clone, Debug)]
 pub struct People {
     /// The settings, the person and the patterns lowercased: what the rule compares, and what
@@ -324,13 +350,14 @@ impl Eligibility {
     /// scheme, and a Gmail source with `github_notification_rule = "eligible-only"` rules its
     /// scheme with the person of the one GitHub source that names one. Every Slack, GitHub and
     /// Gmail scheme, ruled or not, tells who wrote its messages: a ruled GitHub scheme by its
-    /// own rule's agent patterns, and every other GitHub or Gmail scheme by those of the tree's
-    /// one GitHub source with a person, or by none when no source or two name one.
+    /// own rule's agent patterns and signatures, and every other GitHub or Gmail scheme by those
+    /// of the tree's one GitHub source with a person, or by none when no source or two name one.
+    /// Mail is told by its sender alone: GitHub ends each mail with its own footer.
     ///
     /// # Errors
     ///
     /// Returns an error when `person_login` or an `agent_logins` pattern is empty or not a
-    /// string, when a Gmail source's configuration cannot be read (its
+    /// string, when an `agent_signatures` entry is not a line a text can end with, when a Gmail source's configuration cannot be read (its
     /// `github_notification_rule` among it), or when a Gmail source asks for the eligible-only
     /// rule and not exactly one GitHub source names a person.
     pub fn configured(config: &TreeConfig) -> Result<Self> {
@@ -349,7 +376,7 @@ impl Eligibility {
             (Some(named), None) => Some(named),
             _ => None,
         };
-        let lent = person.map_or(&[][..], |named| named.rule.agent_logins.as_slice());
+        let lent = person.map_or_else(PersonRule::default, |named| named.rule.clone());
         let mut schemes = BTreeMap::new();
         for source in &config.sources {
             let name = crate::source::scheme(source)?;
@@ -357,16 +384,15 @@ impl Eligibility {
                 "slack" => Scheme::Slack,
                 "github" => {
                     let rule = people.get(&name).cloned();
+                    let told = rule.as_ref().map_or(&lent, |named| &named.rule);
                     Scheme::Github {
-                        agents: rule
-                            .as_ref()
-                            .map_or(lent, |named| named.rule.agent_logins.as_slice())
-                            .to_vec(),
+                        agents: told.agent_logins.clone(),
+                        signatures: told.agent_signatures.clone(),
                         rule,
                     }
                 }
                 "gmail" => Scheme::Mail {
-                    agents: lent.to_vec(),
+                    agents: lent.agent_logins.clone(),
                     rule: mail_rule(source, person)?,
                 },
                 _ => continue,
@@ -389,12 +415,18 @@ impl Eligibility {
             let PersonRule {
                 person_login,
                 agent_logins,
+                agent_signatures,
             } = &named.rule;
             for setting in [name.as_str(), kind, person_login.as_str()]
                 .into_iter()
                 .chain(agent_logins.iter().map(String::as_str))
             {
                 hasher.update(setting);
+                hasher.update([SETTING_END]);
+            }
+            for signature in agent_signatures {
+                hasher.update([SIGNATURE_START]);
+                hasher.update(signature);
                 hasher.update([SETTING_END]);
             }
             hasher.update([RULE_END]);
@@ -490,10 +522,14 @@ impl Eligibility {
         let (author_kind, rule) = match self.schemes.get(scheme_of(&record.pointer)) {
             None => (AuthorKind::Unknown, None),
             Some(Scheme::Slack) => (slack_author(&record.raw), None),
-            Some(Scheme::Github { agents, rule }) => {
+            Some(Scheme::Github {
+                agents,
+                signatures,
+                rule,
+            }) => {
                 let raw = GithubRaw::read(record.label.as_deref(), &record.raw);
-                let author_kind =
-                    account_kind(agents, record.author.as_deref(), raw.account_kind());
+                let account = account_kind(agents, record.author.as_deref(), raw.account_kind());
+                let author_kind = text_kind(account, signatures, &record.text);
                 (
                     author_kind,
                     rule.as_ref().map(|people| Ruled::Github(people, raw)),
@@ -664,6 +700,7 @@ impl People {
             rule: PersonRule {
                 person_login: person,
                 agent_logins: agents,
+                agent_signatures: Vec::new(),
             },
             mention,
         })
@@ -719,6 +756,26 @@ fn account_kind(agents: &[String], login: Option<&str>, user_type: Option<&str>)
     } else {
         AuthorKind::Person
     }
+}
+
+/// Who wrote `text`, posted from an account of the kind `account`: an agent when the text ends
+/// with one of `signatures`, whatever login posted it, and `account` otherwise. A bot's text
+/// stays a bot's.
+fn text_kind(account: AuthorKind, signatures: &[String], text: &str) -> AuthorKind {
+    let signed = || last_line(text).is_some_and(|line| signatures.iter().any(|one| one == line));
+    if account != AuthorKind::Bot && signed() {
+        AuthorKind::Agent
+    } else {
+        account
+    }
+}
+
+/// The last line of `text` that is not blank, without the white space at its ends.
+fn last_line(text: &str) -> Option<&str> {
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
 }
 
 /// Slackbot's user id: Slack's own messages, a reminder among them, name it with no `bot_id`.
@@ -882,8 +939,13 @@ fn is_commit(pointer: &str) -> bool {
 /// a setting's end is never part of a setting.
 const SETTING_END: u8 = 0xff;
 
-/// The byte a rule's fingerprint writes after each ruled scheme's settings, the end of its list
-/// of agent logins. No UTF-8 text holds it either, so no two runs of settings write the same
+/// The byte a rule's fingerprint writes before each agent signature, so that one is never read
+/// as an agent login, and a rule with none keeps the fingerprint it had before the setting. No
+/// UTF-8 text holds it.
+const SIGNATURE_START: u8 = 0xfd;
+
+/// The byte a rule's fingerprint writes after each ruled scheme's settings, the end of its lists
+/// of agents. No UTF-8 text holds it either, so no two runs of settings write the same
 /// bytes.
 const RULE_END: u8 = 0xfe;
 
