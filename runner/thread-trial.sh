@@ -436,15 +436,18 @@ unit_file() {
     fi
     printf '%s\n' "$unit_path"
 }
-# Whether the unit in file $1 holds record $2 as a given record (`records`), and as a record of
-# another thread a join found (`candidates`): two words, y or n each.
+# Whether the unit in file $1 holds record $2 as a given record (`records`), as a value of a metric
+# series of the thread's channel older than its newest (`series`), which code supersedes, and as a
+# record of another thread a join found (`candidates`): three words, y or n each.
 unit_holds() {
-    jq -r --arg record "$2" '.data | [any(.records[]?; .path == $record), any(.candidates[]?; .path == $record)]
+    jq -r --arg record "$2" '.data | [any(.records[]?; .path == $record),
+            any(.series[]? | .as_of as $newest | .current[]? | select(.as_of < $newest); .path == $record), any(.candidates[]?; .path == $record)]
         | map(if . then "y" else "n" end) | join(" ")' "$1"
 }
 # The reach stage, before any model call: each settling message reaches its record when the unit
-# of the message's thread, as run B's replay builds it, holds the record, given or found by a join,
-# and the message itself, not cut by the cap (`record` or `candidate`); a message of a thread with
+# of the message's thread, as run B's replay builds it, holds the record, given, an older value
+# of a metric series of the thread's channel, which code supersedes with no verdict, or found by a join,
+# and the message itself, not cut by the cap (`record`, `series` or `candidate`); a message of a thread with
 # no eligible message, such as a commit, reaches it when the unit of a replayed thread of the
 # record holds it as a cited excerpt the record cites (`cited`). reach_no_joins is the same with
 # the joins off: candidates do not count. via_thread is the thread whose unit holds both.
@@ -483,10 +486,11 @@ while IFS="$tab" read -r record pointer; do
         if unit="$(unit_file "$key" A)"; then
             omitted="$(jq -r '.data.omitted // 0' "$unit")"
             if jq -e --arg pointer "$pointer" 'any(.data.messages[]?; .pointer == $pointer)' "$unit" >/dev/null; then
-                read -r given found <<EOF
+                read -r given in_series found <<EOF
 $(unit_holds "$unit" "$record")
 EOF
                 if [ "$given" = y ]; then reach=record no_joins=record via="$key"
+                elif [ "$in_series" = y ]; then reach=series no_joins=series via="$key"
                 elif [ "$found" = y ]; then reach=candidate via="$key"
                 else reason=not-given; fi
             else

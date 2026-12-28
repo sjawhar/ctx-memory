@@ -509,8 +509,9 @@ mod driver {
     /// messages in the data's windows, less those `omitted` names (counted in `omitted`, plus the
     /// number `unit-omitted-<server name>` gives), each record of the tree that names the key, as
     /// a given record, the records `candidates` gives the key (`<key> <path>` a line) as
-    /// candidates, each pointer a given record names outside the thread as a cited excerpt, and
-    /// the thread's ledger entry.
+    /// candidates, the records `series` gives the key (`<key> <path> <as_of>` a line) as the
+    /// current values of one metric series, each pointer a given record names outside the thread as a cited excerpt,
+    /// and the thread's ledger entry.
     ///
     /// `rules` with `CTX_MEMORY_REMOTE` clones it, as the real one does; with none, it answers
     /// with the real `ctx`'s local rules answer for the extract.toml of the tree at `--memory`,
@@ -578,13 +579,14 @@ thread)
   cited=$(printf '%s' "$records" | jq -r '.[].path' | while IFS= read -r path; do git --git-dir="$remote" show "main:$path" | grep -oE '(echo|github|gmail):[A-Za-z0-9._/@#-]*' | awk -v path="$path" '{print $0 "\t" path}'; done |
    jq -Rnc --arg key "$key" '[inputs | split("\t") | select(.[0] != $key and (.[0] | startswith($key + "/") | not))] | group_by(.[0]) | map({pointer: .[0][0], cited_by: (map(.[1]) | unique)})')
   candidates='[]'; [ ! -f "$TEST_ROOT/candidates" ] || candidates=$(jq -Rnc --arg key "$key" '[inputs | split(" ") | select(.[0] == $key) | {path: .[1], found_by: [{join: "author"}]}]' < "$TEST_ROOT/candidates")
+  series='[]'; [ ! -f "$TEST_ROOT/series" ] || series=$(jq -Rnc --arg key "$key" '[inputs | split(" ") | select(.[0] == $key) | {path: .[1], sha256: "0", as_of: .[2]}] | if . == [] then [] else [{name: "daily-widgets", as_of: (map(.as_of) | max), current: .}] end' < "$TEST_ROOT/series")
   entry="$data/threads/ledger/$(printf '%s' "$key" | sha256sum | cut -c1-64).json"
   ledger=null; [ ! -f "$entry" ] || ledger=$(cat "$entry")
   jq -nc --arg key "$key" --argjson messages "$messages" --argjson omitted "$omitted" --argjson extra "$extra" \
-   --argjson records "$records" --argjson cited "$cited" --argjson candidates "$candidates" --argjson ledger "$ledger" \
+   --argjson records "$records" --argjson cited "$cited" --argjson candidates "$candidates" --argjson series "$series" --argjson ledger "$ledger" \
    '{data:{thread_key:$key,replay:true,messages:[$messages[] | select(.pointer | IN($omitted[]) | not)],
      omitted:(([$messages[] | select(.pointer | IN($omitted[]))] | length) + $extra),
-     records:$records,cited:$cited,candidates:$candidates,ledger:$ledger}}'
+     records:$records,cited:$cited,candidates:$candidates,series:$series,ledger:$ledger}}'
   exit 0 ;;
  *--record*)
   # A test names more thread keys of a record in record-keys, one "<record> <key>" a line.
