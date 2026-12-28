@@ -15,6 +15,7 @@ use crate::delta::cited_pointers;
 use crate::eligibility::Eligibility;
 use crate::pointer::Schemes;
 use crate::redact::one_line;
+use crate::settle::STILL_OPEN;
 use crate::store::{Keep, Store};
 use crate::thread::{self, Citing};
 use crate::tree::Doc;
@@ -137,7 +138,8 @@ pub const PROVENANCE: [&str; 4] = ["source", "sources", "quote", "quotes"];
 /// A record's own subjects: what the key pattern matches and the web addresses under a link
 /// prefix in its body and in every frontmatter field but its provenance ([`PROVENANCE`]). It reads
 /// no other record and turns no pointer into a subject, so a thread the record cites and the item
-/// it was raised on are not among them. It also reads, from the store, the newest message the
+/// it was raised on are not among them. A line `ctx settle` wrote with the model's reason
+/// ([`STILL_OPEN`]) names nothing the record tracks, so it is passed over. It also reads, from the store, the newest message the
 /// record cites anywhere, its provenance included, which `ctx settle` weighs against its items.
 fn prepare_tracked(
     context: &crate::context::Context,
@@ -162,7 +164,12 @@ fn prepare_tracked(
     let mut found = Found::default();
     let mut texts = Vec::new();
     strings(&frontmatter, &mut texts);
-    texts.push(document.body());
+    texts.extend(
+        document
+            .body()
+            .lines()
+            .filter(|line| !line.starts_with(STILL_OPEN)),
+    );
     for text in texts {
         found.scan(text, pattern.as_ref(), &config.link_prefixes);
     }

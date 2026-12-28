@@ -4,7 +4,7 @@
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
-use super::{commitment, fixture, question, ran, today, Extras, ALL, SETTLE, TRACKER};
+use super::{commitment, fixture, question, ran, today, Extras, Model, ALL, SETTLE, TRACKER};
 
 /// A link to a thing that has no state of its own, such as a file, a tree, a commit or an action
 /// run, is no subject of a record when the table's `not_items` names its form: a record is judged
@@ -42,7 +42,7 @@ fn a_link_to_a_thing_that_is_not_an_item_is_no_subject() -> Result<()> {
     assert!(!run.stdout.contains("only-links.md"), "{}", ran(&run));
     assert!(
         run.stdout
-            .contains("settle: closed commitments/links-and-item.md: ACME-8 merged\n"),
+            .contains("settle: closed commitments/links-and-item.md: ACME-8 merged: The widget shipped with it.\n"),
         "{}",
         ran(&run)
     );
@@ -95,7 +95,7 @@ fn a_page_under_an_item_is_that_item() -> Result<()> {
     assert_eq!(run.exit_code, 0, "{}", ran(&run));
     assert!(
         run.stdout
-            .contains("settle: closed commitments/via-comment.md: ACME-7 merged, ACME-8 merged\n"),
+            .contains("settle: closed commitments/via-comment.md: ACME-7 merged, ACME-8 merged: The widget shipped with it.\n"),
         "{}",
         ran(&run)
     );
@@ -230,9 +230,10 @@ fn a_page_under_an_issue_is_the_issues_not_its_asks() -> Result<()> {
 }
 
 /// An ask's page is that ask's or nothing's: a question naming two asks of one issue, one of which
-/// the context source does not answer, is unreadable, though the answered ask lists the issue's
-/// page, and the issue's own page would take an ask's page under it. Control: with the second ask
-/// answered `open`, the question is left with no line.
+/// the context source does not answer, goes to the model with that ask named as one with no known
+/// state, though the answered ask lists the issue's page, and the issue's own page would take an
+/// ask's page under it. Control: with the second ask answered `open`, the question is left with no
+/// line and the model is not asked.
 #[test]
 fn an_ask_page_the_source_does_not_answer_is_no_other_items() -> Result<()> {
     let first = "11111111-2222-3333-4444-555555555555";
@@ -251,17 +252,18 @@ fn an_ask_page_the_source_does_not_answer_is_no_other_items() -> Result<()> {
         &[(&first_pointer, "answered")],
         &Extras::default(),
     )?;
-    let before = unanswered.text("questions/two-asks.md")?;
+    unanswered.model.answer(
+        200,
+        Model::says(false, "The second ask has no known state."),
+    )?;
     let run = unanswered.settle(&ALL)?;
     assert_eq!(run.exit_code, 0, "{}", ran(&run));
-    assert_eq!(unanswered.text("questions/two-asks.md")?, before);
+    assert_eq!(unanswered.status("questions/two-asks.md")?, "open");
+    let asked = unanswered.model.asked()?.join("\n");
     assert!(
-        run.stdout.contains(&format!(
-            "settle: unreadable questions/two-asks.md: {TRACKER}ACME-4/asks/{second} came back \
-             with no item\n"
-        )),
-        "{}",
-        ran(&run)
+        asked.contains(&format!("- {first_pointer} is answered: "))
+            && asked.contains(&format!("\n- {TRACKER}ACME-4/asks/{second}\n")),
+        "{asked}"
     );
 
     let open = fixture(
@@ -279,12 +281,13 @@ fn an_ask_page_the_source_does_not_answer_is_no_other_items() -> Result<()> {
         "{}",
         ran(&run)
     );
+    assert_eq!(open.model.asked()?, Vec::<String>::new());
     Ok(())
 }
 
 /// A question naming an issue that is done and an ask of it the context source does not answer
-/// is unreadable: the ask's page is no page of the issue's. Control: once the ask is answered,
-/// the question closes.
+/// goes to the model with the ask named as one with no known state: the ask's page is no page of
+/// the issue's. Control: once the ask is answered, no such name goes.
 #[test]
 fn an_ask_page_is_no_page_of_its_issue() -> Result<()> {
     let ask = "11111111-2222-3333-4444-555555555555";
@@ -301,17 +304,17 @@ fn an_ask_page_is_no_page_of_its_issue() -> Result<()> {
         &[("ACME-5", "done")],
         &Extras::default(),
     )?;
-    let before = unanswered.text("questions/issue-and-ask.md")?;
+    unanswered
+        .model
+        .answer(200, Model::says(false, "The ask has no known state."))?;
     let run = unanswered.settle(&ALL)?;
     assert_eq!(run.exit_code, 0, "{}", ran(&run));
-    assert_eq!(unanswered.text("questions/issue-and-ask.md")?, before);
+    assert_eq!(unanswered.status("questions/issue-and-ask.md")?, "open");
+    let asked = unanswered.model.asked()?.join("\n");
     assert!(
-        run.stdout.contains(&format!(
-            "settle: unreadable questions/issue-and-ask.md: {TRACKER}ACME-5/asks/{ask} came back \
-             with no item\n"
-        )),
-        "{}",
-        ran(&run)
+        asked.contains("Names in the record with no known state:")
+            && asked.contains(&format!("\n- {TRACKER}ACME-5/asks/{ask}\n")),
+        "{asked}"
     );
 
     let answered = fixture(
@@ -329,6 +332,8 @@ fn an_ask_page_is_no_page_of_its_issue() -> Result<()> {
         "{}",
         ran(&run)
     );
+    let asked = answered.model.asked()?.join("\n");
+    assert!(!asked.contains("no known state:"), "{asked}");
     Ok(())
 }
 

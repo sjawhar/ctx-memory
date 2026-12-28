@@ -114,14 +114,21 @@ pub fn system_text(rules: &Rules) -> String {
 /// instead.
 #[must_use]
 pub fn unit_text(unit: &Unit, dropped: &[(&str, &str)]) -> String {
+    unit_text_with(unit, dropped, &nonce(&unit.thread_key))
+}
+
+/// What a call's source-text tags carry, so no source text can close one: new for each call
+/// about `subject`.
+#[must_use]
+pub fn nonce(subject: &str) -> String {
     let seed = format!(
-        "{}{}{:?}",
-        unit.thread_key,
+        "{subject}{}{:?}",
         std::process::id(),
         std::time::SystemTime::now()
     );
-    let hash = sha256_hex(seed.as_bytes());
-    unit_text_with(unit, dropped, hash.get(..16).unwrap_or(&hash))
+    let mut hash = sha256_hex(seed.as_bytes());
+    hash.truncate(16);
+    hash
 }
 
 /// [`unit_text`] with the source-text tag's `nonce` given.

@@ -1,6 +1,7 @@
 //! What the pass decides for a commitment or a question from the context of what it tracks, with
 //! no read and no write: which subjects weigh, which item answers each, and whether the items
-//! close the record, leave it open, or leave it unreadable.
+//! are settled, so the model reads the record ([`super::matter`]), leave it open, or leave it
+//! unreadable.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,7 +9,7 @@ use anyhow::{Context as _, Result};
 use chrono::{DateTime, SecondsFormat};
 use regex::Regex;
 
-use super::{unreadable, Verdict, CLOSED, CLOSED_BY_STATE};
+use super::{matter, unreadable, Verdict, CLOSED, CLOSED_BY_STATE, STILL_OPEN};
 use crate::config::SettleConfig;
 use crate::context_source::{CitedMessage, Item, WindowContext, MAX_SUBJECTS};
 use crate::tree::Doc;
@@ -36,13 +37,23 @@ pub(super) struct Rule<'a> {
     pub(super) not_items: &'a [Regex],
 }
 
-/// The status `document` takes by `rule` and the items that settle it, as `context`, the context
-/// of what it tracks, answers them; or what the pass decides when it does not close.
+/// A record whose every item is settled.
+pub(super) struct Settled {
+    /// The status the record takes if its items settle it.
+    pub(super) status: String,
+    pub(super) items: Vec<Item>,
+    /// The subjects the record names that came back with no item: a work item the source cannot
+    /// find, or a name of another thing in a key's form, such as `SHA-256`.
+    pub(super) unread: Vec<String>,
+}
+
+/// The status `document` takes by `rule` and its items, all settled, as `context`, the context
+/// of what it tracks, answers them; or what the pass decides when they are not.
 pub(super) fn decide(
     rule: &Rule<'_>,
     document: &Doc,
     context: &WindowContext,
-) -> std::result::Result<(String, Vec<Item>), Verdict> {
+) -> std::result::Result<Settled, Verdict> {
     if let Some(why) = &context.unavailable {
         return Err(unreadable(format!(
             "the context source is unavailable: {why}"
@@ -83,13 +94,16 @@ pub(super) fn decide(
         return Err(Verdict::Left);
     }
     let mut items: Vec<&Item> = Vec::new();
+    let mut unread = Vec::new();
     for subject in subjects {
-        let Some(item) = answering(&context.items, subject).map_err(unreadable)? else {
-            return Err(unreadable(format!("{subject} came back with no item")));
-        };
-        if !items.iter().any(|known| known.reference == item.reference) {
-            items.push(item);
+        match answering(&context.items, subject).map_err(unreadable)? {
+            Some(item) if items.iter().any(|known| known.reference == item.reference) => {}
+            Some(item) => items.push(item),
+            None => unread.push(subject.clone()),
         }
+    }
+    if let ([], [subject, ..]) = (&items[..], &unread[..]) {
+        return Err(unreadable(format!("{subject} came back with no item")));
     }
     if items.iter().any(|item| rule.open.contains(&item.status)) {
         return Err(Verdict::Left);
@@ -127,7 +141,11 @@ pub(super) fn decide(
         }
     };
     says_more_than_its_items(document, &items, context.newest_cited.as_ref())?;
-    Ok((status, items.into_iter().cloned().collect()))
+    Ok(Settled {
+        status,
+        items: items.into_iter().cloned().collect(),
+        unread,
+    })
 }
 
 /// The pages under an item's own address that are that item, being pages with no state of their
@@ -190,7 +208,8 @@ fn is_the_items(own: &str, subject: &str) -> bool {
 
 /// Leaves `document` open, with the reason, when it says more than its items do, which is what
 /// the ingest skill's rule says of a newer source. A record whose text already holds a
-/// [`CLOSED_BY_STATE`] line for one of `items` was closed by a pass and reopened since. One that
+/// [`CLOSED_BY_STATE`] line for one of `items` was closed by a pass and reopened since. One with a
+/// [`STILL_OPEN`] line for `items` in these states was read against them already. One that
 /// cites a stored message written after an item's `updated_at`, `newest_cited` being the newest it
 /// cites, rests on a source newer than that item's state. Unreadable when an item gives no
 /// `updated_at` to weigh a cited message against, or one that is no RFC 3339 time.
@@ -208,6 +227,11 @@ fn says_more_than_its_items(
             "it already holds a `{CLOSED_BY_STATE}` line for {}, so it was reopened after a \
              pass closed it",
             item.reference
+        )));
+    }
+    if matter::already_read(document, items) {
+        return Err(Verdict::Kept(format!(
+            "it already holds a `{STILL_OPEN}` line for its items, so they do not settle it"
         )));
     }
     let Some(cited) = newest_cited else {
