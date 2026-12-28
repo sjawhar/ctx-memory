@@ -253,9 +253,12 @@ impl Model {
             if request.path != "/v1/messages" {
                 return Ok(Response::json(404, "{}"));
             }
-            kept.lock()
-                .map_err(|_| anyhow!("poisoned"))?
-                .push(serde_json::from_slice(body)?);
+            let sent: Value = serde_json::from_slice(body)?;
+            let refusal = fake_http::sampling_refusal(&sent);
+            kept.lock().map_err(|_| anyhow!("poisoned"))?.push(sent);
+            if let Some(refusal) = refusal {
+                return Ok(refusal);
+            }
             let (status, body) = given.lock().map_err(|_| anyhow!("poisoned"))?.clone();
             // An error answer asks to be sent again at once, so retries cost a test no time.
             Ok(Response::json(status, body.to_string()).header("Retry-After", "0"))

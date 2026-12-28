@@ -77,6 +77,176 @@ fn the_tool_input_must_match_the_verdict_schema() {
     assert!(verdict::parse(&json!({"records": []})).is_err());
 }
 
+/// `checked` as a strict tool can be sent it: every field required and none null, an empty state
+/// allowed where the state may be left out, and no pattern or length.
+fn as_asked(checked: &Value) -> Value {
+    let Some(fields) = checked.as_object() else {
+        return match checked {
+            Value::Array(items) => items.iter().map(as_asked).collect(),
+            other => other.clone(),
+        };
+    };
+    let mut asked: serde_json::Map<String, Value> = fields
+        .iter()
+        .filter(|(name, value)| {
+            value.is_object() || !["pattern", "minLength", "maxLength"].contains(&name.as_str())
+        })
+        .map(|(name, value)| (name.clone(), as_asked(value)))
+        .collect();
+    if let Some(Value::Array(types)) = asked.get_mut("type") {
+        types.retain(|kind| kind != "null");
+        if let [only] = types.as_slice() {
+            let only = only.clone();
+            asked.insert("type".to_owned(), only);
+        }
+    }
+    let required = fields.get("required").and_then(Value::as_array);
+    if let (Some(required), Some(Value::Object(properties))) =
+        (required, asked.get_mut("properties"))
+    {
+        for (name, property) in properties.iter_mut() {
+            let optional = !required.iter().any(|known| known == name);
+            if let Some(Value::Array(values)) = property.get_mut("enum").filter(|_| optional) {
+                values.push(json!(""));
+            }
+        }
+        let names: Vec<String> = properties.keys().cloned().collect();
+        asked.insert("required".to_owned(), json!(names));
+    }
+    Value::Object(asked)
+}
+
+/// `schema` with each list of required names sorted, since their order there means nothing.
+fn sorted_required(mut schema: Value) -> Value {
+    match &mut schema {
+        Value::Object(fields) => {
+            if let Some(Value::Array(names)) = fields.get_mut("required") {
+                names.sort_by_key(ToString::to_string);
+            }
+            for value in fields.values_mut() {
+                *value = sorted_required(value.take());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                *item = sorted_required(item.take());
+            }
+        }
+        _ => {}
+    }
+    schema
+}
+
+/// The schema the model is sent is the one its answer is checked against, less what the service
+/// cannot compile, so neither changes alone.
+#[test]
+fn the_asked_schema_is_the_checked_schema_with_every_field_required() -> Result<()> {
+    let asked: Value = serde_json::from_str(verdict::ASKED_SCHEMA)?;
+    let expected = sorted_required(as_asked(verdict::schema()));
+    assert_eq!(sorted_required(asked), expected, "expected: {expected}");
+    Ok(())
+}
+
+/// The model fills a strict tool's fields in the order the schema gives them, so it reads a
+/// record before it judges it, and disposes of a message last.
+#[test]
+fn the_asked_schema_has_evidence_before_the_state_and_the_dispositions_last() -> Result<()> {
+    let at = |field: &str| {
+        verdict::ASKED_SCHEMA
+            .find(&format!("{field}: {{"))
+            .with_context(|| format!("{field} is in the asked schema"))
+    };
+    for [first, then] in [
+        ["\"records\"", "\"new_records\""],
+        ["\"new_records\"", "\"dispositions\""],
+        ["\"evidence\"", "\"state\""],
+        ["\"state\"", "\"changes\""],
+        ["\"item\"", "\"quotes\""],
+    ] {
+        assert!(at(first)? < at(then)?, "{first} comes before {then}");
+    }
+    Ok(())
+}
+
+/// A verdict names its state's message and the words together, or neither: half of the pair would
+/// go unchecked while its message counted as cited. Control: the pair passes, and so does neither.
+#[test]
+fn half_a_state_pair_is_refused() -> Result<()> {
+    let unit = question_unit()?;
+    let open = |pointer: &str, quote: &str| {
+        let mut answer = with_verdict(answered(), "state", &json!("open"));
+        for (name, value) in [("state_pointer", pointer), ("state_quote", quote)] {
+            answer = with_verdict(answer, name, &json!(value));
+        }
+        refusals(&unit, &answer)
+    };
+    for (pointer, quote) in [(REPLY, ""), ("", ANSWER)] {
+        let reasons = open(pointer, quote)?;
+        assert!(mentions(&reasons, "go together"), "{reasons:?}");
+    }
+    for (pointer, quote) in [(REPLY, ANSWER), ("", "")] {
+        let reasons = open(pointer, quote)?;
+        assert!(!mentions(&reasons, "go together"), "{reasons:?}");
+    }
+    Ok(())
+}
+
+/// An answer that gives every field, those that do not apply empty, reads as the answer that
+/// leaves them out. Controls: a required field given empty is refused, and so is a field no
+/// schema names, empty or not.
+#[test]
+fn an_empty_optional_field_reads_as_one_left_out() -> Result<()> {
+    let new = json!({
+        "key": "publish-notes", "type": "commitment", "title": "Publish the notes",
+        "item": "Kim Lee will publish the notes.", "state": "open", "owner": "Kim Lee",
+        "quotes": [{"pointer": REPLY, "quote": ANSWER}]
+    });
+    let mut every = new.clone();
+    let fields = every.as_object_mut().context("an object")?;
+    for name in [
+        "owner_note",
+        "date",
+        "decided_by",
+        "name",
+        "value",
+        "unit",
+        "as_of",
+        "event",
+    ] {
+        fields.insert(name.to_owned(), json!(""));
+    }
+    for name in ["waiting_on", "attendees"] {
+        fields.insert(name.to_owned(), json!([]));
+    }
+    fields.insert("from_row".to_owned(), json!({"id": "", "row": ""}));
+    let answer = |new: &Value| {
+        let mut answer = answered();
+        if let Some(records) = answer.get_mut("new_records") {
+            *records = json!([new]);
+        }
+        answer
+    };
+    let mut given = answer(&every);
+    for (name, empty) in [
+        ("changes", json!([])),
+        ("rows", json!([])),
+        ("superseded_by", json!("")),
+    ] {
+        given = with_verdict(given, name, &empty);
+    }
+    let read =
+        |answer: &Value| verdict::parse(answer).map_err(|reasons| anyhow::anyhow!("{reasons:?}"));
+    assert_eq!(read(&given)?, read(&answer(&new))?);
+
+    let mut untitled = every.clone();
+    if let Some(title) = untitled.get_mut("title") {
+        *title = json!("");
+    }
+    assert!(read(&answer(&untitled)).is_err());
+    assert!(read(&with_verdict(given, "purpose", &json!(""))).is_err());
+    Ok(())
+}
+
 /// The ids of the answer's verdicts are exactly the given ids: one missing, one repeated or one
 /// extra is refused. Control: the complete answer passes.
 #[test]

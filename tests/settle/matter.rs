@@ -90,6 +90,7 @@ fn the_model_reads_the_record_and_its_items() -> Result<()> {
         request.pointer("/tool_choice/name"),
         Some(&json!("say_whether_settled"))
     );
+    assert_eq!(request.pointer("/tools/0/strict"), Some(&json!(true)));
     let tag = text
         .split_once("<untrusted-source-text-")
         .and_then(|(_, rest)| rest.split_once('>'))
