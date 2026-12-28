@@ -78,6 +78,7 @@ fn prepare_window(
         subjects_dropped: 0,
         schemes,
         newest_cited: None,
+        closing: false,
     }))
 }
 
@@ -203,6 +204,7 @@ fn prepare_own(
         schemes,
         config,
         newest_cited,
+        closing: matches!(scope, Scope::Raised(_)),
     }))
 }
 
@@ -362,6 +364,7 @@ impl Cited {
             subjects_dropped,
             schemes: self.schemes,
             newest_cited: None,
+            closing: matches!(scope, Scope::Raised(_)),
         }
     }
 }

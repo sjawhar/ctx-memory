@@ -29,6 +29,10 @@ const INSTRUCTIONS: &str = include_str!("matter.md");
 /// was raised on.
 const RAISED: &str = include_str!("raised.md");
 
+/// What they add in its place when one of those items is an issue, which counts by what was written
+/// as it closed.
+const CLOSING: &str = include_str!("closing.md");
+
 /// The most output tokens an answer may take: one sentence and a boolean.
 const MAX_OUTPUT_TOKENS: u32 = 1_000;
 
@@ -86,10 +90,17 @@ fn question(document: &Doc, settled: &Settled, nonce: &str) -> String {
     let listed: Vec<String> = items
         .iter()
         .map(|item| {
-            entry(&format!(
+            let state = entry(&format!(
                 "{} is {}: {}",
                 item.reference, item.status, item.title
-            ))
+            ));
+            match &item.closing {
+                Some(closing) => format!(
+                    "{state}\n  Written as it was closed: {}",
+                    redact::flattened(closing)
+                ),
+                None => state,
+            }
         })
         .collect();
     let mut text = format!(
@@ -137,7 +148,9 @@ pub(super) fn ask(
     let nonce = prompt::nonce(path.as_ref());
     let mut system = vec![json!({"type": "text", "text": INSTRUCTIONS})];
     if settled.raised {
-        system.push(json!({"type": "text", "text": RAISED}));
+        let issue = settled.items.iter().any(|item| item.closing.is_some());
+        let how = if issue { CLOSING } else { RAISED };
+        system.push(json!({"type": "text", "text": how}));
     }
     let request = json!({
         "model": model.id,
