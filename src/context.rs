@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use crate::cli::GlobalArgs;
 use crate::config::{data_dir, locate_tree, state_base, DataDir, StateDir, TreeConfig, UserConfig};
 use crate::embed::{CachedEmbedder, Embedder, Embedding};
-use crate::index::Index;
+use crate::index::{Index, Unembedded};
 use crate::pointer::Schemes;
 use crate::tree::Tree;
 
@@ -276,6 +276,27 @@ impl Context {
             }
             Err(error) => eprintln!("keeping the search index across a reload: {error:#}"),
         }
+    }
+
+    /// A record the search index has no vector for, none of `but` ([`Index::unembedded`]); `None`
+    /// when there is none, or when the index is not built.
+    pub(crate) fn unembedded(&self, but: &BTreeSet<PathBuf>) -> Option<Unembedded> {
+        self.index.get()?.unembedded(&self.tree, but)
+    }
+
+    /// Gives the search index the vector of the record `made` was of ([`Index::embedded`]).
+    pub(crate) fn embedded(&mut self, made: &Unembedded, vector: Vec<f32>) {
+        if let Some(index) = self.index.get_mut() {
+            index.embedded(&self.tree, made, vector);
+        }
+    }
+
+    /// Makes `embedding` this tree's, so a test needs no model.
+    #[cfg(test)]
+    pub(crate) fn embed_with(&self, embedding: Embedding) -> Result<()> {
+        self.embedding
+            .set(embedding)
+            .map_err(|_| anyhow!("the embedder was already resolved"))
     }
 
     /// Returns this tree's embedder for meaning search, building it on first use.

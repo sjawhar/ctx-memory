@@ -43,13 +43,14 @@ impl Asked {
     }
 }
 
-/// What `GET /v1/context` is about: exactly one of a thread, a record, and a record read for
-/// what it tracks.
+/// What `GET /v1/context` is about: exactly one of a thread, a record, a record read for what it
+/// tracks, and a record read for where it was raised.
 #[derive(serde::Deserialize)]
 pub struct AskedScope {
     thread: Option<String>,
     record: Option<String>,
     tracked: Option<String>,
+    raised: Option<String>,
 }
 
 /// Answers `GET /v1/windows/{id}/context`.
@@ -71,8 +72,8 @@ pub async fn window_context(
     .await
 }
 
-/// Answers `GET /v1/context?thread=<pointer>`, `GET /v1/context?record=<path>` and `GET
-/// /v1/context?tracked=<path>`.
+/// Answers `GET /v1/context?thread=<pointer>`, `?record=<path>`, `?tracked=<path>` and
+/// `?raised=<path>`.
 pub async fn scoped_context(
     State(listener): State<Listener>,
     Extension(note): Extension<Note>,
@@ -80,17 +81,16 @@ pub async fn scoped_context(
     Query(named): Query<AskedScope>,
     headers: HeaderMap,
 ) -> Response {
-    let scope = match (named.thread, named.record, named.tracked) {
-        (Some(thread), None, None) if !thread.is_empty() => Scope::Thread(thread),
-        (None, Some(record), None) if !record.is_empty() => Scope::Record(record),
-        (None, None, Some(record)) if !record.is_empty() => Scope::Tracked(record),
-        _ => {
-            return error_response(
-                &listener.shared,
-                StatusCode::BAD_REQUEST,
-                "context needs exactly one nonempty thread, record or tracked record",
-            )
-        }
+    let scope = match (named.thread, named.record, named.tracked, named.raised) {
+        (Some(thread), None, None, None) if !thread.is_empty() => Scope::Thread(thread),
+        (None, Some(record), None, None) if !record.is_empty() => Scope::Record(record),
+        (None, None, Some(record), None) if !record.is_empty() => Scope::Tracked(record),
+        (None, None, None, Some(record)) if !record.is_empty() => Scope::Raised(record),
+        _ => return error_response(
+            &listener.shared,
+            StatusCode::BAD_REQUEST,
+            "context needs exactly one nonempty thread, record, tracked record or raised record",
+        ),
     };
     serve_context(
         listener,

@@ -12,6 +12,7 @@ mod kubernetes;
 pub mod request_log;
 pub mod write;
 
+use std::collections::BTreeSet;
 use std::future::IntoFuture as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -972,12 +973,16 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(300);
 /// went is kept for `/healthz`, and said on standard error: each failed pass, and a heartbeat
 /// while they succeed.
 ///
+/// After each pass it embeds, with the tree free, the records a large commit left without a
+/// vector ([`embed_changed`]).
+///
 /// The first pass waits for the index this copy built as it started ([`warm_index`]): a pass
 /// beside that build would replay the same windows a second time.
 fn follow(shared: Arc<Shared>, interval: u64) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let period = Duration::from_secs(interval.max(1));
         let mut heard: Option<std::time::Instant> = None;
+        let mut failed = BTreeSet::new();
         shared.index_ready().await;
         loop {
             tokio::time::sleep(period).await;
@@ -997,6 +1002,23 @@ fn follow(shared: Arc<Shared>, interval: u64) -> tokio::task::JoinHandle<()> {
                 None => {}
             }
             shared.followed(failure.is_some());
+            let embedding = Arc::clone(&shared);
+            let mut asked = std::mem::take(&mut failed);
+            let embedded = tokio::task::spawn_blocking(move || {
+                let embedded = embed_changed(&embedding, EMBED_FOR, &mut asked);
+                (embedded, asked)
+            })
+            .await;
+            let left = match embedded {
+                Ok((embedded, asked)) => {
+                    failed = asked;
+                    embedded.err().map(|error| format!("{error:#}"))
+                }
+                Err(error) => Some(format!("it stopped: {error}")),
+            };
+            if let Some(why) = left {
+                eprintln!("embedding the changed records: {}", one_line(&why));
+            }
         }
     })
 }
@@ -1169,6 +1191,48 @@ fn follow_once(shared: &Shared) -> Result<()> {
     };
     let indexed = dirs.and_then(|((data, state), keep)| index_windows(&data, &state, &keep));
     pulled.and(indexed)
+}
+
+/// How long the follow loop embeds for after a pass, but for the call it has begun: the next pull
+/// waits for it.
+const EMBED_FOR: Duration = Duration::from_secs(30);
+
+/// The failed calls in a row that end it sooner: the model is away, and not refusing one text.
+const EMBED_FAILURES: usize = 3;
+
+/// Embeds the records the search index has no vector for ([`crate::index::Index::carry`]), one at
+/// a time, for up to `most`. The tree is held only to read a record's text and to put its vector
+/// in, never for a call to the model, so a commit that changes thousands of records keeps no
+/// request waiting. What is left goes to the next pass. A record whose call fails joins `failed`,
+/// which one call hands to the next, and is asked for again once no other record waits: so a text
+/// the model always refuses keeps no other from its vector.
+///
+/// # Errors
+///
+/// Returns why the first call that failed did, once the others are made.
+fn embed_changed(shared: &Shared, most: Duration, failed: &mut BTreeSet<PathBuf>) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut first = None;
+    let mut in_a_row = 0;
+    while started.elapsed() < most && in_a_row < EMBED_FAILURES {
+        let next = shared.tree()?.unembedded(failed);
+        let Some(next) = next else {
+            failed.clear();
+            break;
+        };
+        match next.embed() {
+            Ok(vector) => {
+                shared.tree()?.embedded(&next, vector);
+                in_a_row = 0;
+            }
+            Err(error) => {
+                failed.insert(next.rel);
+                first.get_or_insert(error);
+                in_a_row += 1;
+            }
+        }
+    }
+    first.map_or(Ok(()), Err)
 }
 
 /// Where the tree as it is loaded now keeps the share's windows and this copy's index.
@@ -1396,6 +1460,7 @@ pub fn window_count(context: &Context) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::future::IntoFuture as _;
     use std::sync::Arc;
 
@@ -1405,9 +1470,11 @@ mod tests {
 
     use super::request_log::Starting;
     use super::{
-        dirs_of, follow_once, panic_line, ready, router, Identity, Listener, Places, Shared,
+        dirs_of, embed_changed, follow_once, panic_line, ready, router, Identity, Listener, Places,
+        Shared, EMBED_FAILURES, EMBED_FOR,
     };
     use crate::context::Context;
+    use crate::embed::{Embed, Embedding};
     use crate::pointer::Pointer;
     use crate::protocol;
     use crate::store::Store;
@@ -1719,6 +1786,195 @@ mod tests {
             found?.is_some(),
             "the pass did not index the window it found on the share"
         );
+        Ok(())
+    }
+
+    /// An embedder that notes, at each call, how many texts it got and whether the tree was free,
+    /// and refuses each text that holds what it is told to refuse. A call with no text is no call
+    /// to a model ([`crate::embed::CachedEmbedder`]), so it notes none.
+    #[derive(Default)]
+    struct Watching {
+        shared: std::sync::OnceLock<std::sync::Weak<Shared>>,
+        calls: std::sync::Mutex<Vec<(usize, bool)>>,
+        refuses: std::sync::Mutex<Option<&'static str>>,
+    }
+
+    impl Watching {
+        fn calls(&self) -> Vec<(usize, bool)> {
+            std::mem::take(&mut *super::unpoisoned(&self.calls))
+        }
+
+        fn refuse(&self, words: Option<&'static str>) {
+            *super::unpoisoned(&self.refuses) = words;
+        }
+    }
+
+    impl Embed for Watching {
+        fn model(&self) -> &'static str {
+            "watching-1"
+        }
+
+        fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            let shared = self.shared.get().and_then(std::sync::Weak::upgrade);
+            if let Some(shared) = shared.filter(|_| !texts.is_empty()) {
+                let free = shared.try_tree()?.is_some();
+                super::unpoisoned(&self.calls).push((texts.len(), free));
+            }
+            let refuses = *super::unpoisoned(&self.refuses);
+            if refuses.is_some_and(|words| texts.iter().any(|text| text.contains(words))) {
+                anyhow::bail!("the model refused it");
+            }
+            Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        }
+    }
+
+    /// A tree of `records` notes whose search index is built with [`Watching`], as a server holds
+    /// it, and that embedder, which notes only what it is asked after `prepare`.
+    fn watched(
+        label: &str,
+        records: usize,
+        prepare: impl FnOnce(&Watching),
+    ) -> Result<(std::path::PathBuf, Arc<Shared>, Arc<Watching>)> {
+        let id = format!("ctx-embed-{label}-{}", std::process::id());
+        let root = std::env::temp_dir().join(&id);
+        std::fs::create_dir_all(root.join("notes"))?;
+        std::fs::write(
+            root.join("ctx.toml"),
+            format!("version = 1\nid = \"{id}\"\n"),
+        )?;
+        notes(&root, 0..records, "The gateway ships in January.")?;
+        let watching = Arc::new(Watching::default());
+        prepare(&watching);
+        let context = Context::open_isolated(&root, &root.join("state"))?;
+        context.embed_with(Embedding::Ready(watching.clone()))?;
+        context.index()?;
+        let shared = Arc::new(Shared::new(context)?);
+        watching
+            .shared
+            .set(Arc::downgrade(&shared))
+            .map_err(|_| anyhow::anyhow!("the server was already set"))?;
+        Ok((root, shared, watching))
+    }
+
+    /// Writes the notes of these numbers, each saying `says`.
+    fn notes(root: &std::path::Path, numbers: std::ops::Range<usize>, says: &str) -> Result<()> {
+        for n in numbers {
+            let text = format!("---\ntitle: Note {n}\n---\n{says}\n");
+            std::fs::write(root.join(format!("notes/n{n:02}.md")), text)?;
+        }
+        Ok(())
+    }
+
+    /// How many records of the tree wait for a vector.
+    fn waiting(shared: &Shared) -> Result<usize> {
+        let tree = shared.tree()?;
+        let mut seen = BTreeSet::new();
+        while let Some(next) = tree.unembedded(&seen) {
+            seen.insert(next.rel);
+        }
+        Ok(seen.len())
+    }
+
+    /// A commit that changes many records is reloaded without a call to the model, and they are
+    /// embedded after it with the tree free, so no request waits for those calls. A write beside
+    /// that work makes no call either. Control: a commit of one record is embedded in the reload,
+    /// which holds the tree.
+    #[test]
+    fn a_large_commit_is_embedded_with_the_tree_free() -> Result<()> {
+        let records = 20;
+        let (root, shared, watching) = watched("large", records, |_| {})?;
+        notes(&root, 0..1, "The gateway ships in March.")?;
+        shared.tree()?.reload()?;
+        assert_eq!(watching.calls(), [(1, false)], "the control");
+
+        notes(&root, 0..records, "The gateway ships in February.")?;
+        shared.tree()?.reload()?;
+        notes(&root, 0..1, "The gateway ships in April.")?;
+        shared.tree()?.reload()?;
+        let mut failed = BTreeSet::new();
+        embed_changed(&shared, std::time::Duration::ZERO, &mut failed)?;
+        assert_eq!(watching.calls(), [], "a reload, or a pass with no time");
+        assert_eq!(waiting(&shared)?, records);
+        embed_changed(&shared, EMBED_FOR, &mut failed)?;
+        let left = waiting(&shared)?;
+        std::fs::remove_dir_all(&root)?;
+        assert_eq!(watching.calls(), vec![(1, true); records]);
+        assert_eq!(left, 0);
+        Ok(())
+    }
+
+    /// A call that fails in a reload costs its record its vector until a later pass, and the index
+    /// stays. As many refused texts as end a pass, ahead of every other record, keep none of the
+    /// others from its vector, and the pass says why one was refused.
+    #[test]
+    fn a_failed_call_costs_no_other_record_its_vector() -> Result<()> {
+        let records = 20;
+        let (root, shared, watching) = watched("refused", records, |_| {})?;
+        watching.refuse(Some("March"));
+        notes(&root, 0..EMBED_FAILURES, "The gateway ships in March.")?;
+        shared.tree()?.reload()?;
+        assert_eq!(waiting(&shared)?, EMBED_FAILURES, "the index went");
+
+        let others = EMBED_FAILURES..records;
+        notes(&root, others, "The gateway ships in February.")?;
+        shared.tree()?.reload()?;
+        watching.calls();
+        let mut failed = BTreeSet::new();
+        let refused = embed_changed(&shared, EMBED_FOR, &mut failed).err();
+        let refused = refused.map(|error| format!("{error:#}"));
+        assert_eq!(
+            refused.as_deref(),
+            Some("embedding notes/n00.md: the model refused it")
+        );
+        assert_eq!(watching.calls().len(), EMBED_FAILURES);
+        embed_changed(&shared, EMBED_FOR, &mut failed)?;
+        assert_eq!(waiting(&shared)?, EMBED_FAILURES);
+
+        // No other waits now, so each is asked for again.
+        assert!(embed_changed(&shared, EMBED_FOR, &mut failed).is_err());
+        watching.refuse(None);
+        embed_changed(&shared, EMBED_FOR, &mut failed)?;
+        embed_changed(&shared, EMBED_FOR, &mut failed)?;
+        let left = waiting(&shared)?;
+        std::fs::remove_dir_all(&root)?;
+        assert_eq!(left, 0);
+        Ok(())
+    }
+
+    /// An index built while the model refused a text gives matches by text alone, with a notice,
+    /// and a commit does not build it again. It searches by meaning once every record it holds has
+    /// its vector, whether the last one without was embedded or deleted.
+    #[test]
+    fn an_index_built_without_the_model_is_embedded_later() -> Result<()> {
+        let records = 5;
+        for deleted in [false, true] {
+            let (root, shared, watching) =
+                watched("away", records, |model| model.refuse(Some("Note 4")))?;
+            let found = || -> Result<(usize, bool)> {
+                let hits = shared.tree()?.index()?.search("harbour", 0)?;
+                Ok((hits.hits.len(), hits.notice.is_some()))
+            };
+            notes(&root, 0..1, "The gateway ships in March.")?;
+            shared.tree()?.reload()?;
+            assert_eq!(found()?, (0, true));
+            assert_eq!(watching.calls(), [], "a reload or a search asked the model");
+            let mut failed = BTreeSet::new();
+            assert!(embed_changed(&shared, EMBED_FOR, &mut failed).is_err());
+            assert_eq!(waiting(&shared)?, 1);
+            assert_eq!(found()?, (0, true), "one record still waits");
+            let left = if deleted {
+                std::fs::remove_file(root.join("notes/n04.md"))?;
+                shared.tree()?.reload()?;
+                records - 1
+            } else {
+                watching.refuse(None);
+                embed_changed(&shared, EMBED_FOR, &mut failed)?;
+                records
+            };
+            let after = found()?;
+            std::fs::remove_dir_all(&root)?;
+            assert_eq!(after, (left, false), "deleted: {deleted}");
+        }
         Ok(())
     }
 

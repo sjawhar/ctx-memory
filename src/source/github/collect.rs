@@ -2442,6 +2442,7 @@ impl Governor {
     /// Handles a rate refusal; returns true only when the refused request may be retried.
     fn pause(&mut self, refusal: &Throttled, retried: bool, reason: UnreadReason) -> bool {
         if refusal.remaining == Some(0) && !retried {
+            eprintln!("github: GitHub limited the request rate: the installation's budget is spent ({}, remaining 0); the source sends this installation no request until the budget resets", refusal.status);
             return false;
         }
         let wait = secondary_wait(refusal.retry_after, refusal.remaining);

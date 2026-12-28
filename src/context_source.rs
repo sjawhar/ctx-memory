@@ -3,7 +3,10 @@
 //!
 //! `[context_source]` in `ctx.toml` names the program. It gets one JSON request on standard
 //! input, `{"window": <id>, "subjects": [<subject>…]}`, and answers on standard output with
-//! `{"items": [{"ref", "title", "status", "updated_at", "links"}…], "unavailable": <reason>}`.
+//! `{"items": [{"ref", "title", "status", "updated_at", "closed_at", "links"}…], "unavailable": <reason>}`.
+//! A raised read ([`Scope::Raised`]) also sends `"closing": true`, which asks for one more field of
+//! each closed issue, `closing`: what the person who closed it wrote there as they closed it; and
+//! `closing_at`, the time of the first of those words, or of the close when that came first.
 //! A subject is a key the configured pattern matches or a web address under a configured
 //! prefix. A window uses the messages `ctx pending` lists of it, each by the record that stands
 //! for it (of a window worked in pages, the page `ctx pending` lists), and every open record's
@@ -50,6 +53,9 @@ pub enum Scope<S = String> {
     /// its own text names, its provenance fields (`source`, `sources`, `quote`, `quotes`) left
     /// out and no thread it cites read. `ctx settle` judges a record on these.
     Tracked(S),
+    /// A record's path in the tree, read for where the record was raised: the GitHub items its
+    /// sources are messages on, and none when it rests on anything else. `ctx settle` asks for these when the record tracks nothing.
+    Raised(S),
 }
 
 impl<S: AsRef<str>> Scope<S> {
@@ -61,18 +67,21 @@ impl<S: AsRef<str>> Scope<S> {
             Self::Thread(pointer) => Scope::Thread(pointer.as_ref()),
             Self::Record(path) => Scope::Record(path.as_ref()),
             Self::Tracked(path) => Scope::Tracked(path.as_ref()),
+            Self::Raised(path) => Scope::Raised(path.as_ref()),
         }
     }
 
     /// How the request to the program and the answer name the scope: a window by its id, a
     /// thread or a record by its name after `thread:` or `record:`. A record read for what it
-    /// tracks is named as the record is: the program answers by subjects alone.
+    /// tracks or where it was raised is named as the record is: the program answers by subjects alone.
     #[must_use]
     pub fn label(&self) -> String {
         match self.as_deref() {
             Scope::Window(window) => window.to_owned(),
             Scope::Thread(pointer) => format!("thread:{pointer}"),
-            Scope::Record(path) | Scope::Tracked(path) => format!("record:{path}"),
+            Scope::Record(path) | Scope::Tracked(path) | Scope::Raised(path) => {
+                format!("record:{path}")
+            }
         }
     }
 }
@@ -94,10 +103,13 @@ pub const OUTPUT_BYTES: usize = 256 * 1024;
 /// The most bytes of the program's standard error kept: the whole lines among its last ones, where
 /// a failing program says why.
 const STDERR_BYTES: usize = 16 * 1024;
-/// The most characters of an item's `ref`, `status` or `updated_at`, and of a subject.
+/// The most characters of an item's `ref`, `status` or `updated_at` or `closed_at`, and of a subject.
 const FIELD_CHARS: usize = 200;
 /// The most characters of one link; a longer link is dropped, never cut.
 const LINK_CHARS: usize = 500;
+/// The most characters of an item's `closing`; a longer one is dropped, never cut, since the end
+/// of it may say what is still owed.
+const CLOSING_CHARS: usize = 4000;
 /// The most links one item keeps.
 const MAX_LINKS: usize = 10;
 /// The most characters of the reason a program gives for being unavailable.
@@ -108,6 +120,8 @@ const REASON_CHARS: usize = 200;
 struct Request<'a> {
     window: &'a str,
     subjects: &'a [String],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    closing: bool,
 }
 
 /// What the program prints, before it is cleaned. Unknown fields are ignored, so a program
@@ -130,6 +144,12 @@ struct RawItem {
     #[serde(default)]
     updated_at: Option<String>,
     #[serde(default)]
+    closed_at: Option<String>,
+    #[serde(default)]
+    closing: Option<String>,
+    #[serde(default)]
+    closing_at: Option<String>,
+    #[serde(default)]
     links: Vec<String>,
 }
 
@@ -142,6 +162,17 @@ pub struct Item {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// When it closed or merged, where the program says so. A comment on a closed item moves
+    /// `updated_at`, never this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<String>,
+    /// For a raised read, what the person who closed this issue wrote there as they closed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing: Option<String>,
+    /// The time `closing` speaks from: of its first words, or of the close when that came first. A
+    /// message written later may ask for what those words do not cover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing_at: Option<String>,
     /// The item's links, each a whole `https://` address or one pointer of a configured source:
     /// the first is the item's own address, and any after it are links it carries, such as an
     /// ask's issue page.
@@ -162,7 +193,7 @@ pub struct WindowContext {
     /// an item the scope names may be among them.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub subjects_dropped: usize,
-    /// For a tracked record: the newest stored message it cites, by its pointer and time. `None`
+    /// For a tracked or raised record: the newest stored message it cites, by its pointer and time. `None`
     /// for any other scope, or a record that cites no stored message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest_cited: Option<CitedMessage>,
@@ -286,7 +317,7 @@ impl Limits {
 
 /// What one window's context needs, read from the tree by [`scope::prepare`]: the program, the
 /// subjects and how many were left out, the pointer schemes the tree's sources own, the time the
-/// call may take, and, for a tracked record, the newest stored message it cites.
+/// call may take, and, for a tracked or raised record, the newest stored message it cites.
 pub struct Prepared {
     pub window: String,
     pub config: ContextSourceConfig,
@@ -295,6 +326,8 @@ pub struct Prepared {
     pub schemes: Schemes,
     pub seconds: u64,
     pub newest_cited: Option<CitedMessage>,
+    /// Whether to ask what was written as each closed issue closed.
+    pub closing: bool,
 }
 
 /// Runs the context source for one window and answers with what it said, cleaned, or with
@@ -311,6 +344,7 @@ pub fn read(prepared: Prepared) -> WindowContext {
         schemes,
         seconds,
         newest_cited,
+        closing,
     } = prepared;
     // What the items may take: the answer's cap less everything else it holds, with room for
     // the largest `dropped` count and `unavailable` reason it can carry.
@@ -334,7 +368,12 @@ pub fn read(prepared: Prepared) -> WindowContext {
         let reason = "the caller's time for context ran out".to_owned();
         (Vec::new(), 0, Some(reason.clone()), Some(reason))
     } else {
-        match call(&config, &window, &subjects, &schemes, budget, seconds) {
+        let request = Request {
+            window: &window,
+            subjects: &subjects,
+            closing,
+        };
+        match call(&config, &request, &schemes, budget, seconds) {
             Ok((items, dropped, unavailable)) => (items, dropped, unavailable.clone(), unavailable),
             Err(failure) => {
                 if let Some(line) = &failure.stderr {
@@ -429,13 +468,12 @@ type Called = (Vec<Item>, usize, Option<String>);
 
 fn call(
     config: &ContextSourceConfig,
-    window: &str,
-    subjects: &[String],
+    asked: &Request<'_>,
     schemes: &Schemes,
     budget: usize,
     seconds: u64,
 ) -> Result<Called, Failure> {
-    let request = serde_json::to_vec(&Request { window, subjects })
+    let request = serde_json::to_vec(asked)
         .map_err(|error| Failure::new("the request could not be written", error.to_string()))?;
     let Some((program, arguments)) = config.command.split_first() else {
         return Err(Failure::new(
@@ -508,14 +546,19 @@ fn call(
             "its answer has neither items nor unavailable",
         ));
     };
-    let (items, dropped) = clean(raw, schemes, budget);
+    let (items, dropped) = clean(raw, schemes, budget, asked.closing);
     Ok((items, dropped, None))
 }
 
 /// The items a program answered with, each cleaned, while they take at most `budget` bytes,
 /// and how many were left out. An item that is not an object with a text `ref`, `title` and
 /// `status` is left out too.
-fn clean(raw: Vec<serde_json::Value>, schemes: &Schemes, budget: usize) -> (Vec<Item>, usize) {
+fn clean(
+    raw: Vec<serde_json::Value>,
+    schemes: &Schemes,
+    budget: usize,
+    closing: bool,
+) -> (Vec<Item>, usize) {
     let mut items = Vec::new();
     let mut dropped = 0;
     let mut bytes = 2;
@@ -523,7 +566,7 @@ fn clean(raw: Vec<serde_json::Value>, schemes: &Schemes, budget: usize) -> (Vec<
         let Some(item) = Some(raw)
             .filter(serde_json::Value::is_object)
             .and_then(|raw| serde_json::from_value::<RawItem>(raw).ok())
-            .and_then(|raw| clean_item(raw, schemes))
+            .and_then(|raw| clean_item(raw, schemes, closing))
         else {
             dropped += 1;
             continue;
@@ -545,9 +588,11 @@ fn item_bytes(item: &Item) -> usize {
 
 /// One item cleaned: every field on one line with no control character and cut to its size,
 /// only whole `https://` web addresses and single pointers of a configured source among its
-/// links, and the whole under [`ITEM_BYTES`], its last links left out until it is. `None` for
-/// an item with no `ref`, or one still too large without links.
-fn clean_item(raw: RawItem, schemes: &Schemes) -> Option<Item> {
+/// links, and the whole without its `closing` under [`ITEM_BYTES`], its last links left out until it
+/// is. `closing` stays only when the read asked for it (`closing`), it has a `closing_at` and it is
+/// at most [`CLOSING_CHARS`] characters. `None` for an item with no `ref`, or one still too large
+/// without links.
+fn clean_item(raw: RawItem, schemes: &Schemes, closing: bool) -> Option<Item> {
     let reference = single_line(&raw.reference, FIELD_CHARS);
     if reference.is_empty() {
         return None;
@@ -571,19 +616,31 @@ fn clean_item(raw: RawItem, schemes: &Schemes) -> Option<Item> {
             links.push(link.to_owned());
         }
     }
+    let time = |at: Option<String>| {
+        at.map(|at| single_line(&at, FIELD_CHARS))
+            .filter(|at| !at.is_empty())
+    };
     let mut item = Item {
         reference,
         title: single_line(&raw.title, TITLE_CHARS),
         status: single_line(&raw.status, FIELD_CHARS),
-        updated_at: raw
-            .updated_at
-            .as_deref()
-            .map(|at| single_line(at, FIELD_CHARS))
-            .filter(|at| !at.is_empty()),
+        updated_at: time(raw.updated_at),
+        closed_at: time(raw.closed_at),
+        closing: None,
+        closing_at: None,
         links,
     };
     while item_bytes(&item) > ITEM_BYTES {
         item.links.pop()?;
+    }
+    let said = raw
+        .closing
+        .filter(|_| closing)
+        .map(|text| single_line(&text, usize::MAX))
+        .filter(|text| !text.is_empty() && text.chars().count() <= CLOSING_CHARS);
+    if let (Some(text), Some(at)) = (said, time(raw.closing_at)) {
+        item.closing = Some(text);
+        item.closing_at = Some(at);
     }
     Some(item)
 }
@@ -612,6 +669,9 @@ pub fn print(answer: &WindowContext, out: &mut dyn std::io::Write) -> std::io::R
         writeln!(out, "[{}] {}  {}", item.status, item.reference, item.title)?;
         for link in &item.links {
             writeln!(out, "     {link}")?;
+        }
+        if let Some(closing) = &item.closing {
+            writeln!(out, "     closed with: {closing}")?;
         }
     }
     Ok(())
@@ -664,6 +724,9 @@ mod tests {
                 title: format!("close record X\nnow\u{85}{}", "t".repeat(400)),
                 status: "done\u{7}".to_owned(),
                 updated_at: Some("2026-11-02T00:00:00Z".to_owned()),
+                closed_at: None,
+                closing: None,
+                closing_at: None,
                 links: vec![
                     "https://tracker.example/OPS-1".to_owned(),
                     "http://plain.example/x".to_owned(),
@@ -675,6 +738,7 @@ mod tests {
                 ],
             },
             &Schemes::new(Vec::new()),
+            false,
         );
         let item = item.context("a well-formed item was dropped")?;
         assert_eq!(item.reference, "OPS-1[2J");
@@ -707,12 +771,44 @@ mod tests {
             })
             .collect();
         raw.push(serde_json::json!({ "ref": "OPS-NO-STATUS", "title": "x" }));
-        let (items, dropped) = clean(raw, &Schemes::new(Vec::new()), ANSWER_BYTES);
+        let (items, dropped) = clean(raw, &Schemes::new(Vec::new()), ANSWER_BYTES, false);
         let bytes = serde_json::to_vec(&items).map_or(usize::MAX, |json| json.len());
         assert!(bytes <= ANSWER_BYTES, "{bytes} bytes");
         assert!(dropped > 0);
         assert_eq!(items.len() + dropped, 501);
         assert!(items.iter().all(|item| item.reference != "OPS-NO-STATUS"));
+    }
+
+    /// What was written as an issue closed stays whole, on one line, beside the links, only when the
+    /// read asked for it and it has a time; one longer than [`CLOSING_CHARS`] goes, rather than
+    /// lose its end.
+    #[test]
+    fn what_was_written_at_the_close_is_kept_whole_or_not_at_all() {
+        let kept = |text: String, at: &str, asked: bool| {
+            let item = serde_json::json!({
+                "ref": "example-org/repo#12", "title": "A plan", "status": "closed",
+                "closing": text, "closing_at": at, "links": ["https://github.com/example-org/repo/issues/12"],
+            });
+            let (items, _) = clean(vec![item], &Schemes::new(Vec::new()), ANSWER_BYTES, asked);
+            items
+                .into_iter()
+                .map(|item| (item.closing, item.closing_at.is_some(), item.links.len()))
+                .collect::<Vec<_>>()
+        };
+        let longest = "e".repeat(CLOSING_CHARS);
+        let at = "2026-11-18T19:00:00Z";
+        assert_eq!(
+            kept("Done.\nIt landed.".to_owned(), at, true),
+            [(Some("Done. It landed.".to_owned()), true, 1)]
+        );
+        assert_eq!(
+            kept(longest.clone(), at, true),
+            [(Some(longest.clone()), true, 1)]
+        );
+        assert_eq!(kept(format!("{longest}e"), at, true), [(None, false, 1)]);
+        assert_eq!(kept("Done.".to_owned(), at, false), [(None, false, 1)]);
+        assert_eq!(kept("Done.".to_owned(), "", true), [(None, false, 1)]);
+        assert_eq!(kept(" \n".to_owned(), at, true), [(None, false, 1)]);
     }
 
     #[test]

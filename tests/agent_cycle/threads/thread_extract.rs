@@ -332,6 +332,18 @@ fn thread_branch() -> Result<String> {
     Ok(branch.to_owned())
 }
 
+/// `run-cycle.sh`'s own text of its function `name`, whole.
+fn runner_function(name: &str) -> Result<String> {
+    let source = runner("run-cycle.sh")?;
+    let (_, body) = source
+        .split_once(&format!("\n{name}() {{\n"))
+        .with_context(|| format!("the start of {name}"))?;
+    let (body, _) = body
+        .split_once("\n}\n")
+        .with_context(|| format!("the end of {name}"))?;
+    Ok(format!("{name}() {{\n{body}\n}}\n"))
+}
+
 /// Thread mode does not intercept a maintenance pass. The branch below is taken directly from
 /// the entrypoint, so the test fails if maintenance starts extract instead of continuing.
 #[test]
@@ -357,10 +369,11 @@ fn maintenance_in_thread_mode_does_not_start_extraction() -> Result<()> {
 #[test]
 fn thread_mode_names_the_key_file_for_ctx_extract() -> Result<()> {
     let branch = thread_branch()?;
+    let give = runner_function("give_ctx_the_model_credential")?;
     let program = format!(
         "set -eu\nCTX_INGEST_MODE=threads\npass=\nrelease_key=\nreplay_file=\n\
          KEY_FILE=/run/ctx-agent/model-key\nunset CTX_MODEL_KEY_FILE\n\
-         prepare_model_key() {{ :; }}\n\
+         prepare_model_key() {{ :; }}\n{give}\
          run_threads() {{ sh -c 'printf %s \"${{CTX_MODEL_KEY_FILE-unset}}\"'; }}\n{branch}\n"
     );
     let output = Command::new("sh").arg("-c").arg(program).output()?;
@@ -375,20 +388,15 @@ fn thread_mode_names_the_key_file_for_ctx_extract() -> Result<()> {
 #[test]
 fn thread_mode_passes_the_metadata_switch_not_a_key_file() -> Result<()> {
     let branch = thread_branch()?;
-    let source = runner("run-cycle.sh")?;
-    let (_, prepare) = source
-        .split_once("prepare_model_key() {\n")
-        .context("key preparation")?;
-    let (prepare, _) = prepare
-        .split_once("\n}\n")
-        .context("end of key preparation")?;
+    let prepare = runner_function("prepare_model_key")?;
+    let give = runner_function("give_ctx_the_model_credential")?;
     let root = scratch("metadata-key-file")?;
     let key_file = root.join("model-key");
     let program = format!(
         "set -eu\nCTX_INGEST_MODE=threads\npass=\nreplay_file=\n\
          CTX_MODEL_TOKEN=metadata\n\
          unset ANTHROPIC_API_KEY CTX_MODEL_KEY_FILE\n\
-         prepare_model_key() {{\n{prepare}\n}}\n\
+         {prepare}{give}\
          run_threads() {{ sh -c 'printf \"%s:%s\" \"$CTX_MODEL_TOKEN\" \"${{CTX_MODEL_KEY_FILE-unset}}\"'; }}\n{branch}\n"
     );
     let output = Command::new("sh")

@@ -1,20 +1,32 @@
-//! `ctx settle`: closes an open record by rule, with no model call.
+//! `ctx settle`: closes an open record once the items it tracks are settled and the model reads
+//! that they settle it.
 //!
 //! The tree's `[settle]` table ([`SettleConfig`]) maps a record type and the status of an item it
 //! tracks, as the context source answers it, to the record's new status. A record tracks the
 //! items its own text names: the subjects its body and its frontmatter name, its provenance
 //! (`source`, `sources`, `quote`, `quotes`) left out and no thread it cites read
-//! ([`Scope::Tracked`]). A commitment or a question closes only when every subject it names came
-//! back as an item with a status its type maps. It gains that status, one body line for each item,
-//! `Closed by state: <ref> is <status> (read <UTC date>)`, and the item's web address as a tier 3
-//! source of that line. When its items map to more than one status, a status other than `closed`
-//! wins over `closed` (a merged pull request and the issue it closed make a commitment
-//! `completed`); any other mix closes nothing.
+//! ([`Scope::Tracked`]). A record that tracks nothing is read against the GitHub items its
+//! provenance cites, where it was raised ([`Scope::Raised`]), when each of them is a pull request, or
+//! an issue whose closer wrote there as they closed it.
+//! A commitment or a question can close only when each of those items has a status its type maps.
+//! When they map to more than one status, a status other than `closed` wins over `closed` (a merged
+//! pull request and the issue it closed make a commitment `completed`); any other mix closes
+//! nothing.
 //!
-//! A record is left as it is, and counted left with no line, when it names no item, an item whose
-//! status the table's `open` list names (an item still open: `open` alone when the list is
-//! unset), or the table names no rule for its type. It is left and counted unreadable, with why,
-//! when a subject came back with no item, an item is `unknown` or has a status the table neither
+//! A record often names an item it does not turn on, and no field says so. So the model reads each
+//! record that can close, with its items and the subjects that came back with no item, and
+//! answers whether the items settle it ([`matter`]). When they do, the record gains the status,
+//! one body line for each item, `Closed by state: <ref> is <status> (read <UTC date>)`, and the
+//! item's web address as a tier 3 source of that line. When they do not, it stays open and gains
+//! one line, `Still open: <ref> is <status> (read <UTC date>): <reason>`, and no later pass asks
+//! about it again while its items keep those states. A record whose call failed is unreadable, and
+//! after [`FAILED_CALLS`] such calls in a row the pass asks no more and ends with exit code 1.
+//!
+//! A record is left as it is, and counted left with no line, when it names no item and was not
+//! raised on such items alone, when one of its items has a status the table's `open` list names
+//! (an item still open: `open` alone when the list is unset), or when the table names no rule for
+//! its type. It is left and counted unreadable, with why,
+//! when no subject came back with an item, an item is `unknown` or has a status the table neither
 //! maps nor lists as open, its items map to two statuses other than `closed`, or it names as many
 //! subjects as one context read sends.
 //!
@@ -42,8 +54,10 @@
 
 mod edit;
 mod judge;
+mod matter;
 pub(crate) mod meeting;
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -55,7 +69,8 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::config::{MeetingSettle, SettleConfig, TreeConfig};
-use crate::context_source::{Item, Limits, Scope};
+use crate::context_source::{Limits, Scope};
+use crate::extract::model::Model;
 use crate::extract_toml::EXTRACT_FILE;
 use crate::open::{is_listed, OpenKind};
 use crate::output::{self, printable, Outcome, Sink};
@@ -72,6 +87,15 @@ pub const DATE_PASSED: &str = "Date passed; no source read shows it was held or 
 /// How the line a closed record gains for each item starts, `Closed by state: <ref> is <status>
 /// (read <UTC date>)`, by which a later pass knows a pass closed it.
 pub const CLOSED_BY_STATE: &str = "Closed by state:";
+
+/// How the line starts that a record gains when the model reads that its settled items do not
+/// settle it: `Still open: <ref> is <status>[, …] (read <UTC date>): <reason>`. A later pass knows
+/// by it that these items in these states were read, and no subject of a record is taken from it.
+pub const STILL_OPEN: &str = "Still open:";
+
+/// The calls in a row that fail past their retries before a pass asks the model no more and ends
+/// with exit code 1, so its runner tries it again.
+const FAILED_CALLS: u8 = 3;
 
 /// The slices of the daily pass: one for each hour of a UTC day.
 pub const SLICES: u8 = 24;
@@ -206,8 +230,9 @@ pub struct Report {
     pub unconfirmed: Vec<Unconfirmed>,
     /// The records and meetings the pass read and left as they were, those in `kept` among them.
     pub left: usize,
-    /// The records the pass left open although their items are settled, and why: a pass closed
-    /// it before and it was reopened, or it changed after its item did.
+    /// The records the pass left open although their items are settled, and why: the model reads
+    /// that they do not settle it, now or in an earlier pass, a pass closed it before and it was
+    /// reopened, or it changed after its item did.
     pub kept: Vec<Noted>,
     pub unreadable: Vec<Noted>,
     /// Why the meeting rule read no meeting of the slice, when it read none.
@@ -215,12 +240,13 @@ pub struct Report {
     pub meetings_unread: Option<String>,
 }
 
-/// A record the pass closed: its new status and each item that settled it.
+/// A record the pass closed: its new status, each item that settled it, and the model's reason.
 #[derive(Debug, Serialize)]
 pub struct Closed {
     pub path: String,
     pub status: String,
     pub items: Vec<SettledItem>,
+    pub reason: String,
 }
 
 /// One item that settled a record, as the context source answered it.
@@ -266,7 +292,8 @@ fn unreadable(why: impl Into<String>) -> Verdict {
 ///
 /// Returns an error, with nothing written, when a list the pass works from cannot be read: the
 /// rules, an `extract.toml` the meeting rule needs, an open list, the marker, or the meetings,
-/// which need a server of [`protocol::OPEN_KIND_SINCE`] or later. A record the pass cannot judge
+/// which need a server of [`protocol::OPEN_KIND_SINCE`] or later; or when the table maps a record
+/// type and a setting the model call needs is missing. A record the pass cannot judge
 /// or write is no error: the report counts it unreadable, with why.
 pub fn run(
     client: &Client,
@@ -279,11 +306,16 @@ pub fn run(
         dry_run: arguments.dry_run,
         ..Report::default()
     };
+    let mut outcome = Outcome::Pass;
     if let Some(rules) = read_rules(client)? {
         report.table = true;
+        let maps_records = !(rules.table.commitment.is_empty() && rules.table.question.is_empty());
         let pass = Pass {
             client,
             session,
+            model: maps_records.then(Model::from_env).transpose()?,
+            calls: RefCell::default(),
+            failed_calls: Cell::new(0),
             rules: &rules,
             read_date: Utc::now().date_naive(),
             dry_run: arguments.dry_run,
@@ -307,6 +339,12 @@ pub fn run(
         };
         for listed in records.values() {
             tally(&mut report, &listed.path, pass.settle_record(listed));
+            for call in pass.calls.borrow_mut().drain(..) {
+                writeln!(sink.err, "{call}")?;
+            }
+        }
+        if pass.failed_calls.get() >= FAILED_CALLS {
+            outcome = Outcome::Code(1);
         }
         if let Some((rule, meetings)) = meetings {
             match meetings.marker_day {
@@ -328,7 +366,7 @@ pub fn run(
         }
     }
     output::emit(sink, json, "settle", &report, print)?;
-    Ok(Outcome::Pass)
+    Ok(outcome)
 }
 
 fn tally(report: &mut Report, path: &str, verdict: Verdict) {
@@ -369,9 +407,10 @@ pub fn print(report: &Report, out: &mut dyn Write) -> std::io::Result<()> {
             .collect();
         writeln!(
             out,
-            "settle: closed {}: {}",
+            "settle: closed {}: {}: {}",
             printable(&closed.path),
-            printable(&items.join(", "))
+            printable(&items.join(", ")),
+            printable(&closed.reason)
         )?;
     }
     for kept in &report.kept {
@@ -498,6 +537,13 @@ enum Guard<'a> {
 struct Pass<'a> {
     client: &'a Client,
     session: &'a str,
+    /// The model that reads each record whose items are settled; none when the table maps no
+    /// record type.
+    model: Option<Model>,
+    /// The `message_end` line of each call since the last record, which goes to standard error.
+    calls: RefCell<Vec<Value>>,
+    /// The calls in a row, up to the last one, that failed past their retries.
+    failed_calls: Cell<u8>,
     rules: &'a Rules,
     read_date: NaiveDate,
     dry_run: bool,
@@ -629,18 +675,19 @@ impl Pass<'_> {
             "question" => &self.rules.table.question,
             _ => return Verdict::Left,
         };
-        if rule.is_empty() {
+        let Some(model) = self.model.as_ref().filter(|_| !rule.is_empty()) else {
             return Verdict::Left;
-        }
+        };
         let path = listed.path.as_str();
         self.rewrite(path, &Guard::Shown, |document| {
             if !(is_listed(document, None) && document.front.kind.as_deref() == Some(kind)) {
                 return Err(Verdict::Left);
             }
-            let (status, items) = self.judge(rule, kind, document)?;
+            let settled = self.judge(rule, kind, document)?;
+            let judge::Settled { status, items, .. } = &settled;
             let mut lines = Vec::with_capacity(items.len());
             let mut sources = Vec::with_capacity(items.len());
-            for item in &items {
+            for item in items {
                 let Some(source) = item
                     .links
                     .iter()
@@ -663,11 +710,20 @@ impl Pass<'_> {
                 .zip(&sources)
                 .map(|(line, source)| Quote { line, source })
                 .collect();
-            let text = edited(document, &status, &quotes, &lines)
+            // Built before the model is asked, so a record no pass can write costs no call.
+            let text = edited(document, status, &quotes, &lines)
                 .ok_or_else(|| unreadable("its frontmatter cannot be changed in place"))?;
+            let answer = self.ask(model, document, &settled)?;
+            if !answer.settled {
+                let line = matter::still_open(items, self.read_date, &answer.reason);
+                let open = document.front.status.as_deref().unwrap_or_default();
+                let text = edited(document, open, &[], std::slice::from_ref(&line))
+                    .ok_or_else(|| unreadable("its frontmatter cannot be changed in place"))?;
+                return Ok((text, Verdict::Kept(line)));
+            }
             let closed = Closed {
                 path: path.to_owned(),
-                status,
+                status: status.clone(),
                 items: items
                     .iter()
                     .map(|item| SettledItem {
@@ -675,32 +731,61 @@ impl Pass<'_> {
                         status: item.status.clone(),
                     })
                     .collect(),
+                reason: answer.reason,
             };
             Ok((text, Verdict::Closed(closed)))
         })
     }
 
-    /// The status `document`, a `kind`, takes by `rule`, its type's rule, and the items that
-    /// settle it, as the context of what it tracks answers them; or what the pass decides when
-    /// it does not close.
+    /// The model's answer to whether the items of `settled` settle `document` ([`matter::ask`]), or
+    /// the record unreadable when the call failed, or when the last [`FAILED_CALLS`] calls did and this one
+    /// is not made.
+    fn ask(
+        &self,
+        model: &Model,
+        document: &Doc,
+        settled: &judge::Settled,
+    ) -> std::result::Result<matter::Answer, Verdict> {
+        let failed = self.failed_calls.get();
+        if failed >= FAILED_CALLS {
+            return Err(unreadable(format!(
+                "the last {failed} model calls failed, so the model was not asked"
+            )));
+        }
+        let mut log = |call| self.calls.borrow_mut().push(call);
+        let answer = matter::ask(model, self.session, document, settled, &mut log);
+        self.failed_calls
+            .set(if answer.is_ok() { 0 } else { failed + 1 });
+        answer.map_err(unreadable)
+    }
+
+    /// The status `document`, a `kind`, takes by `rule`, its type's rule, and its items, all
+    /// settled, as the context of what it tracks answers them, or, when it tracks nothing, that of
+    /// where it was raised; or what the pass decides when they are not.
     fn judge(
         &self,
         rule: &BTreeMap<String, String>,
         kind: &str,
         document: &Doc,
-    ) -> std::result::Result<(String, Vec<Item>), Verdict> {
+    ) -> std::result::Result<judge::Settled, Verdict> {
         let path = document.rel.to_string_lossy();
-        let context = self
-            .client
-            .context(Scope::Tracked(path.as_ref()), Limits::default())
-            .map_err(|error| unreadable(format!("{error:#}")))?;
+        let context = |scope| {
+            self.client
+                .context(scope, Limits::default())
+                .map_err(|error| unreadable(format!("{error:#}")))
+        };
         let rule = judge::Rule {
             kind,
             map: rule,
             open: &self.rules.table.open,
             not_items: &self.not_items,
         };
-        judge::decide(&rule, document, &context)
+        let tracked = context(Scope::Tracked(path.as_ref()))?;
+        if judge::tracks_nothing(&rule, &tracked) {
+            let raised = context(Scope::Raised(path.as_ref()))?;
+            return judge::decide_raised(&rule, document, &raised);
+        }
+        judge::decide(&rule, document, &tracked)
     }
 
     /// Marks a meeting dated before `marker_day` that no stored notes or transcript shows was

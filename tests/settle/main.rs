@@ -1,20 +1,22 @@
-//! `ctx settle`: closes an open commitment or question once every item it names is settled, and
-//! marks a meeting whose date passed with no stored notes, by the tree's `[settle]` table, through
-//! the server's routes and with no model call.
+//! `ctx settle`: closes an open commitment or question once every item it names is settled and the
+//! model reads that they settle it, and marks a meeting whose date passed with no stored notes, by
+//! the tree's `[settle]` table, through the server's routes.
 //!
 //! Each test serves a cloned fixture tree with `ctx serve` and runs `ctx settle` as a remote
 //! client. The tree's context source is a stand-in that answers by subject, as the production
 //! program does: an item for each subject it knows and nothing for one it does not. A proxy in
 //! front of the server records what the pass asks for, and stands in for an older server or for
-//! another writer where a test needs one.
+//! another writer where a test needs one. A stand-in model answers each call ([`Model`]).
 
 #[path = "../support/mod.rs"]
 mod support;
 
 mod extract;
+mod matter;
 mod meetings;
 mod newer;
 mod pass;
+mod raised;
 mod records;
 mod subjects;
 
@@ -71,6 +73,9 @@ const NOTES_TITLE: &str = "Weekly sync - 2026/11/18 10:00 PST - Notes by Gemini"
 /// The sentence a meeting the pass marks gains, before its read date.
 const UNCONFIRMED_LINE: &str = "Date passed; no source read shows it was held or cancelled.";
 
+/// The model the passes name, one of `runner/models.example.yml`.
+const MODEL: &str = "anthropic/example-model";
+
 /// The address under which the stand-in context source gives each item's page.
 const TRACKER: &str = "https://tracker.example/";
 
@@ -120,35 +125,51 @@ fn meeting(status: &str, date: Option<&str>, cites: &str) -> String {
 /// such as a comment, as the production program reads an address with a path after the item's.
 /// An ask, as the pointer `tracker://<key>/ask/<id>` or as its page `<TRACKER><key>/asks/<id>`,
 /// is the ask's item, `ref` the pointer, whose links are its page and its key's page, as the
-/// production program gives an ask. `$carries` adds links after an item's own, by its `ref`, as an
-/// issue lists the pull requests that deliver it. Each item's `updated_at` is `$updated`'s for its
-/// `ref`, or the moment the program runs.
+/// production program gives an ask. `$closed` gives an item's `closed_at`, by its `ref`; a
+/// settled GitHub item it does not name closed the moment the program runs. `$closing` gives an
+/// item's `closing` and `closing_at`, by its `ref`, to a request that asks for them. `$carries`
+/// adds links after an item's own, by its `ref`, as an issue lists the pull requests that deliver
+/// it. Each item's `updated_at` is `$updated`'s for its `ref`, or the moment the program runs. A GitHub item's address, in its issue or its pull request
+/// form, is the item `<owner>/<repository>#<number>`, whose own link is a pull request's page, or
+/// an issue's when the repository is `plans`.
 const STUB_PROGRAM: &str = r##"
+. as $request |
 def ref_of:
-  sub("#.*$"; "")
+  if startswith("https://github.com/") then
+    (capture("^https://github.com/(?<repository>[^/]+/[^/]+)/(issues|pull)/(?<number>[0-9]+)") | "\(.repository)#\(.number)")
+  else sub("#.*$"; "")
   | if startswith($tracker) then .[($tracker | length):]
       | if test("^[A-Z]+-[0-9]+/asks/") then
           (capture("^(?<key>[A-Z]+-[0-9]+)/asks/(?<id>.+)$") | "tracker://\(.key)/ask/\(.id)")
         elif test("^[A-Z]+-[0-9]+/") then capture("^(?<key>[A-Z]+-[0-9]+)/").key
         else . end
-    else . end;
+    else . end
+  end;
 def links_of:
   if startswith("tracker://") then
     (capture("^tracker://(?<key>[^/]+)/ask/(?<id>.+)$") | [$tracker + .key + "/asks/" + .id, $tracker + .key])
+  elif test("^[^/]+/[^/]+#[0-9]+$") then
+    (capture("^(?<repository>[^#]+)#(?<number>[0-9]+)$")
+     | ["https://github.com/" + .repository + (if .repository | endswith("/plans") then "/issues/" else "/pull/" end) + .number])
   else [$tracker + .] end;
 {items: (reduce ([.subjects[] | ref_of | select($states[.] != null)
   | {ref: ., title: ("The work " + . + " tracks"), status: $states[.],
-     updated_at: ($updated[.] // (now | todate)), links: (links_of + ($carries[.] // []))}][]) as $item
+     updated_at: ($updated[.] // (now | todate)), links: (links_of + ($carries[.] // []))}
+    + (if $closed[.] then {closed_at: $closed[.]}
+       elif test("#[0-9]+$") and $states[.] != "open" then {closed_at: (now | todate)} else {} end)
+    + (if $request.closing then $closing[.] // {} else {} end)][]) as $item
   ([]; if any(.[]; .ref == $item.ref) then . else . + [$item] end))}
 "##;
 
 /// The stand-in context source's script: [`STUB_PROGRAM`] in `program`, run with each item's
-/// status by `ref` in `states`, its `updated_at` where `updated` gives one, and the links
-/// `carries` adds after an item's own, by its `ref`.
+/// status by `ref` in `states`, its `updated_at` and `closed_at` where `updated` and `closed` give
+/// one, and the links `carries` adds after an item's own, by its `ref`.
 fn stub(
     program: &Path,
     states: &[(&str, &str)],
     updated: &[(&str, &str)],
+    closed: &[(&str, &str)],
+    closing: &[(&str, &str, &str)],
     carries: &[(&str, &str)],
 ) -> String {
     let map = |pairs: &[(&str, &str)]| {
@@ -159,6 +180,15 @@ fn stub(
                 .collect(),
         )
     };
+    let said: serde_json::Map<String, Value> = closing
+        .iter()
+        .map(|(key, at, text)| {
+            (
+                (*key).to_owned(),
+                json!({"closing": text, "closing_at": at}),
+            )
+        })
+        .collect();
     let mut extra_links = serde_json::Map::new();
     for (reference, link) in carries {
         if let Value::Array(links) = extra_links
@@ -169,9 +199,11 @@ fn stub(
         }
     }
     format!(
-        "#!/bin/sh\nexec jq -c --arg tracker '{TRACKER}' --argjson states '{}' --argjson updated '{}' --argjson carries '{}' -f '{}'\n",
+        "#!/bin/sh\nexec jq -c --arg tracker '{TRACKER}' --argjson states '{}' --argjson updated '{}' --argjson closed '{}' --argjson closing '{}' --argjson carries '{}' -f '{}'\n",
         map(states),
         map(updated),
+        map(closed),
+        Value::Object(said),
         Value::Object(extra_links),
         program.display()
     )
@@ -189,17 +221,99 @@ struct Extras<'a> {
     /// The `updated_at` the context source gives an item, by its `ref`; the moment it runs for
     /// any other.
     updated: &'a [(&'a str, &'a str)],
+    /// The `closed_at` the context source gives an item, by its `ref`; the moment it runs for any
+    /// other settled GitHub item, and none for the rest.
+    closed: &'a [(&'a str, &'a str)],
+    /// What the context source says was written as an item closed, by its `ref`: the item's
+    /// `closing_at`, then its `closing`.
+    closing: &'a [(&'a str, &'a str, &'a str)],
     /// The links the context source gives an item after its own, by its `ref`.
     carries: &'a [(&'a str, &'a str)],
     /// Calendar events the store holds beside `stored`, of a calendar source the tree gains.
     calendar: Vec<Value>,
 }
 
-/// A served fixture tree. The server is dropped before the tree is removed.
+/// The reason the stand-in model gives until a test sets another answer.
+const REASON: &str = "The widget shipped with it.";
+
+/// A loopback Messages API that answers every call with one answer, which a test may change, and
+/// keeps each request's body. Until then it answers that the items settle the record.
+struct Model {
+    address: SocketAddr,
+    answer: Arc<Mutex<(u16, Value)>>,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Model {
+    fn start() -> Result<Self> {
+        let answer = Arc::new(Mutex::new((200, Self::says(true, REASON))));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (given, kept) = (Arc::clone(&answer), Arc::clone(&requests));
+        let address = fake_http::serve("the fake Messages API", move |request, body| {
+            if request.path != "/v1/messages" {
+                return Ok(Response::json(404, "{}"));
+            }
+            kept.lock()
+                .map_err(|_| anyhow!("poisoned"))?
+                .push(serde_json::from_slice(body)?);
+            let (status, body) = given.lock().map_err(|_| anyhow!("poisoned"))?.clone();
+            // An error answer asks to be sent again at once, so retries cost a test no time.
+            Ok(Response::json(status, body.to_string()).header("Retry-After", "0"))
+        })?;
+        Ok(Self {
+            address,
+            answer,
+            requests,
+        })
+    }
+
+    /// The API's answer to the forced tool call: whether the items settle the record, and why.
+    fn says(settled: bool, reason: &str) -> Value {
+        json!({
+            "type": "message", "role": "assistant", "stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": "say_whether_settled",
+                         "input": {"reason": reason, "settled": settled}}],
+            "usage": {"input_tokens": 2000, "output_tokens": 60}
+        })
+    }
+
+    /// Answers every later call with `status` and `body`.
+    fn answer(&self, status: u16, body: Value) -> Result<()> {
+        *self.answer.lock().map_err(|_| anyhow!("poisoned"))? = (status, body);
+        Ok(())
+    }
+
+    /// The body of each call so far.
+    fn requests(&self) -> Result<Vec<Value>> {
+        Ok(self
+            .requests
+            .lock()
+            .map_err(|_| anyhow!("poisoned"))?
+            .clone())
+    }
+
+    /// The user text of each call so far.
+    fn asked(&self) -> Result<Vec<String>> {
+        self.requests()?
+            .iter()
+            .map(|request| {
+                request
+                    .pointer("/messages/0/content/0/text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .context("a call has no user text")
+            })
+            .collect()
+    }
+}
+
+/// A served fixture tree and the model its passes call. The server is dropped before the tree is
+/// removed.
 struct Fixture {
     server: Server,
     tree: FixtureTree,
     origin: String,
+    model: Model,
 }
 
 impl Fixture {
@@ -219,9 +333,27 @@ impl Fixture {
         self.client(origin, &argv)
     }
 
-    /// `ctx <argv>` as a remote client of `origin`.
+    /// `ctx <argv>` as a remote client of `origin`, with the settings a model call needs.
     fn client(&self, origin: &str, argv: &[&str]) -> Result<Local> {
-        support::ctx_remote(self.root()?, &[("CTX_SERVER", origin)], argv, None)
+        let key = self.root()?.join("model-key");
+        std::fs::write(&key, "example-key")?;
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("runner/models.example.yml");
+        let text = |path: &Path| path.to_str().map(str::to_owned).context("a path is UTF-8");
+        let model = format!("http://{}", self.model.address);
+        support::ctx_remote(
+            self.root()?,
+            &[
+                ("CTX_SERVER", origin),
+                ("CTX_MODEL_BASE_URL", &model),
+                ("CTX_MODEL", MODEL),
+                ("CTX_MODELS_FILE", &text(&models)?),
+                ("CTX_MODEL_KEY_FILE", &text(&key)?),
+                ("CTX_MODEL_TOKEN", ""),
+                ("ANTHROPIC_API_KEY", ""),
+            ],
+            argv,
+            None,
+        )
     }
 
     /// A record's text and frontmatter, as the server shows them.
@@ -282,7 +414,14 @@ fn fixture(
     std::fs::write(&jq_program, STUB_PROGRAM)?;
     write_executable(
         &program,
-        &stub(&jq_program, states, extras.updated, extras.carries),
+        &stub(
+            &jq_program,
+            states,
+            extras.updated,
+            extras.closed,
+            extras.closing,
+            extras.carries,
+        ),
     )?;
     let mut config = std::fs::read_to_string(tree.join("ctx.toml"))?;
     // The key pattern takes an ask's pointer whole before a bare key, as a tree whose tracker
@@ -290,7 +429,7 @@ fn fixture(
     write!(
         config,
         "\n[context_source]\ncommand = ['{}']\ncallers = ['ada@example.org']\n\
-         key_pattern = 'tracker://ACME-[0-9]+/ask/[0-9a-f-]+|\\bACME-[0-9]+\\b'\nlink_prefixes = ['{TRACKER}']\n",
+         key_pattern = 'tracker://ACME-[0-9]+/ask/[0-9a-f-]+|\\bACME-[0-9]+\\b'\nlink_prefixes = ['{TRACKER}', 'https://github.com/']\n",
         program.display()
     )?;
     if let Some(settle) = settle {
@@ -361,6 +500,7 @@ fn fixture(
         server,
         tree,
         origin,
+        model: Model::start()?,
     })
 }
 

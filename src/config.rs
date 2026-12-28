@@ -132,8 +132,8 @@ pub struct ContextSourceConfig {
     pub timeout_secs: Option<u64>,
 }
 
-/// `[settle]` in `ctx.toml`: the rules by which `ctx settle` changes a record's status, with no
-/// model call ([`crate::settle`]). A type it names no rule for is never changed.
+/// `[settle]` in `ctx.toml`: the rules by which `ctx settle` changes a record's status
+/// ([`crate::settle`]). A type it names no rule for is never changed.
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettleConfig {
@@ -149,7 +149,7 @@ pub struct SettleConfig {
     pub open: Vec<String>,
     /// Regular expressions for the subjects that are links to a thing with no state of its own,
     /// such as a file, a tree or a commit. A record is judged on its other subjects, and one with
-    /// none left is left alone. Each is searched for in the subject, so anchor it to match a whole
+    /// none left tracks nothing. Each is searched for in the subject, so anchor it to match a whole
     /// path segment. A page under an item, such as a comment, is that item: list none.
     #[serde(default)]
     pub not_items: Vec<String>,

@@ -158,6 +158,16 @@ fn a_spent_primary_limit_is_not_waited_for() -> Result<()> {
         0,
         "a spent primary limit was waited for"
     );
+    assert_eq!(
+        observed
+            .stderr
+            .iter()
+            .flat_map(|s| s.lines())
+            .filter(|line| *line == "github: GitHub limited the request rate: the installation's budget is spent (403, remaining 0); the source sends this installation no request until the budget resets")
+            .count(),
+        1,
+        "a spent primary limit logged no refusal line"
+    );
     assert!(observed
         .windows
         .first()

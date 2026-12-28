@@ -180,11 +180,8 @@ fn a_public_backlog_cannot_spend_the_installed_repositorys_rest_budget() -> Resu
     let request = both()?;
     let public_stream = stream_id(&busy);
     let installed_stream = stream_id(&installed());
-    // A previous run can leave the public repository first in the rotation.
-    std::fs::write(
-        request.state_dir.join(STATE_FILE),
-        serde_json::to_vec(&json!({"first": public_stream}))?,
-    )?;
+    // Where the last run stopped does not put the public repository first.
+    stopped_at_the_public_repository(&request)?;
     let outcome = run(&fake, &request, &listing(&[UPSTREAM], true)?)?;
 
     let saved: Value = serde_json::from_slice(&std::fs::read(request.state_dir.join(STATE_FILE))?)?;
@@ -196,7 +193,10 @@ fn a_public_backlog_cannot_spend_the_installed_repositorys_rest_budget() -> Resu
             .is_none(),
         "{saved}"
     );
-    assert_eq!(fake.get_log.borrow().first(), Some(&first));
+    assert_eq!(
+        fake.get_log.borrow().first(),
+        Some(&issues_url(&base, &installed(), SINCE))
+    );
     assert_eq!(
         cursor_of(&outcome, &installed_stream)?.as_deref(),
         Some(WINDOW_END),
@@ -237,8 +237,146 @@ fn a_public_backlog_cannot_spend_the_installed_repositorys_rest_budget() -> Resu
     Ok(())
 }
 
+/// Leaves the public repository as the one the last run stopped at, where the next run starts.
+fn stopped_at_the_public_repository(request: &TestRequest) -> Result<()> {
+    std::fs::write(
+        request.state_dir.join(STATE_FILE),
+        serde_json::to_vec(&json!({"first": stream_id(&upstream())}))?,
+    )?;
+    Ok(())
+}
+
+/// The public repository's feed lists `count` issues, each with no comment.
+fn public_backlog(fake: &FakeGithub, count: u64) {
+    let base = api_base();
+    let subject = upstream();
+    for number in 1..=count {
+        fake.page(
+            &issue_comments_url(&base, &subject, number),
+            page(Vec::new()),
+        );
+    }
+    let items = (1..=count)
+        .map(|number| issue(number, "2026-10-25T10:00:00Z"))
+        .collect();
+    fake.page(&issues_url(&base, &subject, SINCE), page(items));
+}
+
+/// The run's REST requests go to the installed repository before the public one, even when the
+/// last run stopped at the public one: the four requests pay for the installed repository's two
+/// and leave two for the backlog. Read first, the backlog would take three.
 #[test]
-fn a_retry_spends_the_configured_repository_budget_but_leaves_other_reads() -> Result<()> {
+fn a_public_backlog_gets_the_rest_requests_the_installed_repository_leaves() -> Result<()> {
+    let fake = fake_with(&[(UPSTREAM, public(UPSTREAM, 2002))]);
+    quiet(&fake, &installed());
+    public_backlog(&fake, 12);
+    let request = both()?;
+    stopped_at_the_public_repository(&request)?;
+    let config = parse_config(&json!({
+        "installations": [1],
+        "public_repositories": [UPSTREAM],
+        "request_budget": 4,
+        "repository_request_budget": 3
+    }))?;
+    let outcome = run(&fake, &request, &config)?;
+
+    assert_eq!(
+        cursor_of(&outcome, &stream_id(&installed()))?.as_deref(),
+        Some(WINDOW_END),
+        "{:?}",
+        naming(&outcome, &stream_id(&installed()))
+    );
+    assert!(!stopped_of(&outcome, &stream_id(&installed()))?);
+    assert!(stopped_of(&outcome, &stream_id(&upstream()))?);
+    assert_eq!(fake.get_log.borrow().len(), 4, "the backlog gets the rest");
+    Ok(())
+}
+
+/// The run's fact queries go to the installed repository before the public one, even when the
+/// last run stopped at the public one: two queries read the installed pull request and its head,
+/// and the backlog's items wait. Read first, the backlog's twelve items would take both.
+#[test]
+fn a_public_backlog_gets_the_fact_queries_the_installed_repository_leaves() -> Result<()> {
+    let fake = fake_with(&[(UPSTREAM, public(UPSTREAM, 2002))]);
+    feed(&fake, vec![rest_pull(58)]);
+    knows(
+        &fake,
+        58,
+        owner_pull(58),
+        Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+    );
+    public_backlog(&fake, 12);
+    let request = both()?;
+    stopped_at_the_public_repository(&request)?;
+    let config = parse_config(&json!({
+        "installations": [1],
+        "public_repositories": [UPSTREAM],
+        "person_login": PERSON,
+        "agent_logins": ["*-agent"],
+        "facts_query_budget": 2
+    }))?;
+    let outcome = run(&fake, &request, &config)?;
+
+    assert_eq!(fake.fact_queries(), 2);
+    assert_eq!(labelled(&outcome, "review-request").len(), 1);
+    assert!(!stopped_of(&outcome, &stream_id(&installed()))?);
+    let unread = |stream: &str| {
+        logged_lines(&fake)
+            .iter()
+            .any(|line| line.contains("graphql-budget") && line.contains(stream))
+    };
+    assert!(!unread(&stream_id(&installed())));
+    assert!(unread(&stream_id(&upstream())));
+    Ok(())
+}
+
+/// A run can run out of REST requests in an installed repository and of fact queries in the public
+/// one. The next run starts at the installed one: the public one is read last wherever its facts
+/// stopped, so starting there would send the installed ones back to the first.
+#[test]
+fn a_run_starts_at_the_installed_repository_that_stopped_not_at_the_public_one() -> Result<()> {
+    let later = Repo {
+        id: 1002,
+        ..repo("example-org", "zebra")
+    };
+    let mut fake = fake_with(&[(UPSTREAM, public(UPSTREAM, 2002))]);
+    fake.repos.insert(1, vec![installed(), later.clone()]);
+    for subject in [installed(), later.clone(), upstream()] {
+        quiet(&fake, &subject);
+    }
+    let mut request = both()?;
+    request.cursors.insert(stream_id(&later), CURSOR.to_owned());
+    std::fs::write(
+        request.state_dir.join(STATE_FILE),
+        serde_json::to_vec(&json!({"first": stream_id(&later)}))?,
+    )?;
+    std::fs::write(
+        request.state_dir.join("watch.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "items": {stream_id(&upstream()): [30]},
+            "resume": [stream_id(&upstream()), 30],
+        }))?,
+    )?;
+    run(&fake, &request, &listing(&[UPSTREAM], true)?)?;
+
+    let base = api_base();
+    let feeds: Vec<_> = [&later, &installed(), &upstream()]
+        .map(|subject| issues_url(&base, subject, SINCE))
+        .into();
+    let read: Vec<_> = fake
+        .get_log
+        .borrow()
+        .iter()
+        .filter(|url| feeds.contains(url))
+        .cloned()
+        .collect();
+    assert_eq!(read, feeds);
+    Ok(())
+}
+
+#[test]
+fn a_retry_spends_the_configured_repository_budget() -> Result<()> {
     let fake = fake_with(&[(UPSTREAM, public(UPSTREAM, 2002))]);
     quiet(&fake, &installed());
     quiet(&fake, &upstream());
@@ -249,14 +387,11 @@ fn a_retry_spends_the_configured_repository_budget_but_leaves_other_reads() -> R
     let request = both()?;
     let public_stream = stream_id(&upstream());
     let installed_stream = stream_id(&installed());
-    std::fs::write(
-        request.state_dir.join(STATE_FILE),
-        serde_json::to_vec(&json!({"first": public_stream}))?,
-    )?;
+    // The run could pay for two requests more, so the repository's own cap is what stops it.
     let config = parse_config(&json!({
         "installations": [1],
         "public_repositories": [UPSTREAM],
-        "request_budget": 4,
+        "request_budget": 6,
         "repository_request_budget": 2
     }))?;
     let outcome = run(&fake, &request, &config)?;
@@ -265,13 +400,17 @@ fn a_retry_spends_the_configured_repository_budget_but_leaves_other_reads() -> R
     assert_eq!(
         *fake.get_log.borrow(),
         [
+            issues_url(&api_base(), &installed, SINCE),
+            head_url(&api_base(), &installed),
             public_feed.clone(),
             public_feed,
-            issues_url(&api_base(), &installed, SINCE),
-            head_url(&api_base(), &installed)
         ]
     );
     assert!(stopped_of(&outcome, &public_stream)?);
+    assert_eq!(
+        stop_label(&fake, &public_stream)?,
+        Some("repository-budget")
+    );
     assert!(!stopped_of(&outcome, &installed_stream)?);
     assert_eq!(
         cursor_of(&outcome, &installed_stream)?.as_deref(),
