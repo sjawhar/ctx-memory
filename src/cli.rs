@@ -203,7 +203,7 @@ pub enum Command {
     /// List or count what the eligibility rule keeps and drops in stored windows.
     Eligible(EligibleArgs),
     /// Print context for exactly one window, thread or record.
-    #[command(group(clap::ArgGroup::new("scope").required(true).args(["window", "thread", "record", "tracked"])))]
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["window", "thread", "record", "tracked", "raised"])))]
     Context {
         window: Option<String>,
         #[arg(long)]
@@ -215,6 +215,10 @@ pub enum Command {
         /// read, as `ctx settle` judges it.
         #[arg(long, value_name = "PATH")]
         tracked: Option<String>,
+        /// A record read for where it was raised: only the GitHub items its provenance cites, as
+        /// `ctx settle` reads one that tracks nothing.
+        #[arg(long, value_name = "PATH")]
+        raised: Option<String>,
         /// Send at most this many subjects (at most 30).
         #[arg(long, value_name = "N")]
         max_subjects: Option<usize>,
@@ -791,7 +795,7 @@ impl Command {
         }
     }
 
-    /// The scope `ctx context` names: its window, thread, record or tracked record, the first
+    /// The scope `ctx context` names: its window, thread, record, tracked or raised record, the first
     /// given; `None` for any other command or a context command that names none.
     fn context_scope(&self) -> Option<Scope<&str>> {
         let Self::Context {
@@ -799,6 +803,7 @@ impl Command {
             thread,
             record,
             tracked,
+            raised,
             ..
         } = self
         else {
@@ -810,6 +815,7 @@ impl Command {
             .or_else(|| thread.as_deref().map(Scope::Thread))
             .or_else(|| record.as_deref().map(Scope::Record))
             .or_else(|| tracked.as_deref().map(Scope::Tracked))
+            .or_else(|| raised.as_deref().map(Scope::Raised))
     }
 }
 

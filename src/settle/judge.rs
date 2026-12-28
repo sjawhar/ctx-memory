@@ -45,15 +45,31 @@ pub(super) struct Settled {
     /// The subjects the record names that came back with no item: a work item the source cannot
     /// find, or a name of another thing in a key's form, such as `SHA-256`.
     pub(super) unread: Vec<String>,
+    /// Whether the items are the pull requests the record was raised on, since it tracks nothing.
+    pub(super) raised: bool,
 }
 
-/// The status `document` takes by `rule` and its items, all settled, as `context`, the context
-/// of what it tracks, answers them; or what the pass decides when they are not.
-pub(super) fn decide(
-    rule: &Rule<'_>,
-    document: &Doc,
-    context: &WindowContext,
-) -> std::result::Result<Settled, Verdict> {
+/// The subjects of `context` that `rule` does not name as no item.
+fn weighed<'a>(rule: &Rule<'_>, context: &'a WindowContext) -> Vec<&'a String> {
+    context
+        .subjects
+        .iter()
+        .filter(|subject| {
+            !rule
+                .not_items
+                .iter()
+                .any(|pattern| pattern.is_match(subject))
+        })
+        .collect()
+}
+
+/// Whether `context`, of what a record tracks, was read whole and names no item.
+pub(super) fn tracks_nothing(rule: &Rule<'_>, context: &WindowContext) -> bool {
+    read_whole(context).is_ok() && weighed(rule, context).is_empty()
+}
+
+/// Leaves a record unreadable when `context` may lack one of its items.
+fn read_whole(context: &WindowContext) -> std::result::Result<(), Verdict> {
     if let Some(why) = &context.unavailable {
         return Err(unreadable(format!(
             "the context source is unavailable: {why}"
@@ -80,16 +96,46 @@ pub(super) fn decide(
             context.subjects.len()
         )));
     }
-    let subjects: Vec<&String> = context
-        .subjects
-        .iter()
-        .filter(|subject| {
-            !rule
-                .not_items
-                .iter()
-                .any(|pattern| pattern.is_match(subject))
-        })
-        .collect();
+    Ok(())
+}
+
+/// What [`decide`] does for a record that tracks nothing, from `context`, the context of where it
+/// was raised. Left open unless each of those items came back and is a pull request, by its own
+/// address: a closed issue does not say what was decided or done in it.
+pub(super) fn decide_raised(
+    rule: &Rule<'_>,
+    document: &Doc,
+    context: &WindowContext,
+) -> std::result::Result<Settled, Verdict> {
+    read_whole(context)?;
+    let pull = |subject: &String| {
+        let own = subject.replacen("/issues/", "/pull/", 1);
+        context
+            .items
+            .iter()
+            .find(|item| item.links.first() == Some(&own))
+    };
+    let items: Option<Vec<&Item>> = context.subjects.iter().map(pull).collect();
+    let Some(items) = items.filter(|items| !items.is_empty()) else {
+        return Err(Verdict::Left);
+    };
+    Ok(Settled {
+        raised: true,
+        ..settled(rule, document, &items, context, |item| {
+            item.closed_at.as_deref()
+        })?
+    })
+}
+
+/// The status `document` takes by `rule` and its items, all settled, as `context`, the context
+/// of what it tracks, answers them; or what the pass decides when they are not.
+pub(super) fn decide(
+    rule: &Rule<'_>,
+    document: &Doc,
+    context: &WindowContext,
+) -> std::result::Result<Settled, Verdict> {
+    read_whole(context)?;
+    let subjects = weighed(rule, context);
     if subjects.is_empty() {
         return Err(Verdict::Left);
     }
@@ -105,6 +151,23 @@ pub(super) fn decide(
     if let ([], [subject, ..]) = (&items[..], &unread[..]) {
         return Err(unreadable(format!("{subject} came back with no item")));
     }
+    Ok(Settled {
+        unread,
+        ..settled(rule, document, &items, context, |item| {
+            item.updated_at.as_deref()
+        })?
+    })
+}
+
+/// The status `document` takes by `rule` and `items`, when each of them is settled. `changed` is
+/// the time a message the record cites is weighed against, for an item.
+fn settled(
+    rule: &Rule<'_>,
+    document: &Doc,
+    items: &[&Item],
+    context: &WindowContext,
+    changed: fn(&Item) -> Option<&str>,
+) -> std::result::Result<Settled, Verdict> {
     if items.iter().any(|item| rule.open.contains(&item.status)) {
         return Err(Verdict::Left);
     }
@@ -112,7 +175,7 @@ pub(super) fn decide(
         return Err(unreadable(format!("{} is unknown", item.reference)));
     }
     let mut mapped = Vec::with_capacity(items.len());
-    for item in &items {
+    for item in items {
         let Some(status) = rule.map.get(&item.status) else {
             return Err(unreadable(format!(
                 "{} is {}, which [settle] maps to no status for a {} and does not list as open",
@@ -140,11 +203,12 @@ pub(super) fn decide(
             )));
         }
     };
-    says_more_than_its_items(document, &items, context.newest_cited.as_ref())?;
+    says_more_than_its_items(document, items, context.newest_cited.as_ref(), changed)?;
     Ok(Settled {
         status,
-        items: items.into_iter().cloned().collect(),
-        unread,
+        items: items.iter().copied().cloned().collect(),
+        unread: Vec::new(),
+        raised: false,
     })
 }
 
@@ -210,13 +274,14 @@ fn is_the_items(own: &str, subject: &str) -> bool {
 /// the ingest skill's rule says of a newer source. A record whose text already holds a
 /// [`CLOSED_BY_STATE`] line for one of `items` was closed by a pass and reopened since. One with a
 /// [`STILL_OPEN`] line for `items` in these states was read against them already. One that
-/// cites a stored message written after an item's `updated_at`, `newest_cited` being the newest it
-/// cites, rests on a source newer than that item's state. Unreadable when an item gives no
-/// `updated_at` to weigh a cited message against, or one that is no RFC 3339 time.
+/// cites a stored message written after the time `changed` gives an item, `newest_cited` being the
+/// newest it cites, rests on a source newer than that item's state. Unreadable when an item gives no
+/// such time to weigh a cited message against, or one that is no RFC 3339 time.
 fn says_more_than_its_items(
     document: &Doc,
     items: &[&Item],
     newest_cited: Option<&CitedMessage>,
+    changed: fn(&Item) -> Option<&str>,
 ) -> std::result::Result<(), Verdict> {
     if let Some(item) = items.iter().find(|item| {
         document
@@ -239,15 +304,15 @@ fn says_more_than_its_items(
     };
     let written = cited.ts.to_rfc3339_opts(SecondsFormat::Secs, true);
     for item in items {
-        let updated_at = item.updated_at.as_deref().ok_or_else(|| {
+        let updated_at = changed(item).ok_or_else(|| {
             unreadable(format!(
-                "{} gives no updated_at to weigh {}, written at {written}, against",
+                "{} gives no time of its last change to weigh {}, written at {written}, against",
                 item.reference, cited.pointer
             ))
         })?;
         let updated = DateTime::parse_from_rfc3339(updated_at).map_err(|_| {
             unreadable(format!(
-                "{}'s updated_at is {updated_at}, which is no RFC 3339 time",
+                "{}'s last change is at {updated_at}, which is no RFC 3339 time",
                 item.reference
             ))
         })?;
@@ -272,6 +337,7 @@ mod tests {
             title: "A fix".to_owned(),
             status: "merged".to_owned(),
             updated_at: None,
+            closed_at: None,
             links: links.iter().map(|link| (*link).to_owned()).collect(),
         }
     }

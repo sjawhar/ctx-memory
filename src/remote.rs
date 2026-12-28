@@ -743,6 +743,10 @@ impl Client {
                 protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
                 Some(("tracked", record)),
             ),
+            Scope::Raised(record) => (
+                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
+                Some(("raised", record)),
+            ),
         };
         let mut request = self.get(&path)?.query(&[
             ("max_subjects", limits.max_subjects.to_string()),

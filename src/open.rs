@@ -263,7 +263,7 @@ fn open_item(document: &Doc, today: NaiveDate) -> OpenItemView {
 /// (one string, or each string of a list), the `pointer` and the `source` of each entry of its
 /// `sources` list, then the `source` of each of its `quotes`, in that order, each kept where it
 /// first appears. A tier, a note or any other field of a `sources` entry is left out.
-fn cited_sources(document: &Doc) -> Vec<String> {
+pub(crate) fn cited_sources(document: &Doc) -> Vec<String> {
     let front = &document.front;
     let top = match front.extra.get("source") {
         Some(Value::Array(values)) => values.as_slice(),
