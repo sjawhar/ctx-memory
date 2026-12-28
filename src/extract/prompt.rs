@@ -25,9 +25,6 @@ const RECORD_RULES: [&str; 3] = [
     include_str!("../../skills/ctx-memory-ingest/references/meetings.md"),
 ];
 
-/// The temperature every call is made at.
-pub const TEMPERATURE: u32 = 0;
-
 /// The description the tool the model must call carries.
 pub const TOOL_DESCRIPTION: &str = "Submit one verdict for each given record id, the new \
      records no given record holds, and a disposition for each new message nothing else cites.";
@@ -56,7 +53,7 @@ fn shape_text() -> String {
 
 /// The SHA-256 of everything that shapes an answer: the instructions, the tool's description,
 /// the unit's preamble and the record rules, the text a fixed unit reaches the model as
-/// ([`SHAPE_UNIT`]), the verdict schema, the record type table, the renderer's version, the
+/// ([`SHAPE_UNIT`]), the verdict schema as sent and as checked, the record type table, the renderer's version, the
 /// model and its settings, the join parameters, the unit's cap, `extract.toml` (its `[meetings]
 /// zone` among the rest), and the tree's rules page and ingest notes.
 #[must_use]
@@ -72,11 +69,12 @@ fn version_of(rules: &Rules, model: &str, max_tokens: usize, unit_text: &str) ->
         "unit_preamble": UNIT_PREAMBLE,
         "unit_text": unit_text,
         "record_rules": RECORD_RULES,
+        "asked_schema": verdict::ASKED_SCHEMA,
         "schema": verdict::schema(),
         "record_types": inventory::TYPES,
         "renderer": render::RENDERER_VERSION,
         "model": model,
-        "settings": {"temperature": TEMPERATURE, "max_tokens": MAX_OUTPUT_TOKENS},
+        "settings": {"max_tokens": MAX_OUTPUT_TOKENS},
         "joins": {
             "max_candidates": joins::MAX_CANDIDATES,
             "meeting_slack_minutes": crate::thread::MEETING_SLACK.num_minutes(),
