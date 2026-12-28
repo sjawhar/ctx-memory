@@ -254,7 +254,7 @@ impl Model {
                 return Ok(Response::json(404, "{}"));
             }
             let sent: Value = serde_json::from_slice(body)?;
-            let refusal = fake_http::sampling_refusal(&sent);
+            let refusal = fake_http::messages_refusal(&sent);
             kept.lock().map_err(|_| anyhow!("poisoned"))?.push(sent);
             if let Some(refusal) = refusal {
                 return Ok(refusal);
