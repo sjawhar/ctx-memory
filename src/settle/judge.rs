@@ -45,7 +45,7 @@ pub(super) struct Settled {
     /// The subjects the record names that came back with no item: a work item the source cannot
     /// find, or a name of another thing in a key's form, such as `SHA-256`.
     pub(super) unread: Vec<String>,
-    /// Whether the items are the pull requests the record was raised on, since it tracks nothing.
+    /// Whether the items are the ones the record was raised on, since it tracks nothing.
     pub(super) raised: bool,
 }
 
@@ -100,29 +100,32 @@ fn read_whole(context: &WindowContext) -> std::result::Result<(), Verdict> {
 }
 
 /// What [`decide`] does for a record that tracks nothing, from `context`, the context of where it
-/// was raised. Left open unless each of those items came back and is a pull request, by its own
-/// address: a closed issue does not say what was decided or done in it.
+/// was raised. Left open unless each of those items came back, by its own address, and is a pull
+/// request or an issue with what was written as it closed: that it closed does not say what was
+/// decided or done in it. A cited message is weighed against those words, not against the close
+/// after them, since they cannot answer what was written later.
 pub(super) fn decide_raised(
     rule: &Rule<'_>,
     document: &Doc,
     context: &WindowContext,
 ) -> std::result::Result<Settled, Verdict> {
     read_whole(context)?;
-    let pull = |subject: &String| {
-        let own = subject.replacen("/issues/", "/pull/", 1);
-        context
-            .items
-            .iter()
-            .find(|item| item.links.first() == Some(&own))
+    let answered = |subject: &String| {
+        let pull = subject.replacen("/issues/", "/pull/", 1);
+        context.items.iter().find(|item| {
+            item.links
+                .first()
+                .is_some_and(|own| *own == pull || (own == subject && item.closing.is_some()))
+        })
     };
-    let items: Option<Vec<&Item>> = context.subjects.iter().map(pull).collect();
+    let items: Option<Vec<&Item>> = context.subjects.iter().map(answered).collect();
     let Some(items) = items.filter(|items| !items.is_empty()) else {
         return Err(Verdict::Left);
     };
     Ok(Settled {
         raised: true,
         ..settled(rule, document, &items, context, |item| {
-            item.closed_at.as_deref()
+            item.closing_at.as_deref().or(item.closed_at.as_deref())
         })?
     })
 }
@@ -318,7 +321,7 @@ fn says_more_than_its_items(
         })?;
         if cited.ts > updated {
             return Err(Verdict::Kept(format!(
-                "it cites {}, written at {written}, after {} last changed at {updated_at}",
+                "it cites {}, written at {written}, after {updated_at}, the time {} is read as of",
                 cited.pointer, item.reference
             )));
         }
@@ -338,6 +341,8 @@ mod tests {
             status: "merged".to_owned(),
             updated_at: None,
             closed_at: None,
+            closing: None,
+            closing_at: None,
             links: links.iter().map(|link| (*link).to_owned()).collect(),
         }
     }

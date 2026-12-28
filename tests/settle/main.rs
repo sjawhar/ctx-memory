@@ -126,12 +126,14 @@ fn meeting(status: &str, date: Option<&str>, cites: &str) -> String {
 /// An ask, as the pointer `tracker://<key>/ask/<id>` or as its page `<TRACKER><key>/asks/<id>`,
 /// is the ask's item, `ref` the pointer, whose links are its page and its key's page, as the
 /// production program gives an ask. `$closed` gives an item's `closed_at`, by its `ref`; a
-/// settled GitHub item it does not name closed the moment the program runs. `$carries` adds links after an item's own, by its `ref`, as an
-/// issue lists the pull requests that deliver it. Each item's `updated_at` is `$updated`'s for its
-/// `ref`, or the moment the program runs. A GitHub item's address, in its issue or its pull request
+/// settled GitHub item it does not name closed the moment the program runs. `$closing` gives an
+/// item's `closing` and `closing_at`, by its `ref`, to a request that asks for them. `$carries`
+/// adds links after an item's own, by its `ref`, as an issue lists the pull requests that deliver
+/// it. Each item's `updated_at` is `$updated`'s for its `ref`, or the moment the program runs. A GitHub item's address, in its issue or its pull request
 /// form, is the item `<owner>/<repository>#<number>`, whose own link is a pull request's page, or
 /// an issue's when the repository is `plans`.
 const STUB_PROGRAM: &str = r##"
+. as $request |
 def ref_of:
   if startswith("https://github.com/") then
     (capture("^https://github.com/(?<repository>[^/]+/[^/]+)/(issues|pull)/(?<number>[0-9]+)") | "\(.repository)#\(.number)")
@@ -154,7 +156,8 @@ def links_of:
   | {ref: ., title: ("The work " + . + " tracks"), status: $states[.],
      updated_at: ($updated[.] // (now | todate)), links: (links_of + ($carries[.] // []))}
     + (if $closed[.] then {closed_at: $closed[.]}
-       elif test("#[0-9]+$") and $states[.] != "open" then {closed_at: (now | todate)} else {} end)][]) as $item
+       elif test("#[0-9]+$") and $states[.] != "open" then {closed_at: (now | todate)} else {} end)
+    + (if $request.closing then $closing[.] // {} else {} end)][]) as $item
   ([]; if any(.[]; .ref == $item.ref) then . else . + [$item] end))}
 "##;
 
@@ -166,6 +169,7 @@ fn stub(
     states: &[(&str, &str)],
     updated: &[(&str, &str)],
     closed: &[(&str, &str)],
+    closing: &[(&str, &str, &str)],
     carries: &[(&str, &str)],
 ) -> String {
     let map = |pairs: &[(&str, &str)]| {
@@ -176,6 +180,15 @@ fn stub(
                 .collect(),
         )
     };
+    let said: serde_json::Map<String, Value> = closing
+        .iter()
+        .map(|(key, at, text)| {
+            (
+                (*key).to_owned(),
+                json!({"closing": text, "closing_at": at}),
+            )
+        })
+        .collect();
     let mut extra_links = serde_json::Map::new();
     for (reference, link) in carries {
         if let Value::Array(links) = extra_links
@@ -186,10 +199,11 @@ fn stub(
         }
     }
     format!(
-        "#!/bin/sh\nexec jq -c --arg tracker '{TRACKER}' --argjson states '{}' --argjson updated '{}' --argjson closed '{}' --argjson carries '{}' -f '{}'\n",
+        "#!/bin/sh\nexec jq -c --arg tracker '{TRACKER}' --argjson states '{}' --argjson updated '{}' --argjson closed '{}' --argjson closing '{}' --argjson carries '{}' -f '{}'\n",
         map(states),
         map(updated),
         map(closed),
+        Value::Object(said),
         Value::Object(extra_links),
         program.display()
     )
@@ -210,6 +224,9 @@ struct Extras<'a> {
     /// The `closed_at` the context source gives an item, by its `ref`; the moment it runs for any
     /// other settled GitHub item, and none for the rest.
     closed: &'a [(&'a str, &'a str)],
+    /// What the context source says was written as an item closed, by its `ref`: the item's
+    /// `closing_at`, then its `closing`.
+    closing: &'a [(&'a str, &'a str, &'a str)],
     /// The links the context source gives an item after its own, by its `ref`.
     carries: &'a [(&'a str, &'a str)],
     /// Calendar events the store holds beside `stored`, of a calendar source the tree gains.
@@ -402,6 +419,7 @@ fn fixture(
             states,
             extras.updated,
             extras.closed,
+            extras.closing,
             extras.carries,
         ),
     )?;
