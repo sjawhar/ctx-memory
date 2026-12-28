@@ -172,7 +172,7 @@ fn a_record_citing_a_message_newer_than_its_item_stays_open() -> Result<()> {
     assert!(
         run.stdout.contains(
             "settle: left commitments/newer.md: it cites echo:NEW/1, written at \
-             2026-11-18T18:30:00Z, after ACME-5 last changed at 2026-11-01T00:00:00Z\n"
+             2026-11-18T18:30:00Z, after 2026-11-01T00:00:00Z, the time ACME-5 is read as of\n"
         ),
         "{}",
         ran(&run)

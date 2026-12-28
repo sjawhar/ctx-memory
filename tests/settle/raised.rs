@@ -1,5 +1,5 @@
-//! A record that names no item is read against the pull requests it was raised on: the GitHub items
-//! its provenance cites.
+//! A record that names no item is read against the pull requests and issues it was raised on: the
+//! GitHub items its provenance cites.
 
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
@@ -112,8 +112,116 @@ fn a_record_its_pull_request_does_not_settle_is_asked_about_once() -> Result<()>
     Ok(())
 }
 
-/// A record is left as it is, with no call and no line, unless it rests on settled pull requests
-/// alone. Each of these records has something else beside, or in place of, the merged #12 that
+/// A record raised on an issue is read against what the person who closed it wrote there: the
+/// model gets those words, and is told that only they settle it. Controls: a record raised on an
+/// issue closed with no word is left unasked, and so is one with both issues behind it. A record
+/// that tracks the first issue is asked about it without those words, since only a raised read
+/// asks the context source for them.
+#[test]
+fn an_issue_settles_a_record_by_what_was_written_as_it_closed() -> Result<()> {
+    let (said, silent) = ("github:acme/plans#3/comment/5", "github:acme/plans#4");
+    let both = raised_on(said, "Ada asks for the plan.").replace(
+        "quotes:\n",
+        &format!("quotes:\n  - quote: \"Also this.\"\n    source: {silent}\n    tier: 3\n"),
+    );
+    let fixture = fixture(
+        "settle-raised-issue",
+        Some(SETTLE),
+        &[
+            (PATH, raised_on(said, "Ada asks for the plan.")),
+            ("questions/both.md", both),
+            ("questions/silent.md", raised_on(silent, "Ada asks.")),
+            (
+                "questions/tracks.md",
+                raised_on(
+                    "echo:CHAT/1",
+                    "https://github.com/acme/plans/issues/3 tracks it.",
+                ),
+            ),
+        ],
+        &[("acme/plans#3", "closed"), ("acme/plans#4", "closed")],
+        &Extras {
+            stored: vec![asking(said, "2026-11-18T18:30:00Z")],
+            closing: &[(
+                "acme/plans#3",
+                "2026-11-18T19:00:00Z",
+                "The plan is posted.\nClosing this.",
+            )],
+            ..Extras::default()
+        },
+    )?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert_eq!(fixture.status(PATH)?, "closed", "{}", ran(&run));
+    let text = fixture.text(PATH)?;
+    assert!(
+        text.contains("https://github.com/acme/plans/issues/3"),
+        "{text}"
+    );
+    for left in ["questions/both.md", "questions/silent.md"] {
+        assert_eq!(fixture.status(left)?, "open", "{left}");
+        assert!(!fixture.text(left)?.contains("Still open:"), "{left}");
+    }
+    let words = "Written as it was closed: The plan is posted. Closing this.";
+    let mut told = Vec::new();
+    for (request, asked) in fixture.model.requests()?.iter().zip(fixture.model.asked()?) {
+        let how = request.pointer("/system/1/text").and_then(Value::as_str);
+        told.push((
+            how.is_some_and(|how| how.contains("those closing words state outright")),
+            asked.contains(words),
+        ));
+    }
+    told.sort_unstable();
+    assert_eq!(told, [(false, false), (true, true)], "{}", ran(&run));
+    Ok(())
+}
+
+/// A request written after the words an issue was closed with, though before the close itself, is
+/// not answered by them: the record stays open with no call. Control: a request written before
+/// those words closes.
+#[test]
+fn a_message_written_after_the_closing_words_keeps_the_record_open() -> Result<()> {
+    let (before, between) = (
+        "github:acme/plans#3/comment/5",
+        "github:acme/plans#3/comment/7",
+    );
+    let fixture = fixture(
+        "settle-raised-between",
+        Some(SETTLE),
+        &[
+            ("questions/before.md", raised_on(before, "Ada asks.")),
+            ("questions/between.md", raised_on(between, "Ada asks.")),
+        ],
+        &[("acme/plans#3", "closed")],
+        &Extras {
+            stored: vec![
+                asking(before, "2026-11-18T18:30:00Z"),
+                asking(between, "2026-11-18T19:04:00Z"),
+            ],
+            closed: &[("acme/plans#3", "2026-11-18T19:06:00Z")],
+            closing: &[(
+                "acme/plans#3",
+                "2026-11-18T19:00:00Z",
+                "It is deployed everywhere.",
+            )],
+            ..Extras::default()
+        },
+    )?;
+    let run = fixture.settle(&ALL)?;
+    assert_eq!(fixture.status("questions/between.md")?, "open");
+    assert!(
+        run.stdout.contains(&format!("it cites {between}, written")),
+        "{}",
+        ran(&run)
+    );
+    assert_eq!(fixture.status("questions/before.md")?, "closed");
+    assert_eq!(fixture.model.requests()?.len(), 1, "{}", ran(&run));
+    Ok(())
+}
+
+/// A record is left as it is, with no call and no line, unless it rests on settled pull requests,
+/// or on closed issues with their closing words, alone. Each of these records has something else beside, or in place of, the merged #12 that
 /// [`a_record_that_names_no_item_is_read_against_its_pull_request`] closes its record on.
 #[test]
 fn a_record_that_rests_on_anything_else_is_left() -> Result<()> {
@@ -125,7 +233,7 @@ fn a_record_that_rests_on_anything_else_is_left() -> Result<()> {
         )
     };
     let records = [
-        // An issue, whose closing does not say what was decided there.
+        // An issue closed with no word, which does not say what was decided there.
         (
             "questions/issue.md",
             raised_on("github:acme/plans#3/comment/5", "Ada asks."),

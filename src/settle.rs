@@ -6,7 +6,8 @@
 //! items its own text names: the subjects its body and its frontmatter name, its provenance
 //! (`source`, `sources`, `quote`, `quotes`) left out and no thread it cites read
 //! ([`Scope::Tracked`]). A record that tracks nothing is read against the GitHub items its
-//! provenance cites, where it was raised ([`Scope::Raised`]), when each of them is a pull request.
+//! provenance cites, where it was raised ([`Scope::Raised`]), when each of them is a pull request, or
+//! an issue whose closer wrote there as they closed it.
 //! A commitment or a question can close only when each of those items has a status its type maps.
 //! When they map to more than one status, a status other than `closed` wins over `closed` (a merged
 //! pull request and the issue it closed make a commitment `completed`); any other mix closes
@@ -22,7 +23,7 @@
 //! after [`FAILED_CALLS`] such calls in a row the pass asks no more and ends with exit code 1.
 //!
 //! A record is left as it is, and counted left with no line, when it names no item and was not
-//! raised on pull requests alone, when one of its items has a status the table's `open` list names
+//! raised on such items alone, when one of its items has a status the table's `open` list names
 //! (an item still open: `open` alone when the list is unset), or when the table names no rule for
 //! its type. It is left and counted unreadable, with why,
 //! when no subject came back with an item, an item is `unknown` or has a status the table neither
