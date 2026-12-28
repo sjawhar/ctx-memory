@@ -592,7 +592,15 @@ impl Event {
         } else {
             Kind::webhook(github_kind)
         };
-        if kind == Kind::Other {
+        if kind == Kind::Other
+            || envelope.github_body_omitted.is_none()
+                && body.as_ref().is_some_and(|body| match kind {
+                    Kind::Pull => body.pointer("/pull_request/html_url").is_none(),
+                    Kind::Review => body.pointer("/review/html_url").is_none(),
+                    Kind::Push => body.get("compare").is_none(),
+                    _ => false,
+                })
+        {
             return Ok(None);
         }
         let full_name = body
