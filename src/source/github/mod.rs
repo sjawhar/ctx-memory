@@ -515,13 +515,19 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     };
     let mut facts = facts_run(rule.as_ref(), request, out)?;
     // The run starts at the repository the last run's budget stopped at and goes round, so the
-    // budget reaches every repository in turn rather than the same ones first on every run. A
-    // repository its installation's rate floor or GitHub's throttle held does not move that
-    // start: its installation's next answer decides when it is read, and a start pinned to it
-    // would read the other installations from their first repository on every run. A point in
-    // an installation that did not answer this run is kept for the run that reads it.
+    // budget reaches every installed repository in turn rather than the same ones first on every
+    // run. Those no installation lists get what is left ([`reading_order`]). A repository its
+    // installation's rate floor or GitHub's throttle held does not move that start: its
+    // installation's next answer decides when it is read, and a start pinned to it would read the
+    // other installations from their first repository on every run. A point in an installation
+    // that did not answer this run is kept for the run that reads it.
     let previous = state.first.take();
-    let start = starting_repository(&repos, facts.run().map(|run| &*run), previous.as_deref());
+    let start = starting_repository(
+        &repos,
+        &uninstalled_ids,
+        facts.run().map(|run| &*run),
+        previous.as_deref(),
+    );
     // A start at a repository the deployment excludes is no start: that repository is not read.
     let unplanned = previous.filter(|first| !streams.contains(first) && !withheld.contains(first));
     let first_stopped = read_repositories(
@@ -779,13 +785,7 @@ fn read_repositories<C: GithubApi + ?Sized>(
     let mut reading = None;
     let mut missing = MissingReads::new();
     let request = hold.request;
-    for (installation, repo) in pass
-        .repos
-        .iter()
-        .cycle()
-        .skip(pass.start)
-        .take(pass.repos.len())
-    {
+    for (installation, repo) in reading_order(pass.repos, pass.start, pass.uninstalled_ids) {
         let stream = stream_id(repo);
         let kept = state.skip(&stream, request.cursors.get(&stream).map(String::as_str));
         let mut reader = Reader::for_repository(api, *installation, governor, pass.repo_budget);
@@ -1187,16 +1187,43 @@ fn reported(
     (collected.warnings, collected.records, collected.cursor)
 }
 
+/// The repositories in the order a run reads them: round from `start`, and those no installation
+/// lists after all the others. The run's REST requests and fact queries go in this order, so the
+/// backlog of a repository `public_repositories` names spends only what the installed ones leave.
+fn reading_order<'a>(
+    repos: &'a [(u64, Repo)],
+    start: usize,
+    uninstalled_ids: &BTreeSet<u64>,
+) -> Vec<&'a (u64, Repo)> {
+    let round = repos.iter().cycle().skip(start).take(repos.len());
+    let (uninstalled, mut order): (Vec<_>, Vec<_>) =
+        round.partition(|(_, repo)| uninstalled_ids.contains(&repo.id));
+    order.extend(uninstalled);
+    order
+}
+
+/// Where the run's round starts: at the repository whose item facts the last run's fact queries
+/// stopped at, else at the one its REST requests did (`previous`). An installed one comes before
+/// one no installation lists, which is read last wherever the round starts.
 fn starting_repository(
     repos: &[(u64, Repo)],
+    uninstalled_ids: &BTreeSet<u64>,
     facts: Option<&FactsRun<'_>>,
     previous: Option<&str>,
 ) -> usize {
-    facts
-        .and_then(|facts| facts.watch.resume().map(|(stream, _)| stream))
-        .or(previous)
-        .and_then(|first| repos.iter().position(|(_, repo)| stream_id(repo) == first))
-        .unwrap_or(0)
+    let resume = facts.and_then(|facts| facts.watch.resume().map(|(stream, _)| stream));
+    let stops = || {
+        [resume, previous].into_iter().flatten().filter_map(|stop| {
+            repos
+                .iter()
+                .enumerate()
+                .find(|(_, (_, repo))| stream_id(repo) == stop)
+        })
+    };
+    stops()
+        .find(|(_, (_, repo))| !uninstalled_ids.contains(&repo.id))
+        .or_else(|| stops().next())
+        .map_or(0, |(index, _)| index)
 }
 
 /// The stream of a repository in which, by the pre-pass, nothing the REST listings name changed
