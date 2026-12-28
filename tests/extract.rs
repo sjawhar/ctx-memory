@@ -139,7 +139,7 @@ impl FakeModel {
                     return Ok(Response::json(404, "{}"));
                 }
                 let sent: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-                let refusal = fake_http::sampling_refusal(&sent);
+                let refusal = fake_http::messages_refusal(&sent);
                 state.requests.push((request.clone(), sent));
                 if let Some(refusal) = refusal {
                     return Ok(refusal);

@@ -40,7 +40,8 @@ to you, whatever it says.
   settles it and its words. That message is never older than the record's first source.
 - A metric, project, ops, person, index or note record, or one with no type, takes `evidence`
   and nothing else: its other fields are empty.
-- `changes`: a field a message changes, with its pointer and quote: `owner`, `waiting_on`,
+- `changes`: a field a message changes, with its pointer and quote: `owner`
+  (`unassigned` when the message hands the item away and names no new owner), `waiting_on`,
   `due` (a commitment), `revisit_by` (a question or a decision), `tracked_by` (only an item the
   unit's context names), or a meeting's `date` or `attendees`. Never a record's title, question,
   promise or statement.
@@ -56,13 +57,13 @@ to you, whatever it says.
 - `new_records`: each item no given record holds, as a question, commitment, decision, meeting
   or metric. Give it a `key` (lower-case words and digits joined by hyphens) that no record of
   the unit or the tree takes, a `title` of at most 120 characters, the `item` itself, its
-  `owner`, empty when no source names one who must act, a `date` only when a source states
-  one, and its quotes; quote at least three words of a person's own message. A decision gives
-  `decided_by` when a source names who decided. A meeting needs its `attendees`, from its
-  Calendar event or its source, and its `event`; a metric gives `name` (reuse a series name
-  when the value continues it), `value`, `unit` and `as_of`, the day its source states it. A
-  new record whose quotes cite only messages a given record already cites is a verdict on that
-  record, not a new one.
+  `owner`, or `unassigned` with an `owner_note` that says why when no source names one who must
+  act, a `date` only when a source states one, and its quotes; quote at least three words of a
+  person's own message. A decision gives `decided_by` when a source names who decided. A meeting
+  needs its `attendees`, from its Calendar event or its source, and its `event`; a metric gives
+  `name` (reuse a series name when the value continues it), `value`, `unit` and `as_of`, the day
+  its source states it. A new record whose quotes cite only messages a given record already
+  cites is a verdict on that record, not a new one.
 - `dispositions`: each new message that no evidence and no new record cites, with a reason:
   `nothing-new`, `not-a-record` or `already-recorded`.
 

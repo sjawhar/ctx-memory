@@ -190,7 +190,7 @@ pub(super) fn ask(
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .find(|block| block.get("name").and_then(Value::as_str) == Some(TOOL))
+        .rfind(|block| block.get("name").and_then(Value::as_str) == Some(TOOL))
         .and_then(|block| block.get("input"));
     let stop = line::stop_reason(&answer.stop_reason);
     log(line::message_end(&Turn {

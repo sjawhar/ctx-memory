@@ -247,6 +247,72 @@ fn a_meeting_action_row_links_the_commitment_it_mints() -> Result<()> {
     Ok(())
 }
 
+/// The record rules have the model name nobody as `unassigned` with a note that says why: a new
+/// record keeps that note, which its schema requires, and gets the default without one. Control:
+/// a named owner is written with no note.
+#[test]
+fn a_new_record_nobody_owns_keeps_the_note_that_says_why() -> Result<()> {
+    let question = question_unit()?;
+    let why = "Asked to the channel; nobody is named to answer";
+    for (owner, note, expected) in [
+        ("unassigned", why, Some(why)),
+        ("Unassigned", why, Some(why)),
+        ("", why, Some(why)),
+        ("unassigned", "", Some(render::NO_OWNER)),
+        ("Kim Lee", why, None),
+    ] {
+        let answer = json!({
+            "records": [{"id": "r1", "evidence": []}],
+            "new_records": [{
+                "key": "launch-question", "type": "question", "title": "The launch question",
+                "item": "When does the widget release launch?", "owner": owner,
+                "owner_note": note, "state": "open",
+                "quotes": [{"pointer": REPLY, "quote": ANSWER}]
+            }],
+            "dispositions": [{"pointer": ROOT, "reason": "already-recorded"}]
+        });
+        let plan = render::plan(&question, &parsed(&answer)?, &Config::default(), today()?)?;
+        let [file] = plan.new.as_slice() else {
+            anyhow::bail!("one new record, not {}", plan.new.len());
+        };
+        let fields = match expected {
+            Some(note) => format!("\nowner: unassigned\nowner_note: \"{note}\"\n"),
+            None => format!("\nowner: \"{owner}\"\nquotes:"),
+        };
+        assert!(file.content.contains(&fields), "{}", file.content);
+        let findings = findings(&file.content)?;
+        assert_eq!(findings, Vec::<String>::new(), "{}", file.content);
+    }
+    Ok(())
+}
+
+/// A message that hands an item to nobody leaves it `unassigned` with a note that quotes it, and
+/// one that names an owner takes the note out, so no record says nobody owns what somebody does.
+/// Both pass the schema.
+#[test]
+fn an_owner_change_writes_the_note_or_takes_it_out() -> Result<()> {
+    let question = question_unit()?;
+    let to = |owner: &str| {
+        json!({
+            "records": [{"id": "r1", "evidence": [], "changes": [
+                {"field": "owner", "value": owner, "pointer": REPLY, "quote": ANSWER}
+            ]}],
+            "new_records": [],
+            "dispositions": [{"pointer": ROOT, "reason": "already-recorded"}]
+        })
+    };
+    let note = format!("\nowner_note: \"No owner since 2026-10-30: {ANSWER}\"\n");
+    let left = edited(&question, &to("unassigned"), QUESTION_RAW)?;
+    assert!(left.contains("\nowner: unassigned\n"), "{left}");
+    assert!(left.contains(&note), "{left}");
+    assert_eq!(findings(&left)?, Vec::<String>::new(), "{left}");
+    let taken = edited(&question, &to("Ana Ortiz"), &left)?;
+    assert!(taken.contains("\nowner: \"Ana Ortiz\"\n"), "{taken}");
+    assert!(!taken.contains("owner_note"), "{taken}");
+    assert_eq!(findings(&taken)?, Vec::<String>::new(), "{taken}");
+    Ok(())
+}
+
 /// A new record of each mintable type, with no date and no owner where its type has them,
 /// renders the review date 14 days after its source message and `owner: unassigned` with its
 /// note, and passes its type's schema. Control: the commitment without `due` fails its schema.

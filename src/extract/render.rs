@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 
 use anyhow::{anyhow, Context as _, Result};
 use chrono::{Duration, NaiveDate};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub use self::text::apply;
 use self::text::{field_lines, quote_block, same_quote};
@@ -32,7 +32,16 @@ use crate::unit::Unit;
 /// writes, what the checks refuse and the tier each quote takes. It is part of the extractor
 /// version. `tests/extract_rules/golden.rs` records it beside selected render, check and tier
 /// outputs and catches changes to those outputs without a bump; other paths still need review.
-pub const RENDERER_VERSION: u32 = 3;
+pub const RENDERER_VERSION: u32 = 4;
+
+/// The `owner` of an item nobody owns, whose `owner_note` says why.
+const UNASSIGNED: &str = "unassigned";
+
+/// Whether an answer's `owner` names nobody: it is empty, or the word the record rules have.
+fn unowned(owner: &str) -> bool {
+    let owner = owner.trim();
+    owner.is_empty() || owner.eq_ignore_ascii_case(UNASSIGNED)
+}
 
 /// The `owner_note` of a new record that names no owner, when the model gives none.
 pub const NO_OWNER: &str = "No source names a person who must act";
@@ -52,6 +61,7 @@ pub struct Edit {
     /// The SHA-256 of the record as the unit read it, which the put names.
     pub sha256: String,
     pub status: Option<String>,
+    /// A field set to null is taken out.
     pub fields: Vec<(String, Value)>,
     pub quotes: Vec<TieredQuote>,
     /// `## Changes` lines, each once.
@@ -274,8 +284,22 @@ fn record_edit(
             .push(change_line(reading.day(pointer), state, quote, pointer));
     }
     for change in &verdict.changes {
-        edit.fields
-            .push((change.field.clone(), change.value.clone()));
+        if change.field == "owner" {
+            // The note says why nobody owns the item, so it goes when somebody does.
+            let nobody = change.value.as_str().is_some_and(unowned);
+            let (owner, note) = if nobody {
+                let day = reading.day(&change.pointer);
+                let note = format!("No owner since {day}: {}", one_line(&change.quote));
+                (json!(UNASSIGNED), json!(note))
+            } else {
+                (change.value.clone(), Value::Null)
+            };
+            edit.fields.push(("owner".to_owned(), owner));
+            edit.fields.push(("owner_note".to_owned(), note));
+        } else {
+            edit.fields
+                .push((change.field.clone(), change.value.clone()));
+        }
         quotes.push((&change.pointer, &change.quote));
         edit.changes.push(change_line(
             reading.day(&change.pointer),
@@ -550,7 +574,7 @@ fn typed_fields(
                 .owner
                 .as_deref()
                 .map(str::trim)
-                .filter(|owner| !owner.is_empty());
+                .filter(|owner| !unowned(owner));
             if let Some(owner) = owner {
                 fields.push(("owner", text(owner)));
             } else {
@@ -560,7 +584,7 @@ fn typed_fields(
                     .map(str::trim)
                     .filter(|note| !note.is_empty())
                     .unwrap_or(NO_OWNER);
-                fields.push(("owner", text("unassigned")));
+                fields.push(("owner", text(UNASSIGNED)));
                 fields.push(("owner_note", text(&one_line(note))));
             }
             if !new.waiting_on.is_empty() {

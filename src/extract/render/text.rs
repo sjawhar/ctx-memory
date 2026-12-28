@@ -247,7 +247,11 @@ fn apply_lf(raw: &str, edit: &Edit) -> Result<String> {
         );
     }
     for (name, value) in &edit.fields {
-        let lines = field_lines(name, value);
+        let lines = if value.is_null() {
+            Vec::new()
+        } else {
+            field_lines(name, value)
+        };
         let same = block(&front, name).and_then(|range| front.get(range)) == Some(lines.as_slice());
         if !same {
             set_field(&mut front, name, lines);
