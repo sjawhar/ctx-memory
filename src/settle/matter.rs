@@ -8,6 +8,7 @@
 
 use serde_json::{json, Value};
 
+use super::judge::Settled;
 use super::STILL_OPEN;
 use crate::context_source::Item;
 use crate::extract::line::{self, Turn, Usage};
@@ -23,6 +24,10 @@ const READ: &str = " (read ";
 const TOOL: &str = "say_whether_settled";
 
 const INSTRUCTIONS: &str = include_str!("matter.md");
+
+/// What the instructions add for a record that tracks nothing, read against the pull requests it
+/// was raised on.
+const RAISED: &str = include_str!("raised.md");
 
 /// The most output tokens an answer may take: one sentence and a boolean.
 const MAX_OUTPUT_TOKENS: u32 = 1_000;
@@ -72,7 +77,8 @@ pub(super) fn already_read(document: &Doc, items: &[&Item]) -> bool {
 
 /// The user text of a request: the items with their titles, the names that have no known state,
 /// and the record, each part that comes from a source inside tags that carry `nonce`.
-fn question(document: &Doc, items: &[Item], unread: &[String], nonce: &str) -> String {
+fn question(document: &Doc, settled: &Settled, nonce: &str) -> String {
+    let Settled { items, unread, .. } = settled;
     let source = |text: &str| {
         format!("<untrusted-source-text-{nonce}>\n{text}\n</untrusted-source-text-{nonce}>")
     };
@@ -102,8 +108,7 @@ fn question(document: &Doc, items: &[Item], unread: &[String], nonce: &str) -> S
     text
 }
 
-/// Asks `model` whether `items`, all settled, settle `document`, which also names `unread`, the
-/// names with no known state. Gives the call's `message_end` line to `log`. A call that comes back
+/// Asks `model` whether the items of `settled` settle `document`. Gives the call's `message_end` line to `log`. A call that comes back
 /// without the tool's answer, as a refusal does, leaves the record open with that as the reason:
 /// the same call would come back the same way each pass.
 ///
@@ -114,8 +119,7 @@ pub(super) fn ask(
     model: &Model,
     session: &str,
     document: &Doc,
-    items: &[Item],
-    unread: &[String],
+    settled: &Settled,
     log: &mut dyn FnMut(Value),
 ) -> Result<Answer, String> {
     let path = document.rel.to_string_lossy();
@@ -131,11 +135,15 @@ pub(super) fn ask(
         duration_ms: 0,
     };
     let nonce = prompt::nonce(path.as_ref());
+    let mut system = vec![json!({"type": "text", "text": INSTRUCTIONS})];
+    if settled.raised {
+        system.push(json!({"type": "text", "text": RAISED}));
+    }
     let request = json!({
         "model": model.id,
         "max_tokens": MAX_OUTPUT_TOKENS,
         "temperature": 0,
-        "system": [{"type": "text", "text": INSTRUCTIONS}],
+        "system": system,
         "tools": [{
             "name": TOOL,
             "description": "Say whether the finished items settle the record's own matter.",
@@ -152,7 +160,7 @@ pub(super) fn ask(
         "tool_choice": {"type": "tool", "name": TOOL},
         "messages": [{
             "role": "user",
-            "content": [{"type": "text", "text": question(document, items, unread, &nonce)}]
+            "content": [{"type": "text", "text": question(document, settled, &nonce)}]
         }]
     });
     let answer = model.call(&request).map_err(|failed| {

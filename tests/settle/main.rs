@@ -16,6 +16,7 @@ mod matter;
 mod meetings;
 mod newer;
 mod pass;
+mod raised;
 mod records;
 mod subjects;
 
@@ -124,35 +125,47 @@ fn meeting(status: &str, date: Option<&str>, cites: &str) -> String {
 /// such as a comment, as the production program reads an address with a path after the item's.
 /// An ask, as the pointer `tracker://<key>/ask/<id>` or as its page `<TRACKER><key>/asks/<id>`,
 /// is the ask's item, `ref` the pointer, whose links are its page and its key's page, as the
-/// production program gives an ask. `$carries` adds links after an item's own, by its `ref`, as an
+/// production program gives an ask. `$closed` gives an item's `closed_at`, by its `ref`; a
+/// settled GitHub item it does not name closed the moment the program runs. `$carries` adds links after an item's own, by its `ref`, as an
 /// issue lists the pull requests that deliver it. Each item's `updated_at` is `$updated`'s for its
-/// `ref`, or the moment the program runs.
+/// `ref`, or the moment the program runs. A GitHub item's address, in its issue or its pull request
+/// form, is the item `<owner>/<repository>#<number>`, whose own link is a pull request's page, or
+/// an issue's when the repository is `plans`.
 const STUB_PROGRAM: &str = r##"
 def ref_of:
-  sub("#.*$"; "")
+  if startswith("https://github.com/") then
+    (capture("^https://github.com/(?<repository>[^/]+/[^/]+)/(issues|pull)/(?<number>[0-9]+)") | "\(.repository)#\(.number)")
+  else sub("#.*$"; "")
   | if startswith($tracker) then .[($tracker | length):]
       | if test("^[A-Z]+-[0-9]+/asks/") then
           (capture("^(?<key>[A-Z]+-[0-9]+)/asks/(?<id>.+)$") | "tracker://\(.key)/ask/\(.id)")
         elif test("^[A-Z]+-[0-9]+/") then capture("^(?<key>[A-Z]+-[0-9]+)/").key
         else . end
-    else . end;
+    else . end
+  end;
 def links_of:
   if startswith("tracker://") then
     (capture("^tracker://(?<key>[^/]+)/ask/(?<id>.+)$") | [$tracker + .key + "/asks/" + .id, $tracker + .key])
+  elif test("^[^/]+/[^/]+#[0-9]+$") then
+    (capture("^(?<repository>[^#]+)#(?<number>[0-9]+)$")
+     | ["https://github.com/" + .repository + (if .repository | endswith("/plans") then "/issues/" else "/pull/" end) + .number])
   else [$tracker + .] end;
 {items: (reduce ([.subjects[] | ref_of | select($states[.] != null)
   | {ref: ., title: ("The work " + . + " tracks"), status: $states[.],
-     updated_at: ($updated[.] // (now | todate)), links: (links_of + ($carries[.] // []))}][]) as $item
+     updated_at: ($updated[.] // (now | todate)), links: (links_of + ($carries[.] // []))}
+    + (if $closed[.] then {closed_at: $closed[.]}
+       elif test("#[0-9]+$") and $states[.] != "open" then {closed_at: (now | todate)} else {} end)][]) as $item
   ([]; if any(.[]; .ref == $item.ref) then . else . + [$item] end))}
 "##;
 
 /// The stand-in context source's script: [`STUB_PROGRAM`] in `program`, run with each item's
-/// status by `ref` in `states`, its `updated_at` where `updated` gives one, and the links
-/// `carries` adds after an item's own, by its `ref`.
+/// status by `ref` in `states`, its `updated_at` and `closed_at` where `updated` and `closed` give
+/// one, and the links `carries` adds after an item's own, by its `ref`.
 fn stub(
     program: &Path,
     states: &[(&str, &str)],
     updated: &[(&str, &str)],
+    closed: &[(&str, &str)],
     carries: &[(&str, &str)],
 ) -> String {
     let map = |pairs: &[(&str, &str)]| {
@@ -173,9 +186,10 @@ fn stub(
         }
     }
     format!(
-        "#!/bin/sh\nexec jq -c --arg tracker '{TRACKER}' --argjson states '{}' --argjson updated '{}' --argjson carries '{}' -f '{}'\n",
+        "#!/bin/sh\nexec jq -c --arg tracker '{TRACKER}' --argjson states '{}' --argjson updated '{}' --argjson closed '{}' --argjson carries '{}' -f '{}'\n",
         map(states),
         map(updated),
+        map(closed),
         Value::Object(extra_links),
         program.display()
     )
@@ -193,6 +207,9 @@ struct Extras<'a> {
     /// The `updated_at` the context source gives an item, by its `ref`; the moment it runs for
     /// any other.
     updated: &'a [(&'a str, &'a str)],
+    /// The `closed_at` the context source gives an item, by its `ref`; the moment it runs for any
+    /// other settled GitHub item, and none for the rest.
+    closed: &'a [(&'a str, &'a str)],
     /// The links the context source gives an item after its own, by its `ref`.
     carries: &'a [(&'a str, &'a str)],
     /// Calendar events the store holds beside `stored`, of a calendar source the tree gains.
@@ -380,7 +397,13 @@ fn fixture(
     std::fs::write(&jq_program, STUB_PROGRAM)?;
     write_executable(
         &program,
-        &stub(&jq_program, states, extras.updated, extras.carries),
+        &stub(
+            &jq_program,
+            states,
+            extras.updated,
+            extras.closed,
+            extras.carries,
+        ),
     )?;
     let mut config = std::fs::read_to_string(tree.join("ctx.toml"))?;
     // The key pattern takes an ask's pointer whole before a bare key, as a tree whose tracker
@@ -388,7 +411,7 @@ fn fixture(
     write!(
         config,
         "\n[context_source]\ncommand = ['{}']\ncallers = ['ada@example.org']\n\
-         key_pattern = 'tracker://ACME-[0-9]+/ask/[0-9a-f-]+|\\bACME-[0-9]+\\b'\nlink_prefixes = ['{TRACKER}']\n",
+         key_pattern = 'tracker://ACME-[0-9]+/ask/[0-9a-f-]+|\\bACME-[0-9]+\\b'\nlink_prefixes = ['{TRACKER}', 'https://github.com/']\n",
         program.display()
     )?;
     if let Some(settle) = settle {

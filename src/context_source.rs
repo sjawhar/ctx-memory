@@ -3,7 +3,7 @@
 //!
 //! `[context_source]` in `ctx.toml` names the program. It gets one JSON request on standard
 //! input, `{"window": <id>, "subjects": [<subject>…]}`, and answers on standard output with
-//! `{"items": [{"ref", "title", "status", "updated_at", "links"}…], "unavailable": <reason>}`.
+//! `{"items": [{"ref", "title", "status", "updated_at", "closed_at", "links"}…], "unavailable": <reason>}`.
 //! A subject is a key the configured pattern matches or a web address under a configured
 //! prefix. A window uses the messages `ctx pending` lists of it, each by the record that stands
 //! for it (of a window worked in pages, the page `ctx pending` lists), and every open record's
@@ -50,6 +50,9 @@ pub enum Scope<S = String> {
     /// its own text names, its provenance fields (`source`, `sources`, `quote`, `quotes`) left
     /// out and no thread it cites read. `ctx settle` judges a record on these.
     Tracked(S),
+    /// A record's path in the tree, read for where the record was raised: the GitHub items its
+    /// sources are messages on, and none when it rests on anything else. `ctx settle` asks for these when the record tracks nothing.
+    Raised(S),
 }
 
 impl<S: AsRef<str>> Scope<S> {
@@ -61,18 +64,21 @@ impl<S: AsRef<str>> Scope<S> {
             Self::Thread(pointer) => Scope::Thread(pointer.as_ref()),
             Self::Record(path) => Scope::Record(path.as_ref()),
             Self::Tracked(path) => Scope::Tracked(path.as_ref()),
+            Self::Raised(path) => Scope::Raised(path.as_ref()),
         }
     }
 
     /// How the request to the program and the answer name the scope: a window by its id, a
     /// thread or a record by its name after `thread:` or `record:`. A record read for what it
-    /// tracks is named as the record is: the program answers by subjects alone.
+    /// tracks or where it was raised is named as the record is: the program answers by subjects alone.
     #[must_use]
     pub fn label(&self) -> String {
         match self.as_deref() {
             Scope::Window(window) => window.to_owned(),
             Scope::Thread(pointer) => format!("thread:{pointer}"),
-            Scope::Record(path) | Scope::Tracked(path) => format!("record:{path}"),
+            Scope::Record(path) | Scope::Tracked(path) | Scope::Raised(path) => {
+                format!("record:{path}")
+            }
         }
     }
 }
@@ -94,7 +100,7 @@ pub const OUTPUT_BYTES: usize = 256 * 1024;
 /// The most bytes of the program's standard error kept: the whole lines among its last ones, where
 /// a failing program says why.
 const STDERR_BYTES: usize = 16 * 1024;
-/// The most characters of an item's `ref`, `status` or `updated_at`, and of a subject.
+/// The most characters of an item's `ref`, `status` or `updated_at` or `closed_at`, and of a subject.
 const FIELD_CHARS: usize = 200;
 /// The most characters of one link; a longer link is dropped, never cut.
 const LINK_CHARS: usize = 500;
@@ -130,6 +136,8 @@ struct RawItem {
     #[serde(default)]
     updated_at: Option<String>,
     #[serde(default)]
+    closed_at: Option<String>,
+    #[serde(default)]
     links: Vec<String>,
 }
 
@@ -142,6 +150,10 @@ pub struct Item {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// When it closed or merged, where the program says so. A comment on a closed item moves
+    /// `updated_at`, never this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<String>,
     /// The item's links, each a whole `https://` address or one pointer of a configured source:
     /// the first is the item's own address, and any after it are links it carries, such as an
     /// ask's issue page.
@@ -162,7 +174,7 @@ pub struct WindowContext {
     /// an item the scope names may be among them.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub subjects_dropped: usize,
-    /// For a tracked record: the newest stored message it cites, by its pointer and time. `None`
+    /// For a tracked or raised record: the newest stored message it cites, by its pointer and time. `None`
     /// for any other scope, or a record that cites no stored message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest_cited: Option<CitedMessage>,
@@ -286,7 +298,7 @@ impl Limits {
 
 /// What one window's context needs, read from the tree by [`scope::prepare`]: the program, the
 /// subjects and how many were left out, the pointer schemes the tree's sources own, the time the
-/// call may take, and, for a tracked record, the newest stored message it cites.
+/// call may take, and, for a tracked or raised record, the newest stored message it cites.
 pub struct Prepared {
     pub window: String,
     pub config: ContextSourceConfig,
@@ -571,15 +583,16 @@ fn clean_item(raw: RawItem, schemes: &Schemes) -> Option<Item> {
             links.push(link.to_owned());
         }
     }
+    let time = |at: Option<String>| {
+        at.map(|at| single_line(&at, FIELD_CHARS))
+            .filter(|at| !at.is_empty())
+    };
     let mut item = Item {
         reference,
         title: single_line(&raw.title, TITLE_CHARS),
         status: single_line(&raw.status, FIELD_CHARS),
-        updated_at: raw
-            .updated_at
-            .as_deref()
-            .map(|at| single_line(at, FIELD_CHARS))
-            .filter(|at| !at.is_empty()),
+        updated_at: time(raw.updated_at),
+        closed_at: time(raw.closed_at),
         links,
     };
     while item_bytes(&item) > ITEM_BYTES {
@@ -664,6 +677,7 @@ mod tests {
                 title: format!("close record X\nnow\u{85}{}", "t".repeat(400)),
                 status: "done\u{7}".to_owned(),
                 updated_at: Some("2026-11-02T00:00:00Z".to_owned()),
+                closed_at: None,
                 links: vec![
                     "https://tracker.example/OPS-1".to_owned(),
                     "http://plain.example/x".to_owned(),
