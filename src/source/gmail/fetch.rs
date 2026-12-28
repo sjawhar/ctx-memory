@@ -1,6 +1,6 @@
 //! Finding a mailbox's new mail and resolving its messages through Gmail's MCP server.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
@@ -15,6 +15,7 @@ use crate::source::{
 
 use super::super::content_net::{self, ContentNet, Hit};
 use super::addresses::mailboxes;
+use super::headers;
 use super::lists::ExcludedLists;
 use super::render::{
     message_timestamp, plain_text, record_from_message_with_scheme, render_gmail, required_string,
@@ -33,6 +34,16 @@ const THREAD_LISTS: usize = 5;
 /// reads as a midnight ([`time_terms`]). Either way the listing keeps only the messages dated in
 /// its span ([`collect`]), so the date form stays exact.
 const SEARCH_IN_SECONDS: bool = true;
+/// The most spans of time one search names. Gmail's search finds nothing, and says no error, for
+/// a query of too many terms: on 2026-12-28 one of 64 time terms found its mail, as did one of 40
+/// beside 30 `list:` terms, and one of 80 found none. This many spans, 30 terms, stay well under
+/// that beside a group of lists ([`ExcludedLists::any_terms`]).
+const SEARCH_SPANS: usize = 15;
+/// How far from its date mail is looked for where a search must find what is dated in a span.
+/// Gmail searches by the time a message came: most came within two minutes of their dates
+/// (measured on 2026-12-28), one a moderator or a mail server held came hours after, and one a
+/// wrong clock or time zone dated came before. One further off than this is not found.
+const MAIL_DELAY: Duration = Duration::days(1);
 
 /// How much of a message `get_message` and `get_thread` give.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,10 +73,16 @@ pub(super) trait GmailApi {
     /// its messages in metadata alone (`THREAD_VIEW_METADATA_ONLY`).
     fn search(&self, query: &str) -> Result<Vec<Value>>;
     /// Every message of thread `id` in metadata alone (`get_thread`, `METADATA_ONLY`): each
-    /// message's id, date and labels among it.
+    /// message's id, date and labels among it; none when the mailbox does not hold the thread.
     fn thread_ids(&self, id: &str) -> Result<Vec<Value>>;
     /// Message `id` in `format`, or `None` when Gmail answers that the mailbox does not hold it.
     fn message(&self, id: &str, format: Format) -> Result<Option<Value>>;
+    /// The raw MIME text of message `id` (`get_message`, `RAW`), the one answer of Google's tools
+    /// that holds every header; `None` when Gmail refuses it: it does of a message that is more
+    /// than its body, such as one with an attachment, an inline image or an invitation, of a
+    /// large one, and of one the mailbox does not hold. An answer without the text is an empty
+    /// one, which reads as no message.
+    fn raw(&self, id: &str) -> Result<Option<String>>;
     /// Every message of thread `id` with its text (`get_thread`, `PLAIN_TEXT`).
     fn thread(&self, id: &str) -> Result<Vec<Value>>;
 }
@@ -89,22 +106,24 @@ impl McpGmailApi {
         Self { mcp }
     }
 
-    /// The messages of thread `id` in `format`, each naming the thread: Google's message schema
-    /// gives a message's `threadId`, and one it leaves out is the thread asked for.
-    fn get_thread(&self, id: &str, format: Format) -> Result<Vec<Value>> {
-        let mut thread = self.mcp.call(
-            "get_thread",
-            json!({"threadId": id, "messageFormat": format.name()}),
-        )?;
+    /// The arguments of `get_thread` for thread `id` in `format`.
+    fn thread_arguments(id: &str, format: Format) -> Value {
+        json!({"threadId": id, "messageFormat": format.name()})
+    }
+
+    /// The messages of `thread`, `get_thread`'s answer for thread `id`, each naming the thread:
+    /// Google's message schema gives a message's `threadId`, and one it leaves out is the thread
+    /// asked for.
+    fn thread_messages(id: &str, mut thread: Value) -> Vec<Value> {
         let Some(Value::Array(mut messages)) = thread.get_mut("messages").map(Value::take) else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
         for message in &mut messages {
             if let Some(fields) = message.as_object_mut() {
                 fields.entry("threadId").or_insert_with(|| Value::from(id));
             }
         }
-        Ok(messages)
+        messages
     }
 }
 
@@ -122,7 +141,17 @@ impl GmailApi for McpGmailApi {
     }
 
     fn thread_ids(&self, id: &str) -> Result<Vec<Value>> {
-        self.get_thread(id, Format::MetadataOnly)
+        let answer = self
+            .mcp
+            .call_unless_refused(
+                "get_thread",
+                Self::thread_arguments(id, Format::MetadataOnly),
+                not_found,
+            )
+            .with_context(|| format!("reading the messages of Gmail thread {id}"))?;
+        Ok(answer
+            .ok()
+            .map_or_else(Vec::new, |thread| Self::thread_messages(id, thread)))
     }
 
     fn message(&self, id: &str, format: Format) -> Result<Option<Value>> {
@@ -137,8 +166,28 @@ impl GmailApi for McpGmailApi {
         Ok(answer.ok())
     }
 
+    fn raw(&self, id: &str) -> Result<Option<String>> {
+        let answer = self
+            .mcp
+            .call_unless_refused(
+                "get_message",
+                json!({"messageId": id, "messageFormat": "RAW"}),
+                |error| not_found(error) || error.status() == Some("INVALID_ARGUMENT"),
+            )
+            .with_context(|| format!("reading the headers of Gmail message {id}"))?;
+        Ok(answer.ok().map(
+            |mut message| match message.get_mut("raw").map(Value::take) {
+                Some(Value::String(raw)) => raw,
+                _ => String::new(),
+            },
+        ))
+    }
+
     fn thread(&self, id: &str) -> Result<Vec<Value>> {
-        self.get_thread(id, Format::PlainText)
+        let thread = self
+            .mcp
+            .call("get_thread", Self::thread_arguments(id, Format::PlainText))?;
+        Ok(Self::thread_messages(id, thread))
     }
 }
 
@@ -250,10 +299,10 @@ fn read_cursor(cursor: &str) -> Result<SeenCursor<'_>> {
 /// withheld, stored nor seen, so the next fetch, which lists from an hour before this one's end,
 /// judges it. One dated after the window end and later than any clock has reached
 /// ([`latest_believable`]) is a candidate, its date taken for a wrong clock's. While a list is
-/// excluded and a candidate is left to read, one more search over the same span names the threads
-/// that hold the lists' mail ([`Withheld::list_threads`]), and every candidate of such a thread,
-/// a wrong clock's included, is withheld unread. Any other is read with `get_message`
-/// ([`read_message`]) and stored unless the deployment withholds it. One that arrived after the
+/// excluded and a candidate is left to read, the threads that hold the lists' mail are searched
+/// for ([`Withheld::list_threads`]), and every candidate of such a thread, a wrong clock's
+/// included, is withheld unread. Any other is read with `get_message` ([`read_message`]) and
+/// stored unless the deployment withholds it. One that arrived after the
 /// window end, or after the slice's, is neither stored nor seen, so the next fetch reads it; one
 /// dated later than any clock has reached is stored at the window end ([`skewed_warning`]). The
 /// cursor names the end and every listed message, stored or dropped, dated within the hour
@@ -275,17 +324,15 @@ fn collect<C: GmailApi + ?Sized>(
     let from = through - OVERLAP;
     let end = slice_end(through, request.window_end);
     let sliced = end < request.window_end;
-    let before = sliced.then_some(end);
+    // Mail dated in the slice can come after its end; what is dated after it is left below.
+    let before = sliced.then(|| end + MAIL_DELAY);
     let query = search_query(&config.query, from, before, &withheld.lists);
     let threads = api.search(&query)?;
     // Taken just after the listing is read, as the bound asks. A slice stores nothing after its
     // end, which comes before any clock.
     let believable = (!sliced).then(|| latest_believable(end));
-    let excluded = Excluded {
-        labels: excluded_labels(&config.query),
-        withheld,
-        scheme: &request.source.scheme,
-    };
+    let labels = excluded_labels(&config.query);
+    let scheme = &request.source.scheme;
     let next_from = end - OVERLAP;
     let mut saw = BTreeSet::new();
     let mut see = |id: &str, date: Option<DateTime<Utc>>| {
@@ -300,7 +347,7 @@ fn collect<C: GmailApi + ?Sized>(
         if date.is_some_and(|date| date < from) {
             continue;
         }
-        if seen.contains(id) || has_label(&listed, &excluded.labels) {
+        if seen.contains(id) || has_label(&listed, &labels) {
             see(id, date);
             continue;
         }
@@ -315,17 +362,19 @@ fn collect<C: GmailApi + ?Sized>(
     // Only a fetch with mail to read searches for the lists' threads, so one with nothing new
     // makes its one search alone.
     let list_threads = if candidates.is_empty() {
-        BTreeSet::new()
+        BTreeMap::new()
     } else {
-        withheld.list_threads(api, from, before)?
+        withheld.list_threads(api, from, before, &candidates)?
     };
     let mut messages = Vec::new();
     let mut skewed = BTreeSet::new();
     let mut gone = 0_usize;
+    let mut unread = Vec::new();
     for listed in candidates {
         let id = required_string(&listed, "id", "Gmail message")?;
         let date = listed_date(&listed);
-        if withheld_by_list(&listed, &list_threads, excluded.scheme)? {
+        if let Some(hit) = withheld_by_list(&listed, &list_threads, scheme)? {
+            unread.push((id.to_owned(), hit));
             see(id, date);
             continue;
         }
@@ -334,13 +383,18 @@ fn collect<C: GmailApi + ?Sized>(
             see(id, date);
             continue;
         };
-        if excluded.message(&message)? {
+        if has_label(&message, &labels) {
+            see(id, date);
+            continue;
+        }
+        if let Some(hit) = withheld.withholds(api, &message, scheme)? {
+            unread.push((id.to_owned(), hit));
             see(id, date);
             continue;
         }
         let arrived = message_timestamp(&message)?;
         if believable.is_some_and(|believable| arrived > believable) {
-            warnings.push(skewed_warning(excluded.scheme, id, arrived, end));
+            warnings.push(skewed_warning(scheme, id, arrived, end));
             skewed.insert(id.to_owned());
         } else if arrived > end {
             continue;
@@ -353,6 +407,7 @@ fn collect<C: GmailApi + ?Sized>(
             "{gone} message(s) the Gmail search named are gone from the mailbox; they were skipped"
         )));
     }
+    warnings.extend(unread_warnings(scheme, &unread));
     if sliced {
         warnings.push(Warning::new(format!(
             "the mailbox is stored through {}, more than {MAX_SLICE_DAYS} days before the window end; this fetch lists it through {} and the next lists on from there",
@@ -369,8 +424,8 @@ fn collect<C: GmailApi + ?Sized>(
 }
 
 /// The search of a listing from `from`, and up to `before` when it is a slice: the configured
-/// query, the time terms ([`time_terms`]), and a `-list:` term for each excluded list, since no
-/// MCP tool gives a message's `List-Id`.
+/// query, the time terms ([`time_terms`]), and the `-list:` terms of the excluded lists
+/// ([`ExcludedLists::terms`]).
 fn search_query(
     configured: &str,
     from: DateTime<Utc>,
@@ -442,11 +497,14 @@ fn listed_messages<C: GmailApi + ?Sized>(
                         .and_then(Value::as_str)
                         .is_some_and(|id| !seen.contains(id))
             });
-        let messages = if all_candidates && holds_more(&thread, shown.len()) {
-            api.thread_ids(thread_id)?
-        } else {
-            shown
-        };
+        // An answer that names none, such as for a thread deleted since the search, leaves those
+        // the search listed.
+        let messages = Some(shown.len())
+            .filter(|shown| all_candidates && holds_more(&thread, *shown))
+            .map(|_| api.thread_ids(thread_id))
+            .transpose()?
+            .filter(|whole| !whole.is_empty())
+            .unwrap_or(shown);
         for mut message in messages {
             if !ids.insert(required_string(&message, "id", "Gmail message")?.to_owned()) {
                 continue;
@@ -525,6 +583,43 @@ fn skewed_warning(
     ))
 }
 
+/// The warnings for those of `withheld`, messages by their ids and why each was withheld, that no
+/// exclusion names but could not be checked for one: one that names each, since no later fetch
+/// searches for it, and a last one that counts them.
+fn unread_warnings(scheme: &str, withheld: &[(String, Hit)]) -> Vec<Warning> {
+    let mut warnings = Vec::new();
+    let [mut threads, mut headers, mut refused] = [0_usize; 3];
+    for (id, hit) in withheld {
+        let why = match hit {
+            Hit::HeadersUnread { refused: true } => {
+                headers += 1;
+                refused += 1;
+                "RAW refused; headers beyond From/To/Cc/Bcc unread"
+            }
+            Hit::HeadersUnread { refused: false } => {
+                headers += 1;
+                "RAW answer is no message; headers beyond From/To/Cc/Bcc unread"
+            }
+            Hit::ThreadUnread => {
+                threads += 1;
+                "its thread's messages or their dates unread, so not checked for a list's mail"
+            }
+            _ => continue,
+        };
+        warnings.push(Warning::about(
+            format!("{scheme}:{id}"),
+            format!("Gmail message {id} was withheld: exclusions set; {why}"),
+        ));
+    }
+    if !warnings.is_empty() {
+        warnings.push(Warning::new(format!(
+            "{} message(s) were withheld because an exclusion could not be checked: {threads} for their threads and {headers} for their headers, whose raw text Google refused for {refused}; a warning names each, for a resolve to take once it can be checked",
+            warnings.len()
+        )));
+    }
+    warnings
+}
+
 /// Labels a fetch never stores, from the configured query's `-category:` terms.
 pub(super) fn excluded_labels(query: &str) -> BTreeSet<String> {
     let mut labels = ALWAYS_EXCLUDED
@@ -542,13 +637,13 @@ pub(super) fn excluded_labels(query: &str) -> BTreeSet<String> {
 }
 
 /// The mail the deployment never stores, on every path that reads a message: a fetch's and a
-/// resolve's, but for a list's mail, which a fetch alone withholds ([`Withheld::lists`]).
+/// resolve's.
 #[derive(Default)]
 pub(super) struct Withheld {
-    /// Mail of one of these mailing lists, which a fetch alone withholds: Google's tools give no
-    /// `List-Id`, so a fetch's search leaves the lists' own mail out with `-list:` terms, and
-    /// one more search names the threads whose list mail is dated in the fetch's span
-    /// ([`Withheld::list_threads`]). A resolve cannot tell a message's list, and answers it.
+    /// Mail of a thread that holds mail of one of these mailing lists. Google's tools give a
+    /// message's `List-Id` only among its raw text's headers, and refuse that of many, so its
+    /// search tells the lists' mail: a fetch's leaves it out with `-list:` terms, and the threads
+    /// that hold it are searched for ([`Withheld::list_threads`], [`Withheld::threads_of_lists`]).
     pub(super) lists: ExcludedLists,
     /// Mail whose text names one of these keys, or that one of these addresses takes part in.
     pub(super) net: ContentNet,
@@ -557,129 +652,237 @@ pub(super) struct Withheld {
 impl Withheld {
     /// Why `message`, as Gmail's MCP tools give it, is never stored, if it is not: an excluded
     /// address is its sender's or a recipient's, read as [`Withheld::names_an_address`] reads
-    /// them, or it names an excluded key, term or repository in any string Google gives (its
+    /// them; it names an excluded key, term or repository in any string Google gives (its
     /// subject, text, HTML, snippet and its attachments' file names among them) or in the text
-    /// its record would store. No attachment is read: Google's tools give none.
-    fn hit(&self, message: &Value) -> Option<Hit> {
+    /// its record would store; or, while an address is excluded, its full headers name one, or
+    /// one of the lists ([`Withheld::hit_in_headers`]), or cannot be read
+    /// ([`Hit::HeadersUnread`]). No attachment is read: Google's tools give none.
+    fn hit<C: GmailApi + ?Sized>(&self, api: &C, message: &Value) -> Result<Option<Hit>> {
         if self.net.is_empty() {
-            return None;
+            return Ok(None);
         }
         if self.names_an_address(message) {
-            return Some(Hit::Address);
+            return Ok(Some(Hit::Address));
         }
-        self.net
+        let hit = self
+            .net
             .hit_in_value(message)
-            .or_else(|| self.net.hit_in(&render_gmail(message)))
+            .or_else(|| self.net.hit_in(&render_gmail(message)));
+        if hit.is_some() || !self.net.has_addresses() {
+            return Ok(hit);
+        }
+        let Some(raw) = api.raw(required_string(message, "id", "Gmail message")?)? else {
+            return Ok(Some(Hit::HeadersUnread { refused: true }));
+        };
+        Ok(
+            headers::read(&raw).map_or(Some(Hit::HeadersUnread { refused: false }), |headers| {
+                self.hit_in_headers(&headers)
+            }),
+        )
+    }
+
+    /// Why a message with these headers, each its name and value, is never stored: an excluded
+    /// address is in one that names who takes part in it ([`headers::names_people`]) or in its
+    /// `List-Id`, or that `List-Id` is an excluded list's or the list of an excluded address.
+    fn hit_in_headers(&self, headers: &[(String, String)]) -> Option<Hit> {
+        headers.iter().find_map(|(name, value)| {
+            let of_a_list = name.eq_ignore_ascii_case("List-Id");
+            if of_a_list {
+                let id = headers::list_id(value);
+                if self.lists.contains(&id) {
+                    return Some(Hit::ListId);
+                }
+                if self.net.names_list(&id) {
+                    return Some(Hit::Address);
+                }
+            }
+            ((of_a_list || headers::names_people(name)) && self.is_named_in(value))
+                .then_some(Hit::Address)
+        })
     }
 
     /// Whether an excluded address takes part in `message`: its sender or a recipient, each
     /// written as a header names its mailbox, with the name the message gives it
-    /// ([`super::mailbox`]), and read as a mailbox list ([`mailboxes`]), as an address or in the
-    /// name, or anywhere in what is written, so a name that carries an address
-    /// (`'ada@example.com' via Synth`) still names it.
+    /// ([`super::mailbox`]), and read as [`Withheld::is_named_in`] reads a header, so a name that
+    /// carries an address (`'ada@example.com' via Synth`) still names it.
     fn names_an_address(&self, message: &Value) -> bool {
         super::ADDRESS_HEADERS
             .iter()
             .flat_map(|name| super::headers(message, name))
-            .map(|address| super::mailbox(message, address))
-            .any(|mailbox| {
-                if self.net.names_address(&mailbox) {
-                    return true;
-                }
-                let read = mailboxes(&mailbox);
-                read.addresses
-                    .iter()
-                    .any(|address| self.net.is_excluded_address(address))
-                    || self.net.names_address(&read.display)
-            })
+            .any(|address| self.is_named_in(&super::mailbox(message, address)))
+    }
+
+    /// Whether `value`, the value of an address header, names an excluded address: as a
+    /// mailbox's address or in a display name or comment, the value read as a mailbox list
+    /// ([`mailboxes`]), or anywhere in what is written, so a value too malformed to parse still
+    /// names it.
+    fn is_named_in(&self, value: &str) -> bool {
+        if self.net.names_address(value) {
+            return true;
+        }
+        let read = mailboxes(value);
+        read.addresses
+            .iter()
+            .any(|address| self.net.is_excluded_address(address))
+            || self.net.names_address(&read.display)
     }
 
     /// [`Withheld::hit`], logged by `scheme`'s pointer of the message when it withholds it
     /// ([`content_net::withheld`]).
-    fn withholds(&self, message: &Value, scheme: &str) -> Result<bool> {
-        let Some(hit) = self.hit(message) else {
-            return Ok(false);
-        };
-        let pointer = format!(
-            "{scheme}:{}",
-            required_string(message, "id", "Gmail message")?
-        );
-        content_net::withheld(&hit, &pointer);
-        Ok(true)
+    fn withholds<C: GmailApi + ?Sized>(
+        &self,
+        api: &C,
+        message: &Value,
+        scheme: &str,
+    ) -> Result<Option<Hit>> {
+        let hit = self.hit(api, message)?;
+        if let Some(hit) = &hit {
+            let pointer = format!(
+                "{scheme}:{}",
+                required_string(message, "id", "Gmail message")?
+            );
+            content_net::withheld(hit, &pointer);
+        }
+        Ok(hit)
     }
 
-    /// The threads that hold mail of an excluded list dated from `from`, and up to `before` when
-    /// it is given, by their ids: those one more search finds, every page, for the lists' term
-    /// ([`ExcludedLists::any_term`]), `in:anywhere` and the span's time terms ([`time_terms`]).
-    /// Gmail's search leaves out the trash and spam unless `in:anywhere` asks for them, and a
-    /// list's mail there, such as a notification deleted once read, still marks its thread.
+    /// Why each thread of a fetch's `candidates` is withheld, if it is, by its id: those that one
+    /// search finds with an excluded list's mail that came in the fetch's own span, `from` and up
+    /// to `before` when it is given, and those of the others that [`Withheld::threads_of_lists`]
+    /// names.
     ///
     /// A thread a fetch's search finds can hold such mail beside the message the search matched,
-    /// which is not of the list, such as a person's direct reply to GitHub's notification mail.
-    /// A fetch passes its own span and withholds each candidate of a thread this names
-    /// ([`withheld_by_list`]): a thread whose list mail is dated in that span. A thread whose
-    /// list mail is all dated outside it is not named, so its candidates are read as any other.
-    /// A resolve makes no such search. No search is made while no list is excluded.
+    /// which is not of the list, such as a person's direct reply to GitHub's notification mail,
+    /// however long ago the notification came. A fetch withholds each candidate of a thread this
+    /// names ([`withheld_by_list`]). No call is made while no list is excluded.
     fn list_threads<C: GmailApi + ?Sized>(
         &self,
         api: &C,
         from: DateTime<Utc>,
         before: Option<DateTime<Utc>>,
-    ) -> Result<BTreeSet<String>> {
-        let Some(term) = self.lists.any_term() else {
-            return Ok(BTreeSet::new());
-        };
-        let query = format!(
-            "{term} in:anywhere {}",
-            time_terms(SEARCH_IN_SECONDS, from, before)
-        );
-        api.search(&query)?
-            .iter()
-            .map(|thread| required_string(thread, "id", "Gmail thread").map(str::to_owned))
-            .collect()
+        candidates: &[Value],
+    ) -> Result<BTreeMap<String, Hit>> {
+        if self.lists.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let found = self.search_lists(api, &time_terms(SEARCH_IN_SECONDS, from, before))?;
+        let others = thread_ids_of(candidates)?
+            .difference(&found)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let mut held = self.threads_of_lists(api, &others)?;
+        held.extend(found.into_iter().map(|thread| (thread, Hit::ListId)));
+        Ok(held)
+    }
+
+    /// Why each of `threads` is withheld, if it is, by its id: `get_thread` names each thread's
+    /// messages with their dates, and a search for the lists' mail that came around those dates
+    /// ([`spans_around`]) names those that hold it ([`Hit::ListId`]). A thread with a message
+    /// Gmail gives no date of, or that it names no message of, is withheld too, since nothing
+    /// says it holds none ([`Hit::ThreadUnread`]). No call is made while no list is excluded.
+    fn threads_of_lists<C: GmailApi + ?Sized>(
+        &self,
+        api: &C,
+        threads: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, Hit>> {
+        let mut held = BTreeMap::new();
+        if self.lists.is_empty() {
+            return Ok(held);
+        }
+        let mut dates = Vec::new();
+        for thread in threads {
+            let given = api
+                .thread_ids(thread)?
+                .iter()
+                .map(listed_date)
+                .collect::<Option<Vec<_>>>()
+                .filter(|given| !given.is_empty());
+            match given {
+                Some(given) => dates.extend(given),
+                None => {
+                    held.insert(thread.clone(), Hit::ThreadUnread);
+                }
+            }
+        }
+        for spans in spans_around(dates).chunks(SEARCH_SPANS) {
+            let terms = spans
+                .iter()
+                .map(|(from, before)| {
+                    format!("({})", time_terms(SEARCH_IN_SECONDS, *from, Some(*before)))
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let found = self.search_lists(api, &format!("{{{terms}}}"))?;
+            held.extend(
+                found
+                    .intersection(threads)
+                    .map(|thread| (thread.clone(), Hit::ListId)),
+            );
+        }
+        Ok(held)
+    }
+
+    /// The threads that hold mail of an excluded list of the times `times` names, by their ids:
+    /// every page of a search for each group of the lists ([`ExcludedLists::any_terms`]) with
+    /// `in:anywhere`. Gmail's search leaves out the trash and spam unless that asks for them,
+    /// and a list's mail there, such as a notification deleted once read, still marks its thread.
+    fn search_lists<C: GmailApi + ?Sized>(&self, api: &C, times: &str) -> Result<BTreeSet<String>> {
+        let mut found = BTreeSet::new();
+        for term in self.lists.any_terms() {
+            for thread in api.search(&format!("{term} in:anywhere {times}"))? {
+                found.insert(required_string(&thread, "id", "Gmail thread")?.to_owned());
+            }
+        }
+        Ok(found)
     }
 }
 
-/// Whether `message` is of one of `threads`, the threads that hold mail of an excluded list
-/// ([`Withheld::list_threads`]), logged by `scheme`'s pointer of the message when it is
-/// ([`content_net::withheld`]).
-fn withheld_by_list(message: &Value, threads: &BTreeSet<String>, scheme: &str) -> Result<bool> {
-    let listed = message
+/// The threads of `messages`, by their ids.
+fn thread_ids_of(messages: &[Value]) -> Result<BTreeSet<String>> {
+    messages
+        .iter()
+        .map(|message| required_string(message, "threadId", "Gmail message").map(str::to_owned))
+        .collect()
+}
+
+/// The spans in which mail of `dates` is looked for by the time it came, [`MAIL_DELAY`] either
+/// side of each date, those that meet joined.
+fn spans_around(mut dates: Vec<DateTime<Utc>>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    dates.sort_unstable();
+    let mut spans: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    for date in dates {
+        let (from, before) = (date - MAIL_DELAY, date + MAIL_DELAY);
+        match spans.last_mut() {
+            Some(last) if from <= last.1 => last.1 = before,
+            _ => spans.push((from, before)),
+        }
+    }
+    spans
+}
+
+/// Why `message` is withheld for its thread, if it is, as `threads` says of each thread
+/// ([`Withheld::list_threads`], [`Withheld::threads_of_lists`]), logged by `scheme`'s pointer of
+/// the message when it is ([`content_net::withheld`]).
+fn withheld_by_list(
+    message: &Value,
+    threads: &BTreeMap<String, Hit>,
+    scheme: &str,
+) -> Result<Option<Hit>> {
+    let hit = message
         .get("threadId")
         .and_then(Value::as_str)
-        .is_some_and(|thread| threads.contains(thread));
-    if listed {
+        .and_then(|thread| threads.get(thread));
+    if let Some(hit) = hit {
         let pointer = format!(
             "{scheme}:{}",
             required_string(message, "id", "Gmail message")?
         );
-        content_net::withheld(&Hit::ListId, &pointer);
+        content_net::withheld(hit, &pointer);
     }
-    Ok(listed)
+    Ok(hit.cloned())
 }
 
-/// The mail a fetch never stores.
-pub(super) struct Excluded<'a> {
-    /// A message carrying one of these labels ([`excluded_labels`]).
-    pub(super) labels: BTreeSet<String>,
-    /// Mail the deployment never stores.
-    pub(super) withheld: &'a Withheld,
-    /// The scheme of the source's pointers, which a drop is logged by.
-    pub(super) scheme: &'a str,
-}
-
-impl Excluded<'_> {
-    /// Whether `message` is mail a fetch never stores, read as Gmail gives it and before it is a
-    /// record. A message the deployment withholds is logged by its pointer
-    /// ([`content_net::withheld`]); a promotion is not.
-    fn message(&self, message: &Value) -> Result<bool> {
-        if has_label(message, &self.labels) {
-            return Ok(true);
-        }
-        self.withheld.withholds(message, self.scheme)
-    }
-}
-
+/// Whether `message` carries one of `labels` ([`excluded_labels`]).
 fn has_label(message: &Value, labels: &BTreeSet<String>) -> bool {
     message
         .get("labelIds")
@@ -694,10 +897,10 @@ fn has_label(message: &Value, labels: &BTreeSet<String>) -> bool {
 /// Resolves each pointer to its message, or to every message of its thread. A message the
 /// deployment withholds is no answer, as it is never fetched, so a live resolve, the server's
 /// among them, stores and prints none of it: a message whose text or addresses the content net
-/// names. Google's tools give no `List-Id`, so a resolve cannot tell a message's list, and it
-/// answers mail of an excluded list as any other. A message whose `PLAIN_TEXT` answer holds no
-/// text, as `get_thread` gives a message that is HTML alone, is read again with its HTML
-/// ([`with_html`]), as a fetch reads it.
+/// names, or whose headers could not be read for an address, and every message of a thread that
+/// holds an excluded list's mail ([`Withheld::threads_of_lists`]). A message whose `PLAIN_TEXT`
+/// answer holds no text, as `get_thread` gives a message that is HTML alone, is read again with
+/// its HTML ([`with_html`]), as a fetch reads it.
 pub(super) fn resolve_with_api<C: GmailApi + ?Sized>(
     request: &ResolveRequest,
     withheld: &Withheld,
@@ -705,7 +908,7 @@ pub(super) fn resolve_with_api<C: GmailApi + ?Sized>(
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     let scheme = &request.source.scheme;
-    let mut records = Vec::new();
+    let mut messages = Vec::new();
     for pointer in &request.pointers {
         let Some(locator) = pointer
             .strip_prefix(scheme.as_str())
@@ -713,26 +916,29 @@ pub(super) fn resolve_with_api<C: GmailApi + ?Sized>(
         else {
             continue;
         };
-        let messages = if let Some(id) = locator.strip_prefix("thread/") {
-            if id.is_empty() {
-                continue;
+        if let Some(id) = locator.strip_prefix("thread/") {
+            if !id.is_empty() {
+                messages.extend(api.thread(id)?);
             }
-            api.thread(id)?
-        } else {
-            if locator.is_empty() {
-                continue;
-            }
-            api.message(locator, Format::PlainText)?
-                .into_iter()
-                .collect()
+        } else if !locator.is_empty() {
+            messages.extend(api.message(locator, Format::PlainText)?);
+        }
+    }
+    let list_threads = if withheld.lists.is_empty() {
+        BTreeMap::new()
+    } else {
+        withheld.threads_of_lists(api, &thread_ids_of(&messages)?)?
+    };
+    let mut records = Vec::new();
+    for message in messages {
+        if withheld_by_list(&message, &list_threads, scheme)?.is_some() {
+            continue;
+        }
+        let Some(message) = with_html(api, message)? else {
+            continue;
         };
-        for message in messages {
-            let Some(message) = with_html(api, message)? else {
-                continue;
-            };
-            if !withheld.withholds(&message, scheme)? {
-                records.push(record_from_message_with_scheme(&message, scheme)?);
-            }
+        if withheld.withholds(api, &message, scheme)?.is_none() {
+            records.push(record_from_message_with_scheme(&message, scheme)?);
         }
     }
     records.sort_by(|left, right| {

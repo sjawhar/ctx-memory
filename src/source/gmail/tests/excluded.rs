@@ -273,3 +273,190 @@ fn a_withheld_message_is_logged_by_key_and_pointer_and_never_warned_of() -> Resu
     assert!(!warned, "{messages:?}");
     Ok(())
 }
+
+/// The configuration that excludes the address the tests of the full headers name.
+fn address_excluded() -> Value {
+    json!({"exclude_emails": ["outside@partner.example"]})
+}
+
+/// The line the content net logs for message `id`, whose headers could not be read.
+fn withheld_unread(id: &str) -> String {
+    format!(r#"{{"event":"withheld","reason":"headers-unread","pointer":"gmail:{id}"}}"#)
+}
+
+/// Mail that names an excluded address only in a header Google's fields leave out is stored on no
+/// path: who sent it for another, where its replies or bounces go, whom it was delivered to, who
+/// sent it again, whom a list or a relay took it from, and the list whose address it is. Control:
+/// the same headers naming another address, and the excluded one in a header that names no one
+/// who takes part, are stored on every path; and with no address excluded no path asks for the
+/// headers.
+#[test]
+fn an_address_in_any_address_header_is_stored_on_no_path() -> Result<()> {
+    let id = "00000000000000c1";
+    let mail = [message(id, "2026-10-25T16:00:00Z", "first")?];
+    let [plain] = &mail;
+    let mailbox = |line: &str| -> Result<FakeGmailApi> {
+        Ok(FakeGmailApi {
+            raw: BTreeMap::from([(id.to_owned(), raw_with(plain, &[line]))]),
+            ..FakeGmailApi::listing(&mail)?
+        })
+    };
+    for line in [
+        "Sender: outside@partner.example",
+        "Reply-To: \"Out Side\" <Outside@Partner.example>",
+        "Reply-To: ada@example.org,\r\n\toutside@partner.example",
+        "Delivered-To: outside@partner.example",
+        "Return-Path: <outside@partner.example>",
+        "Resent-From: outside@partner.example",
+        "Resent-To: outside@partner.example",
+        "resent-cc: outside@partner.example",
+        "X-Original-From: Out Side <outside@partner.example>",
+        "X-Original-To: outside@partner.example",
+        "X-Original-Sender: outside@partner.example",
+        "List-Id: Out Side <Outside.partner.example>",
+        "List-Id: outside@partner.example <all.lists.example>",
+    ] {
+        let api = mailbox(line)?;
+        crate::source::content_net::tests::take_logged();
+        let stored = stored_on_each_path_of(&address_excluded(), &api, &mail)?;
+        let logged = crate::source::content_net::tests::take_logged();
+        assert_each_path_stores(&stored, &[], line);
+        let want =
+            format!(r#"{{"event":"withheld","reason":"private-address","pointer":"gmail:{id}"}}"#);
+        assert_eq!(logged, vec![want; 3], "{line}");
+
+        let other = line.to_lowercase().replace("outside", "inside");
+        let stored = stored_on_each_path_of(&address_excluded(), &mailbox(&other)?, &mail)?;
+        assert_each_path_stores(&stored, &[id], &other);
+
+        let api = mailbox(line)?;
+        let stored = stored_on_each_path_of(&json!({"exclude_keys": ["SYNTH"]}), &api, &mail)?;
+        assert_each_path_stores(&stored, &[id], "no address excluded");
+        assert!(
+            !api.calls().iter().any(|call| call.starts_with("raw ")),
+            "{:?}",
+            api.calls()
+        );
+    }
+    let api = mailbox("Subject: ask outside@partner.example")?;
+    let stored = stored_on_each_path_of(&address_excluded(), &api, &mail)?;
+    assert_each_path_stores(&stored, &[id], "a header that names no one who takes part");
+    Ok(())
+}
+
+/// While an address is excluded, mail whose headers Gmail refuses, or gives in no form that
+/// reads as a message, is stored on no path, since an address may stand in what was not read. A
+/// fetch logs each by its pointer, records each by its id and why in the window's warnings, with
+/// a count, and its cursor names them as seen. Control: mail whose headers read is stored beside them; and with
+/// no address excluded, every path stores them all and nothing is said.
+#[test]
+fn mail_whose_headers_cannot_be_read_is_withheld_recorded_and_counted() -> Result<()> {
+    let [refused, unreadable, read] = ["00000000000000f1", "00000000000000f2", "00000000000000f3"];
+    let mail = [
+        message(refused, "2026-10-25T17:10:00Z", "first")?,
+        message(unreadable, "2026-10-25T17:20:00Z", "second")?,
+        message(read, "2026-10-25T17:30:00Z", "third")?,
+    ];
+    let mailbox = || -> Result<FakeGmailApi> {
+        Ok(FakeGmailApi {
+            raw: BTreeMap::from([(unreadable.to_owned(), "no headers here".to_owned())]),
+            raw_refused: BTreeSet::from([refused.to_owned()]),
+            ..FakeGmailApi::listing(&mail)?
+        })
+    };
+    let stored = stored_on_each_path_of(&address_excluded(), &mailbox()?, &mail)?;
+    assert_each_path_stores(&stored, &[read], "an address excluded");
+    let without_addresses = json!({"exclude_keys": ["SYNTH"]});
+    let stored = stored_on_each_path_of(&without_addresses, &mailbox()?, &mail)?;
+    assert_each_path_stores(&stored, &[refused, unreadable, read], "no address excluded");
+
+    for (config, logged_want, counted) in [
+        (
+            address_excluded(),
+            vec![withheld_unread(refused), withheld_unread(unreadable)],
+            true,
+        ),
+        (without_addresses, Vec::new(), false),
+    ] {
+        let mut request = fetch_request(None)?;
+        request.config = config.clone();
+        crate::source::content_net::tests::take_logged();
+        let messages = run_fetch(&mailbox()?, &request)?;
+        let logged = crate::source::content_net::tests::take_logged();
+        assert_eq!(logged, logged_want, "{config}");
+        assert_eq!(
+            stream_end(&messages),
+            Some((
+                StreamStatus::Ok,
+                Some(format!(
+                    "2026-10-25T18:00:00Z;{refused},{unreadable},{read}"
+                ))
+            )),
+            "{config}"
+        );
+        let warned = warnings(&messages);
+        if counted {
+            assert_eq!(
+                warned,
+                [
+                    format!("Gmail message {refused} was withheld: exclusions set; RAW refused; headers beyond From/To/Cc/Bcc unread"),
+                    format!("Gmail message {unreadable} was withheld: exclusions set; RAW answer is no message; headers beyond From/To/Cc/Bcc unread"),
+                    "2 message(s) were withheld because an exclusion could not be checked: 0 for their threads and 2 for their headers, whose raw text Google refused for 1; a warning names each, for a resolve to take once it can be checked".to_owned(),
+                ],
+            );
+        } else {
+            assert_eq!(warned, [] as [String; 0]);
+        }
+    }
+    Ok(())
+}
+
+/// Through Gmail's MCP server the headers are asked for with `RAW`. What Google says of the
+/// message itself, that it is more than its body (`INVALID_ARGUMENT`) or that it is gone, is a
+/// refusal; an answer with no `raw` is an empty text, which reads as no message; any other error
+/// is the call's and stops the fetch.
+#[test]
+fn a_refusal_of_the_raw_message_is_told_from_a_failed_call() -> Result<()> {
+    use crate::api::google::fake_google::{FakeGoogle, McpReply, McpRoute};
+    use crate::api::google::{Mcp, Product, Usage};
+
+    let refusal = |code: i64, status: &str| McpReply::ToolError {
+        text: "Request contains an invalid argument.".to_owned(),
+        google_error: Some(json!({"code": code, "status": status, "message": status})),
+    };
+    let text = "From: ada@example.org\r\n\r\nfirst";
+    for (reply, want) in [
+        (
+            McpReply::Structured(json!({"id": "m1", "raw": text})),
+            Some(Some(text)),
+        ),
+        (McpReply::Structured(json!({"id": "m1"})), Some(Some(""))),
+        (refusal(400, "INVALID_ARGUMENT"), Some(None)),
+        (refusal(404, "NOT_FOUND"), Some(None)),
+        (refusal(403, "PERMISSION_DENIED"), None),
+    ] {
+        let case = format!("{reply:?}");
+        let server = FakeGoogle::start_mcp(vec![McpRoute::new("gmail", "get_message", reply)])?;
+        let dir = tempfile::tempdir()?;
+        let api = McpGmailApi::new(Mcp::for_test(
+            Product::Gmail,
+            server.base(),
+            "ya29.test",
+            "0123456789ab",
+            Usage::new(dir.path().to_path_buf(), "gmail".to_owned()),
+            || DateTime::from_timestamp(1_792_951_200, 0).unwrap_or_default(),
+        ));
+        assert_eq!(
+            api.raw("m1").ok(),
+            want.map(|raw| raw.map(str::to_owned)),
+            "{case}"
+        );
+        let calls = server.mcp_calls()?;
+        assert_eq!(
+            calls.first().map(|call| &call.arguments),
+            Some(&json!({"messageId": "m1", "messageFormat": "RAW"})),
+            "{case}"
+        );
+    }
+    Ok(())
+}
