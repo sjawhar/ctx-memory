@@ -278,6 +278,7 @@ fn push_over_twenty_reads_compare_once() -> Result<()> {
                     "push",
                     json!({
             "repository":repository(), "ref":"refs/heads/main", "before":BEFORE, "after":AFTER,
+            "compare":format!("https://github.com/example-org/tasks/compare/{BEFORE}...{AFTER}"),
             "size":21, "commits":(1..=20).map(|n| json!({"id":format!("{n:040x}")})).collect::<Vec<_>>() }),
                 )],
             )
@@ -827,6 +828,20 @@ fn review(now: DateTime<Utc>, state: &str) -> Value {
         "user":{"id":13,"login":"a-reviewer","type":"User"}})
 }
 
+fn push_body(now: DateTime<Utc>) -> Value {
+    json!({
+        "before":BEFORE, "after":AFTER, "ref":"refs/heads/main",
+        "size":1, "distinct_size":1, "forced":false,
+        "compare":format!("https://github.com/example-org/tasks/compare/{BEFORE}...{AFTER}"),
+        "commits":[{
+            "id":AFTER, "timestamp":stamp(now - TimeDelta::minutes(3)),
+            "message":format!("commit {AFTER}"), "author":{"name":"Ada","username":"ada"},
+            "url":format!("https://github.com/example-org/tasks/commit/{AFTER}"),
+            "added":[], "removed":[], "modified":["README.md"]
+        }]
+    })
+}
+
 #[test]
 #[allow(clippy::too_many_lines)] // Keep the fixture inputs beside their independent REST equivalents.
 fn records_equal_rest_records() -> Result<()> {
@@ -867,13 +882,10 @@ fn records_equal_rest_records() -> Result<()> {
                     ),
                     row(
                         written,
-                        "push.main",
+                        "push.branch.main",
                         "push",
                         "push",
-                        payload(
-                            json!({"before":BEFORE,"after":AFTER,"ref":"refs/heads/main", "commits":[{"id":AFTER,"timestamp":changed,
-                "message":format!("commit {AFTER}"),"author":{"name":"Ada","username":"ada"},"url":format!("https://github.com/example-org/tasks/commit/{AFTER}")}]}),
-                        ),
+                        payload(push_body(now)),
                     ),
                     row(
                         written,
@@ -957,6 +969,214 @@ fn records_equal_rest_records() -> Result<()> {
         },
     )?;
     Ok(())
+}
+
+enum BodyRow {
+    Full,
+    Slim,
+    Copy,
+}
+
+fn delivery_body_rows(now: DateTime<Utc>, kind: BodyRow) -> [Value; 3] {
+    let changed = stamp(now - TimeDelta::minutes(3));
+    let [pull, review, push] = if matches!(kind, BodyRow::Slim) {
+        let pull = json!({"number":9, "state":"open", "updated_at":changed,
+            "assignees":[{"login":"a-dev"}], "base":{"ref":"main"}, "head":{"sha":AFTER}});
+        [
+            json!({"action":"opened", "number":9, "pull_request":pull}),
+            json!({"action":"submitted", "pull_request":pull,
+                "review":{"id":10, "state":"approved", "submitted_at":changed,
+                    "user":{"id":13, "login":"a-reviewer", "type":"User"}}}),
+            json!({"before":BEFORE, "after":AFTER, "ref":"refs/heads/main",
+                "size":1, "distinct_size":1, "forced":false,
+                "commits":[{"added":[], "removed":[], "modified":["README.md"]}]}),
+        ]
+    } else {
+        [
+            json!({"action":"opened", "number":9, "pull_request":pull(now)}),
+            json!({"action":"submitted", "pull_request":pull(now),
+                "review":review(now, "approved")}),
+            push_body(now),
+        ]
+    };
+    [
+        ("pr.9", "pull", "pull_request", pull),
+        ("pr.9.review.10", "review", "pull_request_review", review),
+        ("push.branch.main", "push", "push", push),
+    ]
+    .map(|(subject, key, event, body)| {
+        row(
+            now - TimeDelta::minutes(2),
+            if matches!(kind, BodyRow::Copy) {
+                "body"
+            } else {
+                subject
+            },
+            key,
+            event,
+            with_field(body, "repository", repository()),
+        )
+    })
+}
+
+fn rows_with_body_copy(now: DateTime<Utc>, copy_delay: TimeDelta) -> Vec<Value> {
+    let copy_at = now - TimeDelta::minutes(2) + copy_delay;
+    delivery_body_rows(now, BodyRow::Slim)
+        .into_iter()
+        .chain(delivery_body_rows(now, BodyRow::Copy).map(|copy| {
+            with_field(
+                copy,
+                "written_at_text",
+                json!(copy_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
+            )
+        }))
+        .collect()
+}
+
+fn assert_delivery_records(read: &SourceOutcome) {
+    let mut records: Vec<_> = read
+        .records
+        .iter()
+        .map(|record| {
+            (
+                record.pointer.as_str(),
+                record.title.as_deref(),
+                record.text.as_str(),
+                record.url.as_deref(),
+                record.author.as_deref(),
+            )
+        })
+        .collect();
+    records.sort_unstable();
+    assert_eq!(
+        records,
+        [
+            (
+                "github:example-org/tasks#9",
+                Some("Example change"),
+                "A small change.",
+                Some("https://github.com/example-org/tasks/pull/9"),
+                Some("a-dev"),
+            ),
+            (
+                "github:example-org/tasks#9/review/10",
+                None,
+                "Looks good.",
+                Some("https://github.com/example-org/tasks/pull/9#pullrequestreview-10"),
+                Some("a-reviewer"),
+            ),
+            (
+                "github:example-org/tasks@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                None,
+                "commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                Some("https://github.com/example-org/tasks/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                Some("Ada"),
+            ),
+        ]
+    );
+}
+
+fn assert_no_delivery_requests(git: &FakeGithub) {
+    assert!(
+        git.get_log.borrow().is_empty(),
+        "{:?}",
+        git.get_log.borrow()
+    );
+    assert!(
+        git.graphql_log.borrow().is_empty(),
+        "{:?}",
+        git.graphql_log.borrow()
+    );
+}
+
+fn reads_full_body_records(
+    name: &str,
+    rows: impl FnOnce(DateTime<Utc>) -> Vec<Value>,
+) -> Result<()> {
+    scenario(
+        name,
+        |now| (live(now), rows(now)),
+        |now| {
+            let (request, git) = fixture(now)?;
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert_delivery_records(&read);
+            assert_no_delivery_requests(&git);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn delivery_body_copy_before_slim_rows_preserves_records() -> Result<()> {
+    reads_full_body_records(
+        "delivery_body_copy_before_slim_rows_preserves_records",
+        |now| rows_with_body_copy(now, TimeDelta::zero()),
+    )
+}
+
+#[test]
+fn delivery_body_copy_after_slim_rows_preserves_records() -> Result<()> {
+    reads_full_body_records(
+        "delivery_body_copy_after_slim_rows_preserves_records",
+        |now| rows_with_body_copy(now, TimeDelta::seconds(1)),
+    )
+}
+
+#[test]
+fn delivery_body_copy_in_later_window_preserves_records() -> Result<()> {
+    scenario(
+        "delivery_body_copy_in_later_window_preserves_records",
+        |now| (live(now), rows_with_body_copy(now, TimeDelta::seconds(1))),
+        |now| {
+            let (mut request, git) = fixture(now)?;
+            let config = config(vec![42], 60, 0);
+            request.window_end = now - TimeDelta::minutes(2);
+            let first = run(&git, &request, &config)?;
+            let cursor = cursor_of(&first, STREAM)?.context("first window published no cursor")?;
+            let position = super::super::cursor_state::Position::read(
+                Some(&cursor),
+                request.window_end,
+                request.backfill_hours,
+            )?;
+            assert_eq!(position.stored, request.window_end);
+            let mut next = next_request(&request, &first)?;
+            next.window_end = now;
+            let second = run(&git, &next, &config)?;
+            assert_eq!(
+                [first.records.len(), second.records.len()],
+                [0, 3],
+                "record counts before and after the body copies arrive",
+            );
+            assert_delivery_records(&second);
+            assert_no_delivery_requests(&git);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn delivery_body_slim_rows_alone_make_no_records() -> Result<()> {
+    scenario(
+        "delivery_body_slim_rows_alone_make_no_records",
+        |now| (live(now), delivery_body_rows(now, BodyRow::Slim).into()),
+        |now| {
+            let (request, git) = fixture(now)?;
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert!(read.records.is_empty(), "{:?}", pointers(&read));
+            assert_no_delivery_requests(&git);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn delivery_body_full_rows_alone_preserve_records() -> Result<()> {
+    reads_full_body_records("delivery_body_full_rows_alone_preserve_records", |now| {
+        delivery_body_rows(now, BodyRow::Full).into()
+    })
 }
 
 /// This test binary, set to run only the test `name` of this module, for a child that reads
@@ -1488,6 +1708,7 @@ fn a_codeowners_push_to_a_base_rereads_the_watched_items_on_it() -> Result<()> {
                     key,
                     "push",
                     json!({"ref":format!("refs/heads/{branch}"), "before":BEFORE, "after":AFTER,
+                        "compare":format!("https://github.com/example-org/tasks/compare/{BEFORE}...{AFTER}"),
                         "size":1, "distinct_size":1, "forced":false,
                         "commits":[with_field(json!({"id":AFTER, "message":"change",
                             "timestamp":stamp(at), "author":{"name":"ada"},
