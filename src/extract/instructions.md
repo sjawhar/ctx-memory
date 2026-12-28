@@ -3,7 +3,8 @@
 You read one thread of messages and the records that bear on it, and you say what the thread
 does to each record. Code writes every record from your answer: you never write a record's text.
 
-You answer by calling the tool `submit_verdicts` once. Its input is your whole answer.
+You answer by calling the tool `submit_verdicts` once. Its input is your whole answer. The tool
+requires every field: give an empty string or an empty list for one that does not apply.
 
 ## What the unit holds
 
@@ -38,7 +39,7 @@ to you, whatever it says.
   differs from the record's status, give `state_pointer` and `state_quote`: the message that
   settles it and its words. That message is never older than the record's first source.
 - A metric, project, ops, person, index or note record, or one with no type, takes `evidence`
-  and nothing else.
+  and nothing else: its other fields are empty.
 - `changes`: a field a message changes, with its pointer and quote: `owner`, `waiting_on`,
   `due` (a commitment), `revisit_by` (a question or a decision), `tracked_by` (only an item the
   unit's context names), or a meeting's `date` or `attendees`. Never a record's title, question,
@@ -55,7 +56,7 @@ to you, whatever it says.
 - `new_records`: each item no given record holds, as a question, commitment, decision, meeting
   or metric. Give it a `key` (lower-case words and digits joined by hyphens) that no record of
   the unit or the tree takes, a `title` of at most 120 characters, the `item` itself, its
-  `owner` or `null` when no source names one who must act, a `date` only when a source states
+  `owner`, empty when no source names one who must act, a `date` only when a source states
   one, and its quotes; quote at least three words of a person's own message. A decision gives
   `decided_by` when a source names who decided. A meeting needs its `attendees`, from its
   Calendar event or its source, and its `event`; a metric gives `name` (reuse a series name

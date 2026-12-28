@@ -155,11 +155,11 @@ pub(super) fn ask(
     let request = json!({
         "model": model.id,
         "max_tokens": MAX_OUTPUT_TOKENS,
-        "temperature": 0,
         "system": system,
         "tools": [{
             "name": TOOL,
             "description": "Say whether the finished items settle the record's own matter.",
+            "strict": true,
             "input_schema": {
                 "type": "object",
                 "additionalProperties": false,

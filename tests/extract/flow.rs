@@ -4,6 +4,7 @@
 //! filtered.
 
 use anyhow::{Context as _, Result};
+use ctx_memory::extract::verdict::ASKED_SCHEMA;
 use serde_json::{json, Value};
 
 use super::{
@@ -160,8 +161,8 @@ fn a_settled_question_is_written_in_one_stamped_change() -> Result<()> {
     the_request_is_one_forced_tool_call(&world)
 }
 
-/// The one request is a forced `submit_verdicts` call with the model file's model id,
-/// temperature 0, `max_tokens` 32,000 and the key from `CTX_MODEL_KEY_FILE`, its unit's text in
+/// The one request is a forced, strict `submit_verdicts` call with the model file's model id, the
+/// asked schema with its fields in their written order, `max_tokens` 32,000 and the key from `CTX_MODEL_KEY_FILE`, its unit's text in
 /// source-text tags and its records given by id.
 fn the_request_is_one_forced_tool_call(world: &World) -> Result<()> {
     let requests = world.model.requests()?;
@@ -177,12 +178,21 @@ fn the_request_is_one_forced_tool_call(world: &World) -> Result<()> {
     };
     assert_eq!(header("authorization").as_deref(), Some("Bearer test-key"));
     assert_eq!(body.get("model"), Some(&json!("example-model")), "{body}");
-    assert_eq!(body.get("temperature"), Some(&json!(0)), "{body}");
     assert_eq!(body.get("max_tokens"), Some(&json!(32000)), "{body}");
     assert_eq!(
         body.get("tool_choice"),
         Some(&json!({"type": "tool", "name": "submit_verdicts"})),
         "{body}"
+    );
+    assert_eq!(
+        body.pointer("/tools/0/strict"),
+        Some(&json!(true)),
+        "{body}"
+    );
+    assert!(
+        request.body.contains(ASKED_SCHEMA.trim()),
+        "{}",
+        request.body
     );
     let unit = body
         .pointer("/messages/0/content/0/text")

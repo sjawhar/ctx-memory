@@ -1,0 +1,213 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["records", "new_records", "dispositions"],
+  "properties": {
+    "records": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/verdict"},
+      "description": "Exactly one verdict for each given id, records and candidates together."
+    },
+    "new_records": {"type": "array", "items": {"$ref": "#/$defs/new_record"}},
+    "dispositions": {"type": "array", "items": {"$ref": "#/$defs/disposition"}}
+  },
+  "$defs": {
+    "verdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "evidence",
+        "state",
+        "state_pointer",
+        "state_quote",
+        "changes",
+        "rows",
+        "superseded_by"
+      ],
+      "properties": {
+        "id": {"type": "string"},
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+        "state": {
+          "enum": [
+            "answered",
+            "cancelled",
+            "current",
+            "decided",
+            "deferred",
+            "done",
+            "held",
+            "moot",
+            "open",
+            "replaced",
+            "scheduled",
+            "unconfirmed",
+            "withdrawn",
+            ""
+          ]
+        },
+        "state_pointer": {"type": "string", "description": "Given together with state_quote, or both empty."},
+        "state_quote": {"type": "string"},
+        "changes": {"type": "array", "items": {"$ref": "#/$defs/change"}},
+        "rows": {"type": "array", "items": {"$ref": "#/$defs/row"}},
+        "superseded_by": {"type": "string"}
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pointer", "quote", "bears"],
+      "properties": {
+        "pointer": {
+          "type": "string",
+          "description": "A pointer the unit gives: a message of the thread or a cited excerpt."
+        },
+        "quote": {
+          "type": "string",
+          "description": "Words copied verbatim from the pointer's text, at most 30."
+        },
+        "bears": {
+          "enum": ["settles", "defers", "replaces", "withdraws", "changes-field", "progress", "none"]
+        }
+      }
+    },
+    "change": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["field", "value", "pointer", "quote"],
+      "properties": {
+        "field": {
+          "enum": ["owner", "waiting_on", "revisit_by", "tracked_by", "due", "date", "attendees"]
+        },
+        "value": {"type": ["string", "array"], "items": {"type": "string"}},
+        "pointer": {
+          "type": "string",
+          "description": "A pointer the unit gives: a message of the thread or a cited excerpt."
+        },
+        "quote": {
+          "type": "string",
+          "description": "Words copied verbatim from the pointer's text, at most 30."
+        }
+      }
+    },
+    "row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["row", "outcome", "pointer", "quote"],
+      "properties": {
+        "row": {"type": "string"},
+        "outcome": {"type": "string", "description": "At most 300 characters."},
+        "pointer": {
+          "type": "string",
+          "description": "A pointer the unit gives: a message of the thread or a cited excerpt."
+        },
+        "quote": {
+          "type": "string",
+          "description": "Words copied verbatim from the pointer's text, at most 30."
+        }
+      }
+    },
+    "new_record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "type",
+        "title",
+        "item",
+        "quotes",
+        "state",
+        "owner",
+        "owner_note",
+        "date",
+        "waiting_on",
+        "decided_by",
+        "name",
+        "value",
+        "unit",
+        "as_of",
+        "attendees",
+        "event",
+        "from_row"
+      ],
+      "properties": {
+        "key": {
+          "type": "string",
+          "description": "Lower-case words and digits joined by hyphens, at most 80 characters."
+        },
+        "type": {"enum": ["question", "commitment", "decision", "meeting", "metric"]},
+        "title": {"type": "string", "description": "At most 120 characters."},
+        "item": {"type": "string"},
+        "quotes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["pointer", "quote"],
+            "properties": {
+              "pointer": {
+                "type": "string",
+                "description": "A pointer the unit gives: a message of the thread or a cited excerpt."
+              },
+              "quote": {
+                "type": "string",
+                "description": "Words copied verbatim from the pointer's text, at most 30."
+              }
+            }
+          },
+          "minItems": 1
+        },
+        "state": {
+          "enum": [
+            "answered",
+            "cancelled",
+            "current",
+            "decided",
+            "deferred",
+            "done",
+            "held",
+            "moot",
+            "open",
+            "replaced",
+            "scheduled",
+            "unconfirmed",
+            "withdrawn"
+          ]
+        },
+        "owner": {"type": "string"},
+        "owner_note": {"type": "string"},
+        "date": {"type": "string", "description": "YYYY-MM-DD."},
+        "waiting_on": {"type": "array", "items": {"type": "string"}},
+        "decided_by": {"type": "string"},
+        "name": {"type": "string"},
+        "value": {"type": ["number", "string"]},
+        "unit": {
+          "type": "string",
+          "description": "What the value counts or measures. A metric always has one."
+        },
+        "as_of": {"type": "string", "description": "YYYY-MM-DD."},
+        "attendees": {"type": "array", "items": {"type": "string"}},
+        "event": {"type": "string"},
+        "from_row": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "row"],
+          "properties": {"id": {"type": "string"}, "row": {"type": "string"}},
+          "description": "The action row of a given meeting record that the commitment comes from: the record's id and the row's, or both empty when it comes from none."
+        }
+      }
+    },
+    "disposition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pointer", "reason"],
+      "properties": {
+        "pointer": {
+          "type": "string",
+          "description": "A pointer the unit gives: a message of the thread or a cited excerpt."
+        },
+        "reason": {"enum": ["nothing-new", "not-a-record", "already-recorded"]}
+      }
+    }
+  }
+}

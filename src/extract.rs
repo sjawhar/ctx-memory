@@ -46,15 +46,17 @@ use std::time::Instant;
 
 use anyhow::{bail, Result};
 use chrono::Utc;
+use serde::Serialize;
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 
 use self::line::{Turn, Usage};
 use self::links::Page;
 use self::model::{Model, MAX_OUTPUT_TOKENS};
-use self::prompt::{TEMPERATURE, TOOL_DESCRIPTION};
+use self::prompt::TOOL_DESCRIPTION;
 use self::reads::{read_page, read_unit, Rules};
 use self::render::Plan;
-use self::verdict::{Reason, Verdict, TOOL};
+use self::verdict::{Reason, Verdict, ASKED_SCHEMA, TOOL};
 use crate::cli::{ExtractArgs, ExtractCommand};
 use crate::config::UserConfig;
 use crate::extract_toml::{Config, Filter};
@@ -278,6 +280,27 @@ struct Tally {
     calls: usize,
     cost: f64,
     puts: usize,
+}
+
+/// A Messages API request that forces one strict tool. It is not a [`Value`], which would put the
+/// asked schema's fields in the order of their names.
+#[derive(Serialize)]
+struct Request<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    system: Value,
+    tools: [Tool<'a>; 1],
+    tool_choice: Value,
+    messages: &'a [Value],
+}
+
+/// The tool of a [`Request`].
+#[derive(Serialize)]
+struct Tool<'a> {
+    name: &'a str,
+    description: &'a str,
+    strict: bool,
+    input_schema: &'a RawValue,
 }
 
 /// One run of `ctx extract`: the server, the model, the system prompt, the tree's rules and the
@@ -705,19 +728,21 @@ impl Extraction<'_> {
         tally: &mut Tally,
         sink: &mut Sink<'_>,
     ) -> Result<(Value, Option<Value>), Stop> {
-        let request = json!({
-            "model": self.model.id,
-            "max_tokens": MAX_OUTPUT_TOKENS,
-            "temperature": TEMPERATURE,
-            "system": [{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral"}}],
-            "tools": [{
-                "name": TOOL,
-                "description": TOOL_DESCRIPTION,
-                "input_schema": verdict::schema()
+        let schema: &RawValue = serde_json::from_str(ASKED_SCHEMA)
+            .map_err(|error| Stop::Held(format!("the asked schema does not read: {error}")))?;
+        let request = Request {
+            model: &self.model.id,
+            max_tokens: MAX_OUTPUT_TOKENS,
+            system: json!([{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral"}}]),
+            tools: [Tool {
+                name: TOOL,
+                description: TOOL_DESCRIPTION,
+                strict: true,
+                input_schema: schema,
             }],
-            "tool_choice": {"type": "tool", "name": TOOL},
-            "messages": messages
-        });
+            tool_choice: json!({"type": "tool", "name": TOOL}),
+            messages,
+        };
         tally.calls += 1;
         let answer = match self.model.call(&request) {
             Ok(answer) => answer,

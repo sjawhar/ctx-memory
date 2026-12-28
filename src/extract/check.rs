@@ -160,7 +160,8 @@ fn record(
             "evidence-only",
             id,
             format!(
-                "{id} ({path}) is a {} record, whose verdict holds evidence and nothing else",
+                "{id} ({path}) is a {} record, whose verdict holds evidence and nothing else: leave \
+                 every field but id and evidence empty",
                 kind.unwrap_or("untyped")
             ),
         ));
@@ -209,6 +210,16 @@ fn record(
                 status.unwrap_or("(none)")
             ),
         )),
+        None if verdict.state_pointer.is_some() || verdict.state_quote.is_some() => {
+            reasons.push(Reason::new(
+                "state-pointer",
+                id,
+                format!(
+                    "{id} ({path}): state_pointer and state_quote go together: give both, or \
+                     leave both empty"
+                ),
+            ));
+        }
         None => {}
     }
     if let Some(replacement) = &verdict.superseded_by {
@@ -684,7 +695,10 @@ fn metric(new: &NewRecord, sources: &BTreeMap<&str, Source<'_>>, reasons: &mut V
         reasons.push(Reason::new(
             "metric",
             key,
-            format!("new record {key}: a metric gives its name, value, unit and as_of"),
+            format!(
+                "new record {key}: a metric gives its name, value, unit and as_of, none of them \
+                 empty; the unit of a plain count is what it counts"
+            ),
         ));
         return;
     };

@@ -60,6 +60,18 @@ impl Response {
     }
 }
 
+/// The Messages API's `400` to a request that sets a sampling parameter, which newer models
+/// refuse, or `None` when the request sets none. Every fake Messages API answers with it.
+pub fn sampling_refusal(request: &serde_json::Value) -> Option<Response> {
+    let name = ["temperature", "top_p", "top_k"]
+        .into_iter()
+        .find(|name| request.get(name).is_some())?;
+    let body = serde_json::json!({"type": "error", "error": {
+        "type": "invalid_request_error", "message": format!("{name} is not supported")
+    }});
+    Some(Response::json(400, body.to_string()))
+}
+
 /// Binds a loopback port and answers each connection on its own thread until the test process
 /// exits. `route` gets the request and the exact bytes of its body; when it fails, the
 /// connection closes without an answer.
