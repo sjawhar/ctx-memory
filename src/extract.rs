@@ -282,6 +282,34 @@ struct Tally {
     puts: usize,
 }
 
+/// The tool calls of an answer's `content`, in their order.
+fn tool_calls(content: &Value) -> impl Iterator<Item = &Value> {
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+}
+
+/// What a refused answer of `content` is sent back with: a result for each of its tool calls,
+/// since the service refuses a request that leaves one without, the last with `why`; or `why` as
+/// text when it made no call.
+fn refused_calls(content: &Value, why: &str) -> Vec<Value> {
+    let mut results: Vec<Value> = tool_calls(content)
+        .map(|call| {
+            json!({
+                "type": "tool_result", "tool_use_id": call.get("id"), "is_error": true,
+                "content": "Not read: the last call of an answer is the answer."
+            })
+        })
+        .collect();
+    match results.last_mut().and_then(|last| last.get_mut("content")) {
+        Some(content) => *content = json!(why),
+        None => results.push(json!({"type": "text", "text": why})),
+    }
+    results
+}
+
 /// A Messages API request that forces one strict tool. It is not a [`Value`], which would put the
 /// asked schema's fields in the order of their names.
 #[derive(Serialize)]
@@ -706,20 +734,16 @@ impl Extraction<'_> {
                  reason fixed:\n- {}",
                 details.join("\n- ")
             );
+            let refused = refused_calls(&content, &why);
             messages.push(json!({"role": "assistant", "content": content}));
-            messages.push(match tool.as_ref().and_then(|tool| tool.get("id")) {
-                Some(id) => json!({
-                    "role": "user",
-                    "content": [{"type": "tool_result", "tool_use_id": id, "is_error": true, "content": why}]
-                }),
-                None => json!({"role": "user", "content": [{"type": "text", "text": why}]}),
-            });
+            messages.push(json!({"role": "user", "content": refused}));
         }
         Err(Stop::Held("the answer was refused twice".to_owned()))
     }
 
     /// One call with `messages`, its `message_end` line printed as soon as it returns: the
-    /// answer's content and its `submit_verdicts` call. A refusal, a stop at `max_tokens` or a
+    /// answer's content and its last `submit_verdicts` call. A model may call the tool with empty
+    /// lists and then again with its answer, so the last call is the answer. A refusal, a stop at `max_tokens` or a
     /// call that failed past its retries holds the thread.
     fn call(
         &self,
@@ -766,21 +790,16 @@ impl Extraction<'_> {
         let cost = line::cost(&answer.usage, &self.model.prices);
         tally.cost += cost;
         let content = answer.body.get("content").cloned().unwrap_or(json!([]));
-        let tool = content
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|block| {
-                block.get("type").and_then(Value::as_str) == Some("tool_use")
-                    && block.get("name").and_then(Value::as_str) == Some(TOOL)
-            })
-            .cloned();
+        let calls: Vec<&Value> = tool_calls(&content)
+            .filter(|block| block.get("name").and_then(Value::as_str) == Some(TOOL))
+            .collect();
+        let tool = calls.last().copied().cloned();
         let stop = line::stop_reason(&answer.stop_reason);
         let line = line::message_end(&Turn {
             cost,
             usage: answer.usage,
             stop_details: answer.body.get("stop_details"),
-            tool_calls: usize::from(tool.is_some()),
+            tool_calls: calls.len(),
             duration_ms: answer.duration.as_millis(),
             ..thread.turn(&stop)
         });

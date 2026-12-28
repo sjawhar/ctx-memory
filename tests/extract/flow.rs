@@ -203,6 +203,64 @@ fn the_request_is_one_forced_tool_call(world: &World) -> Result<()> {
     Ok(())
 }
 
+/// A model may call the tool with empty lists and then again with its answer: the last call is
+/// the answer, so the thread takes one request. When that answer is refused, each call gets a
+/// result, as the service requires, and only the last carries the reasons.
+#[test]
+fn the_last_call_of_an_answer_is_the_answer() -> Result<()> {
+    let empty = json!({"records": [], "new_records": [], "dispositions": []});
+    let complete = json!({
+        "records": [{"id": "r1", "evidence": []}],
+        "new_records": [],
+        "dispositions": [
+            {"pointer": ROOT_Q, "reason": "already-recorded"},
+            {"pointer": REPLY_Q, "reason": "nothing-new"}
+        ]
+    });
+    let twice = |last: &Value| {
+        let mut body = tool_answer(last, "tool_use");
+        if let Some(content) = body.get_mut("content") {
+            *content = json!([
+                {"type": "tool_use", "id": "toolu_1", "name": "submit_verdicts", "input": empty},
+                {"type": "tool_use", "id": "toolu_2", "name": "submit_verdicts", "input": last}
+            ]);
+        }
+        body
+    };
+    for (label, answers, calls) in [
+        ("extract-last-call", vec![twice(&complete)], 1),
+        (
+            "extract-last-call-refused",
+            vec![twice(&empty), twice(&complete)],
+            2,
+        ),
+    ] {
+        let mut world = World::new(label)?;
+        question_thread(&world)?;
+        world.start()?;
+        for answer in answers {
+            world.model.raw(200, answer)?;
+        }
+        let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+        assert_eq!(world.model.calls()?, calls, "{label}: {output:?}");
+        assert_eq!(outcome(&output, ROOT_Q)?, "unchanged", "{output:?}");
+        for line in message_ends(&output) {
+            assert_eq!(line.get("tool_calls"), Some(&json!(2)), "{line}");
+        }
+        if let Some((_, body)) = world.model.requests()?.get(1) {
+            let result = |at: usize, field: &str| {
+                body.pointer(&format!("/messages/2/content/{at}/{field}"))
+                    .cloned()
+            };
+            assert_eq!(result(0, "tool_use_id"), Some(json!("toolu_1")), "{body}");
+            assert_eq!(result(1, "tool_use_id"), Some(json!("toolu_2")), "{body}");
+            let text = |at| result(at, "content").map(|text| text.to_string().contains("r1"));
+            assert_eq!([text(0), text(1)], [Some(false), Some(true)], "{body}");
+        }
+    }
+    Ok(())
+}
+
 /// An answer that misses a given id is sent back once with why, and a second miss holds the
 /// thread: no change and no entry. Control: the same first miss followed by a complete answer
 /// is written. Each call prints its `message_end` line, and the thread's `extract_end` line
