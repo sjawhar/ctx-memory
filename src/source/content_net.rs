@@ -94,6 +94,12 @@ pub(super) enum Hit {
     Address,
     /// Who holds a permission on it could not be read, so no address could be checked.
     PermissionsUnread,
+    /// Its headers could not be read, so an address was checked in its sender and recipients
+    /// alone: Gmail `refused` them, or gave a raw text that does not read as a message.
+    HeadersUnread { refused: bool },
+    /// The messages of its thread, or their dates, could not be read, so nothing says whether the
+    /// thread holds mail of an excluded mailing list.
+    ThreadUnread,
     /// It is a repository the deployment excludes by id.
     RepositoryId,
     /// It is in a thread that holds mail of a mailing list the deployment excludes by its
@@ -110,6 +116,8 @@ pub(super) fn withheld(hit: &Hit, pointer: &str) {
         Hit::Term => ("private-term", None),
         Hit::Address => ("private-address", None),
         Hit::PermissionsUnread => ("permissions-unread", None),
+        Hit::HeadersUnread { .. } => ("headers-unread", None),
+        Hit::ThreadUnread => ("thread-unread", None),
         Hit::RepositoryId => ("private-repository-id", None),
         Hit::ListId => ("private-list-id", None),
     };
@@ -473,6 +481,14 @@ impl ContentNet {
         self.addresses
             .iter()
             .any(|excluded| excluded.eq_ignore_ascii_case(address))
+    }
+
+    /// Whether `id`, a mailing list's identifier (RFC 2919), is that of a list whose address is
+    /// an excluded one, in any case: `synth.lists.example` is `synth@lists.example`'s.
+    pub(super) fn names_list(&self, id: &str) -> bool {
+        self.addresses
+            .iter()
+            .any(|excluded| excluded.replacen('@', ".", 1).eq_ignore_ascii_case(id))
     }
 }
 

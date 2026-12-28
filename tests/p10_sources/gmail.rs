@@ -342,7 +342,7 @@ fn a_gmail_message_dated_in_the_future_is_stored_and_the_cursor_moves() -> Resul
 }
 
 /// With `CTX_GMAIL_EXCLUDE_LIST_IDS` naming List-IDs, the built-in source's search leaves each
-/// list's mail out with a `-list:` term, since no MCP tool gives a message's `List-Id`. Control:
+/// list's mail out with a `-list:` term. Control:
 /// without the variable the search has no such term.
 #[test]
 fn mail_from_a_list_the_environment_excludes_is_left_out_of_the_search() -> Result<()> {
@@ -493,28 +493,44 @@ fn gmail_thread_resolution_works_without_a_slack_token_and_orders_messages() -> 
     Ok(())
 }
 
-/// `ctx resolve` given `CTX_GMAIL_EXCLUDE_LIST_IDS` refuses without `--content-net`, naming
-/// the argument. With it, the resolve cannot tell a message's list, since no MCP tool gives a
-/// message's `List-Id`: it makes no search for the list's mail, answers the whole thread, the
-/// list's notification among it, and logs nothing as withheld.
+/// `ctx resolve` given `CTX_GMAIL_EXCLUDE_LIST_IDS` refuses without `--content-net`, naming the
+/// argument. With it, a thread that a search for the list's mail finds is answered by none of
+/// its messages, each logged as withheld. Control: when that search finds nothing, the resolve
+/// answers the whole thread and logs nothing.
 #[test]
-fn a_resolve_given_an_excluded_list_needs_content_net_and_answers_its_mail() -> Result<()> {
-    for content_net in [false, true] {
-        let root = scratch(&format!("gmail-resolve-list-{content_net}"))?;
-        let server = FakeGoogle::start_mcp(vec![thread_route(&[
-            gmail_message(
-                "dddddddddddddddd",
-                "2026-10-25T16:00:00Z",
-                "[example-org/private] CI failed",
-                "listed",
-            )?,
-            gmail_message(
-                "aaaaaaaaaaaaaaaa",
-                "2026-10-25T17:00:00Z",
-                "Lunch",
-                "unlisted",
-            )?,
-        ])])?;
+fn a_resolve_given_an_excluded_list_needs_content_net_and_answers_none_of_its_threads() -> Result<()>
+{
+    let messages = [
+        gmail_message(
+            "dddddddddddddddd",
+            "2026-10-25T16:00:00Z",
+            "[example-org/private] CI failed",
+            "listed",
+        )?,
+        gmail_message(
+            "aaaaaaaaaaaaaaaa",
+            "2026-10-25T17:00:00Z",
+            "Lunch",
+            "unlisted",
+        )?,
+    ];
+    for (content_net, of_the_list) in [(false, true), (true, true), (true, false)] {
+        let root = scratch(&format!("gmail-resolve-list-{content_net}-{of_the_list}"))?;
+        let found = if of_the_list {
+            json!({"threads": [{"id": "cccccccccccccccc", "messages": []}]})
+        } else {
+            json!({})
+        };
+        let server = FakeGoogle::start_mcp(vec![
+            thread_route(&messages),
+            McpRoute::new(
+                "gmail",
+                "get_thread",
+                McpReply::Structured(json!({"id": "cccccccccccccccc", "messages": messages})),
+            )
+            .when(|arguments| arguments.get("messageFormat") == Some(&json!("METADATA_ONLY"))),
+            McpRoute::new("gmail", "search_threads", McpReply::Structured(found)),
+        ])?;
         let mut arguments = vec!["resolve", "gmail:thread/cccccccccccccccc"];
         if content_net {
             arguments.insert(0, "--content-net");
@@ -532,29 +548,36 @@ fn a_resolve_given_an_excluded_list_needs_content_net_and_answers_its_mail() -> 
         remove_scratch(&root)?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
+        let said = format!("{stderr}{stdout}");
 
         if !content_net {
-            let said = format!("{stderr}{stdout}");
             assert!(!output.status.success(), "{said}");
             assert!(said.contains("--content-net"), "{said}");
             continue;
         }
-        assert!(output.status.success(), "{stderr}");
         assert_eq!(
             calls
                 .iter()
                 .map(|call| call.tool.as_str())
                 .collect::<Vec<_>>(),
-            ["get_thread"]
+            ["get_thread", "get_thread", "search_threads"]
         );
-        let response: Value = serde_json::from_slice(&output.stdout)?;
-        let text = response
-            .pointer("/data/results/0/text")
-            .and_then(Value::as_str)
-            .context("Gmail thread resolution returned text")?;
-        assert!(text.contains("Message-Id: aaaaaaaaaaaaaaaa"), "{text}");
-        assert!(text.contains("Message-Id: dddddddddddddddd"), "{text}");
-        assert!(!stderr.contains("\"withheld\""), "{stderr}");
+        for (id, text) in [
+            ("aaaaaaaaaaaaaaaa", "unlisted"),
+            ("dddddddddddddddd", "listed"),
+        ] {
+            let answered = stdout.contains(&format!("Message-Id: {id}"));
+            assert_eq!(answered, !of_the_list, "{text}: {said}");
+            let logged = stderr.contains(&format!(
+                r#"{{"event":"withheld","reason":"private-list-id","pointer":"gmail:{id}"}}"#
+            ));
+            assert_eq!(logged, of_the_list, "{text}: {said}");
+        }
+        if of_the_list {
+            assert!(!stdout.contains("CI failed"), "{said}");
+        } else {
+            assert!(output.status.success(), "{said}");
+        }
     }
     Ok(())
 }

@@ -142,8 +142,8 @@ fn a_list_id_longer_than_255_octets_is_refused() {
 /// several, with `in:anywhere`, so a list's mail in the trash or spam counts too, names the
 /// threads that hold the lists' mail, and every message of such a thread is withheld unread,
 /// logged by its pointer, and named as seen by the cursor; the message of another thread is
-/// stored. Control: with no list excluded, no such search is made, and the whole thread is
-/// stored.
+/// stored once a search around its thread's dates finds no list's mail. Control: with no
+/// list excluded, no such search is made, and the whole thread is stored.
 #[test]
 fn a_fetch_withholds_every_message_of_a_thread_that_holds_an_excluded_lists_mail() -> Result<()> {
     let [notification, reply, other] = list_thread()?;
@@ -164,6 +164,7 @@ fn a_fetch_withholds_every_message_of_a_thread_that_holds_an_excluded_lists_mail
             ],
             list_found: vec![thread(THREAD, 2, &[&notification])],
             messages: by_id(&[notification.clone(), reply.clone(), other.clone()])?,
+            threads: BTreeMap::from([("dddddddddddddddd".to_owned(), vec![other.clone()])]),
             ..FakeGmailApi::default()
         };
         let mut request = fetch_request(Some("2026-10-25T17:00:00Z;"))?;
@@ -180,6 +181,12 @@ fn a_fetch_withholds_every_message_of_a_thread_that_holds_an_excluded_lists_mail
         let mut calls = vec![main];
         let stored: &[&str] = if let Some(list_search) = &list_search {
             calls.push(format!("search {list_search} in:anywhere after:{after}"));
+            calls.push("thread ids dddddddddddddddd".to_owned());
+            calls.push(format!(
+                "search {list_search} in:anywhere {{(after:{} before:{})}}",
+                seconds("2026-10-24T17:30:00Z")?,
+                seconds("2026-10-26T17:30:00Z")?
+            ));
             &["0000000000000a03"]
         } else {
             &ids
@@ -265,12 +272,11 @@ fn a_fetch_with_nothing_new_makes_no_search_for_the_lists_threads() -> Result<()
 /// A candidate dated after the window end waits for the next fetch, even in a thread that holds
 /// an excluded list's mail: here GitHub's notification, dated in the fetch's span, and a
 /// person's direct reply to it, dated after the window end. The notification is withheld, and
-/// the reply is neither withheld, read, stored nor named as seen. The next fetch, whose window
-/// ends later, judges the reply by its own search for the lists' mail, which no longer names
-/// the thread, since the notification is dated before that fetch's span, so it reads and stores
-/// the reply.
+/// the reply is neither withheld, read, stored nor named as seen. The next fetch, whose span
+/// begins after the notification, finds it by the reply's thread and withholds the reply.
+/// Control: when the thread's older mail is no list's, that fetch stores the reply.
 #[test]
-fn a_reply_after_the_window_end_in_a_lists_thread_waits_for_the_next_fetch() -> Result<()> {
+fn a_reply_in_a_thread_whose_list_mail_is_older_than_the_fetch_is_withheld() -> Result<()> {
     let notification = with(
         message("0000000000000a01", "2026-10-25T16:30:00Z", "CI failed")?,
         "sender",
@@ -291,12 +297,17 @@ fn a_reply_after_the_window_end_in_a_lists_thread_waits_for_the_next_fetch() -> 
             found: vec![thread(THREAD, 2, &[&notification, &reply])],
             list_found,
             messages: by_id(&[notification.clone(), reply.clone()])?,
+            threads: BTreeMap::from([(
+                THREAD.to_owned(),
+                vec![notification.clone(), reply.clone()],
+            )]),
             ..FakeGmailApi::default()
         })
     };
     let config = json!({"exclude_list_ids": [PRIVATE_LIST]});
+    let of_the_list = || vec![thread(THREAD, 2, &[&notification])];
 
-    let api = mailbox(vec![thread(THREAD, 2, &[&notification])])?;
+    let api = mailbox(of_the_list())?;
     let mut request = fetch_request(Some("2026-10-25T17:00:00Z;"))?;
     request.config = config.clone();
     crate::source::content_net::tests::take_logged();
@@ -311,60 +322,308 @@ fn a_reply_after_the_window_end_in_a_lists_thread_waits_for_the_next_fetch() -> 
     };
     assert_eq!(cursor, "2026-10-25T18:00:00Z;");
 
-    let api = mailbox(Vec::new())?;
-    let mut request = fetch_request(Some(&cursor))?;
-    request.config = config;
-    request.window_end = time("2026-10-25T19:00:00Z")?;
-    let messages = run_fetch(&api, &request)?;
-    let logged = crate::source::content_net::tests::take_logged();
+    for (list_found, stored) in [(of_the_list(), false), (Vec::new(), true)] {
+        let api = mailbox(list_found)?;
+        let mut request = fetch_request(Some(&cursor))?;
+        request.config = config.clone();
+        request.window_end = time("2026-10-25T19:00:00Z")?;
+        let messages = run_fetch(&api, &request)?;
+        let logged = crate::source::content_net::tests::take_logged();
 
-    assert_eq!(pointers(&messages), ["gmail:0000000000000a02"]);
-    let mut calls = searches("2026-10-25T17:00:00Z")?.to_vec();
-    calls.push("message 0000000000000a02 PLAIN_TEXT".to_owned());
-    assert_eq!(api.calls(), calls);
-    assert_eq!(logged, [] as [String; 0]);
-    assert_eq!(
-        stream_end(&messages),
-        Some((
-            StreamStatus::Ok,
-            Some("2026-10-25T19:00:00Z;0000000000000a02".to_owned())
-        ))
-    );
+        let mut calls = searches("2026-10-25T17:00:00Z")?.to_vec();
+        calls.push(format!("thread ids {THREAD}"));
+        // The thread's two dates, 16:30 and 18:30, share a span.
+        calls.push(format!(
+            "search list:{PRIVATE_LIST} in:anywhere {{(after:{} before:{})}}",
+            seconds("2026-10-24T16:30:00Z")?,
+            seconds("2026-10-26T18:30:00Z")?
+        ));
+        if stored {
+            calls.push("message 0000000000000a02 PLAIN_TEXT".to_owned());
+            assert_eq!(pointers(&messages), ["gmail:0000000000000a02"]);
+            assert_eq!(logged, [] as [String; 0]);
+        } else {
+            assert_eq!(pointers(&messages), [] as [String; 0]);
+            assert_eq!(logged, [withheld_for_its_list("0000000000000a02")]);
+        }
+        assert_eq!(api.calls(), calls, "stored: {stored}");
+        assert_eq!(
+            stream_end(&messages),
+            Some((
+                StreamStatus::Ok,
+                Some("2026-10-25T19:00:00Z;0000000000000a02".to_owned())
+            )),
+            "stored: {stored}"
+        );
+    }
     Ok(())
 }
 
-/// A resolve cannot tell a message's list, since Google's tools give no `List-Id`, so it makes
-/// no search for the lists' mail and answers an excluded list's mail as any other: a resolve of
-/// the thread answers GitHub's notification and the reply to it, a resolve of the notification
-/// answers it, and nothing is logged as withheld, although a search for the list's mail would
-/// name the thread.
+/// A resolve answers no mail of a thread that holds an excluded list's mail, as a fetch stores
+/// none: neither GitHub's notification nor the reply to it, asked for by the thread or by the
+/// message, each logged by its pointer. Control: a search that finds no list's mail there, and
+/// a deployment that excludes no list, answer them, the second with no search.
 #[test]
-fn a_resolve_answers_mail_of_an_excluded_list() -> Result<()> {
+fn a_resolve_answers_no_mail_of_an_excluded_lists_thread() -> Result<()> {
     let [notification, reply, _] = list_thread()?;
-    let api = FakeGmailApi {
-        list_found: vec![thread(THREAD, 2, &[&notification])],
-        messages: by_id(std::slice::from_ref(&notification))?,
-        threads: BTreeMap::from([(THREAD.to_owned(), vec![notification.clone(), reply])]),
-        ..FakeGmailApi::default()
-    };
-    let config = json!({"exclude_list_ids": [PRIVATE_LIST]});
-    crate::source::content_net::tests::take_logged();
-    let of_the_thread = run_resolve(&api, &config, &[&format!("gmail:thread/{THREAD}")])?;
-    let of_the_message = run_resolve(&api, &config, &["gmail:0000000000000a01"])?;
-    let logged = crate::source::content_net::tests::take_logged();
+    let both = ["gmail:0000000000000a01", "gmail:0000000000000a02"];
+    let excluding = json!({"exclude_list_ids": [PRIVATE_LIST]});
+    for (config, of_a_list, answered) in [
+        (&excluding, true, false),
+        (&excluding, false, true),
+        (&json!({}), true, true),
+    ] {
+        let api = FakeGmailApi {
+            list_found: if of_a_list {
+                vec![thread(THREAD, 2, &[&notification])]
+            } else {
+                Vec::new()
+            },
+            messages: by_id(&[notification.clone(), reply.clone()])?,
+            threads: BTreeMap::from([(
+                THREAD.to_owned(),
+                vec![notification.clone(), reply.clone()],
+            )]),
+            ..FakeGmailApi::default()
+        };
+        crate::source::content_net::tests::take_logged();
+        let of_the_thread = run_resolve(&api, config, &[&format!("gmail:thread/{THREAD}")])?;
+        let of_the_messages = run_resolve(&api, config, &both)?;
+        let logged = crate::source::content_net::tests::take_logged();
 
-    assert_eq!(
-        api.calls(),
-        [
-            format!("thread {THREAD}"),
-            "message 0000000000000a01 PLAIN_TEXT".to_owned()
-        ]
+        let case = format!("{config}, a list's mail there: {of_a_list}");
+        let want: &[&str] = if answered { &both } else { &[] };
+        assert_eq!(pointers(&of_the_thread), want, "{case}");
+        assert_eq!(pointers(&of_the_messages), want, "{case}");
+        if answered {
+            assert_eq!(logged, [] as [String; 0], "{case}");
+        } else {
+            let each = ["0000000000000a01", "0000000000000a02"].map(withheld_for_its_list);
+            assert_eq!(logged, [each.clone(), each].concat(), "{case}");
+        }
+        let searches = api
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("search "))
+            .count();
+        assert_eq!(searches, if config == &excluding { 2 } else { 0 }, "{case}");
+    }
+    Ok(())
+}
+
+/// Gmail's search finds nothing, and says no error, for a query of too many terms, so a search
+/// for the lists' mail names at most 20 lists and 15 spans, and as many searches as it takes
+/// cover the rest: the list's mail is found whichever of them names it. Dates within a day of
+/// each other share a span. The fetch's own search leaves out the first 20 lists, and the mail
+/// of the others is withheld by its thread.
+#[test]
+fn a_long_thread_and_many_lists_are_searched_in_parts() -> Result<()> {
+    let lists = (0..25)
+        .map(|number| format!("list{number:02}.example.org"))
+        .collect::<Vec<_>>();
+    let reply = message("0000000000000b99", "2026-10-25T17:30:00Z", "Any news?")?;
+    // Twenty messages, three days apart, each with another ten minutes after it.
+    let older = (0..20)
+        .flat_map(|number| [(number, 0), (number, 10)])
+        .map(|(number, minutes)| {
+            let at = time("2026-08-20T00:00:00Z")?
+                + chrono::Duration::days(3 * number)
+                + chrono::Duration::minutes(minutes);
+            message(
+                &format!("0000000000000{number:02}{}", minutes / 10),
+                &at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "older",
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut whole = older.clone();
+    whole.push(reply.clone());
+    for of_the_list in [older.first(), older.last(), None] {
+        let api = FakeGmailApi {
+            found: vec![thread(THREAD, whole.len(), &[&reply])],
+            list_found: of_the_list
+                .map(|message| thread(THREAD, whole.len(), &[message]))
+                .into_iter()
+                .collect(),
+            messages: by_id(std::slice::from_ref(&reply))?,
+            threads: BTreeMap::from([(THREAD.to_owned(), whole.clone())]),
+            ..FakeGmailApi::default()
+        };
+        let mut request = fetch_request(Some("2026-10-25T17:00:00Z;0000000000000199"))?;
+        request.config = json!({"exclude_list_ids": lists});
+        let messages = run_fetch(&api, &request)?;
+
+        assert_eq!(pointers(&messages).is_empty(), of_the_list.is_some());
+        let (searches, own): (Vec<_>, Vec<_>) = api
+            .calls()
+            .into_iter()
+            .filter(|call| call.starts_with("search "))
+            .partition(|call| call.starts_with("search {list:"));
+        let [own] = own.as_slice() else {
+            bail!("the fetch made one search of its own: {own:?}");
+        };
+        assert_eq!(own.matches("-list:").count(), 20, "{own}");
+        // Two groups of lists, over the fetch's own span and over two parts of 21 spans.
+        assert_eq!(searches.len(), 6, "{searches:#?}");
+        for list in &lists {
+            let naming = searches
+                .iter()
+                .filter(|search| search.contains(&format!("list:{list}")))
+                .count();
+            assert_eq!(naming, 3, "{list}: {searches:#?}");
+        }
+        for search in &searches {
+            assert!(search.matches("list:").count() <= 20, "{search}");
+            assert!(search.matches("before:").count() <= 15, "{search}");
+        }
+        let spans = searches
+            .iter()
+            .map(|search| search.matches("before:").count())
+            .sum::<usize>();
+        assert_eq!(spans, 2 * 21, "{searches:#?}");
+    }
+    Ok(())
+}
+
+/// Gmail searches by the time a message came, and gives the date its sender wrote, so list mail
+/// is looked for around its date: mail that came after a slice's end though dated before it,
+/// mail whose sender's clock ran ahead, and mail a moderator held for hours. In each case a
+/// person's message in its thread is stored by neither the fetch nor a resolve. Control: with no
+/// list's mail in the thread, both paths give that message.
+#[test]
+fn list_mail_that_came_at_another_time_than_its_date_still_marks_its_thread() -> Result<()> {
+    for (case, person, listed, arrived) in [
+        (
+            "after the slice's end",
+            "2026-10-07T17:00:00Z",
+            "2026-10-08T16:59:30Z",
+            "2026-10-08T17:01:00Z",
+        ),
+        (
+            "its clock hours ahead",
+            "2026-10-02T17:00:00Z",
+            "2026-10-01T15:00:00Z",
+            "2026-10-01T05:00:00Z",
+        ),
+        (
+            "held for hours",
+            "2026-10-02T17:00:00Z",
+            "2026-10-01T10:00:00Z",
+            "2026-10-01T15:30:00Z",
+        ),
+    ] {
+        for of_a_list in [true, false] {
+            let person = message("0000000000000c01", person, "Looking at it")?;
+            let listed = message("0000000000000c02", listed, "CI failed")?;
+            let api = FakeGmailApi {
+                found: vec![thread(THREAD, 2, &[&listed, &person])],
+                list_found: if of_a_list {
+                    vec![thread(THREAD, 2, &[&listed])]
+                } else {
+                    Vec::new()
+                },
+                arrived: BTreeMap::from([("0000000000000c02".to_owned(), time(arrived)?)]),
+                messages: by_id(&[person.clone(), listed.clone()])?,
+                threads: BTreeMap::from([(
+                    THREAD.to_owned(),
+                    vec![listed.clone(), person.clone()],
+                )]),
+                ..FakeGmailApi::default()
+            };
+            // A slice of seven days, to 2026-10-08T17:00:00Z.
+            let mut request = fetch_request(Some("2026-10-01T17:00:00Z;"))?;
+            request.config = json!({"exclude_list_ids": [PRIVATE_LIST]});
+            let fetched = pointers(&run_fetch(&api, &request)?);
+            let resolved = pointers(&run_resolve(
+                &api,
+                &request.config,
+                &["gmail:0000000000000c01"],
+            )?);
+            assert_eq!(
+                fetched.contains(&"gmail:0000000000000c01".to_owned()),
+                !of_a_list,
+                "{case}: {fetched:?}"
+            );
+            assert_eq!(resolved.is_empty(), of_a_list, "{case}: {resolved:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Nothing says a thread holds no list's mail when Google names none of its messages, or one
+/// without its date, so a new message of it is stored on no path. It is logged and recorded as
+/// one whose thread could not be read, not as a list's mail. Control: with no list excluded, it
+/// is stored and nothing is said.
+#[test]
+fn mail_of_a_thread_that_cannot_be_read_is_withheld_and_recorded() -> Result<()> {
+    let id = "0000000000000d01";
+    let new = message(id, "2026-10-25T17:30:00Z", "Any news?")?;
+    let undated = without(
+        message("0000000000000d00", "2026-10-25T10:00:00Z", "")?,
+        "date",
     );
-    assert_eq!(
-        pointers(&of_the_thread),
-        ["gmail:0000000000000a01", "gmail:0000000000000a02"]
-    );
-    assert_eq!(pointers(&of_the_message), ["gmail:0000000000000a01"]);
-    assert_eq!(logged, [] as [String; 0]);
+    let unread =
+        format!(r#"{{"event":"withheld","reason":"thread-unread","pointer":"gmail:{id}"}}"#);
+    for whole in [Vec::new(), vec![undated, new.clone()]] {
+        for excluded in [true, false] {
+            let api = FakeGmailApi {
+                found: vec![thread(THREAD, 1, &[&new])],
+                messages: by_id(std::slice::from_ref(&new))?,
+                threads: BTreeMap::from([(THREAD.to_owned(), whole.clone())]),
+                ..FakeGmailApi::default()
+            };
+            let mut request = fetch_request(Some("2026-10-25T17:00:00Z;"))?;
+            if excluded {
+                request.config = json!({"exclude_list_ids": [PRIVATE_LIST]});
+            }
+            crate::source::content_net::tests::take_logged();
+            let messages = run_fetch(&api, &request)?;
+            let resolved = run_resolve(&api, &request.config, &[&format!("gmail:{id}")])?;
+            let logged = crate::source::content_net::tests::take_logged();
+            assert_eq!(pointers(&messages).is_empty(), excluded);
+            assert_eq!(pointers(&resolved).is_empty(), excluded);
+            if excluded {
+                assert_eq!(logged, [unread.clone(), unread.clone()]);
+                assert_eq!(
+                    warnings(&messages),
+                    [
+                        format!("Gmail message {id} was withheld: exclusions set; its thread's messages or their dates unread, so not checked for a list's mail"),
+                        "1 message(s) were withheld because an exclusion could not be checked: 1 for their threads and 0 for their headers, whose raw text Google refused for 0; a warning names each, for a resolve to take once it can be checked".to_owned(),
+                    ]
+                );
+            } else {
+                assert_eq!(logged, [] as [String; 0]);
+                assert_eq!(warnings(&messages), [] as [String; 0]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A thread deleted since the search found it has no message to ask the lists of, which stops
+/// nothing; any other error of the call stops the fetch.
+#[test]
+fn a_thread_that_is_gone_is_told_from_a_failed_call() -> Result<()> {
+    use crate::api::google::fake_google::{FakeGoogle, McpReply, McpRoute};
+    use crate::api::google::{Mcp, Product, Usage};
+
+    for (code, status, gone) in [(404, "NOT_FOUND", true), (403, "PERMISSION_DENIED", false)] {
+        let reply = McpReply::ToolError {
+            text: status.to_owned(),
+            google_error: Some(json!({"code": code, "status": status, "message": status})),
+        };
+        let server = FakeGoogle::start_mcp(vec![McpRoute::new("gmail", "get_thread", reply)])?;
+        let dir = tempfile::tempdir()?;
+        let api = McpGmailApi::new(Mcp::for_test(
+            Product::Gmail,
+            server.base(),
+            "ya29.test",
+            "0123456789ab",
+            Usage::new(dir.path().to_path_buf(), "gmail".to_owned()),
+            || DateTime::from_timestamp(1_792_951_200, 0).unwrap_or_default(),
+        ));
+        let want = gone.then(Vec::<Value>::new);
+        assert_eq!(api.thread_ids(THREAD).ok(), want, "{status}");
+    }
     Ok(())
 }

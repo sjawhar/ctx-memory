@@ -28,20 +28,23 @@ pub(super) struct FakeGmailApi {
     pub(super) found: Vec<Value>,
     /// The threads that hold the excluded lists' mail, each listing that mail alone. A search for
     /// the lists' mail, one whose query starts with a `list:` term or with the `{` that joins
-    /// several, finds each of them that lists a message dated in a span its time terms name
+    /// several, finds each of them that lists a message that came in a span its time terms name
     /// ([`spans_of`]).
     pub(super) list_found: Vec<Value>,
+    /// When each message it names came, which is what Gmail searches by; any other came at the
+    /// date it gives.
+    pub(super) arrived: BTreeMap<String, DateTime<Utc>>,
     /// Each message as `get_message` gives it in either format, unless `full` names it.
     pub(super) messages: BTreeMap<String, Value>,
     /// The messages `get_message` gives otherwise with `FULL_CONTENT`.
     pub(super) full: BTreeMap<String, Value>,
     /// Each thread's messages, as `get_thread` gives them.
     pub(super) threads: BTreeMap<String, Vec<Value>>,
-    /// The raw MIME message `get_message` gives with `RAW` of each message it names; any other
-    /// message it holds is given the headers its fields write ([`raw_of`]).
+    /// The raw MIME message of each message it names; any other message it holds is given the
+    /// headers its fields write ([`raw_of`]).
     pub(super) raw: BTreeMap<String, String>,
-    /// The messages whose `RAW` Google refuses, as it refuses one that is more than its body:
-    /// `get_message` with `RAW` answers such a message's id alone, with no `raw`.
+    /// The messages whose raw MIME message Google refuses, as it refuses one that is more than
+    /// its body.
     pub(super) raw_refused: BTreeSet<String>,
 }
 
@@ -90,7 +93,7 @@ impl GmailApi for FakeGmailApi {
         Ok(self
             .list_found
             .iter()
-            .filter(|thread| lists_mail_in(thread, &spans))
+            .filter(|thread| lists_mail_in(thread, &self.arrived, &spans))
             .cloned()
             .collect())
     }
@@ -108,23 +111,24 @@ impl GmailApi for FakeGmailApi {
         self.calls
             .borrow_mut()
             .push(format!("message {id} {}", format.name()));
-        if format.name() == "RAW" {
-            // A message the mailbox does not hold is what Google answers `NOT_FOUND` for.
-            let Some(message) = self.held(id) else {
-                return Ok(None);
-            };
-            if self.raw_refused.contains(id) {
-                return Ok(Some(json!({"id": id})));
-            }
-            let raw = self.raw.get(id).cloned().unwrap_or_else(|| raw_of(message));
-            return Ok(Some(json!({"id": id, "raw": raw})));
-        }
         let full = match format {
             Format::FullContent => self.full.get(id),
-            _ => None,
+            Format::PlainText | Format::MetadataOnly => None,
         };
         // A message the mailbox does not hold is what Google answers `NOT_FOUND` for.
         Ok(full.or_else(|| self.messages.get(id)).cloned())
+    }
+
+    fn raw(&self, id: &str) -> Result<Option<String>> {
+        self.calls.borrow_mut().push(format!("raw {id}"));
+        if self.raw_refused.contains(id) {
+            return Ok(None);
+        }
+        Ok(self
+            .raw
+            .get(id)
+            .cloned()
+            .or_else(|| self.held(id).map(raw_of)))
     }
 
     fn thread(&self, id: &str) -> Result<Vec<Value>> {
@@ -155,27 +159,35 @@ pub(super) fn spans_of(query: &str) -> Vec<(i64, Option<i64>)> {
     spans
 }
 
-/// Whether `thread` lists a message dated in one of `spans` ([`spans_of`]), or `spans` names
-/// none.
-fn lists_mail_in(thread: &Value, spans: &[(i64, Option<i64>)]) -> bool {
+/// Whether `thread` lists a message that came in one of `spans` ([`spans_of`]), at the time
+/// `arrived` gives it or else at its date, or `spans` names none.
+fn lists_mail_in(
+    thread: &Value,
+    arrived: &BTreeMap<String, DateTime<Utc>>,
+    spans: &[(i64, Option<i64>)],
+) -> bool {
     spans.is_empty()
         || thread
             .get("messages")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|message| message.get("date").and_then(Value::as_str))
-            .filter_map(|date| DateTime::parse_from_rfc3339(date).ok())
-            .any(|date| {
-                let at = date.timestamp();
+            .filter_map(|message| {
+                let id = message.get("id").and_then(Value::as_str)?;
+                arrived.get(id).map(DateTime::timestamp).or_else(|| {
+                    let date = message.get("date").and_then(Value::as_str)?;
+                    Some(DateTime::parse_from_rfc3339(date).ok()?.timestamp())
+                })
+            })
+            .any(|at| {
                 spans
                     .iter()
                     .any(|(after, before)| at >= *after && before.is_none_or(|before| at < before))
             })
 }
 
-/// The raw MIME message of `message` as `get_message` gives it with `RAW`: the headers its
-/// fields write, `From`, `To`, `Cc`, `Bcc`, `Subject` and `Date`, then its text.
+/// The raw MIME message of `message`: the headers its fields write, `From`, `To`, `Cc`, `Bcc`,
+/// `Subject` and `Date`, then its text.
 pub(super) fn raw_of(message: &Value) -> String {
     raw_with(message, &[])
 }
@@ -444,6 +456,7 @@ pub(super) fn warnings(messages: &[Message]) -> Vec<String> {
         })
         .collect()
 }
+
 /// What each path that reads a message stores of `messages` under `config`: a fetch's listing,
 /// a resolve of each message, and a resolve of their thread.
 pub(super) fn stored_on_each_path(
