@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "ctx-memory"
-version = "0.4.32-4"
+version = "0.4.32-5"
 dependencies = [
  "anyhow",
  "axum",
