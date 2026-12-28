@@ -1,10 +1,9 @@
 # shellcheck shell=sh disable=SC2154
 # The ingest runner's settle pass, which run-cycle.sh sources from the directory lib beside it
 # after its checks: `run-cycle.sh settle` runs `ctx settle` (src/settle.rs), which closes the open
-# records whose items are settled and marks the meetings whose date passed with no notes, by the
-# tree's [settle] table, with no model call and no session. It runs alone, never inside a cycle,
-# so the minutes it takes come out of no session's, and it needs none of the model settings a
-# session does. The settings it reads beyond its own (CTX_DATA_DIR, CTX_JOB_TIMEOUT_SECONDS,
+# records whose items are settled once the model reads that they settle them, and marks the meetings
+# whose date passed with no notes, by the tree's [settle] table, with no session. It runs alone,
+# never inside a cycle, so the minutes it takes come out of no session's. The settings it reads beyond its own (CTX_DATA_DIR, CTX_JOB_TIMEOUT_SECONDS,
 # job_started_at, JOB_RESERVE_SECONDS) are the entrypoint's, set before it calls these
 # functions, which a check of this file alone cannot see; so it leaves SC2154 out.
 #

@@ -388,7 +388,7 @@ fn the_settle_pass_runs_alone_under_its_own_lease() -> Result<()> {
     let script = runner("run-cycle.sh")?;
     ensure!(
         script.contains("\n1:settle) settle_only=true ;;\n")
-            && script.contains("\n[ \"$settle_only\" = true ] || check_model_settings\n"),
+            && script.contains("\ncheck_model_settings\n"),
         "no settle mode"
     );
     ensure!(
@@ -410,10 +410,10 @@ fn the_settle_pass_runs_alone_under_its_own_lease() -> Result<()> {
     );
     ensure!(
         script.matches("\tsettle_records").count() == 1
-            && script
-                .get(alone..pending)
-                .is_some_and(|between| between.contains("\tsettle_records")),
-        "settle_records runs outside the settle pass"
+            && script.get(alone..pending).is_some_and(|between| {
+                between.contains("\tgive_ctx_the_model_credential\n\tsettle_records")
+            }),
+        "settle_records runs outside the settle pass, or with no model credential"
     );
     ensure!(
         script_function("run_settle")?.contains("timeout --foreground"),

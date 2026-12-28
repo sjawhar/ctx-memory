@@ -1,17 +1,18 @@
-//! `ctx settle`: closes an open commitment or question once every item it names is settled, and
-//! marks a meeting whose date passed with no stored notes, by the tree's `[settle]` table, through
-//! the server's routes and with no model call.
+//! `ctx settle`: closes an open commitment or question once every item it names is settled and the
+//! model reads that they settle it, and marks a meeting whose date passed with no stored notes, by
+//! the tree's `[settle]` table, through the server's routes.
 //!
 //! Each test serves a cloned fixture tree with `ctx serve` and runs `ctx settle` as a remote
 //! client. The tree's context source is a stand-in that answers by subject, as the production
 //! program does: an item for each subject it knows and nothing for one it does not. A proxy in
 //! front of the server records what the pass asks for, and stands in for an older server or for
-//! another writer where a test needs one.
+//! another writer where a test needs one. A stand-in model answers each call ([`Model`]).
 
 #[path = "../support/mod.rs"]
 mod support;
 
 mod extract;
+mod matter;
 mod meetings;
 mod newer;
 mod pass;
@@ -70,6 +71,9 @@ const NOTES_TITLE: &str = "Weekly sync - 2026/11/18 10:00 PST - Notes by Gemini"
 
 /// The sentence a meeting the pass marks gains, before its read date.
 const UNCONFIRMED_LINE: &str = "Date passed; no source read shows it was held or cancelled.";
+
+/// The model the passes name, one of `runner/models.example.yml`.
+const MODEL: &str = "anthropic/example-model";
 
 /// The address under which the stand-in context source gives each item's page.
 const TRACKER: &str = "https://tracker.example/";
@@ -195,11 +199,87 @@ struct Extras<'a> {
     calendar: Vec<Value>,
 }
 
-/// A served fixture tree. The server is dropped before the tree is removed.
+/// The reason the stand-in model gives until a test sets another answer.
+const REASON: &str = "The widget shipped with it.";
+
+/// A loopback Messages API that answers every call with one answer, which a test may change, and
+/// keeps each request's body. Until then it answers that the items settle the record.
+struct Model {
+    address: SocketAddr,
+    answer: Arc<Mutex<(u16, Value)>>,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Model {
+    fn start() -> Result<Self> {
+        let answer = Arc::new(Mutex::new((200, Self::says(true, REASON))));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (given, kept) = (Arc::clone(&answer), Arc::clone(&requests));
+        let address = fake_http::serve("the fake Messages API", move |request, body| {
+            if request.path != "/v1/messages" {
+                return Ok(Response::json(404, "{}"));
+            }
+            kept.lock()
+                .map_err(|_| anyhow!("poisoned"))?
+                .push(serde_json::from_slice(body)?);
+            let (status, body) = given.lock().map_err(|_| anyhow!("poisoned"))?.clone();
+            // An error answer asks to be sent again at once, so retries cost a test no time.
+            Ok(Response::json(status, body.to_string()).header("Retry-After", "0"))
+        })?;
+        Ok(Self {
+            address,
+            answer,
+            requests,
+        })
+    }
+
+    /// The API's answer to the forced tool call: whether the items settle the record, and why.
+    fn says(settled: bool, reason: &str) -> Value {
+        json!({
+            "type": "message", "role": "assistant", "stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": "say_whether_settled",
+                         "input": {"reason": reason, "settled": settled}}],
+            "usage": {"input_tokens": 2000, "output_tokens": 60}
+        })
+    }
+
+    /// Answers every later call with `status` and `body`.
+    fn answer(&self, status: u16, body: Value) -> Result<()> {
+        *self.answer.lock().map_err(|_| anyhow!("poisoned"))? = (status, body);
+        Ok(())
+    }
+
+    /// The body of each call so far.
+    fn requests(&self) -> Result<Vec<Value>> {
+        Ok(self
+            .requests
+            .lock()
+            .map_err(|_| anyhow!("poisoned"))?
+            .clone())
+    }
+
+    /// The user text of each call so far.
+    fn asked(&self) -> Result<Vec<String>> {
+        self.requests()?
+            .iter()
+            .map(|request| {
+                request
+                    .pointer("/messages/0/content/0/text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .context("a call has no user text")
+            })
+            .collect()
+    }
+}
+
+/// A served fixture tree and the model its passes call. The server is dropped before the tree is
+/// removed.
 struct Fixture {
     server: Server,
     tree: FixtureTree,
     origin: String,
+    model: Model,
 }
 
 impl Fixture {
@@ -219,9 +299,27 @@ impl Fixture {
         self.client(origin, &argv)
     }
 
-    /// `ctx <argv>` as a remote client of `origin`.
+    /// `ctx <argv>` as a remote client of `origin`, with the settings a model call needs.
     fn client(&self, origin: &str, argv: &[&str]) -> Result<Local> {
-        support::ctx_remote(self.root()?, &[("CTX_SERVER", origin)], argv, None)
+        let key = self.root()?.join("model-key");
+        std::fs::write(&key, "example-key")?;
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("runner/models.example.yml");
+        let text = |path: &Path| path.to_str().map(str::to_owned).context("a path is UTF-8");
+        let model = format!("http://{}", self.model.address);
+        support::ctx_remote(
+            self.root()?,
+            &[
+                ("CTX_SERVER", origin),
+                ("CTX_MODEL_BASE_URL", &model),
+                ("CTX_MODEL", MODEL),
+                ("CTX_MODELS_FILE", &text(&models)?),
+                ("CTX_MODEL_KEY_FILE", &text(&key)?),
+                ("CTX_MODEL_TOKEN", ""),
+                ("ANTHROPIC_API_KEY", ""),
+            ],
+            argv,
+            None,
+        )
     }
 
     /// A record's text and frontmatter, as the server shows them.
@@ -361,6 +459,7 @@ fn fixture(
         server,
         tree,
         origin,
+        model: Model::start()?,
     })
 }
 
