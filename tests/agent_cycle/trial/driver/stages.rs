@@ -326,6 +326,59 @@ fn the_reach_stage_counts_joins_and_stops_on_a_record_no_unit_holds() -> Result<
     Ok(())
 }
 
+/// The reach stage takes a record the unit gives as an older value of a metric series, neither
+/// given nor a candidate, as reaching its settling message, with the joins on or off: code
+/// supersedes it with no verdict. Controls: the series' newest value, which nothing supersedes, a
+/// series that holds other records, and another thread's series each reach nothing.
+#[test]
+fn an_older_value_of_its_threads_metric_series_reaches_its_settling_message() -> Result<()> {
+    let newer = "echo:C0EXAMPLE02 metrics/newer.md 2026-11-27\n";
+    for (series, reached) in [
+        (
+            format!("echo:C0EXAMPLE02 decisions/other.md 2026-11-26\n{newer}"),
+            true,
+        ),
+        (
+            "echo:C0EXAMPLE02 decisions/other.md 2026-11-28\n".to_owned() + newer,
+            false,
+        ),
+        (
+            "echo:C0EXAMPLE02 metrics/older.md 2026-11-26\n".to_owned() + newer,
+            false,
+        ),
+        (
+            "echo:C0EXAMPLE09 decisions/other.md 2026-11-26\n\
+             echo:C0EXAMPLE09 metrics/newer.md 2026-11-27\n"
+                .to_owned(),
+            false,
+        ),
+    ] {
+        let rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("settling.txt"),
+            "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE02/reply\n",
+        )?;
+        std::fs::write(rig.root.join("series"), &series)?;
+        let out = rig.run(false, false)?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        if reached {
+            succeeded(&out)?;
+            assert!(
+                stdout.contains("decisions/other.md\techo:C0EXAMPLE02/reply\ty\t20261127T030000Z-0000\techo:C0EXAMPLE02\ty\ty\tseries\tseries\t0\techo:C0EXAMPLE02\n"),
+                "{stdout}"
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{series}");
+            assert!(
+                stderr(&out).contains("echo:C0EXAMPLE02/reply not-given"),
+                "{series}: {}",
+                stderr(&out)
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The C3 subset runs before the windows control and the full runs, and stops the trial there
 /// when run subset-B leaves a C3 record as it was or run subset-C, with subset-B's ledger kept,
 /// commits. `settled` makes every base record already settled for its type, so a record subset-B

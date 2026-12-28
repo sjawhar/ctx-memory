@@ -339,9 +339,10 @@ stages that spend:
 3. **The reach stage**: it judges the C3 records of the merged settling map, which step 1 has
    checked hold exactly `--c3-expected` records. For each settling pointer, `settling.tsv`
    (below) says whether the extraction of run B reads it beside its record, from
-   `ctx --json thread --unit <key> --replay` on server A. A pointer reaches its record (`record`
-   or `candidate`) when the unit of its thread
-   holds the record, given (it cites the thread) or found by a join, and the pointer among its
+   `ctx --json thread --unit <key> --replay` on server A. A pointer reaches its record (`record`,
+   `series` or `candidate`) when the unit of its thread
+   holds the record, given (it cites the thread), a value of a metric series of the
+   thread's channel older than its newest (which code supersedes) or found by a join, and the pointer among its
    messages, not cut by the cap; a pointer with no eligible message, such as a commit, reaches its
    record (`cited`) when the unit of a replayed thread of the record holds the record and the
    pointer as a cited excerpt the record cites. `reach_no_joins` is the same with the joins off:
@@ -350,7 +351,7 @@ stages that spend:
    stops the trial before any run spends: `thread-trial: C3 record <path> has no settling message
    its extraction reads (<pointer> <reason>, …)`, the reason `not-stored`, `thread-refused`,
    `ineligible`, `unassigned`, `omitted` (the unit's cap left it out), `not-given` (the unit holds
-   neither the record nor a join to it) or `unit-unread`. Then the reach control: the job log has
+   the record in none of these ways) or `unit-unread`. Then the reach control: the job log has
    `thread-trial: reach control: with the joins off, <n> of <m> joined records reach a settling
    message`, and each joined record the joins-off reach reaches stops the trial before any run
    spends, named with its settling message and the thread whose unit holds both: `thread-trial:
