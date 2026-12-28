@@ -1,4 +1,5 @@
-//! The model call of a thread, made at the runner's model origin outside any agent session.
+//! A model call made at the runner's model origin outside any agent session: a thread's
+//! ([`crate::extract`]) or a record's that the settle pass asks about ([`crate::settle`]).
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -76,7 +77,7 @@ fn setting(name: &str) -> Result<String> {
     std::env::var(name)
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| anyhow!("{name} is not set; ctx extract needs it to call the model"))
+        .ok_or_else(|| anyhow!("{name} is not set; ctx needs it to call the model"))
 }
 
 /// The model `CTX_MODEL` names (`<provider>/<model id>`): its id, which a request sends and the

@@ -78,8 +78,9 @@ fn a_dry_run_writes_nothing() -> Result<()> {
 
     assert_eq!(run.exit_code, 0, "{}", ran(&run));
     assert!(
-        run.stdout
-            .contains("settle: closed commitments/merged.md: ACME-1 merged\n"),
+        run.stdout.contains(
+            "settle: closed commitments/merged.md: ACME-1 merged: The widget shipped with it.\n"
+        ),
         "{}",
         ran(&run)
     );

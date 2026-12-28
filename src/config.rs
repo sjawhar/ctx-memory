@@ -132,8 +132,8 @@ pub struct ContextSourceConfig {
     pub timeout_secs: Option<u64>,
 }
 
-/// `[settle]` in `ctx.toml`: the rules by which `ctx settle` changes a record's status, with no
-/// model call ([`crate::settle`]). A type it names no rule for is never changed.
+/// `[settle]` in `ctx.toml`: the rules by which `ctx settle` changes a record's status
+/// ([`crate::settle`]). A type it names no rule for is never changed.
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettleConfig {
