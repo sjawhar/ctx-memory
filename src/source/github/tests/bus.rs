@@ -971,6 +971,7 @@ fn records_equal_rest_records() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 enum BodyRow {
     Full,
     Slim,
