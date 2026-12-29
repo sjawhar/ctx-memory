@@ -685,6 +685,25 @@ fn scoped_context_refuses_malformed_scopes_and_missing_records() -> Result<()> {
             "context program ran for an invalid scope"
         );
     }
+    // A window's context reads no activity and no later changes: it says so, not answers as if
+    // none were written.
+    for query in ["since=2026-01-01T00%3A00%3A00Z", "later=true"] {
+        let reply = server.get(
+            server.tailnet_address()?,
+            &format!("/v1/windows/w-1/context?{query}"),
+            &[("Tailscale-User-Login", CYCLE)],
+        )?;
+        assert_eq!(reply.status, 400, "{}", reply.body);
+        assert!(
+            reply
+                .body
+                .to_string()
+                .contains("since and later are for a record"),
+            "{}",
+            reply.body
+        );
+        assert!(!request.exists(), "context program ran for a window");
+    }
     drop(server);
     remove_fixture(&tree)
 }

@@ -7,16 +7,16 @@ use anyhow::{Context as _, Result};
 use regex::Regex;
 
 use super::{
-    Limits, Prepared, Refused, Scope, FIELD_CHARS, LINK_CHARS, MAX_SUBJECTS, SUBJECT_BYTES,
+    Asks, Limits, Prepared, Refused, Scope, FIELD_CHARS, LINK_CHARS, MAX_SUBJECTS, SUBJECT_BYTES,
     TOTAL_SECONDS,
 };
 use crate::config::ContextSourceConfig;
 use crate::delta::cited_pointers;
-use crate::eligibility::Eligibility;
+use crate::eligibility::{Eligibility, GithubAgents};
 use crate::open::cited_sources;
 use crate::pointer::Schemes;
 use crate::redact::one_line;
-use crate::settle::STILL_OPEN;
+use crate::settle::{REVISITED, STILL_OPEN};
 use crate::store::{Keep, Store};
 use crate::thread::{self, Citing};
 use crate::tree::Doc;
@@ -79,6 +79,8 @@ fn prepare_window(
         schemes,
         newest_cited: None,
         closing: false,
+        asks: Asks::default(),
+        authors: GithubAgents::default(),
     }))
 }
 
@@ -132,7 +134,11 @@ fn prepare_record(
     for key in thread::cited_keys(document, &cited.schemes, &cited.store)? {
         cited.thread(&mut found, &key)?;
     }
-    Ok(Some(cited.prepared(Scope::Record(path), found, limits)))
+    // The newest message it cites, which `ctx settle` reads what is newer than.
+    let newest = newest_in(&cited.store, document, &cited.schemes)?;
+    let mut prepared = cited.prepared(Scope::Record(path), found, limits);
+    prepared.newest_cited = newest;
+    Ok(Some(prepared))
 }
 
 /// The frontmatter fields that say where a record's claim comes from, not what it tracks.
@@ -143,8 +149,8 @@ pub const PROVENANCE: [&str; 4] = ["source", "sources", "quote", "quotes"];
 /// - [`Scope::Tracked`]: what the key pattern matches and the web addresses under a link prefix in
 ///   its body and in every frontmatter field but its provenance ([`PROVENANCE`]). It turns no
 ///   pointer into a subject, so a thread the record cites and the item it was raised on are not
-///   among them. A line `ctx settle` wrote with the model's reason ([`STILL_OPEN`]) names nothing
-///   the record tracks, so it is passed over.
+///   among them. A line `ctx settle` wrote with the model's reason or note ([`STILL_OPEN`],
+///   [`REVISITED`]) names nothing the record tracks, so it is passed over.
 /// - [`Scope::Raised`]: the GitHub items its sources are messages on ([`raised_on`]).
 ///
 /// It also reads, from the store, the newest message the record cites anywhere, its provenance
@@ -176,7 +182,7 @@ fn prepare_own(
         document
             .body()
             .lines()
-            .filter(|line| !line.starts_with(STILL_OPEN)),
+            .filter(|line| !(line.starts_with(STILL_OPEN) || line.starts_with(REVISITED))),
     );
     let schemes = crate::source::configured_schemes(&context.config.sources)?;
     let prefixes = &config.link_prefixes;
@@ -205,6 +211,8 @@ fn prepare_own(
         config,
         newest_cited,
         closing: matches!(scope, Scope::Raised(_)),
+        asks: Asks::default(),
+        authors: GithubAgents::default(),
     }))
 }
 
@@ -247,6 +255,15 @@ fn newest_cited(
     schemes: &Schemes,
 ) -> Result<Option<super::CitedMessage>> {
     let store = Store::load(context.data()?, context.state()?, &Keep::of(context)?)?;
+    newest_in(&store, document, schemes)
+}
+
+/// The newest message of `store` that `document` cites anywhere in its text.
+fn newest_in(
+    store: &Store,
+    document: &crate::tree::Doc,
+    schemes: &Schemes,
+) -> Result<Option<super::CitedMessage>> {
     let mut newest: Option<super::CitedMessage> = None;
     for pointer in crate::delta::cited_pointers(&document.raw, schemes) {
         let Some((_, record)) = store.get_sourced(&pointer)? else {
@@ -365,6 +382,8 @@ impl Cited {
             schemes: self.schemes,
             newest_cited: None,
             closing: matches!(scope, Scope::Raised(_)),
+            asks: Asks::default(),
+            authors: GithubAgents::default(),
         }
     }
 }

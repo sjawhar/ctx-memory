@@ -1,0 +1,647 @@
+//! The daily pass's revisit judge: which records it reads, what it asks, what passes its checks,
+//! what it writes, and what it keeps from one pass to the next.
+
+use anyhow::{Context as _, Result};
+use serde_json::{json, Value};
+
+use super::{
+    commitment, fixture, ran, stored_at, today, Extras, Fixture, Proxy, ALL, SETTLE, TRACKER,
+};
+
+/// [`SETTLE`] with the revisit judge.
+fn settle_with_revisit() -> String {
+    format!("{SETTLE}revisit = {{}}\n")
+}
+
+/// [`commitment`], dated `2026-11-01`, so that what happened after that day is newer than the
+/// newest source it cites.
+fn dated_commitment(keys: &str) -> String {
+    commitment("Ada Lovelace", keys).replacen("tier: 3\n", "tier: 3\ndate: 2026-11-01\n", 1)
+}
+
+/// A `decided` decision whose `revisit_by` is `revisit_by`, naming `keys` in its body.
+fn decided(revisit_by: &str, keys: &str) -> String {
+    format!(
+        "---\ntype: decision\nstatus: decided\ntitle: Ship the widget first\nrevisit_by: {revisit_by}\n\
+         quote: \"Ship the widget first.\"\nsource: \"the planning call, 2026-11-02\"\ntier: 3\n---\n\
+         Decided in {keys}.\n"
+    )
+}
+
+/// A `current` metric naming `keys` in its body.
+fn metric(keys: &str) -> String {
+    format!(
+        "---\ntype: metric\nstatus: current\ntitle: Widgets shipped each week\n\
+         quote: \"We ship four widgets a week.\"\nsource: \"the planning call, 2026-11-02\"\ntier: 3\n---\n\
+         Measured in {keys}.\n"
+    )
+}
+
+/// The API's answer to the forced revisit tool call.
+fn revisit_answer(input: &Value) -> Value {
+    json!({
+        "type": "message", "role": "assistant", "stop_reason": "tool_use",
+        "content": [{"type": "tool_use", "id": "toolu_1", "name": "revisit_record", "input": input}],
+        "usage": {"input_tokens": 2000, "output_tokens": 80}
+    })
+}
+
+/// A revisit answer of `verdict` and `status` citing `cites`, each an id and its quote.
+fn says(verdict: &str, status: &str, line: &str, cites: &[(&str, &str)]) -> Value {
+    revisit_answer(&json!({
+        "verdict": verdict,
+        "status": status,
+        "tracked_by": [],
+        "revisit_by": "",
+        "line": line,
+        "evidence": cites
+            .iter()
+            .map(|(id, quote)| json!({"id": id, "quote": quote}))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+/// The name of the tool each call so far forced.
+fn tools(fixture: &Fixture) -> Result<Vec<String>> {
+    fixture
+        .model
+        .requests()?
+        .iter()
+        .map(|request| {
+            request
+                .pointer("/tool_choice/name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .context("a call forces no tool")
+        })
+        .collect()
+}
+
+/// One comment on an item, as the context source's program gives it.
+fn comment(at: &str, text: &str) -> Value {
+    json!({"at": at, "author": "ada", "text": text, "link": format!("{TRACKER}ACME-1#comment-1")})
+}
+
+const LINE: &str = "The widget shipped and its item is done.";
+
+/// A dry run of the revisit judge names the record, its verdict and each piece of evidence it
+/// quotes, and writes nothing; the real run closes the record with the `Revisited:` line, and the
+/// item's page as the quote's source. The request names the evidence by id, with the comment
+/// written on the item after the record's date, and none written before it.
+#[test]
+fn the_revisit_judge_closes_a_record_on_its_settled_item() -> Result<()> {
+    let path = "commitments/shipped.md";
+    let settle = settle_with_revisit();
+    let fixture = fixture(
+        "settle-revisit-close",
+        Some(&settle),
+        &[(path, dated_commitment("ACME-1"))],
+        &[("ACME-1", "done")],
+        &Extras {
+            activity: vec![(
+                "ACME-1",
+                json!([
+                    comment("2026-10-20T09:00:00Z", "An older word on the widget."),
+                    comment("2026-11-20T09:00:00Z", "The widget went out to every site."),
+                ]),
+            )],
+            ..Extras::default()
+        },
+    )?;
+    fixture.model.answer(
+        200,
+        says("close", "completed", LINE, &[("E1", "ACME-1 is done")]),
+    )?;
+    let before = fixture.text(path)?;
+    let main_before = fixture.main()?;
+    let dry = fixture.settle(&["--daily", "--slice", "all", "--dry-run"])?;
+
+    assert_eq!(dry.exit_code, 0, "{}", ran(&dry));
+    assert!(
+        dry.stdout.contains(&format!(
+            "settle: revisit close {path} (status completed): {LINE}\n\
+             settle:   E1 ACME-1 item: \"ACME-1 is done\"\n"
+        )),
+        "{}",
+        ran(&dry)
+    );
+    assert!(
+        dry.stdout
+            .ends_with("settle: 0 closed, 1 revisited, 0 unconfirmed, 0 left, 0 unreadable\n"),
+        "{}",
+        ran(&dry)
+    );
+    assert_eq!(fixture.text(path)?, before);
+    assert_eq!(fixture.main()?, main_before);
+    assert_eq!(tools(&fixture)?, ["revisit_record"]);
+    let asked = fixture.model.asked()?;
+    let request = asked.first().context("the judge asked nothing")?;
+    assert!(
+        request.contains("E1 (item, settled, not on GitHub, "),
+        "{request}"
+    );
+    assert!(
+        request.contains("ACME-1 is done: The work ACME-1 tracks"),
+        "{request}"
+    );
+    assert!(
+        request.contains("E2 (comment, on ACME-1, 2026-11-20T09:00:00Z): The widget went out"),
+        "{request}"
+    );
+    assert!(!request.contains("An older word"), "{request}");
+    assert!(
+        request.contains("a close may give it the status completed, closed, superseded"),
+        "{request}"
+    );
+
+    let run = fixture.settle(&ALL)?;
+    let (text, frontmatter) = fixture.show(path)?;
+    let line = format!("Revisited: {LINE} (read {})", today());
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert_eq!(frontmatter.get("status"), Some(&json!("completed")));
+    assert!(text.trim_end().ends_with(&line), "{text}");
+    assert_eq!(
+        frontmatter
+            .get("quotes")
+            .and_then(Value::as_array)
+            .and_then(|quotes| quotes.last()),
+        Some(&json!({"quote": "ACME-1 is done", "source": format!("{TRACKER}ACME-1"), "tier": 3})),
+        "{frontmatter}"
+    );
+    assert_eq!(
+        frontmatter.get("quote"),
+        Some(&json!("I will ship the widget.")),
+        "the record's own quote stays: {frontmatter}"
+    );
+    assert_ne!(fixture.main()?, main_before);
+    Ok(())
+}
+
+/// A close that cites only a comment whose author the server cannot tell is a person refuses at
+/// check 4: nothing is written, and the record is left with the check's number. Control: the same
+/// fixture's answer citing the settled item would pass (the test above).
+#[test]
+fn a_close_on_a_comment_alone_is_refused_and_writes_nothing() -> Result<()> {
+    let path = "commitments/said-done.md";
+    let settle = settle_with_revisit();
+    let fixture = fixture(
+        "settle-revisit-refused",
+        Some(&settle),
+        &[(path, dated_commitment("ACME-1"))],
+        &[("ACME-1", "open")],
+        &Extras {
+            activity: vec![(
+                "ACME-1",
+                json!([comment("2026-11-20T09:00:00Z", "The widget is done now.")]),
+            )],
+            ..Extras::default()
+        },
+    )?;
+    fixture.model.answer(
+        200,
+        says(
+            "close",
+            "completed",
+            LINE,
+            &[("E2", "The widget is done now.")],
+        ),
+    )?;
+    let before = fixture.text(path)?;
+    let main_before = fixture.main()?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert!(
+        run.stdout.contains(&format!(
+            "settle: left {path}: revisit check 4 refused the model's close: a close cites no \
+             settled item, later merged change or person's comment newer than the record's \
+             newest source\n"
+        )),
+        "{}",
+        ran(&run)
+    );
+    assert!(
+        run.stdout
+            .ends_with("settle: 0 closed, 0 revisited, 0 unconfirmed, 1 left, 0 unreadable\n"),
+        "{}",
+        ran(&run)
+    );
+    assert_eq!(fixture.text(path)?, before);
+    assert_eq!(fixture.main()?, main_before);
+    assert_eq!(tools(&fixture)?, ["revisit_record"]);
+    Ok(())
+}
+
+/// A newer record that links the record by a wikilink is evidence, and a note that cites it
+/// links it from the `Revisited:` line, as the record has no web address to quote. A newer
+/// record that only holds the record's path in its words is no evidence.
+#[test]
+fn a_newer_record_that_links_the_record_is_evidence() -> Result<()> {
+    let path = "commitments/shipped.md";
+    let newer = "---\ntype: decision\nstatus: decided\ntitle: Stop the widget work\n\
+                 date: 2026-11-25\nquote: \"Stop the widget work.\"\n\
+                 source: \"the review call, 2026-11-25\"\ntier: 3\n---\n\
+                 This ends [[commitments/shipped]]: the widget work stopped.\n";
+    let named = "---\ntype: question\nstatus: answered\ntitle: Does the gadget go on\n\
+                 date: 2026-11-26\nquote: \"The gadget goes on.\"\n\
+                 source: \"the review call, 2026-11-26\"\ntier: 3\n---\n\
+                 Unlike commitments/shipped, the gadget goes on.\n";
+    let settle = settle_with_revisit();
+    let fixture = fixture(
+        "settle-revisit-linking",
+        Some(&settle),
+        &[
+            (path, dated_commitment("ACME-1")),
+            ("decisions/stopped.md", newer.to_owned()),
+            ("questions/gadget.md", named.to_owned()),
+        ],
+        &[("ACME-1", "open")],
+        &Extras::default(),
+    )?;
+    let note = "A later decision stopped the widget work.";
+    fixture.model.answer(
+        200,
+        says("note", "", note, &[("E2", "the widget work stopped")]),
+    )?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    let asked = fixture.model.asked()?;
+    let request = asked.first().context("the judge asked nothing")?;
+    assert!(
+        request.contains(
+            "E2 (newer record, decisions/stopped.md, a decision, status decided, dated 2026-11-25)"
+        ),
+        "{request}"
+    );
+    assert!(!request.contains("questions/gadget.md"), "{request}");
+    assert!(!request.contains("E3 ("), "{request}");
+    let text = fixture.text(path)?;
+    assert!(
+        text.trim_end().ends_with(&format!(
+            "Revisited: {note} (read {}) [[decisions/stopped]]",
+            today()
+        )),
+        "{text}"
+    );
+    assert_eq!(fixture.status(path)?, "open");
+    Ok(())
+}
+
+/// The judge reads a decided decision whose `revisit_by` passed and a live metric, beside the
+/// open records, and passes over a decided decision whose `revisit_by` is ahead.
+#[test]
+fn the_judge_reads_overdue_decisions_and_live_metrics() -> Result<()> {
+    let settle = settle_with_revisit();
+    let fixture = fixture(
+        "settle-revisit-standing",
+        Some(&settle),
+        &[
+            ("decisions/overdue.md", decided("2026-11-15", "ACME-2")),
+            ("decisions/ahead.md", decided("2099-01-01", "ACME-3")),
+            ("metrics/weekly.md", metric("ACME-4")),
+        ],
+        &[("ACME-2", "done"), ("ACME-3", "done"), ("ACME-4", "open")],
+        &Extras::default(),
+    )?;
+    fixture.model.answer(200, says("leave", "", "", &[]))?;
+    let proxy = Proxy::plain(fixture.server.local_address()?)?;
+    let run = fixture.settle_through(&proxy.origin, &ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    let asked = fixture.model.asked()?;
+    let about = |key: &str| {
+        asked
+            .iter()
+            .any(|text| text.contains(&format!("in {key}.")))
+    };
+    assert!(about("ACME-2"), "{asked:#?}");
+    assert!(about("ACME-4"), "{asked:#?}");
+    assert!(!about("ACME-3"), "{asked:#?}");
+    assert_eq!(asked.len(), 2, "{asked:#?}");
+    assert!(
+        proxy
+            .commands()?
+            .iter()
+            .any(|argv| argv.windows(2).any(|pair| pair == ["--kind", "standing"])),
+        "{:?}",
+        proxy.commands()?
+    );
+    assert!(
+        run.stdout
+            .ends_with("settle: 0 closed, 0 revisited, 0 unconfirmed, 2 left, 0 unreadable\n"),
+        "{}",
+        ran(&run)
+    );
+    Ok(())
+}
+
+/// With a data directory, the judge keeps what it judged: a second pass over the same record and
+/// the same evidence asks the model nothing. Control: with no data directory it asks again.
+#[test]
+fn a_second_pass_over_the_same_evidence_asks_nothing() -> Result<()> {
+    let path = "commitments/waiting.md";
+    let settle = settle_with_revisit();
+    let fixture = fixture(
+        "settle-revisit-cache",
+        Some(&settle),
+        &[(path, dated_commitment("ACME-1"))],
+        &[("ACME-1", "open")],
+        &Extras {
+            updated: &[("ACME-1", "2026-11-20T00:00:00Z")],
+            ..Extras::default()
+        },
+    )?;
+    fixture.model.answer(200, says("leave", "", "", &[]))?;
+    let data = fixture.root()?.join("client-data");
+    let data_dir = data.to_str().context("the data directory is UTF-8")?;
+    let pass = |data_dir: &str| {
+        fixture.client_in(
+            &fixture.origin,
+            &["settle", "--daily", "--slice", "all"],
+            &[("CTX_DATA_DIR", data_dir)],
+        )
+    };
+
+    let first = pass(data_dir)?;
+    assert_eq!(first.exit_code, 0, "{}", ran(&first));
+    assert_eq!(fixture.model.requests()?.len(), 1);
+    let cache = std::fs::read_to_string(data.join("settle/revisit.jsonl"))?;
+    assert!(cache.contains(&format!("\"path\":\"{path}\"")), "{cache}");
+    assert!(cache.contains("\"verdict\":\"leave\""), "{cache}");
+
+    let second = pass(data_dir)?;
+    assert_eq!(second.exit_code, 0, "{}", ran(&second));
+    assert_eq!(fixture.model.requests()?.len(), 1, "{}", ran(&second));
+
+    let uncached = pass("")?;
+    assert_eq!(uncached.exit_code, 0, "{}", ran(&uncached));
+    assert_eq!(fixture.model.requests()?.len(), 2, "{}", ran(&uncached));
+    Ok(())
+}
+
+/// The first pass that reads a decided decision, with no line of it in the cache, reads its later
+/// merged changes, whatever the day and the slice, and keeps the read as made up to six days
+/// before, to spread the next reads over the week; a pass within the week after reads none and
+/// judges by those it kept; a pass once the week has passed reads them again. Only the record
+/// read asks for them. Control: with no data directory each pass reads them.
+#[test]
+fn a_decided_decision_gets_its_later_changes_on_its_first_pass_then_weekly() -> Result<()> {
+    let path = "decisions/overdue.md";
+    let settle = settle_with_revisit();
+    let fixture = fixture(
+        "settle-revisit-weekly",
+        Some(&settle),
+        &[(path, decided("2026-11-15", "ACME-2"))],
+        &[("ACME-2", "done")],
+        &Extras {
+            later: vec![(
+                "ACME-2",
+                json!([{"ref": "example-org/app#9", "title": "Replace the widget flow",
+                        "merged_at": "2026-12-01T10:00:00Z",
+                        "link": "https://github.com/example-org/app/pull/9",
+                        "body": "Agents now place the order after a yes."}]),
+            )],
+            // A fixed time, so that each pass reads the same evidence.
+            updated: &[("ACME-2", "2026-11-20T00:00:00Z")],
+            ..Extras::default()
+        },
+    )?;
+    fixture.model.answer(200, says("leave", "", "", &[]))?;
+    let proxy = Proxy::plain(fixture.server.local_address()?)?;
+    let data = fixture.root()?.join("client-data");
+    let data_dir = data.to_str().context("the data directory is UTF-8")?;
+    let pass = |data_dir: &str| {
+        fixture.client_in(
+            &proxy.origin,
+            &["settle", "--daily", "--slice", "all"],
+            &[("CTX_DATA_DIR", data_dir)],
+        )
+    };
+    let later_reads = || -> Result<usize> {
+        Ok(proxy
+            .contexts()?
+            .iter()
+            .filter(|target| target.contains("later=true"))
+            .count())
+    };
+
+    let first = pass(data_dir)?;
+    assert_eq!(first.exit_code, 0, "{}", ran(&first));
+    let after_first = later_reads()?;
+    assert!(after_first > 0, "{:?}", proxy.contexts()?);
+    let asked = fixture.model.asked()?;
+    let request = asked.first().context("the judge asked nothing")?;
+    assert!(
+        request.contains("(later merged change, example-org/app#9, 2026-12-01T10:00:00Z): Replace the widget flow"),
+        "{request}"
+    );
+    assert!(
+        !proxy
+            .contexts()?
+            .iter()
+            .any(|target| target.contains("raised=") && target.contains("later=true")),
+        "{:?}",
+        proxy.contexts()?
+    );
+    let cache_file = data.join("settle/revisit.jsonl");
+    let cache = std::fs::read_to_string(&cache_file)?;
+    let kept = cache
+        .split("\"later_read\":\"")
+        .nth(1)
+        .and_then(|rest| rest.get(..10))
+        .context("the cache keeps no later_read")?
+        .to_owned();
+    let now = chrono::Utc::now().date_naive();
+    let kept_day: chrono::NaiveDate = kept.parse()?;
+    assert!(
+        kept_day <= now && now - kept_day < chrono::TimeDelta::days(7),
+        "{cache}"
+    );
+
+    let second = pass(data_dir)?;
+    assert_eq!(second.exit_code, 0, "{}", ran(&second));
+    assert_eq!(later_reads()?, after_first, "{:?}", proxy.contexts()?);
+    assert_eq!(fixture.model.requests()?.len(), 1, "{}", ran(&second));
+
+    let week_ago = (chrono::Utc::now().date_naive() - chrono::Days::new(7))
+        .format("%Y-%m-%d")
+        .to_string();
+    std::fs::write(
+        &cache_file,
+        cache.replace(
+            &format!("\"later_read\":\"{kept}\""),
+            &format!("\"later_read\":\"{week_ago}\""),
+        ),
+    )?;
+    let week_on = pass(data_dir)?;
+    assert_eq!(week_on.exit_code, 0, "{}", ran(&week_on));
+    let after_week = later_reads()?;
+    assert!(after_week > after_first, "{:?}", proxy.contexts()?);
+
+    let uncached = pass("")?;
+    assert_eq!(uncached.exit_code, 0, "{}", ran(&uncached));
+    assert!(later_reads()? > after_week, "{:?}", proxy.contexts()?);
+    Ok(())
+}
+
+/// A decided decision raised on a pull request gets that pull request's later changes from its
+/// record read, which names every item the raised read names; the raised read asks for none.
+#[test]
+fn the_record_read_alone_gives_the_raised_pull_requests_later_changes() -> Result<()> {
+    let path = "decisions/raised.md";
+    let pointer = "github:acme/widgets#12/comment/5";
+    let decision = format!(
+        "---\ntype: decision\nstatus: decided\ntitle: Build the widget at its head\n\
+         revisit_by: 2026-11-15\nsource: {pointer}\nquotes:\n  - quote: \"Please build the widget.\"\n    \
+         source: {pointer}\n    tier: 3\n---\nDecided in review.\n"
+    );
+    let settle = settle_with_revisit();
+    let fixture = fixture(
+        "settle-revisit-raised-later",
+        Some(&settle),
+        &[(path, decision)],
+        &[("acme/widgets#12", "merged")],
+        &Extras {
+            stored: vec![stored_at(
+                pointer,
+                "github:acme/widgets",
+                "Widget",
+                "Please build the widget.",
+                "2026-11-18T18:30:00Z",
+            )],
+            later: vec![(
+                "acme/widgets#12",
+                json!([{"ref": "acme/widgets#20", "title": "Rework the widget build",
+                        "merged_at": "2026-12-01T10:00:00Z",
+                        "link": "https://github.com/acme/widgets/pull/20",
+                        "body": "The build now runs at the head."}]),
+            )],
+            updated: &[("acme/widgets#12", "2026-11-10T00:00:00Z")],
+            ..Extras::default()
+        },
+    )?;
+    fixture.model.answer(200, says("leave", "", "", &[]))?;
+    let proxy = Proxy::plain(fixture.server.local_address()?)?;
+    let run = fixture.settle_through(&proxy.origin, &ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    let asked = fixture.model.asked()?;
+    let request = asked.first().context("the judge asked nothing")?;
+    assert!(
+        request.contains(
+            "(later merged change, acme/widgets#20, 2026-12-01T10:00:00Z): Rework the widget build"
+        ),
+        "{request}"
+    );
+    let contexts = proxy.contexts()?;
+    assert!(
+        contexts
+            .iter()
+            .any(|target| target.contains("record=") && target.contains("later=true")),
+        "{contexts:?}"
+    );
+    assert!(
+        contexts.iter().any(|target| target.contains("raised=")),
+        "{contexts:?}"
+    );
+    assert!(
+        !contexts
+            .iter()
+            .any(|target| target.contains("raised=") && target.contains("later=true")),
+        "{contexts:?}"
+    );
+    Ok(())
+}
+
+/// `--hourly` is as it was with the revisit judge set: the matter judge closes the record on its
+/// item, and no standing record is read. A tree without `revisit` runs `--daily` as before.
+#[test]
+fn the_hourly_pass_and_a_tree_without_revisit_are_unchanged() -> Result<()> {
+    let path = "commitments/merged.md";
+    let records = [
+        (path, commitment("Ada Lovelace", "ACME-1")),
+        ("decisions/overdue.md", decided("2026-11-15", "ACME-2")),
+    ];
+    let states = [("ACME-1", "merged"), ("ACME-2", "done")];
+    let settle = settle_with_revisit();
+    let hourly = fixture(
+        "settle-revisit-hourly",
+        Some(&settle),
+        &records,
+        &states,
+        &Extras::default(),
+    )?;
+    let proxy = Proxy::plain(hourly.server.local_address()?)?;
+    let run = hourly.settle_through(&proxy.origin, &["--hourly"])?;
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert_eq!(hourly.status(path)?, "completed");
+    assert_eq!(hourly.status("decisions/overdue.md")?, "decided");
+    assert_eq!(tools(&hourly)?, ["say_whether_settled"]);
+    assert!(
+        !proxy
+            .commands()?
+            .iter()
+            .any(|argv| argv.iter().any(|word| word == "standing")),
+        "{:?}",
+        proxy.commands()?
+    );
+    assert!(
+        run.stdout
+            .ends_with("settle: 1 closed, 0 unconfirmed, 0 left, 0 unreadable\n"),
+        "{}",
+        ran(&run)
+    );
+
+    let untabled = fixture(
+        "settle-revisit-unset",
+        Some(SETTLE),
+        &records,
+        &states,
+        &Extras::default(),
+    )?;
+    let run = untabled.settle(&ALL)?;
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert_eq!(untabled.status(path)?, "completed");
+    assert_eq!(untabled.status("decisions/overdue.md")?, "decided");
+    assert_eq!(tools(&untabled)?, ["say_whether_settled"]);
+    Ok(())
+}
+
+/// Against a server of protocol 6, which has no standing listing and no activity read, the pass
+/// stops before it writes anything and names the protocol the revisit judge needs.
+#[test]
+fn against_a_protocol_6_server_the_revisit_judge_reads_nothing() -> Result<()> {
+    let path = "commitments/shipped.md";
+    let settle = settle_with_revisit();
+    let fixture = fixture(
+        "settle-revisit-protocol-6",
+        Some(&settle),
+        &[(path, dated_commitment("ACME-1"))],
+        &[("ACME-1", "done")],
+        &Extras::default(),
+    )?;
+    let older = Proxy::start(
+        fixture.server.local_address()?,
+        Box::new(|_| Ok(())),
+        Box::new(|_, mut answer| {
+            answer
+                .headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case("x-ctx-protocol"));
+            answer
+                .headers
+                .push(("X-Ctx-Protocol".to_owned(), "6".to_owned()));
+            Ok(answer)
+        }),
+    )?;
+    let main_before = fixture.main()?;
+    let run = fixture.settle_through(&older.origin, &ALL)?;
+
+    assert_ne!(run.exit_code, 0, "{}", ran(&run));
+    assert!(run.stderr.contains("protocol 6"), "{}", ran(&run));
+    assert!(run.stderr.contains("protocol 7"), "{}", ran(&run));
+    assert_eq!(fixture.status(path)?, "open");
+    assert_eq!(fixture.main()?, main_before);
+    assert_eq!(fixture.model.requests()?.len(), 0);
+    Ok(())
+}

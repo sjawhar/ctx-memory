@@ -69,7 +69,7 @@ pub(super) fn tracks_nothing(rule: &Rule<'_>, context: &WindowContext) -> bool {
 }
 
 /// Leaves a record unreadable when `context` may lack one of its items.
-fn read_whole(context: &WindowContext) -> std::result::Result<(), Verdict> {
+pub(super) fn read_whole(context: &WindowContext) -> std::result::Result<(), Verdict> {
     if let Some(why) = &context.unavailable {
         return Err(unreadable(format!(
             "the context source is unavailable: {why}"
@@ -344,6 +344,10 @@ mod tests {
             closing: None,
             closing_at: None,
             links: links.iter().map(|link| (*link).to_owned()).collect(),
+            activity: Vec::new(),
+            activity_omitted: 0,
+            later_changes: Vec::new(),
+            later_omitted: 0,
         }
     }
 
