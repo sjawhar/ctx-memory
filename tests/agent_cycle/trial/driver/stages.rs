@@ -539,20 +539,17 @@ fn the_c3_subset_judges_a_record_by_the_status_its_map_line_expects() -> Result<
             .lines("runs")
             .iter()
             .any(|line| line.starts_with("trial-B|"));
-        match stops {
-            Some(why) => {
-                assert_eq!(out.status.code(), Some(1), "{expected} {status:?}");
-                assert!(
-                    stderr(&out).contains(why),
-                    "{expected} {status:?}: {}",
-                    stderr(&out)
-                );
-                assert!(!ran_b, "{expected} {status:?}");
-            }
-            None => {
-                succeeded(&out).with_context(|| format!("{expected} {status:?}"))?;
-                assert!(ran_b, "{expected} {status:?}");
-            }
+        if let Some(why) = stops {
+            assert_eq!(out.status.code(), Some(1), "{expected} {status:?}");
+            assert!(
+                stderr(&out).contains(why),
+                "{expected} {status:?}: {}",
+                stderr(&out)
+            );
+            assert!(!ran_b, "{expected} {status:?}");
+        } else {
+            succeeded(&out).with_context(|| format!("{expected} {status:?}"))?;
+            assert!(ran_b, "{expected} {status:?}");
         }
     }
     Ok(())
@@ -671,20 +668,17 @@ fn a_c3_record_is_laid_over_the_base_as_it_stood_before_it_was_settled() -> Resu
         std::fs::write(&file, &earlier)?;
         rig.overlay_private(Some("# No private C3 row, and a record to lay.\n"))?;
         let out = rig.run(false, false)?;
-        match error {
-            Some(error) => {
-                assert_eq!(out.status.code(), Some(1), "{path}");
-                assert!(stderr(&out).contains(error), "{path}: {}", stderr(&out));
-                assert!(rig.lines("server-starts").is_empty(), "{path}");
-            }
-            None => {
-                succeeded(&out)?;
-                let subset = std::fs::read_to_string(rig.root.join("out/subset.tsv"))?;
-                assert!(
-                    subset.contains("decisions/example.md\topen\tanswered\ty\tsettled\ty\n"),
-                    "{subset}"
-                );
-            }
+        if let Some(error) = error {
+            assert_eq!(out.status.code(), Some(1), "{path}");
+            assert!(stderr(&out).contains(error), "{path}: {}", stderr(&out));
+            assert!(rig.lines("server-starts").is_empty(), "{path}");
+        } else {
+            succeeded(&out)?;
+            let subset = std::fs::read_to_string(rig.root.join("out/subset.tsv"))?;
+            assert!(
+                subset.contains("decisions/example.md\topen\tanswered\ty\tsettled\ty\n"),
+                "{subset}"
+            );
         }
     }
     Ok(())
