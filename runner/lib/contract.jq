@@ -41,14 +41,16 @@ def seconds_sum:
 # The shape of the record path a disposition or a note names.
 def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
 
-# Whether a line of the thread trial's settling map is `<record path><TAB><pointer>`, or, when
-# $joined is true, such a line with an optional third field `joined`, as trial/c3-private.txt's
-# lines may have.
+# Whether a line of the thread trial's settling map is `<record path><TAB><pointer>`, with, when
+# $joined is true, an optional field `joined`, as trial/c3-private.txt's lines may have, and
+# then an optional last field `expect=<status>[,<status>]...`, the statuses its record may end in.
 def settling_line($joined):
 	split("\t")
-	| (length == 2 or ($joined and length == 3 and .[2] == "joined"))
+	| (.[2:] | if $joined and .[0] == "joined" then .[1:] else . end) as $rest
+	| length >= 2
 	and (.[0] | record_path)
-	and (.[1] | test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$"));
+	and (.[1] | test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$"))
+	and ($rest == [] or (($rest | length) == 1 and ($rest[0] | test("^expect=[a-z_]+(,[a-z_]+)*$"))));
 
 # The source-text wrappers a session wrote with nonce $nonce in the input text. An open tag is
 # `<untrusted-source-text-$nonce` and a close tag exactly `</untrusted-source-text-$nonce>`; each
