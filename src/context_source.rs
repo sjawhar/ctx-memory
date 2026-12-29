@@ -205,7 +205,6 @@ struct RawItem {
 /// One activity entry as the program printed it.
 #[derive(Deserialize)]
 struct RawEntry {
-    at: String,
     author: String,
     #[serde(default)]
     author_type: Option<String>,
@@ -899,8 +898,10 @@ fn clean_item(raw: RawItem, cleaning: &Cleaning<'_>) -> Option<(Item, Extra)> {
         extra.omitted = extra.omitted.saturating_add(raw.activity_omitted);
     }
     if cleaning.asks.later {
-        extra.later = clean_later(raw.later_changes);
-        extra.later_omitted = raw.later_omitted;
+        let lost;
+        (extra.later, lost) = clean_later(raw.later_changes);
+        // The program may have left out changes past its own bounds already.
+        extra.later_omitted = raw.later_omitted.saturating_add(lost);
     }
     Some((item, extra))
 }
@@ -939,16 +940,18 @@ fn clean_activity(
     let mut unshown = 0_usize;
     let mut entries: Vec<(DateTime<Utc>, Activity)> = Vec::new();
     for raw in raw {
-        let Some((raw, at)) = serde_json::from_value::<RawEntry>(raw)
-            .ok()
-            .and_then(|raw| utc(&raw.at).map(|at| (raw, at)))
-        else {
+        // The time is read before the rest, so that an old entry of a wrong shape is no newer one.
+        let at = raw
+            .get("at")
+            .and_then(serde_json::Value::as_str)
+            .and_then(utc);
+        if at.is_some_and(|at| at <= since) {
+            continue;
+        }
+        let (Some(at), Ok(raw)) = (at, serde_json::from_value::<RawEntry>(raw)) else {
             unshown += 1;
             continue;
         };
-        if at <= since {
-            continue;
-        }
         let author = single_line(&raw.author, FIELD_CHARS);
         let text = single_line(&raw.text, ENTRY_CHARS);
         if author.is_empty() || text.is_empty() {
@@ -990,8 +993,10 @@ fn clean_activity(
 
 /// The later changes of `raw`, newest first, at most [`MAX_LATER_CHANGES`]: each with a `ref`,
 /// an RFC 3339 `merged_at` and an `https://` link, every field on one line cut to its size, its
-/// body to [`ENTRY_CHARS`]. One without them is left out.
-fn clean_later(raw: Vec<serde_json::Value>) -> Vec<LaterChange> {
+/// body to [`ENTRY_CHARS`]; and how many were left out: each without them, and those past the
+/// newest [`MAX_LATER_CHANGES`].
+fn clean_later(raw: Vec<serde_json::Value>) -> (Vec<LaterChange>, usize) {
+    let sent = raw.len();
     let mut changes: Vec<(DateTime<Utc>, LaterChange)> = raw
         .into_iter()
         .filter_map(|raw| serde_json::from_value::<RawChange>(raw).ok())
@@ -1016,7 +1021,11 @@ fn clean_later(raw: Vec<serde_json::Value>) -> Vec<LaterChange> {
         .collect();
     changes.sort_by_key(|(merged, _)| std::cmp::Reverse(*merged));
     changes.truncate(MAX_LATER_CHANGES);
-    changes.into_iter().map(|(_, change)| change).collect()
+    let lost = sent - changes.len();
+    (
+        changes.into_iter().map(|(_, change)| change).collect(),
+        lost,
+    )
 }
 
 /// Prints a window's context for a person: one line per item, then its links.
@@ -1260,6 +1269,10 @@ mod tests {
             .collect();
         activity.push(serde_json::json!({"at": "2026-11-20T00:00:00Z", "author": "ada", "text": "At the time."}));
         activity.push(serde_json::json!({"at": "yesterday", "author": "ada", "text": "No time."}));
+        // Old and of a wrong shape: no activity after the time, so it is not counted.
+        activity.push(
+            serde_json::json!({"at": "2026-11-19T10:00:00Z", "author": null, "text": "Old."}),
+        );
         activity.push(
             serde_json::json!({"at": "2026-11-21T09:00:00Z", "author": " ", "text": "No author."}),
         );
@@ -1376,7 +1389,20 @@ mod tests {
             ANSWER_BYTES,
         )
         .items;
-        let changes = &items.first().context("the item was dropped")?.later_changes;
+        let kept = items.first().context("the item was dropped")?;
+        // Two past the five shown and one with no time.
+        assert_eq!(kept.later_omitted, 3);
+        let only_broken = serde_json::json!({"ref": "example-org/repo#13", "title": "A plan", "status": "merged",
+                                             "links": ["https://github.com/example-org/repo/pull/13"],
+                                             "later_changes": [{"ref": "example-org/repo#98", "merged_at": "", "link": "https://github.com/example-org/repo/pull/98"}]});
+        let broken = clean(
+            vec![only_broken],
+            &cleaning(&schemes, &authors, false, asked),
+            ANSWER_BYTES,
+        )
+        .items;
+        assert_eq!(broken.first().map(|item| item.later_omitted), Some(1));
+        let changes = &kept.later_changes;
         let numbers: Vec<&str> = changes
             .iter()
             .map(|change| change.reference.as_str())
