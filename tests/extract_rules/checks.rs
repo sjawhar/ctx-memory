@@ -523,6 +523,81 @@ fn a_first_source_is_as_old_as_its_own_comments() -> Result<()> {
     Ok(())
 }
 
+/// No message older than the newest one a settled record cites and the unit leaves out makes the
+/// record open or deferred, and neither does the thread's first message, whatever time it bears.
+/// Controls: a message of that time or later does, as does an older one when the unit names no such
+/// time, and an older one still changes how the record was settled.
+#[test]
+fn no_older_message_undoes_a_settled_record() -> Result<()> {
+    let root_time = "2026-10-30T10:00:00Z";
+    let changed_since = "2026-10-30T11:30:00Z";
+    for (root_at, unseen, state, by, refused) in [
+        (root_time, Some("2026-10-30T11:00:01Z"), "open", REPLY, true),
+        (
+            root_time,
+            Some("2026-10-30T11:00:01Z"),
+            "deferred",
+            REPLY,
+            true,
+        ),
+        (
+            changed_since,
+            Some("2026-10-30T11:00:01Z"),
+            "open",
+            ROOT,
+            true,
+        ),
+        (
+            root_time,
+            Some("2026-10-30T11:00:00Z"),
+            "open",
+            REPLY,
+            false,
+        ),
+        (
+            root_time,
+            Some("2026-10-30T10:59:59Z"),
+            "open",
+            REPLY,
+            false,
+        ),
+        (root_time, None, "open", REPLY, false),
+        (
+            root_time,
+            Some("2026-10-30T11:00:01Z"),
+            "moot",
+            REPLY,
+            false,
+        ),
+    ] {
+        let mut held = record(
+            "questions/launch-date.md",
+            "question",
+            "answered",
+            (ROOT, ROOT_TEXT),
+        );
+        if let (Some(held), Some(unseen)) = (held.as_object_mut(), unseen) {
+            held.insert("newest_unseen".to_owned(), json!(unseen));
+        }
+        let question = unit(&json!({
+            "messages": [
+                message(ROOT, root_at, "Ana Ortiz", "U0ANA", ROOT_TEXT),
+                message(REPLY, "2026-10-30T11:00:00Z", "Kim Lee", "U0KIM", REPLY_TEXT)
+            ],
+            "records": [held]
+        }))?;
+        let words = if by == ROOT { ROOT_TEXT } else { ANSWER };
+        let mut answer = with_verdict(answered(), "state", &json!(state));
+        answer = with_verdict(answer, "state_pointer", &json!(by));
+        answer = with_verdict(answer, "state_quote", &json!(words));
+        let reasons = refusals(&question, &answer)?;
+        let case = format!("{state} by {by}, unseen {unseen:?}: {reasons:?}");
+        assert_eq!(mentions(&reasons, "undo"), refused, "{case}");
+        assert_eq!(reasons.is_empty(), !refused, "{case}");
+    }
+    Ok(())
+}
+
 /// A quote that leaves out a link's marks passes wherever an answer holds one: evidence, a state, a
 /// field change, a row and a new record. Controls: before the marks are put back each is refused, and
 /// words too short to count stay refused, though the link's target would make them long.
