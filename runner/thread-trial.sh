@@ -31,14 +31,16 @@ done
     [ -n "$joined" ] && [ -n "$c3_expected" ] && [ -n "$overlay_remote" ] && [ -n "$overlay_commit" ] &&
     [ -n "$samples" ] ||
     usage 'required: --tree-remote <url> --data <dir> --threads <file> --c3-settling <map.tsv> --joined-records <file> --c3-expected <n> --out <dir> --overlay-remote <url> --overlay-commit <commit> --filter-samples <path>
-  --c3-settling: one "<record path><TAB><pointer>" a line, each C3 record and a message that settles it
+  --c3-settling: one "<record path><TAB><pointer>" a line, each C3 record and a message that settles it,
+    with an optional last field "expect=<status>[,<status>]...": the statuses the record may end in,
+    which the C3 subset judges it by in place of the statuses settled for its type
   --joined-records: one record path a line, each C3 record that only a join reaches (the reach
     control of the design): with the joins off, the reach stage must miss each one; with none
     named here or marked in trial/c3-private.txt, the control is not run, as summary.json and the
     last line say
   --c3-expected: how many C3 records the settling map must hold once trial/c3-private.txt is merged
   The overlay commit must hold trial/c3-private.txt: more lines of the settling map, for the C3
-    records no public list may name, each with an optional third field "joined" that adds its
+    records no public list may name, each with an optional field "joined" before "expect=" that adds its
     record to the reach control; the trial merges its records into --c3-records and --records'
 # 0 is a count: an empty population, which C3 reads as UNKNOWN, never as a pass.
 case "$c3_expected" in
@@ -89,18 +91,32 @@ stop_server() {
 }
 cleanup() { stop_server "$pid_proxy"; stop_server "$pid_main"; stop_server "$pid_w"; rm -rf "$scratch"; }
 trap 'cleanup' EXIT
-# Whether $1 is a line of the settling map; with $2 true, it may carry a third field `joined`
+# Whether $1 is a line of the settling map; with $2 true, it may carry a field `joined`
 # (contract.jq's settling_line, the one definition of the format).
 map_line() {
     printf '%s\n' "$1" | jq -Rer -L "$trial_lib" --argjson joined "$2" 'include "contract"; settling_line($joined)' >/dev/null
 }
+# Adds line $1 of the settling map to the file $2 as its record and pointer, and the statuses its
+# `expect=` field names, when it has one, to the expected statuses, each once and in one order, so
+# two lines that name the same statuses agree.
+keep_map_line() {
+    printf '%s\n' "$1" | cut -f1,2 >>"$2"
+    case "$1" in
+    *"${tab}expect="*)
+        printf '%s\t%s\n' "${1%%"$tab"*}" \
+            "$(printf '%s\n' "${1##*"${tab}expect="}" | tr ',' '\n' | sort -u | paste -s -d , -)" >>"$scratch/expected"
+        ;;
+    esac
+}
 line_no=0
+: >"$scratch/expected"
 : >"$scratch/map"
 while IFS= read -r line || [ -n "$line" ]; do
     line_no=$((line_no+1))
     [ -n "$line" ] || continue
-    map_line "$line" false || fail "c3-settling line $line_no is not \"<record path><TAB><pointer>\""
-    printf '%s\n' "$line" >>"$scratch/map"
+    map_line "$line" false ||
+        fail "c3-settling line $line_no is not \"<record path><TAB><pointer>\" with an optional \"<TAB>expect=<status>[,<status>]...\""
+    keep_map_line "$line" "$scratch/map"
 done <"$settling"
 cut -f1 "$scratch/map" | sort -u >"$scratch/map-records"
 if [ -n "$c3" ]; then
@@ -123,6 +139,12 @@ print_block() {
     cat "$out/$1"
     printf 'thread-trial: end %s\n' "$1"
     printed="$printed$1 "
+}
+# One section of record $1's diffs: label $2, between commits $4 and $5 of repository $3.
+record_diff() {
+    printf '%s %s\n' '---' "$2"
+    if git --git-dir="$3" diff --quiet "$4" "$5" -- "$1"; then echo '(no change)'
+    else git --git-dir="$3" diff --no-color --no-ext-diff -U3 "$4" "$5" -- "$1"; fi
 }
 # summary.json from the runs read so far. Each field the trial reads after the runs is null in a
 # summary printed before it was read, as when a signal stops the trial: null means not read, never
@@ -168,7 +190,7 @@ stopped() {
     done
     echo 'thread-trial: stopped by a signal; printing the results it has' >&2
     if [ -n "${runs-}" ]; then write_summary || :; fi
-    for file in settling.tsv subset.tsv report-subset-B.tsv report-subset-C.tsv report-B.tsv report-C.tsv report-Cprime.tsv commit-log.tsv join3-misses.tsv summary.json records.tsv record-diffs.txt c3.tsv projection.json; do
+    for file in settling.tsv subset.tsv subset-diffs.txt report-subset-B.tsv report-subset-C.tsv report-B.tsv report-C.tsv report-Cprime.tsv commit-log.tsv join3-misses.tsv summary.json records.tsv record-diffs.txt c3.tsv projection.json; do
         print_block "$file"
     done
     exit 1
@@ -222,6 +244,23 @@ git clone -q "$scratch/tree.git" "$scratch/overlay-work"
 # shellcheck disable=SC2086
 git -C "$scratch/overlay-work" rm -rqf --ignore-unmatch -- $overlay_paths "$samples"
 tar -xf "$scratch/overlay.tar" -C "$scratch/overlay-work"
+# A C3 record the base tree has settled since leaves the runs nothing to do. The overlay commit may
+# hold such a record as it stood before, as trial/c3-base/<record path>.txt, and the trial lays it
+# over the base tree's. The `.txt` keeps the tree that holds it from reading it as a record of its
+# own. The stops give counts, not paths, since the record may be a private one.
+: >"$scratch/laid-records"
+if git -C "$scratch/overlay" cat-file -e "$overlay_commit:trial/c3-base" 2>/dev/null; then
+    git -C "$scratch/overlay" ls-tree -r --name-only "$overlay_commit:trial/c3-base" >"$scratch/laid-files"
+    misnamed="$(sed '/\.txt$/d' "$scratch/laid-files" | wc -l)"
+    [ "$misnamed" -eq 0 ] || fail "trial/c3-base holds $misnamed file(s) not named <record path>.txt"
+    sed 's/\.txt$//' "$scratch/laid-files" | sort >"$scratch/laid-records"
+    git --git-dir="$scratch/tree.git" ls-tree -r --name-only main | sort >"$scratch/base-files"
+    strays="$(comm -23 "$scratch/laid-records" "$scratch/base-files" | wc -l)"
+    [ "$strays" -eq 0 ] || fail "trial/c3-base holds $strays file(s) that are no record of the base tree"
+    while IFS= read -r record; do
+        git -C "$scratch/overlay" show "$overlay_commit:trial/c3-base/$record.txt" >"$scratch/overlay-work/$record"
+    done <"$scratch/laid-records"
+fi
 git -C "$scratch/overlay-work" add -A
 if ! git -C "$scratch/overlay-work" diff --cached --quiet; then
     git -C "$scratch/overlay-work" -c user.name='thread trial' -c user.email='trial@example.org' \
@@ -230,6 +269,7 @@ if ! git -C "$scratch/overlay-work" diff --cached --quiet; then
 fi
 base="$(git --git-dir="$scratch/tree.git" rev-parse refs/heads/main)"
 printf 'thread-trial: base %s, with %s and %s of %s\n' "$base" "$overlay_paths" "$samples" "$overlay_commit"
+printf 'thread-trial: %s record(s) laid over the base from trial/c3-base\n' "$(wc -l <"$scratch/laid-records")"
 # C3's private rows: the overlay commit's trial/c3-private.txt holds the C3 records no public list
 # may name, as more lines of the settling map ("<record path><TAB><pointer>"; a line that starts
 # with # is a comment). Its records join the C3 records and the records list, and its lines the
@@ -248,12 +288,12 @@ while IFS= read -r line || [ -n "$line" ]; do
     line_no=$((line_no+1))
     case "$line" in '' | '#'*) continue ;; esac
     map_line "$line" true ||
-        fail "trial/c3-private.txt line $line_no is not \"<record path><TAB><pointer>\" with an optional \"<TAB>joined\""
+        fail "trial/c3-private.txt line $line_no is not \"<record path><TAB><pointer>\" with an optional \"<TAB>joined\" and an optional \"<TAB>expect=<status>[,<status>]...\""
     # A record is a file (a blob) of the base tree; a folder named like one is not.
     [ "$(git --git-dir="$scratch/tree.git" cat-file -t "$base:${line%%"$tab"*}" 2>/dev/null)" = blob ] ||
         fail "trial/c3-private.txt line $line_no names a record the base tree does not hold"
-    printf '%s\n' "$line" | cut -f1,2 >>"$scratch/private-map"
-    case "$line" in *"${tab}joined") printf '%s\n' "${line%%"$tab"*}" >>"$scratch/private-joined" ;; esac
+    keep_map_line "$line" "$scratch/private-map"
+    case "$line" in *"${tab}joined" | *"${tab}joined${tab}"*) printf '%s\n' "${line%%"$tab"*}" >>"$scratch/private-joined" ;; esac
 done <"$scratch/c3-private"
 cut -f1 "$scratch/private-map" | sort -u >"$scratch/private-records"
 sort -u -o "$scratch/private-joined" "$scratch/private-joined"
@@ -264,6 +304,11 @@ shared="$({ cat "$scratch/map-records"; [ -z "$c3" ] || cat "$scratch/c3-records
 [ "$shared" -eq 0 ] || fail "trial/c3-private.txt names $shared record(s) a public list names too"
 cat "$scratch/private-map" >>"$scratch/map"
 cut -f1 "$scratch/map" | sort -u >"$scratch/map-records"
+# Both stops give counts, not records: the settling map now holds the private ones too.
+conflicts="$(sort -u "$scratch/expected" | cut -f1 | uniq -d | wc -l)"
+[ "$conflicts" -eq 0 ] || fail "the settling map expects different statuses of $conflicts record(s)"
+unnamed="$(comm -23 "$scratch/laid-records" "$scratch/map-records" | wc -l)"
+[ "$unnamed" -eq 0 ] || fail "trial/c3-base holds $unnamed record(s) the settling map does not name"
 sort -u -o "$scratch/joined-records" "$scratch/joined-records" "$scratch/private-joined"
 if [ -n "$c3" ]; then
     sort -u -o "$scratch/c3-records" "$scratch/c3-records" "$scratch/private-records"
@@ -664,7 +709,8 @@ cp "$scratch/map-records" "$scratch/c3-table-records"
 # them `closed` or `superseded`; a meeting `held`, `cancelled` or `unconfirmed`; a metric
 # `superseded`. What `ctx open` still lists (`open`, `deferred`; a meeting `open` or `scheduled`),
 # a metric `current` and a question `not_found`, a search that found nothing, are not. The C3
-# subset's stop and the C3 table both judge settlement by it.
+# subset's stop, for a record whose settling map line expects no status of its own, and the C3
+# table both judge settlement by it.
 settled_def() {
     # The text is a jq program, whose $names are jq's, not the shell's.
     # shellcheck disable=SC2016
@@ -771,33 +817,54 @@ start_server ctx "$scratch/tree.git" B 8181 "$data" "$share_state"
 pid_main="$new_pid"
 # The C3 subset, before the windows control and the full runs spend: run subset-B over the threads
 # the reach stage named, from the base tree and an empty ledger, then run subset-C over them with
-# that ledger kept. A C3 record subset-B leaves as it was or leaves in a status that is not
-# settled for its type, or a commit of subset-C, stops the trial here, so the cause is fixed
-# before the full runs.
+# that ledger kept. A C3 record subset-B leaves as it was or leaves in a status its settling map
+# line does not expect (one not settled for its type, when the line names none), or a commit of
+# subset-C, stops the trial here, so the cause is fixed before the full runs. A commit of subset-C
+# for a thread subset-B held is that thread's first extraction, as a catch-up commit of run C is,
+# and is counted apart. Each record's change is kept, so a stop shows what the runs wrote.
 if [ -s "$scratch/subset-threads" ]; then
     rm -rf "$ledger"
     replay_run subset-B "$scratch/subset-threads"
     replay_run subset-C "$scratch/subset-threads"
     subset_b="$(cat "$scratch/head-subset-B")" subset_c="$(cat "$scratch/head-subset-C")"
-    printf 'record\tstatus_base\tstatus_subset_B\tchanged_subset_B\tsettled_subset_B\n' >"$scratch/subset.tsv"
+    printf 'record\tstatus_base\tstatus_subset_B\tchanged_subset_B\texpected\tas_expected_subset_B\n' >"$scratch/subset.tsv"
+    : >"$scratch/subset-diffs.txt"
     while IFS= read -r record || [ -n "$record" ]; do
         [ -n "$record" ] || continue
         changed=n
         git --git-dir="$scratch/tree.git" diff --quiet "$base" "$subset_b" -- "$record" || changed=y
+        expected="$(awk -F '\t' -v record="$record" '$1 == record {print $2; exit}' "$scratch/expected")"
         jq -nr --arg path "$record" --argjson base "$(record_at "$scratch/tree.git" "$base" "$record")" \
-            --argjson after "$(record_at "$scratch/tree.git" "$subset_b" "$record")" --arg changed "$changed" "$(settled_def)"'
+            --argjson after "$(record_at "$scratch/tree.git" "$subset_b" "$record")" --arg changed "$changed" \
+            --arg expected "$expected" "$(settled_def)"'
             ($after.frontmatter.status // "") as $status
+            | (if $expected == "" then settled($base.frontmatter.type // ""; $status)
+               else any($expected | split(",")[]; . == $status) end) as $as_expected
             | [$path, ($base.frontmatter.status // ""), $status, $changed,
-               (if settled($base.frontmatter.type // ""; $status) then "y" else "n" end)] | @tsv' >>"$scratch/subset.tsv"
+               (if $expected == "" then "settled" else $expected end),
+               (if $as_expected then "y" else "n" end)] | @tsv' >>"$scratch/subset.tsv"
+        {
+            printf '=== %s\n' "$record"
+            record_diff "$record" 'subset-B base..subset-B' "$scratch/tree.git" "$base" "$subset_b"
+            record_diff "$record" 'subset-C subset-B..subset-C' "$scratch/tree.git" "$subset_b" "$subset_c"
+        } >>"$scratch/subset-diffs.txt"
     done <"$scratch/c3-table-records"
-    mv "$scratch/subset.tsv" "$out/subset.tsv"
-    print_block subset.tsv
+    for file in subset.tsv subset-diffs.txt; do
+        mv "$scratch/$file" "$out/$file"
+        print_block "$file"
+    done
     subset_unchanged="$(awk -F '\t' 'NR > 1 && $4 == "n" {print $1}' "$out/subset.tsv")"
-    subset_unsettled="$(awk -F '\t' 'NR > 1 && $5 == "n" {print $1 ":" $3}' "$out/subset.tsv")"
-    subset_c_commits="$(git --git-dir="$scratch/tree.git" rev-list --count "$subset_b..$subset_c")"
-    if [ -n "$subset_unchanged" ] || [ -n "$subset_unsettled" ] || [ "$subset_c_commits" -ne 0 ]; then
-        printf 'thread-trial: C3 subset: records run subset-B left as they were: %s; records it left in a status not settled for their type: %s; commits of run subset-C: %s; stopping before the windows control and the full runs spend\n' \
-            "$(printf '%s' "${subset_unchanged:--}" | tr '\n' ' ')" "$(printf '%s' "${subset_unsettled:--}" | tr '\n' ' ')" "$subset_c_commits" >&2
+    subset_unexpected="$(awk -F '\t' 'NR > 1 && $6 == "n" {print $1 ":" $3}' "$out/subset.tsv")"
+    git --git-dir="$scratch/tree.git" log --format='%(trailers:key=Ctx-Thread,valueonly,separator=%x2C)' \
+        "$subset_b..$subset_c" >"$scratch/subset-c-threads"
+    # An assignment, so a count that fails stops the trial: a here-document's would read as empty.
+    subset_c_split="$(jq -Rnr --argjson runs "$runs" '[inputs | . as $thread | any($runs["subset-B"].held[]; . == $thread)]
+        | "\(map(select(. | not)) | length) \(map(select(.)) | length)"' "$scratch/subset-c-threads")"
+    subset_c_commits="${subset_c_split% *}" subset_catch_up="${subset_c_split#* }"
+    if [ -n "$subset_unchanged" ] || [ -n "$subset_unexpected" ] || [ "$subset_c_commits" -ne 0 ]; then
+        printf 'thread-trial: C3 subset: records run subset-B left as they were: %s; records it left in a status the settling map does not expect: %s; commits of run subset-C: %s, and %s more for threads run subset-B held; stopping before the windows control and the full runs spend\n' \
+            "$(printf '%s' "${subset_unchanged:--}" | tr '\n' ' ')" "$(printf '%s' "${subset_unexpected:--}" | tr '\n' ' ')" \
+            "$subset_c_commits" "$subset_catch_up" >&2
         write_summary
         print_block summary.json
         exit 1
@@ -1072,12 +1139,6 @@ while IFS= read -r record || [ -n "$record" ]; do
     grep -Fxq -- "$record" "$scratch/diff-paths" || printf '%s\n' "$record" >>"$scratch/diff-paths"
 done <"$scratch/c-diff-paths"
 : >"$scratch/record-diffs.txt"
-# One section of record $1's diffs: label $2, between commits $4 and $5 of repository $3.
-record_diff() {
-    printf '%s %s\n' '---' "$2"
-    if git --git-dir="$3" diff --quiet "$4" "$5" -- "$1"; then echo '(no change)'
-    else git --git-dir="$3" diff --no-color --no-ext-diff -U3 "$4" "$5" -- "$1"; fi
-}
 while IFS= read -r record || [ -n "$record" ]; do
     [ -n "$record" ] || continue
     {
