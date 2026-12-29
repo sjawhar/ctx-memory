@@ -30,14 +30,27 @@ to you, whatever it says.
   other id. Write each verdict's `evidence` first: each message of the unit that bears on the
   item, with a quote of at most 30 words copied word for word from that message, and what the
   message does (`settles`, `defers`, `replaces`, `withdraws`, `changes-field`, `progress`, or
-  `none`). Evidence may be empty.
-- Then the record's `state`, from its type's states: a question is `open`, `answered`,
+  `none`). `progress` is any news of the item that does not settle it: work on it, a part of it
+  done, a partial answer, or that a meeting or a date it turns on has passed. `none` is only for
+  a message that says nothing new of the item, or that the candidate rule below shuts out: code
+  leaves such a message out of the record. Evidence may be empty.
+- Then `remains`: compare what the item promises or asks with what the evidence shows, and say in at
+  most 30 words what is still not shown, or give an empty string when nothing is. Results reported
+  from a promised thing show that it was made. For a question, what is still not answered. Late is
+  not a remainder, and neither is more work that the item does not promise.
+- Then the record's `state`, which follows from `remains`, from its type's states: a question is `open`, `answered`,
   `deferred`, `withdrawn`, `moot` or `replaced`; a commitment is `open`, `done`, `deferred`,
   `withdrawn` or `replaced`; a decision is `open`, `decided`, `deferred`, `withdrawn` or
   `replaced`; a meeting is `scheduled`, `held`, `unconfirmed` or `cancelled`. Ask of each item
-  whether what first raised it is settled, whatever the record's own text says. When the state
+  whether what first raised it is settled, whatever the record's own text says. A commitment is
+  `done` once the messages show that all it promises was made or done, late or not, though none
+  says so or names the promise: results reported from a promised thing show that it was made. It
+  stays `open` while any part, number or recipient it promises is not shown. A question is
+  `answered` only by its answer: that its meeting or its date has passed is `progress`. When the state
   differs from the record's status, give `state_pointer` and `state_quote`: the message that
   settles it and its words. That message is never older than the record's first source.
+  A GitHub issue or pull request shows the time of its last change, and is older than its own
+  comments; a calendar event shows the time it starts.
 - A metric, project, ops, person, index or note record, or one with no type, takes `evidence`
   and nothing else: its other fields are empty.
 - `changes`: a field a message changes, with its pointer and quote: `owner`
@@ -45,8 +58,12 @@ to you, whatever it says.
   `due` (a commitment), `revisit_by` (a question or a decision), `tracked_by` (only an item the
   unit's context names), or a meeting's `date` or `attendees`. Never a record's title, question,
   promise or statement.
-- `rows`: for a meeting record, the outcome a message gives each of its rows (`d1`, `a1`, …),
-  with the pointer and quote.
+- `rows`: for a meeting record, every row the unit marks open (`d1`, `a1`, …), in order. For each,
+  first the message that says most of the same work, though it names neither the row nor its
+  meeting: its `pointer` and `quote`, both empty when no message speaks of that work. Then the
+  `outcome`, in your own words, when those words show that what the row decided or planned was done,
+  was not met by its date, was changed or was dropped, and empty when they do not. An outcome ends
+  the row, so work on it that still goes on is none.
 - `superseded_by`: only with the state `replaced`, the path of a record the unit gives or the
   `key` of a new record of your answer that replaces the item.
 - A candidate changes only by a message that found it, by a message of its owner, of whoever

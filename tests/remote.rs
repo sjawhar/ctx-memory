@@ -146,6 +146,90 @@ fn a_token_is_minted_for_the_server_it_is_sent_to() -> Result<()> {
     Ok(())
 }
 
+/// An identity token lasts an hour, and one client may run longer. A request the server answers
+/// `401` was not carried out, so the client mints a token again and sends that request once more
+/// with it. Control: when the metadata server still gives the same token, the `401` ends the
+/// request with no second send.
+#[test]
+fn a_token_the_server_no_longer_takes_is_minted_again() -> Result<()> {
+    let refusal = "<html><head><title>401 Unauthorized</title></head></html>";
+    for (second, sends, exit) in [("token-two", 2, 0), ("token-one", 1, 2)] {
+        let server = FakeHttp::start()?;
+        server.json("/v1/command", 401, refusal)?;
+        server.then_json("/v1/command", 200, &answered())?;
+        let metadata = metadata("token-one")?;
+        metadata.then_json(IDENTITY, 200, second)?;
+        let origin = server.url("");
+        let client = search(&[
+            ("CTX_SERVER", &origin),
+            ("CTX_SERVER_AUDIENCE", &origin),
+            ("GCE_METADATA_HOST", &metadata.address().to_string()),
+        ])?;
+        let sent: Vec<Option<String>> = server
+            .requests()?
+            .into_iter()
+            .map(|request| request.headers.get("authorization").cloned())
+            .collect();
+        assert_eq!(client.exit_code, exit, "{second}: {}", client.stderr);
+        assert_eq!(sent.len(), sends, "{second}: {sent:?}");
+        assert_eq!(
+            sent.last().cloned().flatten(),
+            Some(format!("Bearer {second}")),
+            "{second}"
+        );
+        assert_eq!(metadata.hits(IDENTITY)?, 2, "{second}");
+        if exit != 0 {
+            assert!(
+                client.stderr.contains("401 Unauthorized"),
+                "{}",
+                client.stderr
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A write is sent again after a `401` as well, since the server did nothing with it, and once
+/// only: a second `401` ends it.
+#[test]
+fn a_write_the_server_answers_401_is_sent_once_more_with_a_new_token() -> Result<()> {
+    for taken in [true, false] {
+        let server = FakeHttp::start()?;
+        server.json("/v1/records/put", 401, "<html></html>")?;
+        if taken {
+            let committed = json!({ "commit": "c0ffee" }).to_string();
+            server.then_json("/v1/records/put", 200, &committed)?;
+        }
+        let metadata = metadata("token-one")?;
+        metadata.then_json(IDENTITY, 200, "token-two")?;
+        metadata.then_json(IDENTITY, 200, "token-three")?;
+        let origin = server.url("");
+        let client = run_client(
+            &["record", "put", "decisions/example.md", "-"],
+            Some("---\ntype: decision\n---\nExample.\n"),
+            &[
+                ("CTX_SERVER", &origin),
+                ("CTX_SERVER_AUDIENCE", &origin),
+                ("GCE_METADATA_HOST", &metadata.address().to_string()),
+            ],
+        )?;
+        let sent: Vec<Option<String>> = server
+            .requests()?
+            .into_iter()
+            .filter(|request| request.path == "/v1/records/put")
+            .map(|request| request.headers.get("authorization").cloned())
+            .collect();
+        assert_eq!(client.exit_code == 0, taken, "{}", client.stderr);
+        assert_eq!(
+            sent,
+            ["Bearer token-one", "Bearer token-two"].map(|token| Some(token.to_owned())),
+            "{taken}: {}",
+            client.stderr
+        );
+    }
+    Ok(())
+}
+
 /// Runs `ctx search quarterly` against a stand-in server in `environment`, and returns what the
 /// client printed and the session header of each request the server got.
 fn sessions_sent(environment: &[(&str, &str)]) -> Result<(Local, Vec<Option<String>>)> {

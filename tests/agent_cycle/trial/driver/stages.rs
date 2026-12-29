@@ -427,7 +427,7 @@ fn the_c3_subset_stops_the_trial_when_a_record_is_unchanged_or_its_second_run_wr
                 assert!(
                     said.contains(
                         "records run subset-B left as they were: decisions/example.md decisions/other.md"
-                    ) && said.contains("not settled for their type: -"),
+                    ) && said.contains("in a status the settling map does not expect: -"),
                     "{said}"
                 );
             }
@@ -442,9 +442,9 @@ fn the_c3_subset_stops_the_trial_when_a_record_is_unchanged_or_its_second_run_wr
             assert!(runs.contains(&"trial-W".to_owned()), "{runs:?}");
             assert_eq!(
                 std::fs::read_to_string(rig.root.join("out/subset.tsv"))?,
-                "record\tstatus_base\tstatus_subset_B\tchanged_subset_B\tsettled_subset_B\n\
-                 decisions/example.md\topen\tanswered\ty\ty\n\
-                 decisions/other.md\topen\tanswered\ty\ty\n"
+                "record\tstatus_base\tstatus_subset_B\tchanged_subset_B\texpected\tas_expected_subset_B\n\
+                 decisions/example.md\topen\tanswered\ty\tsettled\ty\n\
+                 decisions/other.md\topen\tanswered\ty\tsettled\ty\n"
             );
         }
     }
@@ -475,7 +475,7 @@ fn the_c3_subset_stops_the_trial_when_subset_b_leaves_a_record_unsettled() -> Re
             assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
             assert!(
                 stderr(&out).contains(
-                    "records it left in a status not settled for their type: decisions/example.md:open decisions/other.md:open"
+                    "records it left in a status the settling map does not expect: decisions/example.md:open decisions/other.md:open"
                 ),
                 "{}",
                 stderr(&out)
@@ -484,6 +484,201 @@ fn the_c3_subset_stops_the_trial_when_subset_b_leaves_a_record_unsettled() -> Re
         } else {
             succeeded(&out)?;
             assert!(runs.contains(&"trial-B".to_owned()), "{runs:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A settling map line may name the statuses its record must end in, `expect=<status>[,<status>]`,
+/// and the C3 subset judges the record by them in place of the statuses settled for its type: a
+/// record the map expects `open` or `deferred` passes when the run changed it and left it so, and
+/// one it expects `open` stops the trial when the run closed it. A record left as it was still
+/// stops the trial when its status is the expected one: the run did nothing to it.
+#[test]
+fn the_c3_subset_judges_a_record_by_the_status_its_map_line_expects() -> Result<()> {
+    for (expected, status, stops) in [
+        ("open", Some("open"), None),
+        ("deferred", Some("deferred"), None),
+        ("answered,closed", Some("closed"), None),
+        (
+            "open",
+            Some("answered"),
+            Some("does not expect: decisions/example.md:answered;"),
+        ),
+        (
+            "answered",
+            Some("open"),
+            Some("does not expect: decisions/example.md:open;"),
+        ),
+        (
+            "open",
+            None,
+            Some("left as they were: decisions/example.md decisions/other.md;"),
+        ),
+    ] {
+        let rig = Rig::new()?;
+        // A second line that names the same statuses in another order agrees with the first.
+        let again = expected.rsplit(',').collect::<Vec<_>>().join(",");
+        std::fs::write(
+            rig.root.join("settling.txt"),
+            format!(
+                "decisions/example.md\techo:C0EXAMPLE01/reply\texpect={expected}\n\
+                 decisions/example.md\techo:C0EXAMPLE01/reply\texpect={again}\n\
+                 decisions/other.md\techo:C0EXAMPLE01/reply\n"
+            ),
+        )?;
+        match status {
+            Some(status) => std::fs::write(
+                rig.root.join("subset-b-example"),
+                c3_text("question", status, "echo:C0EXAMPLE01/reply", "# Rewritten"),
+            )?,
+            None => std::fs::write(rig.root.join("subset-unchanged"), "")?,
+        }
+        let out = rig.run(false, false)?;
+        let ran_b = rig
+            .lines("runs")
+            .iter()
+            .any(|line| line.starts_with("trial-B|"));
+        if let Some(why) = stops {
+            assert_eq!(out.status.code(), Some(1), "{expected} {status:?}");
+            assert!(
+                stderr(&out).contains(why),
+                "{expected} {status:?}: {}",
+                stderr(&out)
+            );
+            assert!(!ran_b, "{expected} {status:?}");
+        } else {
+            succeeded(&out).with_context(|| format!("{expected} {status:?}"))?;
+            assert!(ran_b, "{expected} {status:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A settling map line whose `expect=` names no status, or a record two lines expect different
+/// statuses of, stops the trial before any server starts.
+#[test]
+fn a_malformed_or_conflicting_expected_status_stops_the_trial() -> Result<()> {
+    let line = "decisions/example.md\techo:C0EXAMPLE01/reply";
+    for (map, error) in [
+        (format!("{line}\texpect=\n"), "c3-settling line 1 is not"),
+        (format!("{line}\tjoined\n"), "c3-settling line 1 is not"),
+        (
+            format!("{line}\texpect=open\n{line}\texpect=closed\ndecisions/other.md\techo:C0EXAMPLE01/reply\n"),
+            "the settling map expects different statuses of 1 record(s)",
+        ),
+    ] {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("settling.txt"), &map)?;
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1), "{map}");
+        assert!(stderr(&out).contains(error), "{map}: {}", stderr(&out));
+        assert!(rig.lines("server-starts").is_empty(), "{map}");
+    }
+    Ok(())
+}
+
+/// When the C3 subset stops the trial, what it wrote is kept: `subset-diffs.txt`, in the output
+/// and in the job log, holds each C3 record's change in run subset-B and in run subset-C. A commit
+/// of subset-C for a thread subset-B held is that thread's first extraction, so it is counted
+/// apart from the commits of threads subset-B finished, which a second run must not write.
+#[test]
+fn a_stopped_c3_subset_keeps_its_diffs_and_counts_a_held_threads_commit_apart() -> Result<()> {
+    for (held, commits, b, c) in [
+        (
+            true,
+            "commits of run subset-C: 0, and 1 more for threads run subset-B held;",
+            "(no change)",
+            "+status: answered",
+        ),
+        (
+            false,
+            "commits of run subset-C: 1, and 0 more for threads run subset-B held;",
+            "+status: answered",
+            "+second run",
+        ),
+    ] {
+        let rig = Rig::new()?;
+        if held {
+            std::fs::write(rig.root.join("held"), "subset-B echo:C0EXAMPLE01\n")?;
+        } else {
+            std::fs::write(rig.root.join("force-subset-C"), "")?;
+        }
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1), "held {held}");
+        assert!(
+            stderr(&out).contains(commits),
+            "held {held}: {}",
+            stderr(&out)
+        );
+        let diffs = std::fs::read_to_string(rig.root.join("out/subset-diffs.txt"))?;
+        let example = diffs
+            .split("=== ")
+            .find(|section| section.starts_with("decisions/example.md\n"))
+            .context("no section of the record")?;
+        let (first, second) = example
+            .split_once("--- subset-C subset-B..subset-C\n")
+            .context("no subset-C part")?;
+        assert!(
+            first.contains("--- subset-B base..subset-B\n") && first.contains(b),
+            "{diffs}"
+        );
+        assert!(second.contains(c), "{diffs}");
+        let printed = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            printed.contains("thread-trial: begin subset-diffs.txt\n=== decisions/"),
+            "{printed}"
+        );
+    }
+    Ok(())
+}
+
+/// The overlay commit may hold C3 records as they stood before a message settled them, under
+/// `trial/c3-base/` as `<record path>.txt`, for a record the base tree has since settled: the trial
+/// lays each over its base, so the runs have something to do. A file there under a record's own
+/// name, which the tree that holds it would read as a second record, stops the trial, and so does
+/// one that names no record of the base tree, or one the settling map does not hold.
+#[test]
+fn a_c3_record_is_laid_over_the_base_as_it_stood_before_it_was_settled() -> Result<()> {
+    let earlier = c3_text("question", "open", "echo:C0EXAMPLE01/old", "# Before");
+    for (path, error) in [
+        ("decisions/example.md.txt", None),
+        (
+            "decisions/example.md",
+            Some("trial/c3-base holds 1 file(s) not named <record path>.txt"),
+        ),
+        (
+            "decisions/nowhere.md.txt",
+            Some("trial/c3-base holds 1 file(s) that are no record of the base tree"),
+        ),
+        (
+            "decisions/notes.md.txt",
+            Some("trial/c3-base holds 1 record(s) the settling map does not name"),
+        ),
+    ] {
+        let mut rig = Rig::new()?;
+        let settled = c3_text("question", "answered", "echo:C0EXAMPLE01/old", "# Settled");
+        for name in ["example", "notes"] {
+            std::fs::write(rig.root.join(format!("base/decisions/{name}.md")), &settled)?;
+        }
+        git(&rig.root.join("base"), &["add", "."])?;
+        git(&rig.root.join("base"), &["commit", "-qm", "settled since"])?;
+        let file = rig.root.join("overlay/trial/c3-base").join(path);
+        std::fs::create_dir_all(file.parent().context("a folder")?)?;
+        std::fs::write(&file, &earlier)?;
+        rig.overlay_private(Some("# No private C3 row, and a record to lay.\n"))?;
+        let out = rig.run(false, false)?;
+        if let Some(error) = error {
+            assert_eq!(out.status.code(), Some(1), "{path}");
+            assert!(stderr(&out).contains(error), "{path}: {}", stderr(&out));
+            assert!(rig.lines("server-starts").is_empty(), "{path}");
+        } else {
+            succeeded(&out)?;
+            let subset = std::fs::read_to_string(rig.root.join("out/subset.tsv"))?;
+            assert!(
+                subset.contains("decisions/example.md\topen\tanswered\ty\tsettled\ty\n"),
+                "{subset}"
+            );
         }
     }
     Ok(())

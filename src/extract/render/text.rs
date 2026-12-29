@@ -28,9 +28,11 @@ fn scalar(name: &str, value: &Value) -> String {
     }
 }
 
-/// The lines of one top-level field.
+/// The lines of one top-level field. An empty list is written `[]`: YAML reads a name with nothing
+/// after it as null, which no list field's schema accepts.
 pub(super) fn field_lines(name: &str, value: &Value) -> Vec<String> {
     match value {
+        Value::Array(items) if items.is_empty() => vec![format!("{name}: []")],
         Value::Array(items) => {
             let mut lines = vec![format!("{name}:")];
             lines.extend(items.iter().map(|item| format!("  - {}", scalar("", item))));

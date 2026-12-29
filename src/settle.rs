@@ -22,6 +22,13 @@
 //! about it again while its items keep those states. A record whose call failed is unreadable, and
 //! after [`FAILED_CALLS`] such calls in a row the pass asks no more and ends with exit code 1.
 //!
+//! A record a read failed for is unreadable too. Before it is counted so, the pass asks the
+//! server for something else, for as long as a command waits for an answer: a server that gives
+//! none ends the pass with exit code 1, and one that does is asked for the record once more. A pass
+//! that so failed to read more than half its records ends with exit code 1 as well. Fewer do not fail it: the
+//! runner reads no later slice until one that failed passes, so a record the server can never
+//! answer for would hold up every other.
+//!
 //! A record is left as it is, and counted left with no line, when it names no item and was not
 //! raised on such items alone, when one of its items has a status the table's `open` list names
 //! (an item still open: `open` alone when the list is unset), or when the table names no rule for
@@ -96,6 +103,10 @@ pub const STILL_OPEN: &str = "Still open:";
 /// The calls in a row that fail past their retries before a pass asks the model no more and ends
 /// with exit code 1, so its runner tries it again.
 const FAILED_CALLS: u8 = 3;
+
+/// The part of the time a command has for sending requests again that one record has: a fifteenth,
+/// one minute.
+const RECORD_SHARE: u32 = 15;
 
 /// The slices of the daily pass: one for each hour of a UTC day.
 pub const SLICES: u8 = 24;
@@ -280,10 +291,16 @@ enum Verdict {
     /// Left open, for the reason given, though its items are settled.
     Kept(String),
     Unreadable(String),
+    /// Unreadable because a read for it failed, not for what the record says.
+    Failed(String),
 }
 
 fn unreadable(why: impl Into<String>) -> Verdict {
     Verdict::Unreadable(why.into())
+}
+
+fn failed(error: &anyhow::Error) -> Verdict {
+    Verdict::Failed(format!("{error:#}"))
 }
 
 /// Runs one pass through `client`, writing as `session`, and prints what it did.
@@ -294,7 +311,9 @@ fn unreadable(why: impl Into<String>) -> Verdict {
 /// rules, an `extract.toml` the meeting rule needs, an open list, the marker, or the meetings,
 /// which need a server of [`protocol::OPEN_KIND_SINCE`] or later; or when the table maps a record
 /// type and a setting the model call needs is missing. A record the pass cannot judge
-/// or write is no error: the report counts it unreadable, with why.
+/// or write is no error: the report counts it unreadable, with why, and the outcome is exit code 1
+/// when the server or the model's service stopped answering, or the reads of more than half the
+/// records failed.
 pub fn run(
     client: &Client,
     session: &str,
@@ -316,6 +335,7 @@ pub fn run(
             model: maps_records.then(Model::from_env).transpose()?,
             calls: RefCell::default(),
             failed_calls: Cell::new(0),
+            unreached: Cell::new(false),
             rules: &rules,
             read_date: Utc::now().date_naive(),
             dry_run: arguments.dry_run,
@@ -337,20 +357,24 @@ pub fn run(
             (Some(slice), Some(rule)) => Some((rule, pass.meetings(slice)?)),
             _ => None,
         };
+        let (mut asked, mut failed) = (0_usize, 0_usize);
         for listed in records.values() {
-            tally(&mut report, &listed.path, pass.settle_record(listed));
+            let verdict = pass.within_reach(|| pass.settle_record(listed));
+            asked += usize::from(pass.rule(&listed.kind).is_some());
+            failed += usize::from(matches!(verdict, Verdict::Failed(_)));
+            tally(&mut report, &listed.path, verdict);
             for call in pass.calls.borrow_mut().drain(..) {
                 writeln!(sink.err, "{call}")?;
             }
-        }
-        if pass.failed_calls.get() >= FAILED_CALLS {
-            outcome = Outcome::Code(1);
         }
         if let Some((rule, meetings)) = meetings {
             match meetings.marker_day {
                 Some(marker_day) => {
                     for listed in &meetings.listed {
-                        let verdict = pass.settle_meeting(rule, marker_day, listed);
+                        let verdict =
+                            pass.within_reach(|| pass.settle_meeting(rule, marker_day, listed));
+                        asked += 1;
+                        failed += usize::from(matches!(verdict, Verdict::Failed(_)));
                         tally(&mut report, &listed.path, verdict);
                     }
                 }
@@ -363,6 +387,9 @@ pub fn run(
                 }
                 None => {}
             }
+        }
+        if pass.failed_calls.get() >= FAILED_CALLS || pass.unreached.get() || failed * 2 > asked {
+            outcome = Outcome::Code(1);
         }
     }
     output::emit(sink, json, "settle", &report, print)?;
@@ -382,7 +409,7 @@ fn tally(report: &mut Report, path: &str, verdict: Verdict) {
             report.left += 1;
             report.kept.push(noted(why));
         }
-        Verdict::Unreadable(why) => report.unreadable.push(noted(why)),
+        Verdict::Unreadable(why) | Verdict::Failed(why) => report.unreadable.push(noted(why)),
     }
 }
 
@@ -544,6 +571,8 @@ struct Pass<'a> {
     calls: RefCell<Vec<Value>>,
     /// The calls in a row, up to the last one, that failed past their retries.
     failed_calls: Cell<u8>,
+    /// Whether the server stopped answering, so the pass asks it for no more.
+    unreached: Cell<bool>,
     rules: &'a Rules,
     read_date: NaiveDate,
     dry_run: bool,
@@ -554,6 +583,42 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
+    /// What `decide` decides for one record. When a read for it failed, the server is asked for
+    /// its rules, which name no record, to tell a server that no longer answers from a record it
+    /// cannot answer for: with no answer the pass asks for no more, and with one the record is
+    /// decided once more, since the server may have been away for the time it took.
+    fn within_reach(&self, decide: impl Fn() -> Verdict) -> Verdict {
+        if self.unreached.get() {
+            return unreadable("the server stopped answering, so this one was not read");
+        }
+        self.client.restart_budget(RECORD_SHARE);
+        let verdict = decide();
+        if !matches!(verdict, Verdict::Failed(_)) {
+            return verdict;
+        }
+        self.client.restart_budget(1);
+        if read(self.client, &["rules"]).is_err() {
+            self.unreached.set(true);
+            return verdict;
+        }
+        self.client.restart_budget(RECORD_SHARE);
+        decide()
+    }
+
+    /// The table's rule for a record of `kind`, and the model that reads one; none when the table
+    /// maps no such record, which the pass then leaves unread.
+    fn rule(&self, kind: &str) -> Option<(&BTreeMap<String, String>, &Model)> {
+        let rule = match kind {
+            "commitment" => &self.rules.table.commitment,
+            "question" => &self.rules.table.question,
+            _ => return None,
+        };
+        self.model
+            .as_ref()
+            .filter(|_| !rule.is_empty())
+            .map(|model| (rule, model))
+    }
+
     /// The open records the pass reads, by path: with no slice, those each person the table
     /// names owns or waits on; with one, the slice of every open record.
     fn records(&self, slice: Option<Slice>) -> Result<BTreeMap<String, ListedRecord>> {
@@ -623,7 +688,7 @@ impl Pass<'_> {
         for _ in 0..2 {
             let (text, sha256) = match self.show(path) {
                 Ok(shown) => shown,
-                Err(error) => return unreadable(format!("{error:#}")),
+                Err(error) => return failed(&error),
             };
             if let Guard::Listed(listed) = guard {
                 if sha256 != *listed {
@@ -649,6 +714,7 @@ impl Pass<'_> {
                         "the server speaks protocol {server}, too old for a guarded write"
                     ))
                 }
+                // Never decided again: the server may have made the write and its answer been lost.
                 Err(error) => return unreadable(format!("{error:#}")),
             }
         }
@@ -670,12 +736,7 @@ impl Pass<'_> {
     /// Settles one open commitment or question, as the table's rule for its type says.
     fn settle_record(&self, listed: &ListedRecord) -> Verdict {
         let kind = listed.kind.as_str();
-        let rule = match kind {
-            "commitment" => &self.rules.table.commitment,
-            "question" => &self.rules.table.question,
-            _ => return Verdict::Left,
-        };
-        let Some(model) = self.model.as_ref().filter(|_| !rule.is_empty()) else {
+        let Some((rule, model)) = self.rule(kind) else {
             return Verdict::Left;
         };
         let path = listed.path.as_str();
@@ -772,7 +833,7 @@ impl Pass<'_> {
         let context = |scope| {
             self.client
                 .context(scope, Limits::default())
-                .map_err(|error| unreadable(format!("{error:#}")))
+                .map_err(|error| failed(&error))
         };
         let rule = judge::Rule {
             kind,
@@ -806,7 +867,7 @@ impl Pass<'_> {
         match self.has_own_notes(path, date, &listed.threads) {
             Ok(true) => return Verdict::Left,
             Ok(false) => {}
-            Err(error) => return unreadable(format!("{error:#}")),
+            Err(error) => return failed(&error),
         }
         let line = format!("{DATE_PASSED} (read {})", self.read_date);
         self.rewrite(path, &Guard::Listed(&listed.sha256), |document| {

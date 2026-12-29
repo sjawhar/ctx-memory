@@ -872,6 +872,11 @@ pub(crate) fn quote_holds(text: &str, quote: &str) -> bool {
     !fragments.is_empty() && Reading::Plain(normalise_piece(text)).holds(&fragments)
 }
 
+/// `text` as a quote and its source are compared ([`normalise_piece`]).
+pub(crate) fn plain(text: &str) -> String {
+    normalise_piece(text)
+}
+
 /// `text` as a quote is compared: trimmed, and read as [`normalise_piece`] reads it.
 fn normalise_quote_text(text: &str) -> String {
     normalise_piece(text).trim().to_owned()

@@ -739,7 +739,7 @@ fn run_b_reads_the_base_tree_after_the_subset_wrote() -> Result<()> {
     ensure!(
         subset
             .lines()
-            .any(|line| line == "decisions/example.md\topen\tanswered\ty\ty"),
+            .any(|line| line == "decisions/example.md\topen\tanswered\ty\tsettled\ty"),
         "run subset-B did not change the record: {subset}"
     );
     let status = std::fs::read_to_string(trial.root.join("status-at-B"))?;

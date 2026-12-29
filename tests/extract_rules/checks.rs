@@ -4,7 +4,7 @@
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
-use ctx_memory::extract::{check, render, verdict};
+use ctx_memory::extract::{check, mend, render, verdict};
 use ctx_memory::extract_toml::Config;
 use ctx_memory::unit::Unit;
 
@@ -148,9 +148,9 @@ fn the_asked_schema_is_the_checked_schema_with_every_field_required() -> Result<
 }
 
 /// The model fills a strict tool's fields in the order the schema gives them, so it reads a
-/// record before it judges it, and disposes of a message last.
+/// record and says what of it is not shown yet before it judges it, and disposes of a message last.
 #[test]
-fn the_asked_schema_has_evidence_before_the_state_and_the_dispositions_last() -> Result<()> {
+fn the_asked_schema_has_what_remains_before_the_state_and_the_dispositions_last() -> Result<()> {
     let at = |field: &str| {
         verdict::ASKED_SCHEMA
             .find(&format!("{field}: {{"))
@@ -159,12 +159,72 @@ fn the_asked_schema_has_evidence_before_the_state_and_the_dispositions_last() ->
     for [first, then] in [
         ["\"records\"", "\"new_records\""],
         ["\"new_records\"", "\"dispositions\""],
-        ["\"evidence\"", "\"state\""],
+        ["\"evidence\"", "\"remains\""],
+        ["\"remains\"", "\"state\""],
         ["\"state\"", "\"changes\""],
         ["\"item\"", "\"quotes\""],
     ] {
         assert!(at(first)? < at(then)?, "{first} comes before {then}");
     }
+    // A meeting row's words come before its outcome.
+    let row = verdict::ASKED_SCHEMA
+        .split("\"row\": {")
+        .nth(2)
+        .context("the asked schema has a row's fields")?;
+    assert!(row.find("\"quote\"").context("quote")? < row.find("\"outcome\"").context("outcome")?);
+    Ok(())
+}
+
+/// What remains is the model's own step and no part of a record: an evidence-only record's verdict
+/// may give it, where a state is refused. Control: the same verdict with a state.
+#[test]
+fn what_remains_is_taken_on_a_record_that_takes_only_evidence() -> Result<()> {
+    let unit = unit(&json!({
+        "messages": [message(ROOT, "2026-10-30T10:00:00Z", "Ana Ortiz", "U0ANA", ROOT_TEXT)],
+        "records": [record("projects/widget.md", "project", "open", (ROOT, ROOT_TEXT))]
+    }))?;
+    let with = |field: &str, value: &str| {
+        let mut verdict = json!({"id": "r1", "evidence": []});
+        if let Some(fields) = verdict.as_object_mut() {
+            fields.insert(field.to_owned(), json!(value));
+        }
+        json!({
+            "records": [verdict], "new_records": [],
+            "dispositions": [{"pointer": ROOT, "reason": "nothing-new"}]
+        })
+    };
+    let remains = with("remains", "The launch date is not named.");
+    assert_eq!(refusals(&unit, &remains)?, Vec::<String>::new());
+    let refused = refusals(&unit, &with("state", "open"))?;
+    assert!(
+        mentions(&refused, "evidence and nothing else"),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+/// The model answers every open row of a meeting record; one it gives no outcome is dropped, with
+/// whatever words it found near it. Control: a row with an outcome and no words is refused.
+#[test]
+fn a_row_with_no_outcome_is_dropped() -> Result<()> {
+    let with_rows = |rows: Value| with_verdict(answered(), "rows", &rows);
+    let kept =
+        json!({"row": "d2", "pointer": REPLY, "quote": ANSWER, "outcome": "The date is set."});
+    let parsed = verdict::parse(&with_rows(json!([
+        {"row": "d1", "pointer": "", "quote": "", "outcome": ""},
+        kept,
+        {"row": "a1", "pointer": REPLY, "quote": ANSWER, "outcome": ""}
+    ])))
+    .map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+    let rows: Vec<&str> = parsed
+        .records
+        .iter()
+        .flat_map(|record| &record.rows)
+        .map(|row| row.row.as_str())
+        .collect();
+    assert_eq!(rows, ["d2"]);
+    let wordless = json!([{"row": "d1", "pointer": "", "quote": "", "outcome": "Done."}]);
+    assert!(verdict::parse(&with_rows(wordless)).is_err());
     Ok(())
 }
 
@@ -394,6 +454,133 @@ fn a_state_change_needs_its_pointer_and_a_message_no_older_than_the_first_source
         &with_verdict(answer, "state_pointer", &json!(early)),
     )?;
     assert!(mentions(&older, early), "{older:?}");
+    Ok(())
+}
+
+/// A GitHub issue closed with a comment is dated a second after that comment, and the comment still
+/// settles it, as does a message elsewhere written after the issue's first comment; so does a message
+/// before a Calendar event's start. Controls: a message older than all of the issue's comments, a file
+/// edited after the message, and a comment dated after the settling one each refuse it.
+#[test]
+fn a_first_source_is_as_old_as_its_own_comments() -> Result<()> {
+    let issue = "github:example-org/widgets#7";
+    let comment = "github:example-org/widgets#7/comment/1";
+    let closing = "github:example-org/widgets#7/comment/2";
+    for (first, kind, settling, at, refused) in [
+        (issue, "github", closing, "2026-10-30T11:00:00Z", false),
+        (issue, "github", REPLY, "2026-10-30T10:30:00Z", false),
+        (issue, "github", REPLY, "2026-10-30T09:00:00Z", true),
+        (
+            "gcal:primary/example",
+            "calendar",
+            REPLY,
+            "2026-10-30T09:00:00Z",
+            false,
+        ),
+        (
+            "drive:1ExampleFile",
+            "drive",
+            REPLY,
+            "2026-10-30T09:00:00Z",
+            true,
+        ),
+        (closing, "github", REPLY, "2026-10-30T09:00:00Z", true),
+    ] {
+        let from = |pointer: &str, kind: &str, ts: &str, text: &str| {
+            let mut message = message(pointer, ts, "Kim Lee", "U0KIM", text);
+            if let Some(object) = message.as_object_mut() {
+                object.insert("kind".to_owned(), json!(kind));
+            }
+            message
+        };
+        let question = unit(&json!({
+            "messages": [
+                from(first, kind, "2026-10-30T11:00:01Z", ROOT_TEXT),
+                from(comment, "github", "2026-10-30T10:00:00Z", "Looking into it."),
+                from(settling, "github", at, REPLY_TEXT)
+            ],
+            "records": [record("questions/launch-date.md", "question", "open", (first, ROOT_TEXT))]
+        }))?;
+        let reasons = refusals(
+            &question,
+            &json!({
+                "records": [{
+                    "id": "r1",
+                    "evidence": [{"pointer": settling, "quote": ANSWER, "bears": "settles"}],
+                    "state": "answered", "state_pointer": settling, "state_quote": ANSWER
+                }],
+                "new_records": [],
+                "dispositions": [
+                    {"pointer": first, "reason": "already-recorded"},
+                    {"pointer": comment, "reason": "nothing-new"}
+                ]
+            }),
+        )?;
+        let case = format!("{first} settled by {settling} at {at}: {reasons:?}");
+        assert_eq!(mentions(&reasons, "older"), refused, "{case}");
+        assert_eq!(reasons.is_empty(), !refused, "{case}");
+    }
+    Ok(())
+}
+
+/// A quote that leaves out a link's marks passes wherever an answer holds one: evidence, a state, a
+/// field change, a row and a new record. Controls: before the marks are put back each is refused, and
+/// words too short to count stay refused, though the link's target would make them long.
+#[test]
+fn link_marks_are_put_back_in_every_quote_an_answer_holds() -> Result<()> {
+    let text =
+        "The widget release [launches](https://example.com/plan) on November 12, as planned.";
+    let mut meeting = record(
+        "meetings/launch.md",
+        "meeting",
+        "scheduled",
+        (ROOT, ROOT_TEXT),
+    );
+    if let Some(object) = meeting.as_object_mut() {
+        object.insert(
+            "rows".to_owned(),
+            json!([{"id": "a1", "text": "Set the date", "open": true}]),
+        );
+    }
+    let thread = unit(&json!({
+        "messages": [
+            message(ROOT, "2026-10-30T10:00:00Z", "Ana Ortiz", "U0ANA", ROOT_TEXT),
+            message(REPLY, "2026-10-30T11:00:00Z", "Kim Lee", "U0KIM", text)
+        ],
+        "records": [meeting]
+    }))?;
+    let answer = |quote: &str| {
+        json!({
+            "records": [{
+                "id": "r1",
+                "evidence": [{"pointer": REPLY, "quote": quote, "bears": "settles"}],
+                "state": "held", "state_pointer": REPLY, "state_quote": quote,
+                "changes": [{"field": "date", "value": "2026-11-12", "pointer": REPLY, "quote": quote}],
+                "rows": [{"row": "a1", "pointer": REPLY, "quote": quote, "outcome": "The date is set."}]
+            }],
+            "new_records": [{
+                "key": "launch-on-november-12", "type": "decision", "title": "Launch on November 12",
+                "item": "Launch on November 12", "owner": "Kim Lee", "decided_by": "Kim Lee",
+                "waiting_on": [], "state": "decided", "quotes": [{"pointer": REPLY, "quote": quote}]
+            }],
+            "dispositions": [{"pointer": ROOT, "reason": "already-recorded"}]
+        })
+    };
+    let misquotes = |quote: &str, mended: bool| -> Result<usize> {
+        let mut verdict =
+            verdict::parse(&answer(quote)).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+        if mended {
+            mend::mend(&thread, &mut verdict);
+        }
+        let reasons = check::check(&thread, &verdict, &[], &Config::default());
+        Ok(reasons
+            .iter()
+            .filter(|reason| reason.kind == "quote")
+            .count())
+    };
+    assert_eq!(misquotes(ANSWER, false)?, 5);
+    assert_eq!(misquotes(ANSWER, true)?, 0);
+    assert_eq!(misquotes("launches on", true)?, 5);
     Ok(())
 }
 

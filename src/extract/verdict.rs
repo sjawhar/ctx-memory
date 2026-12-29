@@ -17,8 +17,8 @@ pub const TOOL: &str = "submit_verdicts";
 /// refuses [`schema`] itself as too large: each field that may be left out or null multiplies what
 /// it compiles. So this one requires every field and takes an empty one for none, which [`parse`]
 /// drops, and it holds no pattern or length, which [`schema`] checks and a description tells. The model writes the fields
-/// in the order they stand here, so a verdict's evidence comes before its state, and the
-/// dispositions come last.
+/// in the order they stand here, so a verdict's evidence and what remains come before its state, and
+/// the dispositions come last.
 pub const ASKED_SCHEMA: &str = include_str!("asked-schema.json");
 
 /// What an evidence entry says its message does to the item.
@@ -52,6 +52,12 @@ pub struct Verdict {
 pub struct RecordVerdict {
     pub id: String,
     pub evidence: Vec<Evidence>,
+    /// What the item promises or asks that no message shows yet. Nothing is written from it: the
+    /// model gives it between the evidence and the state so that it compares the two before it
+    /// says whether the item is settled, which it otherwise calls `progress` when a message shows
+    /// the result of a promise without naming the promise.
+    #[serde(default)]
+    pub remains: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
@@ -77,7 +83,7 @@ impl RecordVerdict {
             .zip(self.state_quote.as_deref())
     }
 
-    /// Whether the verdict holds evidence and nothing else.
+    /// Whether the verdict holds evidence and nothing else that would be written.
     #[must_use]
     pub fn evidence_only(&self) -> bool {
         self.state.is_none()
@@ -108,7 +114,9 @@ pub struct FieldChange {
     pub quote: String,
 }
 
-/// The outcome a message gives a meeting record's row.
+/// The outcome a message gives a meeting record's row. The model answers every open row, the words
+/// before the outcome, and gives an empty outcome when they show none; [`parse`] drops such a row.
+/// Asked only for the rows that have an outcome, it passes over a message that does not name them.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RowOutcome {
@@ -267,6 +275,7 @@ static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                 "properties": {
                     "id": {"type": "string", "pattern": "^r[0-9]+$"},
                     "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+                    "remains": {"type": ["string", "null"], "description": "What the item promises or asks that no message shows yet; empty when nothing remains."},
                     "state": {"enum": states},
                     "state_pointer": {"type": ["string", "null"], "description": "Given together with state_quote, or both empty."},
                     "state_quote": nullable,
@@ -370,6 +379,18 @@ fn without_empty(input: &Value, shape: &Value) -> Value {
     }
 }
 
+/// `answer` without the rows its verdicts give an empty outcome: no message shows what came of them,
+/// so nothing is written to them, whatever words the model found near them.
+fn without_open_rows(mut answer: Value) -> Value {
+    let verdicts = answer.get_mut("records").and_then(Value::as_array_mut);
+    for verdict in verdicts.into_iter().flatten() {
+        if let Some(rows) = verdict.get_mut("rows").and_then(Value::as_array_mut) {
+            rows.retain(|row| row.get("outcome").is_none_or(|outcome| !is_empty(outcome)));
+        }
+    }
+    answer
+}
+
 /// Whether `value` stands for no value: an empty text or list, or an object of nothing else.
 fn is_empty(value: &Value) -> bool {
     match value {
@@ -380,7 +401,8 @@ fn is_empty(value: &Value) -> bool {
     }
 }
 
-/// The answer in a tool's input, its empty optional fields dropped, checked against [`schema`]
+/// The answer in a tool's input, its empty optional fields and its rows with no outcome dropped,
+/// checked against [`schema`]
 /// first: the reasons it does not match, one per error, when it does not.
 ///
 /// # Errors
@@ -390,7 +412,7 @@ pub fn parse(input: &Value) -> Result<Verdict, Vec<Reason>> {
     let validator = VALIDATOR
         .as_ref()
         .map_err(|why| vec![Reason::new("schema", "/", why.clone())])?;
-    let input = &without_empty(input, schema());
+    let input = &without_open_rows(without_empty(input, schema()));
     let errors: Vec<Reason> = validator
         .iter_errors(input)
         .map(|error| {

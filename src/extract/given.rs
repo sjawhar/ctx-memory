@@ -92,6 +92,28 @@ pub fn sources(unit: &Unit) -> BTreeMap<&str, Source<'_>> {
     sources
 }
 
+/// A time at or after `pointer` was written, the earliest `sources` show; none for a Calendar event,
+/// which carries the time it starts. A GitHub issue or pull request carries the time of its last
+/// change, and closing one with a comment dates it a second after that comment, but it is older than
+/// each of its own comments.
+#[must_use]
+pub fn written_by(sources: &BTreeMap<&str, Source<'_>>, pointer: &str) -> Option<DateTime<Utc>> {
+    let source = sources.get(pointer)?;
+    if source.facts.kind == Some("calendar") {
+        return None;
+    }
+    sources
+        .iter()
+        .filter(|(other, _)| {
+            other
+                .strip_prefix(pointer)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .map(|(_, own)| own.ts)
+        .chain([source.ts])
+        .min()
+}
+
 /// Every pointer `record` cites: its first source, its quotes of the thread and its other
 /// quotes.
 pub fn cites(record: &RecordView) -> impl Iterator<Item = &str> {
