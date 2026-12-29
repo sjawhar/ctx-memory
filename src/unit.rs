@@ -239,6 +239,11 @@ pub struct RecordView {
     pub quotes: Vec<Quote>,
     /// The pointers of its other quotes.
     pub other_quotes: Vec<String>,
+    /// For a commitment, question or decision that is not open: the time of the newest message of
+    /// the thread it cites that the eligibility rule leaves out of the unit's messages
+    /// ([`newest_unseen`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_unseen: Option<DateTime<Utc>>,
     /// A meeting record's decision and action rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<meeting::Row>>,
@@ -704,6 +709,7 @@ pub(crate) fn view(sources: &Sources<'_>, doc: &Doc, key: &str) -> Result<Record
         first_source,
         quotes: here,
         other_quotes: other,
+        newest_unseen: newest_unseen(sources, doc, key)?,
         rows: front
             .is_meeting()
             .then(|| meeting::rows(doc, sources.tree))
@@ -713,6 +719,36 @@ pub(crate) fn view(sources: &Sources<'_>, doc: &Doc, key: &str) -> Result<Record
             .then(|| notes_stored(sources, doc))
             .transpose()?,
     })
+}
+
+/// For a commitment, question or decision that is not open, the time of the newest message of the
+/// thread `key` that it cites and the eligibility rule drops, such as the agent's comment that
+/// settled it. The message that heads the thread is older than every other one, whatever time it
+/// bears (an issue has that of its last change), so it does not count.
+fn newest_unseen(sources: &Sources<'_>, doc: &Doc, key: &str) -> Result<Option<DateTime<Utc>>> {
+    let front = &doc.front;
+    if !matches!(
+        front.kind.as_deref(),
+        Some("commitment" | "question" | "decision")
+    ) || front
+        .status
+        .as_deref()
+        .is_none_or(|status| status == "open")
+    {
+        return Ok(None);
+    }
+    let mut newest = None;
+    for pointer in sources.citing.pointers_of(&doc.rel.to_string_lossy()) {
+        if pointer == key || sources.key_of(pointer)? != key {
+            continue;
+        }
+        if let Some(stored) = sources.store.stored(pointer)? {
+            if !sources.eligibility.admits(&stored.record) {
+                newest = newest.max(Some(stored.record.ts));
+            }
+        }
+    }
+    Ok(newest)
 }
 
 /// Whether the store holds the meeting record `doc`'s own notes or transcript, by the test
