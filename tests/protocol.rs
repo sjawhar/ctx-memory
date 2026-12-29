@@ -12,7 +12,8 @@ use ctx_memory::protocol::{
     PutRequest, RecordFile, Refused, Stale, StampedChange, ThreadStamp, CHANGED_SINCE,
     CHANGE_ROUTE, COMMAND_ROUTE, DEADLINE_HEADER, DELETE_ROUTE, GUARDED_SINCE, HEALTH_ROUTE,
     LEDGER_SINCE, MARKER_ROUTE, NAMED_SINCE, OPEN_KIND_SINCE, PAGED_SINCE, PAGE_ROUTE,
-    PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, READY_ROUTE, STALE_RECORD, VERSION, VERSION_HEADER,
+    PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, READY_ROUTE, REVISIT_SINCE, STALE_RECORD, VERSION,
+    VERSION_HEADER,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -88,14 +89,18 @@ fn the_protocol_version_and_where_it_travels_are_pinned() {
 /// the thread ledger: a change may carry the stamp of the thread that made it, and `thread
 /// --unit` reads a thread's unit. A client sends either only to a server of protocol 6 or later,
 /// since a server of protocol 5 would write the change and no entry, and refuse `--unit`.
+/// Protocol 7 adds what `ctx settle`'s revisit judge reads: `ctx open --kind standing`, and
+/// `since` and `later` on a context read, which a server of protocol 6 refuses or reads past, so
+/// the judge asks only a server of protocol 7 or later.
 #[test]
-fn the_protocol_is_6_since_the_thread_ledger() {
-    assert_eq!(VERSION, 6);
+fn the_protocol_is_7_since_the_revisit_judge() {
+    assert_eq!(VERSION, 7);
     assert_eq!(GUARDED_SINCE, 2);
     assert_eq!(CHANGED_SINCE, 3);
     assert_eq!(NAMED_SINCE, 4);
     assert_eq!(OPEN_KIND_SINCE, 4);
     assert_eq!(LEDGER_SINCE, 6);
+    assert_eq!(REVISIT_SINCE, 7);
     assert_eq!(CHANGE_ROUTE, "/v1/records/change");
     assert_eq!(DEADLINE_HEADER, "X-Ctx-Deadline-Ms");
 }

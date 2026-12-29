@@ -18,6 +18,7 @@ mod newer;
 mod pass;
 mod raised;
 mod records;
+mod revisit;
 mod subjects;
 
 use std::fmt::Write as _;
@@ -129,9 +130,11 @@ fn meeting(status: &str, date: Option<&str>, cites: &str) -> String {
 /// settled GitHub item it does not name closed the moment the program runs. `$closing` gives an
 /// item's `closing` and `closing_at`, by its `ref`, to a request that asks for them. `$carries`
 /// adds links after an item's own, by its `ref`, as an issue lists the pull requests that deliver
-/// it. Each item's `updated_at` is `$updated`'s for its `ref`, or the moment the program runs. A GitHub item's address, in its issue or its pull request
-/// form, is the item `<owner>/<repository>#<number>`, whose own link is a pull request's page, or
-/// an issue's when the repository is `plans`.
+/// it. `$activity` gives an item's `activity` to a request that names a `since`, and `$later` its
+/// `later_changes` to one whose `later_of` names it, by its `ref`. Each item's `updated_at` is
+/// `$updated`'s for its `ref`, or the moment the program runs. A GitHub item's address, in its
+/// issue or its pull request form, is the item `<owner>/<repository>#<number>`, whose own link is
+/// a pull request's page, or an issue's when the repository is `plans`.
 const STUB_PROGRAM: &str = r##"
 . as $request |
 def ref_of:
@@ -152,26 +155,22 @@ def links_of:
     (capture("^(?<repository>[^#]+)#(?<number>[0-9]+)$")
      | ["https://github.com/" + .repository + (if .repository | endswith("/plans") then "/issues/" else "/pull/" end) + .number])
   else [$tracker + .] end;
+($request.later_of // [] | map(ref_of)) as $later_of |
 {items: (reduce ([.subjects[] | ref_of | select($states[.] != null)
   | {ref: ., title: ("The work " + . + " tracks"), status: $states[.],
      updated_at: ($updated[.] // (now | todate)), links: (links_of + ($carries[.] // []))}
     + (if $closed[.] then {closed_at: $closed[.]}
        elif test("#[0-9]+$") and $states[.] != "open" then {closed_at: (now | todate)} else {} end)
-    + (if $request.closing then $closing[.] // {} else {} end)][]) as $item
+    + (if $request.closing then $closing[.] // {} else {} end)
+    + (if $request.since then {activity: ($activity[.] // [])} else {} end)
+    + (. as $ref | if any($later_of[]; . == $ref) then {later_changes: ($later[$ref] // [])} else {} end)][]) as $item
   ([]; if any(.[]; .ref == $item.ref) then . else . + [$item] end))}
 "##;
 
 /// The stand-in context source's script: [`STUB_PROGRAM`] in `program`, run with each item's
-/// status by `ref` in `states`, its `updated_at` and `closed_at` where `updated` and `closed` give
-/// one, and the links `carries` adds after an item's own, by its `ref`.
-fn stub(
-    program: &Path,
-    states: &[(&str, &str)],
-    updated: &[(&str, &str)],
-    closed: &[(&str, &str)],
-    closing: &[(&str, &str, &str)],
-    carries: &[(&str, &str)],
-) -> String {
+/// status by `ref` in `states`, and what `extras` gives the items: their `updated_at`,
+/// `closed_at`, closing words, carried links, activity and later changes.
+fn stub(program: &Path, states: &[(&str, &str)], extras: &Extras<'_>) -> String {
     let map = |pairs: &[(&str, &str)]| {
         Value::Object(
             pairs
@@ -180,7 +179,8 @@ fn stub(
                 .collect(),
         )
     };
-    let said: serde_json::Map<String, Value> = closing
+    let said: serde_json::Map<String, Value> = extras
+        .closing
         .iter()
         .map(|(key, at, text)| {
             (
@@ -190,7 +190,7 @@ fn stub(
         })
         .collect();
     let mut extra_links = serde_json::Map::new();
-    for (reference, link) in carries {
+    for (reference, link) in extras.carries {
         if let Value::Array(links) = extra_links
             .entry((*reference).to_owned())
             .or_insert_with(|| json!([]))
@@ -198,13 +198,23 @@ fn stub(
             links.push(json!(link));
         }
     }
+    let by_ref = |pairs: &[(&str, Value)]| {
+        Value::Object(
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                .collect(),
+        )
+    };
     format!(
-        "#!/bin/sh\nexec jq -c --arg tracker '{TRACKER}' --argjson states '{}' --argjson updated '{}' --argjson closed '{}' --argjson closing '{}' --argjson carries '{}' -f '{}'\n",
+        "#!/bin/sh\nexec jq -c --arg tracker '{TRACKER}' --argjson states '{}' --argjson updated '{}' --argjson closed '{}' --argjson closing '{}' --argjson carries '{}' --argjson activity '{}' --argjson later '{}' -f '{}'\n",
         map(states),
-        map(updated),
-        map(closed),
+        map(extras.updated),
+        map(extras.closed),
         Value::Object(said),
         Value::Object(extra_links),
+        by_ref(&extras.activity),
+        by_ref(&extras.later),
         program.display()
     )
 }
@@ -231,6 +241,12 @@ struct Extras<'a> {
     carries: &'a [(&'a str, &'a str)],
     /// Calendar events the store holds beside `stored`, of a calendar source the tree gains.
     calendar: Vec<Value>,
+    /// The activity entries the context source gives an item to a read that names a `since`, by
+    /// its `ref`, each a JSON array of the program's entries.
+    activity: Vec<(&'a str, Value)>,
+    /// The later changes the context source gives an item to a read that asks `later`, by its
+    /// `ref`.
+    later: Vec<(&'a str, Value)>,
 }
 
 /// The reason the stand-in model gives until a test sets another answer.
@@ -422,17 +438,7 @@ fn fixture(
     let program = root.join("context-stub");
     let jq_program = root.join("context-stub.jq");
     std::fs::write(&jq_program, STUB_PROGRAM)?;
-    write_executable(
-        &program,
-        &stub(
-            &jq_program,
-            states,
-            extras.updated,
-            extras.closed,
-            extras.closing,
-            extras.carries,
-        ),
-    )?;
+    write_executable(&program, &stub(&jq_program, states, extras))?;
     let mut config = std::fs::read_to_string(tree.join("ctx.toml"))?;
     // The key pattern takes an ask's pointer whole before a bare key, as a tree whose tracker
     // names asks by `<scheme>://<key>/ask/<id>` sets it, since a link prefix is a web address.
@@ -655,12 +661,14 @@ fn ran(run: &Local) -> String {
 }
 
 /// A proxy in front of a server's local door. It hands each request on and its answer back,
-/// and records the argv of each `/v1/command` and the path of each record put. `before` runs
-/// before a request goes on, and `after` may change its answer.
+/// and records the argv of each `/v1/command`, the path of each record put and the target of
+/// each `/v1/context` read. `before` runs before a request goes on, and `after` may change its
+/// answer.
 struct Proxy {
     origin: String,
     commands: Arc<Mutex<Vec<Vec<String>>>>,
     puts: Arc<Mutex<Vec<String>>>,
+    contexts: Arc<Mutex<Vec<String>>>,
 }
 
 type Before = Box<dyn Fn(&Recorded) -> Result<()> + Send + Sync>;
@@ -670,7 +678,12 @@ impl Proxy {
     fn start(target: SocketAddr, before: Before, after: After) -> Result<Self> {
         let commands = Arc::new(Mutex::new(Vec::new()));
         let puts = Arc::new(Mutex::new(Vec::new()));
-        let (seen_commands, seen_puts) = (Arc::clone(&commands), Arc::clone(&puts));
+        let contexts = Arc::new(Mutex::new(Vec::new()));
+        let (seen_commands, seen_puts, seen_contexts) = (
+            Arc::clone(&commands),
+            Arc::clone(&puts),
+            Arc::clone(&contexts),
+        );
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(300))
             .no_proxy()
@@ -693,6 +706,12 @@ impl Proxy {
                     .map_err(|_| anyhow!("the put log is poisoned"))?
                     .push(path);
             }
+            if request.path == "/v1/context" {
+                seen_contexts
+                    .lock()
+                    .map_err(|_| anyhow!("the context log is poisoned"))?
+                    .push(request.target.clone());
+            }
             before(request)?;
             let answer = forward(&http, target, request, body)?;
             after(request, answer)
@@ -701,6 +720,7 @@ impl Proxy {
             origin: format!("http://{address}"),
             commands,
             puts,
+            contexts,
         })
     }
 
@@ -718,6 +738,15 @@ impl Proxy {
             .commands
             .lock()
             .map_err(|_| anyhow!("the command log is poisoned"))?
+            .clone())
+    }
+
+    /// The target of each `/v1/context` read so far, its query among it.
+    fn contexts(&self) -> Result<Vec<String>> {
+        Ok(self
+            .contexts
+            .lock()
+            .map_err(|_| anyhow!("the context log is poisoned"))?
             .clone())
     }
 

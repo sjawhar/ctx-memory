@@ -468,6 +468,23 @@ impl Eligibility {
         self.schemes.contains_key(scheme_of(pointer))
     }
 
+    /// The agent login patterns and signatures of every GitHub source of the tree, by which
+    /// [`GithubAgents::kind`] tells who wrote a comment the context source reads.
+    #[must_use]
+    pub fn github_agents(&self) -> GithubAgents {
+        let mut told = GithubAgents::default();
+        for scheme in self.schemes.values() {
+            if let Scheme::Github {
+                agents, signatures, ..
+            } = scheme
+            {
+                told.agents.extend(agents.iter().cloned());
+                told.signatures.extend(signatures.iter().cloned());
+            }
+        }
+        told
+    }
+
     /// A hash of every setting that decides a verdict, 0 for the rule that keeps everything, so
     /// two rules with the same fingerprint judge every record alike in one release of ctx. It
     /// hashes no code: another release may judge a record differently under the same settings,
@@ -756,6 +773,32 @@ fn account_kind(agents: &[String], login: Option<&str>, user_type: Option<&str>)
         AuthorKind::Agent
     } else {
         AuthorKind::Person
+    }
+}
+
+/// The agent login patterns and signatures of a tree's GitHub sources, lowercased patterns in
+/// which `*` stands for any run of characters ([`Eligibility::github_agents`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GithubAgents {
+    agents: Vec<String>,
+    signatures: Vec<String>,
+}
+
+impl GithubAgents {
+    /// Who wrote `text` on GitHub as `login`, whose account GitHub calls `user_type`: a bot when
+    /// GitHub says so or the login ends in `[bot]`; with no agent pattern and no signature, which
+    /// cannot tell an agent from a person, unknown; else an agent when a pattern matches the login
+    /// or the text ends with a signature, and a person otherwise.
+    #[must_use]
+    pub fn kind(&self, login: &str, user_type: Option<&str>, text: &str) -> AuthorKind {
+        let account = account_kind(&self.agents, Some(login), user_type);
+        if account == AuthorKind::Bot {
+            return account;
+        }
+        if self.agents.is_empty() && self.signatures.is_empty() {
+            return AuthorKind::Unknown;
+        }
+        text_kind(account, &self.signatures, text)
     }
 }
 

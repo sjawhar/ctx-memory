@@ -115,7 +115,7 @@ pub enum Command {
         named: bool,
     },
     /// List open decisions, commitments, and questions, or with --kind meeting the meetings
-    /// still open or scheduled.
+    /// still open or scheduled, or with --kind standing the decided decisions and live metrics.
     Open {
         /// List this kind of record in place of the open items: `meeting` lists the meetings
         /// whose status is `open` or `scheduled`, whatever their date, by date, each with its
@@ -124,7 +124,10 @@ pub enum Command {
         /// `sources` list and the `source` of each of its `quotes`. `--threads` is the list of
         /// the threads it cites. The other filters apply to them as to any item: `--overdue`
         /// still keeps the items past their `revisit_by` or `due`, not the meetings whose date
-        /// passed.
+        /// passed. `standing` lists the records that stand until something newer changes them:
+        /// the decisions whose status is `decided` and the metrics whose status is `current`,
+        /// `active` or `open`, each with its days past `revisit_by` or `due`; it needs a server
+        /// of protocol 7 or later.
         #[arg(long, value_enum)]
         kind: Option<OpenKind>,
         #[arg(

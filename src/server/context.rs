@@ -30,16 +30,38 @@ enum Ended {
     Expired,
 }
 
-/// What a caller may narrow a call to: fewer subjects and seconds than the limits.
+/// What a caller may narrow a call to: fewer subjects and seconds than the limits; and, on a
+/// record, tracked or raised read, what it asks of each item beside its state
+/// ([`context_source::Asks`]): `since`, an RFC 3339 time, and `later`.
 #[derive(serde::Deserialize)]
 pub struct Asked {
     max_subjects: Option<usize>,
     seconds: Option<u64>,
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    later: Option<bool>,
 }
 
 impl Asked {
     fn limits(&self) -> context_source::Limits {
         context_source::Limits::capped(self.max_subjects, self.seconds)
+    }
+
+    /// What the read asks beside the states, or why `since` is no RFC 3339 time.
+    fn asks(&self) -> Result<context_source::Asks, String> {
+        let since = match self.since.as_deref() {
+            None => None,
+            Some(since) => Some(
+                chrono::DateTime::parse_from_rfc3339(since)
+                    .map_err(|_| "since must be an RFC 3339 time".to_owned())?
+                    .with_timezone(&chrono::Utc),
+            ),
+        };
+        Ok(context_source::Asks {
+            since,
+            later: self.later.unwrap_or(false),
+        })
     }
 }
 
@@ -61,11 +83,19 @@ pub async fn window_context(
     Query(asked): Query<Asked>,
     headers: HeaderMap,
 ) -> Response {
+    if asked.since.is_some() || asked.later.is_some() {
+        return error_response(
+            &listener.shared,
+            StatusCode::BAD_REQUEST,
+            "since and later are for a record, tracked record or raised record",
+        );
+    }
     serve_context(
         listener,
         note,
         Scope::Window(window),
         asked.limits(),
+        context_source::Asks::default(),
         headers,
         CONTEXT_ROUTE,
     )
@@ -92,24 +122,39 @@ pub async fn scoped_context(
             "context needs exactly one nonempty thread, record, tracked record or raised record",
         ),
     };
+    let asks = match asked.asks() {
+        Ok(asks)
+            if matches!(scope, Scope::Thread(_)) && asks != context_source::Asks::default() =>
+        {
+            return error_response(
+                &listener.shared,
+                StatusCode::BAD_REQUEST,
+                "since and later are for a record, tracked record or raised record",
+            )
+        }
+        Ok(asks) => asks,
+        Err(why) => return error_response(&listener.shared, StatusCode::BAD_REQUEST, &why),
+    };
     serve_context(
         listener,
         note,
         scope,
         asked.limits(),
+        asks,
         headers,
         SCOPED_CONTEXT_ROUTE,
     )
     .await
 }
 
-/// Answers a request for the context of `scope`; `route` names it in the line of a request
-/// whose deadline passed.
+/// Answers a request for the context of `scope`, asking the program for what `asks` names; `route`
+/// names it in the line of a request whose deadline passed.
 async fn serve_context(
     listener: Listener,
     note: Note,
     scope: Scope,
     limits: context_source::Limits,
+    asks: context_source::Asks,
     headers: HeaderMap,
     route: &'static str,
 ) -> Response {
@@ -149,7 +194,16 @@ async fn serve_context(
                 }
             }
             match context_source::scope::prepare(&context, scope.as_deref(), limits) {
-                Ok(prepared) => prepared,
+                Ok(Some(mut prepared)) => {
+                    if asks != context_source::Asks::default() {
+                        prepared.asks = asks;
+                        prepared.authors =
+                            crate::eligibility::Eligibility::configured(&context.config)?
+                                .github_agents();
+                    }
+                    Some(prepared)
+                }
+                Ok(None) => None,
                 Err(error) => match error.downcast::<Refused>() {
                     Ok(refused) => return Ok(Ended::Refused(refused)),
                     Err(error) => return Err(error),

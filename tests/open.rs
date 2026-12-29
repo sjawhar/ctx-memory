@@ -930,9 +930,10 @@ fn open_without_a_kind_lists_no_meeting() -> Result<()> {
     Ok(())
 }
 
-/// `--kind` takes `meeting` alone: any other kind is a usage error that names the one it takes.
+/// `--kind` takes `meeting` or `standing` alone: any other kind is a usage error that names the
+/// ones it takes.
 #[test]
-fn kind_refuses_any_kind_but_meeting() -> Result<()> {
+fn kind_refuses_any_kind_but_meeting_or_standing() -> Result<()> {
     let root = meetings_tree(yesterday()?)?;
     let tree = root.to_str().context("test tree path is not valid UTF-8")?;
     let output = binary()
@@ -944,7 +945,10 @@ fn kind_refuses_any_kind_but_meeting() -> Result<()> {
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert_eq!(output.status.code(), Some(2), "{stderr}");
-    assert!(stderr.contains("[possible values: meeting]"), "{stderr}");
+    assert!(
+        stderr.contains("[possible values: meeting, standing]"),
+        "{stderr}"
+    );
     Ok(())
 }
 

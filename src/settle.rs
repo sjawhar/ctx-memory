@@ -58,11 +58,19 @@
 //! `--hourly` reads the open records each person the table names owns or waits on; `--daily`
 //! one of 24 slices of every open record and meeting, by the first byte of each path's SHA-256
 //! modulo 24, so a day of slices covers each once.
+//!
+//! With the table's `revisit` key, `--daily` judges its records with the revisit judge
+//! ([`revisit`]) in the matter judge's place: its slice also holds the decided decisions whose
+//! `revisit_by` passed and the live metrics (`ctx open --kind standing`), and the model may close
+//! a record, give it an item that tracks it, or add a note, on evidence newer than the newest
+//! message it cites, each piece quoted and checked in code. It needs a server of
+//! [`protocol::REVISIT_SINCE`] or later. `--hourly` is unchanged.
 
 mod edit;
 mod judge;
 mod matter;
 pub(crate) mod meeting;
+mod revisit;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -99,6 +107,26 @@ pub const CLOSED_BY_STATE: &str = "Closed by state:";
 /// settle it: `Still open: <ref> is <status>[, …] (read <UTC date>): <reason>`. A later pass knows
 /// by it that these items in these states were read, and no subject of a record is taken from it.
 pub const STILL_OPEN: &str = "Still open:";
+
+/// How the line starts that the revisit judge adds to a record it tracks or notes:
+/// `Revisited: <line> (read <UTC date>; cites <what it cites>)`. No subject of a record is taken
+/// from it.
+pub const REVISITED: &str = "Revisited:";
+
+/// How the line starts that the revisit judge adds to a record it closes, in the form of a
+/// [`REVISITED`] line. An open record that holds one was reopened after the judge closed it: the
+/// judge closes it again only on evidence newer than that line, and the hourly judge does not.
+pub const REVISIT_CLOSED: &str = "Revisited and closed:";
+
+/// Whether `line` is one `ctx settle` wrote with the model's words ([`STILL_OPEN`],
+/// [`REVISITED`], [`REVISIT_CLOSED`]): it names nothing the record tracks or rests on, so no
+/// subject of a record is taken from it.
+#[must_use]
+pub fn is_judged_line(line: &str) -> bool {
+    [STILL_OPEN, REVISITED, REVISIT_CLOSED]
+        .iter()
+        .any(|start| line.starts_with(start))
+}
 
 /// The calls in a row that fail past their retries before a pass asks the model no more and ends
 /// with exit code 1, so its runner tries it again.
@@ -238,17 +266,51 @@ pub struct Report {
     pub table: bool,
     pub dry_run: bool,
     pub closed: Vec<Closed>,
+    /// Whether the pass judged its records with the revisit judge.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub revisit: bool,
+    /// The records the revisit judge closed, tracked or noted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub revisited: Vec<Revisited>,
     pub unconfirmed: Vec<Unconfirmed>,
     /// The records and meetings the pass read and left as they were, those in `kept` among them.
     pub left: usize,
     /// The records the pass left open although their items are settled, and why: the model reads
     /// that they do not settle it, now or in an earlier pass, a pass closed it before and it was
-    /// reopened, or it changed after its item did.
+    /// reopened, or it changed after its item did; or the revisit judge left it, or one of its
+    /// checks refused what the model answered.
     pub kept: Vec<Noted>,
     pub unreadable: Vec<Noted>,
     /// Why the meeting rule read no meeting of the slice, when it read none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meetings_unread: Option<String>,
+}
+
+/// A record the revisit judge wrote: its verdict (close, track or note), the status a close gave
+/// it, the fields it set, its line, and each piece of evidence it rests on, quoted.
+#[derive(Debug, Serialize)]
+pub struct Revisited {
+    pub path: String,
+    pub verdict: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tracked_by: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revisit_by: Option<NaiveDate>,
+    pub line: String,
+    pub evidence: Vec<Cited>,
+}
+
+/// One piece of evidence a revisit rests on: its id in the request, the item, record or change
+/// it is of, what it is, and the words quoted from it.
+#[derive(Debug, Serialize)]
+pub struct Cited {
+    pub id: String,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub source: String,
+    pub quote: String,
 }
 
 /// A record the pass closed: its new status, each item that settled it, and the model's reason.
@@ -286,6 +348,7 @@ pub struct Noted {
 /// What the pass decided for one record or meeting.
 enum Verdict {
     Closed(Closed),
+    Revisited(Box<Revisited>),
     Unconfirmed(Unconfirmed),
     Left,
     /// Left open, for the reason given, though its items are settled.
@@ -309,8 +372,10 @@ fn failed(error: &anyhow::Error) -> Verdict {
 ///
 /// Returns an error, with nothing written, when a list the pass works from cannot be read: the
 /// rules, an `extract.toml` the meeting rule needs, an open list, the marker, or the meetings,
-/// which need a server of [`protocol::OPEN_KIND_SINCE`] or later; or when the table maps a record
-/// type and a setting the model call needs is missing. A record the pass cannot judge
+/// which need a server of [`protocol::OPEN_KIND_SINCE`] or later; when the table sets `revisit`
+/// for a daily pass and the server is older than [`protocol::REVISIT_SINCE`] or the revisit cache
+/// cannot be read; or when the table maps a record type or sets `revisit` and a setting the model
+/// call needs is missing. A record the pass cannot judge
 /// or write is no error: the report counts it unreadable, with why, and the outcome is exit code 1
 /// when the server or the model's service stopped answering, or the reads of more than half the
 /// records failed.
@@ -329,10 +394,13 @@ pub fn run(
     if let Some(rules) = read_rules(client)? {
         report.table = true;
         let maps_records = !(rules.table.commitment.is_empty() && rules.table.question.is_empty());
+        let revisits = arguments.daily && rules.table.revisit.is_some();
         let pass = Pass {
             client,
             session,
-            model: maps_records.then(Model::from_env).transpose()?,
+            model: (maps_records || revisits)
+                .then(Model::from_env)
+                .transpose()?,
             calls: RefCell::default(),
             failed_calls: Cell::new(0),
             unreached: Cell::new(false),
@@ -352,16 +420,33 @@ pub fn run(
                 .slice
                 .unwrap_or_else(|| Slice::Hour(u8::try_from(Utc::now().hour()).unwrap_or_default()))
         });
-        let records = pass.records(slice)?;
+        let revisit = match (revisits, &rules.table.revisit) {
+            (true, Some(config)) => {
+                Some(revisit::Revisit::configured(client, config, &rules.table)?)
+            }
+            _ => None,
+        };
+        report.revisit = revisit.is_some();
+        let records = pass.records(slice, revisit.is_some())?;
         let meetings = match (slice, &rules.table.meeting) {
             (Some(slice), Some(rule)) => Some((rule, pass.meetings(slice)?)),
             _ => None,
         };
         let (mut asked, mut failed) = (0_usize, 0_usize);
         for listed in records.values() {
-            let verdict = pass.within_reach(|| pass.settle_record(listed));
-            asked += usize::from(pass.rule(&listed.kind).is_some());
+            let verdict = match (&revisit, &pass.model) {
+                (Some(revisit), Some(model)) => {
+                    pass.within_reach(|| pass.revisit_record(revisit, model, listed))
+                }
+                _ => pass.within_reach(|| pass.settle_record(listed)),
+            };
+            asked += usize::from(revisit.is_some() || pass.rule(&listed.kind).is_some());
             failed += usize::from(matches!(verdict, Verdict::Failed(_)));
+            if let Some(revisit) = &revisit {
+                if let Err(error) = revisit.keep(&verdict, pass.dry_run) {
+                    writeln!(sink.err, "settle: {}", printable(&format!("{error:#}")))?;
+                }
+            }
             tally(&mut report, &listed.path, verdict);
             for call in pass.calls.borrow_mut().drain(..) {
                 writeln!(sink.err, "{call}")?;
@@ -403,6 +488,7 @@ fn tally(report: &mut Report, path: &str, verdict: Verdict) {
     };
     match verdict {
         Verdict::Closed(closed) => report.closed.push(closed),
+        Verdict::Revisited(revisited) => report.revisited.push(*revisited),
         Verdict::Unconfirmed(marked) => report.unconfirmed.push(marked),
         Verdict::Left => report.left += 1,
         Verdict::Kept(why) => {
@@ -413,8 +499,9 @@ fn tally(report: &mut Report, path: &str, verdict: Verdict) {
     }
 }
 
-/// Prints a pass's report: a line for each record closed, each meeting marked and each record
-/// it could not judge, then the counts.
+/// Prints a pass's report: a line for each record closed, each record the revisit judge wrote with
+/// a line for each piece of evidence it quotes, each meeting marked and each record it could not
+/// judge, then the counts.
 ///
 /// # Errors
 ///
@@ -439,6 +526,9 @@ pub fn print(report: &Report, out: &mut dyn Write) -> std::io::Result<()> {
             printable(&items.join(", ")),
             printable(&closed.reason)
         )?;
+    }
+    for revisited in &report.revisited {
+        print_revisited(revisited, out)?;
     }
     for kept in &report.kept {
         writeln!(
@@ -471,9 +561,14 @@ pub fn print(report: &Report, out: &mut dyn Write) -> std::io::Result<()> {
     if report.dry_run {
         writeln!(out, "settle: dry run; nothing was written")?;
     }
+    let revisited = if report.revisit {
+        format!("{} revisited, ", report.revisited.len())
+    } else {
+        String::new()
+    };
     writeln!(
         out,
-        "settle: {} closed, {} unconfirmed, {} left, {} unreadable",
+        "settle: {} closed, {revisited}{} unconfirmed, {} left, {} unreadable",
         report.closed.len(),
         report.unconfirmed.len(),
         report.left,
@@ -481,11 +576,52 @@ pub fn print(report: &Report, out: &mut dyn Write) -> std::io::Result<()> {
     )
 }
 
-/// One record as `ctx open` lists it.
+/// Prints what the revisit judge wrote to one record: `settle: revisit <verdict> <path>: …`, then
+/// `settle:   <id> <ref> <source>: "<quote>"` for each piece of evidence.
+fn print_revisited(revisited: &Revisited, out: &mut dyn Write) -> std::io::Result<()> {
+    let mut fields = Vec::new();
+    if let Some(status) = &revisited.status {
+        fields.push(format!("status {status}"));
+    }
+    if !revisited.tracked_by.is_empty() {
+        fields.push(format!("tracked_by {}", revisited.tracked_by.join(", ")));
+    }
+    if let Some(day) = revisited.revisit_by {
+        fields.push(format!("revisit_by {day}"));
+    }
+    let fields = if fields.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", fields.join("; "))
+    };
+    writeln!(
+        out,
+        "settle: revisit {} {}{}: {}",
+        revisited.verdict,
+        printable(&revisited.path),
+        printable(&fields),
+        printable(&revisited.line)
+    )?;
+    for cited in &revisited.evidence {
+        writeln!(
+            out,
+            "settle:   {} {} {}: \"{}\"",
+            printable(&cited.id),
+            printable(&cited.reference),
+            cited.source,
+            printable(&cited.quote)
+        )?;
+    }
+    Ok(())
+}
+
+/// One record as `ctx open` lists it, and how many days it is past its `revisit_by` or `due`.
 #[derive(Debug, Deserialize)]
 struct ListedRecord {
     path: String,
     kind: String,
+    #[serde(default)]
+    days_overdue: Option<i64>,
 }
 
 /// One meeting as `ctx open --kind meeting --threads` lists it.
@@ -619,9 +755,14 @@ impl Pass<'_> {
             .map(|model| (rule, model))
     }
 
-    /// The open records the pass reads, by path: with no slice, those each person the table
-    /// names owns or waits on; with one, the slice of every open record.
-    fn records(&self, slice: Option<Slice>) -> Result<BTreeMap<String, ListedRecord>> {
+    /// The records the pass reads, by path: with no slice, the open records each person the table
+    /// names owns or waits on; with one, the slice of every open record, and, with `standing`, of
+    /// every live metric and every decided decision past its `revisit_by`.
+    fn records(
+        &self,
+        slice: Option<Slice>,
+        standing: bool,
+    ) -> Result<BTreeMap<String, ListedRecord>> {
         let mut records = BTreeMap::new();
         let mut add = |listed: Vec<ListedRecord>| {
             for item in listed {
@@ -636,11 +777,23 @@ impl Pass<'_> {
                     }
                 }
             }
-            Some(slice) => add(self
-                .listed(&["open"])?
-                .into_iter()
-                .filter(|item: &ListedRecord| in_slice(slice, &item.path))
-                .collect()),
+            Some(slice) => {
+                add(self
+                    .listed(&["open"])?
+                    .into_iter()
+                    .filter(|item: &ListedRecord| in_slice(slice, &item.path))
+                    .collect());
+                if standing {
+                    add(self
+                        .listed(&["open", "--kind", "standing"])?
+                        .into_iter()
+                        .filter(|item: &ListedRecord| {
+                            in_slice(slice, &item.path)
+                                && (item.kind == "metric" || item.days_overdue.is_some())
+                        })
+                        .collect());
+                }
+            }
         }
         Ok(records)
     }

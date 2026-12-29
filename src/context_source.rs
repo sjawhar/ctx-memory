@@ -7,6 +7,18 @@
 //! A raised read ([`Scope::Raised`]) also sends `"closing": true`, which asks for one more field of
 //! each closed issue, `closing`: what the person who closed it wrote there as they closed it; and
 //! `closing_at`, the time of the first of those words, or of the close when that came first.
+//! A read that [`Asks`] for them also sends `"since": <RFC 3339 time>`, which asks for each item's
+//! `activity`, the comments and answers written after that time, each `{at, author, author_type,
+//! text, link, last_line}`, `last_line` the last line of the whole text, by which a text cut
+//! short still shows its signature; and `"later_of": [<subject>…]`, which asks each merged change
+//! one of those subjects names for `later_changes`, the merged pull requests after it that changed
+//! one of its files, each `{ref, title, merged_at, link, body}`, with `later_omitted`, the count
+//! of those it left out. A record read names in `later_of` only the subjects of the record's own
+//! text and the GitHub items its sources are messages on, never one a thread it cites only
+//! mentions. Each
+//! activity entry's `author_kind` is the server's, by the tree's GitHub agent patterns and
+//! signatures ([`crate::eligibility::GithubAgents`]) read on `last_line`, or on the text when
+//! the program gives none, never the program's.
 //! A subject is a key the configured pattern matches or a web address under a configured
 //! prefix. A window uses the messages `ctx pending` lists of it, each by the record that stands
 //! for it (of a window worked in pages, the page `ctx pending` lists), and every open record's
@@ -30,11 +42,12 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::ContextSourceConfig;
+use crate::eligibility::{AuthorKind, GithubAgents};
 use crate::pointer::{is_web_address, Schemes};
 use crate::proc;
 use crate::redact::{flattened, one_line};
@@ -114,6 +127,23 @@ const CLOSING_CHARS: usize = 4000;
 const MAX_LINKS: usize = 10;
 /// The most characters of the reason a program gives for being unavailable.
 const REASON_CHARS: usize = 200;
+/// The most characters of one activity entry's text, or of a later change's body: what is past
+/// it is cut.
+pub const ENTRY_CHARS: usize = 600;
+/// The most activity entries of an item kept from each end: its earliest and its newest.
+pub const ENTRIES_EACH_END: usize = 6;
+/// The most bytes the activity and the later changes of one answer's items take together.
+pub const ACTIVITY_BYTES: usize = 12 * 1024;
+/// The most later changes one item keeps.
+pub const MAX_LATER_CHANGES: usize = 5;
+
+/// What a read asks of the program beyond the items' states: each item's activity after
+/// `since`, and, with `later`, a merged change's later changes. The default asks neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Asks {
+    pub since: Option<DateTime<Utc>>,
+    pub later: bool,
+}
 
 /// What the program is sent on standard input.
 #[derive(Serialize)]
@@ -122,6 +152,12 @@ struct Request<'a> {
     subjects: &'a [String],
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     closing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since: Option<String>,
+    /// The subjects whose merged changes' later changes to read: the record's own, never one a
+    /// thread it cites only mentions. Empty asks for none.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    later_of: &'a [String],
 }
 
 /// What the program prints, before it is cleaned. Unknown fields are ignored, so a program
@@ -132,6 +168,9 @@ struct Answer {
     items: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     unavailable: Option<serde_json::Value>,
+    /// How many items the program gave without the activity and later changes asked of them.
+    #[serde(default)]
+    activity_dropped: usize,
 }
 
 /// One item as the program printed it: `ref`, `title` and `status` are required.
@@ -151,6 +190,73 @@ struct RawItem {
     closing_at: Option<String>,
     #[serde(default)]
     links: Vec<String>,
+    #[serde(default)]
+    activity: Vec<serde_json::Value>,
+    /// How many entries between the earliest and the newest the program left out.
+    #[serde(default)]
+    activity_omitted: usize,
+    #[serde(default)]
+    later_changes: Vec<serde_json::Value>,
+    /// How many later changes the program may have missed past its own bounds.
+    #[serde(default)]
+    later_omitted: usize,
+}
+
+/// One activity entry as the program printed it.
+#[derive(Deserialize)]
+struct RawEntry {
+    at: String,
+    author: String,
+    #[serde(default)]
+    author_type: Option<String>,
+    text: String,
+    #[serde(default)]
+    link: Option<String>,
+    /// The last line of the raw text that is not blank, before the program cut or joined it,
+    /// with its leading white space: where an agent signs. A program that gives none leaves the
+    /// signature to be read from `text`.
+    #[serde(default)]
+    last_line: Option<String>,
+}
+
+/// One later change as the program printed it.
+#[derive(Deserialize)]
+struct RawChange {
+    #[serde(rename = "ref")]
+    reference: String,
+    title: String,
+    merged_at: String,
+    link: String,
+    #[serde(default)]
+    body: String,
+}
+
+/// A comment or an answer written on an item after the time a read asked from, cleaned.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Activity {
+    /// When it was written, RFC 3339 in UTC.
+    pub at: String,
+    pub author: String,
+    /// Who the server reads the author as: a person, an agent, a bot, or unknown.
+    pub author_kind: AuthorKind,
+    /// At most [`ENTRY_CHARS`] characters on one line; empty when the program blanked it.
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+/// A merged pull request after a merged change that changed one of its files, cleaned.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LaterChange {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub title: String,
+    /// When it merged, RFC 3339 in UTC.
+    pub merged_at: String,
+    pub link: String,
+    /// The start of its description, at most [`ENTRY_CHARS`] characters on one line.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
 }
 
 /// One thing the context source knows about, cleaned.
@@ -178,10 +284,24 @@ pub struct Item {
     /// ask's issue page.
     #[serde(default)]
     pub links: Vec<String>,
+    /// For a read that asked `since`, the comments and answers after it, oldest first: at most
+    /// [`ENTRIES_EACH_END`] of the earliest and as many of the newest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activity: Vec<Activity>,
+    /// How many entries between the earliest and the newest were left out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub activity_omitted: usize,
+    /// For a read that asked `later`, of a merged change, the merged pull requests after it that
+    /// changed one of its files, at most [`MAX_LATER_CHANGES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later_changes: Vec<LaterChange>,
+    /// How many later changes the program may have missed past its own bounds on what it reads.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub later_omitted: usize,
 }
 
 /// The context of one window, as `GET /v1/windows/<id>/context` and `ctx context` answer it.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct WindowContext {
     pub window: String,
     pub subjects: Vec<String>,
@@ -197,6 +317,10 @@ pub struct WindowContext {
     /// for any other scope, or a record that cites no stored message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest_cited: Option<CitedMessage>,
+    /// The items whose activity and later changes were left out, past [`ACTIVITY_BYTES`] or the
+    /// answer's size: their states stand, and what was written on them is not all there.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub activity_dropped: usize,
     /// Why there is no context: the program failed, or said it could not answer. No change
     /// may rest on context while this is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,6 +350,7 @@ impl WindowContext {
             dropped: 0,
             subjects_dropped: 0,
             newest_cited: None,
+            activity_dropped: 0,
             unavailable: None,
         }
     }
@@ -328,6 +453,11 @@ pub struct Prepared {
     pub newest_cited: Option<CitedMessage>,
     /// Whether to ask what was written as each closed issue closed.
     pub closing: bool,
+    /// What else to ask of each item, and the rule that reads who wrote its activity.
+    pub asks: Asks,
+    /// The subjects whose later changes a read that asks `later` reads: a record's own.
+    pub later_of: Vec<String>,
+    pub authors: GithubAgents,
 }
 
 /// Runs the context source for one window and answers with what it said, cleaned, or with
@@ -345,6 +475,9 @@ pub fn read(prepared: Prepared) -> WindowContext {
         seconds,
         newest_cited,
         closing,
+        asks,
+        later_of,
+        authors,
     } = prepared;
     // What the items may take: the answer's cap less everything else it holds, with room for
     // the largest `dropped` count and `unavailable` reason it can carry.
@@ -354,6 +487,7 @@ pub fn read(prepared: Prepared) -> WindowContext {
         items: Vec::new(),
         dropped: usize::MAX,
         subjects_dropped: usize::MAX,
+        activity_dropped: usize::MAX,
         newest_cited: Some(CitedMessage {
             pointer: "x".repeat(LINK_CHARS),
             ts: DateTime::<Utc>::MAX_UTC,
@@ -362,24 +496,40 @@ pub fn read(prepared: Prepared) -> WindowContext {
     })
     .map_or(ANSWER_BYTES, |json| json.len());
     let budget = ANSWER_BYTES.saturating_sub(envelope);
-    let (items, dropped, unavailable, detail) = if subjects.is_empty() {
-        (Vec::new(), 0, None, None)
+    let (items, dropped, activity_dropped, unavailable, detail) = if subjects.is_empty() {
+        (Vec::new(), 0, 0, None, None)
     } else if seconds == 0 {
         let reason = "the caller's time for context ran out".to_owned();
-        (Vec::new(), 0, Some(reason.clone()), Some(reason))
+        (Vec::new(), 0, 0, Some(reason.clone()), Some(reason))
     } else {
         let request = Request {
             window: &window,
             subjects: &subjects,
             closing,
+            since: asks
+                .since
+                .map(|since| since.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            later_of: if asks.later { &later_of } else { &[] },
         };
-        match call(&config, &request, &schemes, budget, seconds) {
-            Ok((items, dropped, unavailable)) => (items, dropped, unavailable.clone(), unavailable),
+        let cleaning = Cleaning {
+            schemes: &schemes,
+            closing,
+            asks,
+            authors: &authors,
+        };
+        match call(&config, &request, &cleaning, budget, seconds) {
+            Ok(called) => (
+                called.items,
+                called.dropped,
+                called.activity_dropped,
+                called.unavailable.clone(),
+                called.unavailable,
+            ),
             Err(failure) => {
                 if let Some(line) = &failure.stderr {
                     eprintln!("{}", relay_line(&window, &config, &failure.reason, line));
                 }
-                (Vec::new(), 0, Some(failure.reason), Some(failure.detail))
+                (Vec::new(), 0, 0, Some(failure.reason), Some(failure.detail))
             }
         }
     };
@@ -390,6 +540,7 @@ pub fn read(prepared: Prepared) -> WindowContext {
         dropped,
         subjects_dropped,
         newest_cited,
+        activity_dropped,
         unavailable,
     };
     eprintln!(
@@ -464,12 +615,28 @@ impl Failure {
     }
 }
 
-type Called = (Vec<Item>, usize, Option<String>);
+/// What one run of the program gave: its items, how many were left out, the items whose activity
+/// and later changes were left out, and why it could not answer, if it said so.
+struct Called {
+    items: Vec<Item>,
+    dropped: usize,
+    activity_dropped: usize,
+    unavailable: Option<String>,
+}
+
+/// What cleaning an answer reads beside the answer: the pointer schemes the tree's sources own,
+/// what the read asked for, and the rule that reads who wrote an activity entry.
+struct Cleaning<'a> {
+    schemes: &'a Schemes,
+    closing: bool,
+    asks: Asks,
+    authors: &'a GithubAgents,
+}
 
 fn call(
     config: &ContextSourceConfig,
     asked: &Request<'_>,
-    schemes: &Schemes,
+    cleaning: &Cleaning<'_>,
     budget: usize,
     seconds: u64,
 ) -> Result<Called, Failure> {
@@ -538,7 +705,12 @@ fn call(
         Some(_) => Some("the context source said it could not answer".to_owned()),
     };
     if unavailable.is_some() {
-        return Ok((Vec::new(), 0, unavailable));
+        return Ok(Called {
+            items: Vec::new(),
+            dropped: 0,
+            activity_dropped: 0,
+            unavailable,
+        });
     }
     let Some(raw) = answer.items else {
         return Err(Failure::new(
@@ -546,27 +718,30 @@ fn call(
             "its answer has neither items nor unavailable",
         ));
     };
-    let (items, dropped) = clean(raw, schemes, budget, asked.closing);
-    Ok((items, dropped, None))
+    let mut called = clean(raw, cleaning, budget);
+    // The items whose activity and later changes the program itself left out, past its bounds.
+    called.activity_dropped = called
+        .activity_dropped
+        .saturating_add(answer.activity_dropped);
+    Ok(called)
 }
 
 /// The items a program answered with, each cleaned, while they take at most `budget` bytes,
 /// and how many were left out. An item that is not an object with a text `ref`, `title` and
-/// `status` is left out too.
-fn clean(
-    raw: Vec<serde_json::Value>,
-    schemes: &Schemes,
-    budget: usize,
-    closing: bool,
-) -> (Vec<Item>, usize) {
+/// `status` is left out too. Every item comes before any item's activity and later changes:
+/// those join their item while the answer has room and the answer's together take at most
+/// [`ACTIVITY_BYTES`], with as many of its entries and changes as fit ([`fitted`]); an item they
+/// cannot join even as counts is counted.
+fn clean(raw: Vec<serde_json::Value>, cleaning: &Cleaning<'_>, budget: usize) -> Called {
     let mut items = Vec::new();
+    let mut extras = Vec::new();
     let mut dropped = 0;
     let mut bytes = 2;
     for raw in raw {
-        let Some(item) = Some(raw)
+        let Some((item, extra)) = Some(raw)
             .filter(serde_json::Value::is_object)
             .and_then(|raw| serde_json::from_value::<RawItem>(raw).ok())
-            .and_then(|raw| clean_item(raw, schemes, closing))
+            .and_then(|raw| clean_item(raw, cleaning))
         else {
             dropped += 1;
             continue;
@@ -578,21 +753,87 @@ fn clean(
         }
         bytes += size;
         items.push(item);
+        extras.push(extra);
     }
-    (items, dropped)
+    let mut activity_dropped = 0;
+    let mut activity_bytes = 0;
+    for (item, extra) in items.iter_mut().zip(extras) {
+        if extra.is_empty() {
+            continue;
+        }
+        let room = budget
+            .saturating_sub(bytes)
+            .min(ACTIVITY_BYTES.saturating_sub(activity_bytes));
+        let Some((joined, added)) = fitted(item, extra, room) else {
+            activity_dropped += 1;
+            continue;
+        };
+        bytes += added;
+        activity_bytes += added;
+        *item = joined;
+    }
+    Called {
+        items,
+        dropped,
+        activity_dropped,
+        unavailable: None,
+    }
+}
+
+/// `item` with `extra` joined, and the bytes that adds, at most `room`: while it adds more, an
+/// activity entry from the middle (the earliest and newest stay) or else the oldest later change
+/// goes, the longer list first, each counted in its item's `activity_omitted` or
+/// `later_omitted`. `None` when not even the counts alone fit.
+fn fitted(item: &Item, mut extra: Extra, room: usize) -> Option<(Item, usize)> {
+    let before = item_bytes(item);
+    loop {
+        let mut joined = item.clone();
+        joined.activity.clone_from(&extra.activity);
+        joined.activity_omitted = extra.omitted;
+        joined.later_changes.clone_from(&extra.later);
+        joined.later_omitted = extra.later_omitted;
+        let added = item_bytes(&joined).saturating_sub(before);
+        if added <= room {
+            return Some((joined, added));
+        }
+        if !extra.activity.is_empty() && extra.activity.len() >= extra.later.len() {
+            extra.activity.remove(extra.activity.len() / 2);
+            extra.omitted = extra.omitted.saturating_add(1);
+        } else if extra.later.pop().is_some() {
+            extra.later_omitted = extra.later_omitted.saturating_add(1);
+        } else {
+            return None;
+        }
+    }
 }
 
 fn item_bytes(item: &Item) -> usize {
     serde_json::to_vec(item).map_or(usize::MAX, |json| json.len())
 }
 
+/// An item's activity and later changes, cleaned, before they join it.
+#[derive(Default)]
+struct Extra {
+    activity: Vec<Activity>,
+    omitted: usize,
+    later: Vec<LaterChange>,
+    later_omitted: usize,
+}
+
+impl Extra {
+    fn is_empty(&self) -> bool {
+        self.activity.is_empty() && self.later.is_empty() && self.later_omitted == 0
+    }
+}
+
 /// One item cleaned: every field on one line with no control character and cut to its size,
 /// only whole `https://` web addresses and single pointers of a configured source among its
 /// links, and the whole without its `closing` under [`ITEM_BYTES`], its last links left out until it
 /// is. `closing` stays only when the read asked for it (`closing`), it has a `closing_at` and it is
-/// at most [`CLOSING_CHARS`] characters. `None` for an item with no `ref`, or one still too large
-/// without links.
-fn clean_item(raw: RawItem, schemes: &Schemes, closing: bool) -> Option<Item> {
+/// at most [`CLOSING_CHARS`] characters. Its activity and later changes come apart
+/// ([`clean_activity`], [`clean_later`]). `None` for an item with no `ref`, or one still too
+/// large without links.
+fn clean_item(raw: RawItem, cleaning: &Cleaning<'_>) -> Option<(Item, Extra)> {
     let reference = single_line(&raw.reference, FIELD_CHARS);
     if reference.is_empty() {
         return None;
@@ -600,17 +841,14 @@ fn clean_item(raw: RawItem, schemes: &Schemes, closing: bool) -> Option<Item> {
     let mut links: Vec<String> = Vec::new();
     for link in raw.links {
         let link = link.trim();
-        let https = link
-            .get(..8)
-            .is_some_and(|start| start.eq_ignore_ascii_case("https://"))
-            && is_web_address(link);
         let pointer = !link.chars().any(char::is_control)
-            && schemes
+            && cleaning
+                .schemes
                 .parse(link)
                 .is_some_and(|parsed| parsed.to_string() == link);
         if links.len() < MAX_LINKS
             && link.chars().count() <= LINK_CHARS
-            && (https || pointer)
+            && (is_https(link) || pointer)
             && !links.iter().any(|kept| kept == link)
         {
             links.push(link.to_owned());
@@ -629,20 +867,140 @@ fn clean_item(raw: RawItem, schemes: &Schemes, closing: bool) -> Option<Item> {
         closing: None,
         closing_at: None,
         links,
+        activity: Vec::new(),
+        activity_omitted: 0,
+        later_changes: Vec::new(),
+        later_omitted: 0,
     };
     while item_bytes(&item) > ITEM_BYTES {
         item.links.pop()?;
     }
     let said = raw
         .closing
-        .filter(|_| closing)
+        .filter(|_| cleaning.closing)
         .map(|text| single_line(&text, usize::MAX))
         .filter(|text| !text.is_empty() && text.chars().count() <= CLOSING_CHARS);
     if let (Some(text), Some(at)) = (said, time(raw.closing_at)) {
         item.closing = Some(text);
         item.closing_at = Some(at);
     }
-    Some(item)
+    let mut extra = Extra::default();
+    if let Some(since) = cleaning.asks.since {
+        let github = item.links.first().is_some_and(|own| is_github(own));
+        let authors = github.then_some(cleaning.authors);
+        (extra.activity, extra.omitted) = clean_activity(raw.activity, since, authors);
+        // The program may have left out entries between the ends already.
+        extra.omitted = extra.omitted.saturating_add(raw.activity_omitted);
+    }
+    if cleaning.asks.later {
+        extra.later = clean_later(raw.later_changes);
+        extra.later_omitted = raw.later_omitted;
+    }
+    Some((item, extra))
+}
+
+/// Whether `link` is a whole `https://` web address.
+fn is_https(link: &str) -> bool {
+    link.get(..8)
+        .is_some_and(|start| start.eq_ignore_ascii_case("https://"))
+        && is_web_address(link)
+}
+
+/// Whether `link` is a page on GitHub.
+fn is_github(link: &str) -> bool {
+    link.get(..19)
+        .is_some_and(|start| start.eq_ignore_ascii_case("https://github.com/"))
+}
+
+/// `raw` as a time: an RFC 3339 time, in UTC.
+fn utc(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
+}
+
+/// The activity entries of `raw` written after `since`, oldest first, each on one line cut to
+/// [`ENTRY_CHARS`]: the [`ENTRIES_EACH_END`] earliest and as many newest, and how many between
+/// were left out. An entry that is no object of the entry's shape, has no RFC 3339 time or no
+/// author is left out. Its author is read by `authors`, the rule of a GitHub item, and is unknown
+/// on any other item.
+fn clean_activity(
+    raw: Vec<serde_json::Value>,
+    since: DateTime<Utc>,
+    authors: Option<&GithubAgents>,
+) -> (Vec<Activity>, usize) {
+    let mut entries: Vec<(DateTime<Utc>, Activity)> = raw
+        .into_iter()
+        .filter_map(|raw| serde_json::from_value::<RawEntry>(raw).ok())
+        .filter_map(|raw| {
+            let at = utc(&raw.at).filter(|at| *at > since)?;
+            let author = single_line(&raw.author, FIELD_CHARS);
+            if author.is_empty() {
+                return None;
+            }
+            let author_type = raw.author_type.as_deref().map(str::trim);
+            // The program's last raw line, where it gives one: what it sends as `text` may be cut
+            // or joined into one line, which would lose a signature on the last line.
+            let signed = raw.last_line.as_deref().unwrap_or(&raw.text);
+            let author_kind = authors.map_or(AuthorKind::Unknown, |authors| {
+                authors.kind(&author, author_type, signed)
+            });
+            let link = raw
+                .link
+                .map(|link| link.trim().to_owned())
+                .filter(|link| is_https(link) && link.chars().count() <= LINK_CHARS);
+            Some((
+                at,
+                Activity {
+                    at: at.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+                    author,
+                    author_kind,
+                    text: single_line(&raw.text, ENTRY_CHARS),
+                    link,
+                },
+            ))
+        })
+        .collect();
+    entries.sort_by_key(|(at, _)| *at);
+    let omitted = entries.len().saturating_sub(2 * ENTRIES_EACH_END);
+    if omitted > 0 {
+        entries.drain(ENTRIES_EACH_END..ENTRIES_EACH_END + omitted);
+    }
+    (
+        entries.into_iter().map(|(_, entry)| entry).collect(),
+        omitted,
+    )
+}
+
+/// The later changes of `raw`, newest first, at most [`MAX_LATER_CHANGES`]: each with a `ref`,
+/// an RFC 3339 `merged_at` and an `https://` link, every field on one line cut to its size, its
+/// body to [`ENTRY_CHARS`]. One without them is left out.
+fn clean_later(raw: Vec<serde_json::Value>) -> Vec<LaterChange> {
+    let mut changes: Vec<(DateTime<Utc>, LaterChange)> = raw
+        .into_iter()
+        .filter_map(|raw| serde_json::from_value::<RawChange>(raw).ok())
+        .filter_map(|raw| {
+            let merged = utc(&raw.merged_at)?;
+            let reference = single_line(&raw.reference, FIELD_CHARS);
+            let link = raw.link.trim().to_owned();
+            if reference.is_empty() || !is_https(&link) || link.chars().count() > LINK_CHARS {
+                return None;
+            }
+            Some((
+                merged,
+                LaterChange {
+                    reference,
+                    title: single_line(&raw.title, TITLE_CHARS),
+                    merged_at: merged.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+                    link,
+                    body: single_line(&raw.body, ENTRY_CHARS),
+                },
+            ))
+        })
+        .collect();
+    changes.sort_by_key(|(merged, _)| std::cmp::Reverse(*merged));
+    changes.truncate(MAX_LATER_CHANGES);
+    changes.into_iter().map(|(_, change)| change).collect()
 }
 
 /// Prints a window's context for a person: one line per item, then its links.
@@ -672,6 +1030,37 @@ pub fn print(answer: &WindowContext, out: &mut dyn std::io::Write) -> std::io::R
         }
         if let Some(closing) = &item.closing {
             writeln!(out, "     closed with: {closing}")?;
+        }
+        for entry in &item.activity {
+            writeln!(
+                out,
+                "     {} {} ({}): {}",
+                entry.at,
+                entry.author,
+                entry.author_kind.name(),
+                entry.text
+            )?;
+        }
+        if item.activity_omitted > 0 {
+            writeln!(
+                out,
+                "     ({} more entries left out)",
+                item.activity_omitted
+            )?;
+        }
+        for change in &item.later_changes {
+            writeln!(
+                out,
+                "     later: {} merged {}: {}",
+                change.reference, change.merged_at, change.title
+            )?;
+        }
+        if item.later_omitted > 0 {
+            writeln!(
+                out,
+                "     ({} later changes may be missing)",
+                item.later_omitted
+            )?;
         }
     }
     Ok(())
@@ -713,11 +1102,27 @@ mod tests {
         }
     }
 
+    /// What [`clean`] reads beside the answer: no source scheme, `closing` and `asks`.
+    fn cleaning<'a>(
+        schemes: &'a Schemes,
+        authors: &'a GithubAgents,
+        closing: bool,
+        asks: Asks,
+    ) -> Cleaning<'a> {
+        Cleaning {
+            schemes,
+            closing,
+            asks,
+            authors,
+        }
+    }
+
     /// Every field is one line with no control character, a title is cut to
     /// [`TITLE_CHARS`], and only whole `https://` addresses and configured-source pointers
     /// stay among the links.
     #[test]
     fn an_item_is_cleaned_and_cut() -> Result<()> {
+        let (schemes, authors) = (Schemes::new(Vec::new()), GithubAgents::default());
         let item = clean_item(
             RawItem {
                 reference: "OPS-1\u{1b}[2J".to_owned(),
@@ -736,11 +1141,14 @@ mod tests {
                     "github:example-org/repo#12".to_owned(),
                     "github:example-org/repo#12 and more".to_owned(),
                 ],
+                activity: Vec::new(),
+                activity_omitted: 0,
+                later_changes: Vec::new(),
+                later_omitted: 0,
             },
-            &Schemes::new(Vec::new()),
-            false,
+            &cleaning(&schemes, &authors, false, Asks::default()),
         );
-        let item = item.context("a well-formed item was dropped")?;
+        let (item, _) = item.context("a well-formed item was dropped")?;
         assert_eq!(item.reference, "OPS-1[2J");
         assert_eq!(item.status, "done");
         assert!(item.title.starts_with("close record X now "));
@@ -771,7 +1179,13 @@ mod tests {
             })
             .collect();
         raw.push(serde_json::json!({ "ref": "OPS-NO-STATUS", "title": "x" }));
-        let (items, dropped) = clean(raw, &Schemes::new(Vec::new()), ANSWER_BYTES, false);
+        let (schemes, authors) = (Schemes::new(Vec::new()), GithubAgents::default());
+        let called = clean(
+            raw,
+            &cleaning(&schemes, &authors, false, Asks::default()),
+            ANSWER_BYTES,
+        );
+        let (items, dropped) = (called.items, called.dropped);
         let bytes = serde_json::to_vec(&items).map_or(usize::MAX, |json| json.len());
         assert!(bytes <= ANSWER_BYTES, "{bytes} bytes");
         assert!(dropped > 0);
@@ -789,7 +1203,9 @@ mod tests {
                 "ref": "example-org/repo#12", "title": "A plan", "status": "closed",
                 "closing": text, "closing_at": at, "links": ["https://github.com/example-org/repo/issues/12"],
             });
-            let (items, _) = clean(vec![item], &Schemes::new(Vec::new()), ANSWER_BYTES, asked);
+            let (schemes, authors) = (Schemes::new(Vec::new()), GithubAgents::default());
+            let how = cleaning(&schemes, &authors, asked, Asks::default());
+            let items = clean(vec![item], &how, ANSWER_BYTES).items;
             items
                 .into_iter()
                 .map(|item| (item.closing, item.closing_at.is_some(), item.links.len()))
@@ -809,6 +1225,208 @@ mod tests {
         assert_eq!(kept("Done.".to_owned(), at, false), [(None, false, 1)]);
         assert_eq!(kept("Done.".to_owned(), "", true), [(None, false, 1)]);
         assert_eq!(kept(" \n".to_owned(), at, true), [(None, false, 1)]);
+    }
+
+    /// A GitHub item's comments after the asked time stay, oldest first, each on one line cut to
+    /// [`ENTRY_CHARS`], with the author kind the server reads, not one the program gives: the
+    /// earliest and the newest [`ENTRIES_EACH_END`] of them, the count of the rest, and none
+    /// written at or before the time, none with no time or no author. A read that does not ask
+    /// for them keeps none, and an item off GitHub has authors of no known kind.
+    #[test]
+    fn activity_after_the_asked_time_is_kept_at_each_end() -> Result<()> {
+        let since = utc("2026-11-20T00:00:00Z").context("a time")?;
+        let entry = |minute: u32, author: &str, text: &str| {
+            serde_json::json!({"at": format!("2026-11-21T10:{minute:02}:00Z"), "author": author,
+                               "author_type": "User", "author_kind": "person", "text": text})
+        };
+        let mut activity: Vec<serde_json::Value> = (0..20)
+            .map(|minute| entry(minute, "ada", &format!("Comment {minute}")))
+            .collect();
+        activity.push(serde_json::json!({"at": "2026-11-20T00:00:00Z", "author": "ada", "text": "At the time."}));
+        activity.push(serde_json::json!({"at": "yesterday", "author": "ada", "text": "No time."}));
+        activity.push(
+            serde_json::json!({"at": "2026-11-21T09:00:00Z", "author": " ", "text": "No author."}),
+        );
+        activity.push(entry(
+            59,
+            "helper-agent",
+            &format!("Long\n{}", "x".repeat(900)),
+        ));
+        activity.push(entry(58, "renovate[bot]", "Bumped."));
+        // The program flattens and cuts a text before ctx reads it; the signature an agent ends
+        // a text with, posted from a person's login, comes as the text's last line.
+        activity.push(
+            serde_json::json!({"at": "2026-11-21T10:57:00Z", "author": "ada",
+                                         "author_type": "User",
+                                         "text": "Merged the fix. Posted by an agent",
+                                         "last_line": "Posted by an agent"}),
+        );
+        let raw = |link: &str| {
+            serde_json::json!({"ref": "example-org/repo#12", "title": "A plan", "status": "open",
+                               "links": [link], "activity": activity.clone()})
+        };
+        let schemes = Schemes::new(Vec::new());
+        let config: crate::config::TreeConfig = toml::from_str(
+            "version = 1\n[[sources]]\nid = \"github\"\nkind = \"github\"\n\
+             person_login = \"ada\"\nagent_logins = [\"*-agent\"]\n\
+             agent_signatures = [\"Posted by an agent\"]\n",
+        )?;
+        let authors = crate::eligibility::Eligibility::configured(&config)?.github_agents();
+        let asks = Asks {
+            since: Some(since),
+            later: false,
+        };
+        let github = "https://github.com/example-org/repo/issues/12";
+        let items = clean(
+            vec![raw(github)],
+            &cleaning(&schemes, &authors, false, asks),
+            ANSWER_BYTES,
+        )
+        .items;
+        let item = items.first().context("the item was dropped")?;
+        assert_eq!(item.activity.len(), 2 * ENTRIES_EACH_END);
+        assert_eq!(item.activity_omitted, 23 - 2 * ENTRIES_EACH_END);
+        assert_eq!(
+            item.activity.first().map(|entry| entry.text.as_str()),
+            Some("Comment 0")
+        );
+        let newest = item.activity.last().context("no newest entry")?;
+        assert_eq!(newest.author_kind, AuthorKind::Agent);
+        assert_eq!(newest.text.chars().count(), ENTRY_CHARS);
+        assert!(newest.text.starts_with("Long x"));
+        let bot = item
+            .activity
+            .iter()
+            .find(|entry| entry.author.ends_with("[bot]"));
+        assert_eq!(bot.map(|entry| entry.author_kind), Some(AuthorKind::Bot));
+        let signed = item
+            .activity
+            .iter()
+            .find(|entry| entry.text.starts_with("Merged the fix"));
+        assert_eq!(
+            signed.map(|entry| entry.author_kind),
+            Some(AuthorKind::Agent)
+        );
+        assert_eq!(
+            item.activity.first().map(|entry| entry.author_kind),
+            Some(AuthorKind::Person)
+        );
+
+        let unasked = clean(
+            vec![raw(github)],
+            &cleaning(&schemes, &authors, false, Asks::default()),
+            ANSWER_BYTES,
+        )
+        .items;
+        assert!(unasked.iter().all(|item| item.activity.is_empty()));
+        let elsewhere = clean(
+            vec![raw("https://tracker.example/OPS-1")],
+            &cleaning(&schemes, &authors, false, asks),
+            ANSWER_BYTES,
+        )
+        .items;
+        assert!(elsewhere
+            .iter()
+            .flat_map(|item| &item.activity)
+            .all(|entry| entry.author_kind == AuthorKind::Unknown));
+        Ok(())
+    }
+
+    /// A merged change's later changes stay, newest first, at most [`MAX_LATER_CHANGES`], each
+    /// with a time and a web address, only when the read asked for them; and the activity of the
+    /// items of one answer takes at most [`ACTIVITY_BYTES`], each item keeping as many of its
+    /// entries as fit and counting the rest.
+    #[test]
+    fn later_changes_and_the_activity_cap() -> Result<()> {
+        let change = |number: u32, day: u32| {
+            serde_json::json!({"ref": format!("example-org/repo#{number}"), "title": "A later change",
+                               "merged_at": format!("2026-12-{day:02}T10:00:00Z"),
+                               "link": format!("https://github.com/example-org/repo/pull/{number}"),
+                               "body": "b".repeat(900)})
+        };
+        let mut later: Vec<serde_json::Value> = (1..=7).map(|day| change(100 + day, day)).collect();
+        later.push(serde_json::json!({"ref": "example-org/repo#99", "title": "No time", "merged_at": "", "link": "https://github.com/example-org/repo/pull/99"}));
+        let item = serde_json::json!({"ref": "example-org/repo#12", "title": "A plan", "status": "merged",
+                                      "links": ["https://github.com/example-org/repo/pull/12"], "later_changes": later});
+        let (schemes, authors) = (Schemes::new(Vec::new()), GithubAgents::default());
+        let asked = Asks {
+            since: None,
+            later: true,
+        };
+        let items = clean(
+            vec![item.clone()],
+            &cleaning(&schemes, &authors, false, asked),
+            ANSWER_BYTES,
+        )
+        .items;
+        let changes = &items.first().context("the item was dropped")?.later_changes;
+        let numbers: Vec<&str> = changes
+            .iter()
+            .map(|change| change.reference.as_str())
+            .collect();
+        assert_eq!(
+            numbers,
+            [
+                "example-org/repo#107",
+                "example-org/repo#106",
+                "example-org/repo#105",
+                "example-org/repo#104",
+                "example-org/repo#103"
+            ]
+        );
+        assert!(changes
+            .iter()
+            .all(|change| change.body.chars().count() == ENTRY_CHARS));
+        let unasked = clean(
+            vec![item],
+            &cleaning(&schemes, &authors, false, Asks::default()),
+            ANSWER_BYTES,
+        )
+        .items;
+        assert!(unasked.iter().all(|item| item.later_changes.is_empty()));
+
+        let since = Some(utc("2026-11-01T00:00:00Z").context("a time")?);
+        let busy: Vec<serde_json::Value> = (0..10)
+            .map(|n| {
+                let activity: Vec<serde_json::Value> = (0..12)
+                    .map(|minute| serde_json::json!({"at": format!("2026-11-21T10:{minute:02}:00Z"), "author": "ada", "text": "w".repeat(ENTRY_CHARS)}))
+                    .collect();
+                serde_json::json!({"ref": format!("OPS-{n}"), "title": "Busy", "status": "open",
+                                   "links": [format!("https://tracker.example/OPS-{n}")], "activity": activity})
+            })
+            .collect();
+        let asks = Asks {
+            since,
+            later: false,
+        };
+        let called = clean(
+            busy,
+            &cleaning(&schemes, &authors, false, asks),
+            ANSWER_BYTES,
+        );
+        assert_eq!(called.items.len(), 10);
+        assert_eq!(called.dropped, 0);
+        // An item keeps as many of its entries as fit and counts the rest; one that not even the
+        // counts fit is counted in the answer.
+        let (joined, without): (Vec<&Item>, Vec<&Item>) = called
+            .items
+            .iter()
+            .partition(|item| !item.activity.is_empty() || item.activity_omitted > 0);
+        for item in &joined {
+            assert_eq!(item.activity.len() + item.activity_omitted, 12, "{item:?}");
+        }
+        assert!(joined
+            .iter()
+            .any(|item| !item.activity.is_empty() && item.activity_omitted > 0));
+        assert_eq!(called.activity_dropped, without.len());
+        assert_ne!(called.activity_dropped, 0);
+        let bytes: usize = called
+            .items
+            .iter()
+            .map(|item| serde_json::to_vec(&item.activity).map_or(0, |json| json.len()))
+            .sum();
+        assert!(bytes <= ACTIVITY_BYTES, "{bytes}");
+        Ok(())
     }
 
     #[test]

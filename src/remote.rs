@@ -791,6 +791,23 @@ impl Client {
         scope: crate::context_source::Scope<&str>,
         limits: crate::context_source::Limits,
     ) -> Result<crate::context_source::WindowContext> {
+        self.context_asking(scope, limits, crate::context_source::Asks::default())
+    }
+
+    /// [`Client::context`], asking the context source too for what `asks` names: each item's
+    /// activity after a time, and a merged change's later changes. Only a record, tracked or
+    /// raised read carries them, and only a server of [`protocol::REVISIT_SINCE`] reads them;
+    /// the caller checks the server's protocol first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::context`].
+    pub fn context_asking(
+        &self,
+        scope: crate::context_source::Scope<&str>,
+        limits: crate::context_source::Limits,
+        asks: crate::context_source::Asks,
+    ) -> Result<crate::context_source::WindowContext> {
         use crate::context_source::Scope;
         let (path, named) = match scope {
             Scope::Window(window) => (protocol::context_path(window), None),
@@ -811,6 +828,21 @@ impl Client {
                 Some(("raised", record)),
             ),
         };
+        let mut asked: Vec<(&str, String)> = Vec::new();
+        if matches!(
+            scope,
+            Scope::Record(_) | Scope::Tracked(_) | Scope::Raised(_)
+        ) {
+            if let Some(since) = asks.since {
+                asked.push((
+                    "since",
+                    since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                ));
+            }
+            if asks.later {
+                asked.push(("later", "true".to_owned()));
+            }
+        }
         let url = format!("{}{path}", self.base);
         let response = self
             .carried(|| {
@@ -818,6 +850,7 @@ impl Client {
                     ("max_subjects", limits.max_subjects.to_string()),
                     ("seconds", limits.seconds.to_string()),
                 ]);
+                let request = request.query(&asked);
                 match named {
                     Some(named) => request.query(&[named]),
                     None => request,
@@ -1481,6 +1514,10 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
 fn later_flag(command: &Command) -> Option<(&'static str, &'static str, u32)> {
     match command {
         Command::Dossier { named: true, .. } => Some(("dossier", "--named", protocol::NAMED_SINCE)),
+        Command::Open {
+            kind: Some(crate::open::OpenKind::Standing),
+            ..
+        } => Some(("open", "--kind standing", protocol::REVISIT_SINCE)),
         Command::Open { kind: Some(_), .. } => Some(("open", "--kind", protocol::OPEN_KIND_SINCE)),
         Command::Thread { unit: Some(_), .. } => Some(("thread", "--unit", protocol::LEDGER_SINCE)),
         _ => None,

@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result};
 use chrono::{DateTime, SecondsFormat};
 use regex::Regex;
 
-use super::{matter, unreadable, Verdict, CLOSED, CLOSED_BY_STATE, STILL_OPEN};
+use super::{matter, unreadable, Verdict, CLOSED, CLOSED_BY_STATE, REVISIT_CLOSED, STILL_OPEN};
 use crate::config::SettleConfig;
 use crate::context_source::{CitedMessage, Item, WindowContext, MAX_SUBJECTS};
 use crate::tree::Doc;
@@ -69,7 +69,7 @@ pub(super) fn tracks_nothing(rule: &Rule<'_>, context: &WindowContext) -> bool {
 }
 
 /// Leaves a record unreadable when `context` may lack one of its items.
-fn read_whole(context: &WindowContext) -> std::result::Result<(), Verdict> {
+pub(super) fn read_whole(context: &WindowContext) -> std::result::Result<(), Verdict> {
     if let Some(why) = &context.unavailable {
         return Err(unreadable(format!(
             "the context source is unavailable: {why}"
@@ -275,11 +275,12 @@ fn is_the_items(own: &str, subject: &str) -> bool {
 
 /// Leaves `document` open, with the reason, when it says more than its items do, which is what
 /// the ingest skill's rule says of a newer source. A record whose text already holds a
-/// [`CLOSED_BY_STATE`] line for one of `items` was closed by a pass and reopened since. One with a
-/// [`STILL_OPEN`] line for `items` in these states was read against them already. One that
-/// cites a stored message written after the time `changed` gives an item, `newest_cited` being the
-/// newest it cites, rests on a source newer than that item's state. Unreadable when an item gives no
-/// such time to weigh a cited message against, or one that is no RFC 3339 time.
+/// [`CLOSED_BY_STATE`] line for one of `items`, or a [`REVISIT_CLOSED`] line, was closed by a pass
+/// and reopened since. One with a [`STILL_OPEN`] line for `items` in these states was read
+/// against them already. One that cites a stored message written after the time `changed` gives
+/// an item, `newest_cited` being the newest it cites, rests on a source newer than that item's
+/// state. Unreadable when an item gives no such time to weigh a cited message against, or one
+/// that is no RFC 3339 time.
 fn says_more_than_its_items(
     document: &Doc,
     items: &[&Item],
@@ -295,6 +296,16 @@ fn says_more_than_its_items(
             "it already holds a `{CLOSED_BY_STATE}` line for {}, so it was reopened after a \
              pass closed it",
             item.reference
+        )));
+    }
+    if document
+        .body()
+        .lines()
+        .any(|line| line.starts_with(REVISIT_CLOSED))
+    {
+        return Err(Verdict::Kept(format!(
+            "it already holds a `{REVISIT_CLOSED}` line, so it was reopened after the revisit \
+             judge closed it"
         )));
     }
     if matter::already_read(document, items) {
@@ -344,6 +355,10 @@ mod tests {
             closing: None,
             closing_at: None,
             links: links.iter().map(|link| (*link).to_owned()).collect(),
+            activity: Vec::new(),
+            activity_omitted: 0,
+            later_changes: Vec::new(),
+            later_omitted: 0,
         }
     }
 

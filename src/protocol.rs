@@ -48,7 +48,13 @@ use crate::{ledger, marker};
 ///   entry ([`StampedChange`]); a stamped change may have no puts. `thread --unit` reads one
 ///   thread's unit ([`crate::unit`]), including list-relayed Gmail's original sender for tiering.
 ///   Both are additions: what a client of protocol 5 sends means what it meant.
-pub const VERSION: u32 = 6;
+/// - 7: `ctx open --kind standing` lists the decided decisions and the live metrics through
+///   [`COMMAND_ROUTE`], and [`SCOPED_CONTEXT_ROUTE`] takes `since`, an RFC 3339 time, and
+///   `later`, which ask the context source for each item's `activity` after that time and a
+///   merged change's `later_changes`. An older server refuses the kind and ignores both fields,
+///   answering items with neither, which a client would read as no activity; a client sends
+///   them only from [`REVISIT_SINCE`]. What a client of protocol 6 sends means what it meant.
+pub const VERSION: u32 = 7;
 
 /// The header in which a request names its deadline: the milliseconds its client will still
 /// wait for the answer, its request timeout, which the server counts from when the request
@@ -106,6 +112,13 @@ pub const OPEN_KIND_SINCE: u32 = 4;
 /// change with no ledger entry, and refuses `--unit` as an argument it does not know, so a
 /// client sends either only to a server of this protocol or later.
 pub const LEDGER_SINCE: u32 = 6;
+
+/// The oldest server protocol that takes `ctx open --kind standing` and a scoped context read's
+/// `since` and `later`. An older server refuses the kind as a value it does not know, and reads
+/// the two fields as ones it does not know, answering items with no `activity` and no
+/// `later_changes` as if there were none, so a client sends them only to a server of this
+/// protocol or later.
+pub const REVISIT_SINCE: u32 = 7;
 
 /// The `expect_sha256` of a writer that found no record at the path: the put creates it, and is
 /// stale if a record is there.
