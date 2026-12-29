@@ -148,9 +148,9 @@ fn the_asked_schema_is_the_checked_schema_with_every_field_required() -> Result<
 }
 
 /// The model fills a strict tool's fields in the order the schema gives them, so it reads a
-/// record before it judges it, and disposes of a message last.
+/// record and says what of it is not shown yet before it judges it, and disposes of a message last.
 #[test]
-fn the_asked_schema_has_evidence_before_the_state_and_the_dispositions_last() -> Result<()> {
+fn the_asked_schema_has_what_remains_before_the_state_and_the_dispositions_last() -> Result<()> {
     let at = |field: &str| {
         verdict::ASKED_SCHEMA
             .find(&format!("{field}: {{"))
@@ -159,12 +159,72 @@ fn the_asked_schema_has_evidence_before_the_state_and_the_dispositions_last() ->
     for [first, then] in [
         ["\"records\"", "\"new_records\""],
         ["\"new_records\"", "\"dispositions\""],
-        ["\"evidence\"", "\"state\""],
+        ["\"evidence\"", "\"remains\""],
+        ["\"remains\"", "\"state\""],
         ["\"state\"", "\"changes\""],
         ["\"item\"", "\"quotes\""],
     ] {
         assert!(at(first)? < at(then)?, "{first} comes before {then}");
     }
+    // A meeting row's words come before its outcome.
+    let row = verdict::ASKED_SCHEMA
+        .split("\"row\": {")
+        .nth(2)
+        .context("the asked schema has a row's fields")?;
+    assert!(row.find("\"quote\"").context("quote")? < row.find("\"outcome\"").context("outcome")?);
+    Ok(())
+}
+
+/// What remains is the model's own step and no part of a record: an evidence-only record's verdict
+/// may give it, where a state is refused. Control: the same verdict with a state.
+#[test]
+fn what_remains_is_taken_on_a_record_that_takes_only_evidence() -> Result<()> {
+    let unit = unit(&json!({
+        "messages": [message(ROOT, "2026-10-30T10:00:00Z", "Ana Ortiz", "U0ANA", ROOT_TEXT)],
+        "records": [record("projects/widget.md", "project", "open", (ROOT, ROOT_TEXT))]
+    }))?;
+    let with = |field: &str, value: &str| {
+        let mut verdict = json!({"id": "r1", "evidence": []});
+        if let Some(fields) = verdict.as_object_mut() {
+            fields.insert(field.to_owned(), json!(value));
+        }
+        json!({
+            "records": [verdict], "new_records": [],
+            "dispositions": [{"pointer": ROOT, "reason": "nothing-new"}]
+        })
+    };
+    let remains = with("remains", "The launch date is not named.");
+    assert_eq!(refusals(&unit, &remains)?, Vec::<String>::new());
+    let refused = refusals(&unit, &with("state", "open"))?;
+    assert!(
+        mentions(&refused, "evidence and nothing else"),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+/// The model answers every open row of a meeting record; one it gives no outcome is dropped, with
+/// whatever words it found near it. Control: a row with an outcome and no words is refused.
+#[test]
+fn a_row_with_no_outcome_is_dropped() -> Result<()> {
+    let with_rows = |rows: Value| with_verdict(answered(), "rows", &rows);
+    let kept =
+        json!({"row": "d2", "pointer": REPLY, "quote": ANSWER, "outcome": "The date is set."});
+    let parsed = verdict::parse(&with_rows(json!([
+        {"row": "d1", "pointer": "", "quote": "", "outcome": ""},
+        kept,
+        {"row": "a1", "pointer": REPLY, "quote": ANSWER, "outcome": ""}
+    ])))
+    .map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+    let rows: Vec<&str> = parsed
+        .records
+        .iter()
+        .flat_map(|record| &record.rows)
+        .map(|row| row.row.as_str())
+        .collect();
+    assert_eq!(rows, ["d2"]);
+    let wordless = json!([{"row": "d1", "pointer": "", "quote": "", "outcome": "Done."}]);
+    assert!(verdict::parse(&with_rows(wordless)).is_err());
     Ok(())
 }
 
