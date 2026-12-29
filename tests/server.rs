@@ -250,7 +250,7 @@ fn healthz_and_every_answer_name_the_server_s_protocol_version() -> Result<()> {
     remove_fixture(&tree)?;
 
     assert_eq!(health.status, 200, "{}", health.body);
-    assert_eq!(health.field("protocol")?, &json!(6), "{}", health.body);
+    assert_eq!(health.field("protocol")?, &json!(7), "{}", health.body);
     assert_eq!(anonymous.status, 401, "{}", anonymous.body);
     assert_eq!(unknown.0, 404);
     for (what, status, protocol) in [
