@@ -14,8 +14,9 @@
 //!    fields, rows, the evidence quotes it would take, `superseded_by`, and a link from one of
 //!    its rows.
 //! 6. Every new message is cited by evidence, a new record or a disposition.
-//! 7. A new record that quotes only pointers a given record already cites is a duplicate, and a
-//!    new record takes no path a record of the unit holds and no instruction file's name.
+//! 7. A new record that quotes only pointers a given record already cites is a duplicate, which a
+//!    second answer refused for nothing else loses ([`without_duplicates`]), and a new record takes
+//!    no path a record of the unit holds and no instruction file's name.
 //!
 //! The eighth check, that every rendered record passes its type's schema, runs on the render
 //! ([`crate::records_schema::Validators`]), and a new path the tree already holds is refused
@@ -24,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Duration, NaiveDate};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::given::{cites, given, sources, Given, Source};
 use super::inventory::{self, changeable, changes_status, status_of, Shape};
@@ -39,6 +40,9 @@ use crate::unit::Unit;
 /// How many days after its newest quoted message a new metric's `as_of` may be: a message's day
 /// is read in UTC, and the day a source states may be a day ahead of it.
 const AS_OF_SLACK_DAYS: i64 = 1;
+
+/// The rule a new record breaks that quotes only messages given records already cite.
+const DUPLICATE: &str = "duplicate";
 
 /// The reasons code refuses `verdict` for `unit`; empty when it passes. `disposed` names the
 /// new messages code disposed of itself, as a filter rule's, which need nothing from the model.
@@ -79,6 +83,47 @@ pub fn check(unit: &Unit, verdict: &Verdict, disposed: &[String], config: &Confi
     }
     coverage(unit, verdict, disposed, &mut reasons);
     reasons
+}
+
+/// `answer` without the new records `reasons` refuse, when it refuses nothing but duplicates
+/// ([`new_record`]); none otherwise. The messages those records quote are ones given records already
+/// cite, so each new one among them that the answer does not dispose of is, as `already-recorded`.
+#[must_use]
+pub fn without_duplicates(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Option<Value> {
+    if reasons.is_empty() || reasons.iter().any(|reason| reason.kind != DUPLICATE) {
+        return None;
+    }
+    let mut answer = answer.clone();
+    let new_records = answer.get_mut("new_records")?.as_array_mut()?;
+    let mut pointers: Vec<Value> = Vec::new();
+    new_records.retain(|new| {
+        let refused = reasons
+            .iter()
+            .any(|reason| new.get("key").and_then(Value::as_str) == Some(reason.about.as_str()));
+        if refused {
+            let quotes = new.get("quotes").and_then(Value::as_array);
+            pointers.extend(
+                quotes
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|quote| quote.get("pointer").cloned()),
+            );
+        }
+        !refused
+    });
+    let dispositions = answer.get_mut("dispositions")?.as_array_mut()?;
+    for message in unit.messages.iter().filter(|message| message.new) {
+        let pointer = message.pointer.as_str();
+        let is_it = |value: &Value| value.as_str() == Some(pointer);
+        if pointers.iter().any(is_it)
+            && !dispositions
+                .iter()
+                .any(|disposition| disposition.get("pointer").is_some_and(is_it))
+        {
+            dispositions.push(json!({"pointer": pointer, "reason": "already-recorded"}));
+        }
+    }
+    Some(answer)
 }
 
 /// What `superseded_by` may name: a record the unit gives, a current value of one of its
@@ -582,7 +627,7 @@ fn new_record(
             .all(|words| already.contains(words.pointer.as_str()))
     {
         reasons.push(refuse(
-            "duplicate",
+            DUPLICATE,
             format!(
                 "new record {key} quotes only pointers that given records already cite; give a \
                  verdict on that record instead of a new one"
