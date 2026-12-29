@@ -15,8 +15,7 @@ requires every field: give an empty string or an empty list for one that does no
   that cite this thread.
 - `candidates`: records of other threads that a fixed rule found, each with an `id` and
   `found_by`, which says which rule and which message found it.
-- `cited`: excerpts of messages outside the thread that the records cite, and of the message of this
-  thread that raised a record when it is not in `messages`, as an agent's is not.
+- `cited`: excerpts of messages outside the thread that the records cite.
 - `series`: the metric series of the thread's channel or repository, at their newest values.
 - `context`: what the tracker knows of the thread's subjects, when it is given.
 - `dispositions_by_code`: new messages a filter rule already disposed of; they need nothing from

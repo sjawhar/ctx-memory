@@ -584,6 +584,67 @@ fn link_marks_are_put_back_in_every_quote_an_answer_holds() -> Result<()> {
     Ok(())
 }
 
+/// An agent's message of the thread that raised a record is given to be read: no state, field or row
+/// changes on it. Controls: the same answer passes on an excerpt of another thread, and an answer
+/// that keeps the state may name the message as its ground and as evidence.
+#[test]
+fn a_message_given_only_to_show_what_it_raised_changes_no_record() -> Result<()> {
+    let offer = "slack:C0EXAMPLE01/1793000000.000300";
+    let words = "The launch review is done, and it moved to November 12.";
+    let verdict = |state: &str, changes: &Value, rows: &Value| {
+        json!({
+            "records": [{
+                "id": "r1", "evidence": [{"pointer": offer, "quote": words, "bears": "settles"}],
+                "state": state, "state_pointer": offer, "state_quote": words,
+                "changes": changes, "rows": rows
+            }],
+            "new_records": [],
+            "dispositions": [{"pointer": ROOT, "reason": "already-recorded"}]
+        })
+    };
+    let changing = verdict(
+        "held",
+        &json!([{"field": "date", "value": "2026-11-12", "pointer": offer, "quote": words}]),
+        &json!([{"row": "a1", "pointer": offer, "quote": words, "outcome": "The review is done."}]),
+    );
+    let keeping = verdict("scheduled", &json!([]), &json!([]));
+    for (own_thread, answer, refused) in [
+        (true, &changing, 3),
+        (false, &changing, 0),
+        (true, &keeping, 0),
+    ] {
+        let mut review = record(
+            "meetings/launch-review.md",
+            "meeting",
+            "scheduled",
+            (ROOT, ROOT_TEXT),
+        );
+        if let Some(review) = review.as_object_mut() {
+            review.insert(
+                "rows".to_owned(),
+                json!([{"id": "a1", "text": "Review the launch", "open": true}]),
+            );
+        }
+        let thread = unit(&json!({
+            "messages": [message(ROOT, "2026-10-30T10:00:00Z", "Ana Ortiz", "U0ANA", ROOT_TEXT)],
+            "records": [review],
+            "cited": [{
+                "pointer": offer, "cited_by": ["questions/launch-date.md"],
+                "ts": "2026-10-30T11:00:00Z", "stream": "C0EXAMPLE01", "author": "helper",
+                "author_kind": "agent", "excerpt": words, "eligible": false,
+                "own_thread": own_thread
+            }]
+        }))?;
+        let reasons = refusals(&thread, answer)?;
+        let given = reasons
+            .iter()
+            .filter(|reason| reason.contains("given only to show"))
+            .count();
+        assert_eq!((given, reasons.len()), (refused, refused), "{reasons:?}");
+    }
+    Ok(())
+}
+
 /// A candidate found by join 1 may be changed by the message that found it, by its owner, or by
 /// whoever raised it, but a change by an unrelated author is refused. Control: the same change
 /// by Bo is taken once the record names Bo as `raised_by`, which a build that ignores

@@ -237,7 +237,8 @@ fn a_unit_reads_no_window_for_a_message_the_readers_rule_drops() -> Result<()> {
 }
 
 /// The eligibility rule leaves a bot's comment out of the unit's messages. When it raised a record,
-/// the unit gives it as an excerpt, as it gives one of another thread. Controls: the person's comment
+/// the unit gives it as an excerpt, as it gives one of another thread, marks it as the thread's own
+/// and names every record that cites it. Controls: the person's comment
 /// that raised the other record is a message of the unit and no excerpt, and a later bot's comment
 /// the record cites is given nowhere.
 #[test]
@@ -259,6 +260,13 @@ fn a_dropped_message_that_raised_a_record_of_the_thread_is_an_excerpt() -> Resul
                  {BOT}\n---\nThe bot reports again in {later}.\n"
             ),
         )?;
+        std::fs::write(
+            root.join("questions/next.md"),
+            format!(
+                "---\ntype: question\nstatus: open\nquestion: What is linted next?\nsource: \
+                 {PERSON}\n---\nIt follows {BOT}.\n"
+            ),
+        )?;
         let context = Context::open_isolated(&root, &root.join("state"))?;
         let unit = build(&context, ITEM, OPTIONS, ContextAccess::Withheld)?;
         let messages: Vec<_> = unit
@@ -274,6 +282,7 @@ fn a_dropped_message_that_raised_a_record_of_the_thread_is_an_excerpt() -> Resul
                 (
                     cited.pointer.as_str(),
                     cited.eligible,
+                    cited.own_thread,
                     cited.excerpt.as_str(),
                     cited.cited_by.join(" "),
                 )
@@ -285,14 +294,16 @@ fn a_dropped_message_that_raised_a_record_of_the_thread_is_an_excerpt() -> Resul
                 (
                     OTHER_PERSON,
                     true,
+                    false,
                     "the gears stall on start",
                     "questions/fix.md".to_owned()
                 ),
                 (
                     BOT,
                     false,
+                    true,
                     "lint passed on every target",
-                    "questions/offer.md".to_owned()
+                    "questions/next.md questions/offer.md".to_owned()
                 ),
             ]
         );

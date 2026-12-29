@@ -285,6 +285,10 @@ pub struct Cited {
     /// Whether the eligibility rule keeps it. One it drops in a thread with no message it keeps,
     /// such as a commit, has no unit of its own, so its excerpt is always given.
     pub eligible: bool,
+    /// Whether it is a message of the unit's own thread, which the eligibility rule drops and which
+    /// raised a record. It is given to be read, and no record changes on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_thread: bool,
 }
 
 /// One metric series of the thread's channel or repository, at its newest value, with every
@@ -759,6 +763,12 @@ fn cited_excerpts<'r>(
     key: &str,
     records: impl Iterator<Item = &'r RecordView>,
 ) -> Result<(Vec<Cited>, usize)> {
+    let records: Vec<_> = records.collect();
+    let raising: BTreeSet<&str> = records
+        .iter()
+        .filter_map(|record| record.first_source.as_ref())
+        .map(|quote| &*quote.pointer)
+        .collect();
     let mut by_pointer = BTreeMap::<String, (Vec<String>, Option<String>)>::new();
     for record in records {
         let path = record.path.as_str();
@@ -766,9 +776,8 @@ fn cited_excerpts<'r>(
             continue;
         };
         let quotes = quotes_of(doc);
-        let raised_by = record.first_source.as_ref().map(|quote| &*quote.pointer);
         for pointer in sources.citing.pointers_of(path) {
-            if raised_by != Some(pointer) && sources.key_of(pointer)? == key {
+            if !raising.contains(pointer) && sources.key_of(pointer)? == key {
                 continue;
             }
             let quote = quotes
@@ -792,9 +801,10 @@ fn cited_excerpts<'r>(
             continue;
         };
         let thread = sources.key_of(&pointer)?;
+        let own_thread = thread == key;
         let verdict = eligibility.verdict(&stored.record);
         // The unit's messages already hold a message of the thread that the rule keeps.
-        if thread == key && verdict.kept() {
+        if own_thread && verdict.kept() {
             continue;
         }
         let own_unit = if let Some(known) = has_unit.get(&thread) {
@@ -816,6 +826,7 @@ fn cited_excerpts<'r>(
             Cited {
                 excerpt: excerpt(&record.text, quote.as_deref()),
                 eligible: verdict.kept(),
+                own_thread,
                 author_kind: verdict.author_kind,
                 gmail_relay,
                 kind: kind.map(str::to_owned),

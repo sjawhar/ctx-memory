@@ -9,7 +9,8 @@
 //!    pointer is a message or a cited excerpt of the unit; a new record's tier 1 or 2 quotes are
 //!    not all too short to count, as the server's write check counts them.
 //! 4. A state change names its message and quote, and its message is no older than the
-//!    record's first source ([`super::given::written_by`]); `superseded_by` comes only with the state `replaced`, and names a
+//!    record's first source ([`super::given::written_by`]); no state, field or row changes on an
+//!    excerpt of the thread's own dropped message ([`Source::shown_only`]); `superseded_by` comes only with the state `replaced`, and names a
 //!    record of the unit or a new record of the answer.
 //! 5. A change to a candidate comes from a message the join rules let change it: its state,
 //!    fields, rows, the evidence quotes it would take, `superseded_by`, and a link from one of
@@ -243,6 +244,7 @@ fn record(
         Some((pointer, words)) => {
             quote(sources, pointer, words, &format!("{id}'s state"), reasons);
             if state_changes {
+                shown_only(sources, id, "state", pointer, reasons);
                 older_than_first_source(given, pointer, sources, reasons);
             }
         }
@@ -299,6 +301,7 @@ fn changes_and_rows(
             &format!("{id}'s {} change", change.field),
             reasons,
         );
+        shown_only(sources, id, &change.field, &change.pointer, reasons);
         if !fields.contains(&change.field.as_str()) {
             reasons.push(Reason::new(
                 "field",
@@ -325,6 +328,13 @@ fn changes_and_rows(
             &row.pointer,
             &row.quote,
             &format!("{id}'s row {}", row.row),
+            reasons,
+        );
+        shown_only(
+            sources,
+            id,
+            &format!("row {}", row.row),
+            &row.pointer,
             reasons,
         );
         if !rows.contains(&row.row.as_str()) {
@@ -400,6 +410,27 @@ fn quote(
             ),
         )),
         Some(_) => {}
+    }
+}
+
+/// Check 4's rule for the message of the thread that raised a record, when the eligibility rule drops
+/// it: an agent's or a bot's words show what they raised, and change no record's state, field or row.
+fn shown_only(
+    sources: &BTreeMap<&str, Source<'_>>,
+    id: &str,
+    part: &str,
+    pointer: &str,
+    reasons: &mut Vec<Reason>,
+) {
+    if sources.get(pointer).is_some_and(|source| source.shown_only) {
+        reasons.push(Reason::new(
+            "shown-only",
+            id,
+            format!(
+                "{id}'s {part}: {pointer} is given only to show what it raised and changes no \
+                 record; rest the change on one of the unit's messages, or leave the {part} as it is"
+            ),
+        ));
     }
 }
 

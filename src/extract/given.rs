@@ -61,6 +61,9 @@ pub struct Source<'u> {
     pub facts: Facts<'u>,
     /// Whether it is a message of the thread, rather than a cited excerpt.
     pub own: bool,
+    /// Whether it is an excerpt of a message of the thread that the eligibility rule drops, given
+    /// only to show what it raised.
+    pub shown_only: bool,
 }
 
 /// Every pointer the unit gives a text for: its messages and its cited excerpts.
@@ -75,6 +78,7 @@ pub fn sources(unit: &Unit) -> BTreeMap<&str, Source<'_>> {
                 ts: cited.ts,
                 facts: Facts::of_cited(cited),
                 own: false,
+                shown_only: cited.own_thread,
             },
         );
     }
@@ -86,6 +90,7 @@ pub fn sources(unit: &Unit) -> BTreeMap<&str, Source<'_>> {
                 ts: message.ts,
                 facts: Facts::of_message(message),
                 own: true,
+                shown_only: false,
             },
         );
     }
