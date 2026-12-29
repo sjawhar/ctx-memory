@@ -2,8 +2,9 @@
 //!
 //! It holds the thread's eligible messages, oldest first, each marked new or not; every record
 //! that cites the thread; the records of other threads three fixed joins find ([`joins`]); the
-//! text of what those records cite outside the thread; the metric series of the thread's channel
-//! or repository; the context source's answer for the thread, when the caller may read it; and
+//! text of what those records cite outside the thread, and of the message that raised one when the
+//! eligibility rule leaves it out; the metric series of the thread's channel or repository; the
+//! context source's answer for the thread, when the caller may read it; and
 //! the thread's ledger entry. The server answers it from its store and tree in one read, so the
 //! thread ingest never searches.
 //!
@@ -137,7 +138,8 @@ pub struct Unit {
     pub omitted_to: Option<DateTime<Utc>>,
     /// Every record that cites the thread.
     pub records: Vec<RecordView>,
-    /// What the records and candidates cite outside the thread.
+    /// What the records and candidates cite outside the thread, and the message of the thread that
+    /// raised a record when the eligibility rule leaves it out of `messages`.
     pub cited: Vec<Cited>,
     /// How many cited messages the cited budget left out.
     pub cited_omitted: usize,
@@ -257,7 +259,7 @@ pub struct Candidate {
     pub found_by: Vec<joins::FoundBy>,
 }
 
-/// The text of one message a record of the unit cites outside the thread.
+/// The text of one message a record of the unit cites that is not among the unit's messages.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Cited {
     pub pointer: String,
@@ -490,11 +492,9 @@ pub fn build(
         &sources,
         &eligibility,
         &key,
-        citing_paths.iter().copied().chain(
-            candidates
-                .iter()
-                .map(|candidate| candidate.record.path.as_str()),
-        ),
+        records
+            .iter()
+            .chain(candidates.iter().map(|candidate| &candidate.record)),
     )?;
     let unit = Unit {
         thread_key: key.clone(),
@@ -748,24 +748,27 @@ pub(crate) fn notes_stored(sources: &Sources<'_>, doc: &Doc) -> Result<bool> {
     crate::settle::meeting::holds_own_notes(&meeting, &titled.iter().collect::<Vec<_>>())
 }
 
-/// The excerpts of what the records at `paths` cite outside the thread `key`: every message
-/// whose thread holds no message the eligibility rule keeps, which has no unit of its own, then
-/// the newest others within [`CITED_TOKENS`]. Answers them oldest first, and how many the budget
-/// left out.
-fn cited_excerpts<'p>(
+/// The excerpts of what `records` cite outside the thread `key`, and of the message of the thread
+/// that raised one of them when the eligibility rule leaves it out of the unit's messages, such as
+/// an agent's offer: every message whose thread holds no message the rule keeps, which has no unit
+/// of its own, then the newest others within [`CITED_TOKENS`]. Answers them oldest first, and how
+/// many the budget left out.
+fn cited_excerpts<'r>(
     sources: &Sources<'_>,
     eligibility: &Eligibility,
     key: &str,
-    paths: impl Iterator<Item = &'p str>,
+    records: impl Iterator<Item = &'r RecordView>,
 ) -> Result<(Vec<Cited>, usize)> {
     let mut by_pointer = BTreeMap::<String, (Vec<String>, Option<String>)>::new();
-    for path in paths {
+    for record in records {
+        let path = record.path.as_str();
         let Some(doc) = sources.docs.get(path) else {
             continue;
         };
         let quotes = quotes_of(doc);
+        let raised_by = record.first_source.as_ref().map(|quote| &*quote.pointer);
         for pointer in sources.citing.pointers_of(path) {
-            if sources.key_of(pointer)? == key {
+            if raised_by != Some(pointer) && sources.key_of(pointer)? == key {
                 continue;
             }
             let quote = quotes
@@ -789,6 +792,11 @@ fn cited_excerpts<'p>(
             continue;
         };
         let thread = sources.key_of(&pointer)?;
+        let verdict = eligibility.verdict(&stored.record);
+        // The unit's messages already hold a message of the thread that the rule keeps.
+        if thread == key && verdict.kept() {
+            continue;
+        }
         let own_unit = if let Some(known) = has_unit.get(&thread) {
             *known
         } else {
@@ -801,7 +809,6 @@ fn cited_excerpts<'p>(
             kept
         };
         let record = stored.record;
-        let verdict = eligibility.verdict(&record);
         let kind = sources.kind(&stored.source);
         let (author, gmail_relay) = source_author(kind, &record.raw, record.author);
         found.push((

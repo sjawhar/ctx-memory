@@ -236,6 +236,72 @@ fn a_unit_reads_no_window_for_a_message_the_readers_rule_drops() -> Result<()> {
     result
 }
 
+/// The eligibility rule leaves a bot's comment out of the unit's messages. When it raised a record,
+/// the unit gives it as an excerpt, as it gives one of another thread. Controls: the person's comment
+/// that raised the other record is a message of the unit and no excerpt, and a later bot's comment
+/// the record cites is given nowhere.
+#[test]
+fn a_dropped_message_that_raised_a_record_of_the_thread_is_an_excerpt() -> Result<()> {
+    let root = scratch("own-dropped")?;
+    let result = (|| -> Result<()> {
+        let data = tree(&root)?;
+        let later = "github:example-org/tasks#7/comment/17";
+        window(
+            &data,
+            "20261025T130000Z-0000",
+            13,
+            &[comment(later, "ci[bot]", "every target is linted", 13)],
+        )?;
+        std::fs::write(
+            root.join("questions/offer.md"),
+            format!(
+                "---\ntype: question\nstatus: open\nquestion: Is every target linted?\nsource: \
+                 {BOT}\n---\nThe bot reports again in {later}.\n"
+            ),
+        )?;
+        let context = Context::open_isolated(&root, &root.join("state"))?;
+        let unit = build(&context, ITEM, OPTIONS, ContextAccess::Withheld)?;
+        let messages: Vec<_> = unit
+            .messages
+            .iter()
+            .map(|message| message.pointer.as_str())
+            .collect();
+        assert_eq!(messages, [PERSON], "the rule drops each bot's comment");
+        let cited: Vec<_> = unit
+            .cited
+            .iter()
+            .map(|cited| {
+                (
+                    cited.pointer.as_str(),
+                    cited.eligible,
+                    cited.excerpt.as_str(),
+                    cited.cited_by.join(" "),
+                )
+            })
+            .collect();
+        assert_eq!(
+            cited,
+            [
+                (
+                    OTHER_PERSON,
+                    true,
+                    "the gears stall on start",
+                    "questions/fix.md".to_owned()
+                ),
+                (
+                    BOT,
+                    false,
+                    "lint passed on every target",
+                    "questions/offer.md".to_owned()
+                ),
+            ]
+        );
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root)?;
+    result
+}
+
 /// The first take gives what the caller was granted, and every later one withholds.
 #[test]
 fn a_taken_context_access_leaves_withheld_behind() {
