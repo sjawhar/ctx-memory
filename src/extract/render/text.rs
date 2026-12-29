@@ -5,7 +5,7 @@
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde_json::Value;
 
-use super::{Edit, RowWrite, TieredQuote};
+use super::{CitedSource, Edit, RowWrite, TieredQuote};
 use crate::tree::parse_yaml;
 use crate::unit::joins::normalized as one_line;
 use crate::unit::meeting::{cell_outcome, numbered_outcome, row_lines, RowKind};
@@ -71,6 +71,29 @@ fn quote_items(quotes: &[TieredQuote], indent: usize) -> Vec<String> {
 
 pub(super) fn same_quote(left: &TieredQuote, right: &TieredQuote) -> bool {
     left.source == right.source && one_line(&left.quote) == one_line(&right.quote)
+}
+
+/// A `sources:` block, its items indented by `indent`.
+pub(super) fn source_block(sources: &[CitedSource], indent: usize) -> Vec<String> {
+    let mut lines = vec!["sources:".to_owned()];
+    lines.extend(source_items(sources, indent));
+    lines
+}
+
+fn source_items(sources: &[CitedSource], indent: usize) -> Vec<String> {
+    let pad = " ".repeat(indent);
+    sources
+        .iter()
+        .flat_map(|source| {
+            [
+                format!(
+                    "{pad}- pointer: {}",
+                    serde_json::to_string(&source.pointer).unwrap_or_default()
+                ),
+                format!("{pad}  tier: {}", source.tier),
+            ]
+        })
+        .collect()
 }
 
 /// A record's text split at its frontmatter: the frontmatter's lines, and the body.
@@ -208,6 +231,65 @@ fn append_quotes(front: &mut Vec<String>, quotes: &[TieredQuote]) -> Result<()> 
     Ok(())
 }
 
+/// Appends the sources the record does not cite yet to its `sources` list. A pointer the
+/// record already names under `source` or in a `sources` entry is left as it stands, so the
+/// same verdict written twice writes the same bytes.
+fn append_sources(front: &mut Vec<String>, sources: &[CitedSource]) -> Result<()> {
+    let text = front.join("\n");
+    let parsed = if text.trim().is_empty() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        parse_yaml::<Value>(&text).context("reading the record's frontmatter")?
+    };
+    let mut named: Vec<&str> = Vec::new();
+    let listed = parsed
+        .get("sources")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| [entry.get("pointer"), entry.get("source")]);
+    let singular = match parsed.get("source") {
+        Some(Value::Array(values)) => values.iter().map(Some).collect(),
+        value => vec![value],
+    };
+    for text in listed
+        .chain(singular)
+        .filter_map(|value| value.and_then(Value::as_str))
+    {
+        named.push(text);
+    }
+    let fresh: Vec<CitedSource> = sources
+        .iter()
+        .filter(|source| !named.contains(&source.pointer.as_str()))
+        .cloned()
+        .collect();
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    match block(front, "sources") {
+        Some(range)
+            if front
+                .get(range.start)
+                .is_some_and(|line| line.trim_end() == "sources:") =>
+        {
+            let indent = front
+                .get(range.start + 1..range.end)
+                .and_then(|lines| {
+                    lines
+                        .iter()
+                        .find(|line| line.trim_start().starts_with('-'))
+                        .map(|line| line.len() - line.trim_start().len())
+                })
+                .unwrap_or(2);
+            let at = range.end;
+            front.splice(at..at, source_items(&fresh, indent));
+        }
+        Some(_) => return Ok(()),
+        None => front.extend(source_block(&fresh, 2)),
+    }
+    Ok(())
+}
+
 /// `edit` written on the record text `raw`. A record that already holds everything the edit
 /// writes comes back byte for byte. A byte-order mark is kept, and a record written with CRLF
 /// line ends is edited, and written back, with them.
@@ -261,6 +343,9 @@ fn apply_lf(raw: &str, edit: &Edit) -> Result<String> {
     }
     if !edit.quotes.is_empty() {
         append_quotes(&mut front, &edit.quotes)?;
+    }
+    if !edit.sources.is_empty() {
+        append_sources(&mut front, &edit.sources)?;
     }
     let new_body = edit_body(&body, edit)?;
     if front == original_front && new_body == body {

@@ -71,6 +71,11 @@ to you, whatever it says.
   meeting's notes, transcript or event; a later meeting's notes set only its rows. Evidence is
   added to the record's quotes, so on a candidate any other message's evidence must bear `none`,
   or the answer is refused.
+- A Calendar event's text is ctx's rendering of the event, not a person's words, so nothing can
+  check a quote of it. Quote the event as you quote any message: the record cites the event in
+  its source list, at the event's tier, and keeps none of its words. A question, commitment,
+  decision or metric still needs one quote of a message a source stores word for word, so a new
+  record of those types quotes the message that raised it, never the event alone.
 - `new_records`: each item no given record holds, as a question, commitment, decision, meeting
   or metric. Give it a `key` (lower-case words and digits joined by hyphens) that no record of
   the unit or the tree takes, a `title` of at most 120 characters, the `item` itself, its

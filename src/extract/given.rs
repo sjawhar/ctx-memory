@@ -63,6 +63,18 @@ pub struct Source<'u> {
     pub own: bool,
 }
 
+impl Source<'_> {
+    /// Whether the single writer can check a quote of this message against its source: the
+    /// source that delivered it stores its records as the source gave them
+    /// ([`crate::source::stores_verbatim`]). A quote of a source that does not — a Calendar
+    /// event, whose text ctx renders — is refused by the writer as unchecked, whatever its
+    /// tier, so nothing writes one.
+    #[must_use]
+    pub fn checkable(&self) -> bool {
+        self.facts.kind.is_some_and(crate::source::stores_verbatim)
+    }
+}
+
 /// Every pointer the unit gives a text for: its messages and its cited excerpts.
 #[must_use]
 pub fn sources(unit: &Unit) -> BTreeMap<&str, Source<'_>> {
