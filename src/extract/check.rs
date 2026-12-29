@@ -678,6 +678,7 @@ fn new_record(
         ));
     }
     short_quotes(new, sources, config, reasons);
+    unquotable(new, sources, reasons);
     let Some(record_type) = inventory::of(&new.kind) else {
         return;
     };
@@ -769,6 +770,33 @@ fn short_quotes(
                 "new record {}: every quote of a person's own words is too short to count; quote \
                  at least three words, or twelve letters and digits",
                 new.key
+            ),
+        ));
+    }
+}
+
+/// A new record whose type needs a verbatim quote ([`crate::schema::NEEDS_QUOTE`]) quotes at
+/// least one message whose source stores its words ([`Source::checkable`]). The renderer writes
+/// no quote of any other source, so such a record would carry no quote, which the server's
+/// write check refuses as `unquoted`; the model can quote the message that raised it instead.
+fn unquotable(new: &NewRecord, sources: &BTreeMap<&str, Source<'_>>, reasons: &mut Vec<Reason>) {
+    if !crate::schema::NEEDS_QUOTE.contains(&new.kind.as_str()) || new.quotes.is_empty() {
+        return;
+    }
+    let checkable = new.quotes.iter().any(|words| {
+        sources
+            .get(words.pointer.as_str())
+            .is_none_or(Source::checkable)
+    });
+    if !checkable {
+        reasons.push(Reason::new(
+            "unquotable",
+            &new.key,
+            format!(
+                "new record {}: a {} needs a quote a source stores word for word, and each of \
+                 its quotes is of a Calendar event, whose text ctx renders; quote the message \
+                 that raised it",
+                new.key, new.kind
             ),
         ));
     }

@@ -610,6 +610,90 @@ fn a_passed_meeting_with_no_notes_becomes_unconfirmed() -> Result<()> {
     Ok(())
 }
 
+/// Every place a Calendar event's words could land in a record: a row's outcome, a field's
+/// `## Changes` line and the record's quotes. The rows and the change line are written, the
+/// event is cited once in the record's `sources` list at tier 3, and no `quotes` entry names
+/// it, so the single writer has nothing it cannot check. Control: the same answer with a
+/// colleague's Slack message in the event's place writes the quote and no `sources` entry.
+#[test]
+fn a_calendar_event_is_cited_in_the_sources_list_and_quoted_nowhere() -> Result<()> {
+    let event = "gcal:primary/weeklysync0000_20261030T173000Z";
+    let event_text = "Weekly sync\nWhen: 2026-10-30 17:30 to 18:00 UTC\nAttendees: kim@example.com, bo@example.com";
+    let reply = "slack:C0EXAMPLE01/1793003600.000100";
+    let reply_text = "Weekly sync\nWhen: 2026-10-30 17:30 to 18:00 UTC\nAttendees: kim@example.com, bo@example.com";
+    let words = "Attendees: kim@example.com, bo@example.com";
+    let raw = "---\ntype: meeting\ntitle: Weekly sync 2026-10-30\ndate: 2026-10-30\nattendees:\n  - kim@example.com\nstatus: held\nquotes:\n  - quote: \"Weekly sync agreed\"\n    source: \"slack:C0EXAMPLE01/1793000000.000100\"\n    tier: 2\n---\n# Weekly sync\n\n## Actions\n\n| Owner | Action |\n| --- | --- |\n| Kim | Draft the plan |\n";
+    for (pointer, text, kind, quoted) in [
+        (event, event_text, "calendar", false),
+        (reply, reply_text, "slack", true),
+    ] {
+        let mut view = record(
+            "meetings/2026-10-30-weekly-sync.md",
+            "meeting",
+            "held",
+            (pointer, "Weekly sync agreed"),
+        );
+        if let Some(object) = view.as_object_mut() {
+            object.insert("date".to_owned(), json!("2026-10-30"));
+            object.insert(
+                "rows".to_owned(),
+                json!([{"id": "a1", "text": "Kim | Draft the plan", "open": true}]),
+            );
+        }
+        let meeting = unit(&json!({
+            "thread_key": pointer,
+            "messages": [{
+                "pointer": pointer, "window": super::W1, "ts": "2026-10-28T09:00:00Z",
+                "stream": "primary", "kind": kind, "author": "kim@example.com",
+                "author_kind": "person", "title": "Weekly sync", "text": text,
+                "new": true, "cited": false
+            }],
+            "records": [view]
+        }))?;
+        let answer = json!({
+            "records": [{
+                "id": "r1",
+                "evidence": [{"pointer": pointer, "quote": words, "bears": "progress"}],
+                "changes": [{"field": "attendees", "value": ["kim@example.com", "bo@example.com"],
+                             "pointer": pointer, "quote": words}],
+                "rows": [{"row": "a1", "outcome": "Drafted", "pointer": pointer, "quote": words}]
+            }],
+            "new_records": [],
+            "dispositions": [{"pointer": pointer, "reason": "already-recorded"}]
+        });
+        let written = edited(&meeting, &answer, raw)?;
+        // The row outcome and the change line are written whatever the source is.
+        assert!(
+            written.contains("| Kim | Draft the plan; outcome 2026-10-28: Drafted"),
+            "{written}"
+        );
+        assert!(
+            written.contains(&format!(
+                "- 2026-10-28 attendees: \"{words}\" ({pointer})\n"
+            )),
+            "{written}"
+        );
+        assert_eq!(
+            written.contains(&format!(
+                "  - quote: \"{words}\"\n    source: \"{pointer}\"\n"
+            )),
+            quoted,
+            "{written}"
+        );
+        assert_eq!(
+            written.contains(&format!(
+                "\nsources:\n  - pointer: \"{pointer}\"\n    tier: 3\n"
+            )),
+            !quoted,
+            "{written}"
+        );
+        assert_eq!(findings(&written)?, Vec::<String>::new(), "{written}");
+        // The same answer written again changes nothing.
+        assert_eq!(edited(&meeting, &answer, &written)?, written);
+    }
+    Ok(())
+}
+
 /// A passed meeting already `held` stays `held` when the thread at hand holds none of its notes:
 /// only `scheduled`, `open` or no status is demoted. Control: the same meeting `scheduled` becomes
 /// `unconfirmed` (`a_passed_meeting_with_no_notes_becomes_unconfirmed`), and a build that also
