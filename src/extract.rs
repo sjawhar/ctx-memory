@@ -291,6 +291,23 @@ fn tool_calls(content: &Value) -> impl Iterator<Item = &Value> {
         .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
 }
 
+/// Each of `reasons` as a log line names it.
+fn summaries(reasons: &[Reason]) -> String {
+    let named: Vec<String> = reasons.iter().map(Reason::summary).collect();
+    named.join("; ")
+}
+
+/// Prints the line that names the new records the answer to the thread `key` lost, as `reasons`,
+/// each refused as a duplicate, name them.
+fn left_out(key: &str, reasons: &[Reason], sink: &mut Sink<'_>) {
+    let shown = crate::redact::flattened(key);
+    let _ = writeln!(
+        sink.out,
+        "ctx extract: {shown} left out: {}",
+        summaries(reasons)
+    );
+}
+
 /// What a refused answer of `content` is sent back with: a result for each of its tool calls,
 /// since the service refuses a request that leaves one without, the last with `why`; or `why` as
 /// text when it made no call.
@@ -714,15 +731,32 @@ impl Extraction<'_> {
                     let input = tool.get("input").unwrap_or(&Value::Null);
                     match self.checked(unit, config, input, &disposed, &mut texts)? {
                         Checked::Accepted(writes) => return Ok(writes),
+                        // A second answer refused only for duplicates loses them and keeps the
+                        // rest: holding the thread would lose both.
+                        Checked::Refused(reasons) if attempt == 1 => {
+                            match check::without_duplicates(unit, input, &reasons) {
+                                None => reasons,
+                                Some(rest) => {
+                                    match self
+                                        .checked(unit, config, &rest, &disposed, &mut texts)?
+                                    {
+                                        Checked::Accepted(writes) => {
+                                            left_out(thread.key, &reasons, sink);
+                                            return Ok(writes);
+                                        }
+                                        Checked::Refused(reasons) => reasons,
+                                    }
+                                }
+                            }
+                        }
                         Checked::Refused(reasons) => reasons,
                     }
                 }
             };
             if attempt == 1 {
-                let named: Vec<String> = reasons.iter().map(Reason::summary).collect();
                 return Err(Stop::Held(format!(
                     "the answer was refused twice: {}",
-                    named.join("; ")
+                    summaries(&reasons)
                 )));
             }
             let details: Vec<&str> = reasons

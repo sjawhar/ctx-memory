@@ -1187,6 +1187,57 @@ fn a_held_line_names_reason_kinds_and_ids_but_no_quote() -> Result<()> {
     Ok(())
 }
 
+/// A new record that quotes only a message a given record already cites is refused, and when the
+/// second answer gives it again it is left out: the rest of that answer is written, and a line names
+/// the record. Control: a second answer refused for another reason as well holds the thread, with
+/// nothing written.
+#[test]
+fn a_duplicate_given_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
+    for misquoted in [false, true] {
+        let mut world = World::new("extract-duplicate-twice")?;
+        question_thread(&world)?;
+        world.start()?;
+        let mut answer = answered();
+        if let Some(object) = answer.as_object_mut() {
+            object.insert(
+                "new_records".to_owned(),
+                json!([{
+                    "key": "confirm-the-launch-date", "type": "question",
+                    "title": "Confirm the launch date", "item": "Confirm the launch date?",
+                    "waiting_on": [], "state": "open",
+                    "quotes": [{
+                        "pointer": ROOT_Q,
+                        "quote": "Could someone confirm the launch date for the widget release?"
+                    }]
+                }]),
+            );
+            // The new record is all that cites the thread's first message.
+            object.insert("dispositions".to_owned(), json!([]));
+        }
+        if misquoted {
+            if let Some(quote) = answer.pointer_mut("/records/0/evidence/0/quote") {
+                *quote = json!("The widget release has no date");
+            }
+        }
+        world.model.answer(&answer)?;
+        let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+        assert_eq!(world.model.calls()?, 2, "{output:?}");
+        let lines = extract_lines(&output, ROOT_Q);
+        let left_out =
+            format!("ctx extract: {ROOT_Q} left out: duplicate \"confirm-the-launch-date\"");
+        assert_eq!(lines.contains(&left_out.as_str()), !misquoted, "{output:?}");
+        assert_eq!(output.exit_code, i32::from(misquoted), "{output:?}");
+        let question = world.read(QUESTION)?;
+        assert_eq!(
+            question.contains("status: answered"),
+            !misquoted,
+            "{question}"
+        );
+        assert_eq!(world.entry(ROOT_Q)?.is_some(), !misquoted, "{output:?}");
+    }
+    Ok(())
+}
+
 /// `ctx extract filter --check` drops every must-drop sample and keeps every must-keep one, and
 /// needs no server. Controls: with the rule removed, a must-drop sample is kept and the check
 /// fails; a rule that drops nothing another rule does not is named, and the check fails.
