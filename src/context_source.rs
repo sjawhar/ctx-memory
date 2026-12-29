@@ -10,9 +10,11 @@
 //! A read that [`Asks`] for them also sends `"since": <RFC 3339 time>`, which asks for each item's
 //! `activity`, the comments and answers written after that time, each `{at, author, author_type,
 //! text, link, last_line}`, `last_line` the last line of the whole text, by which a text cut
-//! short still shows its signature; and `"later": true`, which asks a merged change for
-//! `later_changes`, the merged pull requests after it that changed one of its files, each `{ref,
-//! title, merged_at, link, body}`, with `later_omitted`, the count of those it left out. Each
+//! short still shows its signature; and `"later_of": [<subject>…]`, which asks each merged change
+//! one of those subjects names for `later_changes`, the merged pull requests after it that changed
+//! one of its files, each `{ref, title, merged_at, link, body}`, with `later_omitted`, the count
+//! of those it left out. A record read names in `later_of` only the subjects of the record's own
+//! text and the items it was raised on, never one a thread it cites only mentions. Each
 //! activity entry's `author_kind` is the server's, by the tree's GitHub agent patterns and
 //! signatures ([`crate::eligibility::GithubAgents`]) read on `last_line`, or on the text when
 //! the program gives none, never the program's.
@@ -151,8 +153,10 @@ struct Request<'a> {
     closing: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     since: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    later: bool,
+    /// The subjects whose merged changes' later changes to read: the record's own, never one a
+    /// thread it cites only mentions. Empty asks for none.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    later_of: &'a [String],
 }
 
 /// What the program prints, before it is cleaned. Unknown fields are ignored, so a program
@@ -450,6 +454,8 @@ pub struct Prepared {
     pub closing: bool,
     /// What else to ask of each item, and the rule that reads who wrote its activity.
     pub asks: Asks,
+    /// The subjects whose later changes a read that asks `later` reads: a record's own.
+    pub later_of: Vec<String>,
     pub authors: GithubAgents,
 }
 
@@ -469,6 +475,7 @@ pub fn read(prepared: Prepared) -> WindowContext {
         newest_cited,
         closing,
         asks,
+        later_of,
         authors,
     } = prepared;
     // What the items may take: the answer's cap less everything else it holds, with room for
@@ -501,7 +508,7 @@ pub fn read(prepared: Prepared) -> WindowContext {
             since: asks
                 .since
                 .map(|since| since.to_rfc3339_opts(SecondsFormat::Secs, true)),
-            later: asks.later,
+            later_of: if asks.later { &later_of } else { &[] },
         };
         let cleaning = Cleaning {
             schemes: &schemes,
@@ -721,8 +728,9 @@ fn call(
 /// The items a program answered with, each cleaned, while they take at most `budget` bytes,
 /// and how many were left out. An item that is not an object with a text `ref`, `title` and
 /// `status` is left out too. Every item comes before any item's activity and later changes:
-/// those join their item, all of them or none, while the answer has room and the answer's
-/// together take at most [`ACTIVITY_BYTES`]; an item they cannot join is counted.
+/// those join their item while the answer has room and the answer's together take at most
+/// [`ACTIVITY_BYTES`], with as many of its entries and changes as fit ([`fitted`]); an item they
+/// cannot join even as counts is counted.
 fn clean(raw: Vec<serde_json::Value>, cleaning: &Cleaning<'_>, budget: usize) -> Called {
     let mut items = Vec::new();
     let mut extras = Vec::new();
@@ -752,24 +760,13 @@ fn clean(raw: Vec<serde_json::Value>, cleaning: &Cleaning<'_>, budget: usize) ->
         if extra.is_empty() {
             continue;
         }
-        let before = item_bytes(item);
-        let mut joined = item.clone();
-        (
-            joined.activity,
-            joined.activity_omitted,
-            joined.later_changes,
-            joined.later_omitted,
-        ) = (
-            extra.activity,
-            extra.omitted,
-            extra.later,
-            extra.later_omitted,
-        );
-        let added = item_bytes(&joined).saturating_sub(before);
-        if bytes + added > budget || activity_bytes + added > ACTIVITY_BYTES {
+        let room = budget
+            .saturating_sub(bytes)
+            .min(ACTIVITY_BYTES.saturating_sub(activity_bytes));
+        let Some((joined, added)) = fitted(item, extra, room) else {
             activity_dropped += 1;
             continue;
-        }
+        };
         bytes += added;
         activity_bytes += added;
         *item = joined;
@@ -779,6 +776,33 @@ fn clean(raw: Vec<serde_json::Value>, cleaning: &Cleaning<'_>, budget: usize) ->
         dropped,
         activity_dropped,
         unavailable: None,
+    }
+}
+
+/// `item` with `extra` joined, and the bytes that adds, at most `room`: while it adds more, an
+/// activity entry from the middle (the earliest and newest stay) or else the oldest later change
+/// goes, the longer list first, each counted in its item's `activity_omitted` or
+/// `later_omitted`. `None` when not even the counts alone fit.
+fn fitted(item: &Item, mut extra: Extra, room: usize) -> Option<(Item, usize)> {
+    let before = item_bytes(item);
+    loop {
+        let mut joined = item.clone();
+        joined.activity.clone_from(&extra.activity);
+        joined.activity_omitted = extra.omitted;
+        joined.later_changes.clone_from(&extra.later);
+        joined.later_omitted = extra.later_omitted;
+        let added = item_bytes(&joined).saturating_sub(before);
+        if added <= room {
+            return Some((joined, added));
+        }
+        if !extra.activity.is_empty() && extra.activity.len() >= extra.later.len() {
+            extra.activity.remove(extra.activity.len() / 2);
+            extra.omitted = extra.omitted.saturating_add(1);
+        } else if extra.later.pop().is_some() {
+            extra.later_omitted = extra.later_omitted.saturating_add(1);
+        } else {
+            return None;
+        }
     }
 }
 
@@ -1309,8 +1333,8 @@ mod tests {
 
     /// A merged change's later changes stay, newest first, at most [`MAX_LATER_CHANGES`], each
     /// with a time and a web address, only when the read asked for them; and the activity of the
-    /// items of one answer takes at most [`ACTIVITY_BYTES`], an item whose activity would pass it
-    /// keeping its state and counted.
+    /// items of one answer takes at most [`ACTIVITY_BYTES`], each item keeping as many of its
+    /// entries as fit and counting the rest.
     #[test]
     fn later_changes_and_the_activity_cap() -> Result<()> {
         let change = |number: u32, day: u32| {
@@ -1381,15 +1405,26 @@ mod tests {
         );
         assert_eq!(called.items.len(), 10);
         assert_eq!(called.dropped, 0);
-        let with: Vec<&Item> = called
+        // An item keeps as many of its entries as fit and counts the rest; one that not even the
+        // counts fit is counted in the answer.
+        let (joined, without): (Vec<&Item>, Vec<&Item>) = called
             .items
             .iter()
-            .filter(|item| !item.activity.is_empty())
-            .collect();
-        let bytes: usize = with.iter().map(|item| item_bytes(item)).sum();
-        assert!(!with.is_empty() && bytes > 0);
-        assert_eq!(called.activity_dropped, 10 - with.len());
-        assert!(called.activity_dropped > 0);
+            .partition(|item| !item.activity.is_empty() || item.activity_omitted > 0);
+        for item in &joined {
+            assert_eq!(item.activity.len() + item.activity_omitted, 12, "{item:?}");
+        }
+        assert!(joined
+            .iter()
+            .any(|item| !item.activity.is_empty() && item.activity_omitted > 0));
+        assert!(!without.is_empty());
+        assert_eq!(called.activity_dropped, without.len());
+        let bytes: usize = called
+            .items
+            .iter()
+            .map(|item| serde_json::to_vec(&item.activity).map_or(0, |json| json.len()))
+            .sum();
+        assert!(bytes <= ACTIVITY_BYTES, "{bytes}");
         Ok(())
     }
 

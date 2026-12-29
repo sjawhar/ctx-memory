@@ -85,9 +85,10 @@ fn comment(at: &str, text: &str) -> Value {
 const LINE: &str = "The widget shipped and its item is done.";
 
 /// A dry run of the revisit judge names the record, its verdict and each piece of evidence it
-/// quotes, and writes nothing; the real run closes the record with the `Revisited:` line, and the
-/// item's page as the quote's source. The request names the evidence by id, with the comment
-/// written on the item after the record's date, and none written before it.
+/// quotes, and writes nothing; the real run closes the record with the `Revisited and closed:`
+/// line, which names what it cites, and the item's page as the quote's source. The request names
+/// the evidence by id, with the time the item closed and the comment written on the item after
+/// the record's date, and none written before it.
 #[test]
 fn the_revisit_judge_closes_a_record_on_its_settled_item() -> Result<()> {
     let path = "commitments/shipped.md";
@@ -105,6 +106,7 @@ fn the_revisit_judge_closes_a_record_on_its_settled_item() -> Result<()> {
                     comment("2026-11-20T09:00:00Z", "The widget went out to every site."),
                 ]),
             )],
+            closed: &[("ACME-1", "2026-11-21T10:00:00Z")],
             ..Extras::default()
         },
     )?;
@@ -137,7 +139,7 @@ fn the_revisit_judge_closes_a_record_on_its_settled_item() -> Result<()> {
     let asked = fixture.model.asked()?;
     let request = asked.first().context("the judge asked nothing")?;
     assert!(
-        request.contains("E1 (item, settled, not on GitHub, "),
+        request.contains("E1 (item, settled, closed 2026-11-21T10:00:00Z, not on GitHub, "),
         "{request}"
     );
     assert!(
@@ -156,7 +158,10 @@ fn the_revisit_judge_closes_a_record_on_its_settled_item() -> Result<()> {
 
     let run = fixture.settle(&ALL)?;
     let (text, frontmatter) = fixture.show(path)?;
-    let line = format!("Revisited: {LINE} (read {})", today());
+    let line = format!(
+        "Revisited and closed: {LINE} (read {}; cites ACME-1)",
+        today()
+    );
     assert_eq!(run.exit_code, 0, "{}", ran(&run));
     assert_eq!(frontmatter.get("status"), Some(&json!("completed")));
     assert!(text.trim_end().ends_with(&line), "{text}");
@@ -178,8 +183,9 @@ fn the_revisit_judge_closes_a_record_on_its_settled_item() -> Result<()> {
 }
 
 /// A close that cites only a comment whose author the server cannot tell is a person refuses at
-/// check 4: nothing is written, and the record is left with the check's number. Control: the same
-/// fixture's answer citing the settled item would pass (the test above).
+/// check 4: nothing is written, and the record is left with the check's number. Control: the
+/// same answer citing an item that closed after the record's newest source passes (the test
+/// above).
 #[test]
 fn a_close_on_a_comment_alone_is_refused_and_writes_nothing() -> Result<()> {
     let path = "commitments/said-done.md";
@@ -214,8 +220,9 @@ fn a_close_on_a_comment_alone_is_refused_and_writes_nothing() -> Result<()> {
     assert!(
         run.stdout.contains(&format!(
             "settle: left {path}: revisit check 4 refused the model's close: a close cites no \
-             settled item, later merged change or person's comment newer than the record's \
-             newest source\n"
+             later merged change, item settled after the record's newest source, or person's \
+             comment newer than it (an item that gives no time it closed needs a newer record \
+             too)\n"
         )),
         "{}",
         ran(&run)
@@ -232,9 +239,9 @@ fn a_close_on_a_comment_alone_is_refused_and_writes_nothing() -> Result<()> {
     Ok(())
 }
 
-/// A newer record that links the record by a wikilink is evidence, and a note that cites it
-/// links it from the `Revisited:` line, as the record has no web address to quote. A newer
-/// record that only holds the record's path in its words is no evidence.
+/// A newer record that links the record by a wikilink is evidence, and the `Revisited:` line of a
+/// note that cites it names it by its wikilink, as the record has no web address to quote. A
+/// newer record that only holds the record's path in its words is no evidence.
 #[test]
 fn a_newer_record_that_links_the_record_is_evidence() -> Result<()> {
     let path = "commitments/shipped.md";
@@ -279,7 +286,7 @@ fn a_newer_record_that_links_the_record_is_evidence() -> Result<()> {
     let text = fixture.text(path)?;
     assert!(
         text.trim_end().ends_with(&format!(
-            "Revisited: {note} (read {}) [[decisions/stopped]]",
+            "Revisited: {note} (read {}; cites [[decisions/stopped]])",
             today()
         )),
         "{text}"
@@ -433,7 +440,7 @@ fn a_decided_decision_gets_its_later_changes_on_its_first_pass_then_weekly() -> 
     let asked = fixture.model.asked()?;
     let request = asked.first().context("the judge asked nothing")?;
     assert!(
-        request.contains("(later merged change, example-org/app#9, 2026-12-01T10:00:00Z): Replace the widget flow"),
+        request.contains("(later merged change, example-org/app#9, after ACME-2, the record's own change, 2026-12-01T10:00:00Z): Replace the widget flow"),
         "{request}"
     );
     assert!(
@@ -530,7 +537,8 @@ fn the_record_read_alone_gives_the_raised_pull_requests_later_changes() -> Resul
     let request = asked.first().context("the judge asked nothing")?;
     assert!(
         request.contains(
-            "(later merged change, acme/widgets#20, 2026-12-01T10:00:00Z): Rework the widget build"
+            "(later merged change, acme/widgets#20, after acme/widgets#12, the record's own \
+             change, 2026-12-01T10:00:00Z): Rework the widget build"
         ),
         "{request}"
     );

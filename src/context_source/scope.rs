@@ -16,7 +16,7 @@ use crate::eligibility::{Eligibility, GithubAgents};
 use crate::open::cited_sources;
 use crate::pointer::Schemes;
 use crate::redact::one_line;
-use crate::settle::{REVISITED, STILL_OPEN};
+use crate::settle::is_judged_line;
 use crate::store::{Keep, Store};
 use crate::thread::{self, Citing};
 use crate::tree::Doc;
@@ -80,6 +80,7 @@ fn prepare_window(
         newest_cited: None,
         closing: false,
         asks: Asks::default(),
+        later_of: Vec::new(),
         authors: GithubAgents::default(),
     }))
 }
@@ -136,9 +137,70 @@ fn prepare_record(
     }
     // The newest message it cites, which `ctx settle` reads what is newer than.
     let newest = newest_in(&cited.store, document, &cited.schemes)?;
+    // Later changes are of the record's own changes alone: those its own text names and those
+    // it was raised on, never one a thread it cites only mentions.
+    let texts = own_texts(document, path)?;
+    let mut own: Vec<String> = Vec::new();
+    for raised in [false, true] {
+        let named = own_found(
+            document,
+            &texts,
+            raised,
+            cited.pattern.as_ref(),
+            &cited.schemes,
+            &cited.config.link_prefixes,
+        );
+        for subject in named.subjects {
+            if !own.contains(&subject) {
+                own.push(subject);
+            }
+        }
+    }
+    own.truncate(limits.max_subjects);
     let mut prepared = cited.prepared(Scope::Record(path), found, limits);
     prepared.newest_cited = newest;
+    prepared.later_of = own;
     Ok(Some(prepared))
+}
+
+/// The texts a record's own subjects are found in: each string of its frontmatter but its
+/// provenance ([`PROVENANCE`]), and each line of its body but those `ctx settle` wrote with the
+/// model's words ([`is_judged_line`]).
+fn own_texts(document: &Doc, path: &str) -> Result<Vec<String>> {
+    let mut frontmatter = document
+        .frontmatter_json()
+        .with_context(|| format!("reading the frontmatter of {path}"))?;
+    if let Some(fields) = frontmatter.as_object_mut() {
+        for field in PROVENANCE {
+            fields.remove(field);
+        }
+    }
+    let mut texts = Vec::new();
+    strings(&frontmatter, &mut texts);
+    texts.extend(document.body().lines().filter(|line| !is_judged_line(line)));
+    Ok(texts.into_iter().map(str::to_owned).collect())
+}
+
+/// What a record's own text names: with `raised`, the GitHub items it was raised on
+/// ([`raised_on`]), none when that is not all it rests on; else what the key pattern matches and
+/// the web addresses under a link prefix in `texts`.
+fn own_found(
+    document: &Doc,
+    texts: &[String],
+    raised: bool,
+    pattern: Option<&Regex>,
+    schemes: &Schemes,
+    prefixes: &[String],
+) -> Found {
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    if raised {
+        return raised_on(document, &texts, schemes, prefixes).unwrap_or_default();
+    }
+    let mut found = Found::default();
+    for text in texts {
+        found.scan(text, pattern, prefixes);
+    }
+    found
 }
 
 /// The frontmatter fields that say where a record's claim comes from, not what it tracks.
@@ -149,8 +211,8 @@ pub const PROVENANCE: [&str; 4] = ["source", "sources", "quote", "quotes"];
 /// - [`Scope::Tracked`]: what the key pattern matches and the web addresses under a link prefix in
 ///   its body and in every frontmatter field but its provenance ([`PROVENANCE`]). It turns no
 ///   pointer into a subject, so a thread the record cites and the item it was raised on are not
-///   among them. A line `ctx settle` wrote with the model's reason or note ([`STILL_OPEN`],
-///   [`REVISITED`]) names nothing the record tracks, so it is passed over.
+///   among them. A line `ctx settle` wrote with the model's reason or note ([`is_judged_line`])
+///   names nothing the record tracks, so it is passed over.
 /// - [`Scope::Raised`]: the GitHub items its sources are messages on ([`raised_on`]).
 ///
 /// It also reads, from the store, the newest message the record cites anywhere, its provenance
@@ -168,33 +230,16 @@ fn prepare_own(
         .tree
         .record(path)
         .map_err(|_| Refused::Missing(format!("record {path} does not exist")))?;
-    let mut frontmatter = document
-        .frontmatter_json()
-        .with_context(|| format!("reading the frontmatter of {path}"))?;
-    if let Some(fields) = frontmatter.as_object_mut() {
-        for field in PROVENANCE {
-            fields.remove(field);
-        }
-    }
-    let mut texts = Vec::new();
-    strings(&frontmatter, &mut texts);
-    texts.extend(
-        document
-            .body()
-            .lines()
-            .filter(|line| !(line.starts_with(STILL_OPEN) || line.starts_with(REVISITED))),
-    );
+    let texts = own_texts(document, path)?;
     let schemes = crate::source::configured_schemes(&context.config.sources)?;
-    let prefixes = &config.link_prefixes;
-    let found = if matches!(scope, Scope::Raised(_)) {
-        raised_on(document, &texts, &schemes, prefixes).unwrap_or_default()
-    } else {
-        let mut found = Found::default();
-        for text in texts {
-            found.scan(text, pattern.as_ref(), prefixes);
-        }
-        found
-    };
+    let found = own_found(
+        document,
+        &texts,
+        matches!(scope, Scope::Raised(_)),
+        pattern.as_ref(),
+        &schemes,
+        &config.link_prefixes,
+    );
     let (subjects, subjects_dropped) = found.kept(limits.max_subjects);
     // A record with no subject has no item to weigh a message against, so its store goes unread.
     let newest_cited = if subjects.is_empty() {
@@ -202,6 +247,8 @@ fn prepare_own(
     } else {
         newest_cited(context, document, &schemes)?
     };
+    // Every item a record's own text names, or that it was raised on, is its own.
+    let later_of = subjects.clone();
     Ok(Some(Prepared {
         window: scope.label(),
         seconds: seconds(&config, limits),
@@ -212,6 +259,7 @@ fn prepare_own(
         newest_cited,
         closing: matches!(scope, Scope::Raised(_)),
         asks: Asks::default(),
+        later_of,
         authors: GithubAgents::default(),
     }))
 }
@@ -361,10 +409,24 @@ impl Cited {
         Ok(())
     }
 
+    /// Adds the subjects of `document`'s own text, but for the lines `ctx settle` wrote with the
+    /// model's words ([`is_judged_line`]), and the GitHub items its pointers are messages on.
     fn document(&self, found: &mut Found, document: &Doc) {
         let prefixes = &self.config.link_prefixes;
-        found.scan(&document.raw, self.pattern.as_ref(), prefixes);
-        for pointer in cited_pointers(&document.raw, &self.schemes) {
+        let own: String = document
+            .raw
+            .lines()
+            .filter(|line| !is_judged_line(line))
+            .fold(
+                String::with_capacity(document.raw.len()),
+                |mut text, line| {
+                    text.push_str(line);
+                    text.push('\n');
+                    text
+                },
+            );
+        found.scan(&own, self.pattern.as_ref(), prefixes);
+        for pointer in cited_pointers(&own, &self.schemes) {
             if let Some(link) = item_link(&pointer, &self.schemes, prefixes) {
                 found.add(&link);
             }
@@ -383,6 +445,7 @@ impl Cited {
             newest_cited: None,
             closing: matches!(scope, Scope::Raised(_)),
             asks: Asks::default(),
+            later_of: Vec::new(),
             authors: GithubAgents::default(),
         }
     }

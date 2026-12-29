@@ -108,9 +108,25 @@ pub const CLOSED_BY_STATE: &str = "Closed by state:";
 /// by it that these items in these states were read, and no subject of a record is taken from it.
 pub const STILL_OPEN: &str = "Still open:";
 
-/// How the line starts that the revisit judge adds to a record it closes, tracks or notes:
-/// `Revisited: <line> (read <UTC date>)`. No subject of a record is taken from it.
+/// How the line starts that the revisit judge adds to a record it tracks or notes:
+/// `Revisited: <line> (read <UTC date>; cites <what it cites>)`. No subject of a record is taken
+/// from it.
 pub const REVISITED: &str = "Revisited:";
+
+/// How the line starts that the revisit judge adds to a record it closes, in the form of a
+/// [`REVISITED`] line. An open record that holds one was reopened after the judge closed it: the
+/// judge closes it again only on evidence newer than that line, and the hourly judge does not.
+pub const REVISIT_CLOSED: &str = "Revisited and closed:";
+
+/// Whether `line` is one `ctx settle` wrote with the model's words ([`STILL_OPEN`],
+/// [`REVISITED`], [`REVISIT_CLOSED`]): it names nothing the record tracks or rests on, so no
+/// subject of a record is taken from it.
+#[must_use]
+pub fn is_judged_line(line: &str) -> bool {
+    [STILL_OPEN, REVISITED, REVISIT_CLOSED]
+        .iter()
+        .any(|start| line.starts_with(start))
+}
 
 /// The calls in a row that fail past their retries before a pass asks the model no more and ends
 /// with exit code 1, so its runner tries it again.

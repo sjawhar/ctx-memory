@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use super::edit::{revised, Fields, Quote};
 use super::{
     failed, judge, read, unreadable, Cited, Guard, ListedRecord, Pass, Revisited, Verdict,
-    CLOSED_BY_STATE, FAILED_CALLS, REVISITED, STILL_OPEN,
+    CLOSED_BY_STATE, FAILED_CALLS, REVISITED, REVISIT_CLOSED, STILL_OPEN,
 };
 use crate::config::{RevisitSettle, SettleConfig};
 use crate::context_source::{Asks, Item, LaterChange, Limits, Scope, WindowContext};
@@ -107,7 +107,8 @@ pub(super) fn in_population(document: &Doc, today: NaiveDate) -> bool {
 
 /// Which item statuses settle a record and which leave it open, as the `[settle]` table says.
 pub(super) struct States<'a> {
-    /// The keys of the commitment and question maps: an item in one of them is settled.
+    /// The keys of the commitment and question maps: an item in one of them is settled, unless
+    /// the `open` list names its status too, since `open` wins, as in the hourly judge.
     pub(super) settled: BTreeSet<&'a str>,
     /// The table's `open` list; `unknown` counts as open too.
     pub(super) open: &'a [String],
@@ -128,6 +129,12 @@ impl<'a> States<'a> {
 
     fn is_open(&self, status: &str) -> bool {
         status == "unknown" || self.open.iter().any(|open| open == status)
+    }
+
+    /// Whether an item in `status` is settled: a map names it and the `open` list does not. An
+    /// item in a status neither names is not settled, as the hourly judge reads none of it.
+    fn is_settled(&self, status: &str) -> bool {
+        !self.is_open(status) && self.settled.contains(status)
     }
 }
 
@@ -162,11 +169,13 @@ pub(super) struct Linking {
 /// What a piece of evidence is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Source {
-    /// A work item in the status it has: settled, one the record's own text names that is open,
-    /// and on GitHub or not; with the comments and the later changes of it the reads left out.
+    /// A work item in the status it has: settled, and when it closed, if the source gives that;
+    /// one the record's own text names that is not settled; on GitHub or not; with the comments
+    /// and the later changes of it the reads left out.
     Item {
         status: String,
         settled: bool,
+        closed_at: Option<DateTime<Utc>>,
         own_open: bool,
         github: bool,
         comments_left_out: usize,
@@ -178,8 +187,9 @@ pub(super) enum Source {
     Activity(AuthorKind),
     /// A newer content record that links the record, of this type and status.
     Record { kind: String, status: String },
-    /// A merged pull request after the record's source change that changed one of its files.
-    Later,
+    /// A merged pull request that changed a file of `after`, one of the record's own merged
+    /// changes, after it merged.
+    Later { after: String },
 }
 
 impl Source {
@@ -193,7 +203,7 @@ impl Source {
             Self::Activity(AuthorKind::Bot) => "bot's comment",
             Self::Activity(AuthorKind::Unknown) => "comment",
             Self::Record { .. } => "newer record",
-            Self::Later => "later merged change",
+            Self::Later { .. } => "later merged change",
         }
     }
 }
@@ -239,11 +249,30 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    /// Whether it is a settled item or a later merged change, which may close a record.
-    fn settles(&self) -> bool {
+    /// Whether it may ground a close on its own, being newer than `since`: a later merged change,
+    /// or a settled item that closed after `since`. A settled item that gives no time it closed
+    /// may have settled before `since` and changed since only by a comment, so it does not.
+    fn settles_after(&self, since: Option<DateTime<Utc>>) -> bool {
+        match &self.source {
+            Source::Later { .. } => true,
+            Source::Item {
+                settled: true,
+                closed_at,
+                ..
+            } => closed_at.is_some_and(|at| When::Time(at).after(since)),
+            _ => false,
+        }
+    }
+
+    /// Whether it is a settled item that gives no time it closed.
+    fn settled_untimed(&self) -> bool {
         matches!(
             self.source,
-            Source::Item { settled: true, .. } | Source::Later
+            Source::Item {
+                settled: true,
+                closed_at: None,
+                ..
+            }
         )
     }
 
@@ -367,7 +396,7 @@ impl Numbered {
     }
 
     /// Adds `item`, its closing words, its activity and its later changes; `own_open` when the
-    /// record's own text names it and it is open.
+    /// record's own text names it and it is not settled.
     fn item(&mut self, item: &Item, settled: bool, own_open: bool) {
         let github = is_github(item);
         let own_link = web_address(item.links.first());
@@ -381,6 +410,7 @@ impl Numbered {
             Source::Item {
                 status: item.status.clone(),
                 settled,
+                closed_at: utc(item.closed_at.as_deref()),
                 own_open,
                 github,
                 comments_left_out: item.activity_omitted,
@@ -415,7 +445,9 @@ impl Numbered {
             }
             self.push(
                 &change.reference,
-                Source::Later,
+                Source::Later {
+                    after: item.reference.clone(),
+                },
                 utc(Some(&change.merged_at)).map(When::Time),
                 later_text(&change.title, &change.body),
                 web_address(Some(&change.link)),
@@ -436,14 +468,14 @@ pub(super) fn entries(
         .tracked
         .items
         .iter()
-        .filter(|item| states.is_open(&item.status))
+        .filter(|item| !states.is_settled(&item.status))
         .map(|item| item.reference.as_str())
         .collect();
     let mut numbered = Numbered::default();
     for item in merged(reads) {
         numbered.item(
             &item,
-            states.settled.contains(item.status.as_str()),
+            states.is_settled(&item.status),
             own.contains(item.reference.as_str()),
         );
     }
@@ -456,7 +488,9 @@ pub(super) fn entries(
             };
             numbered.push(
                 reference,
-                Source::Later,
+                Source::Later {
+                    after: change.after.clone(),
+                },
                 utc(Some(&change.merged_at)).map(When::Time),
                 later_text(&change.title, &change.body),
                 web_address(Some(&change.link)),
@@ -503,7 +537,7 @@ pub(super) fn newer(entries: &[Entry], since: Option<DateTime<Utc>>) -> Vec<&Ent
         .filter(|entry| {
             matches!(
                 entry.source,
-                Source::Item { .. } | Source::Record { .. } | Source::Later
+                Source::Item { .. } | Source::Record { .. } | Source::Later { .. }
             ) && entry.when.is_some_and(|when| when.after(since))
         })
         .collect()
@@ -515,46 +549,93 @@ fn read_day(line: &str) -> Option<NaiveDate> {
     after.get(..10)?.parse().ok()
 }
 
-/// Check 7: whether lines earlier passes wrote already cover each of `newer`. A
-/// [`CLOSED_BY_STATE`] or [`STILL_OPEN`] line covers an item it names in the status it has, when
-/// the item last changed before the day the line was read; a [`REVISITED`] line covers an item
-/// that changed before the day it was read. Neither covers a newer record or a later change: one
-/// can be found after a pass that its date precedes, and the cache keeps which were read.
-pub(super) fn already_read(document: &Doc, newer: &[&Entry]) -> bool {
-    let lines: Vec<&str> = document
-        .body()
-        .lines()
-        .filter(|line| {
-            [CLOSED_BY_STATE, STILL_OPEN, REVISITED]
-                .iter()
-                .any(|start| line.starts_with(start))
-        })
-        .collect();
-    let revisited = lines
-        .iter()
-        .filter(|line| line.starts_with(REVISITED))
-        .filter_map(|line| read_day(line))
-        .max();
-    let before = |entry: &Entry, read: NaiveDate| entry.when.is_some_and(|when| when.day() < read);
-    let by_state = |entry: &Entry| {
-        let Source::Item { status, .. } = &entry.source else {
-            return false;
-        };
-        let named = format!("{} is {status}", entry.reference);
-        lines.iter().any(|line| {
-            !line.starts_with(REVISITED)
-                && (line.contains(&format!("{named},")) || line.contains(&format!("{named} (")))
-                && read_day(line).is_some_and(|read| before(entry, read))
-        })
-    };
-    !newer.is_empty()
-        && newer.iter().all(|entry| {
-            matches!(entry.source, Source::Item { .. })
-                && (by_state(entry) || revisited.is_some_and(|read| before(entry, read)))
-        })
+/// What a [`REVISITED`] or [`REVISIT_CLOSED`] line cites: the references after `; cites ` in its
+/// last `(read …)`.
+fn cites(line: &str) -> Vec<&str> {
+    line.rsplit_once("(read ")
+        .and_then(|(_, after)| after.split_once("; cites "))
+        .map(|(_, cited)| cited.trim_end().trim_end_matches(')').split(", ").collect())
+        .unwrap_or_default()
 }
 
-/// One later merged change, as the cache keeps it between weekly reads.
+/// The wikilink by which a record at `path` is linked.
+fn wikilink(path: &str) -> String {
+    format!("[[{}]]", path.strip_suffix(".md").unwrap_or(path))
+}
+
+/// What the lines earlier passes wrote in a record say they read (check 7).
+pub(super) struct Earlier<'a> {
+    /// The [`CLOSED_BY_STATE`] and [`STILL_OPEN`] lines.
+    by_state: Vec<&'a str>,
+    /// The day each [`REVISITED`] and [`REVISIT_CLOSED`] line was read, and what it cites.
+    revisits: Vec<(NaiveDate, Vec<&'a str>)>,
+    /// The day of the newest [`REVISIT_CLOSED`] line: an open record that holds one was reopened
+    /// after the judge closed it.
+    pub(super) reopened: Option<NaiveDate>,
+}
+
+impl<'a> Earlier<'a> {
+    pub(super) fn of(document: &'a Doc) -> Self {
+        let mut earlier = Self {
+            by_state: Vec::new(),
+            revisits: Vec::new(),
+            reopened: None,
+        };
+        for line in document.body().lines() {
+            if line.starts_with(CLOSED_BY_STATE) || line.starts_with(STILL_OPEN) {
+                earlier.by_state.push(line);
+            } else if line.starts_with(REVISITED) || line.starts_with(REVISIT_CLOSED) {
+                let Some(read) = read_day(line) else {
+                    continue;
+                };
+                if line.starts_with(REVISIT_CLOSED) {
+                    earlier.reopened = earlier.reopened.max(Some(read));
+                }
+                earlier.revisits.push((read, cites(line)));
+            }
+        }
+        earlier
+    }
+
+    /// Whether an earlier pass read `entry` already. A [`CLOSED_BY_STATE`] or [`STILL_OPEN`] line
+    /// covers an item it names in the status it has, when the item last changed before the day
+    /// the line was read; a [`REVISITED`] or [`REVISIT_CLOSED`] line covers an item, a comment or
+    /// closing words from before the day it was read, and the later changes and newer records it
+    /// cites. A later change or newer record it does not cite is not covered by its day: one can
+    /// be found after a pass that its date precedes.
+    pub(super) fn covers(&self, entry: &Entry) -> bool {
+        let before = |read: NaiveDate| entry.when.is_some_and(|when| when.day() < read);
+        let revisited_after = || self.revisits.iter().any(|(read, _)| before(*read));
+        match &entry.source {
+            Source::Item { status, .. } => {
+                let named = format!("{} is {status}", entry.reference);
+                revisited_after()
+                    || self.by_state.iter().any(|line| {
+                        (line.contains(&format!("{named},"))
+                            || line.contains(&format!("{named} (")))
+                            && read_day(line).is_some_and(before)
+                    })
+            }
+            Source::Closing | Source::Activity(_) => revisited_after(),
+            Source::Later { .. } => self.cited(&entry.reference),
+            Source::Record { .. } => self.cited(&wikilink(&entry.reference)),
+        }
+    }
+
+    fn cited(&self, reference: &str) -> bool {
+        self.revisits
+            .iter()
+            .any(|(_, cited)| cited.contains(&reference))
+    }
+}
+
+/// Check 7: whether lines earlier passes wrote already cover each of `newer` ([`Earlier::covers`]).
+pub(super) fn already_read(earlier: &Earlier<'_>, newer: &[&Entry]) -> bool {
+    !newer.is_empty() && newer.iter().all(|entry| earlier.covers(entry))
+}
+
+/// One later merged change, as the cache keeps it between weekly reads, and the record's own
+/// merged change it came after.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct CachedLater {
     pub(super) link: String,
@@ -565,16 +646,19 @@ pub(super) struct CachedLater {
     pub(super) title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) body: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) after: String,
 }
 
 impl CachedLater {
-    fn of(change: &LaterChange) -> Self {
+    fn of(change: &LaterChange, after: &str) -> Self {
         Self {
             link: change.link.clone(),
             merged_at: change.merged_at.clone(),
             reference: change.reference.clone(),
             title: change.title.clone(),
             body: change.body.clone(),
+            after: after.to_owned(),
         }
     }
 }
@@ -656,6 +740,14 @@ pub(super) struct Judged<'a> {
     pub(super) left_out: usize,
     /// The items whose comments and later changes its reads left out, past the answer's bytes.
     pub(super) comments_dropped: usize,
+    /// What the last weekly read of later changes left out: the items whose later changes it
+    /// could not give, and whether it failed and was made without them.
+    pub(super) later_dropped: usize,
+    pub(super) later_unread: bool,
+    /// The ids of the entries an earlier pass read already ([`Earlier::covers`]).
+    pub(super) covered: BTreeSet<String>,
+    /// The day the judge closed the record before, when it was reopened since.
+    pub(super) reopened: Option<NaiveDate>,
 }
 
 impl Judged<'_> {
@@ -775,8 +867,8 @@ fn vocabulary(answer: &Answer, judged: &Judged<'_>) -> Result<Option<Planned>, R
     }))
 }
 
-/// Checks 1 to 6 of an answer against the `entries` the request gave and `judged`: what it may
-/// write, or which check refused it and why.
+/// Checks 1 to 6 and 8 of an answer against the `entries` the request gave and `judged`: what it
+/// may write, or which check refused it and why.
 pub(super) fn checked(
     answer: &Answer,
     entries: &[Entry],
@@ -792,6 +884,9 @@ pub(super) fn checked(
             return refused(2, format!("{id:?} is no entry of the request"));
         };
         let quote = cite.quote.trim();
+        if quote.is_empty() {
+            return refused(2, format!("the quote of {id} is empty"));
+        }
         let holds = entries
             .get(index)
             .is_some_and(|entry| quote_holds(&entry.text, quote));
@@ -808,45 +903,20 @@ pub(super) fn checked(
         .iter()
         .filter_map(|(index, _)| entries.get(*index))
         .collect();
-    // 3: some cited entry is newer than the newest message the record cites.
-    if !cited
-        .iter()
-        .any(|entry| entry.when.is_some_and(|when| when.after(judged.since)))
-    {
+    // 3: some cited entry is newer than the newest message the record cites, and no earlier
+    // pass read it already.
+    if !cited.iter().any(|entry| {
+        entry.when.is_some_and(|when| when.after(judged.since))
+            && !judged.covered.contains(&entry.id)
+    }) {
         return refused(
             3,
-            "no entry it cites is newer than the newest message the record cites",
+            "no entry it cites is newer than the newest message the record cites and unread by \
+             an earlier pass",
         );
     }
     if planned.verdict == "close" {
-        let newer = |entry: &&&Entry| entry.when.is_some_and(|when| when.after(judged.since));
-        // 4: a close rests on a settled item, a later merged change or a person's own words,
-        // newer than the record's newest source.
-        if !cited
-            .iter()
-            .filter(newer)
-            .any(|entry| entry.settles() || entry.by_person())
-        {
-            return refused(
-                4,
-                "a close cites no settled item, later merged change or person's comment newer \
-                 than the record's newest source",
-            );
-        }
-        // 5: with an item the record's own text names still open, or subjects its reads left
-        // out, a person or a newer record must say so.
-        if (entries.iter().any(Entry::own_open) || judged.unsure())
-            && !cited
-                .iter()
-                .filter(newer)
-                .any(|entry| entry.by_person() || matches!(entry.source, Source::Record { .. }))
-        {
-            return refused(
-                5,
-                "an item the record names is still open or was not read, and the close cites \
-                 no newer person's comment or newer record",
-            );
-        }
+        close_checks(&cited, entries, judged)?;
     }
     // 6: tracked_by names items of the request that are not on GitHub; revisit_by is ahead, and
     // within reach.
@@ -876,18 +946,76 @@ pub(super) fn checked(
     Ok(Plan::Write(planned))
 }
 
+/// Checks 4, 5 and 8 of a close that cites `cited` of `entries`.
+fn close_checks(cited: &[&Entry], entries: &[Entry], judged: &Judged<'_>) -> Result<(), Refusal> {
+    let newer: Vec<&Entry> = cited
+        .iter()
+        .copied()
+        .filter(|entry| entry.when.is_some_and(|when| when.after(judged.since)))
+        .collect();
+    let by_record = |entry: &&Entry| matches!(entry.source, Source::Record { .. });
+    // 4: a close rests on a later merged change, an item settled after the record's newest
+    // source, or a person's own words newer than it. A settled item that gives no time it closed
+    // rests on a newer record too: it may have settled before and changed since by a comment.
+    let grounded = newer
+        .iter()
+        .any(|entry| entry.settles_after(judged.since) || entry.by_person())
+        || (newer.iter().any(|entry| entry.settled_untimed()) && newer.iter().any(by_record));
+    if !grounded {
+        return refused(
+            4,
+            "a close cites no later merged change, item settled after the record's newest \
+             source, or person's comment newer than it (an item that gives no time it closed \
+             needs a newer record too)",
+        );
+    }
+    // 5: with an item the record's own text names not settled, or subjects its reads left out,
+    // a person or a newer record must say so.
+    if (entries.iter().any(Entry::own_open) || judged.unsure())
+        && !newer
+            .iter()
+            .any(|entry| entry.by_person() || by_record(entry))
+    {
+        return refused(
+            5,
+            "an item the record names is not settled or was not read, and the close cites no \
+             newer person's comment or newer record",
+        );
+    }
+    // 8: a record reopened after the judge closed it closes again only on grounds newer than
+    // that close.
+    if let Some(closed) = judged.reopened {
+        let after_close = |entry: &&Entry| entry.when.is_some_and(|when| when.day() > closed);
+        if !newer
+            .iter()
+            .filter(|entry| after_close(entry))
+            .any(|entry| entry.settles_after(judged.since) || entry.by_person() || by_record(entry))
+        {
+            return refused(
+                8,
+                format!(
+                    "the judge closed it on {closed} and it was reopened since, and the close \
+                     cites no grounds newer than that"
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Whether `answer` may lack an item it would name, or an item's later changes: it left a subject
 /// or an item out past one read's limits, or the later changes of an item past its bytes.
 fn left_out_of(answer: &WindowContext) -> bool {
     answer.subjects_dropped > 0 || answer.dropped > 0 || answer.activity_dropped > 0
 }
 
-/// Whether a write can change `document`'s frontmatter in place, with a `revisit_by`, a quote
-/// and a line, keeping `status`.
+/// Whether a write can change `document`'s frontmatter in place, with a `revisit_by`, a
+/// `tracked_by` reference, a quote and a line, keeping `status`.
 fn writable(document: &Doc, status: &str, today: NaiveDate) -> bool {
+    let tracked_by = ["REVISIT-TRIAL-0".to_owned()];
     let trial = Fields {
         revisit_by: Some(today),
-        tracked_by: &[],
+        tracked_by: &tracked_by,
     };
     let quote = Quote {
         line: "x",
@@ -903,12 +1031,13 @@ fn writable(document: &Doc, status: &str, today: NaiveDate) -> bool {
     .is_some()
 }
 
-/// One entry as the request shows it.
-fn shown(entry: &Entry) -> String {
+/// One entry as the request shows it; `covered` when an earlier pass read it already.
+fn shown(entry: &Entry, covered: bool) -> String {
     let mut about = vec![entry.source.name().to_owned()];
     match &entry.source {
         Source::Item {
             settled,
+            closed_at,
             own_open,
             github,
             comments_left_out,
@@ -916,10 +1045,16 @@ fn shown(entry: &Entry) -> String {
             ..
         } => {
             if *settled {
-                about.push("settled".to_owned());
+                about.push(match closed_at {
+                    Some(at) => format!(
+                        "settled, closed {}",
+                        at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    ),
+                    None => "settled, no time it closed given".to_owned(),
+                });
             }
             if *own_open {
-                about.push("named by the record and still open".to_owned());
+                about.push("named by the record and not settled".to_owned());
             }
             about.push(
                 if *github {
@@ -945,12 +1080,19 @@ fn shown(entry: &Entry) -> String {
             about.push(entry.reference.clone());
             about.push(format!("a {kind}, status {status}"));
         }
-        Source::Later => about.push(entry.reference.clone()),
+        Source::Later { after } if after.is_empty() => about.push(entry.reference.clone()),
+        Source::Later { after } => {
+            about.push(entry.reference.clone());
+            about.push(format!("after {after}, the record's own change"));
+        }
     }
     match entry.when {
         Some(When::Time(at)) => about.push(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         Some(When::Day(day)) => about.push(format!("dated {day}")),
         None => {}
+    }
+    if covered {
+        about.push("read by an earlier pass".to_owned());
     }
     format!(
         "{} ({}): {}",
@@ -970,7 +1112,10 @@ fn question(document: &Doc, entries: &[Entry], judged: &Judged<'_>, nonce: &str)
         |since| since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     );
     let statuses = closing_statuses(judged.kind).join(", ");
-    let shown: Vec<String> = entries.iter().map(shown).collect();
+    let shown: Vec<String> = entries
+        .iter()
+        .map(|entry| shown(entry, judged.covered.contains(&entry.id)))
+        .collect();
     let mut unsure: Vec<String> = Vec::new();
     if !judged.unread.is_empty() {
         unsure.push(format!(
@@ -987,8 +1132,26 @@ fn question(document: &Doc, entries: &[Entry], judged: &Judged<'_>, nonce: &str)
     }
     if judged.comments_dropped > 0 {
         unsure.push(format!(
-            " The newer comments and later changes of {} items are not shown.",
+            " The newer comments of {} items are not shown.",
             judged.comments_dropped
+        ));
+    }
+    if judged.later_dropped > 0 {
+        unsure.push(format!(
+            " The later merged changes of {} of the record's own changes were not read.",
+            judged.later_dropped
+        ));
+    }
+    if judged.later_unread {
+        unsure.push(
+            " The last weekly read of later merged changes failed, so later changes may be \
+             missing."
+                .to_owned(),
+        );
+    }
+    if let Some(closed) = judged.reopened {
+        unsure.push(format!(
+            " The judge closed the record on {closed}, and it was reopened since."
         ));
     }
     let unsure = unsure.concat();
@@ -1130,6 +1293,21 @@ pub(super) struct Cached {
     pub(super) later_read: Option<NaiveDate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) later: Vec<CachedLater>,
+    /// How many later changes that read may have missed, by the reference of the record's own
+    /// change they came after.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) later_omitted: BTreeMap<String, usize>,
+    /// The record's own merged changes whose later changes that read could not give.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) later_dropped: usize,
+    /// Whether that read was made without later changes, its own read having failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) later_unread: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// Whether the weekly read of later changes is due on `today`: on the first pass that reads the
@@ -1154,6 +1332,35 @@ fn later_read_day(cached: Option<&Cached>, path: &str, today: NaiveDate) -> Naiv
         .and_then(|hex| u64::from_str_radix(hex, 16).ok())
         .map_or(0, |hashed| hashed % LATER_DAYS.unsigned_abs());
     today.checked_sub_days(Days::new(spread)).unwrap_or(today)
+}
+
+/// What a weekly read of later changes in `first` gave, in a cache line's later fields: each later
+/// change once, with the record's own change it came after; how many each own change may have
+/// missed; and how many own changes' later changes the answers could not give at all.
+fn weekly_read(first: &Reads) -> Cached {
+    let asked = [&first.raised, &first.record];
+    let mut weekly = Cached::default();
+    for item in asked.iter().flat_map(|answer| &answer.items) {
+        for change in &item.later_changes {
+            if !weekly.later.iter().any(|known| known.link == change.link) {
+                weekly.later.push(CachedLater::of(change, &item.reference));
+            }
+        }
+        if item.later_omitted > 0 {
+            let omitted = weekly
+                .later_omitted
+                .entry(item.reference.clone())
+                .or_default();
+            *omitted = (*omitted).max(item.later_omitted);
+        }
+    }
+    // Step 1 asks no comments, so what an answer gave without its extras is later changes.
+    weekly.later_dropped = asked
+        .iter()
+        .map(|answer| answer.activity_dropped)
+        .max()
+        .unwrap_or_default();
+    weekly
 }
 
 /// The superseded lines of the cache file past which a write writes it anew, with one line a
@@ -1243,13 +1450,29 @@ impl Cache {
     }
 }
 
+/// What a record's pass leaves for the cache.
+#[derive(Default)]
+pub(super) struct Pending {
+    /// The line as it stands, its `sha256` the record's text as the pass read it.
+    cached: Cached,
+    /// The record's text once the planned write lands: the line keeps this hash only when it
+    /// did, since a refused write leaves the text as it was.
+    written: Option<String>,
+    /// Whether the model judged the record in this pass, or its answer was refused past check 1,
+    /// or its plan could not be written: the same text and evidence are not asked about again.
+    judged: bool,
+    /// Whether a weekly read of later changes completed in this pass. Such a read is kept
+    /// whatever the verdict, so a record the judge cannot read does not repeat it every day.
+    read_later: bool,
+}
+
 /// The revisit judge of one pass.
 pub(super) struct Revisit<'a> {
     days: u32,
     states: States<'a>,
     cache: RefCell<Cache>,
     /// What the last record's judgement leaves for the cache.
-    pending: RefCell<Option<Cached>>,
+    pending: RefCell<Option<Pending>>,
 }
 
 impl<'a> Revisit<'a> {
@@ -1295,32 +1518,40 @@ impl<'a> Revisit<'a> {
         Ok(Self::new(config, table, Cache::load(data_dir)?))
     }
 
-    /// Keeps in the cache what the last record's judgement left, once it is known that `verdict`
-    /// stands: never in a dry run, nor when the server or the model's service stopped answering,
-    /// nor for a record that could not be read before the model was asked. A judgement whose
-    /// write the server refused is kept, so the same text and evidence are not asked about again.
+    /// Keeps in the cache what the last record's pass left, once it is known that `verdict`
+    /// stands: never in a dry run, nor when the server or the model's service stopped answering.
+    /// A record the judge could not read keeps nothing unless it judged it, or its weekly read
+    /// of later changes completed. A judgement whose write the server refused is kept under the
+    /// record's text as it stands, so the same text and evidence are not asked about again.
     ///
     /// # Errors
     ///
     /// Returns an error when the cache file cannot be written.
     pub(super) fn keep(&self, verdict: &Verdict, dry_run: bool) -> Result<()> {
         let pending = self.pending.borrow_mut().take();
-        let Some(pending) = pending else {
+        let Some(Pending {
+            mut cached,
+            written,
+            judged,
+            read_later,
+        }) = pending
+        else {
             return Ok(());
         };
-        let judged = pending.verdict.is_some();
-        if dry_run
-            || matches!(verdict, Verdict::Failed(_))
-            || (matches!(verdict, Verdict::Unreadable(_)) && !judged)
-        {
+        let kept = !dry_run && (read_later || (judged && !matches!(verdict, Verdict::Failed(_))));
+        if !kept {
             return Ok(());
         }
-        self.cache.borrow_mut().append(pending)
+        if let (Verdict::Revisited(_), Some(written)) = (verdict, written) {
+            cached.sha256 = written;
+        }
+        self.cache.borrow_mut().append(cached)
     }
 }
 
 impl Pass<'_> {
-    /// Revisits one record of the slice.
+    /// Revisits one record of the slice: none once the last [`FAILED_CALLS`] model calls failed,
+    /// so a model outage costs the rest of the slice no reads.
     pub(super) fn revisit_record(
         &self,
         revisit: &Revisit<'_>,
@@ -1328,6 +1559,12 @@ impl Pass<'_> {
         listed: &ListedRecord,
     ) -> Verdict {
         revisit.pending.replace(None);
+        let failed = self.failed_calls.get();
+        if failed >= FAILED_CALLS {
+            return unreadable(format!(
+                "the last {failed} model calls failed, so the record was not read"
+            ));
+        }
         let path = listed.path.as_str();
         self.rewrite(path, &Guard::Shown, |document| {
             revisit.pending.replace(None);
@@ -1352,52 +1589,63 @@ impl Pass<'_> {
         let decided = document.front.kind.as_deref() == Some("decision")
             && is_listed(document, Some(OpenKind::Standing));
         let later_now = decided && later_due(cached.as_ref(), today);
-        let mut first = self.revisit_reads(document, None, later_now)?;
+        let (mut first, later_unread) = self.revisit_reads(document, None, later_now)?;
         let since = newest_source(&first, document);
         first.linking = self.linking(document, since)?;
         if let Some(why) = disagreeing(&first) {
             return Err(unreadable(format!("its reads disagree: {why}")));
         }
-        let (later_read, remembered) = if later_now {
-            let mut read: Vec<CachedLater> = Vec::new();
-            for change in [&first.raised, &first.record]
-                .into_iter()
-                .flat_map(|answer| &answer.items)
-                .flat_map(|item| &item.later_changes)
-            {
-                if !read.iter().any(|known| known.link == change.link) {
-                    read.push(CachedLater::of(change));
+        let before = cached.clone().unwrap_or_else(|| Cached {
+            path: path.clone(),
+            ..Cached::default()
+        });
+        // The weekly read, or the last one the cache keeps.
+        let weekly = if later_now {
+            let read = if later_unread {
+                Cached {
+                    later_unread,
+                    ..before.clone()
                 }
+            } else {
+                weekly_read(&first)
+            };
+            Cached {
+                later_read: Some(later_read_day(cached.as_ref(), &path, today)),
+                ..read
             }
-            (Some(later_read_day(cached.as_ref(), &path, today)), read)
         } else {
-            let cached = cached.clone().unwrap_or_default();
-            (cached.later_read, cached.later)
+            before.clone()
         };
         let last = Cached {
-            path: path.clone(),
+            path,
             sha256: sha256_hex(document.raw.as_bytes()),
-            fingerprint: fingerprint(&first, &remembered),
+            fingerprint: fingerprint(&first, &weekly.later),
             verdict: None,
             date: Some(today),
-            later_read,
-            later: remembered,
+            later_read: weekly.later_read,
+            later: weekly.later,
+            later_omitted: weekly.later_omitted,
+            later_dropped: weekly.later_dropped,
+            later_unread: weekly.later_unread,
         };
         if later_now {
-            // The weekly read is kept whether or not a judgement follows, beside the last one.
-            let before = cached.clone().unwrap_or_else(|| Cached {
-                path,
-                ..Cached::default()
-            });
-            revisit.pending.replace(Some(Cached {
-                later_read,
-                later: last.later.clone(),
-                ..before
+            // The weekly read is kept whatever follows, beside the last judgement.
+            revisit.pending.replace(Some(Pending {
+                cached: Cached {
+                    later_read: last.later_read,
+                    later: last.later.clone(),
+                    later_omitted: last.later_omitted.clone(),
+                    later_dropped: last.later_dropped,
+                    later_unread: last.later_unread,
+                    ..before
+                },
+                read_later: true,
+                ..Pending::default()
             }));
         }
         let evidence = entries(&first, &last.later, &revisit.states);
         let newer = newer(&evidence, since);
-        if newer.is_empty() || already_read(document, &newer) {
+        if newer.is_empty() || already_read(&Earlier::of(document), &newer) {
             return Err(Verdict::Left);
         }
         if cached.as_ref().is_some_and(|cached| {
@@ -1408,7 +1656,7 @@ impl Pass<'_> {
             return Err(Verdict::Left);
         }
         // The later changes are the weekly read's, kept in `last`: step 2 asks for none.
-        let mut second = self.revisit_reads(document, since, false)?;
+        let (mut second, _) = self.revisit_reads(document, since, false)?;
         second.linking = first.linking;
         self.judge_revisit(revisit, model, document, &second, since, last)
     }
@@ -1435,6 +1683,52 @@ impl Pass<'_> {
         Ok(unread)
     }
 
+    /// What an answer about `document`, of `kind` and `status`, is checked against beside
+    /// `evidence`: what `reads` left out, the last weekly read's omissions in `last`, and what
+    /// the lines earlier passes wrote say they read.
+    #[allow(clippy::too_many_arguments)]
+    fn judged<'k>(
+        &self,
+        revisit: &Revisit<'_>,
+        document: &Doc,
+        (kind, status): (&'k str, &'k str),
+        reads: &Reads,
+        since: Option<DateTime<Utc>>,
+        last: &Cached,
+        evidence: &[Entry],
+    ) -> std::result::Result<Judged<'k>, Verdict> {
+        let today = self.read_date;
+        let earlier = Earlier::of(document);
+        Ok(Judged {
+            kind,
+            status,
+            today,
+            latest: today
+                .checked_add_days(Days::new(revisit.days.into()))
+                .unwrap_or(today),
+            since,
+            unread: self.unread(&reads.tracked)?,
+            left_out: reads
+                .answers()
+                .iter()
+                .map(|answer| answer.subjects_dropped + answer.dropped)
+                .sum(),
+            comments_dropped: reads
+                .answers()
+                .iter()
+                .map(|answer| answer.activity_dropped)
+                .sum(),
+            later_dropped: last.later_dropped,
+            later_unread: last.later_unread,
+            covered: evidence
+                .iter()
+                .filter(|entry| earlier.covers(entry))
+                .map(|entry| entry.id.clone())
+                .collect(),
+            reopened: earlier.reopened,
+        })
+    }
+
     /// Step 2: asks the model about `document` with what `reads` gave after `since`, checks the
     /// answer, and plans the write. `last` is the cache line of step 1, which a judgement
     /// completes.
@@ -1447,43 +1741,50 @@ impl Pass<'_> {
         since: Option<DateTime<Utc>>,
         last: Cached,
     ) -> std::result::Result<(String, Verdict), Verdict> {
-        let today = self.read_date;
         if let Some(why) = disagreeing(reads) {
             return Err(unreadable(format!("its reads disagree: {why}")));
         }
         let kind = document.front.kind.clone().unwrap_or_default();
         let status = document.front.status.clone().unwrap_or_default();
-        let evidence = entries(reads, &last.later, &revisit.states);
-        let unread = self.unread(&reads.tracked)?;
-        let judged = Judged {
-            kind: &kind,
-            status: &status,
-            today,
-            latest: today
-                .checked_add_days(Days::new(revisit.days.into()))
-                .unwrap_or(today),
+        let mut evidence = entries(reads, &last.later, &revisit.states);
+        // Step 2 asks no later changes: what the weekly read left out of each is the cache's.
+        for entry in &mut evidence {
+            if let Source::Item {
+                changes_left_out, ..
+            } = &mut entry.source
+            {
+                if let Some(omitted) = last.later_omitted.get(&entry.reference) {
+                    *changes_left_out = (*changes_left_out).max(*omitted);
+                }
+            }
+        }
+        let judged = self.judged(
+            revisit,
+            document,
+            (&kind, &status),
+            reads,
             since,
-            unread,
-            left_out: reads
-                .answers()
-                .iter()
-                .map(|answer| answer.subjects_dropped + answer.dropped)
-                .sum(),
-            comments_dropped: reads
-                .answers()
-                .iter()
-                .map(|answer| answer.activity_dropped)
-                .sum(),
-        };
-        let keep = |verdict: &str, sha256: Option<String>| {
-            revisit.pending.replace(Some(Cached {
-                sha256: sha256.unwrap_or_else(|| last.sha256.clone()),
-                verdict: Some(verdict.to_owned()),
-                ..last.clone()
+            &last,
+            &evidence,
+        )?;
+        let read_later = revisit
+            .pending
+            .borrow()
+            .as_ref()
+            .is_some_and(|pending| pending.read_later);
+        let keep = |verdict: &str, written: Option<String>| {
+            revisit.pending.replace(Some(Pending {
+                cached: Cached {
+                    verdict: Some(verdict.to_owned()),
+                    ..last.clone()
+                },
+                written,
+                judged: true,
+                read_later,
             }));
         };
         // A record whose frontmatter the write cannot change is not worth a call.
-        if !writable(document, &status, today) {
+        if !writable(document, &status, self.read_date) {
             return Err(unreadable("its frontmatter cannot be changed in place"));
         }
         let answer = match self.ask_revisit(model, document, &evidence, &judged)? {
@@ -1512,6 +1813,8 @@ impl Pass<'_> {
                 )));
             }
         };
+        // A plan that cannot be written is not asked about again while the record stands.
+        keep(planned.verdict, None);
         let text = self.planned_text(document, &planned, &evidence)?;
         keep(planned.verdict, Some(sha256_hex(text.as_bytes())));
         let revisited = Revisited {
@@ -1538,47 +1841,54 @@ impl Pass<'_> {
         Ok((text, Verdict::Revisited(Box::new(revisited))))
     }
 
-    /// `document`'s text as `planned` changes it: its status for a close, its fields, the
-    /// [`REVISITED`] line, with a wikilink to each newer record it cites, which has no web
-    /// address, and each quote from a web address in `quotes`.
+    /// `document`'s text as `planned` changes it: its status for a close, its fields, and the
+    /// line, [`REVISIT_CLOSED`] for a close and [`REVISITED`] else, naming what it cites: each
+    /// item, comment's item and later change by its reference, each newer record by its wikilink.
+    /// Only a close adds each quote from a web address to `quotes`, as the hourly judge does, one
+    /// the record does not quote already: a web address in the provenance of a record that stays
+    /// open would leave its raised read with nothing to read.
     fn planned_text(
         &self,
         document: &Doc,
         planned: &Planned,
         evidence: &[Entry],
     ) -> std::result::Result<String, Verdict> {
-        let mut records: Vec<String> = Vec::new();
+        let mut cited: Vec<String> = Vec::new();
         for (index, _) in &planned.cited {
-            let Some(entry) = evidence
-                .get(*index)
-                .filter(|entry| matches!(entry.source, Source::Record { .. }))
-            else {
+            let Some(entry) = evidence.get(*index) else {
                 continue;
             };
-            let stem = entry
-                .reference
-                .strip_suffix(".md")
-                .unwrap_or(&entry.reference);
-            let link = format!("[[{stem}]]");
-            if !records.contains(&link) {
-                records.push(link);
+            let named = match entry.source {
+                Source::Record { .. } => wikilink(&entry.reference),
+                _ => redact::flattened(&entry.reference),
+            };
+            if !cited.contains(&named) {
+                cited.push(named);
             }
         }
-        let mut revisited = format!("{REVISITED} {} (read {})", planned.line, self.read_date);
-        if !records.is_empty() {
-            revisited.push(' ');
-            revisited.push_str(&records.join(" "));
-        }
+        let close = planned.verdict == "close";
+        let start = if close { REVISIT_CLOSED } else { REVISITED };
+        let revisited = format!(
+            "{start} {} (read {}; cites {})",
+            planned.line,
+            self.read_date,
+            cited.join(", ")
+        );
         if document.body().lines().any(|line| line.trim() == revisited) {
             // An earlier pass today wrote the same: a lost cache asked again.
             return Err(Verdict::Left);
         }
         let mut sourced: Vec<(&str, &str)> = Vec::new();
-        for (index, quote) in &planned.cited {
+        for (index, quote) in planned.cited.iter().filter(|_| close) {
             let Some(address) = evidence.get(*index).and_then(|entry| entry.link.as_deref()) else {
                 continue;
             };
-            if !sourced.contains(&(quote.as_str(), address)) {
+            let quoted = document
+                .front
+                .quotes
+                .iter()
+                .any(|known| known.quote == *quote && known.source.as_deref() == Some(address));
+            if !quoted && !sourced.contains(&(quote.as_str(), address)) {
                 sourced.push((quote.as_str(), address));
             }
         }
@@ -1600,22 +1910,33 @@ impl Pass<'_> {
     }
 
     /// The tracked, raised and record reads of `document`, asking for the activity after `since`
-    /// and, with `later`, the later changes of the merged changes the record read names: a
-    /// decision whose sources are not all GitHub messages has none raised. The record read names
-    /// every item the raised read names (the items its cited messages are on), so it alone asks
-    /// for later changes, but when it left a subject, an item or an item's later changes out
-    /// ([`left_out_of`]); then the raised read asks too.
+    /// and, with `later`, the later changes of the record's own merged changes: those its own text
+    /// names and those it was raised on, which the server names to the program. The record read
+    /// names every item the raised read names, so it alone asks for later changes, but when it
+    /// left a subject, an item or an item's later changes out ([`left_out_of`]); then the raised
+    /// read asks too. A read that asked for later changes and failed is made again without them,
+    /// and the second value says so, so that a later read that fails costs a week of later
+    /// changes, said to the model, and not a read a day.
     fn revisit_reads(
         &self,
         document: &Doc,
         since: Option<DateTime<Utc>>,
         later: bool,
-    ) -> std::result::Result<Reads, Verdict> {
+    ) -> std::result::Result<(Reads, bool), Verdict> {
         let path = document.rel.to_string_lossy();
-        let context = |scope, later| {
-            self.client
-                .context_asking(scope, Limits::default(), Asks { since, later })
-                .map_err(|error| failed(&error))
+        let mut later_unread = false;
+        let mut context = |scope: Scope<&str>, later: bool| {
+            let read = |later| {
+                self.client
+                    .context_asking(scope, Limits::default(), Asks { since, later })
+                    .map_err(|error| failed(&error))
+            };
+            let answer = read(later)?;
+            if later && answer.unavailable.is_some() {
+                later_unread = true;
+                return read(false);
+            }
+            Ok(answer)
         };
         let tracked = context(Scope::Tracked(path.as_ref()), false)?;
         judge::read_whole(&tracked)?;
@@ -1628,12 +1949,13 @@ impl Pass<'_> {
                 )));
             }
         }
-        Ok(Reads {
+        let reads = Reads {
             tracked,
             raised,
             record,
             linking: Vec::new(),
-        })
+        };
+        Ok((reads, later_unread))
     }
 
     /// The newest [`LINKING_RECORDS`] content records that link `document` by a wikilink and are
@@ -1752,8 +2074,8 @@ mod tests {
 
     use super::{
         already_read, checked, entries, fingerprint, in_population, later_due, later_read_day,
-        left_out_of, newer, Answer, Cache, Cached, CachedLater, Cite, Entry, Judged, Linking, Plan,
-        Reads, Refusal, Source, States, When, CACHE_FILE, COMPACT_AFTER,
+        left_out_of, newer, Answer, Cache, Cached, CachedLater, Cite, Earlier, Entry, Judged,
+        Linking, Plan, Reads, Refusal, Source, States, When, CACHE_FILE, COMPACT_AFTER,
     };
     use crate::context_source::{Activity, Item, LaterChange, WindowContext};
     use crate::eligibility::AuthorKind;
@@ -1823,6 +2145,8 @@ mod tests {
             "https://tracker.example/ACME-1",
             "2026-12-02T10:00:00Z",
         );
+        // A tracker that gives the time an item closed.
+        tracked.closed_at = Some("2026-12-02T10:00:00Z".to_owned());
         tracked.activity = vec![
             comment(
                 AuthorKind::Person,
@@ -1874,6 +2198,10 @@ mod tests {
             unread: Vec::new(),
             left_out: 0,
             comments_dropped: 0,
+            later_dropped: 0,
+            later_unread: false,
+            covered: std::collections::BTreeSet::new(),
+            reopened: None,
         }
     }
 
@@ -1919,7 +2247,9 @@ mod tests {
             ]
         );
         assert!(entries.first().is_some_and(Entry::own_open));
-        assert!(entries.get(3).is_some_and(Entry::settles));
+        assert!(entries
+            .get(3)
+            .is_some_and(|entry| entry.settles_after(None)));
         assert_eq!(
             entries.get(3).and_then(|entry| entry.when),
             Some(When::Time(at("2026-12-01T12:00:00Z")))
@@ -1975,7 +2305,8 @@ mod tests {
         assert_eq!(check(&leave, &entries, "commitment"), Ok(Plan::Leave));
     }
 
-    /// Check 2: an id the request did not give, or a quote not in that entry's words, is refused.
+    /// Check 2: an id the request did not give, an empty quote, or a quote not in that entry's
+    /// words, is refused.
     #[test]
     fn check_2_refuses_an_unknown_id_or_a_quote_that_does_not_hold() {
         let entries = evidence("done");
@@ -1985,6 +2316,8 @@ mod tests {
         assert_eq!(check(&invented, &entries, "commitment"), Err(2));
         let elsewhere = answer("note", "", &[("E1", "nothing more is coming")]);
         assert_eq!(check(&elsewhere, &entries, "commitment"), Err(2));
+        let empty = answer("note", "", &[("E2", " ")]);
+        assert_eq!(check(&empty, &entries, "commitment"), Err(2));
         let held = answer("note", "", &[("E2", "nothing more is coming")]);
         assert!(matches!(
             check(&held, &entries, "commitment"),
@@ -2016,7 +2349,7 @@ mod tests {
     /// merged change or a person's comment carries it.
     #[test]
     fn check_4_refuses_a_close_on_an_agents_words_alone() {
-        let entries = evidence("in_progress");
+        let entries = evidence("done");
         let agent = answer("close", "completed", &[("E3", "The fix is on main")]);
         assert_eq!(check(&agent, &entries, "commitment"), Err(4));
         let noted = answer("note", "", &[("E3", "The fix is on main")]);
@@ -2103,6 +2436,83 @@ mod tests {
         ));
     }
 
+    /// Check 5: an item the record tracks in a status no map names, such as `in_review`, is not
+    /// settled, so a close on a later change alone is refused; and a status both a map and the
+    /// `open` list name is open.
+    #[test]
+    fn check_5_counts_an_unmapped_status_as_not_settled() {
+        let entries = evidence("in_review");
+        assert!(entries.first().is_some_and(Entry::own_open));
+        let later = answer("close", "superseded", &[("E5", "Replace the widget flow")]);
+        assert_eq!(check(&later, &entries, "decision"), Err(5));
+        let open = vec!["done".to_owned()];
+        assert!(!states(&open).is_settled("done"));
+        assert!(states(&open).is_settled("closed"));
+    }
+
+    /// Check 4: a settled item that gives no time it closed, changed after the record's newest
+    /// source, may have settled long before and changed since only by a comment: it carries a
+    /// close only beside a newer record.
+    #[test]
+    fn check_4_needs_a_newer_record_beside_an_item_with_no_close_time() {
+        let mut entries = evidence("done");
+        if let Some(Entry {
+            source: Source::Item { closed_at, .. },
+            ..
+        }) = entries.first_mut()
+        {
+            *closed_at = None;
+        }
+        let alone = answer("close", "completed", &[("E1", "ACME-1 is done")]);
+        assert_eq!(check(&alone, &entries, "commitment"), Err(4));
+        let beside = answer(
+            "close",
+            "completed",
+            &[("E1", "ACME-1 is done"), ("E6", "so this one ended")],
+        );
+        assert!(matches!(
+            check(&beside, &entries, "commitment"),
+            Ok(Plan::Write(_))
+        ));
+    }
+
+    /// Check 8: a record the judge closed and someone reopened closes again only on grounds newer
+    /// than that close: a later change merged before it does not carry the close, one merged
+    /// after it does.
+    #[test]
+    fn check_8_refuses_to_close_a_reopened_record_on_older_grounds() {
+        let mut entries = evidence("done");
+        let record = Doc::from_text(
+            PathBuf::from("decisions/a.md"),
+            "---\ntype: decision\nstatus: decided\n---\nUse the widget.\n\nRevisited and closed: \
+             The tracked item ended. (read 2026-12-05; cites ACME-1)\n"
+                .to_owned(),
+        );
+        let earlier = Earlier::of(&record);
+        assert_eq!(earlier.reopened, Some(day("2026-12-05")));
+        let reopened = |entries: &[Entry]| Judged {
+            reopened: earlier.reopened,
+            covered: entries
+                .iter()
+                .filter(|entry| earlier.covers(entry))
+                .map(|entry| entry.id.clone())
+                .collect(),
+            ..judged("decision")
+        };
+        let later = answer("close", "superseded", &[("E5", "Replace the widget flow")]);
+        assert_eq!(
+            checked(&later, &entries, &reopened(&entries)).map_err(|refusal| refusal.check),
+            Err(8)
+        );
+        if let Some(change) = entries.get_mut(4) {
+            change.when = Some(When::Time(at("2026-12-07T08:00:00Z")));
+        }
+        assert!(matches!(
+            checked(&later, &entries, &reopened(&entries)),
+            Ok(Plan::Write(_))
+        ));
+    }
+
     /// Check 6: `tracked_by` names only items of the request off GitHub, and `revisit_by` is after
     /// today and within the days the table allows.
     #[test]
@@ -2131,55 +2541,50 @@ mod tests {
 
     /// Check 7: a line an earlier pass wrote covers items it read: an item in the state a
     /// `Still open:` line names that last changed before its read day, or an item that changed
-    /// before a `Revisited:` line's read day. A newer record or a later change is never covered:
-    /// one dated before a read may be found after it.
+    /// before a `Revisited:` line's read day. A newer record or a later change is covered only
+    /// when such a line cites it: one dated before a read may be found after it.
     #[test]
     fn check_7_passes_over_evidence_an_earlier_line_covers() {
         let entries = evidence("done");
         let since = Some(at("2026-11-30T00:00:00Z"));
         let newer = newer(&entries, since);
         assert_eq!(newer.len(), 4);
-        let record = |body: &str| {
-            Doc::from_text(
+        let read = |body: &str, newer: &[&Entry]| {
+            let record = Doc::from_text(
                 PathBuf::from("commitments/a.md"),
                 format!("---\ntype: commitment\nstatus: open\n---\nShip it.\n\n{body}\n"),
-            )
+            );
+            already_read(&Earlier::of(&record), newer)
         };
         let items: Vec<&Entry> = newer
             .iter()
             .copied()
             .filter(|entry| matches!(entry.source, Source::Item { .. }))
             .collect();
-        assert!(!already_read(&record(""), &newer));
-        assert!(!already_read(
-            &record("Revisited: read before. (read 2026-12-05)"),
+        assert!(!read("", &newer));
+        assert!(!read("Revisited: read before. (read 2026-12-05)", &newer));
+        assert!(read("Revisited: read before. (read 2026-12-05)", &items));
+        assert!(!read("Revisited: read before. (read 2026-12-02)", &items));
+        // A later change and a newer record are covered once a line cites them.
+        assert!(read(
+            "Revisited: read before. (read 2026-12-05; cites example-org/app#9, [[commitments/b]])",
             &newer
         ));
-        assert!(already_read(
-            &record("Revisited: read before. (read 2026-12-05)"),
+        assert!(!read(
+            "Revisited: read before. (read 2026-12-05; cites example-org/app#9)",
+            &newer
+        ));
+        assert!(read(
+            "Still open: ACME-1 is done, example-org/app#7 is merged (read 2026-12-03): no.",
             &items
         ));
-        assert!(!already_read(
-            &record("Revisited: read before. (read 2026-12-02)"),
-            &items
-        ));
-        assert!(already_read(
-            &record(
-                "Still open: ACME-1 is done, example-org/app#7 is merged (read 2026-12-03): no."
-            ),
-            &items
-        ));
-        assert!(!already_read(
-            &record(
-                "Still open: ACME-1 is backlog, example-org/app#7 is merged (read 2026-12-03): no."
-            ),
+        assert!(!read(
+            "Still open: ACME-1 is backlog, example-org/app#7 is merged (read 2026-12-03): no.",
             &items
         ));
         // ACME-1 changed on the day the line was read, after it: not covered.
-        assert!(!already_read(
-            &record(
-                "Still open: ACME-1 is done, example-org/app#7 is merged (read 2026-12-02): no."
-            ),
+        assert!(!read(
+            "Still open: ACME-1 is done, example-org/app#7 is merged (read 2026-12-02): no.",
             &items
         ));
     }
@@ -2262,7 +2667,10 @@ mod tests {
             ..Reads::default()
         };
         let entries = entries_of(&reads, &["open".to_owned()]);
-        let shown = entries.first().map(super::shown).unwrap_or_default();
+        let shown = entries
+            .first()
+            .map(|entry| super::shown(entry, false))
+            .unwrap_or_default();
         assert!(
             shown.contains("3 of its newer comments not shown"),
             "{shown}"
@@ -2285,7 +2693,7 @@ mod tests {
         for said in [
             "came back with no state, so whether they are open is not known: ACME-9.",
             " 1 more subjects or items of the record's were not read.",
-            " The newer comments and later changes of 4 items are not shown.",
+            " The newer comments of 4 items are not shown.",
             "The record is a commitment whose status is open;",
         ] {
             assert!(asked.contains(said), "{said:?} in {asked}");

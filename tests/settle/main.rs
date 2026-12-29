@@ -131,7 +131,7 @@ fn meeting(status: &str, date: Option<&str>, cites: &str) -> String {
 /// item's `closing` and `closing_at`, by its `ref`, to a request that asks for them. `$carries`
 /// adds links after an item's own, by its `ref`, as an issue lists the pull requests that deliver
 /// it. `$activity` gives an item's `activity` to a request that names a `since`, and `$later` its
-/// `later_changes` to one that asks `later`, by its `ref`. Each item's `updated_at` is
+/// `later_changes` to one whose `later_of` names it, by its `ref`. Each item's `updated_at` is
 /// `$updated`'s for its `ref`, or the moment the program runs. A GitHub item's address, in its
 /// issue or its pull request form, is the item `<owner>/<repository>#<number>`, whose own link is
 /// a pull request's page, or an issue's when the repository is `plans`.
@@ -155,6 +155,7 @@ def links_of:
     (capture("^(?<repository>[^#]+)#(?<number>[0-9]+)$")
      | ["https://github.com/" + .repository + (if .repository | endswith("/plans") then "/issues/" else "/pull/" end) + .number])
   else [$tracker + .] end;
+($request.later_of // [] | map(ref_of)) as $later_of |
 {items: (reduce ([.subjects[] | ref_of | select($states[.] != null)
   | {ref: ., title: ("The work " + . + " tracks"), status: $states[.],
      updated_at: ($updated[.] // (now | todate)), links: (links_of + ($carries[.] // []))}
@@ -162,7 +163,7 @@ def links_of:
        elif test("#[0-9]+$") and $states[.] != "open" then {closed_at: (now | todate)} else {} end)
     + (if $request.closing then $closing[.] // {} else {} end)
     + (if $request.since then {activity: ($activity[.] // [])} else {} end)
-    + (if $request.later then {later_changes: ($later[.] // [])} else {} end)][]) as $item
+    + (. as $ref | if any($later_of[]; . == $ref) then {later_changes: ($later[$ref] // [])} else {} end)][]) as $item
   ([]; if any(.[]; .ref == $item.ref) then . else . + [$item] end))}
 "##;
 

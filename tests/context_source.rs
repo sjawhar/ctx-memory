@@ -493,6 +493,52 @@ fn a_record_context_names_its_cited_github_items_as_links() -> Result<()> {
     remove_fixture(&tree)
 }
 
+/// A record read that asks for later changes names in `later_of` only the record's own items: the
+/// issue it was raised on, and not `ACME-7`, which only a message of the thread it cites names.
+/// Control: the same read without `later` sends no `later_of`.
+#[test]
+fn a_record_read_asks_later_changes_of_its_own_items_alone() -> Result<()> {
+    let (tree, request) = scoped_fixture("context-record-later")?;
+    let server = Server::start(&tree, &[])?;
+    let mut sent = Vec::new();
+    for query in [
+        "record=decisions%2Fx.md&later=true",
+        "record=decisions%2Fx.md",
+    ] {
+        let reply = server.get(
+            server.tailnet_address()?,
+            &format!("/v1/context?{query}"),
+            &[("Tailscale-User-Login", CYCLE)],
+        )?;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        sent.push(serde_json::from_str::<Value>(&std::fs::read_to_string(
+            &request,
+        )?)?);
+    }
+    drop(server);
+    remove_fixture(&tree)?;
+
+    let [later, plain] = sent.as_slice() else {
+        anyhow::bail!("two reads were not sent: {sent:?}");
+    };
+    assert_eq!(
+        later.get("subjects"),
+        Some(&serde_json::json!([
+            "https://github.com/example-org/widgets/issues/42",
+            "ACME-7"
+        ]))
+    );
+    assert_eq!(
+        later.get("later_of"),
+        Some(&serde_json::json!([
+            "https://github.com/example-org/widgets/issues/42"
+        ])),
+        "{later}"
+    );
+    assert_eq!(plain.get("later_of"), None, "{plain}");
+    Ok(())
+}
+
 #[test]
 fn a_scoped_context_is_refused_to_a_caller_the_tree_does_not_name() -> Result<()> {
     let (tree, request) = scoped_fixture("context-scoped-caller")?;
