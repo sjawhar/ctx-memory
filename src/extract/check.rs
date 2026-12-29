@@ -4,11 +4,12 @@
 //! 1. The tool input matches the verdict schema ([`super::verdict::parse`]).
 //! 2. The verdicts' ids are exactly the given ids, and an evidence-only record's verdict holds
 //!    evidence alone.
-//! 3. Every quote is in its pointer's text, as `ctx cite verify` normalises both, and every
+//! 3. Every quote is in its pointer's text, as `ctx cite verify` normalises both and once the link
+//!    marks it dropped are put back ([`super::mend`]), and every
 //!    pointer is a message or a cited excerpt of the unit; a new record's tier 1 or 2 quotes are
 //!    not all too short to count, as the server's write check counts them.
 //! 4. A state change names its message and quote, and its message is no older than the
-//!    record's first source; `superseded_by` comes only with the state `replaced`, and names a
+//!    record's first source ([`super::given::written_by`]); `superseded_by` comes only with the state `replaced`, and names a
 //!    record of the unit or a new record of the answer.
 //! 5. A change to a candidate comes from a message the join rules let change it: its state,
 //!    fields, rows, the evidence quotes it would take, `superseded_by`, and a link from one of
@@ -27,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{Duration, NaiveDate};
 use serde_json::{json, Value};
 
-use super::given::{cites, given, sources, Given, Source};
+use super::given::{cites, given, sources, written_by, Given, Source};
 use super::inventory::{self, changeable, changes_status, status_of, Shape};
 use super::tier::tier;
 use super::verdict::{NewRecord, Reason, RecordVerdict, Verdict};
@@ -402,7 +403,8 @@ fn quote(
     }
 }
 
-/// Check 4's age rule: the state's message is no older than the record's first source.
+/// Check 4's age rule: the state's message is no older than the record's first source, as
+/// [`written_by`] times it.
 fn older_than_first_source(
     given: &Given<'_>,
     pointer: &str,
@@ -412,9 +414,9 @@ fn older_than_first_source(
     let Some(first) = &given.record.first_source else {
         return;
     };
-    if let (Some(state), Some(raised)) = (sources.get(pointer), sources.get(first.pointer.as_str()))
+    if let (Some(state), Some(raised)) = (sources.get(pointer), written_by(sources, &first.pointer))
     {
-        if state.ts < raised.ts {
+        if state.ts < raised {
             reasons.push(Reason::new(
                 "first-source",
                 &given.id,

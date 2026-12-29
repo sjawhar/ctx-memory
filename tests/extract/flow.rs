@@ -1187,6 +1187,65 @@ fn a_held_line_names_reason_kinds_and_ids_but_no_quote() -> Result<()> {
     Ok(())
 }
 
+/// A quote that leaves out a link's marks is written with the message's own words, link and all, on
+/// one line, and costs no second call. Control: other words between the same link's are refused.
+#[test]
+fn a_quote_without_its_link_marks_is_written_as_the_message_has_it() -> Result<()> {
+    let linked = "The widget release [launches](https://example.com/plan) on November 12";
+    for (quote, taken) in [
+        (ANSWER_QUOTE, true),
+        ("The widget release slips on November 12", false),
+    ] {
+        let mut world = World::new("extract-link-marks")?;
+        question_thread(&world)?;
+        world.window(
+            W1,
+            &[
+                (
+                    "slack",
+                    slack(
+                        ROOT_Q,
+                        "2026-10-30T10:00:00Z",
+                        "Ana Ortiz",
+                        "U0ANA",
+                        "Could someone confirm the launch date for the widget release?",
+                    ),
+                ),
+                (
+                    "slack",
+                    with(
+                        slack(
+                            REPLY_Q,
+                            "2026-10-30T11:00:00Z",
+                            "Kim Lee",
+                            "U0KIM",
+                            &format!("{}, as planned.", linked.replace(" on ", "\non ")),
+                        ),
+                        &json!({ "thread": ROOT_Q }),
+                    ),
+                ),
+            ],
+        )?;
+        world.start()?;
+        let mut answer = answered();
+        for at in ["/records/0/evidence/0/quote", "/records/0/state_quote"] {
+            *answer.pointer_mut(at).context("a quote")? = json!(quote);
+        }
+        world.model.answer(&answer)?;
+        let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+        assert_eq!(
+            world.model.calls()?,
+            if taken { 1 } else { 2 },
+            "{output:?}"
+        );
+        assert_eq!(output.exit_code, i32::from(!taken), "{output:?}");
+        let question = world.read(QUESTION)?;
+        assert_eq!(question.contains(linked), taken, "{question}");
+        assert_eq!(question.contains("status: answered"), taken, "{question}");
+    }
+    Ok(())
+}
+
 /// A new record that quotes only a message a given record already cites is refused, and when the
 /// second answer gives it again it is left out: the rest of that answer is written, and a line names
 /// the record. Control: a second answer refused for another reason as well holds the thread, with
