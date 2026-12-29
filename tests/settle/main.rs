@@ -338,22 +338,29 @@ impl Fixture {
 
     /// `ctx <argv>` as a remote client of `origin`, with the settings a model call needs.
     fn client(&self, origin: &str, argv: &[&str]) -> Result<Local> {
+        self.client_in(origin, argv, &[])
+    }
+
+    /// [`Fixture::client`] with `settings` added to its environment.
+    fn client_in(&self, origin: &str, argv: &[&str], settings: &[(&str, &str)]) -> Result<Local> {
         let key = self.root()?.join("model-key");
         std::fs::write(&key, "example-key")?;
         let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("runner/models.example.yml");
         let text = |path: &Path| path.to_str().map(str::to_owned).context("a path is UTF-8");
         let model = format!("http://{}", self.model.address);
+        let (models, key) = (text(&models)?, text(&key)?);
+        let standard = [
+            ("CTX_SERVER", origin),
+            ("CTX_MODEL_BASE_URL", model.as_str()),
+            ("CTX_MODEL", MODEL),
+            ("CTX_MODELS_FILE", models.as_str()),
+            ("CTX_MODEL_KEY_FILE", key.as_str()),
+            ("CTX_MODEL_TOKEN", ""),
+            ("ANTHROPIC_API_KEY", ""),
+        ];
         support::ctx_remote(
             self.root()?,
-            &[
-                ("CTX_SERVER", origin),
-                ("CTX_MODEL_BASE_URL", &model),
-                ("CTX_MODEL", MODEL),
-                ("CTX_MODELS_FILE", &text(&models)?),
-                ("CTX_MODEL_KEY_FILE", &text(&key)?),
-                ("CTX_MODEL_TOKEN", ""),
-                ("ANTHROPIC_API_KEY", ""),
-            ],
+            &[&standard[..], settings].concat(),
             argv,
             None,
         )
