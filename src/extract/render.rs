@@ -7,10 +7,10 @@
 //! pointer and state or field, a row's outcome in its row, and, for a meeting whose date passed
 //! unheld, one line saying so.
 //!
-//! A quote is written only of a source that stores its records as the source gave them: the
-//! single writer refuses a record whose quote nothing can check, so the words of a source that
-//! renders its records, as the Calendar source does, go nowhere. The record cites such a
-//! pointer in its `sources` list instead, with the tier the message's quote would take.
+//! A record makes no quote claim of a Calendar event's words: ctx renders that text from the
+//! event, so the single writer can check no quote of it and refuses the whole record. The
+//! record cites such a pointer in its `sources` list instead, with the tier the message's
+//! quote would take, and quotes every other source as before.
 
 mod text;
 
@@ -37,7 +37,7 @@ use crate::unit::Unit;
 /// writes, what the checks refuse and the tier each quote takes. It is part of the extractor
 /// version. `tests/extract_rules/golden.rs` records it beside selected render, check and tier
 /// outputs and catches changes to those outputs without a bump; other paths still need review.
-pub const RENDERER_VERSION: u32 = 5;
+pub const RENDERER_VERSION: u32 = 6;
 
 /// The `owner` of an item nobody owns, whose `owner_note` says why.
 const UNASSIGNED: &str = "unassigned";
@@ -172,12 +172,13 @@ impl Reading<'_> {
         }
     }
 
-    /// Whether a quote of `pointer` is one the single writer can check ([`Source::checkable`]).
-    /// A pointer the unit gives no message for is not: nothing read its text.
+    /// Whether a record may quote `pointer` ([`Source::checkable`]). A pointer the unit gives
+    /// no message for may: check 3 refuses a quote of one before the renderer runs, and a
+    /// quote the writer cannot resolve is named back to the model rather than dropped here.
     fn checkable(&self, pointer: &str) -> bool {
         self.sources
             .get(pointer)
-            .is_some_and(crate::extract::given::Source::checkable)
+            .is_none_or(crate::extract::given::Source::checkable)
     }
 
     /// `pointer` as a record cites it without quoting it.

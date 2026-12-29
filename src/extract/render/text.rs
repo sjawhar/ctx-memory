@@ -231,9 +231,35 @@ fn append_quotes(front: &mut Vec<String>, quotes: &[TieredQuote]) -> Result<()> 
     Ok(())
 }
 
+/// One block item for a `sources` entry the record already holds, written from the entry's own
+/// keys, so rewriting a list keeps every field it carries. The keys come out in the order the
+/// parser gives, which is the same every time, rather than the record's order. A nested value
+/// has no one-line form here: it is refused, never dropped.
+fn entry_lines(entry: &serde_json::Map<String, Value>, indent: usize) -> Result<Vec<String>> {
+    let pad = " ".repeat(indent);
+    let mut lines = Vec::new();
+    for (key, value) in entry {
+        if value.is_array() || value.is_object() {
+            bail!("the record's `sources` entry has a `{key}` this cannot write back");
+        }
+        let lead = if lines.is_empty() { "- " } else { "  " };
+        lines.push(format!("{pad}{lead}{key}: {}", scalar(key, value)));
+    }
+    if lines.is_empty() {
+        bail!("the record's `sources` list has an entry with no fields");
+    }
+    Ok(lines)
+}
+
 /// Appends the sources the record does not cite yet to its `sources` list. A pointer the
 /// record already names under `source` or in a `sources` entry is left as it stands, so the
 /// same verdict written twice writes the same bytes.
+///
+/// # Errors
+///
+/// Returns an error rather than write the record without the pointer: a `sources` list this
+/// cannot write back leaves the citation nowhere, and the extractor hands the error to the
+/// model instead of dropping it.
 fn append_sources(front: &mut Vec<String>, sources: &[CitedSource]) -> Result<()> {
     let text = front.join("\n");
     let parsed = if text.trim().is_empty() {
@@ -241,23 +267,43 @@ fn append_sources(front: &mut Vec<String>, sources: &[CitedSource]) -> Result<()
     } else {
         parse_yaml::<Value>(&text).context("reading the record's frontmatter")?
     };
+    let mut entries: Vec<&serde_json::Map<String, Value>> = Vec::new();
     let mut named: Vec<&str> = Vec::new();
-    let listed = parsed
-        .get("sources")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .flat_map(|entry| [entry.get("pointer"), entry.get("source")]);
+    let mut strings = false;
+    match parsed.get("sources") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                match item {
+                    // A string entry names its pointer, and is counted, so a pointer the record
+                    // already cites that way is not cited twice.
+                    Value::String(pointer) => {
+                        strings = true;
+                        named.push(pointer);
+                    }
+                    Value::Object(entry) => {
+                        named.extend(
+                            ["pointer", "source"]
+                                .into_iter()
+                                .filter_map(|key| entry.get(key).and_then(Value::as_str)),
+                        );
+                        entries.push(entry);
+                    }
+                    _ => bail!("the record's `sources` list has an entry this cannot read"),
+                }
+            }
+        }
+        Some(_) => bail!("the record's `sources` is not a list"),
+    }
     let singular = match parsed.get("source") {
         Some(Value::Array(values)) => values.iter().map(Some).collect(),
         value => vec![value],
     };
-    for text in listed
-        .chain(singular)
-        .filter_map(|value| value.and_then(Value::as_str))
-    {
-        named.push(text);
-    }
+    named.extend(
+        singular
+            .into_iter()
+            .filter_map(|value| value.and_then(Value::as_str)),
+    );
     let fresh: Vec<CitedSource> = sources
         .iter()
         .filter(|source| !named.contains(&source.pointer.as_str()))
@@ -265,6 +311,12 @@ fn append_sources(front: &mut Vec<String>, sources: &[CitedSource]) -> Result<()
         .collect();
     if fresh.is_empty() {
         return Ok(());
+    }
+    // ctx reads a `sources` entry as a map, so a list that holds a plain string is one no
+    // record of this tree can carry: adding a map to it would write a record the tree cannot
+    // load back.
+    if strings {
+        bail!("the record's `sources` list holds a plain string, which is not an entry");
     }
     match block(front, "sources") {
         Some(range)
@@ -284,7 +336,17 @@ fn append_sources(front: &mut Vec<String>, sources: &[CitedSource]) -> Result<()
             let at = range.end;
             front.splice(at..at, source_items(&fresh, indent));
         }
-        Some(_) => return Ok(()),
+        // The list is written on the field's own line, as `sources: []` or `sources: [{…}]`,
+        // or its name carries a comment. Nothing can be appended to those lines, so the field
+        // is written again as a block, from the entries it holds and the ones this adds.
+        Some(inline) => {
+            let mut lines = vec!["sources:".to_owned()];
+            for entry in &entries {
+                lines.extend(entry_lines(entry, 2)?);
+            }
+            lines.extend(source_items(&fresh, 2));
+            front.splice(inline, lines);
+        }
         None => front.extend(source_block(&fresh, 2)),
     }
     Ok(())

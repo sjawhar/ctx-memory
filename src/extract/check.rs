@@ -776,9 +776,10 @@ fn short_quotes(
 }
 
 /// A new record whose type needs a verbatim quote ([`crate::schema::NEEDS_QUOTE`]) quotes at
-/// least one message whose source stores its words ([`Source::checkable`]). The renderer writes
-/// no quote of any other source, so such a record would carry no quote, which the server's
-/// write check refuses as `unquoted`; the model can quote the message that raised it instead.
+/// least one message a record may quote ([`Source::checkable`]). The renderer writes no quote
+/// of a Calendar event, so a record whose every quote is of one would carry no quote, which
+/// the server's write check refuses as `unquoted`; the model can quote the message that
+/// raised it instead.
 fn unquotable(new: &NewRecord, sources: &BTreeMap<&str, Source<'_>>, reasons: &mut Vec<Reason>) {
     if !crate::schema::NEEDS_QUOTE.contains(&new.kind.as_str()) || new.quotes.is_empty() {
         return;
