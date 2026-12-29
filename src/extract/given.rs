@@ -64,14 +64,16 @@ pub struct Source<'u> {
 }
 
 impl Source<'_> {
-    /// Whether the single writer can check a quote of this message against its source: the
-    /// source that delivered it stores its records as the source gave them
-    /// ([`crate::source::stores_verbatim`]). A quote of a source that does not — a Calendar
-    /// event, whose text ctx renders — is refused by the writer as unchecked, whatever its
-    /// tier, so nothing writes one.
+    /// Whether a record may quote this message.
+    ///
+    /// The built-in Calendar source renders an event, and declares its records not verbatim, so
+    /// the single writer refuses every quote of one, whatever its tier. Each of the other
+    /// built-in sources stores the text its API returned, and an external source declares for
+    /// itself what it stores, so a quote of either is written as it always was: a message with
+    /// no kind is quoted too, rather than losing the quote on a fact the unit did not give.
     #[must_use]
     pub fn checkable(&self) -> bool {
-        self.facts.kind.is_some_and(crate::source::stores_verbatim)
+        self.facts.kind != Some("calendar")
     }
 }
 

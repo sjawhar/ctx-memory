@@ -328,16 +328,16 @@ pub(crate) fn builtin_ops(kind: &str) -> Option<&'static [Op]> {
     builtin(kind).map(|source| source.ops)
 }
 
-/// Whether a built-in source of `kind` stores its records as the source gave them, so a quote
-/// of one can be checked against the stored text. Slack, Gmail, Drive, GitHub and Matrix keep
-/// the text their API returned; the Calendar source renders an event, which is ctx's own
-/// words and no person's. A kind no built-in source has is not one of these: what such a
-/// source keeps is known only from the verbatim declaration its fetch writes.
+/// What a built-in source of `kind` is taken to store when no hello has declared it, which
+/// [`crate::resolve`] reads: Slack, Gmail, Drive, GitHub and Matrix keep the text their API
+/// returned, and the Calendar source renders an event. A kind no built-in source has is not
+/// one of these: what such a source keeps is known only from the verbatim declaration its
+/// fetch writes, so this is no answer about it.
 ///
 /// The five kinds are also the five schemes, so the same answer holds for a scheme with no
 /// configured source.
 #[must_use]
-pub fn stores_verbatim(kind: &str) -> bool {
+pub(crate) fn stores_verbatim(kind: &str) -> bool {
     matches!(kind, "slack" | "gmail" | "drive" | "github" | "matrix")
 }
 
