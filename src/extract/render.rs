@@ -6,6 +6,11 @@
 //! `question`, `what` and `statement` are never written. The body gets one `## Changes` line per
 //! pointer and state or field, a row's outcome in its row, and, for a meeting whose date passed
 //! unheld, one line saying so.
+//!
+//! A record makes no quote claim of a Calendar event's words: ctx renders that text from the
+//! event, so the single writer can check no quote of it and refuses the whole record. The
+//! record cites such a pointer in its `sources` list instead, with the tier the message's
+//! quote would take, and quotes every other source as before.
 
 mod text;
 
@@ -17,7 +22,7 @@ use chrono::{Duration, NaiveDate};
 use serde_json::{json, Value};
 
 pub use self::text::apply;
-use self::text::{field_lines, quote_block, same_quote};
+use self::text::{field_lines, quote_block, same_quote, source_block};
 use super::check::{allowed, Part};
 use super::given::{given, sources, Given, Source};
 use super::inventory::{self, changes_status, status_of, RecordType, Shape};
@@ -32,7 +37,7 @@ use crate::unit::Unit;
 /// writes, what the checks refuse and the tier each quote takes. It is part of the extractor
 /// version. `tests/extract_rules/golden.rs` records it beside selected render, check and tier
 /// outputs and catches changes to those outputs without a bump; other paths still need review.
-pub const RENDERER_VERSION: u32 = 4;
+pub const RENDERER_VERSION: u32 = 6;
 
 /// The `owner` of an item nobody owns, whose `owner_note` says why.
 const UNASSIGNED: &str = "unassigned";
@@ -64,6 +69,9 @@ pub struct Edit {
     /// A field set to null is taken out.
     pub fields: Vec<(String, Value)>,
     pub quotes: Vec<TieredQuote>,
+    /// Sources the record cites without quoting, each once: a pointer whose source stores no
+    /// text a quote can be checked against.
+    pub sources: Vec<CitedSource>,
     /// `## Changes` lines, each once.
     pub changes: Vec<String>,
     pub rows: Vec<RowWrite>,
@@ -86,6 +94,7 @@ impl Edit {
         self.status.is_none()
             && self.fields.is_empty()
             && self.quotes.is_empty()
+            && self.sources.is_empty()
             && self.changes.is_empty()
             && self.rows.is_empty()
             && self.row_links.is_empty()
@@ -98,6 +107,15 @@ impl Edit {
 pub struct TieredQuote {
     pub quote: String,
     pub source: String,
+    pub tier: u8,
+}
+
+/// A source a record cites without quoting: the pointer, and the tier a quote of its message
+/// would take. A record writes one of these for a source whose records nothing can check a
+/// quote against, so the pointer stays in the record and no words are claimed as checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CitedSource {
+    pub pointer: String,
     pub tier: u8,
 }
 
@@ -150,6 +168,23 @@ impl Reading<'_> {
         TieredQuote {
             quote: one_line(quote),
             source: pointer.to_owned(),
+            tier: self.tier(pointer),
+        }
+    }
+
+    /// Whether a record may quote `pointer` ([`Source::checkable`]). A pointer the unit gives
+    /// no message for may: check 3 refuses a quote of one before the renderer runs, and a
+    /// quote the writer cannot resolve is named back to the model rather than dropped here.
+    fn checkable(&self, pointer: &str) -> bool {
+        self.sources
+            .get(pointer)
+            .is_none_or(crate::extract::given::Source::checkable)
+    }
+
+    /// `pointer` as a record cites it without quoting it.
+    fn cited(&self, pointer: &str) -> CitedSource {
+        CitedSource {
+            pointer: pointer.to_owned(),
             tier: self.tier(pointer),
         }
     }
@@ -329,7 +364,16 @@ fn record_edit(
             ),
         });
     }
+    // A quote of a source that stores no text to check it against is written as a citation of
+    // that source alone: the words stay out of the record, and the pointer stays in it.
     for (pointer, quote) in quotes {
+        if !reading.checkable(pointer) {
+            let cited = reading.cited(pointer);
+            if !edit.sources.contains(&cited) {
+                edit.sources.push(cited);
+            }
+            continue;
+        }
         let tiered = reading.quote(pointer, quote);
         if !edit.quotes.iter().any(|known| same_quote(known, &tiered)) {
             edit.quotes.push(tiered);
@@ -531,12 +575,30 @@ fn new_file(
         .iter()
         .flat_map(|(name, value)| field_lines(name, value))
         .collect();
+    // A quote the writer cannot check is written as a citation of its source: a new record
+    // whose every quote is of such a source carries its sources list and no quotes list.
     let quotes: Vec<TieredQuote> = new
         .quotes
         .iter()
+        .filter(|quote| reading.checkable(&quote.pointer))
         .map(|quote| reading.quote(&quote.pointer, &quote.quote))
         .collect();
-    front.extend(quote_block(&quotes, 2));
+    let mut cited: Vec<CitedSource> = Vec::new();
+    for quote in &new.quotes {
+        if reading.checkable(&quote.pointer) {
+            continue;
+        }
+        let source = reading.cited(&quote.pointer);
+        if !cited.contains(&source) {
+            cited.push(source);
+        }
+    }
+    if !quotes.is_empty() {
+        front.extend(quote_block(&quotes, 2));
+    }
+    if !cited.is_empty() {
+        front.extend(source_block(&cited, 2));
+    }
     let mut body = format!("{}\n", new.item.trim());
     if let Some(day) = no_date {
         let _ = write!(body, "\nNo date stated; review by {day}\n");

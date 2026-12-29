@@ -610,6 +610,173 @@ fn a_passed_meeting_with_no_notes_becomes_unconfirmed() -> Result<()> {
     Ok(())
 }
 
+/// Every place a Calendar event's words could land in a record: a row's outcome, a field's
+/// `## Changes` line and the record's quotes. The rows and the change line are written, the
+/// event is cited once in the record's `sources` list at tier 3, and no `quotes` entry names
+/// it, so the single writer has nothing it cannot check. Controls: the same answer with a
+/// colleague's Slack message in the event's place, and with a message of a kind no built-in
+/// source has, each write the quote and no `sources` entry — only the Calendar event loses
+/// its quote, and a build that reads an allowed list of kinds instead fails on the second.
+#[test]
+fn a_calendar_event_is_cited_in_the_sources_list_and_quoted_nowhere() -> Result<()> {
+    let event = "gcal:primary/weeklysync0000_20261030T173000Z";
+    let event_text = "Weekly sync\nWhen: 2026-10-30 17:30 to 18:00 UTC\nAttendees: kim@example.com, bo@example.com";
+    let reply = "slack:C0EXAMPLE01/1793003600.000100";
+    let reply_text = "Weekly sync\nWhen: 2026-10-30 17:30 to 18:00 UTC\nAttendees: kim@example.com, bo@example.com";
+    // An external source, declared in `ctx.toml` with a kind of its own, which stores the text
+    // it fetched and says so in its hello.
+    let page = "notion:page/weekly-sync-0000";
+    let page_text = "Weekly sync\nWhen: 2026-10-30 17:30 to 18:00 UTC\nAttendees: kim@example.com, bo@example.com";
+    let words = "Attendees: kim@example.com, bo@example.com";
+    let raw = "---\ntype: meeting\ntitle: Weekly sync 2026-10-30\ndate: 2026-10-30\nattendees:\n  - kim@example.com\nstatus: held\nquotes:\n  - quote: \"Weekly sync agreed\"\n    source: \"slack:C0EXAMPLE01/1793000000.000100\"\n    tier: 2\n---\n# Weekly sync\n\n## Actions\n\n| Owner | Action |\n| --- | --- |\n| Kim | Draft the plan |\n";
+    for (pointer, text, kind, quoted) in [
+        (event, event_text, "calendar", false),
+        (reply, reply_text, "slack", true),
+        (page, page_text, "notion", true),
+    ] {
+        let mut view = record(
+            "meetings/2026-10-30-weekly-sync.md",
+            "meeting",
+            "held",
+            (pointer, "Weekly sync agreed"),
+        );
+        if let Some(object) = view.as_object_mut() {
+            object.insert("date".to_owned(), json!("2026-10-30"));
+            object.insert(
+                "rows".to_owned(),
+                json!([{"id": "a1", "text": "Kim | Draft the plan", "open": true}]),
+            );
+        }
+        let meeting = unit(&json!({
+            "thread_key": pointer,
+            "messages": [{
+                "pointer": pointer, "window": super::W1, "ts": "2026-10-28T09:00:00Z",
+                "stream": "primary", "kind": kind, "author": "kim@example.com",
+                "author_kind": "person", "title": "Weekly sync", "text": text,
+                "new": true, "cited": false
+            }],
+            "records": [view]
+        }))?;
+        let answer = json!({
+            "records": [{
+                "id": "r1",
+                "evidence": [{"pointer": pointer, "quote": words, "bears": "progress"}],
+                "changes": [{"field": "attendees", "value": ["kim@example.com", "bo@example.com"],
+                             "pointer": pointer, "quote": words}],
+                "rows": [{"row": "a1", "outcome": "Drafted", "pointer": pointer, "quote": words}]
+            }],
+            "new_records": [],
+            "dispositions": [{"pointer": pointer, "reason": "already-recorded"}]
+        });
+        let written = edited(&meeting, &answer, raw)?;
+        // The row outcome and the change line are written whatever the source is.
+        assert!(
+            written.contains("| Kim | Draft the plan; outcome 2026-10-28: Drafted"),
+            "{written}"
+        );
+        assert!(
+            written.contains(&format!(
+                "- 2026-10-28 attendees: \"{words}\" ({pointer})\n"
+            )),
+            "{written}"
+        );
+        assert_eq!(
+            written.contains(&format!(
+                "  - quote: \"{words}\"\n    source: \"{pointer}\"\n"
+            )),
+            quoted,
+            "{written}"
+        );
+        assert_eq!(
+            written.contains(&format!(
+                "\nsources:\n  - pointer: \"{pointer}\"\n    tier: 3\n"
+            )),
+            !quoted,
+            "{written}"
+        );
+        assert_eq!(findings(&written)?, Vec::<String>::new(), "{written}");
+        // The same answer written again changes nothing.
+        assert_eq!(edited(&meeting, &answer, &written)?, written);
+    }
+    Ok(())
+}
+
+/// A record whose `sources` field is written on one line — empty, or holding its entries —
+/// is written again as a block that keeps the entries it had and names the event, so the
+/// citation is never lost to the shape the record was in. A list this cannot write back
+/// refuses the edit, which the extractor hands to the model, rather than write the record
+/// with the event cited nowhere. Controls: a list that already names the event, as an entry
+/// or as a plain string, keeps its bytes and gains nothing.
+#[test]
+fn an_inline_sources_list_is_written_again_with_the_event() -> Result<()> {
+    let event = "gcal:primary/weeklysync0000_20261030T173000Z";
+    let event_text = "Weekly sync\nWhen: 2026-10-30 17:30 to 18:00 UTC\nAttendees: kim@example.com, bo@example.com";
+    let words = "Attendees: kim@example.com, bo@example.com";
+    let other = "notion:page/other-0000";
+    let mut view = record(
+        "meetings/2026-10-30-weekly-sync.md",
+        "meeting",
+        "held",
+        (event, "Weekly sync agreed"),
+    );
+    if let Some(object) = view.as_object_mut() {
+        object.insert("date".to_owned(), json!("2026-10-30"));
+    }
+    let meeting = unit(&json!({
+        "thread_key": event,
+        "messages": [{
+            "pointer": event, "window": super::W1, "ts": "2026-10-28T09:00:00Z",
+            "stream": "primary", "kind": "calendar", "author": "kim@example.com",
+            "author_kind": "person", "title": "Weekly sync", "text": event_text,
+            "new": true, "cited": false
+        }],
+        "records": [view]
+    }))?;
+    let answer = json!({
+        "records": [{
+            "id": "r1",
+            "evidence": [{"pointer": event, "quote": words, "bears": "progress"}],
+            "changes": [{"field": "attendees", "value": ["kim@example.com", "bo@example.com"],
+                         "pointer": event, "quote": words}]
+        }],
+        "new_records": [],
+        "dispositions": [{"pointer": event, "reason": "already-recorded"}]
+    });
+    let head = "---\ntype: meeting\ntitle: Weekly sync 2026-10-30\ndate: 2026-10-30\nattendees:\n  - kim@example.com\nstatus: held\n";
+    let tail = "---\n# Weekly sync\n";
+    for (field, kept) in [
+        ("sources: []\n".to_owned(), String::new()),
+        (
+            format!("sources: [{{pointer: \"{other}\", tier: 2}}]\n"),
+            format!("  - pointer: \"{other}\"\n    tier: 2\n"),
+        ),
+    ] {
+        let raw = format!("{head}{field}{tail}");
+        let written = edited(&meeting, &answer, &raw)?;
+        assert!(
+            written.contains(&format!(
+                "sources:\n{kept}  - pointer: \"{event}\"\n    tier: 3\n"
+            )),
+            "{written}"
+        );
+        assert_eq!(findings(&written)?, Vec::<String>::new(), "{written}");
+        assert_eq!(edited(&meeting, &answer, &written)?, written);
+    }
+    let listed = format!("sources: [{{pointer: \"{event}\", tier: 3}}]\n");
+    let written = edited(&meeting, &answer, &format!("{head}{listed}{tail}"))?;
+    assert!(written.contains(&listed), "{written}");
+    // A plain string names its pointer, so the event it names is not cited a second time.
+    let string_entry = format!("sources:\n  - \"{event}\"\n");
+    let written = edited(&meeting, &answer, &format!("{head}{string_entry}{tail}"))?;
+    assert!(written.contains(&string_entry), "{written}");
+    assert!(!written.contains("  - pointer:"), "{written}");
+    // A list of strings naming something else is one no record can carry with the event added
+    // to it, so the edit is refused instead.
+    let raw = format!("{head}sources:\n  - \"{other}\"\n{tail}");
+    assert!(edited(&meeting, &answer, &raw).is_err(), "{raw}");
+    Ok(())
+}
+
 /// A passed meeting already `held` stays `held` when the thread at hand holds none of its notes:
 /// only `scheduled`, `open` or no status is demoted. Control: the same meeting `scheduled` becomes
 /// `unconfirmed` (`a_passed_meeting_with_no_notes_becomes_unconfirmed`), and a build that also
