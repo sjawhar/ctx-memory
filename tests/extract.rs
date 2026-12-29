@@ -5,6 +5,8 @@
 
 mod support;
 
+#[path = "extract/calendar.rs"]
+mod calendar;
 #[path = "extract/causes.rs"]
 mod causes;
 #[path = "extract/flow.rs"]

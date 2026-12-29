@@ -63,6 +63,20 @@ pub struct Source<'u> {
     pub own: bool,
 }
 
+impl Source<'_> {
+    /// Whether a record may quote this message.
+    ///
+    /// The built-in Calendar source renders an event, and declares its records not verbatim, so
+    /// the single writer refuses every quote of one, whatever its tier. Each of the other
+    /// built-in sources stores the text its API returned, and an external source declares for
+    /// itself what it stores, so a quote of either is written as it always was: a message with
+    /// no kind is quoted too, rather than losing the quote on a fact the unit did not give.
+    #[must_use]
+    pub fn checkable(&self) -> bool {
+        self.facts.kind != Some("calendar")
+    }
+}
+
 /// Every pointer the unit gives a text for: its messages and its cited excerpts.
 #[must_use]
 pub fn sources(unit: &Unit) -> BTreeMap<&str, Source<'_>> {
