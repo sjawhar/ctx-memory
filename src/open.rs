@@ -11,7 +11,10 @@ use serde_json::Value;
 
 use crate::delta::Staleness;
 use crate::output::printable;
-use crate::schema::{today_utc, OPEN_KINDS, OPEN_MEETING_STATES, OPEN_STATES};
+use crate::schema::{
+    today_utc, OPEN_KINDS, OPEN_MEETING_STATES, OPEN_STATES, STANDING_DECISION_STATE,
+    STANDING_METRIC_STATES,
+};
 use crate::tree::{same_name, same_word, wikilinks, Doc, Resolution, Tree};
 
 #[derive(Debug, Clone)]
@@ -52,6 +55,9 @@ pub fn parse_linked(input: &str) -> std::result::Result<LinkedFilter, String> {
 pub enum OpenKind {
     /// The meetings whose status is `open` or `scheduled`, whatever their date.
     Meeting,
+    /// The records that stand until something newer changes them: the decisions whose status is
+    /// `decided` and the metrics whose status is `current`, `active` or `open`.
+    Standing,
 }
 
 /// What `ctx open` narrows its list to. The default keeps every open item.
@@ -208,7 +214,7 @@ pub fn open_items_with_filters(
         items.push(item);
     }
     match filter.kind {
-        None => sort_items(&mut items),
+        None | Some(OpenKind::Standing) => sort_items(&mut items),
         Some(OpenKind::Meeting) => sort_meetings(&mut items),
     }
     Ok(items)
@@ -222,22 +228,26 @@ pub fn apply_staleness(items: &mut [OpenItemView], mut stale: BTreeMap<String, V
 }
 
 /// Whether `kind` lists `document`: with no kind, an open decision, commitment or question; with
-/// [`OpenKind::Meeting`], a meeting whose status is `open` or `scheduled`.
+/// [`OpenKind::Meeting`], a meeting whose status is `open` or `scheduled`; with
+/// [`OpenKind::Standing`], a `decided` decision or a `current`, `active` or `open` metric.
 pub(crate) fn is_listed(document: &Doc, kind: Option<OpenKind>) -> bool {
-    let (kinds, states): (&[&str], &[&str]) = match kind {
+    let declared = document.front.kind.as_deref();
+    let status = document.front.status.as_deref();
+    let (kinds, listed_states): (&[&str], &[&str]) = match kind {
         None => (&OPEN_KINDS, &OPEN_STATES),
         Some(OpenKind::Meeting) => (&["meeting"], &OPEN_MEETING_STATES),
+        Some(OpenKind::Standing) => {
+            return match declared {
+                Some("decision") => status == Some(STANDING_DECISION_STATE),
+                Some("metric") => {
+                    status.is_some_and(|status| STANDING_METRIC_STATES.contains(&status))
+                }
+                _ => false,
+            };
+        }
     };
-    document
-        .front
-        .kind
-        .as_deref()
-        .is_some_and(|declared| kinds.contains(&declared))
-        && document
-            .front
-            .status
-            .as_deref()
-            .is_some_and(|status| states.contains(&status))
+    declared.is_some_and(|declared| kinds.contains(&declared))
+        && status.is_some_and(|status| listed_states.contains(&status))
 }
 
 fn open_item(document: &Doc, today: NaiveDate) -> OpenItemView {

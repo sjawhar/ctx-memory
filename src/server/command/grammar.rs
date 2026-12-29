@@ -739,7 +739,7 @@ fn the_rendering_names_what_the_server_runs_and_refuses() {
         "pair delta --threads --write: no argv parses",
         "values search --limit: \"0\" \"1\" \"1000000\"",
         "probe open --kind: open --kind meeting -> runs",
-        "values open --kind: \"meeting\"",
+        "values open --kind: \"meeting\" \"standing\"",
     ] {
         assert!(
             rendered.lines().any(|rendered| rendered == line),

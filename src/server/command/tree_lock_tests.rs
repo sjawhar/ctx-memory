@@ -570,7 +570,6 @@ fn goes_on_after_its_caller_gives_up(
     let mut share = Share::new(label, 3, &[0, 1])?;
     let address = share.serve()?;
     let argv = share.argv(0, 2)?;
-    let sent = Instant::now();
     let (hung_up, waiting) = match gives_up {
         GivesUp::HangsUp => (Some(hang_up_later(address, &argv)?), None),
         GivesUp::DeadlinePasses => (None, Some(command(address, argv, Some(DEADLINE_MS)))),
@@ -579,6 +578,9 @@ fn goes_on_after_its_caller_gives_up(
     let Some(writer) = first.reader(REACH)? else {
         bail!("ctx eligible never reached its first window, so this test proves nothing");
     };
+    // The server counts a deadline from when the request reaches it, which may be well after
+    // the request was sent on a loaded machine, but is before the command reaches its first
+    // window: the deadline has passed by this much after that.
     match gives_up {
         GivesUp::HangsUp => {
             drop(hung_up);
@@ -586,8 +588,7 @@ fn goes_on_after_its_caller_gives_up(
             std::thread::sleep(HANG_UP_SEEN);
         }
         GivesUp::DeadlinePasses => {
-            let passed = Duration::from_millis(DEADLINE_MS + 500);
-            std::thread::sleep(passed.saturating_sub(sent.elapsed()));
+            std::thread::sleep(Duration::from_millis(DEADLINE_MS + 500));
         }
     }
     first.open(Some(writer))?;

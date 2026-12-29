@@ -560,7 +560,7 @@ protocol)
  kill -0 "$(cat "$TEST_ROOT/server-$slot.pid" 2>/dev/null)" 2>/dev/null
  test -f "$TEST_ROOT/server-$slot"
  # This release's protocol (src/protocol.rs), which the runner checks before any session.
- echo '{"data":{"client":6,"server":6}}' ;;
+ echo '{"data":{"client":7,"server":7}}' ;;
 marker) echo '{"data":{"marker":{"version":1,"window":"20261127T010000Z-0000"}}}' ;;
 thread)
  server="${CTX_SERVER-}"
