@@ -170,14 +170,14 @@ ctx() {
                 message_end toolUse
                 message_end toolUse
                 extract_end ""
-                printf 'ctx extract: %s held: the answer was refused twice: pointer x extractor v covered_through 99991231T235959Z-ffff\n' "$key"
+                printf 'ctx extract: %s held: each of 3 answers was refused: pointer x extractor v covered_through 99991231T235959Z-ffff\n' "$key"
                 printf 'ctx extract: %s held %s covered_through none\n' "$key" "$summary"
             elif [ "$kind" = held-json ]; then
                 result=1
                 message_end toolUse
                 message_end toolUse
                 extract_end ""
-                printf 'ctx extract: %s held: the answer was refused twice: pointer\n' "$key"
+                printf 'ctx extract: %s held: each of 3 answers was refused: pointer\n' "$key"
                 jq -c . "$TEST_ROOT/pointer"
                 printf 'ctx extract: %s held %s covered_through none\n' "$key" "$summary"
             elif [ "$kind" = held-early ]; then

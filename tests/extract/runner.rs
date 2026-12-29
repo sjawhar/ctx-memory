@@ -282,11 +282,12 @@ fn a_pointer_the_model_crafted_moves_no_marker() -> Result<()> {
     assert_eq!(delta.exit_code, 0, "{delta:?}");
     world.start()?;
     for (run, crafted) in crafted_pointers().iter().enumerate() {
-        world.model.answer(&citing(crafted))?;
-        world.model.answer(&citing(crafted))?;
+        for _ in 0..3 {
+            world.model.answer(&citing(crafted))?;
+        }
         let output = run_runner(&world, "read_thread_pending\nrun_threads")?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(world.model.calls()?, 2 * run + 2, "{output:?}");
+        assert_eq!(world.model.calls()?, 3 * run + 3, "{output:?}");
         assert!(
             stdout.contains(&format!("ctx extract: {ROOT_Q} held: ")),
             "{output:?}"

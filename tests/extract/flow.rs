@@ -261,13 +261,13 @@ fn the_last_call_of_an_answer_is_the_answer() -> Result<()> {
     Ok(())
 }
 
-/// An answer that misses a given id is sent back once with why, and a second miss holds the
-/// thread: no change and no entry. Control: the same first miss followed by a complete answer
+/// An answer that misses a given id is sent back with why, twice, and a third miss holds the
+/// thread: no change and no entry. Controls: one miss, or two, followed by a complete answer
 /// is written. Each call prints its `message_end` line, and the thread's `extract_end` line
 /// carries the window the server's answer covers, or null for the held thread, whose summary
 /// line ends `covered_through none`.
 #[test]
-fn an_answer_missing_a_given_id_is_sent_back_once_and_held_on_the_second_miss() -> Result<()> {
+fn an_answer_missing_a_given_id_is_sent_back_twice_and_held_on_the_third_miss() -> Result<()> {
     let second = "questions/launch-region.md";
     let missing = json!({
         "records": [{"id": "r1", "evidence": []}],
@@ -290,9 +290,15 @@ fn an_answer_missing_a_given_id_is_sent_back_once_and_held_on_the_second_miss() 
         "Which region launches first?",
     );
     for (label, answers, held) in [
-        ("extract-missing-held", [&missing, &missing], true),
-        ("extract-missing-control", [&missing, &complete], false),
+        ("extract-missing-held", vec![&missing; 3], true),
+        ("extract-missing-once", vec![&missing, &complete], false),
+        (
+            "extract-missing-twice",
+            vec![&missing, &missing, &complete],
+            false,
+        ),
     ] {
+        let calls = answers.len();
         let mut world = World::new(label)?;
         question_thread(&world)?;
         world.record(second, &region)?;
@@ -301,16 +307,16 @@ fn an_answer_missing_a_given_id_is_sent_back_once_and_held_on_the_second_miss() 
             world.model.answer(answer)?;
         }
         let output = world.extract(&["--session", "test-run", ROOT_Q])?;
-        assert_eq!(world.model.calls()?, 2, "{label}: {output:?}");
-        assert_eq!(message_ends(&output).len(), 2, "{label}: {output:?}");
+        assert_eq!(world.model.calls()?, calls, "{label}: {output:?}");
+        assert_eq!(message_ends(&output).len(), calls, "{label}: {output:?}");
         let requests = world.model.requests()?;
         let resent = requests
-            .get(1)
+            .last()
             .and_then(|(_, body)| body.get("messages"))
-            .context("a second request")?;
+            .context("a later request")?;
         let reason = resent
-            .pointer("/2/content/0")
-            .context("the second request sends the refusal back")?;
+            .pointer(&format!("/{}/content/0", 2 * (calls - 1)))
+            .context("the last request sends the last refusal back")?;
         assert_eq!(reason.get("type"), Some(&json!("tool_result")), "{resent}");
         assert_eq!(reason.get("is_error"), Some(&json!(true)), "{resent}");
         assert!(reason.to_string().contains("r2"), "{reason}");
@@ -1153,7 +1159,7 @@ fn a_refusal_puts_no_explanation_and_no_category_prose_on_any_log_line() -> Resu
     Ok(())
 }
 
-/// A thread held after its answer is refused twice names on its held line why, by each reason's
+/// A thread held after three refused answers names on its held line why, by each reason's
 /// kind and id, and never the answer's quotes, which are source text the job log keeps out.
 /// Control: a build that writes the reasons whole puts the misquote on the line.
 #[test]
@@ -1176,7 +1182,7 @@ fn a_held_line_names_reason_kinds_and_ids_but_no_quote() -> Result<()> {
     world.model.answer(&answer)?;
     let output = world.extract(&["--session", "test-run", ROOT_Q])?;
     assert_eq!(output.exit_code, 1, "{output:?}");
-    assert_eq!(world.model.calls()?, 2, "{output:?}");
+    assert_eq!(world.model.calls()?, 3, "{output:?}");
     let held = extract_lines(&output, ROOT_Q)
         .into_iter()
         .find(|line| line.starts_with(&format!("ctx extract: {ROOT_Q} held: ")))
@@ -1248,8 +1254,8 @@ fn a_quote_without_its_link_marks_is_written_as_the_message_has_it() -> Result<(
 
 /// A new record that quotes only a message a given record already cites is refused, and when the
 /// second answer gives it again it is left out: the rest of that answer is written, and a line names
-/// the record. Control: a second answer refused for another reason as well holds the thread, with
-/// nothing written.
+/// the record. Control: an answer refused for another reason as well is asked for a third time, and
+/// then holds the thread, with nothing written.
 #[test]
 fn a_duplicate_given_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
     for misquoted in [false, true] {
@@ -1280,7 +1286,11 @@ fn a_duplicate_given_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
         }
         world.model.answer(&answer)?;
         let output = world.extract(&["--session", "test-run", ROOT_Q])?;
-        assert_eq!(world.model.calls()?, 2, "{output:?}");
+        assert_eq!(
+            world.model.calls()?,
+            if misquoted { 3 } else { 2 },
+            "{output:?}"
+        );
         let lines = extract_lines(&output, ROOT_Q);
         let left_out =
             format!("ctx extract: {ROOT_Q} left out: duplicate \"confirm-the-launch-date\"");

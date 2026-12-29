@@ -1,5 +1,5 @@
 //! What code checks in an answer before anything is written. Each check gives its reasons in
-//! words the model can act on, since a refused answer is sent back once with them.
+//! words the model can act on, since a refused answer is sent back with them.
 //!
 //! 1. The tool input matches the verdict schema ([`super::verdict::parse`]).
 //! 2. The verdicts' ids are exactly the given ids, and an evidence-only record's verdict holds
@@ -18,7 +18,7 @@
 //!    its rows.
 //! 6. Every new message is cited by evidence, a new record or a disposition.
 //! 7. A new record that quotes only pointers a given record already cites is a duplicate, which a
-//!    second answer refused for nothing else loses ([`without_duplicates`]), and a new record takes
+//!    later answer refused for nothing else loses ([`without_duplicates`]), and a new record takes
 //!    no path a record of the unit holds and no instruction file's name.
 //!
 //! The eighth check, that every rendered record passes its type's schema, runs on the render

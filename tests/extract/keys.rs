@@ -192,7 +192,7 @@ fn a_credential_in_a_key_is_taken_out_of_the_lines_that_name_it() -> Result<()> 
 /// A pointer the model chose is printed on the held line only inside a JSON string, so no
 /// crafted pointer ([`crafted_pointers`]) can read as coverage or as a line of its own: the held
 /// line ends with the string's closing quote and is no JSON, the only JSON lines are the thread's
-/// two `message_end` lines and its `extract_end` line, whose `covered_through` is null, and the
+/// three `message_end` lines and its `extract_end` line, whose `covered_through` is null, and the
 /// summary line ends `held … covered_through none`. The words sent back to the model name the
 /// pointer as it was given. Control: a build that prints a reason's pointer bare ends the held
 /// line with the crafted window, or prints the crafted JSON line whole.
@@ -203,14 +203,15 @@ fn a_held_line_quotes_a_pointer_the_model_chose() -> Result<()> {
     world.start()?;
     let window_tail = regex::Regex::new(r" covered_through [0-9A-Za-z-]{1,64}$")?;
     for (run, crafted) in crafted_pointers().iter().enumerate() {
-        world.model.answer(&citing(crafted))?;
-        world.model.answer(&citing(crafted))?;
+        for _ in 0..3 {
+            world.model.answer(&citing(crafted))?;
+        }
         let output = world.extract(&["--session", "test-run", ROOT_Q])?;
         assert_eq!(output.exit_code, 1, "{output:?}");
-        assert_eq!(world.model.calls()?, 2 * run + 2, "{output:?}");
+        assert_eq!(world.model.calls()?, 3 * run + 3, "{output:?}");
         let requests = world.model.requests()?;
         let resent = requests
-            .get(2 * run + 1)
+            .get(3 * run + 1)
             .and_then(|(_, body)| body.pointer("/messages/2/content/0/content"))
             .and_then(Value::as_str)
             .context("the second request sends the refusal back")?;
@@ -241,12 +242,13 @@ fn a_held_line_quotes_a_pointer_the_model_chose() -> Result<()> {
             [
                 json!("message_end"),
                 json!("message_end"),
+                json!("message_end"),
                 json!("extract_end")
             ],
             "{output:?}"
         );
         assert_eq!(outcome(&output, ROOT_Q)?, "held");
-        assert_eq!(summary_field(&output, ROOT_Q, "calls")?, "2");
+        assert_eq!(summary_field(&output, ROOT_Q, "calls")?, "3");
         assert_eq!(summary_field(&output, ROOT_Q, "covered_through")?, "none");
         assert_eq!(covered(&output, ROOT_Q)?, Value::Null, "{output:?}");
         assert_eq!(world.entry(ROOT_Q)?, None);

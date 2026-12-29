@@ -71,6 +71,10 @@ use crate::unit::Unit;
 /// How many times a change whose only stale pages are linking pages is applied again.
 const LINK_TRIES: usize = 4;
 
+/// How many answers one build of a thread's unit may take: each refused one but the last is sent
+/// back with its reasons.
+const ANSWERS: usize = 3;
+
 /// The most characters a thread key holds after its scheme's `:`, as the runner's `thread_key`
 /// takes one.
 const KEY_REST: usize = 2000;
@@ -699,8 +703,8 @@ impl Extraction<'_> {
         )))
     }
 
-    /// The call, sent back once with the reasons when the answer is refused: the plan of what
-    /// the answer writes, and its record puts. A message a filter rule dropped is code's
+    /// The call, sent back with the reasons while the answer is refused, for at most [`ANSWERS`]
+    /// answers: the plan of what the answer writes, and its record puts. A message a filter rule dropped is code's
     /// disposition, so the answer needs none for it.
     fn converse(
         &self,
@@ -720,7 +724,7 @@ impl Extraction<'_> {
             "content": [{"type": "text", "text": prompt::unit_text(unit, dropped)}]
         })];
         let mut texts: BTreeMap<String, String> = BTreeMap::new();
-        for attempt in 0..2 {
+        for answer in 1..=ANSWERS {
             let (content, tool) = self.call(thread, &messages, tally, sink)?;
             let reasons = match &tool {
                 None => vec![Reason::new(
@@ -732,9 +736,9 @@ impl Extraction<'_> {
                     let input = tool.get("input").unwrap_or(&Value::Null);
                     match self.checked(unit, config, input, &disposed, &mut texts)? {
                         Checked::Accepted(writes) => return Ok(writes),
-                        // A second answer refused only for duplicates loses them and keeps the
+                        // A later answer refused only for duplicates loses them and keeps the
                         // rest: holding the thread would lose both.
-                        Checked::Refused(reasons) if attempt == 1 => {
+                        Checked::Refused(reasons) if answer > 1 => {
                             match check::without_duplicates(unit, input, &reasons) {
                                 None => reasons,
                                 Some(rest) => {
@@ -754,9 +758,9 @@ impl Extraction<'_> {
                     }
                 }
             };
-            if attempt == 1 {
+            if answer == ANSWERS {
                 return Err(Stop::Held(format!(
-                    "the answer was refused twice: {}",
+                    "each of {ANSWERS} answers was refused: {}",
                     summaries(&reasons)
                 )));
             }
@@ -773,7 +777,7 @@ impl Extraction<'_> {
             messages.push(json!({"role": "assistant", "content": content}));
             messages.push(json!({"role": "user", "content": refused}));
         }
-        Err(Stop::Held("the answer was refused twice".to_owned()))
+        Err(Stop::Held(format!("each of {ANSWERS} answers was refused")))
     }
 
     /// One call with `messages`, its `message_end` line printed as soon as it returns: the

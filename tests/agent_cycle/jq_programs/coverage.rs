@@ -105,7 +105,7 @@ fn the_coverage_program_takes_only_the_extract_end_line_of_its_thread() -> Resul
     let summary = |outcome: &str, covered: &str| {
         format!("ctx extract: {key} {outcome} calls 2 cost 0.200000 seconds 3.0 puts 1 extractor x covered_through {covered}")
     };
-    let held = format!("ctx extract: {key} held: the answer was refused twice: pointer");
+    let held = format!("ctx extract: {key} held: each of 3 answers was refused: pointer");
     let null = Value::Null;
     let window = json!(W1);
     let crafted = json!({"type": "message_end", "session": "runner-test.t2", "thread": key,

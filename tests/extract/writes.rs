@@ -298,15 +298,14 @@ fn a_new_path_another_thread_takes_during_the_call_is_refused_back_to_the_model(
     Ok(())
 }
 
-/// A second answer that takes the same path is refused again, which holds the thread with no
-/// write and no entry.
+/// A third answer that still takes the same path holds the thread, with no write and no entry.
 #[test]
-fn a_new_path_still_taken_on_the_second_answer_holds_the_thread() -> Result<()> {
-    let world = colliding_world("extract-path-taken-twice")?;
+fn a_new_path_still_taken_on_the_third_answer_holds_the_thread() -> Result<()> {
+    let world = colliding_world("extract-path-taken-thrice")?;
     world.model.answer(&minted())?;
     let output = world.extract(&["--session", "test-run", PROMISE])?;
     assert_eq!(output.exit_code, 1, "{output:?}");
-    assert_eq!(world.model.calls()?, 2, "{output:?}");
+    assert_eq!(world.model.calls()?, 3, "{output:?}");
     assert_eq!(outcome(&output, PROMISE)?, "held");
     assert_eq!(world.entry(PROMISE)?, None);
     assert_eq!(world.read(COMMITMENT)?, older_commitment());
@@ -355,23 +354,24 @@ fn a_409_on_a_new_records_path_builds_the_unit_again_and_the_model_chooses_anoth
     Ok(())
 }
 
-/// A thread whose answers keep failing holds after four calls, two builds of its unit with two
-/// calls each: here the first answer misquotes its message, the second lands on the server as
-/// a `409` on its new path, and both answers of the second build name that path again. Nothing
+/// A thread whose answers keep failing holds after six calls, two builds of its unit with three
+/// calls each: here two answers misquote their message, the third lands on the server as
+/// a `409` on its new path, and the three answers of the second build name that path again. Nothing
 /// of the thread is written, no entry is made, and the other writer's record stands. Control: a
-/// build that calls the model a third time in a build makes a fifth call.
+/// build that calls the model a fourth time in a build makes a seventh call.
 #[test]
-fn a_thread_holds_when_its_calls_run_out_after_four() -> Result<()> {
-    let world = remote_colliding_world("extract-four-calls")?;
+fn a_thread_holds_when_its_calls_run_out_after_six() -> Result<()> {
+    let world = remote_colliding_world("extract-six-calls")?;
     let mut misquoted = minted();
     if let Some(quote) = misquoted.pointer_mut("/new_records/0/quotes/0/quote") {
         *quote = json!("I will publish the release notes tomorrow morning");
     }
     world.model.answer(&misquoted)?;
+    world.model.answer(&misquoted)?;
     world.model.answer(&minted())?;
     let output = world.extract(&["--session", "test-run", PROMISE])?;
     assert_eq!(output.exit_code, 1, "{output:?}");
-    assert_eq!(world.model.calls()?, 4, "{output:?}");
+    assert_eq!(world.model.calls()?, 6, "{output:?}");
     assert_eq!(outcome(&output, PROMISE)?, "held");
     let held = extract_lines(&output, PROMISE)
         .into_iter()
