@@ -6,7 +6,9 @@
 //! Cloud takes an identity token from the metadata server, and a dev box reaches the server
 //! over the tailnet, where Tailscale itself says who is calling.
 
+use std::cell::Cell;
 use std::io::Write as _;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -82,12 +84,18 @@ pub struct Client {
 }
 
 enum Bearer {
-    Minted(String),
+    /// An identity token minted for `origin`, kept until the server answers `401` to it: a token
+    /// lasts an hour, and a client may outlive it ([`Client::carried`]).
+    Minted {
+        origin: String,
+        token: Mutex<String>,
+    },
     Projected(std::path::PathBuf),
 }
 
-/// How long, from when a client is built, it goes on sending again a request that is safe to
-/// send again, in a release build. A server copy that starts answers no request until its record
+/// How long, from when a client is built or its budget last started anew
+/// ([`Client::restart_budget`]), it goes on sending again a request that is safe to send again, in
+/// a release build. A server copy that starts answers no request until its record
 /// index is built, which took 7 to 13 minutes in production, and a restart leaves no other copy to
 /// answer meanwhile.
 const RETRY_BUDGET: Duration = Duration::from_mins(15);
@@ -130,18 +138,21 @@ const LONGEST_PAUSE: u32 = 12;
 
 /// How a client sends again a request that is safe to send again ([`Resend::Again`]): after
 /// each pause, while the send would start inside `budget` of `since`, when the client was
-/// built. One command's protocol ask and its request share that budget. A send started inside
-/// it still waits its own request timeout.
-#[derive(Clone, Copy)]
+/// built or its budget last started anew ([`Client::restart_budget`]). One command's protocol ask
+/// and its request share that budget. A send started inside it still waits its own request
+/// timeout.
 struct Retry {
-    since: Instant,
+    since: Cell<Instant>,
     budget: Duration,
+    /// The part of `budget` a send may start in: all of it, 1, unless the budget was started anew
+    /// with less.
+    share: Cell<u32>,
     first: Duration,
 }
 
 impl Retry {
     /// The pauses before each send again of one request.
-    fn pauses(self) -> Pauses {
+    fn pauses(&self) -> Pauses {
         Pauses {
             next: self.first,
             longest: self.first.saturating_mul(LONGEST_PAUSE),
@@ -259,7 +270,10 @@ impl Client {
             session_token(&path)?;
             Some(Bearer::Projected(path))
         } else {
-            identity_token(&origin)?.map(Bearer::Minted)
+            identity_token(&origin)?.map(|token| Bearer::Minted {
+                origin: origin.clone(),
+                token: Mutex::new(token),
+            })
         };
         let base = if token_file.is_some() {
             origin.as_str()
@@ -300,7 +314,8 @@ impl Client {
                 .map(str::to_owned),
             timeout,
             retry: Retry {
-                since: Instant::now(),
+                since: Cell::new(Instant::now()),
+                share: Cell::new(1),
                 budget: retry_budget(),
                 first: first_pause(),
             },
@@ -363,7 +378,7 @@ impl Client {
         let url = format!("{}{path}", self.base);
         let mut pauses = self.retry.pauses();
         loop {
-            let (why, cause) = match self.carrying(self.http.get(url.as_str()))?.send() {
+            let (why, cause) = match self.carried(|| self.http.get(url.as_str()))? {
                 Ok(response) => {
                     let status = response.status();
                     let named = response
@@ -407,10 +422,55 @@ impl Client {
         }
     }
 
-    /// A `GET` of `path` on the server, carrying the caller's identity token, session and
-    /// deadline ([`Client::carrying`]).
-    fn get(&self, path: &str) -> Result<reqwest::blocking::RequestBuilder> {
-        self.carrying(self.http.get(format!("{}{path}", self.base)))
+    /// Starts the time this client has for sending requests again anew, as one `share`th of
+    /// [`RETRY_BUDGET`], for a command that makes many requests: each of its pieces of work then
+    /// has time of its own.
+    pub fn restart_budget(&self, share: u32) {
+        self.retry.since.set(Instant::now());
+        self.retry.share.set(share.max(1));
+    }
+
+    /// Sends the request `build` makes with what every request carries ([`Client::carrying`]).
+    ///
+    /// The server carries out no request it answers `401`, a write included. So when it answers so
+    /// to a token this client minted, as it does once the token's hour is over, the client mints
+    /// one again and sends the request once more with it. When the new token is the same one, the
+    /// `401` stands: it is not the token's age that the server refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a token cannot be read or minted.
+    fn carried(
+        &self,
+        build: impl Fn() -> reqwest::blocking::RequestBuilder,
+    ) -> Result<reqwest::Result<reqwest::blocking::Response>> {
+        let answer = self.carrying(build())?.send();
+        let refused = answer
+            .as_ref()
+            .is_ok_and(|response| response.status() == reqwest::StatusCode::UNAUTHORIZED);
+        if refused && self.minted_again()? {
+            return Ok(self.carrying(build())?.send());
+        }
+        Ok(answer)
+    }
+
+    /// Mints this client's identity token again, and says whether that gave another one. A client
+    /// that mints none has none to renew.
+    fn minted_again(&self) -> Result<bool> {
+        let Some(Bearer::Minted { origin, token }) = &self.token else {
+            return Ok(false);
+        };
+        let fresh = identity_token(origin).context(
+            "the server answered 401 to this client's identity token, and minting another failed",
+        )?;
+        let mut held = token.lock().unwrap_or_else(PoisonError::into_inner);
+        match fresh {
+            Some(fresh) if fresh != *held => {
+                *held = fresh;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// `request` with the caller's identity token and session, and its deadline in
@@ -423,7 +483,10 @@ impl Client {
         mut request: reqwest::blocking::RequestBuilder,
     ) -> Result<reqwest::blocking::RequestBuilder> {
         match &self.token {
-            Some(Bearer::Minted(token)) => request = request.bearer_auth(token),
+            Some(Bearer::Minted { token, .. }) => {
+                let token = token.lock().unwrap_or_else(PoisonError::into_inner);
+                request = request.bearer_auth(&*token);
+            }
             Some(Bearer::Projected(path)) => request = request.bearer_auth(session_token(path)?),
             None => {}
         }
@@ -748,16 +811,19 @@ impl Client {
                 Some(("raised", record)),
             ),
         };
-        let mut request = self.get(&path)?.query(&[
-            ("max_subjects", limits.max_subjects.to_string()),
-            ("seconds", limits.seconds.to_string()),
-        ]);
-        if let Some(named) = named {
-            request = request.query(&[named]);
-        }
-        let response = request
-            .send()
-            .with_context(|| format!("asking {}{path}", self.base))?;
+        let url = format!("{}{path}", self.base);
+        let response = self
+            .carried(|| {
+                let request = self.http.get(url.as_str()).query(&[
+                    ("max_subjects", limits.max_subjects.to_string()),
+                    ("seconds", limits.seconds.to_string()),
+                ]);
+                match named {
+                    Some(named) => request.query(&[named]),
+                    None => request,
+                }
+            })?
+            .with_context(|| format!("asking {url}"))?;
         let status = response.status();
         let text = response
             .text()
@@ -930,8 +996,8 @@ impl Client {
         deferred: bool,
         (cause, status): (Cause, Option<Status>),
     ) -> Result<()> {
-        let spent = self.retry.since.elapsed();
-        let budget = self.retry.budget;
+        let spent = self.retry.since.get().elapsed();
+        let budget = self.retry.budget / self.retry.share.get();
         if spent.saturating_add(pause) > budget {
             return Err(Failure::error(
                 cause,
@@ -1022,26 +1088,24 @@ impl Client {
 
     /// Sends one `POST` of `body` to `url` and reads what came of it.
     fn send(&self, url: &str, body: &impl Serialize) -> Result<Sent> {
-        Ok(
-            match self.carrying(self.http.post(url).json(body))?.send() {
-                Ok(response) => {
-                    let status = response.status();
-                    let pause = deferral_pause(&response);
-                    match response.text() {
-                        Ok(text) => Sent::Answer {
-                            status,
-                            pause,
-                            text,
-                        },
-                        // A failure while reading a body whose status had arrived lost the answer,
-                        // whatever kind of error reqwest names for it.
-                        Err(failure) => Sent::Lost(failure),
-                    }
+        Ok(match self.carried(|| self.http.post(url).json(body))? {
+            Ok(response) => {
+                let status = response.status();
+                let pause = deferral_pause(&response);
+                match response.text() {
+                    Ok(text) => Sent::Answer {
+                        status,
+                        pause,
+                        text,
+                    },
+                    // A failure while reading a body whose status had arrived lost the answer,
+                    // whatever kind of error reqwest names for it.
+                    Err(failure) => Sent::Lost(failure),
                 }
-                Err(failure) if unanswered(&failure) => Sent::Lost(failure),
-                Err(failure) => Sent::Failed(failure),
-            },
-        )
+            }
+            Err(failure) if unanswered(&failure) => Sent::Lost(failure),
+            Err(failure) => Sent::Failed(failure),
+        })
     }
 }
 
@@ -2029,8 +2093,9 @@ mod tests {
         assert_eq!(FIRST_PAUSE, Duration::from_secs(5));
         assert_eq!(RETRY_BUDGET, Duration::from_mins(15));
         let retry = Retry {
-            since: Instant::now(),
+            since: std::cell::Cell::new(Instant::now()),
             budget: RETRY_BUDGET,
+            share: std::cell::Cell::new(1),
             first: FIRST_PAUSE,
         };
         let mut pauses = retry.pauses();
