@@ -1417,8 +1417,8 @@ mod tests {
         assert!(joined
             .iter()
             .any(|item| !item.activity.is_empty() && item.activity_omitted > 0));
-        assert!(!without.is_empty());
         assert_eq!(called.activity_dropped, without.len());
+        assert_ne!(called.activity_dropped, 0);
         let bytes: usize = called
             .items
             .iter()
