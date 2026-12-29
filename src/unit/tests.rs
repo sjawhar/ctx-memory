@@ -236,6 +236,65 @@ fn a_unit_reads_no_window_for_a_message_the_readers_rule_drops() -> Result<()> {
     result
 }
 
+/// A settled record names the time of the newest message of the thread that its text cites and the
+/// eligibility rule drops. Neither a person's later comment, which the unit gives, nor a bot's in
+/// another thread counts, and nor does the thread's first message, though a bot wrote it and its last
+/// change is later. Control: an open record that cites the same names none.
+#[test]
+fn a_settled_record_names_the_newest_message_it_cites_that_the_unit_leaves_out() -> Result<()> {
+    let root = scratch("newest-unseen")?;
+    let result = (|| -> Result<()> {
+        let data = tree(&root)?;
+        let reply = "github:example-org/tasks#7/comment/19";
+        let earlier = "github:example-org/tasks#7/comment/9";
+        window(
+            &data,
+            "20261025T140000Z-0000",
+            14,
+            &[
+                comment(earlier, "ci[bot]", "lint started", 9),
+                comment(reply, "ada", "thank you", 13),
+                comment(ITEM, "ci[bot]", "Lint every target", 14),
+            ],
+        )?;
+        for (kind, status) in [
+            ("commitment", "completed"),
+            ("decision", "decided"),
+            ("question", "answered"),
+            ("question", "open"),
+        ] {
+            std::fs::write(
+                root.join(format!("questions/lint-{kind}-{status}.md")),
+                format!(
+                    "---\ntype: {kind}\nstatus: {status}\ntitle: Lint every target\nsource: \
+                     {PERSON}\n---\n{BOT} follows {earlier} and answers {ITEM}. See {reply} and \
+                     {OTHER_BOT}.\n"
+                ),
+            )?;
+        }
+        let context = Context::open_isolated(&root, &root.join("state"))?;
+        let unit = build(&context, ITEM, OPTIONS, ContextAccess::Withheld)?;
+        let unseen: BTreeMap<_, _> = unit
+            .records
+            .iter()
+            .map(|record| (record.path.as_str(), record.newest_unseen))
+            .collect();
+        assert_eq!(
+            unseen,
+            BTreeMap::from([
+                ("questions/fix.md", None),
+                ("questions/lint-commitment-completed.md", Some(at(11))),
+                ("questions/lint-decision-decided.md", Some(at(11))),
+                ("questions/lint-question-answered.md", Some(at(11))),
+                ("questions/lint-question-open.md", None),
+            ])
+        );
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root)?;
+    result
+}
+
 /// The first take gives what the caller was granted, and every later one withholds.
 #[test]
 fn a_taken_context_access_leaves_withheld_behind() {
