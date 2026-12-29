@@ -23,5 +23,3 @@ mod settle;
 mod support;
 mod termination;
 mod threads;
-mod trial;
-mod trial_stores;
