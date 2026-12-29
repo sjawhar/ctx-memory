@@ -239,7 +239,8 @@ pub struct Activity {
     pub author: String,
     /// Who the server reads the author as: a person, an agent, a bot, or unknown.
     pub author_kind: AuthorKind,
-    /// At most [`ENTRY_CHARS`] characters on one line; empty when the program blanked it.
+    /// At most [`ENTRY_CHARS`] characters on one line. An entry with no text is counted in its
+    /// item's `activity_omitted` instead.
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
@@ -288,7 +289,8 @@ pub struct Item {
     /// [`ENTRIES_EACH_END`] of the earliest and as many of the newest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activity: Vec<Activity>,
-    /// How many entries between the earliest and the newest were left out.
+    /// How many entries were left out: those between the earliest and the newest, and each the
+    /// program blanked or ctx could not read.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub activity_omitted: usize,
     /// For a read that asked `later`, of a merged change, the merged pull requests after it that
@@ -821,8 +823,12 @@ struct Extra {
 }
 
 impl Extra {
+    /// Whether there is nothing to join: no entry, no change and no count of either left out.
     fn is_empty(&self) -> bool {
-        self.activity.is_empty() && self.later.is_empty() && self.later_omitted == 0
+        self.activity.is_empty()
+            && self.omitted == 0
+            && self.later.is_empty()
+            && self.later_omitted == 0
     }
 }
 
@@ -920,55 +926,65 @@ fn utc(raw: &str) -> Option<DateTime<Utc>> {
 }
 
 /// The activity entries of `raw` written after `since`, oldest first, each on one line cut to
-/// [`ENTRY_CHARS`]: the [`ENTRIES_EACH_END`] earliest and as many newest, and how many between
-/// were left out. An entry that is no object of the entry's shape, has no RFC 3339 time or no
-/// author is left out. Its author is read by `authors`, the rule of a GitHub item, and is unknown
-/// on any other item.
+/// [`ENTRY_CHARS`]: the [`ENTRIES_EACH_END`] earliest and as many newest, and how many were left
+/// out: those between, and each that is no object of the entry's shape, has no RFC 3339 time, no
+/// author or no text, as one the program blanked for the exclusion lists has. One written at or
+/// before `since` is no activity after it. Its author is read by `authors`, the rule of a GitHub
+/// item, and is unknown on any other item.
 fn clean_activity(
     raw: Vec<serde_json::Value>,
     since: DateTime<Utc>,
     authors: Option<&GithubAgents>,
 ) -> (Vec<Activity>, usize) {
-    let mut entries: Vec<(DateTime<Utc>, Activity)> = raw
-        .into_iter()
-        .filter_map(|raw| serde_json::from_value::<RawEntry>(raw).ok())
-        .filter_map(|raw| {
-            let at = utc(&raw.at).filter(|at| *at > since)?;
-            let author = single_line(&raw.author, FIELD_CHARS);
-            if author.is_empty() {
-                return None;
-            }
-            let author_type = raw.author_type.as_deref().map(str::trim);
-            // The program's last raw line, where it gives one: what it sends as `text` may be cut
-            // or joined into one line, which would lose a signature on the last line.
-            let signed = raw.last_line.as_deref().unwrap_or(&raw.text);
-            let author_kind = authors.map_or(AuthorKind::Unknown, |authors| {
-                authors.kind(&author, author_type, signed)
-            });
-            let link = raw
-                .link
-                .map(|link| link.trim().to_owned())
-                .filter(|link| is_https(link) && link.chars().count() <= LINK_CHARS);
-            Some((
-                at,
-                Activity {
-                    at: at.to_rfc3339_opts(SecondsFormat::AutoSi, true),
-                    author,
-                    author_kind,
-                    text: single_line(&raw.text, ENTRY_CHARS),
-                    link,
-                },
-            ))
-        })
-        .collect();
+    let mut unshown = 0_usize;
+    let mut entries: Vec<(DateTime<Utc>, Activity)> = Vec::new();
+    for raw in raw {
+        let Some((raw, at)) = serde_json::from_value::<RawEntry>(raw)
+            .ok()
+            .and_then(|raw| utc(&raw.at).map(|at| (raw, at)))
+        else {
+            unshown += 1;
+            continue;
+        };
+        if at <= since {
+            continue;
+        }
+        let author = single_line(&raw.author, FIELD_CHARS);
+        let text = single_line(&raw.text, ENTRY_CHARS);
+        if author.is_empty() || text.is_empty() {
+            unshown += 1;
+            continue;
+        }
+        let author_type = raw.author_type.as_deref().map(str::trim);
+        // The program's last raw line, where it gives one: what it sends as `text` may be cut
+        // or joined into one line, which would lose a signature on the last line.
+        let signed = raw.last_line.as_deref().unwrap_or(&raw.text);
+        let author_kind = authors.map_or(AuthorKind::Unknown, |authors| {
+            authors.kind(&author, author_type, signed)
+        });
+        let link = raw
+            .link
+            .map(|link| link.trim().to_owned())
+            .filter(|link| is_https(link) && link.chars().count() <= LINK_CHARS);
+        entries.push((
+            at,
+            Activity {
+                at: at.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+                author,
+                author_kind,
+                text,
+                link,
+            },
+        ));
+    }
     entries.sort_by_key(|(at, _)| *at);
-    let omitted = entries.len().saturating_sub(2 * ENTRIES_EACH_END);
-    if omitted > 0 {
-        entries.drain(ENTRIES_EACH_END..ENTRIES_EACH_END + omitted);
+    let between = entries.len().saturating_sub(2 * ENTRIES_EACH_END);
+    if between > 0 {
+        entries.drain(ENTRIES_EACH_END..ENTRIES_EACH_END + between);
     }
     (
         entries.into_iter().map(|(_, entry)| entry).collect(),
-        omitted,
+        between.saturating_add(unshown),
     )
 }
 
@@ -1285,7 +1301,8 @@ mod tests {
         .items;
         let item = items.first().context("the item was dropped")?;
         assert_eq!(item.activity.len(), 2 * ENTRIES_EACH_END);
-        assert_eq!(item.activity_omitted, 23 - 2 * ENTRIES_EACH_END);
+        // 23 kept after the time asked, and the entries with no time and no author counted.
+        assert_eq!(item.activity_omitted, 25 - 2 * ENTRIES_EACH_END);
         assert_eq!(
             item.activity.first().map(|entry| entry.text.as_str()),
             Some("Comment 0")
@@ -1426,6 +1443,51 @@ mod tests {
             .map(|item| serde_json::to_vec(&item.activity).map_or(0, |json| json.len()))
             .sum();
         assert!(bytes <= ACTIVITY_BYTES, "{bytes}");
+        Ok(())
+    }
+
+    /// An entry the program blanked, one ctx cannot read and one with no text are each counted as
+    /// left out, never lost; and an item that carries only counts keeps them.
+    #[test]
+    fn activity_left_out_is_counted_and_keeps_its_item() -> Result<()> {
+        let shown = serde_json::json!({"at": "2026-11-21T10:00:00Z", "author": "ada", "text": "Still owed."});
+        // The program blanks a comment the exclusion lists name: only its time stays.
+        let blanked = serde_json::json!({"at": "2026-11-21T10:01:00Z", "author": "", "text": "", "last_line": ""});
+        let no_text =
+            serde_json::json!({"at": "2026-11-21T10:02:00Z", "author": "ada", "text": " "});
+        let unreadable =
+            serde_json::json!({"at": "yesterday", "author": "ada", "text": "No time."});
+        let before = serde_json::json!({"at": "2026-11-19T10:00:00Z", "author": "ada", "text": "Before the time asked."});
+        let item = |number: u32, activity: Vec<serde_json::Value>, omitted: usize| {
+            serde_json::json!({"ref": format!("example-org/repo#{number}"), "title": "A plan", "status": "open",
+                               "links": [format!("https://github.com/example-org/repo/issues/{number}")],
+                               "activity": activity, "activity_omitted": omitted})
+        };
+        let (schemes, authors) = (Schemes::new(Vec::new()), GithubAgents::default());
+        let asks = Asks {
+            since: Some(utc("2026-11-20T00:00:00Z").context("a time")?),
+            later: false,
+        };
+        let called = clean(
+            vec![
+                item(
+                    1,
+                    vec![shown, blanked.clone(), no_text, unreadable, before],
+                    0,
+                ),
+                item(2, vec![blanked.clone(), blanked], 3),
+                item(3, Vec::new(), 4),
+            ],
+            &cleaning(&schemes, &authors, false, asks),
+            ANSWER_BYTES,
+        );
+        let counts: Vec<(usize, usize)> = called
+            .items
+            .iter()
+            .map(|item| (item.activity.len(), item.activity_omitted))
+            .collect();
+        assert_eq!(counts, [(1, 3), (0, 5), (0, 4)]);
+        assert_eq!(called.activity_dropped, 0);
         Ok(())
     }
 
