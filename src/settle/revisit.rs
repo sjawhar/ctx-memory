@@ -418,6 +418,12 @@ impl Numbered {
         } else {
             item.updated_at.as_deref()
         };
+        // An entry with no text is not shown, so it is said as left out.
+        let blank = item
+            .activity
+            .iter()
+            .filter(|entry| entry.text.is_empty())
+            .count();
         self.push(
             &item.reference,
             Source::Item {
@@ -426,7 +432,7 @@ impl Numbered {
                 closed_at: utc(item.closed_at.as_deref()),
                 own_open,
                 github,
-                comments_left_out: item.activity_omitted,
+                comments_left_out: item.activity_omitted.saturating_add(blank),
                 changes_left_out: item.later_omitted,
             },
             utc(changed).map(When::Time),
@@ -2750,6 +2756,7 @@ mod tests {
             "2026-12-01T12:00:00Z",
         );
         pull.activity_omitted = 3;
+        pull.activity = vec![comment(AuthorKind::Person, "2026-12-02T09:00:00Z", "")];
         pull.later_omitted = 2;
         let reads = Reads {
             tracked: answer_of(vec![pull]),
@@ -2761,7 +2768,7 @@ mod tests {
             .map(|entry| super::shown(entry, false))
             .unwrap_or_default();
         assert!(
-            shown.contains("3 of its newer comments not shown"),
+            shown.contains("4 of its newer comments not shown"),
             "{shown}"
         );
         assert!(
