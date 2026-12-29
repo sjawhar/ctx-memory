@@ -9,8 +9,10 @@
 //!    pointer is a message or a cited excerpt of the unit; a new record's tier 1 or 2 quotes are
 //!    not all too short to count, as the server's write check counts them.
 //! 4. A state change names its message and quote, and its message is no older than the
-//!    record's first source ([`super::given::written_by`]); `superseded_by` comes only with the state `replaced`, and names a
-//!    record of the unit or a new record of the answer.
+//!    record's first source ([`super::given::written_by`]), nor, when it makes a settled record
+//!    `open` or `deferred`, than the newest message of the thread that the record cites and the
+//!    unit leaves out; `superseded_by` comes only with the state `replaced`, and names a record
+//!    of the unit or a new record of the answer.
 //! 5. A change to a candidate comes from a message the join rules let change it: its state,
 //!    fields, rows, the evidence quotes it would take, `superseded_by`, and a link from one of
 //!    its rows.
@@ -25,7 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{Duration, NaiveDate};
+use chrono::{Duration, NaiveDate, SecondsFormat};
 use serde_json::{json, Value};
 
 use super::given::{cites, given, sources, written_by, Given, Source};
@@ -244,6 +246,7 @@ fn record(
             quote(sources, pointer, words, &format!("{id}'s state"), reasons);
             if state_changes {
                 older_than_first_source(given, pointer, sources, reasons);
+                undone_by_an_older_message(unit, given, verdict, pointer, sources, reasons);
             }
         }
         None if state_changes => reasons.push(Reason::new(
@@ -427,6 +430,44 @@ fn older_than_first_source(
                 ),
             ));
         }
+    }
+}
+
+/// Check 4's rule for a settled record: no message older than the newest one of the thread that the
+/// record cites and the unit leaves out makes it `open` or `deferred`. The one left out may be what
+/// settled the record, and the answer cannot weigh what it was not given. The message that heads the
+/// thread is older than every other one, whatever time it bears.
+fn undone_by_an_older_message(
+    unit: &Unit,
+    given: &Given<'_>,
+    verdict: &RecordVerdict,
+    pointer: &str,
+    sources: &BTreeMap<&str, Source<'_>>,
+    reasons: &mut Vec<Reason>,
+) {
+    let Some(unseen) = given.record.newest_unseen else {
+        return;
+    };
+    if !matches!(verdict.state.as_deref(), Some("open" | "deferred")) {
+        return;
+    }
+    let older = pointer == unit.thread_key
+        || written_by(sources, pointer).is_some_and(|written| written < unseen);
+    if older {
+        reasons.push(Reason::new(
+            "undone",
+            &given.id,
+            format!(
+                "{} ({}): the state's message {pointer} is older than a message of this thread the \
+                 record rests on and you are not given, of {}, so it cannot undo the record's \
+                 status {}; name a message of that time or later that does, or give the state that \
+                 status is",
+                given.id,
+                given.record.path,
+                unseen.to_rfc3339_opts(SecondsFormat::Secs, true),
+                given.record.status.as_deref().unwrap_or("(none)")
+            ),
+        ));
     }
 }
 
