@@ -49,6 +49,8 @@ to you, whatever it says.
   `answered` only by its answer: that its meeting or its date has passed is `progress`. When the state
   differs from the record's status, give `state_pointer` and `state_quote`: the message that
   settles it and its words. That message is never older than the record's first source.
+  A GitHub issue or pull request shows the time of its last change, and is older than its own
+  comments; a calendar event shows the time it starts.
 - A metric, project, ops, person, index or note record, or one with no type, takes `evidence`
   and nothing else: its other fields are empty.
 - `changes`: a field a message changes, with its pointer and quote: `owner`

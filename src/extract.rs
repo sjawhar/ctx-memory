@@ -34,6 +34,7 @@ pub mod given;
 pub mod inventory;
 pub mod line;
 pub mod links;
+pub mod mend;
 pub mod model;
 pub mod prompt;
 pub mod reads;
@@ -857,10 +858,11 @@ impl Extraction<'_> {
         disposed: &[String],
         texts: &mut BTreeMap<String, String>,
     ) -> Result<Checked, Stop> {
-        let verdict: Verdict = match verdict::parse(input) {
+        let mut verdict: Verdict = match verdict::parse(input) {
             Ok(verdict) => verdict,
             Err(reasons) => return Ok(Checked::Refused(reasons)),
         };
+        mend::mend(unit, &mut verdict);
         let reasons = check::check(unit, &verdict, disposed, config);
         if !reasons.is_empty() {
             return Ok(Checked::Refused(reasons));

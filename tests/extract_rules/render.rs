@@ -313,6 +313,34 @@ fn an_owner_change_writes_the_note_or_takes_it_out() -> Result<()> {
     Ok(())
 }
 
+/// A list a message empties is written as an empty list, which its type's schema accepts, and not as
+/// a name with nothing after it, which YAML reads as null; names a later message gives take its
+/// place.
+#[test]
+fn an_emptied_list_is_written_as_an_empty_list() -> Result<()> {
+    let question = question_unit()?;
+    let to = |names: &Value| {
+        json!({
+            "records": [{"id": "r1", "evidence": [], "changes": [
+                {"field": "waiting_on", "value": names, "pointer": REPLY, "quote": ANSWER}
+            ]}],
+            "new_records": [],
+            "dispositions": [{"pointer": ROOT, "reason": "already-recorded"}]
+        })
+    };
+    let named = "\nwaiting_on:\n  - \"Kim Lee\"\n  - \"Bo Chen\"\n";
+    let both = json!(["Kim Lee", "Bo Chen"]);
+    let waiting = edited(&question, &to(&both), QUESTION_RAW)?;
+    assert!(waiting.contains(named), "{waiting}");
+    let emptied = edited(&question, &to(&json!([])), &waiting)?;
+    assert!(emptied.contains("\nwaiting_on: []\n"), "{emptied}");
+    assert_eq!(findings(&emptied)?, Vec::<String>::new(), "{emptied}");
+    let again = edited(&question, &to(&both), &emptied)?;
+    assert!(again.contains(named), "{again}");
+    assert_eq!(findings(&again)?, Vec::<String>::new(), "{again}");
+    Ok(())
+}
+
 /// A new record of each mintable type, with no date and no owner where its type has them,
 /// renders the review date 14 days after its source message and `owner: unassigned` with its
 /// note, and passes its type's schema. Control: the commitment without `due` fails its schema.
