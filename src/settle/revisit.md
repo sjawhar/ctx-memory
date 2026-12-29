@@ -16,7 +16,7 @@ The rules a program checks before it writes anything:
 - Cite the evidence your verdict rests on: each entry's id, and a quote copied word for word from that entry's text. Cite at least one entry that is newer than the record's newest source and not marked "read by an earlier pass".
 - A `close` cites a later merged change, a work item that is in a settled state (the request marks it settled) and closed after the record's newest source, or a comment that a person wrote newer than that source. A settled work item that gives no time it closed may have closed long before: a `close` on it also cites a newer record. A comment by an agent or a bot is what that agent said: on its own it allows only `track` or `note`.
 - When a work item that the record's own text names is not settled, or the request says some of the record's subjects were not read, a `close` also cites a newer comment a person wrote, or a newer record. When the request names subjects that came back with no state, weigh that they may be open work.
-- When the request says a revisit closed the record and it was reopened since, someone disagreed with that close: a `close` cites a later merged change, a settled work item, a person's comment or a newer record dated after the day of that close.
+- When the request says a pass closed the record and it was reopened since, someone disagreed with that close: a `close` cites a later merged change that merged, a work item that closed, a person's comment written, or a newer record dated, after the day of that close.
 - `tracked_by` names only work items of the evidence that are not on GitHub, by the reference the evidence gives them.
 - A `revisit_by` is after today, and no later than the date the request gives.
 

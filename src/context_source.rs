@@ -14,7 +14,8 @@
 //! one of those subjects names for `later_changes`, the merged pull requests after it that changed
 //! one of its files, each `{ref, title, merged_at, link, body}`, with `later_omitted`, the count
 //! of those it left out. A record read names in `later_of` only the subjects of the record's own
-//! text and the items it was raised on, never one a thread it cites only mentions. Each
+//! text and the GitHub items its sources are messages on, never one a thread it cites only
+//! mentions. Each
 //! activity entry's `author_kind` is the server's, by the tree's GitHub agent patterns and
 //! signatures ([`crate::eligibility::GithubAgents`]) read on `last_line`, or on the text when
 //! the program gives none, never the program's.

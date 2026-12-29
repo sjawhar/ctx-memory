@@ -283,6 +283,19 @@ impl Entry {
     fn own_open(&self) -> bool {
         matches!(self.source, Source::Item { own_open: true, .. })
     }
+
+    /// When what it says happened: the time a settled item closed, where the source gives it, and
+    /// else its `when`, which for an item off GitHub is its last change of any kind.
+    fn own_time(&self) -> Option<When> {
+        match self.source {
+            Source::Item {
+                settled: true,
+                closed_at: Some(at),
+                ..
+            } => Some(When::Time(at)),
+            _ => self.when,
+        }
+    }
 }
 
 /// An RFC 3339 time, in UTC.
@@ -569,8 +582,8 @@ pub(super) struct Earlier<'a> {
     by_state: Vec<&'a str>,
     /// The day each [`REVISITED`] and [`REVISIT_CLOSED`] line was read, and what it cites.
     revisits: Vec<(NaiveDate, Vec<&'a str>)>,
-    /// The day of the newest [`REVISIT_CLOSED`] line: an open record that holds one was reopened
-    /// after the judge closed it.
+    /// The day of the newest [`REVISIT_CLOSED`] or [`CLOSED_BY_STATE`] line: an open record that
+    /// holds one was reopened after a pass closed it.
     pub(super) reopened: Option<NaiveDate>,
 }
 
@@ -583,6 +596,9 @@ impl<'a> Earlier<'a> {
         };
         for line in document.body().lines() {
             if line.starts_with(CLOSED_BY_STATE) || line.starts_with(STILL_OPEN) {
+                if line.starts_with(CLOSED_BY_STATE) {
+                    earlier.reopened = earlier.reopened.max(read_day(line));
+                }
                 earlier.by_state.push(line);
             } else if line.starts_with(REVISITED) || line.starts_with(REVISIT_CLOSED) {
                 let Some(read) = read_day(line) else {
@@ -598,13 +614,14 @@ impl<'a> Earlier<'a> {
     }
 
     /// Whether an earlier pass read `entry` already. A [`CLOSED_BY_STATE`] or [`STILL_OPEN`] line
-    /// covers an item it names in the status it has, when the item last changed before the day
-    /// the line was read; a [`REVISITED`] or [`REVISIT_CLOSED`] line covers an item, a comment or
-    /// closing words from before the day it was read, and the later changes and newer records it
-    /// cites. A later change or newer record it does not cite is not covered by its day: one can
-    /// be found after a pass that its date precedes.
+    /// covers an item it names in the status it has, when the item closed (or, with no close time,
+    /// last changed) before the day the line was read; a [`REVISITED`] or [`REVISIT_CLOSED`] line
+    /// covers an item, a comment or closing words from before the day it was read, an item by its
+    /// close, so that a later comment on a closed item does not make it new; and the later changes
+    /// and newer records it cites. A later change or newer record it does not cite is not covered
+    /// by its day: one can be found after a pass that its date precedes.
     pub(super) fn covers(&self, entry: &Entry) -> bool {
-        let before = |read: NaiveDate| entry.when.is_some_and(|when| when.day() < read);
+        let before = |read: NaiveDate| entry.own_time().is_some_and(|when| when.day() < read);
         let revisited_after = || self.revisits.iter().any(|(read, _)| before(*read));
         match &entry.source {
             Source::Item { status, .. } => {
@@ -746,7 +763,7 @@ pub(super) struct Judged<'a> {
     pub(super) later_unread: bool,
     /// The ids of the entries an earlier pass read already ([`Earlier::covers`]).
     pub(super) covered: BTreeSet<String>,
-    /// The day the judge closed the record before, when it was reopened since.
+    /// The day a pass closed the record before, when it was reopened since.
     pub(super) reopened: Option<NaiveDate>,
 }
 
@@ -982,10 +999,11 @@ fn close_checks(cited: &[&Entry], entries: &[Entry], judged: &Judged<'_>) -> Res
              newer person's comment or newer record",
         );
     }
-    // 8: a record reopened after the judge closed it closes again only on grounds newer than
-    // that close.
+    // 8: a record reopened after a pass closed it closes again only on grounds that happened
+    // after that close: an item that closed, a change that merged, a person's comment or a
+    // record dated after the day of the close, whatever else changed on an item since.
     if let Some(closed) = judged.reopened {
-        let after_close = |entry: &&Entry| entry.when.is_some_and(|when| when.day() > closed);
+        let after_close = |entry: &&Entry| entry.own_time().is_some_and(|when| when.day() > closed);
         if !newer
             .iter()
             .filter(|entry| after_close(entry))
@@ -994,8 +1012,8 @@ fn close_checks(cited: &[&Entry], entries: &[Entry], judged: &Judged<'_>) -> Res
             return refused(
                 8,
                 format!(
-                    "the judge closed it on {closed} and it was reopened since, and the close \
-                     cites no grounds newer than that"
+                    "a pass closed it on {closed} and it was reopened since, and the close cites \
+                     no grounds that happened after that"
                 ),
             );
         }
@@ -1009,13 +1027,13 @@ fn left_out_of(answer: &WindowContext) -> bool {
     answer.subjects_dropped > 0 || answer.dropped > 0 || answer.activity_dropped > 0
 }
 
-/// Whether a write can change `document`'s frontmatter in place, with a `revisit_by`, a
-/// `tracked_by` reference, a quote and a line, keeping `status`.
+/// Whether a write can change `document`'s frontmatter in place, with a `revisit_by`, a quote and
+/// a line, keeping `status`. It tries no `tracked_by`, which only a track writes: a plan the write
+/// cannot apply is kept in the cache as judged.
 fn writable(document: &Doc, status: &str, today: NaiveDate) -> bool {
-    let tracked_by = ["REVISIT-TRIAL-0".to_owned()];
     let trial = Fields {
         revisit_by: Some(today),
-        tracked_by: &tracked_by,
+        tracked_by: &[],
     };
     let quote = Quote {
         line: "x",
@@ -1151,7 +1169,7 @@ fn question(document: &Doc, entries: &[Entry], judged: &Judged<'_>, nonce: &str)
     }
     if let Some(closed) = judged.reopened {
         unsure.push(format!(
-            " The judge closed the record on {closed}, and it was reopened since."
+            " A pass closed the record on {closed}, and it was reopened since."
         ));
     }
     let unsure = unsure.concat();
@@ -1453,17 +1471,17 @@ impl Cache {
 /// What a record's pass leaves for the cache.
 #[derive(Default)]
 pub(super) struct Pending {
-    /// The line as it stands, its `sha256` the record's text as the pass read it.
-    cached: Cached,
+    /// The record's last line with the weekly read of later changes this pass made, when it made
+    /// one: kept whatever the verdict, so a record the judge cannot read does not repeat the read
+    /// every day.
+    weekly: Option<Cached>,
+    /// The line of the model's judgement in this pass, of its answer refused past check 1, or of
+    /// a plan that could not be written, its `sha256` the record's text as the pass read it: the
+    /// same text and evidence are not asked about again.
+    judged: Option<Cached>,
     /// The record's text once the planned write lands: the line keeps this hash only when it
     /// did, since a refused write leaves the text as it was.
     written: Option<String>,
-    /// Whether the model judged the record in this pass, or its answer was refused past check 1,
-    /// or its plan could not be written: the same text and evidence are not asked about again.
-    judged: bool,
-    /// Whether a weekly read of later changes completed in this pass. Such a read is kept
-    /// whatever the verdict, so a record the judge cannot read does not repeat it every day.
-    read_later: bool,
 }
 
 /// The revisit judge of one pass.
@@ -1519,10 +1537,10 @@ impl<'a> Revisit<'a> {
     }
 
     /// Keeps in the cache what the last record's pass left, once it is known that `verdict`
-    /// stands: never in a dry run, nor when the server or the model's service stopped answering.
-    /// A record the judge could not read keeps nothing unless it judged it, or its weekly read
-    /// of later changes completed. A judgement whose write the server refused is kept under the
-    /// record's text as it stands, so the same text and evidence are not asked about again.
+    /// stands: never in a dry run. A judgement is kept, under the record's text as it stands
+    /// unless the write landed, but not when the server or the model's service stopped answering
+    /// (`Failed`): then the write may not have happened, and only a weekly read of later changes
+    /// is kept, beside the record's previous judgement.
     ///
     /// # Errors
     ///
@@ -1530,22 +1548,23 @@ impl<'a> Revisit<'a> {
     pub(super) fn keep(&self, verdict: &Verdict, dry_run: bool) -> Result<()> {
         let pending = self.pending.borrow_mut().take();
         let Some(Pending {
-            mut cached,
-            written,
+            weekly,
             judged,
-            read_later,
-        }) = pending
+            written,
+        }) = pending.filter(|_| !dry_run)
         else {
             return Ok(());
         };
-        let kept = !dry_run && (read_later || (judged && !matches!(verdict, Verdict::Failed(_))));
-        if !kept {
-            return Ok(());
-        }
-        if let (Verdict::Revisited(_), Some(written)) = (verdict, written) {
-            cached.sha256 = written;
-        }
-        self.cache.borrow_mut().append(cached)
+        let line = match (verdict, judged) {
+            (Verdict::Failed(_), _) | (_, None) => weekly,
+            (_, Some(mut judged)) => {
+                if let (Verdict::Revisited(_), Some(written)) = (verdict, written) {
+                    judged.sha256 = written;
+                }
+                Some(judged)
+            }
+        };
+        line.map_or(Ok(()), |line| self.cache.borrow_mut().append(line))
     }
 }
 
@@ -1631,15 +1650,14 @@ impl Pass<'_> {
         if later_now {
             // The weekly read is kept whatever follows, beside the last judgement.
             revisit.pending.replace(Some(Pending {
-                cached: Cached {
+                weekly: Some(Cached {
                     later_read: last.later_read,
                     later: last.later.clone(),
                     later_omitted: last.later_omitted.clone(),
                     later_dropped: last.later_dropped,
                     later_unread: last.later_unread,
                     ..before
-                },
-                read_later: true,
+                }),
                 ..Pending::default()
             }));
         }
@@ -1767,20 +1785,19 @@ impl Pass<'_> {
             &last,
             &evidence,
         )?;
-        let read_later = revisit
+        let weekly = revisit
             .pending
             .borrow()
             .as_ref()
-            .is_some_and(|pending| pending.read_later);
+            .and_then(|pending| pending.weekly.clone());
         let keep = |verdict: &str, written: Option<String>| {
             revisit.pending.replace(Some(Pending {
-                cached: Cached {
+                weekly: weekly.clone(),
+                judged: Some(Cached {
                     verdict: Some(verdict.to_owned()),
                     ..last.clone()
-                },
+                }),
                 written,
-                judged: true,
-                read_later,
             }));
         };
         // A record whose frontmatter the write cannot change is not worth a call.
@@ -2511,6 +2528,78 @@ mod tests {
             checked(&later, &entries, &reopened(&entries)),
             Ok(Plan::Write(_))
         ));
+    }
+
+    /// A closed item that a comment changed after a pass closed the record is not new: an earlier
+    /// line covers it by its close, and check 8 weighs it by its close, not by the comment.
+    #[test]
+    fn a_closed_item_changed_after_a_close_is_weighed_by_its_close() {
+        let mut entries = evidence("done");
+        // ACME-1 closed on 2 December; an agent's comment on 7 December changed it since.
+        if let Some(item) = entries.first_mut() {
+            item.when = Some(When::Time(at("2026-12-07T09:00:00Z")));
+        }
+        let record = Doc::from_text(
+            PathBuf::from("decisions/a.md"),
+            "---\ntype: decision\nstatus: decided\n---\nUse the widget.\n\nRevisited and closed: \
+             A newer change replaced the flow. (read 2026-12-05; cites example-org/app#9)\n"
+                .to_owned(),
+        );
+        let earlier = Earlier::of(&record);
+        let covered: std::collections::BTreeSet<String> = entries
+            .iter()
+            .filter(|entry| earlier.covers(entry))
+            .map(|entry| entry.id.clone())
+            .collect();
+        assert!(covered.contains("E1"), "{covered:?}");
+        let close = answer("close", "superseded", &[("E1", "ACME-1 is done")]);
+        let reopened = Judged {
+            reopened: earlier.reopened,
+            covered,
+            ..judged("decision")
+        };
+        assert_eq!(
+            checked(&close, &entries, &reopened).map_err(|refusal| refusal.check),
+            Err(3)
+        );
+        // With no line covering it, check 8 still weighs the item by its close.
+        let uncovered = Judged {
+            reopened: earlier.reopened,
+            ..judged("decision")
+        };
+        assert_eq!(
+            checked(&close, &entries, &uncovered).map_err(|refusal| refusal.check),
+            Err(8)
+        );
+    }
+
+    /// A record the hourly judge closed by state and someone reopened is reopened too: check 8
+    /// refuses a close on a later change merged before that close.
+    #[test]
+    fn a_record_closed_by_state_and_reopened_needs_grounds_after_that_close() {
+        let entries = evidence("done");
+        let record = Doc::from_text(
+            PathBuf::from("commitments/a.md"),
+            "---\ntype: commitment\nstatus: open\n---\nShip it.\n\n\
+             Closed by state: ACME-1 is done (read 2026-12-05)\n"
+                .to_owned(),
+        );
+        let earlier = Earlier::of(&record);
+        assert_eq!(earlier.reopened, Some(day("2026-12-05")));
+        let later = answer("close", "superseded", &[("E5", "Replace the widget flow")]);
+        let reopened = Judged {
+            reopened: earlier.reopened,
+            covered: entries
+                .iter()
+                .filter(|entry| earlier.covers(entry))
+                .map(|entry| entry.id.clone())
+                .collect(),
+            ..judged("commitment")
+        };
+        assert_eq!(
+            checked(&later, &entries, &reopened).map_err(|refusal| refusal.check),
+            Err(8)
+        );
     }
 
     /// Check 6: `tracked_by` names only items of the request off GitHub, and `revisit_by` is after

@@ -137,23 +137,24 @@ fn prepare_record(
     }
     // The newest message it cites, which `ctx settle` reads what is newer than.
     let newest = newest_in(&cited.store, document, &cited.schemes)?;
-    // Later changes are of the record's own changes alone: those its own text names and those
-    // it was raised on, never one a thread it cites only mentions.
-    let texts = own_texts(document, path)?;
+    // Later changes are of the record's own changes alone: those its own text names and the
+    // GitHub items its sources are messages on, whatever else it rests on, never one a thread it
+    // cites only mentions. A record whose frontmatter does not parse still has its read, with the
+    // later changes of its sources alone.
+    let texts = own_texts(document, path).unwrap_or_default();
+    let named = own_found(
+        document,
+        &texts,
+        false,
+        cited.pattern.as_ref(),
+        &cited.schemes,
+        &cited.config.link_prefixes,
+    );
+    let sourced = sourced_on(document, &cited.schemes, &cited.config.link_prefixes);
     let mut own: Vec<String> = Vec::new();
-    for raised in [false, true] {
-        let named = own_found(
-            document,
-            &texts,
-            raised,
-            cited.pattern.as_ref(),
-            &cited.schemes,
-            &cited.config.link_prefixes,
-        );
-        for subject in named.subjects {
-            if !own.contains(&subject) {
-                own.push(subject);
-            }
+    for subject in named.subjects.into_iter().chain(sourced.subjects) {
+        if !own.contains(&subject) {
+            own.push(subject);
         }
     }
     own.truncate(limits.max_subjects);
@@ -288,6 +289,20 @@ fn raised_on(
         .filter_map(|pointer| github_link_configured(&pointer, schemes))
         .all(|link| found.seen.contains(&link))
         .then_some(found)
+}
+
+/// The GitHub items `document`'s sources ([`cited_sources`]) are messages on, whatever else it
+/// rests on.
+fn sourced_on(document: &Doc, schemes: &Schemes, prefixes: &[String]) -> Found {
+    let mut found = Found::default();
+    for source in cited_sources(document) {
+        for pointer in cited_pointers(&source, schemes) {
+            if let Some(link) = item_link(&pointer, schemes, prefixes) {
+                found.add(&link);
+            }
+        }
+    }
+    found
 }
 
 /// The web address of the GitHub item `pointer` names, when it is under a link prefix.
