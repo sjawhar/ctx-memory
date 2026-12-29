@@ -312,7 +312,7 @@ fn a_session_the_header_cannot_carry_is_not_sent_and_the_caller_is_told() -> Res
 
 /// The protocol version this release's client speaks, pinned as the wire carries it, so a
 /// release that changes it changes these tests too.
-const PROTOCOL: &str = "6";
+const PROTOCOL: &str = "7";
 
 /// Every request names the protocol version the client speaks in `X-Ctx-Protocol`, so a server
 /// can refuse a route whose meaning changed since that version rather than misread it: a read, a
