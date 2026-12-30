@@ -436,6 +436,72 @@ struct Payload {
     installation_id: String,
     #[serde(default)]
     repository_id: String,
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    number: Option<MarkerNumber>,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    review_id: String,
+}
+
+impl Payload {
+    /// The kind of a delivery without GitHub's event name: what the listener's own summary says
+    /// it is, or else what its subject says.
+    fn delivery_kind(&self, subject_kind: &str, tail: Option<&str>) -> Kind {
+        if (subject_kind, tail) == ("pr", Some("checks")) {
+            return Kind::Check;
+        }
+        match self.kind.as_str() {
+            "repository" => Kind::Repository,
+            "installation" | "installation_repositories" => Kind::Installation,
+            "ci" | "checks" | "stream" | "workflow" | "job" => Kind::Other,
+            "comment" if self.url.contains(REVIEW_COMMENT_ANCHOR) => Kind::ReviewComment,
+            "comment" => Kind::Comment,
+            "sub_issue" => Kind::SubIssue,
+            "review" => Kind::Review,
+            "issue" => Kind::Issue,
+            "pr" => Kind::Pull,
+            _ => match subject_kind {
+                "issue" => Kind::Issue,
+                "pr" => Kind::Pull,
+                "mention" => Kind::Comment,
+                "push" => Kind::Push,
+                _ => Kind::Other,
+            },
+        }
+    }
+
+    /// The object the summary names, for a delivery that carries neither GitHub's body nor an
+    /// omission marker: it is read alone, as an omission marker's is.
+    fn names(&self, kind: Kind) -> Option<Omitted> {
+        let number = self
+            .number
+            .as_ref()?
+            .value()
+            .filter(|number| *number != 0)?;
+        let object_id = match kind {
+            Kind::Issue | Kind::SubIssue | Kind::Pull => String::new(),
+            Kind::Comment => anchored_id(&self.url, COMMENT_ANCHOR)?,
+            Kind::ReviewComment => anchored_id(&self.url, REVIEW_COMMENT_ANCHOR)?,
+            Kind::Review => {
+                Some(self.review_id.clone()).filter(|id| id.parse().is_ok_and(|id: u64| id != 0))?
+            }
+            _ => return None,
+        };
+        Some(Omitted::object(&self.repo, &self.action, number, object_id))
+    }
+}
+
+/// What precedes a comment's id in its page address.
+const COMMENT_ANCHOR: &str = "#issuecomment-";
+const REVIEW_COMMENT_ANCHOR: &str = "#discussion_r";
+
+fn anchored_id(url: &str, anchor: &str) -> Option<String> {
+    let (_, id) = url.rsplit_once(anchor)?;
+    id.parse::<u64>().ok().filter(|id| *id != 0)?;
+    Some(id.to_owned())
 }
 
 #[derive(Deserialize)]
@@ -472,6 +538,58 @@ pub(super) struct Omitted {
     pub(super) head_sha: String,
     #[serde(default)]
     pub(super) before: String,
+}
+
+impl Omitted {
+    fn object(repository: &str, action: &str, number: u64, object_id: String) -> Self {
+        Self {
+            repository: repository.to_owned(),
+            event: String::new(),
+            action: action.to_owned(),
+            object_id,
+            object_name: String::new(),
+            number: Some(MarkerNumber::Number(number)),
+            head_sha: String::new(),
+            before: String::new(),
+        }
+    }
+
+    /// The object a pull request or review body names when the body leaves out what kind of
+    /// account wrote it (`user.type`) or a pull request's assignees, as a listener that keeps
+    /// only some fields can. A record made from such a body would lose them, so the object is
+    /// read alone.
+    fn untyped(kind: Kind, body: &Value) -> Option<Self> {
+        let pull = body.get("pull_request")?;
+        let object = match kind {
+            Kind::Pull => pull,
+            Kind::Review => body.get("review")?,
+            _ => return None,
+        };
+        // GitHub names no author for a deleted account, and that `null` is whole.
+        let typed = object.get("user").is_none_or(|user| {
+            user.as_object()
+                .is_none_or(|user| user.contains_key("type"))
+        });
+        if typed && (kind == Kind::Review || object.get("assignees").is_some()) {
+            return None;
+        }
+        let object_id = match kind {
+            Kind::Review => object
+                .get("id")?
+                .as_u64()
+                .filter(|id| *id != 0)?
+                .to_string(),
+            _ => String::new(),
+        };
+        let field =
+            |value: Option<&Value>| value.and_then(Value::as_str).unwrap_or_default().to_owned();
+        Some(Self::object(
+            &field(body.pointer("/repository/full_name")),
+            &field(body.get("action")),
+            pull.get("number")?.as_u64().filter(|number| *number != 0)?,
+            object_id,
+        ))
+    }
 }
 
 #[derive(Deserialize)]
@@ -578,17 +696,7 @@ impl Event {
             .transpose()
             .context("reading the body of a GitHub delivery")?;
         let kind = if github_kind.is_empty() {
-            match (payload.kind.as_str(), subject_kind, tail) {
-                (_, "pr", Some("checks")) => Kind::Check,
-                ("repository", _, _) => Kind::Repository,
-                ("installation" | "installation_repositories", _, _) => Kind::Installation,
-                ("ci" | "checks" | "stream" | "workflow" | "job", _, _) => Kind::Other,
-                (_, "issue", _) => Kind::Issue,
-                (_, "pr", _) => Kind::Pull,
-                (_, "mention", _) => Kind::Comment,
-                (_, "push", _) => Kind::Push,
-                _ => Kind::Other,
-            }
+            payload.delivery_kind(subject_kind, tail)
         } else {
             Kind::webhook(github_kind)
         };
@@ -637,12 +745,16 @@ impl Event {
         } else {
             None
         };
+        let omitted = envelope.github_body_omitted.or_else(|| {
+            body.as_ref()
+                .map_or_else(|| payload.names(kind), |body| Omitted::untyped(kind, body))
+        });
         Ok(Some(Self {
             key: envelope.dedupe_key,
             at: *at,
             kind,
             body,
-            omitted: envelope.github_body_omitted,
+            omitted,
             repo,
             repo_id,
             installation,
@@ -655,8 +767,9 @@ impl Event {
         self.repo_id.is_none_or(|id| id == repo.id)
     }
 
-    /// Whether the window cannot project the delivery without its body. A rule delivery needs
-    /// none: it concerns every watched item of its repository whatever its body says.
+    /// Whether the window cannot project the delivery: it has no body, and nothing names the
+    /// object to read in its place. A rule delivery needs no body: it concerns every watched
+    /// item of its repository whatever its body says.
     pub(super) fn missing_body(&self) -> bool {
         self.body.is_none()
             && self.omitted.is_none()
@@ -665,6 +778,39 @@ impl Event {
                 Kind::Repository | Kind::Installation | Kind::Check | Kind::Rules
             )
     }
+
+    /// The object the run reads alone for the delivery, when it reads one.
+    fn reads_alone(&self) -> Option<(u64, &str)> {
+        let named = self.omitted.as_ref().filter(|named| {
+            let gone = named.action == "deleted"
+                || named.action == "transferred" && self.kind == Kind::Issue;
+            !gone
+                && matches!(
+                    self.kind,
+                    Kind::Issue
+                        | Kind::SubIssue
+                        | Kind::Pull
+                        | Kind::Comment
+                        | Kind::Review
+                        | Kind::ReviewComment
+                )
+        })?;
+        Some((named.number.as_ref()?.value()?, &named.object_id))
+    }
+}
+
+/// How many objects a run reads alone for one repository when it can spend `requests` there. A
+/// lane read that a budget stops stores nothing and starts from the same watermark again, while
+/// the REST feed keeps what it finished, so a window past this goes through the feed. An object
+/// costs its own read, and its item's facts at most two more: a repository that has fallen
+/// behind, as one does when its lane reads stop, is held to what covers all three.
+fn affordable(requests: u32, recent: bool) -> usize {
+    let objects = if recent {
+        requests - requests / 4
+    } else {
+        requests / 4
+    };
+    usize::try_from(objects).unwrap_or(usize::MAX)
 }
 
 /// The lower-case login of the organization a delivery names, else of its subject's owner.
@@ -832,7 +978,8 @@ pub(super) struct Selection<'a> {
     pub(super) position: Option<Position>,
     previous: Option<&'a super::cursor_state::EventCursor>,
     pub(super) events: Vec<&'a Event>,
-    pub(super) fallback: bool,
+    /// Why the run reads the repository through the REST feed, when it does.
+    pub(super) fallback: Option<&'static str>,
     /// Where the run's read of the repository ends ([`Window::end`]), and so its cursor.
     pub(super) end: DateTime<Utc>,
 }
@@ -851,13 +998,15 @@ impl Run {
     /// published cursor still matches, or else the cursor's own time, to [`Window::end`]. The
     /// repository is read through the REST feed instead ([`Selection::fallback`]) only where
     /// the lane cannot serve it: it has no cursor, its watermark is older than the lane's first
-    /// row, a REST read of it stopped part way or a rewind asked for one, or a delivery in its
-    /// window has neither a body nor an omission marker.
+    /// row, a REST read of it stopped part way or a rewind asked for one, a delivery in its
+    /// window has no body and nothing that names its object, or the window names more objects
+    /// to read alone than `requests`, the most the run can spend on it, covers ([`affordable`]).
     pub(super) fn select<'a>(
         &'a self,
         repo: &Repo,
         request: &FetchRequest,
         saved: &'a BTreeMap<String, super::cursor_state::EventCursor>,
+        requests: u32,
     ) -> Selection<'a> {
         let stream = stream_id(repo);
         let position = position(request, repo);
@@ -878,15 +1027,29 @@ impl Run {
                     && !previous.is_some_and(|previous| previous.seen.contains_key(&event.key))
             })
             .collect();
-        let fallback = watermark.is_none_or(|watermark| !self.window.can_resume(watermark))
-            || position.as_ref().is_some_and(|position| {
-                position.after.is_some()
-                    || position.past != 0
-                    || position.reading.is_some()
-                    || position.rewound
-                    || position.resume != position.stored
-            })
-            || events.iter().any(|event| event.missing_body());
+        let unfinished = |position: &Position| {
+            position.after.is_some()
+                || position.past != 0
+                || position.reading.is_some()
+                || position.resume != position.stored
+        };
+        let named: BTreeSet<_> = events
+            .iter()
+            .filter_map(|event| event.reads_alone())
+            .collect();
+        let fallback = match (watermark, &position) {
+            (None, _) => Some("no-cursor"),
+            (Some(watermark), _) if !self.window.can_resume(watermark) => Some("before-the-lane"),
+            (_, Some(position)) if position.rewound => Some("rewind"),
+            (_, Some(position)) if unfinished(position) => Some("unfinished-read"),
+            _ if events.iter().any(|event| event.missing_body()) => Some("delivery-without-body"),
+            (Some(watermark), _)
+                if named.len() > affordable(requests, self.window.recent(watermark)) =>
+            {
+                Some("too-many-objects")
+            }
+            _ => None,
+        };
         Selection {
             position,
             previous,

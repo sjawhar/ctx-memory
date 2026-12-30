@@ -322,7 +322,8 @@ fn unread_lines(fake: &FakeGithub) -> Vec<Unread> {
             | Event::RepositoryCommentFallback { .. }
             | Event::RepositoryCommentSecondHeld { .. }
             | Event::CommentScanLimit { .. }
-            | Event::RequestCounts { .. } => None,
+            | Event::RequestCounts { .. }
+            | Event::RestFeed { .. } => None,
         })
         .collect()
 }
