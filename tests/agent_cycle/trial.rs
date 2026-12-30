@@ -719,7 +719,7 @@ fi
     /// notes the threads it was given in `replays` and its settings in `env-<execution>`, prints
     /// `errors-<run>` on its standard error and `stdout-<run>` on its standard output, and runs
     /// `ctx extract --replay --session <execution> --first <K> <key>` for each key in turn. With
-    /// `held-once` there at its start, it then prints the `extract_again` line and runs each that
+    /// `held-once` or `read-again` there at its start, it then prints the `extract_again` line and runs each that
     /// failed once more, as thread mode always does.
     const RUNNER: &str = r#"#!/bin/sh
 set -eu
@@ -771,7 +771,7 @@ run="${CTX_EXECUTION#trial-}"
 [ ! -f "$TEST_ROOT/stdout-$run" ] || cat "$TEST_ROOT/stdout-$run"
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/hold-b" ]; then : > "$TEST_ROOT/b-started"; { held=0; while [ ! -e "$TEST_ROOT/release-b" ] && [ "$held" -lt 6000 ]; do sleep 0.1; held=$((held + 1)); done; } > /dev/null 2>&1; : > "$TEST_ROOT/b-ended"; fi
 n=1
-again=false; [ ! -f "$TEST_ROOT/held-once" ] || again=true
+again=false; { [ ! -f "$TEST_ROOT/held-once" ] && [ ! -f "$TEST_ROOT/read-again" ]; } || again=true
 read_each() {
  failed=
  while IFS= read -r key; do

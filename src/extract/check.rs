@@ -97,6 +97,8 @@ pub fn check(unit: &Unit, verdict: &Verdict, disposed: &[String], config: &Confi
 /// duplicate quotes are ones given records already cite, so each new one among them that the answer
 /// does not dispose of is, as `already-recorded`. A record that loses its state keeps its status and
 /// loses the field changes the same message gives, whose words, like the state's, stay as evidence.
+/// None too when another verdict names such a record in `superseded_by`: that verdict rests on the
+/// state the record loses, and without it neither of the two would be in force.
 #[must_use]
 pub fn without_refused(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Option<Value> {
     if reasons.is_empty()
@@ -112,8 +114,17 @@ pub fn without_refused(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Optio
             .iter()
             .any(|reason| reason.kind == kind && about == Some(reason.about.as_str()))
     };
+    let keep_status: Vec<&str> = given(unit)
+        .iter()
+        .filter(|given| is_refused(UNDONE, Some(&json!(given.id))))
+        .map(|given| given.record.path.as_str())
+        .collect();
     let mut answer = answer.clone();
     for verdict in answer.get_mut("records")?.as_array_mut()? {
+        let replacement = verdict.get("superseded_by").and_then(Value::as_str);
+        if replacement.is_some_and(|replacement| keep_status.contains(&replacement)) {
+            return None;
+        }
         if !is_refused(UNDONE, verdict.get("id")) {
             continue;
         }
@@ -132,8 +143,11 @@ pub fn without_refused(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Optio
         }
         let evidence = verdict.get_mut("evidence")?.as_array_mut()?;
         for quote in quotes {
+            // An evidence entry that bears nothing is not written (`render`), so it holds no words.
             let held = |given: &Value| {
-                given.get("pointer") == Some(&pointer) && given.get("quote") == Some(&quote)
+                given.get("pointer") == Some(&pointer)
+                    && given.get("quote") == Some(&quote)
+                    && given.get("bears").and_then(Value::as_str) != Some("none")
             };
             if !evidence.iter().any(held) {
                 evidence.push(json!({"pointer": pointer, "quote": quote, "bears": "progress"}));

@@ -229,7 +229,7 @@ thread_passable_windows() {
 # the extracts' entries cover, page by page. Once the marker can move no further, each thread held or
 # failed so far is read once more, one at a time, so that no covered window waits for it: most holds
 # are a record another worker changed twice while the thread was read, or an answer the next call gets
-# right, and only a thread that fails twice fails the run. The `extract_again` line parts the readings
+# right, and a thread that fails the first time alone does not fail the run. The `extract_again` line parts the readings
 # for who reads the job log. `ctx extract` itself skips a thread whose entry already names its present
 # versions. A key that is not a thread key is named and never extracted, so only its own windows wait. A marker move after which `ctx pending` answers the
 # same first window and page stops the run, which would otherwise move the marker again and
