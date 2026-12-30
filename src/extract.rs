@@ -299,7 +299,7 @@ fn summaries(reasons: &[Reason]) -> String {
 }
 
 /// Prints the line that names what the answer to the thread `key` lost, as `reasons` name it: a new
-/// record refused as a duplicate, or a record whose status an older message would have undone.
+/// record refused as a duplicate, or a given record that keeps its status ([`check::without_refused`]).
 fn left_out(key: &str, reasons: &[Reason], sink: &mut Sink<'_>) {
     let shown = crate::redact::flattened(key);
     let _ = writeln!(
@@ -732,22 +732,17 @@ impl Extraction<'_> {
                     let input = tool.get("input").unwrap_or(&Value::Null);
                     match self.checked(unit, config, input, &disposed, &mut texts)? {
                         Checked::Accepted(writes) => return Ok(writes),
-                        // A second answer refused only for duplicates, or for states an older
-                        // message gives, loses them and keeps the rest: holding the thread would
-                        // lose both.
                         Checked::Refused(reasons) if attempt == 1 => {
-                            match check::without_refused(unit, input, &reasons) {
-                                None => reasons,
-                                Some(rest) => {
-                                    match self
-                                        .checked(unit, config, &rest, &disposed, &mut texts)?
-                                    {
-                                        Checked::Accepted(writes) => {
-                                            left_out(thread.key, &reasons, sink);
-                                            return Ok(writes);
-                                        }
-                                        Checked::Refused(reasons) => reasons,
-                                    }
+                            match self
+                                .lessened(unit, config, input, reasons, &disposed, &mut texts)?
+                            {
+                                (Checked::Accepted(writes), lost) => {
+                                    left_out(thread.key, &lost, sink);
+                                    return Ok(writes);
+                                }
+                                (Checked::Refused(left), mut lost) => {
+                                    lost.extend(left);
+                                    lost
                                 }
                             }
                         }
@@ -775,6 +770,36 @@ impl Extraction<'_> {
             messages.push(json!({"role": "user", "content": refused}));
         }
         Err(Stop::Held("the answer was refused twice".to_owned()))
+    }
+
+    /// A second answer refused for `reasons`, checked again without what they refuse, and the reasons
+    /// it lost something for: a duplicate, or a given record's state ([`check::without_refused`]).
+    /// Holding the thread would lose the rest of the answer too, and a thread whose every answer is
+    /// refused for the same state would stay held. A record's schema is read only once nothing else
+    /// refuses the answer, so what is left is checked again until it passes or a reason stands for
+    /// which nothing can be left out.
+    fn lessened(
+        &self,
+        unit: &Unit,
+        config: &Config,
+        input: &Value,
+        mut reasons: Vec<Reason>,
+        disposed: &[String],
+        texts: &mut BTreeMap<String, String>,
+    ) -> Result<(Checked, Vec<Reason>), Stop> {
+        let mut lost = Vec::new();
+        let mut answer = input.clone();
+        while let Some(rest) =
+            check::without_refused(unit, &answer, &reasons).filter(|rest| *rest != answer)
+        {
+            lost.append(&mut reasons);
+            match self.checked(unit, config, &rest, disposed, texts)? {
+                Checked::Refused(left) => reasons = left,
+                accepted @ Checked::Accepted(_) => return Ok((accepted, lost)),
+            }
+            answer = rest;
+        }
+        Ok((Checked::Refused(reasons), lost))
     }
 
     /// One call with `messages`, its `message_end` line printed as soon as it returns: the
@@ -930,7 +955,7 @@ impl Extraction<'_> {
             })?;
             reasons.extend(findings.into_iter().map(|finding| {
                 Reason::new(
-                    "record-schema",
+                    check::RECORD_SCHEMA,
                     &put.path,
                     format!(
                         "the rendered {} fails its type's schema: {finding}",
