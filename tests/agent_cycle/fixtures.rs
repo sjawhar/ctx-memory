@@ -217,7 +217,8 @@ pub(super) const REPLAYS: [&str; 5] = ["subset-B", "subset-C", "B", "C", "Cprime
 /// `extract_end`, and makes no request, unless `force-<run>` exists. Any other notes
 /// `<execution> <key>` in `requests` and prints one call's line, cost 0.5 (null for
 /// `echo:C0EXAMPLE01` with `no-cost`); a thread that `held` names as `<run> <key>` then prints
-/// an `extract_end` with no window and exits 1. Otherwise `write-records <run> <key> <force>`
+/// an `extract_end` with no window and exits 1, and so does one `held-once` names, the first time.
+/// Otherwise `write-records <run> <key> <force>`
 /// writes the thread's records, when the root holds that program, and `ctx extract release`
 /// writes the thread's entry through the server, whose window its `extract_end` names. With
 /// `lines-<run>`, the thread's lines in that file take the place of the ones it prints. With
@@ -253,6 +254,7 @@ else
     line toolUse "$cost" 1000
 fi
 if grep -qxF "$run $key" "$TEST_ROOT/held" 2>/dev/null; then end ''; exit 1; fi
+if grep -qxF "$run $key" "$TEST_ROOT/held-once" 2>/dev/null; then rm "$TEST_ROOT/held-once"; end ''; exit 1; fi
 [ ! -x "$TEST_ROOT/write-records" ] || "$TEST_ROOT/write-records" "$run" "$key" "$force"
 ctx extract release "$key" --reason 'the stand-in extracted it' > /dev/null
 end "$(covered)"

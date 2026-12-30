@@ -295,6 +295,62 @@ fn a_settled_record_names_the_newest_message_it_cites_that_the_unit_leaves_out()
     result
 }
 
+/// A settled record names the time of the newest message of another thread that it cites, whoever
+/// wrote it. Neither a message of the unit's own thread nor another issue itself counts, since an
+/// issue bears the time of its last change. Controls: an open record that cites the same names none,
+/// and nor does a settled one that cites no other thread.
+#[test]
+fn a_settled_record_names_the_newest_message_it_cites_of_another_thread() -> Result<()> {
+    let root = scratch("newest-elsewhere")?;
+    let result = (|| -> Result<()> {
+        let data = tree(&root)?;
+        window(
+            &data,
+            "20261025T140000Z-0000",
+            14,
+            &[comment(OTHER, "ada", "Stop the gears stalling", 14)],
+        )?;
+        for (name, status, also) in [
+            (
+                "settled",
+                "answered",
+                format!("{OTHER_PERSON}, {OTHER_BOT} and {OTHER}"),
+            ),
+            ("person", "answered", OTHER_PERSON.to_owned()),
+            ("open", "open", format!("{OTHER_PERSON} and {OTHER_BOT}")),
+            ("alone", "answered", "nothing else".to_owned()),
+        ] {
+            std::fs::write(
+                root.join(format!("questions/gears-{name}.md")),
+                format!(
+                    "---\ntype: question\nstatus: {status}\ntitle: Do the gears stall?\nsource: \
+                     {PERSON}\n---\nSee {BOT} and {also}.\n"
+                ),
+            )?;
+        }
+        let context = Context::open_isolated(&root, &root.join("state"))?;
+        let unit = build(&context, ITEM, OPTIONS, ContextAccess::Withheld)?;
+        let elsewhere: BTreeMap<_, _> = unit
+            .records
+            .iter()
+            .map(|record| (record.path.as_str(), record.newest_elsewhere))
+            .collect();
+        assert_eq!(
+            elsewhere,
+            BTreeMap::from([
+                ("questions/fix.md", None),
+                ("questions/gears-alone.md", None),
+                ("questions/gears-open.md", None),
+                ("questions/gears-person.md", Some(at(10))),
+                ("questions/gears-settled.md", Some(at(12))),
+            ])
+        );
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root)?;
+    result
+}
+
 /// The first take gives what the caller was granted, and every later one withholds.
 #[test]
 fn a_taken_context_access_leaves_withheld_behind() {

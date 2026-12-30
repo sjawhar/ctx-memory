@@ -612,6 +612,45 @@ fn a_run_reads_done_and_held_from_its_own_lines_not_the_kept_ledger() -> Result<
     Ok(())
 }
 
+/// A thread run B held and then extracted when the runner read it once more counts as done, with
+/// the cost of both readings, and the trial passes. Control: one held both times is held, and the
+/// trial fails.
+#[test]
+fn a_thread_extracted_at_its_second_reading_is_done() -> Result<()> {
+    for held_twice in [false, true] {
+        let rig = Rig::new()?;
+        let held = if held_twice { "held" } else { "held-once" };
+        std::fs::write(rig.root.join(held), "B echo:C0EXAMPLE01\n")?;
+        std::fs::write(rig.root.join("read-again"), "")?;
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.success(), !held_twice, "{}", stderr(&out));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines = stdout
+            .matches(r#"{"type":"extract_again","threads":1}"#)
+            .count();
+        assert_eq!(lines, 1, "{stdout}");
+        let summary = rig.json("summary.json")?;
+        let (done, held) = if held_twice {
+            (1, json!(["echo:C0EXAMPLE01"]))
+        } else {
+            (2, json!([]))
+        };
+        for (field, expected) in [
+            ("/runs/B/done", json!(done)),
+            ("/runs/B/held", held),
+            ("/runs/B/complete", json!(!held_twice)),
+            ("/runs/B/cost", json!(1.5)),
+        ] {
+            assert_eq!(
+                summary.pointer(field),
+                Some(&expected),
+                "{held_twice} {field}: {summary}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `omitted_B` is read from the unit server B builds, not the one server A built for the reach
 /// stage: the stand-in's units leave 7 messages out on server A and 3 on server B.
 #[test]
