@@ -112,6 +112,8 @@
 #                        reserve. Unset, each gets a session's limit less the time the cycle's
 #                        context reads took past one read's CONTEXT_SECONDS + 5. Set, the ctx
 #                        calls around the sessions end 30 seconds before it (job_ctx)
+#   CTX_SETTLE_DAILY     optional: 1 to run the settle pass's daily slices beside its hourly pass
+#                        (settle_records); 0, the default, runs the hourly pass alone
 #   ANTHROPIC_API_KEY    the key the session's model calls carry, as a secret environment
 #                        variable of the job; this script moves it to a file and unsets it
 #   CTX_MODEL_TOKEN      metadata, to use the job's Google identity without a key file;
@@ -211,6 +213,10 @@ esac
 case "${CTX_JOB_TIMEOUT_SECONDS-}" in
 "") ;;
 *[!0-9]* | 0*) refuse "CTX_JOB_TIMEOUT_SECONDS, when it is set, must be a positive whole number of seconds with no leading zero: '$CTX_JOB_TIMEOUT_SECONDS'" ;;
+esac
+case "${CTX_SETTLE_DAILY:-0}" in
+0 | 1) ;;
+*) refuse "CTX_SETTLE_DAILY must be 0 or 1: '$CTX_SETTLE_DAILY'" ;;
 esac
 CTX_INGEST_MODE="${CTX_INGEST_MODE:-windows}"
 CTX_INGEST_WORKERS="${CTX_INGEST_WORKERS:-4}"
