@@ -11,19 +11,21 @@
 //! 4. A state change names its message and quote, and its message is no older than the
 //!    record's first source ([`super::given::written_by`]), nor, when it undoes a settled record's
 //!    status, than the newest message of the thread that the record cites and the unit leaves out,
-//!    or the newest one of another thread that it cites; a second answer refused for nothing else
-//!    loses that state ([`without_refused`]); `superseded_by` comes only with the state `replaced`, and names a record
+//!    or the newest one of another thread that it cites; a second answer loses a state without
+//!    a message or its words, or that undoes a status so ([`without_refused`]); `superseded_by` comes only with the state `replaced`, and names a record
 //!    of the unit or a new record of the answer.
 //! 5. A change to a candidate comes from a message the join rules let change it: its state,
 //!    fields, rows, the evidence quotes it would take, `superseded_by`, and a link from one of
 //!    its rows.
 //! 6. Every new message is cited by evidence, a new record or a disposition.
 //! 7. A new record that quotes only pointers a given record already cites is a duplicate, which a
-//!    second answer refused for nothing else loses ([`without_refused`]), and a new record takes
+//!    second answer loses ([`without_refused`]), and a new record takes
 //!    no path a record of the unit holds and no instruction file's name.
 //!
 //! The eighth check, that every rendered record passes its type's schema, runs on the render
-//! ([`crate::records_schema::Validators`]), and a new path the tree already holds is refused
+//! ([`crate::records_schema::Validators`]); a second answer loses the state and the field changes of
+//! a given record that fails it ([`without_refused`]). An answer refused for anything else as well
+//! loses nothing, and its thread is held. A new path the tree already holds is refused
 //! once the tree is read.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,6 +52,13 @@ const DUPLICATE: &str = "duplicate";
 
 /// The kind of reason a state is refused for when an older message would undo a status.
 const UNDONE: &str = "undone";
+
+/// The kind of reason a state is refused for when it names no message, or gives no words of it.
+const STATE_POINTER: &str = "state-pointer";
+
+/// The kind of reason a record is refused for when, as the answer would write it, it fails its
+/// type's schema. Its `about` is the record's path.
+pub const RECORD_SCHEMA: &str = "record-schema";
 
 /// The reasons code refuses `verdict` for `unit`; empty when it passes. `disposed` names the
 /// new messages code disposed of itself, as a filter rule's, which need nothing from the model.
@@ -92,72 +101,61 @@ pub fn check(unit: &Unit, verdict: &Verdict, disposed: &[String], config: &Confi
     reasons
 }
 
-/// `answer` without what `reasons` refuse, when they are nothing but duplicates ([`new_record`]) and
-/// states that undo a status ([`undone_by_an_older_message`]); none otherwise. The messages a
-/// duplicate quotes are ones given records already cite, so each new one among them that the answer
-/// does not dispose of is, as `already-recorded`. A record that loses its state keeps its status and
-/// loses the field changes the same message gives, whose words, like the state's, stay as evidence.
-/// None too when another verdict names such a record in `superseded_by`: that verdict rests on the
-/// state the record loses, and without it neither of the two would be in force.
+/// `answer` without what `reasons` refuse, when they are nothing but duplicates ([`new_record`]),
+/// states that undo a status ([`undone_by_an_older_message`]), states without a message or its words, and
+/// given records that fail their type's schema as the answer would write them; none otherwise. The
+/// messages a duplicate quotes are ones given records already cite, so each new one among them that
+/// the answer does not dispose of is, as `already-recorded`. A record that loses its state keeps its
+/// status ([`without_state`]). None too when another verdict's `superseded_by` names such a record:
+/// that verdict rests on the state the record loses, and without it neither of the two would be in
+/// force.
 #[must_use]
 pub fn without_refused(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Option<Value> {
-    if reasons.is_empty()
-        || reasons
-            .iter()
-            .any(|reason| !matches!(reason.kind, DUPLICATE | UNDONE))
-    {
-        return None;
-    }
-    let is_refused = |kind: &str, about: Option<&Value>| {
-        let about = about.and_then(Value::as_str);
+    let is_refused = |kind: &str, about: &str| {
         reasons
             .iter()
-            .any(|reason| reason.kind == kind && about == Some(reason.about.as_str()))
+            .any(|reason| reason.kind == kind && reason.about == about)
     };
-    let keep_status: Vec<&str> = given(unit)
+    let records = given(unit);
+    let droppable = |reason: &Reason| match reason.kind {
+        DUPLICATE | UNDONE | STATE_POINTER => true,
+        RECORD_SCHEMA => records
+            .iter()
+            .any(|given| given.record.path == reason.about),
+        _ => false,
+    };
+    if reasons.is_empty() || !reasons.iter().all(droppable) {
+        return None;
+    }
+    let refused: BTreeMap<&str, (&str, &str)> = records
         .iter()
-        .filter(|given| is_refused(UNDONE, Some(&json!(given.id))))
-        .map(|given| given.record.path.as_str())
+        .filter_map(|given| {
+            let path = given.record.path.as_str();
+            let why = if is_refused(RECORD_SCHEMA, path) {
+                RECORD_SCHEMA
+            } else {
+                [UNDONE, STATE_POINTER]
+                    .into_iter()
+                    .find(|kind| is_refused(kind, &given.id))?
+            };
+            Some((given.id.as_str(), (path, why)))
+        })
         .collect();
     let mut answer = answer.clone();
     for verdict in answer.get_mut("records")?.as_array_mut()? {
-        let replacement = verdict.get("superseded_by").and_then(Value::as_str);
-        if replacement.is_some_and(|replacement| keep_status.contains(&replacement)) {
+        let id = said(verdict, "id")?;
+        if let Some((_, why)) = refused.get(id.as_str()) {
+            without_state(verdict, why)?;
+        } else if said(verdict, "superseded_by")
+            .is_some_and(|by| refused.values().any(|(path, _)| *path == by))
+        {
             return None;
-        }
-        if !is_refused(UNDONE, verdict.get("id")) {
-            continue;
-        }
-        let verdict = verdict.as_object_mut()?;
-        verdict.remove("state");
-        let pointer = verdict.remove("state_pointer")?;
-        let mut quotes = vec![verdict.remove("state_quote")?];
-        if let Some(changes) = verdict.get_mut("changes").and_then(Value::as_array_mut) {
-            changes.retain(|change| {
-                let kept = change.get("pointer") != Some(&pointer);
-                if !kept {
-                    quotes.extend(change.get("quote").cloned());
-                }
-                kept
-            });
-        }
-        let evidence = verdict.get_mut("evidence")?.as_array_mut()?;
-        for quote in quotes {
-            // An evidence entry that bears nothing is not written (`render`), so it holds no words.
-            let held = |given: &Value| {
-                given.get("pointer") == Some(&pointer)
-                    && given.get("quote") == Some(&quote)
-                    && given.get("bears").and_then(Value::as_str) != Some("none")
-            };
-            if !evidence.iter().any(held) {
-                evidence.push(json!({"pointer": pointer, "quote": quote, "bears": "progress"}));
-            }
         }
     }
     let new_records = answer.get_mut("new_records")?.as_array_mut()?;
     let mut pointers: Vec<Value> = Vec::new();
     new_records.retain(|new| {
-        let duplicate = is_refused(DUPLICATE, new.get("key"));
+        let duplicate = said(new, "key").is_some_and(|key| is_refused(DUPLICATE, &key));
         if duplicate {
             let quotes = new.get("quotes").and_then(Value::as_array);
             pointers.extend(
@@ -182,6 +180,73 @@ pub fn without_refused(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Optio
         }
     }
     Some(answer)
+}
+
+/// The text of `field` in `value`; none when it is absent, null or empty, as a field that holds
+/// nothing is in the tool's input.
+fn said(value: &Value, field: &str) -> Option<String> {
+    let text = value.get(field)?.as_str()?;
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// Takes away `verdict`'s state and the `superseded_by` that comes only with it, refused for `why`: with
+/// them go the field changes the same message gives when an older message undid the status, and every
+/// field change when the record failed its schema. The words of what goes stay as evidence. A new
+/// record that was to replace this one is written all the same, and this one stays in force until a
+/// later message or a settle pass finds it replaced. None when nothing goes, or when the state gives
+/// a message without words, or words without a message, that no evidence or change of the verdict
+/// writes: they would be lost.
+fn without_state(verdict: &mut Value, why: &str) -> Option<()> {
+    let pointer = said(verdict, "state_pointer");
+    let quote = said(verdict, "state_quote");
+    let mut went = false;
+    for field in ["state", "state_pointer", "state_quote", "superseded_by"] {
+        went |= said(verdict, field).is_some();
+        verdict.as_object_mut()?.remove(field);
+    }
+    let mut words: Vec<(String, String)> = pointer.clone().zip(quote.clone()).into_iter().collect();
+    if let Some(changes) = verdict.get_mut("changes").and_then(Value::as_array_mut) {
+        changes.retain(|change| {
+            let by = said(change, "pointer");
+            let goes = match why {
+                RECORD_SCHEMA => true,
+                UNDONE => by == pointer,
+                _ => false,
+            };
+            if goes {
+                went = true;
+                words.extend(by.zip(said(change, "quote")));
+            }
+            !goes
+        });
+    }
+    // What the state gave of its message: both parts are evidence now, and one alone must be written.
+    let holds = |entry: &Value| match (&pointer, &quote) {
+        (Some(_), None) => said(entry, "pointer") == pointer,
+        (None, Some(_)) => said(entry, "quote") == quote,
+        _ => true,
+    };
+    let changed = verdict
+        .get("changes")
+        .and_then(Value::as_array)
+        .is_some_and(|changes| changes.iter().any(holds));
+    let evidence = verdict.get_mut("evidence")?.as_array_mut()?;
+    // An evidence entry that bears nothing is not written (`render`), so it holds no words.
+    let written = |entry: &Value| said(entry, "bears").as_deref() != Some("none");
+    for (pointer, quote) in words {
+        let held = |entry: &Value| {
+            written(entry)
+                && said(entry, "pointer").as_ref() == Some(&pointer)
+                && said(entry, "quote").as_ref() == Some(&quote)
+        };
+        if !evidence.iter().any(held) {
+            evidence.push(json!({"pointer": pointer, "quote": quote, "bears": "progress"}));
+        }
+    }
+    let kept = pointer.is_some() == quote.is_some()
+        || changed
+        || evidence.iter().any(|entry| written(entry) && holds(entry));
+    (went && kept).then_some(())
 }
 
 /// What `superseded_by` may name: a record the unit gives, a current value of one of its
@@ -305,18 +370,23 @@ fn record(
             }
         }
         None if state_changes => reasons.push(Reason::new(
-            "state-pointer",
+            STATE_POINTER,
             id,
             format!(
                 "{id} ({path}): the state {} differs from the record's status {}, so it needs \
-                 state_pointer and state_quote",
+                 state_pointer and state_quote{}",
                 verdict.state.as_deref().unwrap_or_default(),
-                status.unwrap_or("(none)")
+                status.unwrap_or("(none)"),
+                if given.candidate() {
+                    ", of a message that may change a candidate"
+                } else {
+                    ""
+                }
             ),
         )),
         None if verdict.state_pointer.is_some() || verdict.state_quote.is_some() => {
             reasons.push(Reason::new(
-                "state-pointer",
+                STATE_POINTER,
                 id,
                 format!(
                     "{id} ({path}): state_pointer and state_quote go together: give both, or \
@@ -622,7 +692,9 @@ fn candidate(
     reasons: &mut Vec<Reason>,
 ) {
     let mut asked: Vec<(&str, Part, String)> = Vec::new();
-    if state_changes || verdict.superseded_by.is_some() {
+    // A change of status that names no message is refused as that alone (check 4).
+    let names_none = state_changes && verdict.state_pointer.is_none();
+    if !names_none && (state_changes || verdict.superseded_by.is_some()) {
         let what = if state_changes {
             "status"
         } else {

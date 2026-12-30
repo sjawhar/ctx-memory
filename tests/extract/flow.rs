@@ -1297,6 +1297,79 @@ fn a_duplicate_given_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
     Ok(())
 }
 
+/// A given record whose state the second answer still gives without a message, or whose schema
+/// refuses it with that state, keeps its status and takes the evidence, and a line names it: held,
+/// the thread would be extracted again each run and held each time. The second case is a settled
+/// question no one is named for, which no open one may be without a note; the third is refused for the
+/// second reason only once the first is gone. Control: with a misquote
+/// beside it the thread is held, with nothing written.
+#[test]
+fn a_state_refused_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
+    let unnamed = QUESTION_TEXT
+        .replace("status: open", "status: closed")
+        .replace("owner: Kim Lee", "owner: unassigned");
+    let schema = format!("record-schema \"{QUESTION}\"");
+    let both = format!("state-pointer \"r1\"; {schema}");
+    let twice = json!([{"field": "waiting_on", "value": ["Ana Ortiz", "Ana Ortiz"],
+        "pointer": REPLY_Q, "quote": ANSWER_QUOTE}]);
+    for (text, state, pointed, changes, reason) in [
+        (
+            QUESTION_TEXT,
+            "answered",
+            false,
+            json!([]),
+            "state-pointer \"r1\"",
+        ),
+        (unnamed.as_str(), "open", true, json!([]), schema.as_str()),
+        (QUESTION_TEXT, "answered", false, twice, both.as_str()),
+    ] {
+        for misquoted in [false, true] {
+            let mut world = World::new("extract-state-twice")?;
+            question_thread(&world)?;
+            world.record(QUESTION, text)?;
+            world.start()?;
+            let mut answer = answered();
+            let verdict = answer
+                .pointer_mut("/records/0")
+                .and_then(Value::as_object_mut)
+                .context("the record's verdict")?;
+            verdict.insert("state".to_owned(), json!(state));
+            verdict.insert("changes".to_owned(), changes.clone());
+            if !pointed {
+                verdict.insert("state_pointer".to_owned(), json!(""));
+                verdict.insert("state_quote".to_owned(), json!(""));
+            }
+            if misquoted {
+                verdict.insert(
+                    "evidence".to_owned(),
+                    json!([{"pointer": REPLY_Q, "quote": "It has no date", "bears": "settles"}]),
+                );
+            }
+            world.model.answer(&answer)?;
+            let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+            assert_eq!(world.model.calls()?, 2, "{output:?}");
+            let line = format!("ctx extract: {ROOT_Q} left out: {reason}");
+            assert_eq!(
+                extract_lines(&output, ROOT_Q).contains(&line.as_str()),
+                !misquoted,
+                "{output:?}"
+            );
+            assert_eq!(output.exit_code, i32::from(misquoted), "{output:?}");
+            let question = world.read(QUESTION)?;
+            assert_eq!(question.contains(ANSWER_QUOTE), !misquoted, "{question}");
+            let status = if pointed {
+                "status: closed"
+            } else {
+                "status: open"
+            };
+            assert!(question.contains(status), "{question}");
+            assert!(!question.contains("waiting_on"), "{question}");
+            assert_eq!(world.entry(ROOT_Q)?.is_some(), !misquoted, "{output:?}");
+        }
+    }
+    Ok(())
+}
+
 /// `ctx extract filter --check` drops every must-drop sample and keeps every must-keep one, and
 /// needs no server. Controls: with the rule removed, a must-drop sample is kept and the check
 /// fails; a rule that drops nothing another rule does not is named, and the check fails.
