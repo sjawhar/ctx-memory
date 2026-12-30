@@ -195,12 +195,12 @@ fn the_runner_asks_no_model_for_a_thread_already_extracted_and_moves_the_marker(
     read_no_ledger_entry(&world, ROOT_Q)
 }
 
-/// A thread killed after its model call returns and before its change is answered keeps that
+/// A thread killed after its model calls return and before its change is answered keeps each
 /// call's `message_end` line, with the call's cost, on standard output, and prints no
 /// `extract_end` line: a stand-in for the server passes every request on to it and kills
 /// `ctx extract` with `SIGKILL` when its change arrives, so no change is answered and no entry is
-/// written. Control: a build that holds the `message_end` line until the change is answered loses
-/// the line.
+/// written. Control: a build that holds the `message_end` lines until the change is answered loses
+/// them.
 #[test]
 fn a_thread_killed_after_its_call_keeps_the_calls_cost_line() -> Result<()> {
     let mut world = World::new("extract-killed")?;
@@ -214,28 +214,28 @@ fn a_thread_killed_after_its_call_keeps_the_calls_cost_line() -> Result<()> {
     assert_eq!(world.model.calls()?, 1, "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let lines = typed_lines(&stdout, "message_end");
-    let [line] = lines.as_slice() else {
-        anyhow::bail!("one message_end line, not {lines:?}: {output:?}");
-    };
-    assert_eq!(line.get("thread"), Some(&json!(ROOT_Q)), "{line}");
-    assert_eq!(
-        line.pointer("/message/stopReason"),
-        Some(&json!("toolUse")),
-        "{line}"
-    );
-    let cost = number(line.get("cost")).context("the line has a cost")?;
-    assert!((cost - FIXTURE_COST).abs() < 1e-9, "{line}");
+    assert_eq!(lines.len(), 2, "{output:?}");
+    for line in &lines {
+        assert_eq!(line.get("thread"), Some(&json!(ROOT_Q)), "{line}");
+        assert_eq!(
+            line.pointer("/message/stopReason"),
+            Some(&json!("toolUse")),
+            "{line}"
+        );
+        let cost = number(line.get("cost")).context("the line has a cost")?;
+        assert!((cost - FIXTURE_COST).abs() < 1e-9, "{line}");
+    }
     assert!(typed_lines(&stdout, "extract_end").is_empty(), "{output:?}");
     assert_eq!(world.entry(ROOT_Q)?, None);
     Ok(())
 }
 
-/// A thread whose `ctx extract` is killed after its model call returns and before its change is
-/// answered keeps that call's `message_end` cost line in the job log and prints no `extract_end`
-/// line. The runner reads the thread once more, alone, and that call is killed the same way, so
+/// A thread whose `ctx extract` is killed after its model calls return and before its change is
+/// answered keeps each call's `message_end` cost line in the job log and prints no `extract_end`
+/// line. The runner reads the thread once more, alone, and that run is killed the same way, so
 /// its window waits on one ledger read for each reading, which find no entry: the marker stays. A
-/// stand-in for the server passes every request on to it and kills the call with `SIGKILL` when
-/// its change arrives. Control: a build that holds the `message_end` line until the change is
+/// stand-in for the server passes every request on to it and kills the run with `SIGKILL` when
+/// its change arrives. Control: a build that holds the `message_end` lines until the change is
 /// answered leaves no cost line and fails.
 #[test]
 fn a_thread_killed_after_its_call_keeps_its_cost_line_and_its_window_waits() -> Result<()> {
@@ -257,7 +257,7 @@ fn a_thread_killed_after_its_call_keeps_its_cost_line_and_its_window_waits() -> 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(world.model.calls()?, 2, "{output:?}");
     let lines = typed_lines(&stdout, "message_end");
-    assert_eq!(lines.len(), 2, "{output:?}");
+    assert_eq!(lines.len(), 4, "{output:?}");
     for line in &lines {
         assert_eq!(line.get("thread"), Some(&json!(ROOT_Q)), "{line}");
         let cost = number(line.get("cost")).context("the line has a cost")?;

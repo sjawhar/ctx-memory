@@ -1,7 +1,8 @@
-//! `ctx extract`: one thread's unit, one model call, the answer checked, and the thread's records
-//! written in one stamped change. Each test runs a real server on a tree whose windows it writes
-//! itself, and a fake Messages API that answers fixed `submit_verdicts` calls and counts what it
-//! was asked; no test calls a model.
+//! `ctx extract`: one thread's unit, one model call for the answer and one for the statuses it
+//! gives, the answer checked, and the thread's records written in one stamped change. Each test
+//! runs a real server on a tree whose windows it writes itself, and a fake Messages API that
+//! answers fixed `submit_verdicts` and `check_statuses` calls and counts what it was asked; no test
+//! calls a model.
 
 mod support;
 
@@ -15,6 +16,8 @@ mod flow;
 mod keys;
 #[path = "extract/runner.rs"]
 mod runner;
+#[path = "extract/status.rs"]
+mod status;
 #[path = "extract/writes.rs"]
 mod writes;
 
@@ -109,8 +112,11 @@ const CLIENT_UNSET: [&str; 9] = [
 /// The headers a passing proxy neither forwards nor copies back: each hop's own.
 const HOP_HEADERS: [&str; 4] = ["host", "content-length", "connection", "transfer-encoding"];
 
-/// A loopback Messages API: it answers each call with the next queued answer (the last one
-/// repeats), runs the hook queued for that call first, and keeps every request body.
+/// A loopback Messages API. It answers each `submit_verdicts` call with the next queued answer (the
+/// last one repeats), runs the hook queued for that call first, and keeps every such request. It
+/// answers each `check_statuses` call with the next queued check, or, with none queued, by supporting
+/// every proposal, and keeps those requests apart: [`FakeModel::calls`] counts the calls for an
+/// answer alone, so a test that is not about the check of statuses reads as if there were none.
 struct FakeModel {
     address: SocketAddr,
     state: Arc<Mutex<ModelState>>,
@@ -123,6 +129,10 @@ struct ModelState {
     answers: Vec<(u16, Value)>,
     requests: Vec<(fake_http::Recorded, Value)>,
     hooks: VecDeque<Option<Hook>>,
+    /// What the next `check_statuses` calls are answered with, each used once.
+    checks: VecDeque<(u16, Value)>,
+    /// The body of each `check_statuses` request.
+    checked: Vec<Value>,
     /// Why a hook failed: the call it ran in was answered anyway, and [`FakeModel::calls`]
     /// fails, so no test reads a client's resend as the extractor's.
     failures: Vec<String>,
@@ -142,18 +152,33 @@ impl FakeModel {
                 }
                 let sent: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
                 let refusal = fake_http::messages_refusal(&sent);
-                state.requests.push((request.clone(), sent));
-                if let Some(refusal) = refusal {
-                    return Ok(refusal);
+                if sent.pointer("/tool_choice/name") == Some(&json!("check_statuses")) {
+                    let answer = match state.checks.pop_front() {
+                        Some(answer) => answer,
+                        None => (
+                            200,
+                            tool_call("check_statuses", &all_supported(&sent)?, "tool_use"),
+                        ),
+                    };
+                    state.checked.push(sent);
+                    if let Some(refusal) = refusal {
+                        return Ok(refusal);
+                    }
+                    (None, answer)
+                } else {
+                    state.requests.push((request.clone(), sent));
+                    if let Some(refusal) = refusal {
+                        return Ok(refusal);
+                    }
+                    let served = state.requests.len();
+                    let answer = state
+                        .answers
+                        .get(served - 1)
+                        .or_else(|| state.answers.last())
+                        .cloned()
+                        .unwrap_or((500, json!({"type": "error"})));
+                    (state.hooks.pop_front().flatten(), answer)
                 }
-                let served = state.requests.len();
-                let answer = state
-                    .answers
-                    .get(served - 1)
-                    .or_else(|| state.answers.last())
-                    .cloned()
-                    .unwrap_or((500, json!({"type": "error"})));
-                (state.hooks.pop_front().flatten(), answer)
             };
             if let Some(hook) = hook {
                 if let Err(error) = hook() {
@@ -195,6 +220,24 @@ impl FakeModel {
         Ok(())
     }
 
+    /// Queues what the next check of statuses answers: a `check_statuses` call with `checks`.
+    fn check(&self, checks: &Value) -> Result<()> {
+        self.raw_check(
+            200,
+            tool_call("check_statuses", &json!({ "checks": checks }), "tool_use"),
+        )
+    }
+
+    fn raw_check(&self, status: u16, body: Value) -> Result<()> {
+        self.lock()?.checks.push_back((status, body));
+        Ok(())
+    }
+
+    /// The body of each `check_statuses` request, in order.
+    fn checked(&self) -> Result<Vec<Value>> {
+        Ok(self.lock()?.checked.clone())
+    }
+
     /// Runs `hook` while the next call that has no hook yet is answered.
     fn hook(&self, hook: Option<Hook>) -> Result<()> {
         self.lock()?.hooks.push_back(hook);
@@ -214,15 +257,52 @@ impl FakeModel {
     }
 }
 
-/// The Messages API's answer to a forced tool call, with fixed usage.
+/// The Messages API's answer to a forced `submit_verdicts` call, with fixed usage.
 fn tool_answer(input: &Value, stop_reason: &str) -> Value {
+    tool_call("submit_verdicts", input, stop_reason)
+}
+
+/// The Messages API's answer to a forced call of the tool `name`, with fixed usage.
+fn tool_call(name: &str, input: &Value, stop_reason: &str) -> Value {
     json!({
         "id": "msg_fixture", "type": "message", "role": "assistant", "model": "example-model",
-        "content": [{"type": "tool_use", "id": "toolu_fixture", "name": "submit_verdicts", "input": input}],
+        "content": [{"type": "tool_use", "id": "toolu_fixture", "name": name, "input": input}],
         "stop_reason": stop_reason, "stop_sequence": null,
         "usage": {"input_tokens": 19900, "cache_read_input_tokens": 8800,
                   "cache_creation_input_tokens": 0, "output_tokens": 1500}
     })
+}
+
+/// What the `check_statuses` request `body` asks about: the JSON after its user text's first
+/// paragraph.
+fn asked_statuses(body: &Value) -> Result<Value> {
+    let text = body
+        .pointer("/messages/0/content/0/text")
+        .and_then(Value::as_str)
+        .context("a check of statuses has a user text")?;
+    let (_, asked) = text
+        .split_once("\n\n")
+        .context("the user text has a second paragraph")?;
+    serde_json::from_str(asked).context("the user text's second paragraph is JSON")
+}
+
+/// The entry of a check that supports the proposal `id`.
+fn supported(id: &str) -> Value {
+    json!({"id": id, "parts": [], "missing": "", "supported": true})
+}
+
+/// The input that supports every proposal of the `check_statuses` request `body`.
+fn all_supported(body: &Value) -> Result<Value> {
+    let asked = asked_statuses(body)?;
+    let checks: Vec<Value> = asked
+        .get("proposals")
+        .and_then(Value::as_array)
+        .context("a check of statuses has proposals")?
+        .iter()
+        .filter_map(|proposal| proposal.get("id").and_then(Value::as_str))
+        .map(supported)
+        .collect();
+    Ok(json!({ "checks": checks }))
 }
 
 /// A tree that is a clone of a bare remote, its data directory written straight from fixture

@@ -66,6 +66,9 @@ pub struct Edit {
     /// The SHA-256 of the record as the unit read it, which the put names.
     pub sha256: String,
     pub status: Option<String>,
+    /// Whether `status` is the one the answer's state gives. A rule of code's sets any other: a
+    /// meeting whose own notes are stored, or whose date passed, and a metric a newer one supersedes.
+    pub stated: bool,
     /// A field set to null is taken out.
     pub fields: Vec<(String, Value)>,
     pub quotes: Vec<TieredQuote>,
@@ -289,6 +292,7 @@ fn record_edit(
             edit.status = kind
                 .and_then(|kind| status_of(kind, state))
                 .map(str::to_owned);
+            edit.stated = edit.status.is_some();
             stated = verdict.pointed().map(|(pointer, quote)| StatusChange {
                 pointer,
                 quote,
@@ -441,13 +445,14 @@ fn meeting_status<'v>(
     if own_notes && present == Some("held") {
         return;
     }
+    let held_by_notes = own_notes && present != Some("cancelled");
     let state = verdict.state.as_deref().filter(|state| {
         *state == "cancelled" || !pointed.is_some_and(|(pointer, _)| judged(pointer))
     });
     let (status, line, passed_line): (&str, Option<StatusChange<'v>>, bool) = match state {
         Some("cancelled") if pointed.is_some() => ("cancelled", said("cancelled"), false),
         Some("held") if pointed.is_some() => ("held", said("held"), false),
-        _ if own_notes && present != Some("cancelled") => ("held", None, false),
+        _ if held_by_notes => ("held", None, false),
         _ if passed && matches!(present, None | Some("scheduled" | "open")) => {
             ("unconfirmed", None, true)
         }
@@ -456,6 +461,7 @@ fn meeting_status<'v>(
     };
     if present != Some(status) {
         edit.status = Some(status.to_owned());
+        edit.stated = line.is_some() && !(held_by_notes && status == "held");
         *stated = line;
     }
     if passed_line {
