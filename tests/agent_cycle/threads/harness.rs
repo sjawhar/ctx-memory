@@ -56,7 +56,9 @@ mkdir -p "$TEST_ROOT/entries" "$TEST_ROOT/starts" "$CTX_DATA_DIR"
 // an earlier thread of the same `ctx extract` call would have printed it. A `failed` extract
 // prints only an error and writes no entry. A thread whose `covered` value is `none` has a unit
 // that covers no window: its extract skips, writes no entry and names no window, as `ctx extract`
-// does. A released entry makes the thread skip, as `ctx extract` does. A `thread --unit` read of
+// does. The outcome `held-once` is `held` the first time and `written` after it. The outcome
+// `timed-out` prints nothing and exits 124, as `job_ctx` ends a call when the job's time runs out.
+// A released entry makes the thread skip, as `ctx extract` does. A `thread --unit` read of
 // a key `unit-fails` lists prints the entry the stand-in holds and then fails, so only the read's
 // exit status says it failed.
 const CTX_STAND_IN: &str = r#"
@@ -152,6 +154,11 @@ ctx() {
                 done
                 kind=written ;;
             esac
+            if [ "$kind" = held-once ]; then
+                kind=written
+                [ -f "$TEST_ROOT/held-once-$safe" ] || kind=held
+                : > "$TEST_ROOT/held-once-$safe"
+            fi
             summary="calls 0 cost 0.000000 seconds 0.0 puts 0 extractor test"
             if [ -f "$file" ] && [ "$(jq -r .outcome "$file")" = released ]; then
                 released=$(jq -r .covered_through "$file")
@@ -189,6 +196,8 @@ ctx() {
                 [ ! -f "$TEST_ROOT/foreign" ] || jq -c . "$TEST_ROOT/foreign"
                 message_end toolUse
                 return 143
+            elif [ "$kind" = timed-out ]; then
+                return 124
             elif [ "$kind" = failed ]; then
                 result=1
                 printf 'ctx: the server did not answer for %s\n' "$key" >&2
@@ -253,8 +262,9 @@ pub(crate) struct Harness {
 impl Harness {
     /// A harness whose pending page lists `threads` in [`W1`], each with one new message, its key
     /// as its pointer; `outcomes` maps a key to how its extract ends (`written` when it names
-    /// none): `unchanged`, `filtered`, `held`, `held-no-details`, `held-crafted`, `held-json`,
-    /// `held-early`, `uncovered`, `path-shaped`, `killed`, `failed` or `wait:<key>`.
+    /// none): `unchanged`, `filtered`, `held`, `held-once`, `held-no-details`, `held-crafted`,
+    /// `held-json`, `held-early`, `uncovered`, `path-shaped`, `killed`, `failed`, `timed-out` or
+    /// `wait:<key>`.
     pub(crate) fn new(label: &str, threads: &[&str], outcomes: &Value) -> Result<Self> {
         let harness = Self {
             root: scratch(label)?,

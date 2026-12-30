@@ -22,7 +22,57 @@ fn marker_waits_when_only_one_of_two_threads_is_covered() -> Result<()> {
     let out = h.run("run_threads")?;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(h.lines("moves").is_empty(), "{:?}", h.lines("moves"));
-    assert_eq!(h.lines("calls").len(), 2);
+    let mut calls = h.lines("calls");
+    calls.sort();
+    assert_eq!(calls, vec![A, B, B]);
+    Ok(())
+}
+
+/// Two threads held while four workers ran are read once more after every other thread has ended,
+/// one at a time, and their entries then let the window pass in the same run, which succeeds. The
+/// job log parts the two readings with one `extract_again` line. Control, in the same test: with
+/// no thread held, each is read once and no such line is printed.
+#[test]
+fn a_held_thread_is_read_once_more_alone_after_the_others() -> Result<()> {
+    for held in [true, false] {
+        let outcomes = if held {
+            json!({(A):"held-once", (C):"held-once"})
+        } else {
+            json!({})
+        };
+        let h = Harness::new("extract-again", &[A, B, C, D], &outcomes)?;
+        let out = h.succeeded("EXTRACT_SECONDS=1; run_threads")?;
+        let again: Vec<&str> = out
+            .lines()
+            .filter(|line| line.contains("extract_again"))
+            .collect();
+        assert_eq!(h.lines("moves"), vec![format!("advance {W1}")], "{out}");
+        let events = h.lines("events");
+        let second = events.get(8..).context("the first reading's events")?;
+        if held {
+            assert_eq!(again, vec![r#"{"type":"extract_again","threads":2}"#]);
+            let alone: Vec<String> = [A, C]
+                .iter()
+                .flat_map(|key| [format!("start {key}"), format!("end {key}")])
+                .collect();
+            assert_eq!(second, alone, "{events:?}");
+        } else {
+            assert_eq!(again, Vec::<&str>::new());
+            assert_eq!(second, Vec::<String>::new(), "{events:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A thread whose extract the job's time ended is not read again, since no time is left: the run
+/// fails and its window waits.
+#[test]
+fn a_thread_the_jobs_time_ended_is_not_read_again() -> Result<()> {
+    let h = Harness::new("extract-timed-out", &[A], &json!({(A):"timed-out"}))?;
+    let out = h.run("run_threads")?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(h.lines("calls"), vec![A], "{out:?}");
+    assert_eq!(h.lines("moves"), Vec::<String>::new(), "{out:?}");
     Ok(())
 }
 

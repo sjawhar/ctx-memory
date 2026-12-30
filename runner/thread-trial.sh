@@ -629,8 +629,8 @@ run_stats() {
         ([$keys | split("\n")[] | select(length > 0)]) as $threads
         | [inputs | fromjson? | objects] as $objects
         | ($objects | extract_lines($execution)) as $lines
-        | [$objects[] | select(.type == "extract_end")] as $ends
-        | [$threads[] | . as $key | select($ends | extract_covered($key) != null)] as $done
+        | ([$objects[] | select(.type | IN("extract_end", "extract_again"))] | readings) as $readings
+        | [$threads[] | . as $key | select(any($readings[]; extract_covered($key) != null))] as $done
         | [$lines[] | select(model_call)] as $calls
         | [$calls[] | select((.duration_ms | type) == "number" and .duration_ms > 0) | (.duration_ms / 60000) as $minutes
             | {uncached: ((((.usage.input // 0) + (.usage.cacheWrite // 0)) / $minutes) | round),

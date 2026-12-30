@@ -598,6 +598,71 @@ fn no_older_message_undoes_a_settled_record() -> Result<()> {
     Ok(())
 }
 
+/// No message older than the newest one of another thread that a settled record cites undoes its
+/// status, whichever thread is read last: not to `open` or `deferred`, nor to `decided` once it was
+/// superseded or closed. Controls: a message of that time does, as does an older one when the record
+/// names no such time, and an older one still settles a deferred record.
+#[test]
+fn no_message_older_than_one_of_another_thread_undoes_a_status() -> Result<()> {
+    let later = Some("2026-10-30T11:00:01Z");
+    for (kind, status, state, elsewhere, refused) in [
+        ("commitment", "completed", "open", later, true),
+        ("commitment", "completed", "deferred", later, true),
+        ("decision", "superseded", "decided", later, true),
+        ("decision", "closed", "decided", later, true),
+        (
+            "commitment",
+            "completed",
+            "open",
+            Some("2026-10-30T11:00:00Z"),
+            false,
+        ),
+        ("commitment", "completed", "open", None, false),
+        ("commitment", "deferred", "done", later, false),
+        ("decision", "deferred", "decided", later, false),
+    ] {
+        let mut held = record("items/launch-date.md", kind, status, (ROOT, ROOT_TEXT));
+        if let (Some(held), Some(elsewhere)) = (held.as_object_mut(), elsewhere) {
+            held.insert("newest_elsewhere".to_owned(), json!(elsewhere));
+        }
+        let thread = unit(&json!({
+            "messages": [
+                message(ROOT, "2026-10-30T10:00:00Z", "Ana Ortiz", "U0ANA", ROOT_TEXT),
+                message(REPLY, "2026-10-30T11:00:00Z", "Kim Lee", "U0KIM", REPLY_TEXT)
+            ],
+            "records": [held]
+        }))?;
+        let mut answer = with_verdict(answered(), "state", &json!(state));
+        answer = with_verdict(answer, "state_pointer", &json!(REPLY));
+        answer = with_verdict(answer, "state_quote", &json!(ANSWER));
+        let verdict = verdict::parse(&answer).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+        let reasons = check::check(&thread, &verdict, &[], &Config::default());
+        let case = format!("{kind} {status} to {state}, elsewhere {elsewhere:?}: {reasons:?}");
+        assert_eq!(
+            reasons.iter().map(|reason| reason.kind).collect::<Vec<_>>(),
+            if refused { vec!["undone"] } else { vec![] },
+            "{case}"
+        );
+        let Some(rest) = check::without_refused(&thread, &answer, &reasons) else {
+            assert!(!refused, "{case}");
+            continue;
+        };
+        assert!(refused, "{case}");
+        let rest = verdict::parse(&rest).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+        let left = check::check(&thread, &rest, &[], &Config::default());
+        assert!(left.is_empty(), "{case}: {left:?}");
+        let kept = rest.records.first().context("the record's verdict")?;
+        assert_eq!((&kept.state, kept.pointed()), (&None, None), "{case}");
+        assert!(
+            kept.evidence
+                .iter()
+                .any(|evidence| evidence.pointer == REPLY && evidence.quote == ANSWER),
+            "{case}: {kept:?}"
+        );
+    }
+    Ok(())
+}
+
 /// A quote that leaves out a link's marks passes wherever an answer holds one: evidence, a state, a
 /// field change, a row and a new record. Controls: before the marks are put back each is refused, and
 /// words too short to count stay refused, though the link's target would make them long.

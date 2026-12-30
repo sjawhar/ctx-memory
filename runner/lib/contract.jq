@@ -100,6 +100,12 @@ def extract_covered($key):
 	[.[] | select(.type == "extract_end" and .thread == $key)]
 	| if length == 1 and (.[0].covered_through | minted_window_id) then .[0].covered_through else null end;
 
+# The readings a run gives its threads, from an array of its JSON lines: thread mode prints an
+# `extract_again` line where it starts to read the held threads of a page once more, so a thread
+# has at most one `extract_end` line in each reading, and extract_covered judges each alone.
+def readings:
+	reduce .[] as $line ([[]]; if $line.type == "extract_again" then . + [[]] else .[-1] += [$line] end);
+
 # The shape of a thread key that thread mode passes to `ctx extract`, one argument a key, and the
 # one `ctx extract` takes: a scheme of a lowercase letter, then lowercase letters, digits, `+`,
 # `.` or `-`; `:`; then 1 to 2,000 characters, none of them white space or a control character.

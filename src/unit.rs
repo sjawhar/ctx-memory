@@ -244,6 +244,10 @@ pub struct RecordView {
     /// ([`newest_unseen`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest_unseen: Option<DateTime<Utc>>,
+    /// For the same record: the time of the newest message of another thread it cites
+    /// ([`newest_elsewhere`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_elsewhere: Option<DateTime<Utc>>,
     /// A meeting record's decision and action rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<meeting::Row>>,
@@ -710,6 +714,7 @@ pub(crate) fn view(sources: &Sources<'_>, doc: &Doc, key: &str) -> Result<Record
         quotes: here,
         other_quotes: other,
         newest_unseen: newest_unseen(sources, doc, key)?,
+        newest_elsewhere: newest_elsewhere(sources, doc, key)?,
         rows: front
             .is_meeting()
             .then(|| meeting::rows(doc, sources.tree))
@@ -721,23 +726,56 @@ pub(crate) fn view(sources: &Sources<'_>, doc: &Doc, key: &str) -> Result<Record
     })
 }
 
+/// Whether `doc` is a commitment, question or decision that is not open.
+fn item_not_open(doc: &Doc) -> bool {
+    let front = &doc.front;
+    matches!(
+        front.kind.as_deref(),
+        Some("commitment" | "question" | "decision")
+    ) && front
+        .status
+        .as_deref()
+        .is_some_and(|status| status != "open")
+}
+
+/// For a commitment, question or decision that is not open, the time of the newest message it cites
+/// of a thread other than `key`: what set its status may be that message. A GitHub issue or pull
+/// request bears the time of its last change and a Calendar event that of its start, neither of
+/// which says when its words were written, so they do not count.
+fn newest_elsewhere(sources: &Sources<'_>, doc: &Doc, key: &str) -> Result<Option<DateTime<Utc>>> {
+    let mut newest = None;
+    if !item_not_open(doc) {
+        return Ok(newest);
+    }
+    for pointer in sources.citing.pointers_of(&doc.rel.to_string_lossy()) {
+        let thread = sources.key_of(pointer)?;
+        if thread == key {
+            continue;
+        }
+        let Some(message) = sources.store.authorship(pointer)? else {
+            continue;
+        };
+        let dated = match sources.kind(&message.source) {
+            Some("calendar") => false,
+            Some("github") => pointer != thread,
+            _ => true,
+        };
+        if dated {
+            newest = newest.max(Some(message.ts));
+        }
+    }
+    Ok(newest)
+}
+
 /// For a commitment, question or decision that is not open, the time of the newest message of the
 /// thread `key` that it cites and the eligibility rule drops, such as the agent's comment that
 /// settled it. The message that heads the thread is older than every other one, whatever time it
 /// bears (an issue has that of its last change), so it does not count.
 fn newest_unseen(sources: &Sources<'_>, doc: &Doc, key: &str) -> Result<Option<DateTime<Utc>>> {
-    let front = &doc.front;
-    if !matches!(
-        front.kind.as_deref(),
-        Some("commitment" | "question" | "decision")
-    ) || front
-        .status
-        .as_deref()
-        .is_none_or(|status| status == "open")
-    {
-        return Ok(None);
-    }
     let mut newest = None;
+    if !item_not_open(doc) {
+        return Ok(newest);
+    }
     for pointer in sources.citing.pointers_of(&doc.rel.to_string_lossy()) {
         if pointer == key || sources.key_of(pointer)? != key {
             continue;
