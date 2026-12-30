@@ -119,6 +119,60 @@ fn the_model_reads_the_record_and_its_items() -> Result<()> {
     Ok(())
 }
 
+/// An item the record tracks comes to the model with what was written as it was closed, since its
+/// state does not say that its work moved to another item. Control: an item closed with no word
+/// comes with its state alone.
+#[test]
+fn the_model_reads_what_was_written_as_a_tracked_item_was_closed() -> Result<()> {
+    let fixture = fixture(
+        "settle-matter-closing",
+        Some(SETTLE),
+        &[
+            (PATH, commitment("Ada Lovelace", "ACME-1")),
+            (
+                "commitments/silent.md",
+                commitment("Ada Lovelace", "ACME-2"),
+            ),
+        ],
+        &[("ACME-1", "done"), ("ACME-2", "done")],
+        &Extras {
+            closing: &[(
+                "ACME-1",
+                "2026-11-18T19:00:00Z",
+                "Moved, not finished:\nthe full count goes to ACME-3.",
+            )],
+            ..Extras::default()
+        },
+    )?;
+    let run = fixture.settle(&ALL)?;
+    let mut items: Vec<String> = fixture
+        .model
+        .asked()?
+        .iter()
+        .filter_map(|asked| asked.split_once("The record:"))
+        .map(|(items, _)| {
+            items
+                .lines()
+                .skip_while(|line| !line.starts_with("- ACME-"))
+                .take_while(|line| !line.starts_with("</"))
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect();
+    items.sort_unstable();
+    assert_eq!(
+        items,
+        [
+            "- ACME-1 is done: The work ACME-1 tracks|  Written as it was closed: Moved, not \
+             finished: the full count goes to ACME-3.",
+            "- ACME-2 is done: The work ACME-2 tracks",
+        ],
+        "{}",
+        ran(&run)
+    );
+    Ok(())
+}
+
 /// A key the model's reason names is no subject of the record: the next pass asks the model no
 /// more, though the source answers that key as another settled item.
 #[test]
