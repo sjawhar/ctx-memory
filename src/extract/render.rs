@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 pub use self::text::apply;
 use self::text::{field_lines, quote_block, same_quote, source_block};
 use super::check::{allowed, Part};
-use super::given::{given, sources, Given, Source};
+use super::given::{cites, given, sources, Given, Source};
 use super::inventory::{self, changes_status, status_of, RecordType, Shape};
 use super::tier::{generated, tier};
 use super::verdict::{NewRecord, RecordVerdict, Verdict};
@@ -37,7 +37,7 @@ use crate::unit::Unit;
 /// writes, what the checks refuse and the tier each quote takes. It is part of the extractor
 /// version. `tests/extract_rules/golden.rs` records it beside selected render, check and tier
 /// outputs and catches changes to those outputs without a bump; other paths still need review.
-pub const RENDERER_VERSION: u32 = 6;
+pub const RENDERER_VERSION: u32 = 7;
 
 /// The `owner` of an item nobody owns, whose `owner_note` says why.
 const UNASSIGNED: &str = "unassigned";
@@ -384,7 +384,8 @@ fn record_edit(
 
 /// A meeting's status by code's rule: `cancelled` when a message cancels it, `held` when a
 /// message the answer quotes says it was or its own notes or transcript are stored,
-/// `unconfirmed` with its body line when its date passed with neither, and never `closed`. A
+/// `unconfirmed` with its body line when its date passed with neither, and never `closed`. One
+/// already `unconfirmed` becomes `held` only from a message its record does not cite yet. A
 /// candidate found only as an earlier meeting of its series keeps its status: a later
 /// meeting's notes set its rows only.
 fn meeting_status<'v>(
@@ -419,9 +420,16 @@ fn meeting_status<'v>(
     };
     // The meeting's own notes or transcript: the store's answer for what the record cites, or
     // this thread's message when join 3 found the meeting as that message's own.
-    let own_notes = record.notes_stored == Some(true)
+    // A message that an `unconfirmed` meeting's record already cites does not make it `held` or
+    // `scheduled`: a transcript of one person and eleven seconds is stored, and shows no meeting.
+    // The cost is that notes filled in later under a pointer the record cites are missed.
+    let judged = |pointer: &str| {
+        present == Some("unconfirmed") && cites(record).any(|cited| cited == pointer)
+    };
+    let own_notes = (record.notes_stored == Some(true) && present != Some("unconfirmed"))
         || given.found_by.iter().any(|found| {
-            matches!(found, FoundBy::Series { message, meeting: Meeting::Own, .. } if reading.generated(message))
+            matches!(found, FoundBy::Series { message, meeting: Meeting::Own, .. }
+                if reading.generated(message) && !judged(message))
         });
     let passed = record
         .date
@@ -433,17 +441,19 @@ fn meeting_status<'v>(
     if own_notes && present == Some("held") {
         return;
     }
-    let (status, line, passed_line): (&str, Option<StatusChange<'v>>, bool) =
-        match verdict.state.as_deref() {
-            Some("cancelled") if pointed.is_some() => ("cancelled", said("cancelled"), false),
-            Some("held") if pointed.is_some() => ("held", said("held"), false),
-            _ if own_notes && present != Some("cancelled") => ("held", None, false),
-            _ if passed && matches!(present, None | Some("scheduled" | "open")) => {
-                ("unconfirmed", None, true)
-            }
-            Some(state @ ("scheduled" | "unconfirmed")) => (state, said(state), false),
-            _ => return,
-        };
+    let state = verdict.state.as_deref().filter(|state| {
+        *state == "cancelled" || !pointed.is_some_and(|(pointer, _)| judged(pointer))
+    });
+    let (status, line, passed_line): (&str, Option<StatusChange<'v>>, bool) = match state {
+        Some("cancelled") if pointed.is_some() => ("cancelled", said("cancelled"), false),
+        Some("held") if pointed.is_some() => ("held", said("held"), false),
+        _ if own_notes && present != Some("cancelled") => ("held", None, false),
+        _ if passed && matches!(present, None | Some("scheduled" | "open")) => {
+            ("unconfirmed", None, true)
+        }
+        Some(state @ ("scheduled" | "unconfirmed")) => (state, said(state), false),
+        _ => return,
+    };
     if present != Some(status) {
         edit.status = Some(status.to_owned());
         *stated = line;
