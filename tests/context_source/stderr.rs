@@ -1,24 +1,24 @@
 //! What a context source writes on its standard error: the server's log gets the last whole line
-//! of it when the program fails, in one bounded line with no credential, and the answer the
-//! agent reads holds none of it.
+//! of it, whether the program answers or fails, in one bounded line with no credential, and the
+//! answer the agent reads holds none of it.
 
 use anyhow::{Context as _, Result};
 
 use super::support::{remove_fixture, Reply, Server};
 use super::{ask, items, tree_with_source, CYCLE};
 
-/// The fixed words of the line the server's log gets when a context source fails and wrote on
-/// its standard error: the line after them is the last line the program wrote there.
+/// The fixed words of the line the server's log gets when a context source wrote on its
+/// standard error: the line after them is the last line the program wrote there.
 const RELAYED: &str = "its last line on standard error: ";
 
 /// The words every relay line holds, however little follows them: a log line ends with no
 /// space, so a relay of nothing would end in `error:`, which [`RELAYED`] would not match.
 const RELAY_WORDS: &str = "its last line on standard error";
 
-/// Runs a context source that ends as `stub` says behind a server whose standard error is kept,
-/// asks it for the window's context, and answers the reply, the server's standard error and the
-/// program's path.
-fn failed_read(label: &str, stub: &str, extra: &str) -> Result<(Reply, String, String)> {
+/// Runs a context source that ends as `stub` says, by a failure or an answer, behind a server
+/// whose standard error is kept, asks it for the window's context, and answers the reply, the
+/// server's standard error and the program's path.
+fn logged_read(label: &str, stub: &str, extra: &str) -> Result<(Reply, String, String)> {
     let (tree, window, _) = tree_with_source(label, stub, extra)?;
     let root = tree.parent().context("the fixture has a root")?;
     let log = root.join("server-stderr");
@@ -44,7 +44,7 @@ fn relayed(log: &str) -> Vec<&str> {
 /// one the answer always gave, with nothing the program wrote in it.
 #[test]
 fn a_failed_context_source_relays_its_last_stderr_line_to_the_log() -> Result<()> {
-    let (reply, log, program) = failed_read(
+    let (reply, log, program) = logged_read(
         "context-stderr",
         "echo 'reading the tracker' >&2; echo 'tracker: 401 the token was refused' >&2; printf '\\n   \\n' >&2; exit 3",
         "",
@@ -74,7 +74,7 @@ fn a_failed_context_source_relays_its_last_stderr_line_to_the_log() -> Result<()
 /// an empty relay would say the program spoke when it did not.
 #[test]
 fn a_failed_context_source_that_wrote_no_stderr_relays_nothing() -> Result<()> {
-    let (reply, log, _) = failed_read("context-no-stderr", "printf '\\n  \\n' >&2; exit 3", "")?;
+    let (reply, log, _) = logged_read("context-no-stderr", "printf '\\n  \\n' >&2; exit 3", "")?;
     assert!(
         reply.text("unavailable")?.contains("exited with status 3"),
         "{}",
@@ -89,7 +89,7 @@ fn a_failed_context_source_that_wrote_no_stderr_relays_nothing() -> Result<()> {
 /// and a stderr past that size is no reason to call the program one that could not be run.
 #[test]
 fn a_failed_context_source_with_a_long_stderr_relays_its_last_line() -> Result<()> {
-    let (reply, log, program) = failed_read(
+    let (reply, log, program) = logged_read(
         "context-long-stderr",
         "head -c 65536 /dev/zero | tr '\\0' x >&2; printf '\\ntracker: panic in the search\\n' >&2; exit 3",
         "",
@@ -122,11 +122,11 @@ fn a_relay_never_holds_the_part_of_a_line_the_stderr_cut_fell_in() -> Result<()>
     let split = "head -c 5000 /dev/zero | tr '\\0' x >&2; \
         printf '\\ntracker: token ghp_%s refused ' \"$(head -c 36 /dev/zero | tr '\\0' A)\" >&2; \
         head -c 16335 /dev/zero | tr '\\0' y >&2; printf '\\n' >&2";
-    let (_, log, _) = failed_read("context-stderr-split", &format!("{split}; exit 3"), "")?;
+    let (_, log, _) = logged_read("context-stderr-split", &format!("{split}; exit 3"), "")?;
     assert_eq!(relayed(&log), Vec::<&str>::new(), "{log}");
     assert!(!log.contains("AAAAAAAAAAAAAAAA"), "{log}");
 
-    let (_, log, _) = failed_read(
+    let (_, log, _) = logged_read(
         "context-stderr-split-then-line",
         &format!("{split}; echo 'tracker: the search was refused' >&2; exit 3"),
         "",
@@ -147,7 +147,7 @@ fn a_relay_never_holds_the_part_of_a_line_the_stderr_cut_fell_in() -> Result<()>
 /// line there, so nothing is relayed.
 #[test]
 fn a_long_stderr_with_no_whole_line_in_its_kept_end_relays_nothing() -> Result<()> {
-    let (reply, log, _) = failed_read(
+    let (reply, log, _) = logged_read(
         "context-stderr-no-line",
         "head -c 20000 /dev/zero | tr '\\0' z >&2; exit 3",
         "",
@@ -162,7 +162,7 @@ fn a_long_stderr_with_no_whole_line_in_its_kept_end_relays_nothing() -> Result<(
 }
 
 /// A program that writes a long standard error, debug logging say, and then answers is answered:
-/// the server keeps only the end of its standard error and reads it for nothing but a failure's
+/// the server keeps only the end of its standard error and reads it for nothing but the
 /// relay, so its volume is no reason to throw the answer away.
 #[test]
 fn a_context_source_that_floods_stderr_and_answers_has_its_answer_used() -> Result<()> {
@@ -179,6 +179,71 @@ fn a_context_source_that_floods_stderr_and_answers_has_its_answer_used() -> Resu
     assert_eq!(reply.status, 200, "{}", reply.body);
     assert!(reply.body.get("unavailable").is_none(), "{}", reply.body);
     assert_eq!(items(&reply)?.len(), 1, "{}", reply.body);
+    Ok(())
+}
+
+/// A program that answers may count its calls on its standard error, and the server's log is where
+/// an operator adds them up: its last line is relayed there too, whether it answers with items or
+/// says it cannot answer, and the reply holds none of it. One that wrote only
+/// blanks there adds no line.
+#[test]
+fn a_context_source_that_answers_has_its_last_stderr_line_relayed() -> Result<()> {
+    const COUNTS: &str = "echo 'tracker: starting' >&2; echo 'tracker: 3 calls, 2 queries' >&2";
+    const ITEM: &str = r#"{"items":[{"ref":"OPS-7","title":"Owner","status":"done","links":[]}]}"#;
+    for (label, answer) in [
+        ("context-stderr-items", ITEM),
+        ("context-stderr-cannot", r#"{"unavailable":"it is closed"}"#),
+    ] {
+        let (reply, log, program) =
+            logged_read(label, &format!("{COUNTS}; printf '%s' '{answer}'"), "")?;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert!(
+            !reply.body.to_string().contains("3 calls"),
+            "{}",
+            reply.body
+        );
+        let lines = relayed(&log);
+        assert_eq!(lines.len(), 1, "{label}: {log}");
+        let line = lines.first().copied().unwrap_or_default();
+        assert!(
+            line.contains(&format!("{program}: it answered; "))
+                && line.ends_with(&format!("{RELAYED}tracker: 3 calls, 2 queries")),
+            "{label}: {line}"
+        );
+        assert!(!log.contains("tracker: starting"), "{label}: {log}");
+    }
+    let (reply, log, _) = logged_read(
+        "context-stderr-silent",
+        &format!("printf ' \\n' >&2; printf '%s' '{ITEM}'"),
+        "",
+    )?;
+    assert_eq!(items(&reply)?.len(), 1, "{}", reply.body);
+    assert_eq!(relayed(&log), Vec::<&str>::new(), "{log}");
+    Ok(())
+}
+
+/// A program that exits with status 0 and prints no answer has failed: its last line on standard
+/// error says why, so it is relayed as a failure's is.
+#[test]
+fn a_context_source_that_prints_no_answer_relays_its_last_stderr_line() -> Result<()> {
+    let (reply, log, _) = logged_read(
+        "context-stderr-no-answer",
+        "echo 'tracker: no route' >&2; echo oops",
+        "",
+    )?;
+    assert!(reply.text("unavailable").is_ok(), "{}", reply.body);
+    assert!(
+        !reply.body.to_string().contains("no route"),
+        "{}",
+        reply.body
+    );
+    let lines = relayed(&log);
+    assert_eq!(lines.len(), 1, "{log}");
+    let line = lines.first().copied().unwrap_or_default();
+    assert!(
+        line.ends_with(&format!("{RELAYED}tracker: no route")) && !line.contains("it answered"),
+        "{line}"
+    );
     Ok(())
 }
 
@@ -204,7 +269,7 @@ fn a_context_source_stopped_by_a_signal_or_its_time_limit_relays_its_last_stderr
             "tracker: still waiting on the search",
         ),
     ] {
-        let (reply, log, program) = failed_read(label, stub, extra)?;
+        let (reply, log, program) = logged_read(label, stub, extra)?;
         assert!(
             reply.text("unavailable")?.contains(how),
             "{label}: {}",
@@ -231,7 +296,7 @@ fn a_context_source_stopped_by_a_signal_or_its_time_limit_relays_its_last_stderr
 #[test]
 fn a_relayed_stderr_line_is_one_bounded_line_with_no_credential() -> Result<()> {
     let token = format!("ghp_{}", "A".repeat(36));
-    let (_, log, _) = failed_read(
+    let (_, log, _) = logged_read(
         "context-stderr-bounded",
         &format!(
             "printf 'tracker: \\033[2Jtoken {token} refused %s\\n' \"$(head -c 5000 /dev/zero | tr '\\0' x)\" >&2; exit 4"
@@ -248,10 +313,9 @@ fn a_relayed_stderr_line_is_one_bounded_line_with_no_credential() -> Result<()> 
     );
     assert!(!line.chars().any(char::is_control), "{line:?}");
     assert!(!log.contains(&token), "{log}");
-    assert!(
-        line.chars().count() <= 400,
-        "{} characters: {line}",
-        line.chars().count()
-    );
+    let kept = line
+        .split_once(RELAYED)
+        .map_or(0, |(_, said)| said.chars().count());
+    assert_eq!(kept, 301, "300 characters and the ellipsis: {line}");
     Ok(())
 }
