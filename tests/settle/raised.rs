@@ -112,11 +112,11 @@ fn a_record_its_pull_request_does_not_settle_is_asked_about_once() -> Result<()>
     Ok(())
 }
 
-/// A record raised on an issue is read against what the person who closed it wrote there: the
+/// A record raised on an issue is read against what was written there as it was closed: the
 /// model gets those words, and is told that only they settle it. Controls: a record raised on an
 /// issue closed with no word is left unasked, and so is one with both issues behind it. A record
-/// that tracks the first issue is asked about it without those words, since only a raised read
-/// asks the context source for them.
+/// that tracks the first issue is asked about it with those words too, but not told that only they
+/// settle it.
 #[test]
 fn an_issue_settles_a_record_by_what_was_written_as_it_closed() -> Result<()> {
     let (said, silent) = ("github:acme/plans#3/comment/5", "github:acme/plans#4");
@@ -173,7 +173,7 @@ fn an_issue_settles_a_record_by_what_was_written_as_it_closed() -> Result<()> {
         ));
     }
     told.sort_unstable();
-    assert_eq!(told, [(false, false), (true, true)], "{}", ran(&run));
+    assert_eq!(told, [(false, true), (true, true)], "{}", ran(&run));
     Ok(())
 }
 
