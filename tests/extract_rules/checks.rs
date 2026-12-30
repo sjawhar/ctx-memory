@@ -1406,9 +1406,15 @@ fn a_decision_is_replaced_only_by_one_that_is_decided_after_the_answer() -> Resu
         assert!(still.is_empty(), "{case}: {still:?}");
     }
     let settled = plan("decision", "decided", "superseded")?;
-    let again = replacing(None, &json!({"id": "r2", "evidence": []}), "open");
-    let reasons = refused(&settled, &again)?;
-    assert!(reasons.is_empty(), "{reasons:?}");
+    let quiet = json!({"id": "r2", "evidence": []});
+    let replaced = json!({
+        "id": "r2", "evidence": [], "state": "replaced", "state_pointer": REPLY,
+        "state_quote": ANSWER, "superseded_by": "new-plan"
+    });
+    for (by, second, minted) in [(None, &quiet, "open"), (NEXT, &replaced, "decided")] {
+        let reasons = refused(&settled, &replacing(by, second, minted))?;
+        assert!(reasons.is_empty(), "{by:?}: {reasons:?}");
+    }
     Ok(())
 }
 

@@ -608,7 +608,7 @@ fn superseded_by(
 
 /// Check 4's rule for a decision given as `replaced`: its `superseded_by` names one of `decided`, the
 /// decisions that are so once the answer is applied. A name that [`superseded_by`] refuses gives no
-/// second reason, and a decision that is superseded already and names nothing writes nothing.
+/// second reason, and a decision that is superseded already loses no force by its answer.
 fn replaced_by_one_in_force(
     given: &Given<'_>,
     verdict: &RecordVerdict,
@@ -617,14 +617,15 @@ fn replaced_by_one_in_force(
     reasons: &mut Vec<Reason>,
 ) {
     let kind = given.kind();
-    if kind != Some(DECISION) || verdict.state.as_deref() != Some("replaced") {
+    if kind != Some(DECISION)
+        || verdict.state.as_deref() != Some("replaced")
+        || !changes_status(kind, "replaced", given.record.status.as_deref())
+    {
         return;
     }
     let (id, path) = (&given.id, given.record.path.as_str());
     let why = match verdict.superseded_by.as_deref() {
-        None if changes_status(kind, "replaced", given.record.status.as_deref()) => {
-            "superseded_by names none".to_owned()
-        }
+        None => "superseded_by names none".to_owned(),
         Some(name) if name != path && replaceable.contains(name) && !decided.contains(name) => {
             format!("{name} is not")
         }
