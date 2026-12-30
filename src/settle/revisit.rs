@@ -11,9 +11,10 @@
 //! last judgement of the same record text did not read the same evidence (the [`Cache`]).
 //!
 //! It then reads the items again with what was written on them since that time, and the model
-//! answers through a forced tool: close, track, note or leave, with a line and the evidence it
-//! rests on, each entry quoted. Code checks the answer before anything is written ([`checked`]);
-//! an answer a check refuses writes nothing. A close sets the record's status; a track adds
+//! answers through a forced tool: the record's parts with the entry that settles each, then close,
+//! track, note or leave, with a line and the evidence it rests on, each entry quoted. Code checks
+//! the answer before anything is written ([`checked`]); an answer a check refuses writes nothing.
+//! A close sets the record's status; a track adds
 //! `tracked_by` and a new `revisit_by`; a note adds a line, and either field. Each adds the line
 //! `Revisited: <line> (read <UTC date>)` and each quote from a web address to `quotes`.
 
@@ -50,8 +51,9 @@ const TOOL: &str = "revisit_record";
 
 const INSTRUCTIONS: &str = include_str!("revisit.md");
 
-/// The most output tokens an answer may take: a line, a few quotes and the fields.
-const MAX_OUTPUT_TOKENS: u32 = 2_000;
+/// The most output tokens an answer may take: the record's parts, a line, a few quotes and the
+/// fields.
+const MAX_OUTPUT_TOKENS: u32 = 4_000;
 
 /// The most words of the line a record gains.
 const LINE_WORDS: usize = 40;
@@ -734,12 +736,22 @@ pub(super) fn fingerprint(reads: &Reads, remembered: &[CachedLater]) -> String {
 /// one says none.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub(super) struct Answer {
+    /// Each separate thing the record asks, promises, rules or reports.
+    pub(super) parts: Vec<Part>,
     pub(super) verdict: String,
     pub(super) status: String,
     pub(super) tracked_by: Vec<String>,
     pub(super) revisit_by: String,
     pub(super) line: String,
     pub(super) evidence: Vec<Cite>,
+}
+
+/// One thing a record asks, promises, rules or reports, and the id of the entry that settles it: empty
+/// when none does.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub(super) struct Part {
+    pub(super) part: String,
+    pub(super) settled_by: String,
 }
 
 /// One entry an answer cites, and its words.
@@ -892,8 +904,8 @@ fn vocabulary(answer: &Answer, judged: &Judged<'_>) -> Result<Option<Planned>, R
     }))
 }
 
-/// Checks 1 to 6 and 8 of an answer against the `entries` the request gave and `judged`: what it
-/// may write, or which check refused it and why.
+/// Checks 1 to 6, 8 and 9 of an answer against the `entries` the request gave and `judged`: what
+/// it may write, or which check refused it and why.
 pub(super) fn checked(
     answer: &Answer,
     entries: &[Entry],
@@ -942,6 +954,7 @@ pub(super) fn checked(
     }
     if planned.verdict == "close" {
         close_checks(&cited, entries, judged)?;
+        every_part_settled(&answer.parts, entries)?;
     }
     // 6: tracked_by names items of the request that are not on GitHub; revisit_by is ahead, and
     // within reach.
@@ -969,6 +982,24 @@ pub(super) fn checked(
         }
     }
     Ok(Plan::Write(planned))
+}
+
+/// Check 9: a close names the record's parts, and for each one an entry of the request that
+/// settles it, so that an answer that itself leaves a part open closes nothing.
+fn every_part_settled(parts: &[Part], entries: &[Entry]) -> Result<(), Refusal> {
+    if parts.is_empty() {
+        return refused(9, "a close names no part of the record");
+    }
+    for Part { part, settled_by } in parts {
+        let id = settled_by.trim();
+        if !entries.iter().any(|entry| entry.id == id) {
+            return refused(
+                9,
+                format!("the part {part:?} is settled by {id:?}, which is no entry of the request"),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Checks 4, 5 and 8 of a close that cites `cited` of `entries`.
@@ -1202,8 +1233,17 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["verdict", "status", "tracked_by", "revisit_by", "line", "evidence"],
+        "required": ["parts", "verdict", "status", "tracked_by", "revisit_by", "line", "evidence"],
         "properties": {
+            "parts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["part", "settled_by"],
+                    "properties": {"part": {"type": "string"}, "settled_by": {"type": "string"}}
+                }
+            },
             "verdict": {"type": "string", "enum": ["close", "track", "note", "leave"]},
             "status": {
                 "type": "string",
@@ -2098,7 +2138,7 @@ mod tests {
     use super::{
         already_read, checked, entries, fingerprint, in_population, later_due, later_read_day,
         left_out_of, newer, Answer, Cache, Cached, CachedLater, Cite, Earlier, Entry, Judged,
-        Linking, Plan, Reads, Refusal, Source, States, When, CACHE_FILE, COMPACT_AFTER,
+        Linking, Part, Plan, Reads, Refusal, Source, States, When, CACHE_FILE, COMPACT_AFTER,
     };
     use crate::context_source::{Activity, Item, LaterChange, WindowContext};
     use crate::eligibility::AuthorKind;
@@ -2230,6 +2270,13 @@ mod tests {
 
     fn answer(verdict: &str, status: &str, cites: &[(&str, &str)]) -> Answer {
         Answer {
+            parts: cites
+                .iter()
+                .map(|(id, _)| Part {
+                    part: "The widget order".to_owned(),
+                    settled_by: (*id).to_owned(),
+                })
+                .collect(),
             verdict: verdict.to_owned(),
             status: status.to_owned(),
             tracked_by: Vec::new(),
@@ -2614,6 +2661,50 @@ mod tests {
         assert_eq!(
             checked(&later, &entries, &reopened).map_err(|refusal| refusal.check),
             Err(8)
+        );
+    }
+
+    /// Check 9: a close that names no part, or a part no entry of the request settles, is
+    /// refused; the same answer passes once every part names one. A note may leave a part open.
+    #[test]
+    fn check_9_refuses_a_close_with_a_part_left_open() {
+        let entries = evidence("done");
+        let part = |part: &str, settled_by: &str| Part {
+            part: part.to_owned(),
+            settled_by: settled_by.to_owned(),
+        };
+        let with = |verdict: &str, status: &str, parts: Vec<Part>| Answer {
+            parts,
+            ..answer(verdict, status, &[("E2", "We stopped this work")])
+        };
+        let settled = with(
+            "close",
+            "closed",
+            vec![part("The build", "E1"), part("The owner", " E2 ")],
+        );
+        assert!(matches!(
+            check(&settled, &entries, "commitment"),
+            Ok(Plan::Write(_))
+        ));
+        for open in ["", "E99"] {
+            let parts = vec![part("The build", "E1"), part("The owner", open)];
+            assert_eq!(
+                check(
+                    &with("close", "closed", parts.clone()),
+                    &entries,
+                    "commitment"
+                ),
+                Err(9),
+                "{open:?}"
+            );
+            assert!(matches!(
+                check(&with("note", "", parts), &entries, "commitment"),
+                Ok(Plan::Write(_))
+            ));
+        }
+        assert_eq!(
+            check(&with("close", "closed", Vec::new()), &entries, "commitment"),
+            Err(9)
         );
     }
 
