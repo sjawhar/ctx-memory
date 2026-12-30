@@ -1309,6 +1309,109 @@ fn superseded_by_comes_only_with_replaced_and_names_a_record_the_answer_can_name
     Ok(())
 }
 
+/// The answer that gives the decision `r1` as replaced by `by`, or by nothing it names, beside `second`
+/// and a new decision `new-plan` in the state `minted`.
+fn replacing(by: Option<&str>, second: &Value, minted: &str) -> Value {
+    let mut first = json!({"id": "r1", "evidence": [], "state": "replaced",
+        "state_pointer": REPLY, "state_quote": ANSWER});
+    if let (Some(first), Some(by)) = (first.as_object_mut(), by) {
+        first.insert("superseded_by".to_owned(), json!(by));
+    }
+    let mut new = new_question("new-plan", ANSWER);
+    if let Some(new) = new.as_object_mut() {
+        new.insert("type".to_owned(), json!("decision"));
+        new.insert("state".to_owned(), json!(minted));
+    }
+    json!({"records": [first, second], "new_records": [new],
+           "dispositions": [{"pointer": ROOT, "reason": "already-recorded"}]})
+}
+
+/// A decision is replaced only by a decision that is decided once the whole answer is applied: a new
+/// one given as `decided`, or a given one that stays or becomes so. One the answer gives `open`, leaves
+/// `open`, puts off or replaces in turn is refused, and so is a record of another type, or none. The
+/// decision then loses its state alone and keeps the words as evidence, and what is left passes.
+/// Controls: a decision that is superseded already, given as replaced again by nothing, writes nothing
+/// and passes; a question is replaced by one that is `open`, as the test above has it.
+#[test]
+fn a_decision_is_replaced_only_by_one_that_is_decided_after_the_answer() -> Result<()> {
+    const NEXT: Option<&str> = Some("items/next.md");
+    const NEW: Option<&str> = Some("new-plan");
+    let plan = |kind: &str, status: &str, first: &str| {
+        unit(&json!({
+            "messages": [
+                message(ROOT, "2026-10-30T10:00:00Z", "Ana Ortiz", "U0ANA", ROOT_TEXT),
+                message(REPLY, "2026-10-30T11:00:00Z", "Kim Lee", "U0KIM", REPLY_TEXT)
+            ],
+            "records": [record("items/first.md", "decision", first, (ROOT, ROOT_TEXT)),
+                        record("items/next.md", kind, status, (ROOT, ROOT_TEXT))]
+        }))
+    };
+    for (by, (kind, status, state), minted, passes) in [
+        (NEW, ("decision", "open", None), "decided", true),
+        (NEW, ("decision", "decided", None), "open", false),
+        (NEW, ("decision", "decided", None), "deferred", false),
+        (NEXT, ("decision", "decided", None), "open", true),
+        (NEXT, ("decision", "decided", Some("decided")), "open", true),
+        (NEXT, ("decision", "open", Some("decided")), "open", true),
+        (NEXT, ("decision", "open", None), "decided", false),
+        (
+            NEXT,
+            ("decision", "decided", Some("open")),
+            "decided",
+            false,
+        ),
+        (
+            NEXT,
+            ("decision", "decided", Some("replaced")),
+            "decided",
+            false,
+        ),
+        (NEXT, ("question", "open", None), "decided", false),
+        (None, ("decision", "decided", None), "decided", false),
+    ] {
+        let case = format!("{by:?}, {kind} {status} to {state:?}, new {minted}");
+        let thread = plan(kind, status, "decided")?;
+        let mut second = json!({"id": "r2", "evidence": []});
+        if let (Some(second), Some(state)) = (second.as_object_mut(), state) {
+            second.insert("state".to_owned(), json!(state));
+            second.insert("state_pointer".to_owned(), json!(REPLY));
+            second.insert("state_quote".to_owned(), json!(ANSWER));
+            if state == "replaced" {
+                second.insert("superseded_by".to_owned(), json!("new-plan"));
+            }
+        }
+        let answer = replacing(by, &second, minted);
+        let reasons = refused(&thread, &answer)?;
+        let named: Vec<String> = reasons.iter().map(Reason::summary).collect();
+        if passes {
+            assert!(named.is_empty(), "{case}: {named:?}");
+            continue;
+        }
+        assert_eq!(named, ["replacement-not-in-force \"r1\""], "{case}");
+        let detail = reasons.first().map_or("", |reason| reason.detail.as_str());
+        for words in [by.unwrap_or("names none"), "decided", "evidence"] {
+            assert!(detail.contains(words), "{case}: {words}: {detail}");
+        }
+        let (rest, resting) = check::without_refused(&thread, &answer, &reasons)
+            .with_context(|| format!("{case}: an answer without the state"))?;
+        assert!(resting.is_empty(), "{case}: {resting:?}");
+        let evidence = json!([{"pointer": REPLY, "quote": ANSWER, "bears": "progress"}]);
+        assert_eq!(
+            rest.get("records"),
+            Some(&json!([{"id": "r1", "evidence": evidence}, second])),
+            "{case}"
+        );
+        assert_eq!(rest.get("new_records"), answer.get("new_records"), "{case}");
+        let still = refused(&thread, &rest)?;
+        assert!(still.is_empty(), "{case}: {still:?}");
+    }
+    let settled = plan("decision", "decided", "superseded")?;
+    let again = replacing(None, &json!({"id": "r2", "evidence": []}), "open");
+    let reasons = refused(&settled, &again)?;
+    assert!(reasons.is_empty(), "{reasons:?}");
+    Ok(())
+}
+
 /// A `from_row` link onto a candidate meeting's action row is a write to that meeting, so check
 /// 5 governs it: a commitment minted from Bo's message, which may not change the meeting, is
 /// refused. Control: the same commitment quoting the meeting's own notes passes. A build that

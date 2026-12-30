@@ -348,78 +348,259 @@ fn a_record_is_not_replaced_by_one_that_loses_its_status() -> Result<()> {
     Ok(())
 }
 
-/// A first answer that only the check of its statuses refuses is written, without them, when the
-/// second answer cannot be: when code refuses it for a misquote, or it makes no tool call. The line
-/// names what the first answer lost, and nothing is asked again. A new record refused in the state it
-/// is written in anyway loses nothing, so no line names it. Controls: a second call that stops at
-/// `max_tokens` or fails holds the thread, with nothing written.
+/// The decision `decisions/launch-plan.md`, which cites the question thread's first message.
+const PLAN_TEXT: &str = "---\ntype: decision\nstatus: decided\ntitle: The widget release launches in November\nstatement: The widget release launches in November.\nrevisit_by: 2026-11-13\nowner: Kim Lee\nquotes:\n  - quote: \"Could someone confirm the launch date for the widget release?\"\n    source: \"slack:C0EXAMPLE01/1793000000.000100\"\n    tier: 1\n---\nAgreed in the release channel.\n";
+
+/// A decision is not written as replaced by one the model itself leaves `open`: the check refuses the
+/// new plan as decided, and the second answer gives it `open` and still replaces the old one with it.
+/// The old one stays in force with the words as evidence, the new one is written `open`, and the line
+/// names the old one.
 #[test]
-fn a_first_answer_is_written_when_the_second_cannot_be() -> Result<()> {
+fn a_decision_is_not_replaced_by_one_the_model_leaves_open() -> Result<()> {
+    let mut world = World::new("extract-status-reopened")?;
+    question_thread(&world)?;
+    world.record("decisions/launch-plan.md", PLAN_TEXT)?;
+    world.start()?;
+    let answer = |state: &str| {
+        json!({
+            "records": [
+                {"id": "r1", "evidence": [], "state": "replaced", "state_pointer": REPLY_Q,
+                 "state_quote": ANSWER_QUOTE, "superseded_by": "new-plan"},
+                {"id": "r2", "evidence": []}
+            ],
+            "new_records": [new_record("new-plan", "decision", state)],
+            "dispositions": [{"pointer": ROOT_Q, "reason": "already-recorded"}]
+        })
+    };
+    world.model.answer(&answer("decided"))?;
+    world.model.answer(&answer("open"))?;
+    world
+        .model
+        .check(&json!([supported("r1"), unsupported("new-plan")]))?;
+    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    assert_eq!(world.model.calls()?, 2, "{output:?}");
+    assert_eq!(world.model.checked()?.len(), 1, "{output:?}");
+    assert_eq!(
+        left_out(&output).as_deref(),
+        Some("replacement-not-in-force \"r1\"")
+    );
+    let old = world.read("decisions/launch-plan.md")?;
+    assert!(old.contains("\nstatus: decided\n"), "{old}");
+    assert!(old.contains(ANSWER_QUOTE), "{old}");
+    assert!(!old.contains("superseded_by"), "{old}");
+    let new = world.read("decisions/new-plan.md")?;
+    assert!(new.contains("\nstatus: open\n"), "{new}");
+    Ok(())
+}
+
+/// The question thread run on a first answer that settles the question and mints an `open` commitment,
+/// whose check gives `check` for the question and does not support the commitment, and then on what
+/// `second` queues. The first answer is written: the question takes the words, and the commitment is
+/// `open`. The summary line counts every call that `message_end` lines name, `paid` of them with a cost.
+fn first_written(
+    label: &str,
+    check: &Value,
+    paid: f64,
+    second: impl FnOnce(&super::FakeModel) -> Result<()>,
+) -> Result<(World, super::Local)> {
+    let world = started(label)?;
+    world
+        .model
+        .answer(&with_new(&[new_record("announce", "commitment", "open")]))?;
+    world
+        .model
+        .check(&json!([check, unsupported("announce")]))?;
+    second(&world.model)?;
+    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(output.exit_code, 0, "{label}: {output:?}");
+    assert_eq!(outcome(&output, ROOT_Q)?, "written", "{label}");
+    assert!(world.entry(ROOT_Q)?.is_some(), "{label}: {output:?}");
+    let calls = message_ends(&output).len().to_string();
+    assert_eq!(summary_field(&output, ROOT_Q, "calls")?, calls, "{label}");
+    let cost: f64 = summary_field(&output, ROOT_Q, "cost")?.parse()?;
+    assert!((cost - paid * FIXTURE_COST).abs() < 1e-6, "{label}: {cost}");
+    let record = world.read(QUESTION)?;
+    assert!(record.contains(ANSWER_QUOTE), "{label}: {record}");
+    let new = world.read("commitments/announce.md")?;
+    assert!(new.contains("\nstatus: open\n"), "{label}: {new}");
+    Ok((world, output))
+}
+
+/// [`answered`] with a quote its message does not hold, which code refuses.
+fn misquoted() -> Value {
     let mut misquoted = answered();
     if let Some(quote) = misquoted.pointer_mut("/records/0/evidence/0/quote") {
         *quote = json!("The widget release has no date");
     }
-    let misquoted = tool_answer(&misquoted, "tool_use");
+    misquoted
+}
+
+/// A first answer that only the check of its statuses refuses is written, without them, when no second
+/// answer can be: when code refuses it for a misquote, when it makes no tool call, and when its call
+/// stops at `max_tokens`, is refused by the model or fails. The line names what the first answer lost,
+/// and nothing is asked again. A new record refused in the state it is written in anyway loses nothing,
+/// so no line names it.
+#[test]
+fn a_first_answer_is_written_when_the_second_cannot_be() -> Result<()> {
+    let misquoted = tool_answer(&misquoted(), "tool_use");
     let mut silent = tool_answer(&json!({}), "end_turn");
     if let Some(content) = silent.get_mut("content") {
         *content = json!([{"type": "text", "text": "The answer stands."}]);
     }
     let refused = || (unsupported("r1"), Some("status-unsupported \"r1\""), "open");
-    for (label, (code, second), (check, left, status), written) in [
+    for (label, (code, second), paid, (check, left, status)) in [
         (
             "extract-first-misquoted",
             (200, misquoted.clone()),
+            3.0,
             refused(),
-            true,
         ),
-        ("extract-first-silent", (200, silent), refused(), true),
+        ("extract-first-silent", (200, silent), 3.0, refused()),
         (
             "extract-first-whole",
             (200, misquoted),
+            3.0,
             (supported("r1"), None, "answered"),
-            true,
         ),
         (
             "extract-first-stopped",
             (200, tool_answer(&answered(), "max_tokens")),
+            3.0,
             refused(),
-            false,
+        ),
+        (
+            "extract-first-refusal",
+            (200, tool_answer(&answered(), "refusal")),
+            3.0,
+            refused(),
         ),
         (
             "extract-first-failed",
             (400, json!({"type": "error"})),
+            2.0,
             refused(),
-            false,
         ),
     ] {
-        let world = started(label)?;
-        world
-            .model
-            .answer(&with_new(&[new_record("announce", "commitment", "open")]))?;
-        world.model.raw(code, second)?;
-        world
-            .model
-            .check(&json!([check, unsupported("announce")]))?;
-        let output = world.extract(&["--session", "test-run", ROOT_Q])?;
-        assert_eq!(output.exit_code, i32::from(!written), "{label}: {output:?}");
+        let (world, output) = first_written(label, &check, paid, |model| model.raw(code, second))?;
         assert_eq!(summary_field(&output, ROOT_Q, "calls")?, "3", "{label}");
         assert_eq!(world.model.checked()?.len(), 1, "{label}: {output:?}");
-        assert_eq!(world.entry(ROOT_Q)?.is_some(), written, "{label}");
-        let record = world.read(QUESTION)?;
-        if !written {
-            assert_eq!(left_out(&output), None, "{label}");
-            assert_eq!(record, QUESTION_TEXT, "{label}");
-            continue;
-        }
         assert_eq!(left_out(&output).as_deref(), left, "{label}: {output:?}");
+        let record = world.read(QUESTION)?;
         assert!(
             record.contains(&format!("\nstatus: {status}\n")),
             "{label}: {record}"
         );
-        assert!(record.contains(ANSWER_QUOTE), "{label}: {record}");
-        let new = world.read("commitments/announce.md")?;
-        assert!(new.contains("\nstatus: open\n"), "{label}: {new}");
     }
+    Ok(())
+}
+
+/// A first answer is written without its refused status too when code takes the second answer and the
+/// check of that one fails, is refused by the model or stops at `max_tokens`: nothing of the second
+/// answer is written, since no check supported it.
+#[test]
+fn a_first_answer_is_written_when_the_check_of_the_second_fails() -> Result<()> {
+    let empty = json!({ "checks": [] });
+    for (label, code, body, paid) in [
+        (
+            "extract-first-check-failed",
+            400,
+            json!({"type": "error"}),
+            3.0,
+        ),
+        (
+            "extract-first-check-refusal",
+            200,
+            tool_call("check_statuses", &empty, "refusal"),
+            4.0,
+        ),
+        (
+            "extract-first-check-stopped",
+            200,
+            tool_call("check_statuses", &empty, "max_tokens"),
+            4.0,
+        ),
+    ] {
+        let (world, output) = first_written(label, &unsupported("r1"), paid, |model| {
+            model.answer(&with_new(&[new_record("second", "commitment", "open")]))?;
+            model.raw_check(code, body)
+        })?;
+        assert_eq!(summary_field(&output, ROOT_Q, "calls")?, "4", "{label}");
+        assert_eq!(world.model.checked()?.len(), 2, "{label}: {output:?}");
+        assert_eq!(
+            left_out(&output).as_deref(),
+            Some("status-unsupported \"r1\""),
+            "{label}"
+        );
+        let record = world.read(QUESTION)?;
+        assert!(record.contains("\nstatus: open\n"), "{label}: {record}");
+        assert!(
+            !world.tree().join("commitments/second.md").exists(),
+            "{label}"
+        );
+    }
+    Ok(())
+}
+
+/// A first answer that code refuses is not kept, so a second call that stops at `max_tokens` holds the
+/// thread, with nothing written.
+#[test]
+fn a_first_answer_code_refuses_is_not_written_when_the_second_call_stops() -> Result<()> {
+    let world = started("extract-first-refused")?;
+    world.model.answer(&misquoted())?;
+    world
+        .model
+        .raw(200, tool_answer(&answered(), "max_tokens"))?;
+    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(output.exit_code, 1, "{output:?}");
+    assert_eq!(outcome(&output, ROOT_Q)?, "held");
+    assert_eq!(summary_field(&output, ROOT_Q, "calls")?, "2");
+    assert_eq!(left_out(&output), None);
+    assert_eq!(world.entry(ROOT_Q)?, None);
+    assert_eq!(world.read(QUESTION)?, QUESTION_TEXT);
+    Ok(())
+}
+
+/// A record that another thread changed while the second answer was made, and that only the second
+/// answer edits, builds the unit again though a first answer is kept: the thread is read as it now
+/// stands, and its new answer is written. A build that writes the first answer then leaves the question
+/// `open`.
+#[test]
+fn a_record_changed_during_the_second_call_builds_the_unit_again() -> Result<()> {
+    const VENUE: &str = "questions/launch-venue.md";
+    let mut world = World::new("extract-first-stale")?;
+    question_thread(&world)?;
+    world.record(VENUE, QUESTION_TEXT)?;
+    world.start()?;
+    let answer = |second: &Value| {
+        let mut answer = answered();
+        if let Some(records) = answer.get_mut("records").and_then(Value::as_array_mut) {
+            records.push(second.clone());
+        }
+        answer
+    };
+    world
+        .model
+        .answer(&answer(&json!({"id": "r2", "evidence": []})))?;
+    world.model.answer(&answer(&json!({
+        "id": "r2",
+        "evidence": [{"pointer": REPLY_Q, "quote": ANSWER_QUOTE, "bears": "progress"}]
+    })))?;
+    world.model.check(&json!([unsupported("r1")]))?;
+    world.model.hook(None)?;
+    world
+        .model
+        .hook(Some(world.edit_hook(VENUE, "Also asked in standup.")?))?;
+    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    assert_eq!(world.model.calls()?, 3, "{output:?}");
+    assert_eq!(outcome(&output, ROOT_Q)?, "written");
+    assert_eq!(left_out(&output), None);
+    let record = world.read(QUESTION)?;
+    assert!(record.contains("\nstatus: answered\n"), "{record}");
+    let venue = world.read(VENUE)?;
+    assert!(venue.contains("\nAlso asked in standup.\n"), "{venue}");
+    assert!(venue.contains(ANSWER_QUOTE), "{venue}");
     Ok(())
 }
 
@@ -503,8 +684,9 @@ fn a_check_with_no_tool_call_supports_nothing() -> Result<()> {
     Ok(())
 }
 
-/// A check that fails, that the model refuses or that stops at `max_tokens` holds the thread as the
-/// first call's failure does: nothing is written, no entry is made, and its call is counted.
+/// A check of the first answer that fails, that the model refuses or that stops at `max_tokens` holds
+/// the thread as the first call's failure does: nothing is written, no entry is made, and its call is
+/// counted.
 #[test]
 fn a_failed_check_holds_the_thread() -> Result<()> {
     let empty = json!({ "checks": [] });

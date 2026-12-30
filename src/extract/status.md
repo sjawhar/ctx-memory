@@ -49,12 +49,12 @@ give an empty string. `supported` follows from it: it is true only when `missing
 - `open`: read every later message of the thread first. A question is not `open` when one of them
   answers it, in whatever form, and a promise is not when one of them shows it done or dropped. An
   answer to a part of the question, or a reply that asks something back, leaves it open.
-- `scheduled`: supported unless a message shows that the meeting took place, moved or was
-  cancelled.
+- `scheduled`: supported unless a message shows that the meeting took place or was cancelled. A
+  meeting that moved is `scheduled` at its new time.
 
 A record that has ended keeps the status it ended with, unless a message newer than the one that
-ended it shows another end. An older message that the record already accounts for is no reason to
-change it.
+ended it shows another end, or shows that the item is open, put off or in force again. An older
+message that the record already accounts for is no reason to change it.
 
 A wrong end hides open work from the people who rely on the record. When you cannot tell whether
 an end is shown, it is not supported.

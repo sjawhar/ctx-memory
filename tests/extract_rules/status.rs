@@ -259,7 +259,7 @@ fn a_status_passes_only_with_one_entry_that_supports_it() -> Result<()> {
             anyhow::bail!("{checks}: one reason, not {reasons:?}");
         };
         assert_eq!(about, "r1", "{checks}");
-        for words in [why, "answered", "evidence"] {
+        for words in [why, "answered", "superseded_by", "evidence"] {
             assert!(detail.contains(words), "{words}: {detail}");
         }
     }
