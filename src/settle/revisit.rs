@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 
 use super::edit::{revised, Fields, Quote};
 use super::{
-    failed, judge, read, unreadable, Cited, Guard, ListedRecord, Pass, Revisited, Verdict,
+    failed, judge, read, uncited, unreadable, Cited, Guard, ListedRecord, Pass, Revisited, Verdict,
     CLOSED_BY_STATE, FAILED_CALLS, REVISITED, REVISIT_CLOSED, STILL_OPEN,
 };
 use crate::config::{RevisitSettle, SettleConfig};
@@ -242,7 +242,7 @@ pub(super) struct Entry {
     pub(super) reference: String,
     pub(super) source: Source,
     pub(super) when: Option<When>,
-    /// The words a quote is checked against.
+    /// The words a quote is checked against, [`uncited`], since a close writes its quotes.
     pub(super) text: String,
     /// The web address a quote from it is sourced to; none for a record.
     pub(super) link: Option<String>,
@@ -394,7 +394,7 @@ impl Numbered {
         reference: &str,
         source: Source,
         when: Option<When>,
-        text: String,
+        text: &str,
         link: Option<String>,
     ) {
         let id = format!("E{}", self.entries.len() + 1);
@@ -403,7 +403,7 @@ impl Numbered {
             reference: reference.to_owned(),
             source,
             when,
-            text,
+            text: uncited(text),
             link,
         });
     }
@@ -436,7 +436,7 @@ impl Numbered {
                 changes_left_out: item.later_omitted,
             },
             utc(changed).map(When::Time),
-            format!("{} is {}: {}", item.reference, item.status, item.title),
+            &format!("{} is {}: {}", item.reference, item.status, item.title),
             own_link.clone(),
         );
         if let Some(closing) = item.closing.as_ref().filter(|text| !text.is_empty()) {
@@ -445,7 +445,7 @@ impl Numbered {
                 &item.reference,
                 Source::Closing,
                 at.map(When::Time),
-                closing.clone(),
+                closing,
                 own_link.clone(),
             );
         }
@@ -454,7 +454,7 @@ impl Numbered {
                 &item.reference,
                 Source::Activity(entry.author_kind),
                 utc(Some(&entry.at)).map(When::Time),
-                entry.text.clone(),
+                &entry.text,
                 web_address(entry.link.as_ref()).or_else(|| own_link.clone()),
             );
         }
@@ -468,7 +468,7 @@ impl Numbered {
                     after: item.reference.clone(),
                 },
                 utc(Some(&change.merged_at)).map(When::Time),
-                later_text(&change.title, &change.body),
+                &later_text(&change.title, &change.body),
                 web_address(Some(&change.link)),
             );
         }
@@ -511,7 +511,7 @@ pub(super) fn entries(
                     after: change.after.clone(),
                 },
                 utc(Some(&change.merged_at)).map(When::Time),
-                later_text(&change.title, &change.body),
+                &later_text(&change.title, &change.body),
                 web_address(Some(&change.link)),
             );
         }
@@ -524,7 +524,7 @@ pub(super) fn entries(
                 status: linking.status.clone().unwrap_or_default(),
             },
             Some(When::Day(linking.date)),
-            linking.text.clone(),
+            &linking.text,
             None,
         );
     }
@@ -583,29 +583,30 @@ fn wikilink(path: &str) -> String {
 }
 
 /// What the lines earlier passes wrote in a record say they read (check 7).
-pub(super) struct Earlier<'a> {
-    /// The [`CLOSED_BY_STATE`] and [`STILL_OPEN`] lines.
-    by_state: Vec<&'a str>,
-    /// The day each [`REVISITED`] and [`REVISIT_CLOSED`] line was read, and what it cites.
-    revisits: Vec<(NaiveDate, Vec<&'a str>)>,
+pub(super) struct Earlier {
+    /// The [`CLOSED_BY_STATE`] and [`STILL_OPEN`] lines, [`uncited`].
+    by_state: Vec<String>,
+    /// The day each [`REVISITED`] and [`REVISIT_CLOSED`] line was read, and what it cites, each
+    /// [`uncited`].
+    revisits: Vec<(NaiveDate, Vec<String>)>,
     /// The day of the newest [`REVISIT_CLOSED`] or [`CLOSED_BY_STATE`] line: an open record that
     /// holds one was reopened after a pass closed it.
     pub(super) reopened: Option<NaiveDate>,
 }
 
-impl<'a> Earlier<'a> {
-    pub(super) fn of(document: &'a Doc) -> Self {
+impl Earlier {
+    pub(super) fn of(document: &Doc) -> Self {
         let mut earlier = Self {
             by_state: Vec::new(),
             revisits: Vec::new(),
             reopened: None,
         };
-        for line in document.body().lines() {
+        for line in uncited(document.body()).lines() {
             if line.starts_with(CLOSED_BY_STATE) || line.starts_with(STILL_OPEN) {
                 if line.starts_with(CLOSED_BY_STATE) {
                     earlier.reopened = earlier.reopened.max(read_day(line));
                 }
-                earlier.by_state.push(line);
+                earlier.by_state.push(line.to_owned());
             } else if line.starts_with(REVISITED) || line.starts_with(REVISIT_CLOSED) {
                 let Some(read) = read_day(line) else {
                     continue;
@@ -613,7 +614,8 @@ impl<'a> Earlier<'a> {
                 if line.starts_with(REVISIT_CLOSED) {
                     earlier.reopened = earlier.reopened.max(Some(read));
                 }
-                earlier.revisits.push((read, cites(line)));
+                let cited = cites(line).into_iter().map(str::to_owned).collect();
+                earlier.revisits.push((read, cited));
             }
         }
         earlier
@@ -631,7 +633,7 @@ impl<'a> Earlier<'a> {
         let revisited_after = || self.revisits.iter().any(|(read, _)| before(*read));
         match &entry.source {
             Source::Item { status, .. } => {
-                let named = format!("{} is {status}", entry.reference);
+                let named = format!("{} is {status}", uncited(&entry.reference));
                 revisited_after()
                     || self.by_state.iter().any(|line| {
                         (line.contains(&format!("{named},"))
@@ -640,7 +642,7 @@ impl<'a> Earlier<'a> {
                     })
             }
             Source::Closing | Source::Activity(_) => revisited_after(),
-            Source::Later { .. } => self.cited(&entry.reference),
+            Source::Later { .. } => self.cited(&uncited(&entry.reference)),
             Source::Record { .. } => self.cited(&wikilink(&entry.reference)),
         }
     }
@@ -648,12 +650,12 @@ impl<'a> Earlier<'a> {
     fn cited(&self, reference: &str) -> bool {
         self.revisits
             .iter()
-            .any(|(_, cited)| cited.contains(&reference))
+            .any(|(_, cited)| cited.iter().any(|named| named == reference))
     }
 }
 
 /// Check 7: whether lines earlier passes wrote already cover each of `newer` ([`Earlier::covers`]).
-pub(super) fn already_read(earlier: &Earlier<'_>, newer: &[&Entry]) -> bool {
+pub(super) fn already_read(earlier: &Earlier, newer: &[&Entry]) -> bool {
     !newer.is_empty() && newer.iter().all(|entry| earlier.covers(entry))
 }
 
@@ -885,7 +887,7 @@ fn vocabulary(answer: &Answer, judged: &Judged<'_>) -> Result<Option<Planned>, R
         status,
         tracked_by,
         revisit_by,
-        line,
+        line: uncited(&line),
         cited: Vec::new(),
     }))
 }
@@ -1883,7 +1885,7 @@ impl Pass<'_> {
             };
             let named = match entry.source {
                 Source::Record { .. } => wikilink(&entry.reference),
-                _ => redact::flattened(&entry.reference),
+                _ => uncited(&redact::flattened(&entry.reference)),
             };
             if !cited.contains(&named) {
                 cited.push(named);
@@ -1906,11 +1908,9 @@ impl Pass<'_> {
             let Some(address) = evidence.get(*index).and_then(|entry| entry.link.as_deref()) else {
                 continue;
             };
-            let quoted = document
-                .front
-                .quotes
-                .iter()
-                .any(|known| known.quote == *quote && known.source.as_deref() == Some(address));
+            let quoted = document.front.quotes.iter().any(|known| {
+                uncited(&known.quote) == *quote && known.source.as_deref() == Some(address)
+            });
             if !quoted && !sourced.contains(&(quote.as_str(), address)) {
                 sourced.push((quote.as_str(), address));
             }
@@ -2183,13 +2183,13 @@ mod tests {
             ),
         ];
         let mut pull = item(
-            "example-org/app#7",
+            "github:example-org/app#7",
             "merged",
             "https://github.com/example-org/app/pull/7",
             "2026-12-01T12:00:00Z",
         );
         pull.later_changes = vec![LaterChange {
-            reference: "example-org/app#9".to_owned(),
+            reference: "github:example-org/app#9".to_owned(),
             title: "Replace the widget flow".to_owned(),
             merged_at: "2026-12-03T08:00:00Z".to_owned(),
             link: "https://github.com/example-org/app/pull/9".to_owned(),
@@ -2319,6 +2319,15 @@ mod tests {
         let mut bad = good.clone();
         bad.line = "See https://tracker.example/ACME-1 for the rest.".to_owned();
         assert_eq!(check(&bad, &entries, "commitment"), Err(1));
+        bad.line =
+            "See https://acme.slack.com/archives/C0EXAMPLE01/p1700000000000000 there.".to_owned();
+        assert_eq!(check(&bad, &entries, "commitment"), Err(1));
+        // A pointer is no link: the line names it with no scheme, so it cites no message.
+        let mut pointed = bracketed.clone();
+        pointed.line = "github:example-org/app#7 replaced it.".to_owned();
+        assert!(
+            matches!(check(&pointed, &entries, "commitment"), Ok(Plan::Write(planned)) if planned.line == "example-org/app#7 replaced it.")
+        );
         let mut bad = good.clone();
         bad.line = "word ".repeat(41);
         assert_eq!(check(&bad, &entries, "commitment"), Err(1));
@@ -2621,7 +2630,7 @@ mod tests {
             Ok(Plan::Write(_))
         ));
         let mut github = track.clone();
-        github.tracked_by = vec!["example-org/app#7".to_owned()];
+        github.tracked_by = vec!["github:example-org/app#7".to_owned()];
         assert_eq!(check(&github, &entries, "question"), Err(6));
         let mut unnamed = track.clone();
         unnamed.tracked_by = vec!["ACME-2".to_owned()];
@@ -2672,6 +2681,15 @@ mod tests {
         assert!(read(
             "Still open: ACME-1 is done, example-org/app#7 is merged (read 2026-12-03): no.",
             &items
+        ));
+        // A line an earlier version wrote names each GitHub item by its pointer.
+        assert!(read(
+            "Still open: ACME-1 is done, github:example-org/app#7 is merged (read 2026-12-03): no.",
+            &items
+        ));
+        assert!(read(
+            "Revisited: read before. (read 2026-12-05; cites github:example-org/app#9, [[commitments/b]])",
+            &newer
         ));
         assert!(!read(
             "Still open: ACME-1 is backlog, example-org/app#7 is merged (read 2026-12-03): no.",
