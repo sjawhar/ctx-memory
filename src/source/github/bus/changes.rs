@@ -32,6 +32,9 @@ pub(in super::super) struct Projection<'a> {
 pub(in super::super) struct Projected {
     records: BTreeMap<String, Record>,
     deleted: BTreeSet<String>,
+    /// The objects read alone. One read serves every delivery of the window that names the
+    /// object, since it comes after them all.
+    looked_up: BTreeSet<String>,
     pub(in super::super) numbers: BTreeSet<u64>,
     /// What the window says about watched items it does not name.
     pub(in super::super) signals: Signals,
@@ -122,7 +125,7 @@ impl Projection<'_> {
         }
         projected.numbers.insert(item.number);
         let end = self.window.request.window_end;
-        let build = |object: &Value| match item.kind {
+        let build = |object: &Value, end: DateTime<Utc>| match item.kind {
             Kind::Issue | Kind::SubIssue => issue_built(object, self.repo, scheme, end),
             Kind::Pull => issue_built(&pull_as_issue(object), self.repo, scheme, end),
             Kind::Comment => comment_built(object, self.repo, scheme, item.number, end),
@@ -140,18 +143,24 @@ impl Projection<'_> {
             _ => Built::Skip,
         };
         if let Some(object) = item.object {
-            self.add(projected, build(object), false);
-        } else {
+            self.add(projected, build(object, end), false);
+        } else if projected.looked_up.insert(pointer) {
             let lookup = item
                 .lookup(self.repo)
                 .context("GitHub omission marker does not name its follow-up")?;
             for object in read(lookup)? {
                 // The named pull lookup is already an issue object from the REST issue feed.
-                let recovered = if item.kind == Kind::Pull {
-                    issue_built(&object, self.repo, scheme, end)
+                let mut recovered = if item.kind == Kind::Pull {
+                    issue_built(&object, self.repo, scheme, DateTime::<Utc>::MAX_UTC)
                 } else {
-                    build(&object)
+                    build(&object, DateTime::<Utc>::MAX_UTC)
                 };
+                // The object is as GitHub holds it now, so it can have changed after the window
+                // ended. It is stored at the window's end; holding it back would hold the whole
+                // stream, and a busy repository would never advance.
+                if let Built::Record(record) = &mut recovered {
+                    record.ts = record.ts.min(end);
+                }
                 self.add(projected, recovered, false);
             }
         }

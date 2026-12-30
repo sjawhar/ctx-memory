@@ -395,6 +395,12 @@ pub enum Event {
         graphql_items: u32,
         stopped: Option<&'static str>,
     },
+    /// The run reads an installed repository through the REST feed, and why the lane cannot
+    /// serve it.
+    RestFeed {
+        stream: String,
+        why: &'static str,
+    },
     /// The comment scan hit a paid REST limit before certifying the window.
     CommentScanLimit {
         stream: String,
@@ -433,6 +439,7 @@ impl Event {
             Self::ReviewRequest(_) => "review-request",
             Self::RepositoryRetired { .. } => "repository-retired",
             Self::RequestCounts { .. } => "request-counts",
+            Self::RestFeed { .. } => "rest-feed",
             Self::RepositoryCommentFallback { .. } => "repository-comment-fallback",
             Self::RepositoryCommentSecondHeld { .. } => "repository-comment-second-held",
             Self::CommentScanLimit { .. } => "comment-scan-limit",
