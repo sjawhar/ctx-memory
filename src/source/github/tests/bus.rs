@@ -333,6 +333,346 @@ fn missing_body_falls_back_to_rest_for_that_repo() -> Result<()> {
             assert_eq!(calls.iter().filter(|url| **url == feed).count(), 1);
             assert!(!calls.iter().any(|url| url.contains("/quiet/")));
             assert_eq!(pointers(&read), BTreeSet::from([format!("{STREAM}#7")]));
+            assert_eq!(
+                rest_feeds(&git)?,
+                [json!({"event":"rest-feed", "stream":STREAM, "why":"delivery-without-body"})]
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// A delivery as a listener that keeps no body of its kind publishes it: the listener's own
+/// summary alone.
+fn summarized(at: DateTime<Utc>, subject: &str, key: &str, summary: Value) -> Value {
+    let summary = with_field(
+        with_field(summary, "repo", json!("example-org/tasks")),
+        "repository_id",
+        json!("123"),
+    );
+    json!({"subject":format!("notifications.github.example-org.tasks.{subject}"),
+        "written_at_text":at.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+        "body":json!({"source":"github", "source_event_id":key,
+            "dedupe_key":format!("github.{key}"), "issued_at":at.timestamp_millis(),
+            "payload":summary.to_string()}).to_string()})
+}
+
+fn comment_summary(action: &str, id: u64) -> Value {
+    json!({"kind":"comment", "action":action, "number":"7", "parent_kind":"issue",
+        "url":format!("https://github.com/example-org/tasks/issues/7#issuecomment-{id}")})
+}
+
+fn object_url(path: &str) -> String {
+    format!("{}/repos/example-org/tasks/{path}", api_base())
+}
+
+fn raw_of(read: &SourceOutcome, pointer: &str) -> Result<Value> {
+    let record = read
+        .records
+        .iter()
+        .find(|record| record.pointer == pointer)
+        .with_context(|| format!("no record {pointer}"))?;
+    serde_json::to_value(record)?
+        .get("raw")
+        .cloned()
+        .with_context(|| format!("no raw data of {pointer}"))
+}
+
+fn rest_feeds(git: &FakeGithub) -> Result<Vec<Value>> {
+    let events = git
+        .logged
+        .borrow()
+        .iter()
+        .map(|event| serde_json::from_str::<Value>(&event.line()))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(events
+        .into_iter()
+        .filter(|event| event["event"] == "rest-feed")
+        .collect())
+}
+
+#[test]
+fn deliveries_without_a_body_read_only_the_objects_they_name() -> Result<()> {
+    scenario(
+        "deliveries_without_a_body_read_only_the_objects_they_name",
+        |now| {
+            let written = now - TimeDelta::minutes(2);
+            let created = comment_summary("created", 8);
+            let on_pull = json!({"kind":"comment", "action":"created", "number":"9", "parent_kind":"pr",
+                "url":"https://github.com/example-org/tasks/pull/9#discussion_r11"});
+            let opened = json!({"kind":"issue", "action":"opened", "number":"7",
+                "url":"https://github.com/example-org/tasks/issues/7"});
+            let gone = comment_summary("deleted", 12);
+            (
+                live(now),
+                vec![
+                    summarized(written, "issue.7.comment", "created", created.clone()),
+                    summarized(written, "issue.7.mention", "created", created),
+                    summarized(
+                        written,
+                        "issue.7.comment",
+                        "edited",
+                        comment_summary("edited", 8),
+                    ),
+                    summarized(written, "pr.9.comment", "on-pull", on_pull),
+                    summarized(written, "issue.7", "opened", opened),
+                    summarized(written, "issue.7.comment", "gone", gone),
+                ],
+            )
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            let changed = stamp(now - TimeDelta::minutes(3));
+            let [comment_url, review_comment_url, issue_url] =
+                ["issues/comments/8", "pulls/comments/11", "issues/7"].map(object_url);
+            git.page(&comment_url, page(vec![comment(8, &changed)]));
+            git.page(&review_comment_url, page(vec![comment(11, &changed)]));
+            git.page(&issue_url, page(vec![issue(7, &changed)]));
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            let mut calls = git.get_log.borrow().clone();
+            calls.sort();
+            assert_eq!(calls, [issue_url, comment_url, review_comment_url]);
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([
+                    format!("{STREAM}#7"),
+                    format!("{STREAM}#7/comment/8"),
+                    format!("{STREAM}#9/review-comment/11"),
+                ])
+            );
+            assert_eq!(rest_feeds(&git)?, Vec::<Value>::new());
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// A listener can keep only some fields of a body. A record made without the author's kind and
+/// the assignees would read a bot's pull request as a person's.
+#[test]
+fn a_body_without_the_author_kind_reads_its_object_alone() -> Result<()> {
+    scenario(
+        "a_body_without_the_author_kind_reads_its_object_alone",
+        |now| {
+            let kept =
+                |object: Value, login: &str| with_field(object, "user", json!({"login":login}));
+            let body = |body: Value| {
+                with_field(body, "repository", json!({"full_name":"example-org/tasks"}))
+            };
+            let written = now - TimeDelta::minutes(2);
+            (
+                live(now),
+                vec![
+                    row(
+                        written,
+                        "pr.9",
+                        "pull",
+                        "pull_request",
+                        body(
+                            json!({"action":"opened", "number":9, "pull_request":kept(pull(now), "a-dev")}),
+                        ),
+                    ),
+                    row(
+                        written,
+                        "pr.9.review",
+                        "review",
+                        "pull_request_review",
+                        body(json!({"action":"submitted", "pull_request":{"number":9},
+                            "review":kept(review(now, "approved"), "a-reviewer")})),
+                    ),
+                ],
+            )
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            let [pull_url, review_url] = ["issues/9", "pulls/9/reviews/10"].map(object_url);
+            git.page(&pull_url, page(vec![pull_rest(now)]));
+            git.page(&review_url, page(vec![review(now, "APPROVED")]));
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert_eq!(*git.get_log.borrow(), [pull_url, review_url]);
+            assert_eq!(
+                raw_of(&read, &format!("{STREAM}#9"))?,
+                json!({"author_type":"User", "state":"open", "assignees":["a-dev"]})
+            );
+            assert_eq!(
+                raw_of(&read, &format!("{STREAM}#9/review/10"))?,
+                json!({"author_type":"User"})
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// GitHub sends `null` for a deleted account. The body then says all it can of the author, but a
+/// listener that dropped the assignees has still dropped them.
+#[test]
+fn a_pull_request_body_without_assignees_reads_its_object_alone() -> Result<()> {
+    scenario(
+        "a_pull_request_body_without_assignees_reads_its_object_alone",
+        |now| {
+            let whole = with_field(pull(now), "user", Value::Null);
+            let mut kept = with_field(whole.clone(), "number", json!(10));
+            if let Some(fields) = kept.as_object_mut() {
+                fields.remove("assignees");
+            }
+            let opened = |number: u64, pull: Value| {
+                row(
+                    now - TimeDelta::minutes(2),
+                    &format!("pr.{number}"),
+                    &format!("pull-{number}"),
+                    "pull_request",
+                    json!({"action":"opened", "number":number, "repository":repository(), "pull_request":pull}),
+                )
+            };
+            (live(now), vec![opened(9, whole), opened(10, kept)])
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            let url = object_url("issues/10");
+            let tenth = with_field(pull_rest(now), "number", json!(10));
+            git.page(&url, page(vec![tenth]));
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert_eq!(*git.get_log.borrow(), [url]);
+            for number in [9, 10] {
+                let raw = raw_of(&read, &format!("{STREAM}#{number}"))?;
+                assert_eq!(raw.get("assignees"), Some(&json!(["a-dev"])), "#{number}");
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// A lane read that a budget stops stores nothing and starts again from the same place, so a
+/// window that names more objects than the budget covers goes through the feed, which keeps what
+/// it finished. A repository that has fallen behind is held to a smaller number, since the facts
+/// of its items cost requests too.
+#[test]
+fn a_window_that_names_more_objects_than_the_budget_covers_reads_the_feed() -> Result<()> {
+    let ids = [21, 22, 23, 24, 25];
+    scenario(
+        "a_window_that_names_more_objects_than_the_budget_covers_reads_the_feed",
+        |now| {
+            let row = |id: u64| {
+                summarized(
+                    now - TimeDelta::minutes(2),
+                    "issue.7.comment",
+                    &format!("comment-{id}"),
+                    comment_summary("created", id),
+                )
+            };
+            let mut rows = ids.map(row).to_vec();
+            // A deletion names an object, and nothing is read for it.
+            rows.extend((31..40).map(|id| {
+                summarized(
+                    now - TimeDelta::minutes(2),
+                    "issue.7.comment",
+                    &format!("gone-{id}"),
+                    comment_summary("deleted", id),
+                )
+            }));
+            (live(now), rows)
+        },
+        |now| {
+            for (budget, minutes, feed) in [(4, 5, true), (8, 5, false), (8, 45, true)] {
+                let (mut request, git) = fixture(now)?;
+                let cursor = stamp(now - TimeDelta::minutes(minutes));
+                let task = repo("example-org", "tasks");
+                git.page(&issues_url(&api_base(), &task, &cursor), page(Vec::new()));
+                request.cursors.insert(STREAM.to_owned(), cursor);
+                let changed = stamp(now - TimeDelta::minutes(3));
+                for id in ids {
+                    git.page(
+                        &object_url(&format!("issues/comments/{id}")),
+                        page(vec![comment(id, &changed)]),
+                    );
+                }
+                let mut config = config(vec![42], 60, 0);
+                config.repo_budget = budget;
+                run(&git, &request, &config)?;
+                let expected = if feed {
+                    vec![json!({"event":"rest-feed", "stream":STREAM, "why":"too-many-objects"})]
+                } else {
+                    Vec::new()
+                };
+                let case = format!("a budget of {budget}, {minutes} minutes behind");
+                assert_eq!(rest_feeds(&git)?, expected, "{case}");
+                let alone = git
+                    .get_log
+                    .borrow()
+                    .iter()
+                    .filter(|url| url.contains("/issues/comments/"))
+                    .count();
+                assert_eq!(alone, if feed { 0 } else { ids.len() }, "{case}");
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// GitHub answers a read of a transferred issue with the issue it became in the other repository.
+#[test]
+fn an_object_of_another_repository_makes_no_record() -> Result<()> {
+    scenario(
+        "an_object_of_another_repository_makes_no_record",
+        |now| {
+            let edited = json!({"kind":"issue", "action":"edited", "number":"7"});
+            (
+                live(now),
+                vec![summarized(
+                    now - TimeDelta::minutes(2),
+                    "issue.7",
+                    "edited",
+                    edited,
+                )],
+            )
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            let moved = with_field(
+                issue(41, &stamp(now - TimeDelta::minutes(1))),
+                "url",
+                json!("https://api.github.com/repos/example-org/elsewhere/issues/41"),
+            );
+            git.page(&object_url("issues/7"), page(vec![moved]));
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert!(read.records.is_empty());
+            assert_eq!(cursor_of(&read, STREAM)?, Some(stamp(live(now))));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// The object is read after the window ended, so a busy one has often changed again by then.
+#[test]
+fn an_object_changed_after_the_window_ended_does_not_hold_its_stream() -> Result<()> {
+    scenario(
+        "an_object_changed_after_the_window_ended_does_not_hold_its_stream",
+        |now| {
+            (
+                live(now),
+                vec![summarized(
+                    now - TimeDelta::minutes(2),
+                    "issue.7.comment",
+                    "edited",
+                    comment_summary("edited", 8),
+                )],
+            )
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            git.page(
+                &object_url("issues/comments/8"),
+                page(vec![comment(8, &stamp(now + TimeDelta::minutes(1)))]),
+            );
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert_eq!(cursor_of(&read, STREAM)?, Some(stamp(live(now))));
+            let times: Vec<_> = read.records.iter().map(|record| record.ts).collect();
+            assert_eq!(times, [now]);
             Ok(())
         },
     )?;
