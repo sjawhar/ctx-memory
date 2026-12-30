@@ -23,9 +23,10 @@
 //! GitHub's REST API is read for an installed repository only where the lane cannot serve it
 //! ([`bus::Run::select`]): a one-time backfill of a stream with no cursor or a cursor older than
 //! the lane's first row, which goes on until that read finishes; a rewind; a window holding a
-//! delivery with no body and nothing that names its object; the facts of the items a delivery
-//! names; the object a delivery names without the body a record needs; and the commits of a push the delivery truncates
-//! or that starts a branch. Public repositories that no installation lists are read through
+//! delivery with no body and nothing that names its object, or naming more objects to read
+//! alone than the request budget covers; the facts of the items a delivery names; the object
+//! a delivery names without the body a record needs; and the commits of a push the delivery
+//! truncates or that starts a branch. Public repositories that no installation lists are read through
 //! REST as before.
 //!
 //! For those REST reads the run guards the App's rate limit, which other clients of the App
@@ -746,11 +747,9 @@ struct RepositoryPass<'a> {
 }
 
 impl<'a> RepositoryPass<'a> {
-    /// How many objects a run may read alone for one repository of the lane: three quarters of
-    /// the requests it can spend there. The rest is for the facts and commits of the window.
-    fn objects_read_alone(&self) -> usize {
-        let budget = self.repo_budget.min(self.config.request_budget);
-        usize::try_from(budget - budget / 4).unwrap_or(usize::MAX)
+    /// The most REST requests a run spends on one repository.
+    fn requests(&self) -> u32 {
+        self.repo_budget.min(self.config.request_budget)
     }
 
     fn comment_mode(&self, repo: &Repo, stream: &str) -> collect::CommentMode<'a> {
@@ -810,9 +809,9 @@ fn read_repositories<C: GithubApi + ?Sized>(
         let selection = if pass.uninstalled_ids.contains(&repo.id) {
             None
         } else {
-            let selected =
-                pass.events
-                    .select(repo, request, &state.events, pass.objects_read_alone());
+            let selected = pass
+                .events
+                .select(repo, request, &state.events, pass.requests());
             let end = selected.end;
             Some((selected, end))
         };

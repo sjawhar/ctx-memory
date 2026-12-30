@@ -149,6 +149,10 @@ impl Projection<'_> {
                 .lookup(self.repo)
                 .context("GitHub omission marker does not name its follow-up")?;
             for object in read(lookup)? {
+                // GitHub answers for a transferred issue with the issue it became elsewhere.
+                if !belongs(&object, self.repo) {
+                    continue;
+                }
                 // The named pull lookup is already an issue object from the REST issue feed.
                 let mut recovered = if item.kind == Kind::Pull {
                     issue_built(&object, self.repo, scheme, DateTime::<Utc>::MAX_UTC)
@@ -249,6 +253,15 @@ impl Projection<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether an object GitHub returned is one of `repo`, by the address it gives for itself.
+fn belongs(object: &Value, repo: &Repo) -> bool {
+    let place = format!("/repos/{}/{}/", repo.owner, repo.name).to_ascii_lowercase();
+    object
+        .get("url")
+        .and_then(Value::as_str)
+        .is_none_or(|url| url.to_ascii_lowercase().contains(&place))
 }
 
 struct Item<'a> {

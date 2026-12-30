@@ -545,51 +545,102 @@ fn a_pull_request_body_without_assignees_reads_its_object_alone() -> Result<()> 
     Ok(())
 }
 
-/// A window that names more objects than the repository's request budget covers is passed in
-/// more than one run, and each run moves the cursor on.
+/// A lane read that a budget stops stores nothing and starts again from the same place, so a
+/// window that names more objects than the budget covers goes through the feed, which keeps what
+/// it finished. A repository that has fallen behind is held to a smaller number, since the facts
+/// of its items cost requests too.
 #[test]
-fn a_window_past_the_request_budget_is_read_in_steps() -> Result<()> {
+fn a_window_that_names_more_objects_than_the_budget_covers_reads_the_feed() -> Result<()> {
     let ids = [21, 22, 23, 24, 25];
-    let written = |now: DateTime<Utc>, id: u64| {
-        now - TimeDelta::seconds(470 - 10 * i64::try_from(id).unwrap_or_default())
-    };
     scenario(
-        "a_window_past_the_request_budget_is_read_in_steps",
+        "a_window_that_names_more_objects_than_the_budget_covers_reads_the_feed",
         |now| {
             let row = |id: u64| {
                 summarized(
-                    written(now, id),
+                    now - TimeDelta::minutes(2),
                     "issue.7.comment",
                     &format!("comment-{id}"),
                     comment_summary("created", id),
                 )
             };
-            (live(now), ids.map(row).to_vec())
+            let mut rows = ids.map(row).to_vec();
+            // A deletion names an object, and nothing is read for it.
+            rows.extend((31..40).map(|id| {
+                summarized(
+                    now - TimeDelta::minutes(2),
+                    "issue.7.comment",
+                    &format!("gone-{id}"),
+                    comment_summary("deleted", id),
+                )
+            }));
+            (live(now), rows)
+        },
+        |now| {
+            for (budget, minutes, feed) in [(4, 5, true), (8, 5, false), (8, 45, true)] {
+                let (mut request, git) = fixture(now)?;
+                let cursor = stamp(now - TimeDelta::minutes(minutes));
+                let task = repo("example-org", "tasks");
+                git.page(&issues_url(&api_base(), &task, &cursor), page(Vec::new()));
+                request.cursors.insert(STREAM.to_owned(), cursor);
+                let changed = stamp(now - TimeDelta::minutes(3));
+                for id in ids {
+                    git.page(
+                        &object_url(&format!("issues/comments/{id}")),
+                        page(vec![comment(id, &changed)]),
+                    );
+                }
+                let mut config = config(vec![42], 60, 0);
+                config.repo_budget = budget;
+                run(&git, &request, &config)?;
+                let expected = if feed {
+                    vec![json!({"event":"rest-feed", "stream":STREAM, "why":"too-many-objects"})]
+                } else {
+                    Vec::new()
+                };
+                let case = format!("a budget of {budget}, {minutes} minutes behind");
+                assert_eq!(rest_feeds(&git)?, expected, "{case}");
+                let alone = git
+                    .get_log
+                    .borrow()
+                    .iter()
+                    .filter(|url| url.contains("/issues/comments/"))
+                    .count();
+                assert_eq!(alone, if feed { 0 } else { ids.len() }, "{case}");
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// GitHub answers a read of a transferred issue with the issue it became in the other repository.
+#[test]
+fn an_object_of_another_repository_makes_no_record() -> Result<()> {
+    scenario(
+        "an_object_of_another_repository_makes_no_record",
+        |now| {
+            let edited = json!({"kind":"issue", "action":"edited", "number":"7"});
+            (
+                live(now),
+                vec![summarized(
+                    now - TimeDelta::minutes(2),
+                    "issue.7",
+                    "edited",
+                    edited,
+                )],
+            )
         },
         |now| {
             let (request, git) = fixture(now)?;
-            for id in ids {
-                let changed = stamp(written(now, id));
-                git.page(
-                    &object_url(&format!("issues/comments/{id}")),
-                    page(vec![comment(id, &changed)]),
-                );
-            }
-            let mut config = config(vec![42], 60, 0);
-            config.repo_budget = 4;
-            let first = run(&git, &request, &config)?;
-            let comments = |ids: &[u64]| -> BTreeSet<String> {
-                ids.iter()
-                    .map(|id| format!("{STREAM}#7/comment/{id}"))
-                    .collect()
-            };
-            assert_eq!(pointers(&first), comments(&[21, 22, 23]));
-            let mut next = next_request(&request, &first)?;
-            next.window_end = now;
-            let second = run(&git, &next, &config)?;
-            assert_eq!(pointers(&second), comments(&[24, 25]));
-            assert_eq!(cursor_of(&second, STREAM)?, Some(stamp(live(now))));
-            assert_eq!(git.get_log.borrow().len(), ids.len());
+            let moved = with_field(
+                issue(41, &stamp(now - TimeDelta::minutes(1))),
+                "url",
+                json!("https://api.github.com/repos/example-org/elsewhere/issues/41"),
+            );
+            git.page(&object_url("issues/7"), page(vec![moved]));
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            assert!(read.records.is_empty());
+            assert_eq!(cursor_of(&read, STREAM)?, Some(stamp(live(now))));
             Ok(())
         },
     )?;

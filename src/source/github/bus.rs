@@ -450,19 +450,26 @@ impl Payload {
     /// The kind of a delivery without GitHub's event name: what the listener's own summary says
     /// it is, or else what its subject says.
     fn delivery_kind(&self, subject_kind: &str, tail: Option<&str>) -> Kind {
-        match (self.kind.as_str(), subject_kind, tail) {
-            (_, "pr", Some("checks")) => Kind::Check,
-            ("repository", _, _) => Kind::Repository,
-            ("installation" | "installation_repositories", _, _) => Kind::Installation,
-            ("ci" | "checks" | "stream" | "workflow" | "job", _, _) => Kind::Other,
-            ("comment", _, _) if self.url.contains(REVIEW_COMMENT_ANCHOR) => Kind::ReviewComment,
-            ("comment", _, _) | (_, "mention", _) => Kind::Comment,
-            ("sub_issue", _, _) => Kind::SubIssue,
-            ("review", _, _) => Kind::Review,
-            ("issue", _, _) | (_, "issue", _) => Kind::Issue,
-            ("pr", _, _) | (_, "pr", _) => Kind::Pull,
-            (_, "push", _) => Kind::Push,
-            _ => Kind::Other,
+        if (subject_kind, tail) == ("pr", Some("checks")) {
+            return Kind::Check;
+        }
+        match self.kind.as_str() {
+            "repository" => Kind::Repository,
+            "installation" | "installation_repositories" => Kind::Installation,
+            "ci" | "checks" | "stream" | "workflow" | "job" => Kind::Other,
+            "comment" if self.url.contains(REVIEW_COMMENT_ANCHOR) => Kind::ReviewComment,
+            "comment" => Kind::Comment,
+            "sub_issue" => Kind::SubIssue,
+            "review" => Kind::Review,
+            "issue" => Kind::Issue,
+            "pr" => Kind::Pull,
+            _ => match subject_kind {
+                "issue" => Kind::Issue,
+                "pr" => Kind::Pull,
+                "mention" => Kind::Comment,
+                "push" => Kind::Push,
+                _ => Kind::Other,
+            },
         }
     }
 
@@ -774,40 +781,36 @@ impl Event {
 
     /// The object the run reads alone for the delivery, when it reads one.
     fn reads_alone(&self) -> Option<(u64, &str)> {
-        let named = self.omitted.as_ref().filter(|_| {
-            matches!(
-                self.kind,
-                Kind::Issue
-                    | Kind::SubIssue
-                    | Kind::Pull
-                    | Kind::Comment
-                    | Kind::Review
-                    | Kind::ReviewComment
-            )
+        let named = self.omitted.as_ref().filter(|named| {
+            let gone = named.action == "deleted"
+                || named.action == "transferred" && self.kind == Kind::Issue;
+            !gone
+                && matches!(
+                    self.kind,
+                    Kind::Issue
+                        | Kind::SubIssue
+                        | Kind::Pull
+                        | Kind::Comment
+                        | Kind::Review
+                        | Kind::ReviewComment
+                )
         })?;
         Some((named.number.as_ref()?.value()?, &named.object_id))
     }
 }
 
-/// Where a run's read of a repository ends so that it reads at most `most` objects alone: before
-/// the first delivery past `watermark` that names one more, or else at `end`. A read that spends
-/// the repository's request budget stores nothing and starts from the same watermark again, so
-/// without this a window that names more objects than the budget covers would never be passed.
-fn affordable_end(
-    events: &[&Event],
-    watermark: DateTime<Utc>,
-    end: DateTime<Utc>,
-    most: usize,
-) -> DateTime<Utc> {
-    let mut named = BTreeSet::new();
-    for event in events {
-        named.extend(event.reads_alone());
-        let before = event.at - TimeDelta::milliseconds(1);
-        if named.len() > most && before > watermark {
-            return before.min(end);
-        }
-    }
-    end
+/// How many objects a run reads alone for one repository when it can spend `requests` there. A
+/// lane read that a budget stops stores nothing and starts from the same watermark again, while
+/// the REST feed keeps what it finished, so a window past this goes through the feed. An object
+/// costs its own read, and its item's facts at most two more: a repository that has fallen
+/// behind, as one does when its lane reads stop, is held to what covers all three.
+fn affordable(requests: u32, recent: bool) -> usize {
+    let objects = if recent {
+        requests - requests / 4
+    } else {
+        requests / 4
+    };
+    usize::try_from(objects).unwrap_or(usize::MAX)
 }
 
 /// The lower-case login of the organization a delivery names, else of its subject's owner.
@@ -995,15 +998,15 @@ impl Run {
     /// published cursor still matches, or else the cursor's own time, to [`Window::end`]. The
     /// repository is read through the REST feed instead ([`Selection::fallback`]) only where
     /// the lane cannot serve it: it has no cursor, its watermark is older than the lane's first
-    /// row, a REST read of it stopped part way or a rewind asked for one, or a delivery in its
-    /// window has no body and nothing that names its object. The read ends earlier where the
-    /// window would name more than `most` objects to read alone ([`affordable_end`]).
+    /// row, a REST read of it stopped part way or a rewind asked for one, a delivery in its
+    /// window has no body and nothing that names its object, or the window names more objects
+    /// to read alone than `requests`, the most the run can spend on it, covers ([`affordable`]).
     pub(super) fn select<'a>(
         &'a self,
         repo: &Repo,
         request: &FetchRequest,
         saved: &'a BTreeMap<String, super::cursor_state::EventCursor>,
-        most: usize,
+        requests: u32,
     ) -> Selection<'a> {
         let stream = stream_id(repo);
         let position = position(request, repo);
@@ -1014,7 +1017,7 @@ impl Run {
         let watermark = watermark(request, saved, repo);
         let from = watermark.unwrap_or(self.window.to) - OVERLAP;
         let end = watermark.map_or(self.window.to, |watermark| self.window.end(watermark));
-        let mut events: Vec<_> = self
+        let events: Vec<_> = self
             .batch
             .events(repo)
             .filter(|event| {
@@ -1024,23 +1027,27 @@ impl Run {
                     && !previous.is_some_and(|previous| previous.seen.contains_key(&event.key))
             })
             .collect();
-        events.sort_by_key(|event| event.at);
-        let end = watermark.map_or(end, |watermark| {
-            affordable_end(&events, watermark, end, most)
-        });
-        events.retain(|event| event.at <= end);
         let unfinished = |position: &Position| {
             position.after.is_some()
                 || position.past != 0
                 || position.reading.is_some()
                 || position.resume != position.stored
         };
+        let named: BTreeSet<_> = events
+            .iter()
+            .filter_map(|event| event.reads_alone())
+            .collect();
         let fallback = match (watermark, &position) {
             (None, _) => Some("no-cursor"),
             (Some(watermark), _) if !self.window.can_resume(watermark) => Some("before-the-lane"),
             (_, Some(position)) if position.rewound => Some("rewind"),
             (_, Some(position)) if unfinished(position) => Some("unfinished-read"),
             _ if events.iter().any(|event| event.missing_body()) => Some("delivery-without-body"),
+            (Some(watermark), _)
+                if named.len() > affordable(requests, self.window.recent(watermark)) =>
+            {
+                Some("too-many-objects")
+            }
             _ => None,
         };
         Selection {
