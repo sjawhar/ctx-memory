@@ -46,9 +46,14 @@ fn revisit_answer(input: &Value) -> Value {
     })
 }
 
-/// A revisit answer of `verdict` and `status` citing `cites`, each an id and its quote.
+/// A revisit answer of `verdict` and `status` citing `cites`, each an id and its quote, with one
+/// part of the record for each, which that entry settles.
 fn says(verdict: &str, status: &str, line: &str, cites: &[(&str, &str)]) -> Value {
     revisit_answer(&json!({
+        "parts": cites
+            .iter()
+            .map(|(id, _)| json!({"part": "The widget order", "settled_by": id}))
+            .collect::<Vec<_>>(),
         "verdict": verdict,
         "status": status,
         "tracked_by": [],
