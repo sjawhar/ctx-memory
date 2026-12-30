@@ -89,6 +89,7 @@ use crate::extract::model::Model;
 use crate::extract_toml::EXTRACT_FILE;
 use crate::open::{is_listed, OpenKind};
 use crate::output::{self, printable, Outcome, Sink};
+use crate::pointer::Schemes;
 use crate::protocol::{self, Refused};
 use crate::remote::{Client, Written};
 use crate::tree::Doc;
@@ -117,6 +118,24 @@ pub const REVISITED: &str = "Revisited:";
 /// [`REVISITED`] line. An open record that holds one was reopened after the judge closed it: the
 /// judge closes it again only on evidence newer than that line, and the hourly judge does not.
 pub const REVISIT_CLOSED: &str = "Revisited and closed:";
+
+/// `text` with no source pointer in it: `github:acme/widgets#12` reads `acme/widgets#12`. The
+/// server takes each pointer in a record for a citation and refuses the write of one whose message
+/// its store does not hold, as of most items a record names, so what a pass writes about an item
+/// names it in this form.
+fn uncited(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut end = 0;
+    for found in Schemes::new([]).find_all(text) {
+        plain.push_str(text.get(end..found.start).unwrap_or_default());
+        let pointer = text.get(found.start..found.end).unwrap_or_default();
+        let (_, locator) = pointer.split_once(':').unwrap_or_default();
+        plain.push_str(locator.trim_start_matches('/'));
+        end = found.end;
+    }
+    plain.push_str(text.get(end..).unwrap_or_default());
+    plain
+}
 
 /// Whether `line` is one `ctx settle` wrote with the model's words ([`STILL_OPEN`],
 /// [`REVISITED`], [`REVISIT_CLOSED`]): it names nothing the record tracks or rests on, so no
@@ -915,7 +934,9 @@ impl Pass<'_> {
                 };
                 lines.push(format!(
                     "{CLOSED_BY_STATE} {} is {} (read {})",
-                    item.reference, item.status, self.read_date
+                    uncited(&item.reference),
+                    item.status,
+                    self.read_date
                 ));
                 sources.push(source.as_str());
             }
