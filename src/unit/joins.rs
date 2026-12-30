@@ -5,7 +5,8 @@
 //!    channel, GitHub repository or Gmail thread that an open record cites, and the message is
 //!    on or after a day the record names (`due`, `revisit_by` or `date`), comparing UTC days.
 //! 2. Reference: the message names an item an open record or a meeting cites: a pointer,
-//!    `owner/repo#N`, a GitHub, Slack or Drive link, or a key the record's `tracked_by` names.
+//!    `owner/repo#N`, a GitHub, Slack or Drive link, or a key the record's `tracked_by` names. In
+//!    a GitHub message `#N` alone is an item of the message's own repository.
 //! 3. Meeting series: the message is a meeting's Gemini notes (by the stored `title` field), a
 //!    transcript of a stream `extract.toml` names (by the recording start its text names, else
 //!    its stored time), or a Calendar event. Notes and transcripts join the event their time is
@@ -91,6 +92,10 @@ pub(crate) struct Joined {
 static ITEM_SHORTHAND: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(r"(?:^|[^A-Za-z0-9_./:-])([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+)#([0-9]+)\b")
 });
+
+/// `#N` written as text: in a GitHub message, item N of the message's own repository.
+static OWN_ITEM: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"(?:^|[^A-Za-z0-9_/&#.-])#([0-9]+)\b"));
 
 /// A GitHub issue or pull request link.
 static GITHUB_LINK: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
@@ -258,7 +263,12 @@ fn same_author(
 }
 
 /// The thread keys of the items `text` names, by every form join 2 reads but tracker keys.
-fn named_items(sources: &Sources<'_>, text: &str) -> Result<BTreeSet<String>> {
+/// `repository` is the one a GitHub message is in, whose items it may name by number alone.
+fn named_items(
+    sources: &Sources<'_>,
+    repository: Option<&str>,
+    text: &str,
+) -> Result<BTreeSet<String>> {
     let mut pointers: Vec<String> = cited_pointers(text, sources.schemes).into_iter().collect();
     let schemes = |kind: &str| {
         sources
@@ -280,6 +290,15 @@ fn named_items(sources: &Sources<'_>, text: &str) -> Result<BTreeSet<String>> {
                         repository.as_str(),
                         number.as_str()
                     ));
+                }
+            }
+        }
+    }
+    if let Some(repository) = repository {
+        for captures in pattern(&OWN_ITEM, "the own item pattern")?.captures_iter(text) {
+            if let Some(number) = captures.get(1) {
+                for scheme in &github {
+                    pointers.push(format!("{scheme}:{repository}#{}", number.as_str()));
                 }
             }
         }
@@ -316,7 +335,11 @@ fn references(
             Some(title) => format!("{title}\n{}", record.text),
             None => record.text.clone(),
         };
-        for item in named_items(sources, &text)? {
+        let repository = match sources.kind(&message.source) {
+            Some("github") => record.stream.strip_prefix("github:"),
+            _ => None,
+        };
+        for item in named_items(sources, repository, &text)? {
             if item != key {
                 items.entry(item).or_default().push(pointer);
             }

@@ -220,6 +220,77 @@ fn join_two_finds_the_records_of_the_items_a_new_message_names() -> Result<()> {
     Ok(())
 }
 
+/// Join 2 in a GitHub message, whose stream is `github:owner/repo`: `#7` is item 7 of that
+/// repository, as GitHub links it. In another repository's message it is that repository's item,
+/// in a Slack post it is none, and neither `step#7` nor `#70` is `#7`.
+#[test]
+fn join_two_reads_a_bare_number_as_an_item_of_the_messages_own_repository() -> Result<()> {
+    let widgets = "github:example-org/widgets#8/comment/801";
+    let gears = "github:example-org/gears#9/comment/901";
+    let slack = "slack:C0EXAMPLE05/1793372400.000100";
+    let at = "2026-11-03T09:00:00Z";
+    let comment = |pointer: &str, stream: &str, text: &str| {
+        with(
+            message(pointer, stream, at, "ada", text),
+            &json!({ "label": "comment" }),
+        )
+    };
+    let post = |text: &str| slack_post("C0EXAMPLE05", "1793372400.000100", at, "Bo", "U0BO", text);
+    let own = |text: &str| {
+        (
+            "github",
+            comment(widgets, "github:example-org/widgets", text),
+        )
+    };
+    let cases = [
+        (widgets, own("Follow-ups from #7 (ticket 12)."), true),
+        (widgets, own("(#7) is merged."), true),
+        (widgets, own("#7"), true),
+        (widgets, own("See step#7 and #70."), false),
+        (
+            gears,
+            (
+                "github",
+                comment(gears, "github:example-org/gears", "Follow-ups from #7."),
+            ),
+            false,
+        ),
+        (slack, ("slack", post("Follow-ups from #7.")), false),
+    ];
+    for (key, new, joins) in cases {
+        let f = Fixture::new()?;
+        f.window(
+            "20261102T100000Z-0000",
+            &[(
+                "github",
+                github(ISSUE, "issue", "2026-11-01T09:00:00Z", "grace", "A crash."),
+            )],
+        )?;
+        f.record(
+            "questions/widgets.md",
+            &format!("---\ntype: question\nstatus: open\nquestion: Is it done?\nsource: {ISSUE}\n---\nAsked.\n"),
+        )?;
+        let shown = new.1.to_string();
+        f.window("20261103T100000Z-0000", &[new])?;
+        let (unit, _) = f.unit(key, &[])?;
+        if joins {
+            assert_eq!(
+                paths(&unit, "candidates")?,
+                vec!["questions/widgets.md".to_owned()],
+                "{shown}"
+            );
+            assert_eq!(
+                unit.pointer("/candidates/0/found_by"),
+                Some(&json!([{ "join": "reference", "message": key }])),
+                "{shown}"
+            );
+        } else {
+            assert!(array(&unit, "candidates")?.is_empty(), "{shown}: {unit}");
+        }
+    }
+    Ok(())
+}
+
 /// Every message that fires join 1 or join 2 is recorded, not only the first: Ana's post and
 /// her later reply in its thread both fire join 1 for the record of her earlier post in the
 /// channel, and both name the issue, so both fire join 2 for the issue's record. Check 5 lets
