@@ -101,7 +101,7 @@ def extract_covered($key):
 	| if length == 1 and (.[0].covered_through | minted_window_id) then .[0].covered_through else null end;
 
 # The readings a run gives its threads, from an array of its JSON lines: thread mode prints an
-# `extract_again` line where it starts to read the held threads of a page once more, so a thread
+# `extract_again` line where it starts to read the threads held so far once more, so a thread
 # has at most one `extract_end` line in each reading, and extract_covered judges each alone.
 def readings:
 	reduce .[] as $line ([[]]; if $line.type == "extract_again" then . + [[]] else .[-1] += [$line] end);

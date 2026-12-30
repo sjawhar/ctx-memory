@@ -73,6 +73,7 @@ ctx() {
         case "${2-}" in
         advance)
             [ -f "$TEST_ROOT/marker-stuck" ] || printf '%s\n' "$3" > "$TEST_ROOT/marker"
+            wc -l < "$TEST_ROOT/calls" | tr -d ' ' >> "$TEST_ROOT/moved-after"
             printf 'advance %s\n' "$3" >> "$TEST_ROOT/moves" ;;
         page) printf 'page %s %s\n' "$3" "$4" >> "$TEST_ROOT/moves" ;;
         show) jq -nc --arg w "$(cat "$TEST_ROOT/marker" 2>/dev/null || :)" '{data:{marker: (if $w=="" then null else {window:$w} end)}}' ;;
@@ -254,7 +255,8 @@ fn entry_name(key: &str) -> String {
 /// A scratch directory that holds what the stand-in `ctx` reads (the pending page, the outcomes
 /// and coverage it gives each thread, the entries the server holds) and what it notes: `calls`
 /// (each extracted key), `events` (each extract's start and end), `unit-reads`, `releases`,
-/// `moves` (each marker move) and `starved`.
+/// `moves` (each marker move), `moved-after` (how many extracts had started at each advance) and
+/// `starved`.
 pub(crate) struct Harness {
     pub(crate) root: PathBuf,
 }

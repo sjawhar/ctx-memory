@@ -226,12 +226,12 @@ thread_passable_windows() {
 }
 
 # Extracts each pending thread, oldest pending window first, and moves the marker past the windows
-# the extracts' entries cover, page by page. A thread held or failed is read once more, alone, once
-# every other thread of its page has ended: most holds are a record another worker changed twice
-# while the thread was read, or an answer the next call gets right, and only a thread that fails
-# twice fails the run. The `extract_again` line parts the two readings for who reads the job log.
-# `ctx extract` itself skips a thread whose entry already names its present versions. A key that is not a thread key is named and never
-# extracted, so only its own windows wait. A marker move after which `ctx pending` answers the
+# the extracts' entries cover, page by page. Once the marker can move no further, each thread held or
+# failed so far is read once more, one at a time, so that no covered window waits for it: most holds
+# are a record another worker changed twice while the thread was read, or an answer the next call gets
+# right, and only a thread that fails twice fails the run. The `extract_again` line parts the readings
+# for who reads the job log. `ctx extract` itself skips a thread whose entry already names its present
+# versions. A key that is not a thread key is named and never extracted, so only its own windows wait. A marker move after which `ctx pending` answers the
 # same first window and page stops the run, which would otherwise move the marker again and
 # again until the job's time runs out.
 run_threads() {
@@ -239,6 +239,7 @@ run_threads() {
 	coverage='{}'
 	extract_number=1
 	run_status=0
+	held_keys=
 	while :; do
 		if ! printf '%s' "$pending" | jq -e '
 			(.data.windows | type == "array") and (.data.threads | type == "array") and
@@ -266,16 +267,21 @@ run_threads() {
 		attempted="$(printf '%s\n' "$pending" "$attempted" | jq -cs '.[1] + [.[0].data.threads[].thread_key] | unique')" || return 1
 		if [ -n "$keys" ]; then
 			extract_pool "$keys" "${CTX_EXTRACT_WORKERS:-4}" || return 1
-			if [ -n "$pool_failed" ]; then
-				printf '%s' "$pool_failed" | jq -Rnc '{type: "extract_again", threads: ([inputs] | length)}' || return 1
-				extract_pool "$pool_failed" 1 || return 1
-				[ -z "$pool_failed" ] || run_status=1
-			fi
+			held_keys="$held_keys$pool_failed"
 		fi
-		[ "${replay_mode:-false}" != true ] || break
-		passable="$(thread_passable_windows "$coverage")" || return 1
-		moves="$(marker_action "$pending" "$passable")" || return 1
-		[ -n "$moves" ] || break
+		moves=
+		if [ "${replay_mode:-false}" != true ]; then
+			passable="$(thread_passable_windows "$coverage")" || return 1
+			moves="$(marker_action "$pending" "$passable")" || return 1
+		fi
+		if [ -z "$moves" ]; then
+			[ -n "$held_keys" ] || break
+			printf '%s' "$held_keys" | jq -Rnc '{type: "extract_again", threads: ([inputs] | length)}' || return 1
+			extract_pool "$held_keys" 1 || return 1
+			held_keys=
+			[ -z "$pool_failed" ] || run_status=1
+			continue
+		fi
 		moved_from="$pending"
 		move_marker "$moves" || return 1
 		read_thread_pending || return 1

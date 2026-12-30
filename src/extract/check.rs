@@ -95,8 +95,8 @@ pub fn check(unit: &Unit, verdict: &Verdict, disposed: &[String], config: &Confi
 /// `answer` without what `reasons` refuse, when they are nothing but duplicates ([`new_record`]) and
 /// states that undo a status ([`undone_by_an_older_message`]); none otherwise. The messages a
 /// duplicate quotes are ones given records already cite, so each new one among them that the answer
-/// does not dispose of is, as `already-recorded`. A record that loses its state keeps its status, and
-/// the state's words as evidence.
+/// does not dispose of is, as `already-recorded`. A record that loses its state keeps its status and
+/// loses the field changes the same message gives, whose words, like the state's, stay as evidence.
 #[must_use]
 pub fn without_refused(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Option<Value> {
     if reasons.is_empty()
@@ -120,11 +120,25 @@ pub fn without_refused(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Optio
         let verdict = verdict.as_object_mut()?;
         verdict.remove("state");
         let pointer = verdict.remove("state_pointer")?;
-        let quote = verdict.remove("state_quote")?;
-        verdict
-            .get_mut("evidence")?
-            .as_array_mut()?
-            .push(json!({"pointer": pointer, "quote": quote, "bears": "progress"}));
+        let mut quotes = vec![verdict.remove("state_quote")?];
+        if let Some(changes) = verdict.get_mut("changes").and_then(Value::as_array_mut) {
+            changes.retain(|change| {
+                let kept = change.get("pointer") != Some(&pointer);
+                if !kept {
+                    quotes.extend(change.get("quote").cloned());
+                }
+                kept
+            });
+        }
+        let evidence = verdict.get_mut("evidence")?.as_array_mut()?;
+        for quote in quotes {
+            let held = |given: &Value| {
+                given.get("pointer") == Some(&pointer) && given.get("quote") == Some(&quote)
+            };
+            if !evidence.iter().any(held) {
+                evidence.push(json!({"pointer": pointer, "quote": quote, "bears": "progress"}));
+            }
+        }
     }
     let new_records = answer.get_mut("new_records")?.as_array_mut()?;
     let mut pointers: Vec<Value> = Vec::new();
@@ -464,7 +478,9 @@ fn older_than_first_source(
 /// older than the newest one of the thread that the record cites and the unit leaves out, or than the
 /// newest one of another thread that it cites, makes it `open` or `deferred`, or `decided` once it was
 /// superseded or closed: threads are read in any order, so an older one may be read last. The message
-/// that heads the thread is older than every other one of it, whatever time it bears.
+/// that heads the thread is older than every other one of it, whatever time it bears. Against another
+/// thread, a GitHub issue or pull request with no comment has only the time of its last change, so its
+/// words pass as that new.
 fn undone_by_an_older_message(
     unit: &Unit,
     given: &Given<'_>,

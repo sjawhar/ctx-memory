@@ -718,7 +718,9 @@ fi
     /// `w-fail-at` names. A replay stands in for thread mode as runner/lib/threads.sh runs it: it
     /// notes the threads it was given in `replays` and its settings in `env-<execution>`, prints
     /// `errors-<run>` on its standard error and `stdout-<run>` on its standard output, and runs
-    /// `ctx extract --replay --session <execution> --first <K> <key>` for each key in turn.
+    /// `ctx extract --replay --session <execution> --first <K> <key>` for each key in turn. With
+    /// `held-once` there at its start, it then prints the `extract_again` line and runs each that
+    /// failed once more, as thread mode always does.
     const RUNNER: &str = r#"#!/bin/sh
 set -eu
 echo "$CTX_EXECUTION|${CTX_LEASE_BUCKET-}|$HOME|${CTX_RUNNER_ROOT-}|$CTX_DATA_DIR|$*" >> "$TEST_ROOT/runs"
@@ -768,13 +770,24 @@ run="${CTX_EXECUTION#trial-}"
 [ ! -f "$TEST_ROOT/errors-$run" ] || cat "$TEST_ROOT/errors-$run" >&2
 [ ! -f "$TEST_ROOT/stdout-$run" ] || cat "$TEST_ROOT/stdout-$run"
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/hold-b" ]; then : > "$TEST_ROOT/b-started"; { held=0; while [ ! -e "$TEST_ROOT/release-b" ] && [ "$held" -lt 6000 ]; do sleep 0.1; held=$((held + 1)); done; } > /dev/null 2>&1; : > "$TEST_ROOT/b-ended"; fi
-status=0 n=1
-while IFS= read -r key; do
- [ -n "$key" ] || continue
- ctx extract --replay --session "$CTX_EXECUTION" --first "$n" "$key" || status=1
- n=$((n + 1))
-done < "$2"
-exit "$status"
+n=1
+again=false; [ ! -f "$TEST_ROOT/held-once" ] || again=true
+read_each() {
+ failed=
+ while IFS= read -r key; do
+  [ -n "$key" ] || continue
+  ctx extract --replay --session "$CTX_EXECUTION" --first "$n" "$key" || failed="$failed$key
+"
+  n=$((n + 1))
+ done < "$1"
+}
+read_each "$2"
+if [ "$again" = true ] && [ -n "$failed" ]; then
+ printf '%s' "$failed" > "$TEST_ROOT/again-$run"
+ jq -Rnc '{type:"extract_again",threads:([inputs]|length)}' < "$TEST_ROOT/again-$run"
+ read_each "$TEST_ROOT/again-$run"
+fi
+[ -z "$failed" ]
 "#;
 
     /// Stops a trial whose wait failed with `stall`, and says `why` with what the trial wrote to

@@ -604,6 +604,7 @@ fn no_older_message_undoes_a_settled_record() -> Result<()> {
 /// names no such time, and an older one still settles a deferred record.
 #[test]
 fn no_message_older_than_one_of_another_thread_undoes_a_status() -> Result<()> {
+    const CHANGED: &str = "launches on November 12, as planned.";
     let later = Some("2026-10-30T11:00:01Z");
     for (kind, status, state, elsewhere, refused) in [
         ("commitment", "completed", "open", later, true),
@@ -634,7 +635,15 @@ fn no_message_older_than_one_of_another_thread_undoes_a_status() -> Result<()> {
         }))?;
         let mut answer = with_verdict(answered(), "state", &json!(state));
         answer = with_verdict(answer, "state_pointer", &json!(REPLY));
-        answer = with_verdict(answer, "state_quote", &json!(ANSWER));
+        answer = with_verdict(answer, "state_quote", &json!(REPLY_TEXT));
+        answer = with_verdict(
+            answer,
+            "changes",
+            &json!([
+                {"field": "owner", "value": "Kim Lee", "pointer": REPLY, "quote": CHANGED},
+                {"field": "waiting_on", "value": ["Ana Ortiz"], "pointer": ROOT, "quote": ROOT_TEXT},
+            ]),
+        );
         let verdict = verdict::parse(&answer).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
         let reasons = check::check(&thread, &verdict, &[], &Config::default());
         let case = format!("{kind} {status} to {state}, elsewhere {elsewhere:?}: {reasons:?}");
@@ -653,11 +662,17 @@ fn no_message_older_than_one_of_another_thread_undoes_a_status() -> Result<()> {
         assert!(left.is_empty(), "{case}: {left:?}");
         let kept = rest.records.first().context("the record's verdict")?;
         assert_eq!((&kept.state, kept.pointed()), (&None, None), "{case}");
-        assert!(
-            kept.evidence
-                .iter()
-                .any(|evidence| evidence.pointer == REPLY && evidence.quote == ANSWER),
-            "{case}: {kept:?}"
+        let changed: Vec<&str> = kept.changes.iter().map(|change| &*change.field).collect();
+        assert_eq!(changed, vec!["waiting_on"], "{case}");
+        let quotes: Vec<(&str, &str)> = kept
+            .evidence
+            .iter()
+            .map(|evidence| (&*evidence.pointer, &*evidence.quote))
+            .collect();
+        assert_eq!(
+            quotes,
+            vec![(REPLY, ANSWER), (REPLY, REPLY_TEXT), (REPLY, CHANGED)],
+            "{case}"
         );
     }
     Ok(())
