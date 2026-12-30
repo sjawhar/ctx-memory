@@ -4,9 +4,10 @@
 //! `[context_source]` in `ctx.toml` names the program. It gets one JSON request on standard
 //! input, `{"window": <id>, "subjects": [<subject>…]}`, and answers on standard output with
 //! `{"items": [{"ref", "title", "status", "updated_at", "closed_at", "links"}…], "unavailable": <reason>}`.
-//! A raised read ([`Scope::Raised`]) also sends `"closing": true`, which asks for one more field of
-//! each closed issue, `closing`: what the person who closed it wrote there as they closed it; and
-//! `closing_at`, the time of the first of those words, or of the close when that came first.
+//! A tracked or raised read ([`Scope::Tracked`], [`Scope::Raised`]) also sends `"closing": true`,
+//! which asks for one more field of each closed issue, `closing`: what was written there as it was
+//! closed; and `closing_at`, the time of the first of those words, or of the close when that came
+//! first.
 //! A read that [`Asks`] for them also sends `"since": <RFC 3339 time>`, which asks for each item's
 //! `activity`, the comments and answers written after that time, each `{at, author, author_type,
 //! text, link, last_line}`, `last_line` the last line of the whole text, by which a text cut
@@ -272,7 +273,7 @@ pub struct Item {
     /// `updated_at`, never this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<String>,
-    /// For a raised read, what the person who closed this issue wrote there as they closed it.
+    /// For a tracked or raised read, what was written on this issue as it was closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closing: Option<String>,
     /// The time `closing` speaks from: of its first words, or of the close when that came first. A
