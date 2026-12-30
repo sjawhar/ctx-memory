@@ -130,11 +130,11 @@ const MAX_LINKS: usize = 10;
 const REASON_CHARS: usize = 200;
 /// The most characters of one activity entry's text, or of a later change's body: what is past
 /// it is cut.
-pub const ENTRY_CHARS: usize = 600;
+pub const ENTRY_CHARS: usize = 1500;
 /// The most activity entries of an item kept from each end: its earliest and its newest.
 pub const ENTRIES_EACH_END: usize = 6;
 /// The most bytes the activity and the later changes of one answer's items take together.
-pub const ACTIVITY_BYTES: usize = 12 * 1024;
+pub const ACTIVITY_BYTES: usize = 30 * 1024;
 /// The most later changes one item keeps.
 pub const MAX_LATER_CHANGES: usize = 5;
 
@@ -1280,7 +1280,7 @@ mod tests {
         activity.push(entry(
             59,
             "helper-agent",
-            &format!("Long\n{}", "x".repeat(900)),
+            &format!("Long\n{}", "x".repeat(ENTRY_CHARS + 300)),
         ));
         activity.push(entry(58, "renovate[bot]", "Bumped."));
         // The program flattens and cuts a text before ctx reads it; the signature an agent ends
@@ -1373,7 +1373,7 @@ mod tests {
             serde_json::json!({"ref": format!("example-org/repo#{number}"), "title": "A later change",
                                "merged_at": format!("2026-12-{day:02}T10:00:00Z"),
                                "link": format!("https://github.com/example-org/repo/pull/{number}"),
-                               "body": "b".repeat(900)})
+                               "body": "b".repeat(ENTRY_CHARS + 300)})
         };
         let mut later: Vec<serde_json::Value> = (1..=7).map(|day| change(100 + day, day)).collect();
         later.push(serde_json::json!({"ref": "example-org/repo#99", "title": "No time", "merged_at": "", "link": "https://github.com/example-org/repo/pull/99"}));
@@ -1430,7 +1430,8 @@ mod tests {
         assert!(unasked.iter().all(|item| item.later_changes.is_empty()));
 
         let since = Some(utc("2026-11-01T00:00:00Z").context("a time")?);
-        let busy: Vec<serde_json::Value> = (0..10)
+        // More items than the counts alone fit in the room that one entry too long leaves.
+        let busy: Vec<serde_json::Value> = (0..80)
             .map(|n| {
                 let activity: Vec<serde_json::Value> = (0..12)
                     .map(|minute| serde_json::json!({"at": format!("2026-11-21T10:{minute:02}:00Z"), "author": "ada", "text": "w".repeat(ENTRY_CHARS)}))
@@ -1448,7 +1449,7 @@ mod tests {
             &cleaning(&schemes, &authors, false, asks),
             ANSWER_BYTES,
         );
-        assert_eq!(called.items.len(), 10);
+        assert_eq!(called.items.len(), 80);
         assert_eq!(called.dropped, 0);
         // An item keeps as many of its entries as fit and counts the rest; one that not even the
         // counts fit is counted in the answer.
