@@ -14,8 +14,8 @@
 //! nothing.
 //!
 //! A record often names an item it does not turn on, and no field says so. So the model reads each
-//! record that can close, with its items and the subjects that came back with no item, and
-//! answers whether the items settle it ([`matter`]). When they do, the record gains the status,
+//! record that can close, with its items, what was written as each issue among them was closed, and
+//! the subjects that came back with no item, and answers whether the items settle it ([`matter`]). When they do, the record gains the status,
 //! one body line for each item, `Closed by state: <ref> is <status> (read <UTC date>)`, and the
 //! item's web address as a tier 3 source of that line. When they do not, it stays open and gains
 //! one line, `Still open: <ref> is <status> (read <UTC date>): <reason>`, and no later pass asks
