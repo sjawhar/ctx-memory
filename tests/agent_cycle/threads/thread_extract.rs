@@ -22,7 +22,74 @@ fn marker_waits_when_only_one_of_two_threads_is_covered() -> Result<()> {
     let out = h.run("run_threads")?;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(h.lines("moves").is_empty(), "{:?}", h.lines("moves"));
-    assert_eq!(h.lines("calls").len(), 2);
+    let mut calls = h.lines("calls");
+    calls.sort();
+    assert_eq!(calls, vec![A, B, B]);
+    Ok(())
+}
+
+/// Two threads held while four workers ran are read once more after every other thread has ended,
+/// one at a time, and their entries then let the window pass in the same run, which succeeds. The
+/// job log parts the two readings with one `extract_again` line. Control, in the same test: with
+/// no thread held, each is read once and no such line is printed.
+#[test]
+fn a_held_thread_is_read_once_more_alone_after_the_others() -> Result<()> {
+    for held in [true, false] {
+        let outcomes = if held {
+            json!({(A):"held-once", (C):"held-once"})
+        } else {
+            json!({})
+        };
+        let h = Harness::new("extract-again", &[A, B, C, D], &outcomes)?;
+        let out = h.succeeded("EXTRACT_SECONDS=1; run_threads")?;
+        let again: Vec<&str> = out
+            .lines()
+            .filter(|line| line.contains("extract_again"))
+            .collect();
+        assert_eq!(h.lines("moves"), vec![format!("advance {W1}")], "{out}");
+        let events = h.lines("events");
+        let second = events.get(8..).context("the first reading's events")?;
+        if held {
+            assert_eq!(again, vec![r#"{"type":"extract_again","threads":2}"#]);
+            let alone: Vec<String> = [A, C]
+                .iter()
+                .flat_map(|key| [format!("start {key}"), format!("end {key}")])
+                .collect();
+            assert_eq!(second, alone, "{events:?}");
+        } else {
+            assert_eq!(again, Vec::<&str>::new());
+            assert_eq!(second, Vec::<String>::new(), "{events:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A window that is covered does not wait for a held thread of a later one: the marker passes it
+/// before the held thread is read again, and passes the later window after.
+#[test]
+fn the_marker_moves_before_a_held_thread_is_read_again() -> Result<()> {
+    let h = Harness::new("extract-again-later", &[], &json!({(B):"held-once"}))?;
+    h.page(&[(A, W1), (B, W2)])?;
+    h.covered_through(B, Some(W2))?;
+    let out = h.succeeded("run_threads")?;
+    assert_eq!(
+        h.lines("moves"),
+        vec![format!("advance {W1}"), format!("advance {W2}")],
+        "{out}"
+    );
+    assert_eq!(h.lines("moved-after"), vec!["2", "3"], "{out}");
+    Ok(())
+}
+
+/// A thread whose extract the job's time ended is not read again, since no time is left: the run
+/// fails and its window waits.
+#[test]
+fn a_thread_the_jobs_time_ended_is_not_read_again() -> Result<()> {
+    let h = Harness::new("extract-timed-out", &[A], &json!({(A):"timed-out"}))?;
+    let out = h.run("run_threads")?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(h.lines("calls"), vec![A], "{out:?}");
+    assert_eq!(h.lines("moves"), Vec::<String>::new(), "{out:?}");
     Ok(())
 }
 
@@ -46,7 +113,7 @@ fn a_held_thread_holds_its_window_until_release() -> Result<()> {
 /// window, a second `extract_end` line of the thread naming it, or another thread's `extract_end`
 /// line naming it. The runner takes coverage only from the thread's one `extract_end` line, whose
 /// `covered_through` is null for a held thread, so the window waits and the runner reads the
-/// thread's entry instead, once.
+/// thread's entry instead, once for each of its two extracts.
 #[test]
 fn a_held_line_that_ends_in_a_window_moves_no_marker() -> Result<()> {
     let pointers = [
@@ -76,7 +143,7 @@ fn a_held_line_that_ends_in_a_window_moves_no_marker() -> Result<()> {
         let out = h.run("run_threads")?;
         assert_eq!(out.status.code(), Some(1), "{what}: {out:?}");
         assert_eq!(h.lines("moves"), Vec::<String>::new(), "{what}: {out:?}");
-        assert_eq!(h.lines("unit-reads"), vec![A], "{what}: {out:?}");
+        assert_eq!(h.lines("unit-reads"), vec![A, A], "{what}: {out:?}");
     }
     Ok(())
 }
@@ -89,7 +156,7 @@ fn a_held_line_that_ends_in_a_window_moves_no_marker() -> Result<()> {
 /// whether the key matches the other key as a pattern (`echo:A"x`), begins it (`<key>/1`), or
 /// would match every key if it were pasted into the runner's jq program (`echo:A"or(true)or"`,
 /// which would read `.thread == "echo:A" or (true) or ""`). Each such thread's entry is read
-/// once, and its window waits.
+/// once for each of its two extracts, and its window waits.
 #[test]
 fn a_key_with_quotes_and_pattern_characters_is_matched_whole() -> Result<()> {
     let pattern = r#"echo:A"\.*[$(x)]"#;
@@ -119,7 +186,7 @@ fn a_key_with_quotes_and_pattern_characters_is_matched_whole() -> Result<()> {
                 let out = h.run("run_threads")?;
                 assert_eq!(out.status.code(), Some(1), "{what}: {out:?}");
                 assert_eq!(h.lines("moves"), Vec::<String>::new(), "{what}: {out:?}");
-                assert_eq!(h.lines("unit-reads"), vec![key], "{what}: {out:?}");
+                assert_eq!(h.lines("unit-reads"), vec![key, key], "{what}: {out:?}");
             }
         }
     }
@@ -128,38 +195,40 @@ fn a_key_with_quotes_and_pattern_characters_is_matched_whole() -> Result<()> {
 
 /// A thread held before any model call prints no `message_end` line, only its `extract_end` line,
 /// whose `covered_through` is null, and its human lines. The runner then reads the thread's entry,
-/// once, and the window waits.
+/// once for each of its two extracts, and the window waits.
 #[test]
-fn a_thread_held_before_any_call_is_read_once_and_waits() -> Result<()> {
+fn a_thread_held_before_any_call_has_its_entry_read_and_waits() -> Result<()> {
     let h = Harness::new("extract-held-early", &[A], &json!({(A): "held-early"}))?;
     let out = h.run("run_threads")?;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(h.lines("moves"), Vec::<String>::new(), "{out:?}");
-    assert_eq!(h.lines("unit-reads"), vec![A], "{out:?}");
+    assert_eq!(h.lines("unit-reads"), vec![A, A], "{out:?}");
     Ok(())
 }
 
 /// An extract stopped after its model call and before its change is answered has printed its
 /// call's `message_end` line, which the runner passes on to the job log, and no `extract_end`
-/// line. The runner then reads the thread's entry, once; the thread has none, so its window waits.
+/// line. The runner then reads the thread's entry, once for each of its two extracts; the thread has
+/// none, so its window waits.
 #[test]
-fn a_thread_stopped_before_its_end_line_is_read_once_and_waits() -> Result<()> {
+fn a_thread_stopped_before_its_end_line_has_its_entry_read_and_waits() -> Result<()> {
     let h = Harness::new("extract-killed", &[A], &json!({(A): "killed"}))?;
     let out = h.run("run_threads")?;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(h.lines("moves"), Vec::<String>::new(), "{out:?}");
-    assert_eq!(h.lines("unit-reads"), vec![A], "{out:?}");
+    assert_eq!(h.lines("unit-reads"), vec![A, A], "{out:?}");
     let cost_lines: Vec<serde_json::Value> = String::from_utf8(out.stdout)?
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .filter(|line: &serde_json::Value| line["type"] == "message_end")
         .collect();
+    let line = |session: &str| {
+        json!({"type": "message_end", "session": session, "thread": A,
+            "message": {"stopReason": "toolUse"}, "cost": 0})
+    };
     assert_eq!(
         cost_lines,
-        vec![
-            json!({"type": "message_end", "session": "runner-test.t1", "thread": A,
-            "message": {"stopReason": "toolUse"}, "cost": 0})
-        ]
+        vec![line("runner-test.t1"), line("runner-test.t2")]
     );
     Ok(())
 }
@@ -199,7 +268,7 @@ fn a_refusal_without_details_prints_the_refusal_line() -> Result<()> {
     Ok(())
 }
 
-/// A thread held on one cycle is tried again on the next; the new entry lets its window pass.
+/// A thread held at both readings of one cycle is tried again on the next; the new entry lets its window pass.
 #[test]
 fn a_held_thread_can_recover_on_the_next_cycle() -> Result<()> {
     let h = Harness::new("extract-recovery", &[A], &json!({(A):"held"}))?;
@@ -209,7 +278,7 @@ fn a_held_thread_can_recover_on_the_next_cycle() -> Result<()> {
     std::fs::write(h.root.join("outcomes"), json!({(A):"written"}).to_string())?;
     let second = h.run("run_threads")?;
     assert!(second.status.success(), "{second:?}");
-    assert_eq!(h.lines("calls"), vec![A, A]);
+    assert_eq!(h.lines("calls"), vec![A, A, A]);
     assert_eq!(h.lines("moves"), vec![format!("advance {W1}")]);
     Ok(())
 }
@@ -282,7 +351,8 @@ fn a_thread_covered_through_an_earlier_window_holds_its_later_window() -> Result
 /// and the runner says why. That line names no window when the extract wrote its entry but named
 /// its window only in the human summary line (`uncovered`), which the runner does not read; there
 /// is no such line when the extract failed or was stopped before its change was answered
-/// (`killed`). The failed and the stopped one's entry is an earlier cycle's. Controls, in the same
+/// (`killed`). The failed and the stopped one's entry is an earlier cycle's, and it is read for each
+/// of their two extracts. Controls, in the same
 /// test: each read succeeding lets the window pass, and a thread whose unit covers no window, so
 /// its extract writes no entry, holds the window with a read that succeeded.
 #[test]
@@ -312,7 +382,12 @@ fn a_thread_whose_ledger_read_fails_holds_its_window() -> Result<()> {
         }
         let out = h.run("run_threads")?;
         let stderr = String::from_utf8(out.stderr)?;
-        assert_eq!(h.lines("unit-reads"), vec![B], "{what}");
+        let extracts = if matches!(outcome, "failed" | "killed") {
+            2
+        } else {
+            1
+        };
+        assert_eq!(h.lines("unit-reads"), vec![B; extracts], "{what}");
         assert_eq!(h.lines("moves"), moves, "{what}: {stderr}");
         assert_eq!(stderr.contains(waits), read_fails, "{what}: {stderr}");
     }
@@ -659,7 +734,8 @@ fn process_runs(pid: &str) -> Result<bool> {
     Ok(!stat.is_empty() && !stat.starts_with('Z'))
 }
 
-/// An unreadable oldest thread gets a worker before newer work even if its key sorts last.
+/// An unreadable oldest thread gets a worker before newer work even if its key sorts last, and its
+/// second reading comes after that work.
 #[test]
 fn an_oldest_held_thread_is_not_starved_by_newer_keys() -> Result<()> {
     let h = Harness::new("extract-oldest", &[A], &json!({("echo:Z"):"held"}))?;
@@ -673,7 +749,7 @@ fn an_oldest_held_thread_is_not_starved_by_newer_keys() -> Result<()> {
     h.pending(&pending)?;
     let out = h.run("CTX_EXTRACT_WORKERS=1; run_threads")?;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
-    assert_eq!(h.lines("calls"), vec!["echo:Z", A]);
+    assert_eq!(h.lines("calls"), vec!["echo:Z", A, "echo:Z"]);
     assert_eq!(h.lines("moves"), Vec::<String>::new());
     Ok(())
 }

@@ -9,16 +9,17 @@
 //!    pointer is a message or a cited excerpt of the unit; a new record's tier 1 or 2 quotes are
 //!    not all too short to count, as the server's write check counts them.
 //! 4. A state change names its message and quote, and its message is no older than the
-//!    record's first source ([`super::given::written_by`]), nor, when it makes a settled record
-//!    `open` or `deferred`, than the newest message of the thread that the record cites and the
-//!    unit leaves out; `superseded_by` comes only with the state `replaced`, and names a record
+//!    record's first source ([`super::given::written_by`]), nor, when it undoes a settled record's
+//!    status, than the newest message of the thread that the record cites and the unit leaves out,
+//!    or the newest one of another thread that it cites; a second answer refused for nothing else
+//!    loses that state ([`without_refused`]); `superseded_by` comes only with the state `replaced`, and names a record
 //!    of the unit or a new record of the answer.
 //! 5. A change to a candidate comes from a message the join rules let change it: its state,
 //!    fields, rows, the evidence quotes it would take, `superseded_by`, and a link from one of
 //!    its rows.
 //! 6. Every new message is cited by evidence, a new record or a disposition.
 //! 7. A new record that quotes only pointers a given record already cites is a duplicate, which a
-//!    second answer refused for nothing else loses ([`without_duplicates`]), and a new record takes
+//!    second answer refused for nothing else loses ([`without_refused`]), and a new record takes
 //!    no path a record of the unit holds and no instruction file's name.
 //!
 //! The eighth check, that every rendered record passes its type's schema, runs on the render
@@ -27,7 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{Duration, NaiveDate, SecondsFormat};
+use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
 use serde_json::{json, Value};
 
 use super::given::{cites, given, sources, written_by, Given, Source};
@@ -46,6 +47,9 @@ const AS_OF_SLACK_DAYS: i64 = 1;
 
 /// The rule a new record breaks that quotes only messages given records already cite.
 const DUPLICATE: &str = "duplicate";
+
+/// The kind of reason a state is refused for when an older message would undo a status.
+const UNDONE: &str = "undone";
 
 /// The reasons code refuses `verdict` for `unit`; empty when it passes. `disposed` names the
 /// new messages code disposed of itself, as a filter rule's, which need nothing from the model.
@@ -88,22 +92,73 @@ pub fn check(unit: &Unit, verdict: &Verdict, disposed: &[String], config: &Confi
     reasons
 }
 
-/// `answer` without the new records `reasons` refuse, when it refuses nothing but duplicates
-/// ([`new_record`]); none otherwise. The messages those records quote are ones given records already
-/// cite, so each new one among them that the answer does not dispose of is, as `already-recorded`.
+/// `answer` without what `reasons` refuse, when they are nothing but duplicates ([`new_record`]) and
+/// states that undo a status ([`undone_by_an_older_message`]); none otherwise. The messages a
+/// duplicate quotes are ones given records already cite, so each new one among them that the answer
+/// does not dispose of is, as `already-recorded`. A record that loses its state keeps its status and
+/// loses the field changes the same message gives, whose words, like the state's, stay as evidence.
+/// None too when another verdict names such a record in `superseded_by`: that verdict rests on the
+/// state the record loses, and without it neither of the two would be in force.
 #[must_use]
-pub fn without_duplicates(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Option<Value> {
-    if reasons.is_empty() || reasons.iter().any(|reason| reason.kind != DUPLICATE) {
+pub fn without_refused(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Option<Value> {
+    if reasons.is_empty()
+        || reasons
+            .iter()
+            .any(|reason| !matches!(reason.kind, DUPLICATE | UNDONE))
+    {
         return None;
     }
+    let is_refused = |kind: &str, about: Option<&Value>| {
+        let about = about.and_then(Value::as_str);
+        reasons
+            .iter()
+            .any(|reason| reason.kind == kind && about == Some(reason.about.as_str()))
+    };
+    let keep_status: Vec<&str> = given(unit)
+        .iter()
+        .filter(|given| is_refused(UNDONE, Some(&json!(given.id))))
+        .map(|given| given.record.path.as_str())
+        .collect();
     let mut answer = answer.clone();
+    for verdict in answer.get_mut("records")?.as_array_mut()? {
+        let replacement = verdict.get("superseded_by").and_then(Value::as_str);
+        if replacement.is_some_and(|replacement| keep_status.contains(&replacement)) {
+            return None;
+        }
+        if !is_refused(UNDONE, verdict.get("id")) {
+            continue;
+        }
+        let verdict = verdict.as_object_mut()?;
+        verdict.remove("state");
+        let pointer = verdict.remove("state_pointer")?;
+        let mut quotes = vec![verdict.remove("state_quote")?];
+        if let Some(changes) = verdict.get_mut("changes").and_then(Value::as_array_mut) {
+            changes.retain(|change| {
+                let kept = change.get("pointer") != Some(&pointer);
+                if !kept {
+                    quotes.extend(change.get("quote").cloned());
+                }
+                kept
+            });
+        }
+        let evidence = verdict.get_mut("evidence")?.as_array_mut()?;
+        for quote in quotes {
+            // An evidence entry that bears nothing is not written (`render`), so it holds no words.
+            let held = |given: &Value| {
+                given.get("pointer") == Some(&pointer)
+                    && given.get("quote") == Some(&quote)
+                    && given.get("bears").and_then(Value::as_str) != Some("none")
+            };
+            if !evidence.iter().any(held) {
+                evidence.push(json!({"pointer": pointer, "quote": quote, "bears": "progress"}));
+            }
+        }
+    }
     let new_records = answer.get_mut("new_records")?.as_array_mut()?;
     let mut pointers: Vec<Value> = Vec::new();
     new_records.retain(|new| {
-        let refused = reasons
-            .iter()
-            .any(|reason| new.get("key").and_then(Value::as_str) == Some(reason.about.as_str()));
-        if refused {
+        let duplicate = is_refused(DUPLICATE, new.get("key"));
+        if duplicate {
             let quotes = new.get("quotes").and_then(Value::as_array);
             pointers.extend(
                 quotes
@@ -112,7 +167,7 @@ pub fn without_duplicates(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Op
                     .filter_map(|quote| quote.get("pointer").cloned()),
             );
         }
-        !refused
+        !duplicate
     });
     let dispositions = answer.get_mut("dispositions")?.as_array_mut()?;
     for message in unit.messages.iter().filter(|message| message.new) {
@@ -433,10 +488,13 @@ fn older_than_first_source(
     }
 }
 
-/// Check 4's rule for a settled record: no message older than the newest one of the thread that the
-/// record cites and the unit leaves out makes it `open` or `deferred`. The one left out may be what
-/// settled the record, and the answer cannot weigh what it was not given. The message that heads the
-/// thread is older than every other one, whatever time it bears.
+/// Check 4's rule for a settled record: what a message says is undone only by a later one. No message
+/// older than the newest one of the thread that the record cites and the unit leaves out, or than the
+/// newest one of another thread that it cites, makes it `open` or `deferred`, or `decided` once it was
+/// superseded or closed: threads are read in any order, so an older one may be read last. The message
+/// that heads the thread is older than every other one of it, whatever time it bears. Against another
+/// thread, a GitHub issue or pull request with no comment has only the time of its last change, so its
+/// words pass as that new.
 fn undone_by_an_older_message(
     unit: &Unit,
     given: &Given<'_>,
@@ -445,30 +503,47 @@ fn undone_by_an_older_message(
     sources: &BTreeMap<&str, Source<'_>>,
     reasons: &mut Vec<Reason>,
 ) {
-    let Some(unseen) = given.record.newest_unseen else {
+    let status = given.record.status.as_deref();
+    let undoes = match verdict.state.as_deref() {
+        Some("open" | "deferred") => true,
+        Some("decided") => matches!(status, Some("superseded" | "closed")),
+        _ => false,
+    };
+    if !undoes {
+        return;
+    }
+    let written = written_by(sources, pointer);
+    let older = |than: &DateTime<Utc>| written.is_some_and(|written| written < *than);
+    let unseen = given
+        .record
+        .newest_unseen
+        .filter(|unseen| pointer == unit.thread_key || older(unseen))
+        .map(|unseen| {
+            (
+                "this thread the record rests on and you are not given",
+                unseen,
+            )
+        });
+    let newer = unseen.or_else(|| {
+        let elsewhere = given.record.newest_elsewhere.filter(older)?;
+        Some(("another thread the record rests on", elsewhere))
+    });
+    let Some((rests_on, at)) = newer else {
         return;
     };
-    if !matches!(verdict.state.as_deref(), Some("open" | "deferred")) {
-        return;
-    }
-    let older = pointer == unit.thread_key
-        || written_by(sources, pointer).is_some_and(|written| written < unseen);
-    if older {
-        reasons.push(Reason::new(
-            "undone",
-            &given.id,
-            format!(
-                "{} ({}): the state's message {pointer} is older than a message of this thread the \
-                 record rests on and you are not given, of {}, so it cannot undo the record's \
-                 status {}; name a message of that time or later that does, or give the state that \
-                 status is",
-                given.id,
-                given.record.path,
-                unseen.to_rfc3339_opts(SecondsFormat::Secs, true),
-                given.record.status.as_deref().unwrap_or("(none)")
-            ),
-        ));
-    }
+    reasons.push(Reason::new(
+        UNDONE,
+        &given.id,
+        format!(
+            "{} ({}): the state's message {pointer} is older than a message of {rests_on}, of {}, \
+             so it cannot undo the record's status {}; name a message of that time or later that \
+             does, or give the state that status is",
+            given.id,
+            given.record.path,
+            at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            status.unwrap_or("(none)")
+        ),
+    ));
 }
 
 /// A field change's value: a date for a date field, a list for a list field, text otherwise; a
