@@ -32,10 +32,10 @@
 //! `https://` address or one pointer of a configured source. A program that is missing,
 //! fails, outlives its time or prints anything but that JSON makes the answer `unavailable`,
 //! never an error: context is optional, and the cycle goes on without it. Each run is one line
-//! on standard error. A program that exits non-zero, is stopped by a signal or outlives its time,
-//! and wrote a line that is not blank on its standard error, adds one line before it, naming the
-//! program and how it ended, with the last such line, so the operator sees why; nothing it wrote
-//! there reaches the answer.
+//! on standard error. A program that wrote a line that is not blank on its standard error adds one
+//! line before it, naming the program and how it ended, with the last such line, so the operator
+//! sees why it failed, or what it counted when it answered; nothing it wrote there reaches the
+//! answer. One that prints more than [`OUTPUT_BYTES`] adds no such line.
 
 pub mod scope;
 
@@ -115,7 +115,7 @@ pub const TITLE_CHARS: usize = 200;
 /// The most bytes of standard output read from the program; more makes the answer unavailable.
 pub const OUTPUT_BYTES: usize = 256 * 1024;
 /// The most bytes of the program's standard error kept: the whole lines among its last ones, where
-/// a failing program says why.
+/// a failing program says why and an answering one may count its calls.
 const STDERR_BYTES: usize = 16 * 1024;
 /// The most characters of an item's `ref`, `status` or `updated_at` or `closed_at`, and of a subject.
 const FIELD_CHARS: usize = 200;
@@ -520,13 +520,18 @@ pub fn read(prepared: Prepared) -> WindowContext {
             authors: &authors,
         };
         match call(&config, &request, &cleaning, budget, seconds) {
-            Ok(called) => (
-                called.items,
-                called.dropped,
-                called.activity_dropped,
-                called.unavailable.clone(),
-                called.unavailable,
-            ),
+            Ok(called) => {
+                if let Some(line) = &called.said {
+                    eprintln!("{}", relay_line(&window, &config, "it answered", line));
+                }
+                (
+                    called.items,
+                    called.dropped,
+                    called.activity_dropped,
+                    called.unavailable.clone(),
+                    called.unavailable,
+                )
+            }
             Err(failure) => {
                 if let Some(line) = &failure.stderr {
                     eprintln!("{}", relay_line(&window, &config, &failure.reason, line));
@@ -552,15 +557,20 @@ pub fn read(prepared: Prepared) -> WindowContext {
     answer
 }
 
-/// The line that relays the last line a failed program wrote on its standard error: the scope,
-/// the program and how it ended, then that line. It is outside text, so the whole line is one
-/// line with no credential and cut to a log line's length, as every line quoting outside text is
-/// ([`one_line`]); the credentials go before the cut, so no cut leaves part of one.
+/// The line that relays the last line a program wrote on its standard error: the scope, the
+/// program and how it ended, then that line. Both are outside text, so each is one line with no
+/// credential and cut to a log line's length, as every line quoting outside text is
+/// ([`one_line`]); the credentials go before the cut, so no cut leaves part of one. They are cut
+/// apart, so a long scope takes no room from what the program wrote.
 fn relay_line(window: &str, config: &ContextSourceConfig, reason: &str, line: &str) -> String {
     let program = config.command.first().map_or("", String::as_str);
-    one_line(&format!(
-        "context source: window {window}: {program}: {reason}; its last line on standard error: {line}"
-    ))
+    format!(
+        "{}; its last line on standard error: {}",
+        one_line(&format!(
+            "context source: window {window}: {program}: {reason}"
+        )),
+        one_line(line)
+    )
 }
 
 /// The last line of `stderr` with anything to show once flattened (no control character or
@@ -618,12 +628,14 @@ impl Failure {
 }
 
 /// What one run of the program gave: its items, how many were left out, the items whose activity
-/// and later changes were left out, and why it could not answer, if it said so.
+/// and later changes were left out, why it could not answer, if it said so, and the last line it
+/// wrote on its standard error, which goes to the log and nowhere else.
 struct Called {
     items: Vec<Item>,
     dropped: usize,
     activity_dropped: usize,
     unavailable: Option<String>,
+    said: Option<String>,
 }
 
 /// What cleaning an answer reads beside the answer: the pointer schemes the tree's sources own,
@@ -689,7 +701,18 @@ fn call(
         let reason = format!("the context source {status}");
         return Err(Failure::new(&reason, reason.clone()).with_stderr(&output.stderr));
     }
-    let answer: Answer = serde_json::from_str::<serde_json::Value>(&output.stdout)
+    match answered(&output.stdout, cleaning, budget) {
+        Ok(called) => Ok(Called {
+            said: last_stderr_line(&output.stderr),
+            ..called
+        }),
+        Err(failure) => Err(failure.with_stderr(&output.stderr)),
+    }
+}
+
+/// What `stdout`, the standard output of a program that exited with status 0, answers.
+fn answered(stdout: &str, cleaning: &Cleaning<'_>, budget: usize) -> Result<Called, Failure> {
+    let answer: Answer = serde_json::from_str::<serde_json::Value>(stdout)
         .ok()
         .filter(serde_json::Value::is_object)
         .and_then(|value| serde_json::from_value(value).ok())
@@ -712,6 +735,7 @@ fn call(
             dropped: 0,
             activity_dropped: 0,
             unavailable,
+            said: None,
         });
     }
     let Some(raw) = answer.items else {
@@ -779,6 +803,7 @@ fn clean(raw: Vec<serde_json::Value>, cleaning: &Cleaning<'_>, budget: usize) ->
         dropped,
         activity_dropped,
         unavailable: None,
+        said: None,
     }
 }
 
@@ -1126,6 +1151,24 @@ mod tests {
             link_prefixes: prefixes.iter().map(|prefix| (*prefix).to_owned()).collect(),
             timeout_secs: None,
         }
+    }
+
+    /// A scope longer than a log line, a record's path say, is cut, and what the program wrote,
+    /// its counts say, still stands whole after it.
+    #[test]
+    fn a_relay_line_keeps_what_the_program_wrote_after_a_long_scope() {
+        let window = format!("record:commitments/{}.md", "a".repeat(400));
+        let line = relay_line(
+            &window,
+            &config(None, &[]),
+            "it answered",
+            "3 calls, 2 queries",
+        );
+        assert!(
+            line.starts_with("context source: window record:commitments/aaa")
+                && line.ends_with("a…; its last line on standard error: 3 calls, 2 queries"),
+            "{line}"
+        );
     }
 
     /// What [`clean`] reads beside the answer: no source scheme, `closing` and `asks`.
