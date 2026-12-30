@@ -76,7 +76,10 @@ fn a_record_that_names_no_item_is_read_against_its_pull_request() -> Result<()> 
 }
 
 /// When the model reads that its pull request does not settle it, the record stays open with that
-/// as its line, and the next pass asks nothing while the pull request keeps its state.
+/// as its line, and the next pass asks nothing while the pull request keeps its state. The store
+/// holds no message `github:acme/widgets#12`, as it holds none for most pull requests, so the line
+/// and the model's words in it name the pull request with no scheme: the server refuses the
+/// citation.
 #[test]
 fn a_record_its_pull_request_does_not_settle_is_asked_about_once() -> Result<()> {
     let pointer = "github:acme/widgets#12/comment/5";
@@ -90,14 +93,15 @@ fn a_record_its_pull_request_does_not_settle_is_asked_about_once() -> Result<()>
             ..Extras::default()
         },
     )?;
-    fixture
-        .model
-        .answer(200, Model::says(false, "The gadget is still owed."))?;
+    fixture.model.answer(
+        200,
+        Model::says(false, "github:acme/widgets#12 left the gadget owed."),
+    )?;
     let first = fixture.settle(&ALL)?;
     let after = fixture.text(PATH)?;
     assert!(
         after.trim_end().ends_with(&format!(
-            "Still open: acme/widgets#12 is closed (read {}): The gadget is still owed.",
+            "Still open: acme/widgets#12 is closed (read {}): acme/widgets#12 left the gadget owed.",
             today()
         )),
         "{}",
@@ -109,6 +113,57 @@ fn a_record_its_pull_request_does_not_settle_is_asked_about_once() -> Result<()>
     let second = fixture.settle(&ALL)?;
     assert_eq!(fixture.model.requests()?.len(), 1, "{}", ran(&second));
     assert_eq!(fixture.text(PATH)?, after);
+    Ok(())
+}
+
+/// A record keeps the lines that earlier versions wrote with the item's pointer in them, each a
+/// citation the store then resolved: one an earlier pass read stays unasked, and one a pass closed
+/// and someone reopened stays open.
+#[test]
+fn a_line_that_names_the_pull_request_by_its_pointer_still_counts() -> Result<()> {
+    let pointer = "github:acme/widgets#12/comment/5";
+    let raised_with = |line: &str| raised_on(pointer, &format!("Ada asks for a build.\n\n{line}"));
+    let fixture = fixture(
+        "settle-raised-pointer",
+        Some(SETTLE),
+        &[
+            (
+                PATH,
+                raised_with(
+                    "Still open: github:acme/widgets#12 is merged (read 2026-12-01): No build ran.",
+                ),
+            ),
+            (
+                "questions/reopened.md",
+                raised_with(
+                    "Closed by state: github:acme/widgets#12 is merged (read 2026-12-01)\n\n\
+                     Reopened: no build ran.",
+                ),
+            ),
+        ],
+        &[("acme/widgets#12", "merged")],
+        &Extras {
+            stored: vec![
+                asking(pointer, "2026-11-18T18:30:00Z"),
+                asking("github:acme/widgets#12", "2026-11-18T18:00:00Z"),
+            ],
+            ..Extras::default()
+        },
+    )?;
+    let before = fixture.main()?;
+    let run = fixture.settle(&ALL)?;
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert!(
+        run.stdout
+            .contains("questions/raised.md: it already holds a `Still open:` line")
+            && run
+                .stdout
+                .contains("questions/reopened.md: it already holds a `Closed by state:` line"),
+        "{}",
+        ran(&run)
+    );
+    assert_eq!(fixture.model.requests()?.len(), 0);
+    assert_eq!(fixture.main()?, before);
     Ok(())
 }
 
@@ -345,7 +400,7 @@ fn a_pull_request_with_no_closing_time_is_not_judged() -> Result<()> {
     assert_eq!(fixture.status(PATH)?, "open", "{}", ran(&run));
     assert!(
         run.stdout.contains(&format!(
-            "settle: unreadable {PATH}: acme/widgets#12 gives no time of its last change"
+            "settle: unreadable {PATH}: github:acme/widgets#12 gives no time of its last change"
         )),
         "{}",
         ran(&run)

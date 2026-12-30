@@ -9,7 +9,9 @@ use anyhow::{Context as _, Result};
 use chrono::{DateTime, SecondsFormat};
 use regex::Regex;
 
-use super::{matter, unreadable, Verdict, CLOSED, CLOSED_BY_STATE, REVISIT_CLOSED, STILL_OPEN};
+use super::{
+    matter, uncited, unreadable, Verdict, CLOSED, CLOSED_BY_STATE, REVISIT_CLOSED, STILL_OPEN,
+};
 use crate::config::SettleConfig;
 use crate::context_source::{CitedMessage, Item, WindowContext, MAX_SUBJECTS};
 use crate::tree::Doc;
@@ -287,10 +289,12 @@ fn says_more_than_its_items(
     newest_cited: Option<&CitedMessage>,
     changed: fn(&Item) -> Option<&str>,
 ) -> std::result::Result<(), Verdict> {
+    let text = uncited(&document.raw);
     if let Some(item) = items.iter().find(|item| {
-        document
-            .raw
-            .contains(&format!("{CLOSED_BY_STATE} {} is ", item.reference))
+        text.contains(&format!(
+            "{CLOSED_BY_STATE} {} is ",
+            uncited(&item.reference)
+        ))
     }) {
         return Err(Verdict::Kept(format!(
             "it already holds a `{CLOSED_BY_STATE}` line for {}, so it was reopened after a \
