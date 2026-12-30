@@ -222,7 +222,8 @@ fn join_two_finds_the_records_of_the_items_a_new_message_names() -> Result<()> {
 
 /// Join 2 in a GitHub message, whose stream is `github:owner/repo`: `#7` is item 7 of that
 /// repository, as GitHub links it. In another repository's message it is that repository's item,
-/// in a Slack post it is none, and neither `step#7` nor `#70` is `#7`.
+/// in a Slack post it is none, a link's label names what the link does, and neither `step#7` nor
+/// `#70` is `#7`.
 #[test]
 fn join_two_reads_a_bare_number_as_an_item_of_the_messages_own_repository() -> Result<()> {
     let widgets = "github:example-org/widgets#8/comment/801";
@@ -247,6 +248,16 @@ fn join_two_reads_a_bare_number_as_an_item_of_the_messages_own_repository() -> R
         (widgets, own("(#7) is merged."), true),
         (widgets, own("#7"), true),
         (widgets, own("See step#7 and #70."), false),
+        (
+            widgets,
+            own("Same as [#7](https://github.com/example-org/gears/issues/7)."),
+            false,
+        ),
+        (
+            widgets,
+            own("See [#7](https://github.com/example-org/widgets/issues/7)."),
+            true,
+        ),
         (
             gears,
             (

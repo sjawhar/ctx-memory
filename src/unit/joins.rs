@@ -296,10 +296,15 @@ fn named_items(
     }
     if let Some(repository) = repository {
         for captures in pattern(&OWN_ITEM, "the own item pattern")?.captures_iter(text) {
-            if let Some(number) = captures.get(1) {
-                for scheme in &github {
-                    pointers.push(format!("{scheme}:{repository}#{}", number.as_str()));
-                }
+            // The label of a Markdown link: the link names the item.
+            let Some(number) = captures
+                .get(1)
+                .filter(|number| !text[number.end()..].starts_with("]("))
+            else {
+                continue;
+            };
+            for scheme in &github {
+                pointers.push(format!("{scheme}:{repository}#{}", number.as_str()));
             }
         }
     }
