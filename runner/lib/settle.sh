@@ -7,10 +7,11 @@
 # job_started_at, JOB_RESERVE_SECONDS) are the entrypoint's, set before it calls these
 # functions, which a check of this file alone cannot see; so it leaves SC2154 out.
 #
-# It runs the hourly pass once each UTC hour, and, while settle/daily-enabled exists on the share,
-# the daily pass over the slice of each UTC hour since the last slice that ran, oldest first and at
-# most a day of them: a run that crosses into the next hour runs that hour's slice too, so a day of
-# runs reads every open record once. The stamps settle/hourly and settle/daily name the UTC hour
+# It runs the hourly pass once each UTC hour, and, with CTX_SETTLE_DAILY=1, the daily pass over the
+# slice of each UTC hour since the last slice that ran, oldest first and at most a day of them: a
+# run that crosses into the next hour runs that hour's slice too, so a day of runs reads every open
+# record once. A slice reads its records again from the start when it was stopped, so a run starts a
+# slice after its first only with SETTLE_SLICE_SECONDS left, and leaves it to the next run otherwise. The stamps settle/hourly and settle/daily name the UTC hour
 # (YYYY-MM-DDTHH) of the last hourly pass and the last daily slice that exited 0, written only
 # then, so the next run tries a failed one again. Each `ctx settle` runs under timeout(1) with what
 # is left of SETTLE_SECONDS since the pass started, and of the job's timeout less
@@ -18,18 +19,26 @@
 # write lands on its own. A pass that fails or runs out of time says why on a `run-cycle: settle
 # failed:` line, the run starts no later slice, and settle_records answers 1.
 
-# The seconds one run of the settle pass takes at most.
-SETTLE_SECONDS=1800
+# The seconds one run of the settle pass takes at most: the hourly pass and the longest slice seen,
+# 70 minutes.
+SETTLE_SECONDS=5400
+# The seconds a slice after a run's first needs left to start.
+SETTLE_SLICE_SECONDS=4200
 
-# Runs `ctx settle` with the arguments given, within what is left of the settle budget (above), and
-# prints what it printed. Answers 0 when it passed; otherwise prints that on standard error with a
-# `run-cycle: settle failed:` line and answers 1.
-run_settle() {
+# Sets settle_left to what is left of the settle budget (above), in seconds.
+read_settle_left() {
 	settle_left=$((settle_started_at + SETTLE_SECONDS - $(date -u +%s)))
 	if [ -n "${CTX_JOB_TIMEOUT_SECONDS-}" ]; then
 		settle_job_left=$((job_started_at + CTX_JOB_TIMEOUT_SECONDS - JOB_RESERVE_SECONDS - $(date -u +%s)))
 		[ "$settle_left" -le "$settle_job_left" ] || settle_left="$settle_job_left"
 	fi
+}
+
+# Runs `ctx settle` with the arguments given, within what is left of the settle budget (above), and
+# prints what it printed. Answers 0 when it passed; otherwise prints that on standard error with a
+# `run-cycle: settle failed:` line and answers 1.
+run_settle() {
+	read_settle_left
 	if [ "$settle_left" -le 0 ]; then
 		echo "run-cycle: settle failed: no time is left of the settle budget to start ctx settle $*" >&2
 		return 1
@@ -85,7 +94,8 @@ settle_records() {
 			settle_failed=true
 		fi
 	fi
-	if [ -e "$settle_dir/daily-enabled" ]; then
+	if [ "${CTX_SETTLE_DAILY-}" = 1 ]; then
+		settle_first_slice=true
 		settle_last="$(settle_stamped "$settle_dir/daily")"
 		while :; do
 			settle_now=$(($(date -u +%s) / 3600 * 3600))
@@ -97,6 +107,12 @@ settle_records() {
 			[ "$settle_next" -ge $((settle_now - 82800)) ] || settle_next=$((settle_now - 82800))
 			[ "$settle_next" -le "$settle_now" ] || break
 			settle_slice="$(settle_hour "$settle_next")"
+			read_settle_left
+			if [ "$settle_first_slice" = false ] && [ "$settle_left" -lt "$SETTLE_SLICE_SECONDS" ]; then
+				echo "run-cycle: settle: the daily slice of $settle_slice waits for the next run: $settle_left s are left of the settle budget, and a slice needs $SETTLE_SLICE_SECONDS"
+				break
+			fi
+			settle_first_slice=false
 			if ! run_settle --daily --slice "${settle_slice##*T}"; then
 				settle_failed=true
 				break
