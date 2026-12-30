@@ -9,7 +9,7 @@
 use serde_json::{json, Value};
 
 use super::judge::Settled;
-use super::STILL_OPEN;
+use super::{uncited, STILL_OPEN};
 use crate::context_source::Item;
 use crate::extract::line::{self, Turn, Usage};
 use crate::extract::model::Model;
@@ -42,30 +42,27 @@ const REASON_LIMIT: usize = 400;
 /// What the model answered for a record.
 pub(super) struct Answer {
     pub(super) settled: bool,
-    /// One line, with no bracket, so it opens no link of the record's.
+    /// One line, with no bracket, so it opens no link of the record's, and no source pointer.
     pub(super) reason: String,
 }
 
-/// The items as a [`STILL_OPEN`] line names them.
-fn states(items: &[Item]) -> Vec<String> {
-    items
-        .iter()
-        .map(|item| format!("{} is {}", item.reference, item.status))
-        .collect()
+/// `item` as a [`STILL_OPEN`] line names it.
+fn state(item: &Item) -> String {
+    format!("{} is {}", uncited(&item.reference), item.status)
 }
 
 /// The line `document` gains when `items` do not settle it.
 pub(super) fn still_open(items: &[Item], read_date: chrono::NaiveDate, reason: &str) -> String {
     format!(
         "{STILL_OPEN} {}{READ}{read_date}): {reason}",
-        states(items).join(", ")
+        items.iter().map(state).collect::<Vec<_>>().join(", ")
     )
 }
 
 /// Whether `document` already holds a [`STILL_OPEN`] line that names each of `items` in the state
 /// it is in, so the model has read this record against them.
 pub(super) fn already_read(document: &Doc, items: &[&Item]) -> bool {
-    document.raw.lines().any(|text| {
+    uncited(&document.raw).lines().any(|text| {
         let Some((named, _)) = text
             .strip_prefix(STILL_OPEN)
             .and_then(|rest| rest.split_once(READ))
@@ -75,7 +72,7 @@ pub(super) fn already_read(document: &Doc, items: &[&Item]) -> bool {
         let named: Vec<&str> = named.trim_start().split(", ").collect();
         items
             .iter()
-            .all(|item| named.contains(&format!("{} is {}", item.reference, item.status).as_str()))
+            .all(|item| named.contains(&state(item).as_str()))
     })
 }
 
@@ -203,8 +200,7 @@ pub(super) fn ask(
     }));
     let read = input.and_then(|input| {
         let reason = input.get("reason")?.as_str()?;
-        let reason: String = redact::flattened(reason)
-            .replace(['[', ']'], "")
+        let reason: String = uncited(&redact::flattened(reason).replace(['[', ']'], ""))
             .chars()
             .take(REASON_LIMIT)
             .collect();

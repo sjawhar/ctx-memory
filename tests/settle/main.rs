@@ -134,7 +134,8 @@ fn meeting(status: &str, date: Option<&str>, cites: &str) -> String {
 /// `later_changes` to one whose `later_of` names it, by its `ref`. Each item's `updated_at` is
 /// `$updated`'s for its `ref`, or the moment the program runs. A GitHub item's address, in its
 /// issue or its pull request form, is the item `<owner>/<repository>#<number>`, whose own link is
-/// a pull request's page, or an issue's when the repository is `plans`.
+/// a pull request's page, or an issue's when the repository is `plans`, and whose `ref` in the
+/// answer is `github:<owner>/<repository>#<number>`, as the production program names it.
 const STUB_PROGRAM: &str = r##"
 . as $request |
 def ref_of:
@@ -157,7 +158,8 @@ def links_of:
   else [$tracker + .] end;
 ($request.later_of // [] | map(ref_of)) as $later_of |
 {items: (reduce ([.subjects[] | ref_of | select($states[.] != null)
-  | {ref: ., title: ("The work " + . + " tracks"), status: $states[.],
+  | {ref: (if test("^[^/]+/[^/]+#[0-9]+$") then "github:" + . else . end),
+     title: ("The work " + . + " tracks"), status: $states[.],
      updated_at: ($updated[.] // (now | todate)), links: (links_of + ($carries[.] // []))}
     + (if $closed[.] then {closed_at: $closed[.]}
        elif test("#[0-9]+$") and $states[.] != "open" then {closed_at: (now | todate)} else {} end)

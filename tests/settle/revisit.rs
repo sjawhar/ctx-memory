@@ -404,7 +404,7 @@ fn a_decided_decision_gets_its_later_changes_on_its_first_pass_then_weekly() -> 
         &Extras {
             later: vec![(
                 "ACME-2",
-                json!([{"ref": "example-org/app#9", "title": "Replace the widget flow",
+                json!([{"ref": "github:example-org/app#9", "title": "Replace the widget flow",
                         "merged_at": "2026-12-01T10:00:00Z",
                         "link": "https://github.com/example-org/app/pull/9",
                         "body": "Agents now place the order after a yes."}]),
@@ -440,7 +440,7 @@ fn a_decided_decision_gets_its_later_changes_on_its_first_pass_then_weekly() -> 
     let asked = fixture.model.asked()?;
     let request = asked.first().context("the judge asked nothing")?;
     assert!(
-        request.contains("(later merged change, example-org/app#9, after ACME-2, the record's own change, 2026-12-01T10:00:00Z): Replace the widget flow"),
+        request.contains("(later merged change, github:example-org/app#9, after ACME-2, the record's own change, 2026-12-01T10:00:00Z): Replace the widget flow"),
         "{request}"
     );
     assert!(
@@ -519,7 +519,7 @@ fn the_record_read_alone_gives_the_raised_pull_requests_later_changes() -> Resul
             )],
             later: vec![(
                 "acme/widgets#12",
-                json!([{"ref": "acme/widgets#20", "title": "Rework the widget build",
+                json!([{"ref": "github:acme/widgets#20", "title": "Rework the widget build",
                         "merged_at": "2026-12-01T10:00:00Z",
                         "link": "https://github.com/acme/widgets/pull/20",
                         "body": "The build now runs at the head."}]),
@@ -537,8 +537,8 @@ fn the_record_read_alone_gives_the_raised_pull_requests_later_changes() -> Resul
     let request = asked.first().context("the judge asked nothing")?;
     assert!(
         request.contains(
-            "(later merged change, acme/widgets#20, after acme/widgets#12, the record's own \
-             change, 2026-12-01T10:00:00Z): Rework the widget build"
+            "(later merged change, github:acme/widgets#20, after github:acme/widgets#12, the \
+             record's own change, 2026-12-01T10:00:00Z): Rework the widget build"
         ),
         "{request}"
     );
