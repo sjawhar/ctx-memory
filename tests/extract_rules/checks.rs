@@ -4,6 +4,7 @@
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
+use ctx_memory::extract::verdict::Reason;
 use ctx_memory::extract::{check, mend, render, verdict};
 use ctx_memory::extract_toml::Config;
 use ctx_memory::unit::Unit;
@@ -730,6 +731,147 @@ fn a_state_another_verdict_rests_on_is_not_left_out_alone() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// The reasons `answer` is refused for in `thread`.
+fn refused(thread: &Unit, answer: &Value) -> Result<Vec<Reason>> {
+    let verdict = verdict::parse(answer).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+    Ok(check::check(thread, &verdict, &[], &Config::default()))
+}
+
+/// The fields the first record's verdict still changes and the words it still quotes once what
+/// `reasons` refuse is left out of `answer`, which then passes; none when nothing can be left out.
+fn left(
+    thread: &Unit,
+    answer: &Value,
+    reasons: &[Reason],
+) -> Result<Option<(Vec<String>, Vec<String>)>> {
+    let Some(rest) = check::without_refused(thread, answer, reasons) else {
+        return Ok(None);
+    };
+    let still = refused(thread, &rest)?;
+    assert!(still.is_empty(), "{still:?}");
+    let rest = verdict::parse(&rest).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+    let verdict = rest.records.first().context("the record's verdict")?;
+    assert_eq!(
+        (&verdict.state, verdict.pointed(), &verdict.superseded_by),
+        (&None, None, &None)
+    );
+    let changes = verdict.changes.iter().map(|change| change.field.clone());
+    let quotes = verdict.evidence.iter().map(|given| given.quote.clone());
+    Ok(Some((changes.collect(), quotes.collect())))
+}
+
+/// A state with no message goes alone, of a record of the thread or of another one's that a message
+/// here found, and the record keeps the field changes, which name their own message. A given record
+/// its schema refuses loses its state and every field change, whose words stay as evidence. Controls:
+/// nothing is left out when the state gives a message or words the verdict writes nowhere else, when
+/// another verdict rests on it, when the schema refused a new record, or when the refused verdict
+/// holds nothing but evidence.
+#[test]
+fn a_record_loses_the_state_its_check_or_its_schema_refuses() -> Result<()> {
+    const PATH: &str = "questions/launch-date.md";
+    let schema = |path: &str| Reason::new("record-schema", path, "it fails its type's schema");
+    let words = |all: &[&str]| {
+        all.iter()
+            .map(|text| (*text).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let owner =
+        json!([{"field": "owner", "value": "Kim Lee", "pointer": REPLY, "quote": REPLY_TEXT}]);
+    let messages = json!([
+        message(
+            ROOT,
+            "2026-10-30T10:00:00Z",
+            "Ana Ortiz",
+            "U0ANA",
+            ROOT_TEXT
+        ),
+        message(
+            REPLY,
+            "2026-10-30T11:00:00Z",
+            "Kim Lee",
+            "U0KIM",
+            REPLY_TEXT
+        )
+    ]);
+    let question = record(PATH, "question", "open", (ROOT, ROOT_TEXT));
+    let next = record(
+        "questions/next-date.md",
+        "question",
+        "closed",
+        (ROOT, ROOT_TEXT),
+    );
+    let thread = unit(&json!({"messages": messages, "records": [question.clone()]}))?;
+    let both = unit(&json!({"messages": messages, "records": [question.clone(), next]}))?;
+    let mut found = question.clone();
+    if let Some(found) = found.as_object_mut() {
+        found.insert(
+            "found_by".to_owned(),
+            json!([{"join": "author", "message": REPLY}]),
+        );
+    }
+    let other = unit(&json!({"messages": messages, "candidates": [found]}))?;
+
+    let pointed = with_verdict(answered(), "changes", &owner);
+    let no_words = with_verdict(pointed.clone(), "state_quote", &json!(""));
+    let no_message = with_verdict(no_words.clone(), "state_pointer", &json!(""));
+    let replaced = with_verdict(
+        with_verdict(no_message.clone(), "state", &json!("replaced")),
+        "superseded_by",
+        &json!("questions/next-date.md"),
+    );
+    let beside = |mut answer: Value, second: Value| {
+        if let Some(records) = answer.get_mut("records").and_then(Value::as_array_mut) {
+            records.push(second);
+        }
+        answer
+    };
+    let replaced = beside(replaced, json!({"id": "r2", "evidence": []}));
+    for (case, unit, answer) in [
+        ("no words", &thread, &no_words),
+        ("no message", &thread, &no_message),
+        ("replaced", &both, &replaced),
+        ("another thread's", &other, &no_message),
+    ] {
+        let reasons = refused(unit, answer)?;
+        let kinds: Vec<_> = reasons.iter().map(|reason| reason.kind).collect();
+        assert_eq!(kinds, vec!["state-pointer"], "{case}: {reasons:?}");
+        assert_eq!(
+            left(unit, answer, &reasons)?,
+            Some((words(&["owner"]), words(&[ANSWER]))),
+            "{case}"
+        );
+    }
+    assert_eq!(
+        left(&thread, &pointed, &[schema(PATH)])?,
+        Some((vec![], words(&[ANSWER, REPLY_TEXT])))
+    );
+
+    let unwritten = json!([{"pointer": REPLY, "quote": ANSWER, "bears": "none"}]);
+    for field in ["state_pointer", "state_quote"] {
+        let mut half = with_verdict(answered(), "evidence", &unwritten);
+        half = with_verdict(half, field, &json!(""));
+        let reasons = refused(&thread, &half)?;
+        let kinds: Vec<_> = reasons.iter().map(|reason| reason.kind).collect();
+        assert_eq!(kinds, vec!["state-pointer"], "{field}: {reasons:?}");
+        assert_eq!(left(&thread, &half, &reasons)?, None, "{field}");
+    }
+    let rests = json!({"id": "r2", "evidence": [], "state": "replaced", "state_pointer": REPLY,
+        "state_quote": ANSWER, "superseded_by": PATH});
+    let rests = beside(no_message.clone(), rests);
+    let reasons = refused(&both, &rests)?;
+    let kinds: Vec<_> = reasons.iter().map(|reason| reason.kind).collect();
+    assert_eq!(kinds, vec!["state-pointer"], "{reasons:?}");
+    assert_eq!(left(&both, &rests, &reasons)?, None);
+    assert_eq!(
+        left(&thread, &pointed, &[schema("questions/new.md")])?,
+        None
+    );
+    let mut bare = with_verdict(no_message, "state", &json!(""));
+    bare = with_verdict(bare, "changes", &json!([]));
+    assert_eq!(left(&thread, &bare, &[schema(PATH)])?, None);
     Ok(())
 }
 
