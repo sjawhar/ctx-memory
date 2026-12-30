@@ -349,8 +349,11 @@ fn summaries(reasons: &[Reason]) -> String {
 
 /// Prints the line that names what the answer to the thread `key` lost, as `reasons` name it: a new
 /// record refused as a duplicate or written unsettled, or a given record that keeps its status
-/// ([`check::without_refused`]).
+/// ([`check::without_refused`]); no line when it lost nothing.
 fn left_out(key: &str, reasons: &[Reason], sink: &mut Sink<'_>) {
+    if reasons.is_empty() {
+        return;
+    }
     let shown = crate::redact::flattened(key);
     let _ = writeln!(
         sink.out,
@@ -752,8 +755,9 @@ impl Extraction<'_> {
     /// The call, sent back once with the reasons when the answer is refused by code or by the check
     /// of its statuses: the plan of what the answer writes, and its record puts. A second answer is
     /// written without what is refused of it, when it can be ([`Self::last_answer`]). When it cannot,
-    /// a first answer that only the check of its statuses refused is written without those statuses:
-    /// the check supported its others, so nothing is asked again.
+    /// or its call or its check would hold the thread, a first answer that only the check of its
+    /// statuses refused is written without those statuses: the check supported its others, so nothing
+    /// is asked again. A record changed since the unit was read builds the unit again all the same.
     fn converse(
         &self,
         thread: &Thread<'_>,
@@ -805,26 +809,26 @@ impl Extraction<'_> {
         let refused = refused_calls(&content, &why);
         messages.push(json!({"role": "assistant", "content": content}));
         messages.push(json!({"role": "user", "content": refused}));
-        let (_, tool) = self.call(thread, &ask, &messages, tally, sink)?;
-        let (mut checked, mut lost) = match answer_in(tool.as_ref()) {
-            Ok(answer) => self.last_answer(thread, basis, answer, &mut texts, tally, sink)?,
-            Err(reason) => (Checked::Refused(vec![reason]), Vec::new()),
-        };
-        let first = first.filter(|_| matches!(checked, Checked::Refused(_)));
-        if let Some((answer, reasons)) = first {
-            let written = self.lessened(basis, answer, reasons, &mut texts)?;
-            if matches!(written.0, Checked::Passed(_)) {
-                (checked, lost) = written;
+        let second = self
+            .call(thread, &ask, &messages, tally, sink)
+            .and_then(|(_, tool)| match answer_in(tool.as_ref()) {
+                Ok(answer) => self.last_answer(thread, basis, answer, &mut texts, tally, sink),
+                Err(reason) => Ok((Checked::Refused(vec![reason]), Vec::new())),
+            });
+        let unwritten = matches!(second, Err(Stop::Held(_)) | Ok((Checked::Refused(_), _)));
+        if let Some((answer, reasons)) = first.filter(|_| unwritten) {
+            let (checked, lost) = self.lessened(basis, answer, reasons, &mut texts)?;
+            if let Checked::Passed(passed) = checked {
+                left_out(thread.key, &lost, sink);
+                return Ok(passed.writes);
             }
         }
-        match checked {
-            Checked::Passed(passed) => {
-                if !lost.is_empty() {
-                    left_out(thread.key, &lost, sink);
-                }
+        match second? {
+            (Checked::Passed(passed), lost) => {
+                left_out(thread.key, &lost, sink);
                 Ok(passed.writes)
             }
-            Checked::Refused(left) => {
+            (Checked::Refused(left), mut lost) => {
                 lost.extend(left);
                 Err(Stop::Held(format!(
                     "the answer was refused twice: {}",
@@ -894,8 +898,8 @@ impl Extraction<'_> {
     }
 
     /// The reasons the statuses of `proposals` are refused for, as one call of the model about them
-    /// all finds them; no call when there are none. The call ends the thread as the first one does
-    /// when it fails, is refused or stops at `max_tokens`.
+    /// all finds them; no call when there are none. A call that fails, is refused or stops at
+    /// `max_tokens` holds the thread, unless a first answer is kept ([`Self::converse`]).
     fn unsupported(
         &self,
         thread: &Thread<'_>,
@@ -916,7 +920,8 @@ impl Extraction<'_> {
     /// One call of `ask` with `messages`, its `message_end` line printed as soon as it returns: the
     /// answer's content and its last call of the tool. A model may call the tool with empty
     /// lists and then again with its answer, so the last call is the answer. A refusal, a stop at `max_tokens` or a
-    /// call that failed past its retries holds the thread.
+    /// call that failed past its retries holds the thread, unless a first answer is kept
+    /// ([`Self::converse`]).
     fn call(
         &self,
         thread: &Thread<'_>,

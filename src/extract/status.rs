@@ -295,8 +295,8 @@ fn detail(proposal: &Proposal, why: &str) -> String {
     if proposal.record.is_some() {
         return format!(
             "{id}: the messages do not show its status {now}; {why}. Give the state the messages \
-             show, or leave state, state_pointer and state_quote empty, so the record keeps its \
-             status, and keep the words as evidence"
+             show, or leave state, state_pointer, state_quote and superseded_by empty, so the \
+             record keeps its status, and keep the words as evidence"
         );
     }
     let otherwise = match unsettled(kind, now) {
