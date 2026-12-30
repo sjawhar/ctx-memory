@@ -653,7 +653,7 @@ fn no_message_older_than_one_of_another_thread_undoes_a_status() -> Result<()> {
             if refused { vec!["undone"] } else { vec![] },
             "{case}"
         );
-        let Some(rest) = check::without_refused(&thread, &answer, &reasons) else {
+        let Some((rest, _)) = check::without_refused(&thread, &answer, &reasons) else {
             assert!(!refused, "{case}");
             continue;
         };
@@ -679,12 +679,13 @@ fn no_message_older_than_one_of_another_thread_undoes_a_status() -> Result<()> {
     Ok(())
 }
 
-/// A state refused for its age is not left out alone when another verdict of the answer names its
-/// record as the replacement, since neither of the two would then be in force: the thread is held.
-/// Its words are kept when the only evidence that quotes them bears nothing, which is not written.
-/// Control: with no such verdict the state alone is left out.
+/// A verdict that names a record as its replacement loses its own state when that record's state is
+/// refused for its age, since neither of the two would then be in force: both keep their status, and
+/// the reasons name the verdict. The words of a state are kept when the only evidence that quotes
+/// them bears nothing, which is not written. Control: with no such verdict the state alone is left
+/// out.
 #[test]
-fn a_state_another_verdict_rests_on_is_not_left_out_alone() -> Result<()> {
+fn a_verdict_that_rests_on_a_state_left_out_loses_its_own() -> Result<()> {
     let mut old = record(
         "decisions/old.md",
         "decision",
@@ -719,17 +720,25 @@ fn a_state_another_verdict_rests_on_is_not_left_out_alone() -> Result<()> {
         let reasons = check::check(&thread, &verdict, &[], &Config::default());
         let kinds: Vec<_> = reasons.iter().map(|reason| reason.kind).collect();
         assert_eq!(kinds, vec!["undone"], "rests {rests}: {reasons:?}");
-        let rest = check::without_refused(&thread, &answer, &reasons);
-        assert_eq!(rest.is_none(), rests, "rests {rests}: {rest:?}");
-        if let Some(rest) = rest {
-            assert_eq!(
-                rest.pointer("/records/0/evidence"),
-                Some(&json!([
-                    {"pointer": REPLY, "quote": ANSWER, "bears": "none"},
-                    {"pointer": REPLY, "quote": ANSWER, "bears": "progress"}
-                ]))
-            );
+        let (rest, resting) = check::without_refused(&thread, &answer, &reasons)
+            .context("an answer without the state")?;
+        assert_eq!(
+            rest.pointer("/records/0/evidence"),
+            Some(&json!([
+                {"pointer": REPLY, "quote": ANSWER, "bears": "none"},
+                {"pointer": REPLY, "quote": ANSWER, "bears": "progress"}
+            ]))
+        );
+        let named: Vec<String> = resting.iter().map(Reason::summary).collect();
+        let mut second = json!({"id": "r2", "evidence": []});
+        if rests {
+            assert_eq!(named, ["replacement-lost \"r2\""]);
+            second = json!({"id": "r2",
+                "evidence": [{"pointer": REPLY, "quote": ANSWER, "bears": "progress"}]});
+        } else {
+            assert!(named.is_empty(), "{named:?}");
         }
+        assert_eq!(rest.pointer("/records/1"), Some(&second));
     }
     Ok(())
 }
@@ -747,7 +756,7 @@ fn left(
     answer: &Value,
     reasons: &[Reason],
 ) -> Result<Option<(Vec<String>, Vec<String>)>> {
-    let Some(rest) = check::without_refused(thread, answer, reasons) else {
+    let Some((rest, _)) = check::without_refused(thread, answer, reasons) else {
         return Ok(None);
     };
     let still = refused(thread, &rest)?;
@@ -764,11 +773,11 @@ fn left(
 }
 
 /// A state with no message goes alone, of a record of the thread or of another one's that a message
-/// here found, and the record keeps the field changes, which name their own message. A given record
-/// its schema refuses loses its state and every field change, whose words stay as evidence. Controls:
-/// nothing is left out when the state gives a message or words the verdict writes nowhere else, when
-/// another verdict rests on it, when the schema refused a new record, or when the refused verdict
-/// holds nothing but evidence.
+/// here found, and the record keeps the field changes, which name their own message, even when
+/// another verdict rests on it. A given record its schema refuses loses its state and every field
+/// change, whose words stay as evidence. Controls: nothing is left out when the state gives a message
+/// or words the verdict writes nowhere else, when the schema refused a new record, or when the refused
+/// verdict holds nothing but evidence.
 #[test]
 fn a_record_loses_the_state_its_check_or_its_schema_refuses() -> Result<()> {
     const PATH: &str = "questions/launch-date.md";
@@ -829,11 +838,15 @@ fn a_record_loses_the_state_its_check_or_its_schema_refuses() -> Result<()> {
         answer
     };
     let replaced = beside(replaced, json!({"id": "r2", "evidence": []}));
+    let rests = json!({"id": "r2", "evidence": [], "state": "replaced", "state_pointer": REPLY,
+        "state_quote": ANSWER, "superseded_by": PATH});
+    let rests = beside(no_message.clone(), rests);
     for (case, unit, answer) in [
         ("no words", &thread, &no_words),
         ("no message", &thread, &no_message),
         ("replaced", &both, &replaced),
         ("another thread's", &other, &no_message),
+        ("another verdict rests on it", &both, &rests),
     ] {
         let reasons = refused(unit, answer)?;
         let kinds: Vec<_> = reasons.iter().map(|reason| reason.kind).collect();
@@ -858,13 +871,6 @@ fn a_record_loses_the_state_its_check_or_its_schema_refuses() -> Result<()> {
         assert_eq!(kinds, vec!["state-pointer"], "{field}: {reasons:?}");
         assert_eq!(left(&thread, &half, &reasons)?, None, "{field}");
     }
-    let rests = json!({"id": "r2", "evidence": [], "state": "replaced", "state_pointer": REPLY,
-        "state_quote": ANSWER, "superseded_by": PATH});
-    let rests = beside(no_message.clone(), rests);
-    let reasons = refused(&both, &rests)?;
-    let kinds: Vec<_> = reasons.iter().map(|reason| reason.kind).collect();
-    assert_eq!(kinds, vec!["state-pointer"], "{reasons:?}");
-    assert_eq!(left(&both, &rests, &reasons)?, None);
     assert_eq!(
         left(&thread, &pointed, &[schema("questions/new.md")])?,
         None

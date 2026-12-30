@@ -1,0 +1,43 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["checks"],
+  "properties": {
+    "checks": {
+      "type": "array",
+      "description": "Exactly one entry for each proposal.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "parts", "missing", "supported"],
+        "properties": {
+          "id": {"type": "string", "description": "The proposal's id."},
+          "parts": {
+            "type": "array",
+            "description": "Each separate thing the item promises, asks, decides or plans.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["part", "pointer"],
+              "properties": {
+                "part": {"type": "string"},
+                "pointer": {
+                  "type": "string",
+                  "description": "The message that shows it ended: a message of the unit, or a source of the record's text. Empty when none does."
+                }
+              }
+            }
+          },
+          "missing": {
+            "type": "string",
+            "description": "What the proposed status needs and nothing shows, in at most 30 words; empty when nothing is missing."
+          },
+          "supported": {
+            "type": "boolean",
+            "description": "True only when missing is empty."
+          }
+        }
+      }
+    }
+  }
+}
