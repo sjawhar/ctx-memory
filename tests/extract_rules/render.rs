@@ -981,6 +981,113 @@ fn a_held_meeting_keeps_held_with_its_notes_stored_and_changes_by_a_quote_withou
     Ok(())
 }
 
+/// A meeting marked `unconfirmed` with its transcript already cited keeps that status when the
+/// transcript's thread is read again, whether the answer gives no state or quotes `held` or
+/// `scheduled` from that transcript, and also when join 3 finds the meeting by it: here a
+/// transcript of eleven seconds and one person. Notes the record does not cite yet make it
+/// `held`, by a quote or by join 3 alone, and so does the same transcript for a record that is
+/// only `scheduled`. Control: a build without the rule makes the first four `held`.
+#[test]
+fn an_unconfirmed_meeting_is_held_only_by_a_message_it_does_not_cite() -> Result<()> {
+    let elsewhere = "drive:1othernotes0000000000000000";
+    let silent = json!({"id": "r1", "evidence": []});
+    let quoted = |state: &str| {
+        json!({"id": "r1", "evidence": [], "state": state,
+               "state_pointer": NOTES, "state_quote": "Ship the beta on Monday."})
+    };
+    let own = json!([{"join": "series", "message": NOTES, "meeting": "own",
+                      "event": "gcal:primary/weeklysync0000_20261030T173000Z"}]);
+    for (present, cited, stored, found, verdict, status) in [
+        (
+            "unconfirmed",
+            NOTES,
+            true,
+            false,
+            silent.clone(),
+            "unconfirmed",
+        ),
+        (
+            "unconfirmed",
+            NOTES,
+            true,
+            false,
+            quoted("held"),
+            "unconfirmed",
+        ),
+        (
+            "unconfirmed",
+            NOTES,
+            true,
+            false,
+            quoted("scheduled"),
+            "unconfirmed",
+        ),
+        (
+            "unconfirmed",
+            NOTES,
+            true,
+            true,
+            silent.clone(),
+            "unconfirmed",
+        ),
+        (
+            "unconfirmed",
+            NOTES,
+            true,
+            false,
+            quoted("cancelled"),
+            "cancelled",
+        ),
+        (
+            "unconfirmed",
+            elsewhere,
+            false,
+            false,
+            quoted("held"),
+            "held",
+        ),
+        (
+            "unconfirmed",
+            elsewhere,
+            false,
+            true,
+            silent.clone(),
+            "held",
+        ),
+        ("scheduled", NOTES, true, false, silent.clone(), "held"),
+        ("scheduled", NOTES, true, false, quoted("held"), "held"),
+    ] {
+        let mut view = meeting_view("2026-10-30", present, cited, stored);
+        let mut message = notes_message();
+        if let (true, Some(view), Some(message)) =
+            (found, view.as_object_mut(), message.as_object_mut())
+        {
+            view.insert("found_by".to_owned(), own.clone());
+            message.insert("new".to_owned(), json!(true));
+        }
+        let given = if found { "candidates" } else { "records" };
+        let mut thread = json!({"thread_key": NOTES, "messages": [message], "records": []});
+        if let Some(thread) = thread.as_object_mut() {
+            thread.insert(given.to_owned(), json!([view]));
+        }
+        let answer = json!({"records": [verdict], "new_records": [], "dispositions": []});
+        let raw = meeting_raw("2026-10-30", present);
+        let plan = render::plan(
+            &unit(&thread)?,
+            &parsed(&answer)?,
+            &Config::default(),
+            today()?,
+        )?;
+        let edit = plan.edits.first();
+        let written = edit.map_or(Ok(raw.clone()), |edit| render::apply(&raw, edit))?;
+        assert!(
+            written.contains(&format!("\nstatus: {status}\n")),
+            "{present} citing {cited}, found {found}, {verdict}: {written}"
+        );
+    }
+    Ok(())
+}
+
 /// A record written with a byte-order mark and CRLF line ends, which the tree reads, is edited
 /// as one written without them: the edit lands, the mark and the line ends are kept, and the
 /// same verdict again changes nothing. A build whose frontmatter split handles neither refuses
