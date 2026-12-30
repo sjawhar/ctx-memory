@@ -232,7 +232,8 @@ fn a_thread_killed_after_its_call_keeps_the_calls_cost_line() -> Result<()> {
 
 /// A thread whose `ctx extract` is killed after its model call returns and before its change is
 /// answered keeps that call's `message_end` cost line in the job log and prints no `extract_end`
-/// line, so its window waits on one ledger read, which finds no entry: the marker stays. A
+/// line. The runner reads the thread once more, alone, and that call is killed the same way, so
+/// its window waits on one ledger read for each reading, which find no entry: the marker stays. A
 /// stand-in for the server passes every request on to it and kills the call with `SIGKILL` when
 /// its change arrives. Control: a build that holds the `message_end` line until the change is
 /// answered leaves no cost line and fails.
@@ -254,25 +255,25 @@ fn a_thread_killed_after_its_call_keeps_its_cost_line_and_its_window_waits() -> 
         &[("PID_FILE", &pid_file)],
     )?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(world.model.calls()?, 1, "{output:?}");
+    assert_eq!(world.model.calls()?, 2, "{output:?}");
     let lines = typed_lines(&stdout, "message_end");
-    let [line] = lines.as_slice() else {
-        anyhow::bail!("one message_end line, not {lines:?}: {output:?}");
-    };
-    assert_eq!(line.get("thread"), Some(&json!(ROOT_Q)), "{line}");
-    let cost = number(line.get("cost")).context("the line has a cost")?;
-    assert!((cost - FIXTURE_COST).abs() < 1e-9, "{line}");
+    assert_eq!(lines.len(), 2, "{output:?}");
+    for line in &lines {
+        assert_eq!(line.get("thread"), Some(&json!(ROOT_Q)), "{line}");
+        let cost = number(line.get("cost")).context("the line has a cost")?;
+        assert!((cost - FIXTURE_COST).abs() < 1e-9, "{line}");
+    }
     assert!(typed_lines(&stdout, "extract_end").is_empty(), "{output:?}");
     assert_eq!(world.entry(ROOT_Q)?, None);
     assert_eq!(marker_window(&world)?, None, "{output:?}");
-    assert_eq!(ledger_reads(&world)?, 1, "{:?}", job_ctx_calls(&world)?);
+    assert_eq!(ledger_reads(&world)?, 2, "{:?}", job_ctx_calls(&world)?);
     Ok(())
 }
 
 /// A held thread whose refused pointer the model crafted ([`crafted_pointers`]) moves no marker:
-/// its `extract_end` line carries null, the runner takes no coverage from any text line or from a
-/// JSON object quoted in one, reads the thread's ledger entry once a run, finds none, and the
-/// thread's window waits. Control: a runner that takes coverage from the thread's text lines
+/// each of its two readings a run ends on an `extract_end` line that carries null, the runner
+/// takes no coverage from any text line or from a JSON object quoted in one, reads the thread's
+/// ledger entry once a reading, finds none, and the thread's window waits. Control: a runner that takes coverage from the thread's text lines
 /// moves the marker past the window.
 #[test]
 fn a_pointer_the_model_crafted_moves_no_marker() -> Result<()> {
@@ -286,22 +287,19 @@ fn a_pointer_the_model_crafted_moves_no_marker() -> Result<()> {
         world.model.answer(&citing(crafted))?;
         let output = run_runner(&world, "read_thread_pending\nrun_threads")?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(world.model.calls()?, 2 * run + 2, "{output:?}");
+        assert_eq!(world.model.calls()?, 4 * (run + 1), "{output:?}");
         assert!(
             stdout.contains(&format!("ctx extract: {ROOT_Q} held: ")),
             "{output:?}"
         );
         let ends = typed_lines(&stdout, "extract_end");
-        assert_eq!(
-            ends,
-            [json!({"type": "extract_end", "thread": ROOT_Q, "covered_through": Value::Null})],
-            "{output:?}"
-        );
+        let held = json!({"type": "extract_end", "thread": ROOT_Q, "covered_through": Value::Null});
+        assert_eq!(ends, [held.clone(), held], "{output:?}");
         assert_eq!(world.entry(ROOT_Q)?, None);
         assert_eq!(marker_window(&world)?, None, "{output:?}");
         assert_eq!(
             ledger_reads(&world)?,
-            run + 1,
+            2 * (run + 1),
             "{:?}",
             job_ctx_calls(&world)?
         );

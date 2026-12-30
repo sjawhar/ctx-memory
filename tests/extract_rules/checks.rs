@@ -598,6 +598,141 @@ fn no_older_message_undoes_a_settled_record() -> Result<()> {
     Ok(())
 }
 
+/// No message older than the newest one of another thread that a settled record cites undoes its
+/// status, whichever thread is read last: not to `open` or `deferred`, nor to `decided` once it was
+/// superseded or closed. Controls: a message of that time does, as does an older one when the record
+/// names no such time, and an older one still settles a deferred record.
+#[test]
+fn no_message_older_than_one_of_another_thread_undoes_a_status() -> Result<()> {
+    const CHANGED: &str = "launches on November 12, as planned.";
+    let later = Some("2026-10-30T11:00:01Z");
+    for (kind, status, state, elsewhere, refused) in [
+        ("commitment", "completed", "open", later, true),
+        ("commitment", "completed", "deferred", later, true),
+        ("decision", "superseded", "decided", later, true),
+        ("decision", "closed", "decided", later, true),
+        (
+            "commitment",
+            "completed",
+            "open",
+            Some("2026-10-30T11:00:00Z"),
+            false,
+        ),
+        ("commitment", "completed", "open", None, false),
+        ("commitment", "deferred", "done", later, false),
+        ("decision", "deferred", "decided", later, false),
+    ] {
+        let mut held = record("items/launch-date.md", kind, status, (ROOT, ROOT_TEXT));
+        if let (Some(held), Some(elsewhere)) = (held.as_object_mut(), elsewhere) {
+            held.insert("newest_elsewhere".to_owned(), json!(elsewhere));
+        }
+        let thread = unit(&json!({
+            "messages": [
+                message(ROOT, "2026-10-30T10:00:00Z", "Ana Ortiz", "U0ANA", ROOT_TEXT),
+                message(REPLY, "2026-10-30T11:00:00Z", "Kim Lee", "U0KIM", REPLY_TEXT)
+            ],
+            "records": [held]
+        }))?;
+        let mut answer = with_verdict(answered(), "state", &json!(state));
+        answer = with_verdict(answer, "state_pointer", &json!(REPLY));
+        answer = with_verdict(answer, "state_quote", &json!(REPLY_TEXT));
+        answer = with_verdict(
+            answer,
+            "changes",
+            &json!([
+                {"field": "owner", "value": "Kim Lee", "pointer": REPLY, "quote": CHANGED},
+                {"field": "waiting_on", "value": ["Ana Ortiz"], "pointer": ROOT, "quote": ROOT_TEXT},
+            ]),
+        );
+        let verdict = verdict::parse(&answer).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+        let reasons = check::check(&thread, &verdict, &[], &Config::default());
+        let case = format!("{kind} {status} to {state}, elsewhere {elsewhere:?}: {reasons:?}");
+        assert_eq!(
+            reasons.iter().map(|reason| reason.kind).collect::<Vec<_>>(),
+            if refused { vec!["undone"] } else { vec![] },
+            "{case}"
+        );
+        let Some(rest) = check::without_refused(&thread, &answer, &reasons) else {
+            assert!(!refused, "{case}");
+            continue;
+        };
+        assert!(refused, "{case}");
+        let rest = verdict::parse(&rest).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+        let left = check::check(&thread, &rest, &[], &Config::default());
+        assert!(left.is_empty(), "{case}: {left:?}");
+        let kept = rest.records.first().context("the record's verdict")?;
+        assert_eq!((&kept.state, kept.pointed()), (&None, None), "{case}");
+        let changed: Vec<&str> = kept.changes.iter().map(|change| &*change.field).collect();
+        assert_eq!(changed, vec!["waiting_on"], "{case}");
+        let quotes: Vec<(&str, &str)> = kept
+            .evidence
+            .iter()
+            .map(|evidence| (&*evidence.pointer, &*evidence.quote))
+            .collect();
+        assert_eq!(
+            quotes,
+            vec![(REPLY, ANSWER), (REPLY, REPLY_TEXT), (REPLY, CHANGED)],
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+/// A state refused for its age is not left out alone when another verdict of the answer names its
+/// record as the replacement, since neither of the two would then be in force: the thread is held.
+/// Its words are kept when the only evidence that quotes them bears nothing, which is not written.
+/// Control: with no such verdict the state alone is left out.
+#[test]
+fn a_state_another_verdict_rests_on_is_not_left_out_alone() -> Result<()> {
+    let mut old = record(
+        "decisions/old.md",
+        "decision",
+        "superseded",
+        (ROOT, ROOT_TEXT),
+    );
+    if let Some(old) = old.as_object_mut() {
+        old.insert("newest_elsewhere".to_owned(), json!("2026-10-30T11:00:01Z"));
+    }
+    let new = record("decisions/new.md", "decision", "decided", (ROOT, ROOT_TEXT));
+    let thread = unit(&json!({
+        "messages": [
+            message(ROOT, "2026-10-30T10:00:00Z", "Ana Ortiz", "U0ANA", ROOT_TEXT),
+            message(REPLY, "2026-10-30T11:00:00Z", "Kim Lee", "U0KIM", REPLY_TEXT)
+        ],
+        "records": [old, new]
+    }))?;
+    for rests in [true, false] {
+        let mut second = json!({"id": "r2", "evidence": []});
+        if rests {
+            second = json!({"id": "r2", "evidence": [], "state": "replaced",
+                "state_pointer": REPLY, "state_quote": ANSWER, "superseded_by": "decisions/old.md"});
+        }
+        let answer = json!({
+            "records": [{"id": "r1",
+                "evidence": [{"pointer": REPLY, "quote": ANSWER, "bears": "none"}],
+                "state": "decided", "state_pointer": REPLY, "state_quote": ANSWER}, second],
+            "new_records": [],
+            "dispositions": [{"pointer": ROOT, "reason": "already-recorded"}]
+        });
+        let verdict = verdict::parse(&answer).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+        let reasons = check::check(&thread, &verdict, &[], &Config::default());
+        let kinds: Vec<_> = reasons.iter().map(|reason| reason.kind).collect();
+        assert_eq!(kinds, vec!["undone"], "rests {rests}: {reasons:?}");
+        let rest = check::without_refused(&thread, &answer, &reasons);
+        assert_eq!(rest.is_none(), rests, "rests {rests}: {rest:?}");
+        if let Some(rest) = rest {
+            assert_eq!(
+                rest.pointer("/records/0/evidence"),
+                Some(&json!([
+                    {"pointer": REPLY, "quote": ANSWER, "bears": "none"},
+                    {"pointer": REPLY, "quote": ANSWER, "bears": "progress"}
+                ]))
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A quote that leaves out a link's marks passes wherever an answer holds one: evidence, a state, a
 /// field change, a row and a new record. Controls: before the marks are put back each is refused, and
 /// words too short to count stay refused, though the link's target would make them long.

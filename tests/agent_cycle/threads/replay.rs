@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 use super::harness::Harness;
 
 /// The `ctx` of these tests, in the harness's stand-in's place: it notes each call in `calls`,
-/// resolves any pointers to two fixed threads, answers the harness's pending page, and fails the
-/// first replay extract when `fail-extraction` is there.
+/// resolves any pointers to two fixed threads, answers the harness's pending page, and fails each
+/// replay extract while `fail-extraction` is there.
 const SERVER: &str = r#"
 job_ctx() {
     printf '%s\n' "$*" >> "$TEST_ROOT/calls"
@@ -18,7 +18,6 @@ job_ctx() {
         '--json thread --unit '*) printf '%s\n' '{"data":{"ledger":null}}' ;;
         'extract --replay '*)
             if [ -f "$TEST_ROOT/fail-extraction" ]; then
-                rm "$TEST_ROOT/fail-extraction"
                 return 1
             fi
             printf '%s\n' '{"type":"message_end"}' ;;
@@ -107,6 +106,7 @@ fn a_replay_that_succeeds_after_a_prior_failure_does_not_keep_a_transient_blocke
         !first.status.success(),
         "failed extraction reported success"
     );
+    std::fs::remove_file(h.root.join("fail-extraction"))?;
     let second = run(&h, body)?;
     ensure!(
         second.status.success(),

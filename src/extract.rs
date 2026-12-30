@@ -298,8 +298,8 @@ fn summaries(reasons: &[Reason]) -> String {
     named.join("; ")
 }
 
-/// Prints the line that names the new records the answer to the thread `key` lost, as `reasons`,
-/// each refused as a duplicate, name them.
+/// Prints the line that names what the answer to the thread `key` lost, as `reasons` name it: a new
+/// record refused as a duplicate, or a record whose status an older message would have undone.
 fn left_out(key: &str, reasons: &[Reason], sink: &mut Sink<'_>) {
     let shown = crate::redact::flattened(key);
     let _ = writeln!(
@@ -732,10 +732,11 @@ impl Extraction<'_> {
                     let input = tool.get("input").unwrap_or(&Value::Null);
                     match self.checked(unit, config, input, &disposed, &mut texts)? {
                         Checked::Accepted(writes) => return Ok(writes),
-                        // A second answer refused only for duplicates loses them and keeps the
-                        // rest: holding the thread would lose both.
+                        // A second answer refused only for duplicates, or for states an older
+                        // message gives, loses them and keeps the rest: holding the thread would
+                        // lose both.
                         Checked::Refused(reasons) if attempt == 1 => {
-                            match check::without_duplicates(unit, input, &reasons) {
+                            match check::without_refused(unit, input, &reasons) {
                                 None => reasons,
                                 Some(rest) => {
                                     match self
