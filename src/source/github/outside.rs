@@ -9,11 +9,13 @@
 //! - GitHub's issue search, `involves:<login>` less the owners the key leaves out, once for
 //!   issues and once for pull requests, as GitHub refuses an installation token's issue search
 //!   that names neither `is:issue` nor `is:pr`. It asks for the items changed since
-//!   [`LOOK_BACK`] before the last run's mark, as the search index can show a change late. A full
-//!   page asks again from its last item's time rather than following page numbers, since GitHub
-//!   answers at most 1,000 results a query and an item that changes moves within the order. An
-//!   answer GitHub says is incomplete (`incomplete_results`) is read all the same, and the mark
-//!   stays where that search started, so the next run searches the range again.
+//!   [`LOOK_BACK`] before the last run's mark, as the search index can show a change late, with
+//!   no upper bound, as an item that changed again after the window end can hold a comment
+//!   within it. A full page splits its time range in two rather than following page numbers,
+//!   since GitHub answers at most 1,000 results a query, and an item that changes moves within
+//!   the order. An answer GitHub says is incomplete (`incomplete_results`), or a full page of a
+//!   range too short to split, is read all the same, and the mark stays where that range
+//!   started, so the next run searches it again.
 //! - The person's public activity list (`/users/<login>/events/public`, at most 300 events),
 //!   since search misses items: a pull request with a plain comment of the person's can be in no
 //!   `involves:`, `commenter:` or `reviewed-by:` answer. GitHub says an event can appear up to
@@ -867,6 +869,11 @@ impl Searched {
 /// an item that changed again after the window end (`end`) is in no search that ends there, and
 /// the next run's starts after what it holds within the window. The record builders hold back
 /// what it holds after `end`, which a later run reads.
+///
+/// A full page splits its time range in two halves, the lower asked first, as GitHub answers at
+/// most 1,000 results a query; a range never starts at a time GitHub returned, which is the time
+/// of an item's latest change, and can be later than the change that placed the item in the
+/// page. A range shorter than two seconds whose page is still full is no full answer.
 fn search<C: GithubApi + ?Sized>(
     reader: &mut Reader<'_, C>,
     ask: &Ask<'_>,
@@ -880,14 +887,16 @@ fn search<C: GithubApi + ?Sized>(
         stop: None,
     };
     for pulls in [false, true] {
-        let mut start = from;
-        loop {
+        // The ranges left to ask, each from its start to its end or open, the lowest last, so
+        // everything before the range asked is read.
+        let mut ranges = vec![(from, None)];
+        while let Some((start, to)) = ranges.pop() {
             let url = search_url(
                 &base,
                 ask.login,
                 pulls,
                 start,
-                None,
+                to,
                 &ask.settings.exclude_owners,
             );
             let page = match reader.page(&url, 0, false)? {
@@ -898,11 +907,6 @@ fn search<C: GithubApi + ?Sized>(
                 }
             };
             let full = u64::try_from(page.items.len()).is_ok_and(|count| count >= PAGE_SIZE);
-            let last = page
-                .items
-                .iter()
-                .filter_map(|item| item_time(item, "updated_at"))
-                .max();
             for item in page.items {
                 if let Some(id) = item.get("id").and_then(Value::as_u64) {
                     searched.items.insert(id, item);
@@ -913,17 +917,17 @@ fn search<C: GithubApi + ?Sized>(
                 break;
             }
             if !full {
+                continue;
+            }
+            // Both halves list an item of the middle second, which is read once.
+            let half = (to.unwrap_or(end) - start).num_seconds() / 2;
+            if half < 1 {
+                searched.stopped(start, SEARCH_INCOMPLETE);
                 break;
             }
-            // The next query starts at the last item's time, which it lists again; one full of
-            // items of a single instant cannot move on, and is no full answer.
-            match last {
-                Some(last) if last > start => start = last,
-                _ => {
-                    searched.stopped(start, SEARCH_INCOMPLETE);
-                    break;
-                }
-            }
+            let middle = start + Duration::seconds(half);
+            ranges.push((middle, to));
+            ranges.push((start, Some(middle)));
         }
     }
     Ok(searched)

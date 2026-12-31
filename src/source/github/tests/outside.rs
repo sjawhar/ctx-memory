@@ -812,58 +812,104 @@ fn watched_items_past_the_limit_take_turns() -> Result<()> {
     Ok(())
 }
 
-/// A full search page asks again from its last item's time, not for a next page, and the item
-/// both answers list is read once.
+/// A full search page splits its time range in two and asks each half, lower first; it never
+/// asks again from a time GitHub returned, which can be an item's time after the change that
+/// put it in the page. Here the page's item #99 changed after the window end, and a search from
+/// its time names only it: the items after the page's last one would be lost.
 #[test]
-fn a_full_search_page_asks_again_from_its_last_items_time() -> Result<()> {
+fn a_full_search_page_splits_its_range() -> Result<()> {
     let fake = fake();
     let subject = upstream();
     let time = |minute: u64| format!("2026-10-26T{:02}:{:02}:00Z", minute / 60, minute % 60);
-    let full: Vec<Value> = (1..=100)
-        .map(|number| found(UPSTREAM, number, &time(number), false))
-        .collect();
+    let changed = "2026-10-27T00:00:20Z";
+    let item = |number: u64| match number {
+        99 => found(UPSTREAM, 99, changed, false),
+        100..=110 => found(UPSTREAM, number, &time(621 + number), false),
+        _ => found(UPSTREAM, number, &time(number), false),
+    };
+    let full: Vec<Value> = (1..=100).map(item).collect();
     let issues = search_url(&api_base(), PERSON, false, at(START)?, None, &[]);
     fake.page(
         &issues,
         Page {
             items: full,
-            total: Some(101),
+            total: Some(110),
             ..Page::default()
         },
     );
-    let last = time(100);
+    // What a search from the time of the page's last item asks, and GitHub answers.
+    searched(&fake, false, changed, vec![item(99)])?;
+    searched_range(
+        &fake,
+        false,
+        START,
+        "2026-10-26T12:00:00Z",
+        (1..=99).map(item).collect(),
+    )?;
     searched(
         &fake,
         false,
-        &last,
-        vec![
-            found(UPSTREAM, 100, &last, false),
-            found(UPSTREAM, 101, &time(101), false),
-        ],
+        "2026-10-26T12:00:00Z",
+        (100..=110).map(item).collect(),
     )?;
     searched(&fake, true, START, Vec::new())?;
     active(&fake, Vec::new());
-    for number in 1..=101 {
+    for number in 1..=110 {
         follow_ups(&fake, &subject, number, false, Vec::new());
     }
     let outcome = run(
         &fake,
         &request(BTreeMap::new())?,
-        &outside_config(&json!({"request_budget": 200}))?,
+        &outside_config(&json!({"request_budget": 300}))?,
     )?;
 
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
     let stored = pointers(&outcome);
-    for number in 1..=101 {
-        assert!(
-            stored.contains(&format!("github:example-upstream/tasks#{number}")),
-            "#{number}"
-        );
-    }
-    assert_eq!(sent(&fake, "updated%3A%3E%3D2026-10-26T01%3A40%3A00Z"), 1);
-    assert_eq!(sent(&fake, "/issues/100/comments"), 1);
+    let missing: Vec<u64> = (1..=110)
+        .filter(|number| !stored.contains(&format!("github:example-upstream/tasks#{number}")))
+        .collect();
+    // Item #99 changed after the window end: it is read, and its own record waits for a later
+    // run, as the record builders hold back what is after the window end.
+    assert_eq!(missing, vec![99]);
+    assert_eq!(sent(&fake, "/issues/99/comments"), 1);
     assert!(!stopped_of(&outcome, STREAM)?);
     assert!(lists_cursor(&outcome)?.ends_with(&format!("@{WINDOW_END}")));
+    Ok(())
+}
+
+/// A full page of a range too short to split in two whole seconds is no full answer: what it
+/// lists is read, and the mark stays where the range starts.
+#[test]
+fn a_full_page_of_a_range_too_short_to_split_holds_the_mark() -> Result<()> {
+    let fake = fake();
+    let subject = upstream();
+    let start = "2026-10-26T23:59:59Z";
+    searched(
+        &fake,
+        false,
+        start,
+        (1..=100)
+            .map(|number| found(UPSTREAM, number, start, false))
+            .collect(),
+    )?;
+    searched(&fake, true, start, Vec::new())?;
+    active(&fake, Vec::new());
+    for number in 1..=100 {
+        follow_ups(&fake, &subject, number, false, Vec::new());
+    }
+    let request = request(BTreeMap::from([(STREAM.to_owned(), start.to_owned())]))?;
+    let outcome = run(
+        &fake,
+        &request,
+        &outside_config(&json!({"request_budget": 300}))?,
+    )?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(pointers(&outcome).contains("github:example-upstream/tasks#100"));
+    assert!(stopped_of(&outcome, STREAM)?);
+    assert_eq!(stop_label(&fake, STREAM)?, Some("search-incomplete"));
+    assert_eq!(sent(&fake, "/search/issues"), 2);
+    assert!(lists_cursor(&outcome)?.ends_with(&format!("@{start}")));
     Ok(())
 }
 
