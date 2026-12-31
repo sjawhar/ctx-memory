@@ -18,8 +18,9 @@ const UPSTREAM: &str = "example-upstream/tasks";
 const UPSTREAM_ID: u64 = 7001;
 /// Where a first run starts: [`WINDOW_END`] less the request's 24 hours of backfill.
 const START: &str = "2026-10-26T00:00:00Z";
-/// Where the run after a finished one searches from: its mark, [`WINDOW_END`], less an hour.
-const OVERLAPPED: &str = "2026-10-26T23:00:00Z";
+/// Where the run after a finished one reads both lists from: its mark, [`WINDOW_END`], less
+/// six hours.
+const OVERLAPPED: &str = "2026-10-26T18:00:00Z";
 const MAINTAINER: &str = "example-maintainer";
 
 fn upstream() -> Repo {
@@ -479,7 +480,7 @@ fn incomplete_search_results_hold_the_mark() -> Result<()> {
     assert!(lists_cursor(&read)?.ends_with(&format!("@{START}")));
 
     let second = next_request(&first, &read)?;
-    let from = "2026-10-25T23:00:00Z";
+    let from = "2026-10-25T18:00:00Z";
     searched(
         &fake,
         false,
@@ -617,7 +618,7 @@ fn a_watched_item_is_dropped_thirty_days_after_its_last_activity() -> Result<()>
         "example-upstream/tasks#6~2026-10-26T00:00:00Z~2026-10-01T00:00:00Z",
         "@2026-10-27T00:00:00Z"
     );
-    // The window ends at the mark, so this run searches the hour before it.
+    // The window ends at the mark, so this run searches the six hours before it.
     let request = request(BTreeMap::from([(STREAM.to_owned(), cursor.to_owned())]))?;
     let outcome = run(&fake, &request, &outside_config(&json!({}))?)?;
 
@@ -701,7 +702,7 @@ fn only_an_item_search_does_not_name_is_watched() -> Result<()> {
     let third_end = "2026-10-27T00:30:00Z";
     let mut third = next_request(&second, &again)?;
     third.window_end = at(third_end)?;
-    let from = "2026-10-26T23:15:00Z";
+    let from = "2026-10-26T18:15:00Z";
     searched(
         &fake,
         false,
@@ -761,7 +762,7 @@ fn watched_items_past_the_limit_take_turns() -> Result<()> {
     for (from, end) in [
         (OVERLAPPED, WINDOW_END),
         (OVERLAPPED, LATER_END),
-        ("2026-10-26T23:15:00Z", "2026-10-27T00:30:00Z"),
+        ("2026-10-26T18:15:00Z", "2026-10-27T00:30:00Z"),
     ] {
         request.window_end = at(end)?;
         lists_quiet(&fake, from, end)?;
@@ -846,6 +847,62 @@ fn a_full_search_page_asks_again_from_its_last_items_time() -> Result<()> {
     assert_eq!(sent(&fake, "/issues/100/comments"), 1);
     assert!(!stopped_of(&outcome, STREAM)?);
     assert!(lists_cursor(&outcome)?.ends_with(&format!("@{WINDOW_END}")));
+    Ok(())
+}
+
+/// A change the search index shows hours late is found by the next run, which searches six
+/// hours back from the last run's mark, and read once: a run that finds the item again
+/// unchanged sends no request for it.
+#[test]
+fn a_change_the_search_index_shows_late_is_read_once() -> Result<()> {
+    let fake = fake();
+    let subject = upstream();
+    // The last run searched to its mark, WINDOW_END, before the index showed the item, which
+    // changed three hours before that mark. An hour back from the mark, search does not name
+    // it; six hours back, it does.
+    let changed = "2026-10-26T21:00:00Z";
+    let late = found(UPSTREAM, 61, changed, false);
+    lists_quiet(&fake, "2026-10-26T23:00:00Z", LATER_END)?;
+    searched(
+        &fake,
+        false,
+        "2026-10-26T18:00:00Z",
+        LATER_END,
+        vec![late.clone()],
+    )?;
+    searched(&fake, true, "2026-10-26T18:00:00Z", LATER_END, Vec::new())?;
+    follow_ups(
+        &fake,
+        &subject,
+        61,
+        false,
+        vec![said(6101, MAINTAINER, changed)],
+    );
+    let config = outside_config(&json!({}))?;
+    let mut first = request(BTreeMap::from([(
+        STREAM.to_owned(),
+        format!("items=@{WINDOW_END}"),
+    )]))?;
+    first.window_end = at(LATER_END)?;
+    let read = run(&fake, &first, &config)?;
+    assert!(read.error.is_none(), "{:?}", read.error);
+    assert!(
+        pointers(&read).contains("github:example-upstream/tasks#61/comment/6101"),
+        "{:?}",
+        pointers(&read)
+    );
+
+    // The next run finds it again, unchanged: no request is sent for it.
+    let end = "2026-10-27T00:30:00Z";
+    let mut second = next_request(&first, &read)?;
+    second.window_end = at(end)?;
+    searched(&fake, false, "2026-10-26T18:15:00Z", end, vec![late])?;
+    searched(&fake, true, "2026-10-26T18:15:00Z", end, Vec::new())?;
+    let reads = sent(&fake, "/issues/61");
+    let again = run(&fake, &second, &config)?;
+    assert!(again.error.is_none(), "{:?}", again.error);
+    assert!(again.records.is_empty(), "{:?}", pointers(&again));
+    assert_eq!(sent(&fake, "/issues/61"), reads);
     Ok(())
 }
 

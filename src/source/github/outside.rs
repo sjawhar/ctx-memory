@@ -8,8 +8,8 @@
 //!
 //! - GitHub's issue search, `involves:<login>` less the owners the key leaves out, once for
 //!   issues and once for pull requests, as GitHub refuses an installation token's issue search
-//!   that names neither `is:issue` nor `is:pr`. It asks for the items changed since the last
-//!   run's mark less [`OVERLAP`], as the search index can lag behind an item's change. A full
+//!   that names neither `is:issue` nor `is:pr`. It asks for the items changed since
+//!   [`LOOK_BACK`] before the last run's mark, as the search index can show a change late. A full
 //!   page asks again from its last item's time rather than following page numbers, since GitHub
 //!   answers at most 1,000 results a query and an item that changes moves within the order. An
 //!   answer GitHub says is incomplete (`incomplete_results`) is read all the same, and the mark
@@ -17,8 +17,8 @@
 //! - The person's public activity list (`/users/<login>/events/public`, at most 300 events),
 //!   since search misses items: a pull request with a plain comment of the person's can be in no
 //!   `involves:`, `commenter:` or `reviewed-by:` answer. GitHub says an event can appear up to
-//!   6 hours after it happened ([`EVENT_DELAY`]), so the list is read back that far before the
-//!   search's start. An item only this list names is watched: it is read on every run until
+//!   6 hours after it happened, so the list is read back as far as the search ([`LOOK_BACK`]).
+//!   An item only this list names is watched: it is read on every run until
 //!   [`KEEP`] after its last activity, so a maintainer's later answer on it is read though
 //!   neither list names it again. An item search names needs no watch, since its next change
 //!   moves it into a later search's range, so search naming a watched item ends its watch.
@@ -54,9 +54,7 @@ use serde_json::Value;
 use crate::api::client::percent_encode;
 use crate::api::github::{api_base, PageKind, Repo, RepositoryRead};
 use crate::record::Record;
-use crate::source::{
-    emit_stream_with_stop, token_cursor, window_start, TokenCursor, Warning, OVERLAP,
-};
+use crate::source::{emit_stream_with_stop, token_cursor, window_start, TokenCursor, Warning};
 
 use super::collect::{self, Collected, Governor, Reader, Stop};
 use super::cursor_state::rfc3339;
@@ -75,9 +73,13 @@ use super::{FetchRequest, GithubApi, Out};
 /// every item for as long as it is open would grow that cost without bound.
 pub(super) const KEEP: Duration = Duration::days(30);
 
-/// How long after an action GitHub may first list it in an activity list: "from 30s to 6h",
-/// as GitHub's documentation of the events API says.
-pub(super) const EVENT_DELAY: Duration = Duration::hours(6);
+/// How far back from the last run's mark a run reads both lists, and how long the cursor keeps
+/// an item it read: as long as GitHub may take to first show a change in either. GitHub says an
+/// event can appear in an activity list "from 30s to 6h" after it happened, as its documentation
+/// of the events API says, and gives no bound for its issue search's index, which can show a
+/// change late too. An item a list shows again unchanged within that time costs no request,
+/// since the cursor says it was read past its change.
+const LOOK_BACK: Duration = Duration::hours(6);
 
 /// The pages of the activity list a run reads: GitHub serves 300 events, 100 a page.
 const EVENT_PAGES: usize = 3;
@@ -506,12 +508,11 @@ impl Sighting {
         };
     }
 
-    /// The item to read: from where it is stored through, else from the search's start
-    /// (`from`); and from the person's action when the activity list names one earlier, though
-    /// not before `floor`, where the activity list this run reads begins.
-    fn candidate(self, number: u64, from: DateTime<Utc>, floor: DateTime<Utc>) -> Candidate {
+    /// The item to read: from where it is stored through, else from where this run's lists
+    /// begin (`from`); and from the person's action when the activity list names one earlier.
+    fn candidate(self, number: u64, from: DateTime<Utc>) -> Candidate {
         let base = self.entry.map_or(from, |entry| entry.stored);
-        let since = self.acted.map_or(base, |acted| base.min(acted.max(floor)));
+        let since = self.acted.map_or(base, |acted| base.min(acted.max(from)));
         Candidate {
             number,
             since,
@@ -571,13 +572,13 @@ fn find<C: GithubApi + ?Sized>(ask: &Ask<'_>, reader: &mut Reader<'_, C>) -> Res
     let request = ask.request;
     let end = request.window_end;
     let (cursor, first) = given(request, &stream(ask.login))?;
+    // Both lists are read back from the last run's mark as far as GitHub may show a change late.
     let from = if first {
         cursor.mark
     } else {
-        cursor.mark - OVERLAP
+        cursor.mark - LOOK_BACK
     }
     .min(end);
-    let floor = if first { from } else { from - EVENT_DELAY };
     let mut warnings = Vec::new();
     let searched = search(reader, ask, from, end)?;
     if searched.stop == Some(SEARCH_INCOMPLETE) {
@@ -586,7 +587,7 @@ fn find<C: GithubApi + ?Sized>(ask: &Ask<'_>, reader: &mut Reader<'_, C>) -> Res
             rfc3339(searched.coverage)
         )));
     }
-    let acted = activity(reader, ask.login, floor)?;
+    let acted = activity(reader, ask.login, from)?;
     warnings.extend(acted.gap);
     let sightings = Sightings::gather(ask, searched.items, acted.items, cursor.entries);
     let (accepted, carried, unanswered) = accept(ask, reader, sightings);
@@ -601,7 +602,7 @@ fn find<C: GithubApi + ?Sized>(ask: &Ask<'_>, reader: &mut Reader<'_, C>) -> Res
             repo,
             items: items
                 .into_iter()
-                .map(|(number, sighting)| sighting.candidate(number, from, floor))
+                .map(|(number, sighting)| sighting.candidate(number, from))
                 .collect(),
         })
         .filter(|read| !read.items.is_empty())
@@ -855,7 +856,7 @@ fn searched_item(item: &Value) -> Option<(String, u64)> {
 
 /// What the activity list named: each item by its repository as it names it and its number,
 /// with the repository's id and the person's newest action on it; why the list stopped, and
-/// the warning when it ends before the run's floor.
+/// the warning when it ends after the time the run reads it from.
 #[derive(Default)]
 struct Acted {
     items: BTreeMap<(String, u64), (u64, DateTime<Utc>)>,
@@ -1089,7 +1090,9 @@ pub(super) fn read<C: GithubApi + ?Sized>(
         found.coverage.max(found.mark)
     }
     .min(found.end);
-    entries.retain(|_, entry| entry.watch != Watch::Seen || entry.stored >= mark - OVERLAP);
+    // An item read within the look-back stays, so a list that shows it again unchanged costs
+    // no request.
+    entries.retain(|_, entry| entry.watch != Watch::Seen || entry.stored >= mark - LOOK_BACK);
     let stopped = found.stop.or(found.hold).or(unfinished);
     log_request_counts(out, &stream, (counts, 0), stopped);
     emit_stream_with_stop(
