@@ -35,6 +35,11 @@ use super::{FetchRequest, GithubApi};
 /// One stream's records, warnings, and the cursor that follows them.
 pub(super) struct Collected {
     pub(super) records: Vec<Record>,
+    /// The pointers of its history: the text of an item opened before the time it is read from,
+    /// and each review submitted before then. The fetch keeps such a record only where a window
+    /// delivered its message before, or as context beside a new message of the same item
+    /// ([`crate::source::SourceOutcome::history`]).
+    pub(super) history: BTreeSet<String>,
     pub(super) warnings: Vec<Warning>,
     /// The facts the stream's reads left unread, each one a warning too.
     pub(super) unread: Vec<Unread>,
@@ -58,6 +63,7 @@ impl Collected {
     pub(super) const fn new(cursor: String) -> Self {
         Self {
             records: Vec::new(),
+            history: BTreeSet::new(),
             warnings: Vec::new(),
             unread: Vec::new(),
             requests: Vec::new(),
@@ -148,7 +154,8 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     }
     let (issues, relisted) = finishable(listed, position, feed_stop.is_some());
     for item in &issues {
-        push_built(&mut collected, issue_built(item, repo, scheme, window_end));
+        let built = issue_built(item, repo, scheme, window_end);
+        push_item(&mut collected, built, item, position.stored);
     }
 
     let (stop, finished) = FollowBatch {
@@ -2165,7 +2172,8 @@ pub(super) fn follow_item<C: GithubApi + ?Sized>(
 /// Returns why it stopped, when it did not finish them.
 ///
 /// Comment listings use a single filtered page when possible, and otherwise the whole listing.
-/// Only comments changed at or after `stored` become records.
+/// Only comments changed at or after `stored` become records. Reviews are listed whole: one
+/// submitted before `stored` is named as history ([`Collected::history`]).
 fn follow_issue<C: GithubApi + ?Sized>(
     repo: &Repo,
     request: &FetchRequest,
@@ -2236,7 +2244,14 @@ fn follow_issue<C: GithubApi + ?Sized>(
             .iter()
             .filter(|item| !step.kind.stored_before(item, stored))
         {
-            push_built(collected, step.kind.build(item, repo, scheme, window_end));
+            let built = step.kind.build(item, repo, scheme, window_end);
+            // Reviews are listed whole, so one can have been submitted before `stored`.
+            if let Built::Record(record) = &built {
+                if record.ts < stored {
+                    collected.history.insert(record.pointer.clone());
+                }
+            }
+            push_built(collected, built);
         }
         if halted.is_some() {
             return Ok(halted);
@@ -2304,6 +2319,23 @@ fn read_follow_up<C: GithubApi + ?Sized>(
         Ok(_) => reader.drain(step.url.clone(), &no_reserve, Paging::Backward),
         Err(reason) => Ok((Vec::new(), Some(reason))),
     }
+}
+
+/// Pushes `built`, the record of `item`, an issue or pull request read from `since`, and names it
+/// as history when the item was opened before then: a deleted branch or a new label moves its
+/// `updated_at` as an edit of its text does, so its text cannot be told new.
+pub(super) fn push_item(
+    collected: &mut Collected,
+    built: Built,
+    item: &Value,
+    since: DateTime<Utc>,
+) {
+    if let Built::Record(record) = &built {
+        if item_time(item, "created_at").is_some_and(|opened| opened < since) {
+            collected.history.insert(record.pointer.clone());
+        }
+    }
+    push_built(collected, built);
 }
 
 /// Keeps what one item became in `collected`: its record, or one more item held past the

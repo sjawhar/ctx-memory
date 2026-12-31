@@ -73,7 +73,7 @@ use super::cursor_state::rfc3339;
 use super::events::{log_request_counts, RestCounts};
 use super::planning::Patterns;
 use super::public::Named;
-use super::records::{issue_built, item_time, stream_id, Built, PAGE_SIZE};
+use super::records::{issue_built, item_time, stream_id, PAGE_SIZE};
 use super::{FetchRequest, GithubApi, Out};
 
 /// How long after an item's last activity a run still reads an item the activity list named.
@@ -1438,15 +1438,9 @@ fn read_item<C: GithubApi + ?Sized>(
             history: BTreeSet::new(),
         };
     }
-    let text = issue_built(&item, repo, &request.source.scheme, request.window_end);
-    let opened_before =
-        item_time(&item, "created_at").is_some_and(|opened| opened < candidate.since);
-    let mut history = match &text {
-        Built::Record(record) if opened_before => BTreeSet::from([record.pointer.clone()]),
-        _ => BTreeSet::new(),
-    };
     let mut collected = Collected::new(String::new());
-    collect::push_built(&mut collected, text);
+    let text = issue_built(&item, repo, &request.source.scheme, request.window_end);
+    collect::push_item(&mut collected, text, &item, candidate.since);
     match collect::follow_item(
         repo,
         request,
@@ -1455,22 +1449,12 @@ fn read_item<C: GithubApi + ?Sized>(
         reader,
         &mut collected,
     ) {
-        Ok(None) => {
-            // Comments changed before that time are not listed, but reviews are listed whole.
-            history.extend(
-                collected
-                    .records
-                    .iter()
-                    .filter(|record| record.ts < candidate.since)
-                    .map(|record| record.pointer.clone()),
-            );
-            Read::Done {
-                records: collected.records,
-                held: collected.held > 0,
-                updated,
-                history,
-            }
-        }
+        Ok(None) => Read::Done {
+            records: collected.records,
+            held: collected.held > 0,
+            updated,
+            history: collected.history,
+        },
         Ok(Some(stop)) => Read::Stopped(stop),
         Err(error) if is_gone(&error) => Read::Gone(DELETED),
         Err(error) => Read::Failed(error),

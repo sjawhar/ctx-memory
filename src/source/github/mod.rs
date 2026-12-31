@@ -1489,15 +1489,16 @@ fn mark_stream_state(
     }
 }
 
-/// Emits a repository's stream. It stopped before it read to the window end when its reads
-/// stopped ([`Collected::stop`]), when a spent budget or unanswered query left a watched item's
-/// facts for a later run ([`Collected::facts_left`]), or when it holds its cursor (`held`)
-/// because its item facts cannot be read or, for a public repository the store serves, GitHub
-/// gave no answer of when it last changed ([`hold_unconfirmed`]). An item held past the window
-/// end is no stop: the stream read to the window's end.
+/// Emits a repository's stream, naming its history ([`Collected::history`]). It stopped before it
+/// read to the window end when its reads stopped ([`Collected::stop`]), when a spent budget or
+/// unanswered query left a watched item's facts for a later run ([`Collected::facts_left`]), or
+/// when it holds its cursor (`held`) because its item facts cannot be read or, for a public
+/// repository the store serves, GitHub gave no answer of when it last changed
+/// ([`hold_unconfirmed`]). An item held past the window end is no stop: the stream read to the
+/// window's end.
 fn emit_repository(
     stream: &str,
-    collected: Result<Collected>,
+    mut collected: Result<Collected>,
     held: bool,
     out: &mut Out<'_>,
 ) -> Result<()> {
@@ -1506,10 +1507,15 @@ fn emit_repository(
         || collected
             .as_ref()
             .is_ok_and(|read| read.stop.is_some() || read.facts_left);
-    super::emit_stream_with_stop(
+    let history = collected
+        .as_mut()
+        .map(|read| std::mem::take(&mut read.history))
+        .unwrap_or_default();
+    super::emit_stream_with_history(
         stream,
         collected.map(|collected| reported(collected, out.log)),
         stopped,
+        history,
         out.sink,
     )
 }
