@@ -365,6 +365,28 @@ impl std::fmt::Display for Unauthorized {
 
 impl std::error::Error for Unauthorized {}
 
+/// GitHub's `410 Gone`, which it answers for an issue deleted after the token could see it.
+/// Every caller reads it as the failure it is; one that reads a single item can tell from it
+/// that the item is gone ([`is_gone`]).
+#[derive(Debug)]
+pub struct Gone(String);
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Gone {}
+
+/// Whether `error` is GitHub's `410 Gone` ([`Gone`]), whatever context it carries.
+#[must_use]
+pub fn is_gone(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(<dyn std::error::Error + 'static>::is::<Gone>)
+}
+
 #[derive(Debug)]
 struct OptionalPermissionsRefused;
 
@@ -1125,7 +1147,7 @@ impl GithubClient {
             });
         }
         if !status.is_success() {
-            bail!("GitHub answered {status} {}, to GET {url}", excerpt(&body));
+            return Err(refusal(status, &body, url));
         }
         let Payload {
             items,
@@ -1554,6 +1576,17 @@ fn parse_repo(item: &Value) -> Option<Repo> {
     })
 }
 
+/// The error for GitHub's answer `status`, which is no success, with an excerpt of its `body`,
+/// to GET `url`: [`Gone`] for `410 Gone`, which a caller reading one item can tell apart.
+pub(crate) fn refusal(status: StatusCode, body: &Value, url: &str) -> anyhow::Error {
+    let words = format!("GitHub answered {status} {}, to GET {url}", excerpt(body));
+    if status == StatusCode::GONE {
+        anyhow::Error::new(Gone(words))
+    } else {
+        anyhow::Error::msg(words)
+    }
+}
+
 fn excerpt(body: &Value) -> String {
     let text = body
         .get("message")
@@ -1688,6 +1721,23 @@ mod tests {
             .is_some_and(
                 |throttle| throttle.retry_after.is_none() && throttle.remaining.is_none()
             )));
+    }
+
+    /// GitHub's `410 Gone` reads as gone, in the words any refusal has, under any context;
+    /// another refusal does not.
+    #[test]
+    fn a_410_reads_as_gone_and_another_refusal_does_not() {
+        let body = serde_json::json!({"message": "Gone"});
+        let url = "https://api.github.com/repos/example-org/tasks/issues/5";
+        let gone = super::refusal(StatusCode::GONE, &body, url);
+        assert!(
+            gone.to_string().starts_with("GitHub answered 410 Gone"),
+            "{gone}"
+        );
+        assert!(super::is_gone(&gone), "{gone}");
+        assert!(super::is_gone(&gone.context("reading an item")));
+        let failed = super::refusal(StatusCode::INTERNAL_SERVER_ERROR, &body, url);
+        assert!(!super::is_gone(&failed), "{failed}");
     }
 
     #[test]

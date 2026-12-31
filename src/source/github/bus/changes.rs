@@ -255,8 +255,9 @@ impl Projection<'_> {
     }
 }
 
-/// Whether an object GitHub returned is one of `repo`, by the address it gives for itself.
-fn belongs(object: &Value, repo: &Repo) -> bool {
+/// Whether an object GitHub returned is one of `repo`, by the address it gives for itself:
+/// GitHub answers a read of a transferred issue with the issue it became elsewhere.
+pub(in super::super) fn belongs(object: &Value, repo: &Repo) -> bool {
     let place = format!("/repos/{}/{}/", repo.owner, repo.name).to_ascii_lowercase();
     object
         .get("url")

@@ -1258,3 +1258,112 @@ fn searches_and_activity_pages_are_counted_apart() -> Result<()> {
     assert_eq!(counts.total(), 4);
     Ok(())
 }
+
+/// A run whose cursor watches [`UPSTREAM`]'s item #5 until 20 November, with the mark at the
+/// window end.
+fn watching_5() -> Result<TestRequest> {
+    request(BTreeMap::from([(
+        STREAM.to_owned(),
+        concat!(
+            "items=example-upstream/tasks#5~2026-10-26T12:00:00Z~2026-11-20T00:00:00Z",
+            "@2026-10-27T00:00:00Z"
+        )
+        .to_owned(),
+    )]))
+}
+
+/// GitHub answers a watched item that moved to another repository with the item it became
+/// there: it is no longer read, and nothing of the other item is stored under this
+/// repository's name.
+#[test]
+fn an_item_moved_to_another_repository_is_no_longer_read() -> Result<()> {
+    let fake = fake();
+    let subject = upstream();
+    lists_quiet(&fake, OVERLAPPED, WINDOW_END)?;
+    let mut moved = issue(77, "2026-10-26T22:00:00Z");
+    if let Some(fields) = moved.as_object_mut() {
+        let url = format!("{}/repos/example-org/elsewhere/issues/77", api_base());
+        fields.insert("url".to_owned(), json!(url));
+    }
+    item_reads(&fake, &subject, 5, moved);
+    follow_ups(
+        &fake,
+        &subject,
+        77,
+        false,
+        vec![said(7701, MAINTAINER, "2026-10-26T22:00:00Z")],
+    );
+    let outcome = run(&fake, &watching_5()?, &outside_config(&json!({}))?)?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(outcome.records.is_empty(), "{:?}", pointers(&outcome));
+    assert_eq!(sent(&fake, "/issues/77"), 0);
+    let cursor = lists_cursor(&outcome)?;
+    assert!(!cursor.contains("tasks#5~"), "{cursor}");
+    let warning = outcome
+        .warnings
+        .iter()
+        .find(|warning| warning.message.contains("#5"))
+        .context("the move is warned of")?;
+    assert!(
+        !warning.whole().contains("elsewhere"),
+        "{}",
+        warning.whole()
+    );
+    Ok(())
+}
+
+/// GitHub answers `410 Gone` to an item deleted after the person took part in it: it is no
+/// longer read, as one GitHub answers `404` to, and both streams read to their end.
+#[test]
+fn a_deleted_item_github_answers_410_to_is_no_longer_read() -> Result<()> {
+    let fake = fake();
+    lists_quiet(&fake, OVERLAPPED, WINDOW_END)?;
+    fake.statuses
+        .borrow_mut()
+        .insert(format!("{}/repos/{UPSTREAM}/issues/5", api_base()), 410);
+    let outcome = run(&fake, &watching_5()?, &outside_config(&json!({}))?)?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let cursor = lists_cursor(&outcome)?;
+    assert!(!cursor.contains("tasks#5~"), "{cursor}");
+    assert!(!stopped_of(&outcome, &upstream_stream())?);
+    assert!(!stopped_of(&outcome, STREAM)?);
+    Ok(())
+}
+
+/// The activity list names the person's action on every run for hours after it: a run after
+/// the one that read the item sends no request for its comments and stores nothing again.
+#[test]
+fn an_action_the_activity_list_names_again_is_not_read_again() -> Result<()> {
+    let fake = fake();
+    let subject = upstream();
+    let acted_at = "2026-10-26T23:50:00Z";
+    searched(&fake, false, START, WINDOW_END, Vec::new())?;
+    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    active(&fake, vec![commented(71, acted_at)]);
+    item_reads(&fake, &subject, 71, issue(71, acted_at));
+    follow_ups(
+        &fake,
+        &subject,
+        71,
+        false,
+        vec![said(7101, PERSON, acted_at)],
+    );
+    let config = outside_config(&json!({}))?;
+    let first = request(BTreeMap::new())?;
+    let read = run(&fake, &first, &config)?;
+    assert!(read.error.is_none(), "{:?}", read.error);
+    assert!(pointers(&read).contains("github:example-upstream/tasks#71/comment/7101"));
+
+    // The list names the same action on the next run.
+    let second = next_request(&first, &read)?;
+    searched(&fake, false, OVERLAPPED, LATER_END, Vec::new())?;
+    searched(&fake, true, OVERLAPPED, LATER_END, Vec::new())?;
+    let comment_reads = sent(&fake, "/issues/71/comments");
+    let again = run(&fake, &second, &config)?;
+    assert!(again.error.is_none(), "{:?}", again.error);
+    assert!(again.records.is_empty(), "{:?}", pointers(&again));
+    assert_eq!(sent(&fake, "/issues/71/comments"), comment_reads);
+    Ok(())
+}

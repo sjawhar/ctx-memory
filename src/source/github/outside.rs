@@ -52,10 +52,11 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::api::client::percent_encode;
-use crate::api::github::{api_base, PageKind, Repo, RepositoryRead};
+use crate::api::github::{api_base, is_gone, PageKind, Repo, RepositoryRead};
 use crate::record::Record;
 use crate::source::{emit_stream_with_stop, token_cursor, window_start, TokenCursor, Warning};
 
+use super::bus::changes::belongs;
 use super::collect::{self, Collected, Governor, Reader, Stop};
 use super::cursor_state::rfc3339;
 use super::events::{log_request_counts, RestCounts};
@@ -109,6 +110,9 @@ const SEARCH_INCOMPLETE: &str = "search-incomplete";
 const REPOSITORY_UNANSWERED: &str = "repository-unanswered";
 const ITEM_ERROR: &str = "item-error";
 const OUTSIDE_BUDGET: &str = "outside-budget";
+
+/// Why a deleted item is no longer read.
+const DELETED: &str = "GitHub answers 410 Gone to it, as for a deleted issue";
 
 /// What the cursor's text starts with.
 const ITEMS: &str = "items=";
@@ -477,9 +481,8 @@ struct Repository {
 /// One item to read.
 struct Candidate {
     number: u64,
-    /// The time from which its comments are read: where it is stored through, or the search's
-    /// start for an item new to the cursor, or the person's action when the activity list names
-    /// one before that.
+    /// The time from which its comments are read: where it is stored through, or where this
+    /// run's lists begin for an item new to the cursor.
     since: DateTime<Utc>,
     /// The item as search answered it, which saves reading it.
     item: Option<Value>,
@@ -509,10 +512,10 @@ impl Sighting {
     }
 
     /// The item to read: from where it is stored through, else from where this run's lists
-    /// begin (`from`); and from the person's action when the activity list names one earlier.
+    /// begin (`from`). An action of the person's that the activity list still names is no
+    /// earlier start: the item was read past it, and the list names it for hours after.
     fn candidate(self, number: u64, from: DateTime<Utc>) -> Candidate {
-        let base = self.entry.map_or(from, |entry| entry.stored);
-        let since = self.acted.map_or(base, |acted| base.min(acted.max(from)));
+        let since = self.entry.map_or(from, |entry| entry.stored);
         Candidate {
             number,
             since,
@@ -959,8 +962,9 @@ enum Read {
         held: bool,
         updated: Option<DateTime<Utc>>,
     },
-    /// GitHub answers `404` to it: it was deleted, or moved where the token cannot see it.
-    Gone,
+    /// GitHub no longer shows it here, for the reason given: it was deleted, moved to another
+    /// repository, or moved where the token cannot see it.
+    Gone(&'static str),
     /// A limit stopped it.
     Stopped(Stop),
     Failed(anyhow::Error),
@@ -1001,12 +1005,10 @@ impl Outcome {
                     None => entries.remove(&key),
                 };
             }
-            Read::Gone => {
+            Read::Gone(why) => {
                 self.warnings.push(Warning::about(
                     pointer,
-                    format!(
-                        "{stream}: GitHub answers 404 Not Found to #{number}, which is no longer read"
-                    ),
+                    format!("{stream}: #{number} is no longer read: {why}"),
                 ));
                 entries.remove(&key);
             }
@@ -1209,12 +1211,27 @@ fn read_item<C: GithubApi + ?Sized>(
             candidate.number
         );
         match reader.page(&url, 0, true) {
-            Ok(Ok(page)) if page.kind == PageKind::Missing => return Read::Gone,
+            Ok(Ok(page)) if page.kind == PageKind::Missing => {
+                return Read::Gone("GitHub answers 404 Not Found to it");
+            }
             Ok(Ok(page)) => match page.items.into_iter().next() {
-                Some(item) => item,
+                // GitHub answers a read of an item moved to another repository, which can be a
+                // private one, with the item it became there.
+                Some(item)
+                    if belongs(&item, repo)
+                        && item.get("number").and_then(Value::as_u64) == Some(candidate.number) =>
+                {
+                    item
+                }
+                Some(_) => {
+                    return Read::Gone(
+                        "GitHub answers it with another item, as for one moved to another repository",
+                    );
+                }
                 None => return Read::Failed(anyhow!("GitHub answered no item, to GET {url}")),
             },
             Ok(Err(stop)) => return Read::Stopped(stop),
+            Err(error) if is_gone(&error) => return Read::Gone(DELETED),
             Err(error) => return Read::Failed(error),
         }
     };
@@ -1247,6 +1264,7 @@ fn read_item<C: GithubApi + ?Sized>(
             updated,
         },
         Ok(Some(stop)) => Read::Stopped(stop),
+        Err(error) if is_gone(&error) => Read::Gone(DELETED),
         Err(error) => Read::Failed(error),
     }
 }

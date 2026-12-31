@@ -125,6 +125,9 @@ pub(super) struct FakeGithub {
     /// What GitHub answers to each URL it refuses with an HTTP status, as the client reports
     /// that refusal: `GitHub answered <status> <body>, to GET <url>`.
     pub(super) failures: RefCell<BTreeMap<String, String>>,
+    /// GETs GitHub refuses with a status, each failing with the error the client gives for it
+    /// ([`crate::api::github::refusal`]).
+    pub(super) statuses: RefCell<BTreeMap<String, u16>>,
     /// For each time the source read the token secret again, how many reads it had sent then.
     pub(super) tokens_read_at: RefCell<Vec<usize>>,
     /// Refresh calls, one-based, that fail before another request can be sent.
@@ -332,6 +335,14 @@ impl GithubApi for FakeGithub {
         }
         if let Some(failure) = self.failures.borrow().get(url) {
             return Err(anyhow!("{failure}"));
+        }
+        if let Some(&status) = self.statuses.borrow().get(url) {
+            let status = reqwest::StatusCode::from_u16(status)?;
+            return Err(crate::api::github::refusal(
+                status,
+                &json!({"message": "an example refusal"}),
+                url,
+            ));
         }
         if let Some(answers) = self.queued.borrow_mut().get_mut(url) {
             if answers.len() > 1 {
