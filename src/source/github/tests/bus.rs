@@ -2372,6 +2372,47 @@ fn a_dropped_window_keeps_the_marks_its_read_cleared() -> Result<()> {
     Ok(())
 }
 
+/// A dropped window gives back the mark of an item its read found gone, as of any other item it
+/// read: the read's records are not stored, so the next fetch reads the item again. Issue 112 is
+/// marked as the run starts, and GitHub no longer has it; the window is dropped for a comment
+/// changed after its end.
+#[test]
+fn a_dropped_window_gives_back_the_mark_of_an_item_it_found_gone() -> Result<()> {
+    scenario(
+        "a_dropped_window_gives_back_the_mark_of_an_item_it_found_gone",
+        |now| {
+            let written = now - TimeDelta::seconds(190);
+            let changed = now - TimeDelta::seconds(170);
+            (live(now), vec![issue_comment(written, changed, 7)])
+        },
+        |now| {
+            let (mut request, git) = fixture(now)?;
+            std::fs::create_dir_all(&request.state_dir)?;
+            std::fs::write(
+                request.state_dir.join(STATE_FILE),
+                json!({"unread_items": {STREAM: {"unread": [112]}}}).to_string(),
+            )?;
+            request.window_end = now - TimeDelta::minutes(3);
+            let read = run(&git, &request, &watching_config())?;
+            assert_eq!(
+                (
+                    cursor_of(&read, STREAM)?,
+                    item_reads(&git, "tasks", 112),
+                    marked(&request, STREAM)?
+                ),
+                (
+                    request.cursors.get(STREAM).cloned(),
+                    1,
+                    BTreeSet::from([112])
+                ),
+                "the cursor, the reads of #112 and the marks"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
 /// An installed repository's mark goes only once the fetch has stored the window of the read
 /// that read the item in full: the run after that read drops it without a read when it is handed
 /// the cursor that read proposed, and reads the item again when it is not. Issue 111, assigned to
