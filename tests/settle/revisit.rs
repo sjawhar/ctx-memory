@@ -5,7 +5,8 @@ use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
 use super::{
-    commitment, fixture, ran, stored_at, today, Extras, Fixture, Proxy, ALL, SETTLE, TRACKER,
+    commitment, fixture, ran, stored_at, today, Extras, Fixture, Proxy, ALL, OLD_TRACKER, SETTLE,
+    TRACKER,
 };
 
 /// [`SETTLE`] with the revisit judge.
@@ -297,6 +298,68 @@ fn a_newer_record_that_links_the_record_is_evidence() -> Result<()> {
         "{text}"
     );
     assert_eq!(fixture.status(path)?, "open");
+    Ok(())
+}
+
+/// A track adds the item its answer names to `tracked_by`, once: `ACME-1`, which the record lists
+/// by the item's address on the tracker's other host alone, is not added again, and `ACME-2`, of
+/// which it lists only an ask's page, is.
+#[test]
+fn a_track_adds_no_item_the_record_lists_by_its_address() -> Result<()> {
+    let path = "commitments/shipped.md";
+    let settle = settle_with_revisit();
+    let listed = [
+        format!("{OLD_TRACKER}ACME-1"),
+        format!("{OLD_TRACKER}ACME-2/asks/1a"),
+    ];
+    let tracked_by = format!("tracked_by:\n  - {}\n  - {}\n", listed[0], listed[1]);
+    let fixture = fixture(
+        "settle-revisit-track",
+        Some(&settle),
+        &[(
+            path,
+            dated_commitment("ACME-2").replacen("date:", &format!("{tracked_by}date:"), 1),
+        )],
+        &[
+            ("ACME-1", "open"),
+            ("ACME-2", "open"),
+            ("tracker://ACME-2/ask/1a", "open"),
+        ],
+        &Extras {
+            activity: vec![(
+                "ACME-1",
+                json!([comment(
+                    "2026-11-20T09:00:00Z",
+                    "The widget waits for the paint."
+                )]),
+            )],
+            ..Extras::default()
+        },
+    )?;
+    let revisit_by = (chrono::Utc::now().date_naive() + chrono::Days::new(14)).to_string();
+    fixture.model.answer(
+        200,
+        revisit_answer(&json!({
+            "parts": [{"part": "The widget order", "settled_by": ""}],
+            "verdict": "track",
+            "status": "",
+            "tracked_by": ["ACME-1", "ACME-2"],
+            "revisit_by": revisit_by,
+            "line": "The widget waits for the paint.",
+            "evidence": [{"id": "E2", "quote": "The widget waits for the paint."}],
+        })),
+    )?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    let (_, frontmatter) = fixture.show(path)?;
+    assert_eq!(
+        frontmatter.get("tracked_by"),
+        Some(&json!([listed[0], listed[1], "ACME-2"])),
+        "{}",
+        ran(&run)
+    );
+    assert_eq!(frontmatter.get("revisit_by"), Some(&json!(revisit_by)));
     Ok(())
 }
 

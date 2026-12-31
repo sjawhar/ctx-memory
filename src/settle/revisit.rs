@@ -1727,6 +1727,19 @@ impl Pass<'_> {
         self.judge_revisit(revisit, model, document, &second, since, last)
     }
 
+    /// The references of the items `document`'s `tracked_by` lists by an address, as its own
+    /// `tracked` read answers them: a track does not add them again.
+    fn listed_by_address<'a>(&self, document: &Doc, tracked: &'a WindowContext) -> Vec<&'a str> {
+        document
+            .front
+            .tracked_by
+            .iter()
+            .filter(|entry| !self.not_items.iter().any(|not| not.is_match(entry)))
+            .filter_map(|entry| judge::answering(&tracked.items, entry).ok().flatten())
+            .map(|item| item.reference.as_str())
+            .collect()
+    }
+
     /// The subjects of the record's own `tracked` read, other than those that are no item, that
     /// came back with no item.
     fn unread(&self, tracked: &WindowContext) -> std::result::Result<Vec<String>, Verdict> {
@@ -1859,7 +1872,7 @@ impl Pass<'_> {
                 return Err(Verdict::Kept(why));
             }
         };
-        let planned = match checked(&answer, &evidence, &judged) {
+        let mut planned = match checked(&answer, &evidence, &judged) {
             Ok(Plan::Write(planned)) => planned,
             Ok(Plan::Leave) => {
                 keep("leave", None);
@@ -1878,6 +1891,10 @@ impl Pass<'_> {
                 )));
             }
         };
+        let listed = self.listed_by_address(document, &reads.tracked);
+        planned
+            .tracked_by
+            .retain(|reference| !listed.contains(&reference.as_str()));
         // A plan that cannot be written is not asked about again while the record stands.
         keep(planned.verdict, None);
         let text = self.planned_text(document, &planned, &evidence)?;

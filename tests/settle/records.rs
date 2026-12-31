@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use super::{
     commitment, decision, fixture, meeting, meeting_store, ran, stored_saying, today, Extras,
-    Proxy, ALL, SETTLE, TRACKER,
+    Proxy, ALL, OLD_TRACKER, SETTLE, TRACKER,
 };
 
 /// A commitment whose item merged becomes `completed`, with the line that says which item and
@@ -571,6 +571,45 @@ fn a_records_own_source_settles_nothing() -> Result<()> {
     assert!(
         run.stdout
             .ends_with("settle: 1 closed, 0 unconfirmed, 1 left, 0 unreadable\n"),
+        "{}",
+        ran(&run)
+    );
+    Ok(())
+}
+
+/// The program answers an item with its address on one of the tracker's hosts: a record that names
+/// the item by its address on the other one closes, as one that names it by the first does.
+#[test]
+fn an_items_address_on_the_trackers_other_host_settles_a_record() -> Result<()> {
+    let question = |address: &str| {
+        format!(
+            "---\ntype: question\nstatus: open\nowner: Ada Lovelace\nquestion: Is the fix in?\n\
+             tracked_by:\n  - {address}\nquote: \"I'll fix this in a follow-up.\"\n\
+             source: \"the review, 2026-11-02\"\ntier: 3\n---\nRaised in review.\n"
+        )
+    };
+    let fixture = fixture(
+        "settle-other-host",
+        Some(SETTLE),
+        &[
+            ("questions/first.md", question(&format!("{TRACKER}ACME-3"))),
+            (
+                "questions/other.md",
+                question(&format!("{OLD_TRACKER}ACME-3")),
+            ),
+        ],
+        &[("ACME-3", "merged")],
+        &Extras::default(),
+    )?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    for path in ["questions/first.md", "questions/other.md"] {
+        assert_eq!(fixture.status(path)?, "answered", "{path}: {}", ran(&run));
+    }
+    assert!(
+        run.stdout
+            .ends_with("settle: 2 closed, 0 unconfirmed, 0 left, 0 unreadable\n"),
         "{}",
         ran(&run)
     );

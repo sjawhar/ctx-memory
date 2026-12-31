@@ -80,6 +80,9 @@ const MODEL: &str = "anthropic/example-model";
 /// The address under which the stand-in context source gives each item's page.
 const TRACKER: &str = "https://tracker.example/";
 
+/// Another host the tracker answers on, whose pages the program answers with [`TRACKER`]'s.
+const OLD_TRACKER: &str = "https://old-tracker.example/";
+
 /// An open commitment that names `keys` in its body.
 fn commitment(owner: &str, keys: &str) -> String {
     format!(
@@ -123,7 +126,8 @@ fn meeting(status: &str, date: Option<&str>, cites: &str) -> String {
 /// production program answers no item for a target it cannot find, and in the order of the
 /// subjects, as the production program does. A key, or the key's page under [`TRACKER`] with or
 /// without a fragment, is the key's own item, whose own link is that page; so is a page under it,
-/// such as a comment, as the production program reads an address with a path after the item's.
+/// such as a comment, as the production program reads an address with a path after the item's, and
+/// so is each of these under [`OLD_TRACKER`], with the same own link.
 /// An ask, as the pointer `tracker://<key>/ask/<id>` or as its page `<TRACKER><key>/asks/<id>`,
 /// is the ask's item, `ref` the pointer, whose links are its page and its key's page, as the
 /// production program gives an ask. `$closed` gives an item's `closed_at`, by its `ref`; a
@@ -141,7 +145,7 @@ const STUB_PROGRAM: &str = r##"
 def ref_of:
   if startswith("https://github.com/") then
     (capture("^https://github.com/(?<repository>[^/]+/[^/]+)/(issues|pull)/(?<number>[0-9]+)") | "\(.repository)#\(.number)")
-  else sub("#.*$"; "")
+  else sub("#.*$"; "") | sub("^https://old-tracker[.]example/"; $tracker)
   | if startswith($tracker) then .[($tracker | length):]
       | if test("^[A-Z]+-[0-9]+/asks/") then
           (capture("^(?<key>[A-Z]+-[0-9]+)/asks/(?<id>.+)$") | "tracker://\(.key)/ask/\(.id)")
@@ -447,7 +451,7 @@ fn fixture(
     write!(
         config,
         "\n[context_source]\ncommand = ['{}']\ncallers = ['ada@example.org']\n\
-         key_pattern = 'tracker://ACME-[0-9]+/ask/[0-9a-f-]+|\\bACME-[0-9]+\\b'\nlink_prefixes = ['{TRACKER}', 'https://github.com/']\n",
+         key_pattern = 'tracker://ACME-[0-9]+/ask/[0-9a-f-]+|\\bACME-[0-9]+\\b'\nlink_prefixes = ['{TRACKER}', '{OLD_TRACKER}', 'https://github.com/']\n",
         program.display()
     )?;
     if let Some(settle) = settle {

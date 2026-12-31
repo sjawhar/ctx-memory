@@ -218,22 +218,24 @@ fn settled(
 }
 
 /// The pages under an item's own address that are that item, being pages with no state of their
-/// own: a comment, an artifact or a message on an issue, a pull request's files, commits or
-/// checks. Any other page under it, such as an ask's (`asks/<id>`), may be an item of its own.
-const ITEM_PAGES: [&str; 6] = [
+/// own: a comment, an artifact, a message or the spec on an issue, a pull request's files, commits
+/// or checks. Any other page under it, such as an ask's (`asks/<id>`), may be an item of its own.
+const ITEM_PAGES: [&str; 7] = [
     "comments",
     "artifacts",
     "messages",
     "files",
     "commits",
     "checks",
+    "spec",
 ];
 
 /// The item of `items` the context source answered for `subject`: the one whose reference it is,
 /// or else the one whose own address, its first link, the subject is, alone, with a fragment or a
 /// query, or with one of [`ITEM_PAGES`] under it. Only the own address counts, since an item also
 /// lists links it does not own, such as an ask its issue's page or an issue a pull request's.
-/// `None` when no item answers it.
+/// When no own address answers, an item's own path on another host does
+/// ([`is_the_items_elsewhere`]). `None` when no item answers it.
 ///
 /// # Errors
 ///
@@ -245,18 +247,22 @@ pub(super) fn answering<'a>(
     if let Some(item) = items.iter().find(|item| item.reference == subject) {
         return Ok(Some(item));
     }
-    let mut answer = items.iter().filter(|item| {
-        item.links
-            .first()
-            .is_some_and(|own| is_the_items(own, subject))
-    });
-    match (answer.next(), answer.next()) {
-        (Some(one), Some(other)) => Err(format!(
-            "{subject} is answered by both {} and {}",
-            one.reference, other.reference
-        )),
-        (one, _) => Ok(one),
+    let one = |answers: &dyn Fn(&Item, &str) -> bool| {
+        let mut answer = items
+            .iter()
+            .filter(|item| item.links.first().is_some_and(|own| answers(item, own)));
+        match (answer.next(), answer.next()) {
+            (Some(one), Some(other)) => Err(format!(
+                "{subject} is answered by both {} and {}",
+                one.reference, other.reference
+            )),
+            (one, _) => Ok(one),
+        }
+    };
+    if let Some(item) = one(&|_, own| is_the_items(own, subject))? {
+        return Ok(Some(item));
     }
+    one(&|item, own| is_the_items_elsewhere(&item.reference, own, subject))
 }
 
 /// Whether `subject` is the item whose own address is `own`: the address alone, with a fragment
@@ -273,6 +279,26 @@ fn is_the_items(own: &str, subject: &str) -> bool {
             .next()
             .is_some_and(|segment| ITEM_PAGES.contains(&segment))
     })
+}
+
+/// Whether `subject` is the item `reference` at its own address `own` but for the host: a tracker
+/// served on several hosts answers with one of them, and a record may hold another. Only for an
+/// item whose reference and address have the same last part after a `/`, one that is no number, as
+/// a key or an ask's id is: a pull request's number names nothing without its host. A tree has one
+/// context source, so two trackers that give the same path and key are not told apart.
+fn is_the_items_elsewhere(reference: &str, own: &str, subject: &str) -> bool {
+    let last = reference.rsplit('/').next().unwrap_or_default();
+    own.rsplit('/').next() == Some(last)
+        && !last.bytes().all(|byte| byte.is_ascii_digit())
+        && path_of(own)
+            .zip(path_of(subject))
+            .is_some_and(|(own, subject)| is_the_items(own, subject))
+}
+
+/// The path of a web address, without its host; `None` for an address of another scheme.
+fn path_of(address: &str) -> Option<&str> {
+    let (_, path) = address.strip_prefix("https://")?.split_once('/')?;
+    Some(path)
 }
 
 /// Leaves `document` open, with the reason, when it says more than its items do, which is what
@@ -406,6 +432,66 @@ mod tests {
             "https://tracker.example/OPS-4/asks/1/comments/2",
         ] {
             assert_eq!(answer(&items, subject), Ok(None), "{subject}");
+        }
+    }
+
+    /// A tracker answers with one address of an item it serves on several hosts, and a record may
+    /// hold another: the same path on another host is the item, or its page, when the item's
+    /// reference and address end in the same key or id. A number does not name an item without its
+    /// host, and an item at the very address answers before one at the same path elsewhere.
+    #[test]
+    fn an_item_answers_its_address_on_another_host() {
+        let items = [
+            item("o/r#5", &["https://code.example/o/r/pull/5"]),
+            item("code/o/r/6", &["https://code.example/o/r/pull/6"]),
+            item("OPS-4", &["https://tracker.example/issues/OPS-4"]),
+            item("other://OPS-4", &["https://other.example/issues/OPS-4"]),
+            item(
+                "tracker://OPS-4/ask/1a",
+                &["https://tracker.example/issues/OPS-4/asks/1a"],
+            ),
+        ];
+        for (subject, reference) in [
+            ("https://tracker.example/issues/OPS-4", "OPS-4"),
+            ("https://other.example/issues/OPS-4", "other://OPS-4"),
+            (
+                "https://old.example/issues/OPS-4/asks/1a",
+                "tracker://OPS-4/ask/1a",
+            ),
+        ] {
+            assert_eq!(
+                answer(&items, subject),
+                Ok(Some(reference.to_owned())),
+                "{subject}"
+            );
+        }
+        for subject in [
+            "https://old.example/issues/OPS-40",
+            "https://old.example/OPS-4",
+            "https://old.example/issues/OPS-4/asks/2b",
+            "https://old.example/o/r/pull/5",
+            "https://old.example/o/r/pull/6",
+            "http://old.example/issues/OPS-4",
+        ] {
+            assert_eq!(answer(&items, subject), Ok(None), "{subject}");
+        }
+        for subject in [
+            "https://old.example/issues/OPS-4",
+            "https://old.example/issues/OPS-4#b-1",
+            "https://old.example/issues/OPS-4/comments/1",
+            "https://old.example/issues/OPS-4/spec",
+        ] {
+            assert_eq!(
+                answer(&items[2..3], subject),
+                Ok(Some("OPS-4".to_owned())),
+                "{subject}"
+            );
+            assert_eq!(
+                answer(&items, subject),
+                Err(format!(
+                    "{subject} is answered by both OPS-4 and other://OPS-4"
+                ))
+            );
         }
     }
 
