@@ -4,7 +4,9 @@
 //! say which repositories a run reads ([`list_repositories`]), which of them the deployment
 //! excludes, and which streams no listing reached while a listing was refused
 //! ([`unreached_streams`]). The person's items outside those repositories are found next
-//! ([`outside_plan`]). [`plan`] sends the hello that declares them.
+//! ([`outside_plan`]). [`plan`] sends the hello that declares them, and says which of the
+//! public repositories read that no installation lists the GitHub event store serves
+//! (`public_repositories_from_events`, [`Planned::served_ids`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,6 +31,9 @@ pub(super) struct Listed {
     /// IDs explicitly configured as public, even if an installation also lists them.
     public_ids: BTreeSet<u64>,
     uninstalled_ids: BTreeSet<u64>,
+    /// The id of each public repository read that no installation lists, by the lower-case
+    /// stream of the name `public_repositories` gives it, which GitHub may now spell otherwise.
+    read_as: BTreeMap<String, u64>,
     complete: bool,
     /// The streams of the repositories the deployment excludes, by id or by a pointer pattern
     /// that names each of their pointers ([`Patterns::exclude_whole`]), as GitHub names them
@@ -142,6 +147,7 @@ fn list_with<C: GithubApi + ?Sized>(
         repos: Vec::new(),
         public_ids: BTreeSet::new(),
         uninstalled_ids: BTreeSet::new(),
+        read_as: BTreeMap::new(),
         complete: true,
         withheld: BTreeSet::new(),
         any_throttled: false,
@@ -214,6 +220,9 @@ fn list_with<C: GithubApi + ?Sized>(
                 public::Public::Read(repo) => {
                     listed.public_ids.insert(repo.id);
                     listed.uninstalled_ids.insert(repo.id);
+                    listed
+                        .read_as
+                        .insert(named.stream().to_ascii_lowercase(), repo.id);
                     listed.repos.push((first, repo));
                 }
                 public::Public::Unreadable(gap, warning) => {
@@ -270,6 +279,9 @@ pub(super) struct Planned {
     pub(super) repos: Vec<(u64, Repo)>,
     pub(super) public_ids: BTreeSet<u64>,
     pub(super) uninstalled_ids: BTreeSet<u64>,
+    /// The ids among `uninstalled_ids` of the repositories `public_repositories_from_events`
+    /// names, which the run reads from the GitHub event store as it reads an installed one.
+    pub(super) served_ids: BTreeSet<u64>,
     pub(super) withheld: BTreeSet<String>,
     pub(super) any_throttled: bool,
     pub(super) listing_unread: Vec<Unread>,
@@ -345,7 +357,7 @@ pub(super) fn plan<C: GithubApi + ?Sized>(
         excluded,
         sink,
         &patterns,
-        listed,
+        (listed, &config.public_repositories_from_events),
         (state, warnings),
         outside,
     )
@@ -407,7 +419,7 @@ fn finish_plan(
     excluded: &Excluded,
     sink: &mut dyn FnMut(Message) -> Result<()>,
     patterns: &Patterns,
-    listed: Listed,
+    (listed, served): (Listed, &[public::Named]),
     (mut state, warnings): (State, Vec<Warning>),
     outside: Option<outside::Plan>,
 ) -> Result<Planned> {
@@ -415,12 +427,18 @@ fn finish_plan(
         repos,
         public_ids,
         uninstalled_ids,
+        read_as,
         withheld,
         any_throttled,
         warnings: listing_warnings,
         unread: listing_unread,
         ..
     } = listed;
+    let served_ids = served
+        .iter()
+        .filter_map(|named| read_as.get(&named.stream().to_ascii_lowercase()))
+        .copied()
+        .collect();
     let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
     let known = Some(&state.ids);
     let unreached = unreached_streams(
@@ -449,6 +467,7 @@ fn finish_plan(
         repos,
         public_ids,
         uninstalled_ids,
+        served_ids,
         withheld,
         any_throttled,
         listing_unread,

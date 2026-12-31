@@ -1,6 +1,6 @@
 //! GitHub's repository activity pre-pass.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
@@ -66,22 +66,34 @@ impl Asked {
 /// the end with nothing held — is asked about; any other is read through REST. A batch that
 /// GitHub answers with an error, or without every repository, is read through REST. Each
 /// unchanged stream comes back with the head its cursor names, which its next cursor keeps.
+///
+/// A public repository the event store serves (`served`) is asked about whatever its stream's
+/// state, and comes back with when GitHub says it last changed ([`Prepass::changed`]): by that
+/// the run tells a quiet repository from one the store holds nothing of ([`super::bus::Run::select`]).
+/// It never comes back unchanged: an edit of a comment changes no issue, so GitHub can show a
+/// repository quiet while the store holds a delivery its last read did not, which the run reads.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "what the pre-pass asks, of whom, and where it warns"
+)]
 pub(super) fn unchanged_repositories<C: GithubApi + ?Sized>(
     repos: &[(u64, Repo)],
+    served: &BTreeSet<u64>,
     request: &FetchRequest,
     state: &State,
     api: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
     asked: Asked,
     governor: &mut Governor,
-) -> Result<BTreeMap<String, Option<String>>> {
-    let mut candidates: BTreeMap<u64, Vec<(&Repo, Position)>> = BTreeMap::new();
+) -> Result<Prepass> {
+    let mut candidates: BTreeMap<u64, Vec<(&Repo, Position, bool)>> = BTreeMap::new();
     for (installation, repo) in repos {
         let stream = stream_id(repo);
         let Some(cursor) = request.cursors.get(&stream) else {
             continue;
         };
-        if state.settled.get(&stream) != Some(cursor) {
+        let settled = state.settled.get(&stream) == Some(cursor);
+        if !settled && !served.contains(&repo.id) {
             continue;
         }
         if let Ok(position) =
@@ -90,34 +102,50 @@ pub(super) fn unchanged_repositories<C: GithubApi + ?Sized>(
             candidates
                 .entry(*installation)
                 .or_default()
-                .push((repo, position));
+                .push((repo, position, settled));
         }
     }
-    let mut unchanged = BTreeMap::new();
+    let mut prepass = Prepass::default();
     for (installation, listed) in candidates {
         for batch in listed.chunks(ACTIVITY_BATCH) {
-            let batch_repos: Vec<&Repo> = batch.iter().map(|(repo, _)| *repo).collect();
+            let batch_repos: Vec<&Repo> = batch.iter().map(|(repo, _, _)| *repo).collect();
             let mut reader = Reader::new(api, installation, governor);
             match newest_changes(&mut reader, &batch_repos, asked) {
                 Ok(activity) => {
-                    for ((repo, position), activity) in batch.iter().zip(activity) {
+                    for ((repo, position, settled), activity) in batch.iter().zip(activity) {
+                        let is_served = served.contains(&repo.id);
+                        if is_served {
+                            prepass.changed.insert(stream_id(repo), activity.newest);
+                        }
                         let quiet = activity.newest.is_none_or(|time| time < position.stored);
                         let same_head = asked == Asked::ItemsOnly
                             || position
                                 .head
                                 .as_ref()
                                 .is_none_or(|head| activity.head.as_ref() == Some(head));
-                        if quiet && same_head {
-                            unchanged.insert(stream_id(repo), position.head.clone());
+                        if *settled && quiet && same_head && !is_served {
+                            prepass
+                                .unchanged
+                                .insert(stream_id(repo), position.head.clone());
                         }
                     }
                 }
                 // GitHub's errors name the repositories it could not resolve, so only the job
-                // log carries them.
+                // log carries them. A repository the event store serves is read from the store
+                // all the same, and holds its cursor ([`super::bus::Selection::unconfirmed`]).
                 Err(error) => {
+                    let from_store = batch
+                        .iter()
+                        .filter(|(repo, _, _)| served.contains(&repo.id))
+                        .count();
+                    let read = match from_store {
+                        0 => "each is read through its REST listings".to_owned(),
+                        all if all == batch.len() => "each is read from the GitHub event store, which serves it, and holds its cursor until GitHub answers".to_owned(),
+                        some => format!("each is read through its REST listings, except the {some} the GitHub event store serves, which are read from the store and hold their cursors until GitHub answers"),
+                    };
                     let fallback = |why: &str| {
                         format!(
-                            "installation {installation}: GitHub's GraphQL API did not say when {} repositories last changed, so each is read through its REST listings{why}",
+                            "installation {installation}: GitHub's GraphQL API did not say when {} repositories last changed, so {read}{why}",
                             batch.len()
                         )
                     };
@@ -130,7 +158,16 @@ pub(super) fn unchanged_repositories<C: GithubApi + ?Sized>(
             }
         }
     }
-    Ok(unchanged)
+    Ok(prepass)
+}
+
+/// What the pre-pass learned: the streams a REST read would list nothing in, each with the
+/// head its cursor names, and when GitHub says each public repository the event store serves
+/// last changed, by stream, or `None` when it holds nothing that can change.
+#[derive(Default)]
+pub(super) struct Prepass {
+    pub(super) unchanged: BTreeMap<String, Option<String>>,
+    pub(super) changed: BTreeMap<String, Option<DateTime<Utc>>>,
 }
 
 /// What the pre-pass learned of one repository: its newest change, and its default branch head.

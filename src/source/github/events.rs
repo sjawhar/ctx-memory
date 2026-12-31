@@ -470,9 +470,16 @@ pub enum Event {
         graphql_items: u32,
         stopped: Option<&'static str>,
     },
-    /// The run reads an installed repository through the REST feed, and why the lane cannot
-    /// serve it.
+    /// The run reads an installed repository, or a public one the event store serves, through
+    /// the REST feed, and why the lane cannot serve it.
     RestFeed {
+        stream: String,
+        why: &'static str,
+    },
+    /// The run reads a public repository the event store serves from the store, and holds the
+    /// cursor its stream was given, and why: the run cannot tell that the store still receives
+    /// the repository. No REST feed is read, so this is no `rest-feed`.
+    CursorHeld {
         stream: String,
         why: &'static str,
     },
@@ -515,6 +522,7 @@ impl Event {
             Self::RepositoryRetired { .. } => "repository-retired",
             Self::RequestCounts { .. } => "request-counts",
             Self::RestFeed { .. } => "rest-feed",
+            Self::CursorHeld { .. } => "cursor-held",
             Self::RepositoryCommentFallback { .. } => "repository-comment-fallback",
             Self::RepositoryCommentSecondHeld { .. } => "repository-comment-second-held",
             Self::CommentScanLimit { .. } => "comment-scan-limit",

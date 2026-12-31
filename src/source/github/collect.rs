@@ -192,13 +192,24 @@ pub(super) struct RepoWindow<'a> {
 }
 
 /// A partial recovery never certifies the delivery window. The next run tries it from the
-/// same cursor; unlike an issue feed there is no partial REST position to publish.
+/// same cursor; unlike an issue feed there is no partial REST position to publish. Under the
+/// eligibility rule the facts read are those of the watched items the deliveries concern, and
+/// a window whose items' facts are left unread holds its cursor. With `whole_watch`, as for a
+/// public repository the store serves, the same read goes on to the rest of the watch list,
+/// as a REST window reads it, in the queries the deliveries' items leave room in, and one kept
+/// for it when they would fill the budget ([`super::facts::ItemReads::watch_tail`]). Such a
+/// window, as a REST window, keeps its records when the fact budget or an unanswered query
+/// leaves an item's facts unread: the item waits on the watch list, whose later read reads it.
+/// A window whose records are dropped gives the watch list back what it held before the read,
+/// as a stream the rate limit stops does: the next run reads the window again, but not a
+/// watched item this read finished and let go, which no delivery of the window may name.
 pub(super) fn collect_events<C: GithubApi + ?Sized>(
     projection: changes::Projection<'_>,
     events: &[&Delivery],
     cursor: &str,
     facts: &mut Facts<'_>,
     reader: &mut Reader<'_, C>,
+    whole_watch: bool,
 ) -> Result<(Collected, Option<String>)> {
     let mut collected = Collected::new(cursor.to_owned());
     let mut projected = changes::Projected::default();
@@ -214,19 +225,19 @@ pub(super) fn collect_events<C: GithubApi + ?Sized>(
     }
     let head = projected.head.take();
     collected.held = usize::from(projected.held);
+    let stream = stream_id(projection.repo);
+    let watched = super::watched_items(facts, &stream);
     let mut numbers = std::mem::take(&mut projected.numbers);
     if let Some(facts) = facts.run() {
         // A watched item the window does not name is read when a delivery concerns it: a
         // check of its head, a rule of its repository, or a code-owner change on its base.
-        numbers.extend(
-            facts
-                .watch
-                .follows(&stream_id(projection.repo), &projected.signals),
-        );
+        numbers.extend(facts.watch.follows(&stream, &projected.signals));
     }
     let numbers: Vec<_> = numbers.into_iter().collect();
     collected.records = projected.records().into_values().collect();
-    if let Some(facts) = facts.run().filter(|_| !numbers.is_empty()) {
+    if let Some(facts) = facts.run().filter(|facts| {
+        !numbers.is_empty() || (whole_watch && facts.watch.items(&stream).next().is_some())
+    }) {
         let scheme = &projection.window.request.source.scheme;
         let followed = follow_items(
             projection.repo,
@@ -235,6 +246,7 @@ pub(super) fn collect_events<C: GithubApi + ?Sized>(
                 active: &numbers,
                 parents: &[],
                 event_only: true,
+                watch_tail: whole_watch,
             },
             facts,
             projection.window.request.window_end,
@@ -242,8 +254,10 @@ pub(super) fn collect_events<C: GithubApi + ?Sized>(
         );
         collected.add_facts(projection.repo, scheme, followed);
     }
-    if collected.facts_left || collected.held > 0 || matches!(facts, Facts::Held) {
+    let facts_left = collected.facts_left && !whole_watch;
+    if facts_left || collected.held > 0 || matches!(facts, Facts::Held) {
         collected.records.clear();
+        super::restore_watched(facts, &stream, &watched);
     }
     Ok((collected, head))
 }
@@ -620,6 +634,7 @@ fn read_listed_facts<C: GithubApi + ?Sized>(
             active: &numbers,
             parents,
             event_only: false,
+            watch_tail: false,
         },
         facts,
         request.window_end,

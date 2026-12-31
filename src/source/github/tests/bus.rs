@@ -12,6 +12,8 @@ use axum::{
 };
 use chrono::{TimeDelta, Timelike};
 
+mod served;
+
 use super::super::bus::{Batch, Lane, Liveness, Store, Window, CATCH_UP, OVERLAP};
 use super::super::records::{
     comment_built, commit_built, issue_built, review_built, review_comment_built, Built,
@@ -1853,6 +1855,116 @@ fn item_reads(git: &FakeGithub, name: &str, number: u64) -> usize {
                 })
         })
         .count()
+}
+
+/// Pull request `number` of `repository` (`owner/name`) as GitHub answers its facts: open and
+/// waiting on the person's review.
+fn waiting_pull(git: &FakeGithub, repository: &str, number: u64) {
+    use super::requests::{actor, asked, fact_pull, to_person};
+    git.items.borrow_mut().insert(
+        format!("{repository}#{number}"),
+        fact_pull(
+            number,
+            "OPEN",
+            vec![to_person(false)],
+            vec![asked(&actor("User", "example-reviewer"))],
+        ),
+    );
+}
+
+/// When the store wrote the comment on issue `issue` that [`grown_windows`] reads: issues 101
+/// to 125 a second apart nine minutes ago, and 126, 127 and 128 six, four and two minutes ago.
+fn grown_written(now: DateTime<Utc>, issue: u64) -> DateTime<Utc> {
+    match issue {
+        126 => now - TimeDelta::minutes(6),
+        127 => now - TimeDelta::minutes(4),
+        128 => now - TimeDelta::minutes(2),
+        _ => {
+            now - TimeDelta::minutes(9)
+                + TimeDelta::seconds(i64::try_from(issue.saturating_sub(100)).unwrap_or_default())
+        }
+    }
+}
+
+/// Four fetches from a cursor twelve minutes ago, each window one delivery longer than the one
+/// before when its cursor does not move: the newest issue each window holds, and its end. The
+/// first holds the comments on issues 101 to 125, more items than two fact queries read.
+fn grown_windows(now: DateTime<Utc>) -> [(u64, DateTime<Utc>); 4] {
+    [
+        (125, now - TimeDelta::minutes(7)),
+        (126, now - TimeDelta::minutes(5)),
+        (127, now - TimeDelta::minutes(3)),
+        (128, now - TimeDelta::seconds(100)),
+    ]
+}
+
+/// What the fetches of [`fetch_grown`] gave: each one's cursor and whether it stopped, and the
+/// pointer of every record any of them stored.
+struct Grown {
+    ends: Vec<(Option<String>, bool)>,
+    seen: BTreeSet<String>,
+}
+
+/// The fetches of [`grown_windows`] of `stream`, from `request`, each after `before` has run
+/// with the newest issue its window holds.
+fn fetch_grown(
+    now: DateTime<Utc>,
+    git: &FakeGithub,
+    mut request: TestRequest,
+    config: &GithubConfig,
+    stream: &str,
+    before: impl Fn(u64),
+) -> Result<Grown> {
+    let mut grown = Grown {
+        ends: Vec::new(),
+        seen: BTreeSet::new(),
+    };
+    for (newest, end) in grown_windows(now) {
+        before(newest);
+        request.window_end = end;
+        let read = run(git, &request, config)?;
+        grown
+            .ends
+            .push((cursor_of(&read, stream)?, stopped_of(&read, stream)?));
+        grown.seen.extend(pointers(&read));
+        request = next_request(&request, &read)?;
+    }
+    Ok(grown)
+}
+
+/// Asserts that the fetches of [`fetch_grown`] of `repository` (`owner/name`) ended: each moved
+/// its cursor to its window's end, and only the first stopped short. No message was lost: the
+/// fetches stored each delivery's comment, read each issue's facts, and stored the waiting
+/// requests of pull requests 101 and 125, which the first fetch's budget did not reach.
+fn assert_grown_finished(now: DateTime<Utc>, git: &FakeGithub, repository: &str, grown: &Grown) {
+    let cursors: Vec<_> = grown
+        .ends
+        .iter()
+        .map(|(cursor, _)| cursor.clone())
+        .collect();
+    let ends: Vec<_> = grown_windows(now)
+        .iter()
+        .map(|(_, end)| Some(stamp(*end)))
+        .collect();
+    assert_eq!(cursors, ends, "each fetch's cursor");
+    let name = repository
+        .split_once('/')
+        .map_or(repository, |(_, name)| name);
+    for issue in 101..=128 {
+        let comment = format!("github:{repository}#{issue}/comment/{}", 1000 + issue);
+        assert!(grown.seen.contains(&comment), "{comment}: {:?}", grown.seen);
+        assert!(item_reads(git, name, issue) >= 1, "#{issue}'s facts");
+    }
+    for number in [101, 125] {
+        let request = format!("github:{repository}#{number}/review-request/");
+        assert!(
+            grown.seen.iter().any(|seen| seen.starts_with(&request)),
+            "{request}: {:?}",
+            grown.seen
+        );
+    }
+    let stopped: Vec<_> = grown.ends.iter().map(|(_, stopped)| *stopped).collect();
+    assert_eq!(stopped, [true, false, false, false], "stopped short");
 }
 
 #[test]
