@@ -128,8 +128,9 @@ impl Store {
     }
 
     /// Stores a window under its retention policy. Existing noted versions are read back before
-    /// a message is held whole. A context copy does not change its last delivering window. The
-    /// count is the versions added.
+    /// a message is held whole. A context copy is not a delivery: a version first stored from one
+    /// has no delivering window until a window delivers it, and a later context copy does not
+    /// change its last delivering window. The count is the versions added.
     fn put(
         &self,
         source: &str,
@@ -253,6 +254,9 @@ impl Store {
                 }
                 let json = serde_json::to_string(record)
                     .with_context(|| format!("serializing record {}", record.pointer))?;
+                // A window that holds a message only as context did not deliver it, so it is
+                // not the message's window, whether this stores the version or refreshes it.
+                let delivered_in = (!record.context).then_some(window).flatten();
                 let added = insert
                     .execute(params![
                         record.pointer,
@@ -264,18 +268,13 @@ impl Store {
                         record.thread_key(),
                         record.ts.to_rfc3339(),
                         fetched,
-                        window,
+                        delivered_in,
                         json,
                     ])
                     .with_context(|| format!("storing record {}", record.pointer))?;
                 if added == 0 {
                     touch
-                        .execute(params![
-                            record.pointer,
-                            version,
-                            fetched,
-                            (!record.context).then_some(window).flatten()
-                        ])
+                        .execute(params![record.pointer, version, fetched, delivered_in])
                         .with_context(|| {
                             format!("recording this fetch of record {}", record.pointer)
                         })?;

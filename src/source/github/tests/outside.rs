@@ -2154,3 +2154,170 @@ fn an_item_whose_repository_is_renamed_between_two_requests_is_read_under_its_ne
     );
     Ok(())
 }
+
+/// `item` as GitHub answers it, opened at `created`.
+fn opened_at(mut item: Value, created: &str) -> Value {
+    if let Some(fields) = item.as_object_mut() {
+        fields.insert("created_at".to_owned(), json!(created));
+    }
+    item
+}
+
+/// A review by `login`, of GitHub's account kind `kind`, submitted at `submitted`.
+fn reviewed(id: u64, login: &str, kind: &str, submitted: &str) -> Value {
+    json!({
+        "id": id,
+        "body": format!("review {id}"),
+        "state": "COMMENTED",
+        "user": {"login": login, "id": id, "type": kind},
+        "submitted_at": submitted,
+    })
+}
+
+/// [`UPSTREAM`]'s pull request `number` has `comments`, `reviews` and no review comment.
+fn pull_follow_ups(fake: &FakeGithub, number: u64, comments: Vec<Value>, reviews: Vec<Value>) {
+    let base = api_base();
+    let subject = upstream();
+    fake.page(&issue_comments_url(&base, &subject, number), page(comments));
+    fake.page(&pull_reviews_url(&base, &subject, number), page(reviews));
+    fake.page(
+        &pull_review_comments_url(&base, &subject, number),
+        page(Vec::new()),
+    );
+}
+
+/// The pointer of `part` of [`UPSTREAM`]'s item `number`: its own text when `part` is empty.
+fn upstream_pointer(number: u64, part: &str) -> String {
+    format!("github:{UPSTREAM}#{number}{part}")
+}
+
+/// Pull request 40, opened two months before the run, whose head branch was just deleted: that
+/// moved its `updated_at` into the run's search, and nothing was written on it since its bots'
+/// reviews long ago.
+fn old_pull_with_its_branch_deleted(fake: &FakeGithub, comments: Vec<Value>) -> Result<()> {
+    let pull = opened_at(
+        found(UPSTREAM, 40, "2026-10-26T10:00:00Z", true),
+        "2026-08-20T09:00:00Z",
+    );
+    searched(fake, false, START, Vec::new())?;
+    searched(fake, true, START, vec![pull])?;
+    active(fake, Vec::new());
+    pull_follow_ups(
+        fake,
+        40,
+        comments,
+        vec![
+            reviewed(4001, "example-reviewer[bot]", "Bot", "2026-08-21T09:00:00Z"),
+            reviewed(4002, MAINTAINER, "User", "2026-08-22T09:00:00Z"),
+        ],
+    );
+    Ok(())
+}
+
+/// An item the store may never have held is read whole when it changed, so the reader names
+/// each record it sends that was written before the time the item is read from (`history`):
+/// the fetch keeps such a record only where the store holds its message. Of an old pull request
+/// whose only change is its deleted branch, that is everything: its text, opened before the
+/// run's lists begin, and each review, submitted before then.
+#[test]
+fn an_old_pull_request_whose_branch_was_deleted_names_all_it_sends_as_history() -> Result<()> {
+    let fake = fake();
+    old_pull_with_its_branch_deleted(&fake, Vec::new())?;
+
+    let outcome = run(
+        &fake,
+        &request(BTreeMap::new())?,
+        &outside_config(&json!({}))?,
+    )?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let sent = BTreeSet::from([
+        upstream_pointer(40, ""),
+        upstream_pointer(40, "/review/4001"),
+        upstream_pointer(40, "/review/4002"),
+    ]);
+    assert_eq!(pointers(&outcome), sent, "control: the reader sends them");
+    assert_eq!(outcome.history, sent);
+    Ok(())
+}
+
+/// Of an old pull request with one new comment, the comment is not history: the fetch delivers
+/// it, and the text and the reviews written before the run's lists begin go beside it only as
+/// history. The number of requests stays that of any pull request: the item came with search,
+/// so a comments, a reviews and a review comments listing.
+#[test]
+fn an_old_pull_request_with_a_new_comment_names_only_the_older_messages_as_history() -> Result<()> {
+    let fake = fake();
+    old_pull_with_its_branch_deleted(&fake, vec![said(4101, MAINTAINER, "2026-10-26T10:00:00Z")])?;
+
+    let outcome = run(
+        &fake,
+        &request(BTreeMap::new())?,
+        &outside_config(&json!({}))?,
+    )?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(pointers(&outcome).contains(&upstream_pointer(40, "/comment/4101")));
+    assert_eq!(
+        outcome.history,
+        BTreeSet::from([
+            upstream_pointer(40, ""),
+            upstream_pointer(40, "/review/4001"),
+            upstream_pointer(40, "/review/4002"),
+        ])
+    );
+    assert_eq!(sent(&fake, "/issues/40"), 1);
+    assert_eq!(sent(&fake, "/pulls/40"), 2);
+    Ok(())
+}
+
+/// An item opened after the run's lists begin is new whole: neither its text nor its review is
+/// history, beside an old pull request whose text and reviews are.
+#[test]
+fn an_item_opened_since_the_last_run_is_no_history() -> Result<()> {
+    let fake = fake();
+    old_pull_with_its_branch_deleted(&fake, Vec::new())?;
+    let fresh = opened_at(
+        found(UPSTREAM, 41, "2026-10-26T11:00:00Z", true),
+        "2026-10-26T09:00:00Z",
+    );
+    searched(
+        &fake,
+        true,
+        START,
+        vec![
+            opened_at(
+                found(UPSTREAM, 40, "2026-10-26T10:00:00Z", true),
+                "2026-08-20T09:00:00Z",
+            ),
+            fresh,
+        ],
+    )?;
+    pull_follow_ups(
+        &fake,
+        41,
+        vec![said(4111, MAINTAINER, "2026-10-26T10:30:00Z")],
+        vec![reviewed(4112, MAINTAINER, "User", "2026-10-26T11:00:00Z")],
+    );
+
+    let outcome = run(
+        &fake,
+        &request(BTreeMap::new())?,
+        &outside_config(&json!({}))?,
+    )?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let stored = pointers(&outcome);
+    for part in ["", "/comment/4111", "/review/4112"] {
+        assert!(stored.contains(&upstream_pointer(41, part)), "{stored:?}");
+    }
+    assert_eq!(
+        outcome.history,
+        BTreeSet::from([
+            upstream_pointer(40, ""),
+            upstream_pointer(40, "/review/4001"),
+            upstream_pointer(40, "/review/4002"),
+        ])
+    );
+    Ok(())
+}

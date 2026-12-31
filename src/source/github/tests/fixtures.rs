@@ -893,6 +893,7 @@ fn request_scratch_lives_until_the_last_request_is_dropped() -> Result<()> {
             error: None,
             unlisted: false,
             hello: true,
+            history: BTreeSet::new(),
         },
     )?;
     drop(first);

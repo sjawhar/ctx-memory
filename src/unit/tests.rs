@@ -56,6 +56,17 @@ fn comment(pointer: &str, author: &str, text: &str, hour: u32) -> Record {
 
 /// Writes a completed window `id`, fetched at `hour`, holding `records` of the GitHub source.
 fn window(data: &DataDir, id: &str, hour: u32, records: &[Record]) -> Result<()> {
+    sourced_window(data, id, hour, "github", records)
+}
+
+/// Writes a completed window `id`, fetched at `hour`, holding `records` of the source `source`.
+fn sourced_window(
+    data: &DataDir,
+    id: &str,
+    hour: u32,
+    source: &str,
+    records: &[Record],
+) -> Result<()> {
     let dir = data.windows().join(id);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let manifest = Manifest {
@@ -75,7 +86,7 @@ fn window(data: &DataDir, id: &str, hour: u32, records: &[Record]) -> Result<()>
         serde_json::to_writer(
             &mut jsonl,
             &SourcedRecord {
-                source: "github".to_owned(),
+                source: source.to_owned(),
                 record: record.clone(),
             },
         )?;
@@ -163,6 +174,143 @@ const OPTIONS: Options = Options {
     replay: false,
     max_tokens: MAX_TOKENS,
 };
+
+/// A tree at `root` with no eligibility rule, reading a GitHub and a Slack source, whose share
+/// holds no window yet.
+fn ruleless_tree(root: &Path) -> Result<DataDir> {
+    std::fs::write(
+        root.join("ctx.toml"),
+        format!(
+            "version = 1\nid = \"unit\"\ndata_dir = \"{}\"\n\n[[sources]]\nid = \"github\"\n\
+             kind = \"github\"\n\n[[sources]]\nid = \"slack\"\nkind = \"slack\"\n",
+            root.join("data").display()
+        ),
+    )?;
+    std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
+    Ok(DataDir::new(root.join("data")))
+}
+
+/// The text of [`ITEM`], opened long before the window, which a fetch keeps only as context
+/// beside a new comment.
+fn item_as_context() -> Record {
+    let mut text = comment(ITEM, "ada", "the widget needs a new gear", 1);
+    text.context = true;
+    text
+}
+
+/// Whether the unit of `input` gives each of `pointers` as new, `None` for one it does not give.
+fn new_in_unit(context: &Context, input: &str, pointers: &[&str]) -> Result<Vec<Option<bool>>> {
+    let unit = build(context, input, OPTIONS, ContextAccess::Withheld)?;
+    Ok(pointers
+        .iter()
+        .map(|pointer| {
+            unit.messages
+                .iter()
+                .find(|message| message.pointer == *pointer)
+                .map(|message| message.new)
+        })
+        .collect())
+}
+
+/// A message a window holds only as context was not delivered as new, so the store gives it no
+/// window and the thread's unit gives it, as a message that is not new. Control: the new comment
+/// beside it in the same window is new.
+#[test]
+fn a_message_first_stored_as_context_has_no_window_and_is_not_new() -> Result<()> {
+    let root = scratch("context-first")?;
+    let result = (|| -> Result<()> {
+        let data = ruleless_tree(&root)?;
+        window(
+            &data,
+            PEOPLE,
+            10,
+            &[
+                item_as_context(),
+                comment(PERSON, "ada", "the gear is in", 10),
+            ],
+        )?;
+        let context = Context::open_isolated(&root, &root.join("state"))?;
+        let store = Store::load(context.data()?, context.state()?, &Keep::of(&context)?)?;
+        assert_eq!(
+            store.stored(ITEM)?.context("the item is stored")?.window,
+            None
+        );
+        assert_eq!(
+            new_in_unit(&context, ITEM, &[ITEM, PERSON])?,
+            [Some(false), Some(true)]
+        );
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root)?;
+    result
+}
+
+/// A message first stored as context and delivered as new by a later window gets that window,
+/// and its unit gives it as new.
+#[test]
+fn a_context_message_a_later_window_delivers_as_new_gets_that_window() -> Result<()> {
+    let root = scratch("context-then-new")?;
+    let result = (|| -> Result<()> {
+        let data = ruleless_tree(&root)?;
+        window(
+            &data,
+            PEOPLE,
+            10,
+            &[
+                item_as_context(),
+                comment(PERSON, "ada", "the gear is in", 10),
+            ],
+        )?;
+        let context = Context::open_isolated(&root, &root.join("state"))?;
+        let first = Store::load(context.data()?, context.state()?, &Keep::of(&context)?)?
+            .stored(ITEM)?
+            .context("the item is stored")?
+            .window;
+        let mut text = item_as_context();
+        text.context = false;
+        window(&data, BOT_HERE, 11, &[text])?;
+        let later = Store::load(context.data()?, context.state()?, &Keep::of(&context)?)?
+            .stored(ITEM)?
+            .context("the item is stored")?
+            .window;
+        assert_eq!(first, None);
+        assert_eq!(later.as_deref(), Some(BOT_HERE));
+        assert_eq!(new_in_unit(&context, ITEM, &[ITEM])?, [Some(true)]);
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root)?;
+    result
+}
+
+/// A Slack thread's parent, which a fetch keeps as context beside a new reply, is among the
+/// messages of the thread's unit, and is not new; the reply is.
+#[test]
+fn a_slack_parent_stored_as_context_is_in_its_threads_unit_and_not_new() -> Result<()> {
+    const PARENT: &str = "slack:C0EXAMPLE01/1729850000.000100";
+    const REPLY: &str = "slack:C0EXAMPLE01/1729853600.000200";
+    let root = scratch("slack-parent")?;
+    let result = (|| -> Result<()> {
+        let data = ruleless_tree(&root)?;
+        let slack = |pointer: &str, text: &str, hour: u32| Record {
+            stream: "C0EXAMPLE01".to_owned(),
+            label: Some("general".to_owned()),
+            ..comment(pointer, "ada", text, hour)
+        };
+        let mut parent = slack(PARENT, "who has the gear?", 1);
+        parent.context = true;
+        let mut reply = slack(REPLY, "I do", 10);
+        reply.thread = Some(PARENT.to_owned());
+        sourced_window(&data, PEOPLE, 10, "slack", &[parent, reply])?;
+        let context = Context::open_isolated(&root, &root.join("state"))?;
+        assert_eq!(
+            new_in_unit(&context, PARENT, &[PARENT, REPLY])?,
+            [Some(false), Some(true)]
+        );
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root)?;
+    result
+}
 
 /// A unit build, a stamp's read of the thread and the test of whether a cited thread has a
 /// unit of its own read no window for a message the reader's eligibility rule noted: that

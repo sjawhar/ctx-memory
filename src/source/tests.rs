@@ -1,5 +1,7 @@
 //! Unit tests of the source protocol's validation.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context as _, Result};
 use chrono::{TimeZone as _, Utc};
 
@@ -76,6 +78,7 @@ fn errored_stream_end_cannot_propose_a_cursor() -> Result<()> {
         cursor: Some("unexpected".to_owned()),
         error: Some("failed".to_owned()),
         stopped: false,
+        history: BTreeSet::new(),
     });
     let error = rejected.err().context("errored stream accepted a cursor")?;
     let outcome = session.finish(Err(error));
@@ -101,6 +104,7 @@ fn records_after_stream_end_fail_the_stream() -> Result<()> {
         cursor: Some("cursor".to_owned()),
         error: None,
         stopped: false,
+        history: BTreeSet::new(),
     })?;
     let rejected = session.accept(Message::Record(Box::new(record()?)));
     let error = rejected
@@ -184,6 +188,7 @@ fn retirement_rejects_an_already_ended_stream_or_one_that_emitted_records() -> R
             cursor: Some("cursor".to_owned()),
             error: None,
             stopped: false,
+            history: BTreeSet::new(),
         },
         retired.clone(),
         Message::Record(Box::new(record()?)),

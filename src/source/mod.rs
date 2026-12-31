@@ -171,6 +171,11 @@ pub enum Message {
         /// without it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stopped: bool,
+        /// The pointers of the stream's records written before the time their item is read
+        /// from ([`SourceOutcome::history`]). Only a built-in source names them, so they are
+        /// never read from or written to a protocol line.
+        #[serde(skip)]
+        history: BTreeSet<String>,
     },
     /// Ends a planned stream that the source no longer covers, without moving its cursor.
     StreamRetired { stream: String },
@@ -794,6 +799,22 @@ pub fn emit_stream_with_stop<W: Into<Warning>>(
     stopped: bool,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
+    emit_stream_with_history(stream, collected, stopped, BTreeSet::new(), sink)
+}
+
+/// Emits a fetch stream as [`emit_stream_with_stop`] does, and names on its successful end the
+/// pointers of its records written before the time their item is read from (`history`).
+///
+/// # Errors
+///
+/// Returns an error when the sink cannot accept a message.
+pub fn emit_stream_with_history<W: Into<Warning>>(
+    stream: &str,
+    collected: Result<(Vec<W>, Vec<Record>, String)>,
+    stopped: bool,
+    history: BTreeSet<String>,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+) -> Result<()> {
     match collected {
         Ok((warnings, records, cursor)) => {
             for warning in warnings {
@@ -808,6 +829,7 @@ pub fn emit_stream_with_stop<W: Into<Warning>>(
                 cursor: Some(cursor),
                 error: None,
                 stopped,
+                history,
             })
         }
         Err(error) => sink(Message::StreamEnd {
@@ -816,6 +838,7 @@ pub fn emit_stream_with_stop<W: Into<Warning>>(
             cursor: None,
             error: Some(format!("{error:#}")),
             stopped: false,
+            history: BTreeSet::new(),
         }),
     }
 }
@@ -856,6 +879,12 @@ pub struct SourceOutcome {
     /// streams the session marked failed for it ([`crate::lag`]).
     #[serde(skip)]
     pub hello: bool,
+    /// The pointers of the records a built-in source sent that were written before the time
+    /// their item is read from ([`Message::StreamEnd`]'s `history`), which the fetch keeps only
+    /// where a window delivered their message before, or as context beside a new message of the
+    /// same item. Empty for every other source.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub history: BTreeSet<String>,
 }
 
 impl SourceOutcome {
@@ -882,6 +911,7 @@ pub struct Session<'a> {
     records: Vec<Record>,
     streams: BTreeMap<String, StreamResult>,
     warnings: Vec<SourceWarning>,
+    history: BTreeSet<String>,
 }
 
 impl<'a> Session<'a> {
@@ -899,6 +929,7 @@ impl<'a> Session<'a> {
             records: Vec::new(),
             streams: BTreeMap::new(),
             warnings: Vec::new(),
+            history: BTreeSet::new(),
         }
     }
 
@@ -936,15 +967,20 @@ impl<'a> Session<'a> {
                 cursor,
                 error,
                 stopped,
-            } => self.accept_stream_end(
-                stream,
-                Some(StreamResult {
-                    status,
-                    cursor,
-                    error,
-                    stopped: stopped && status == StreamStatus::Ok,
-                }),
-            ),
+                history,
+            } => {
+                let accepted = self.accept_stream_end(
+                    stream,
+                    Some(StreamResult {
+                        status,
+                        cursor,
+                        error,
+                        stopped: stopped && status == StreamStatus::Ok,
+                    }),
+                )?;
+                self.history.extend(history);
+                Ok(accepted)
+            }
             Message::StreamRetired { stream } => self.accept_stream_end(stream, None),
         }
     }
@@ -964,6 +1000,7 @@ impl<'a> Session<'a> {
                 error: Some(error),
                 unlisted: false,
                 hello: false,
+                history: BTreeSet::new(),
             };
         }
         if let Some(error) = run_error.as_deref() {
@@ -979,6 +1016,7 @@ impl<'a> Session<'a> {
             error: run_error,
             unlisted: self.unlisted,
             hello: true,
+            history: self.history,
         }
     }
 

@@ -2,9 +2,11 @@
 //! lists and `public_repositories` does not name: the `outside_items` key.
 //!
 //! The person takes part in repositories the deployment's GitHub App is not installed on. A run
-//! finds those items with two lists, and reads each item it finds alone: its own text, and its
-//! comments, reviews and review comments changed since the item was last read, never the rest
-//! of its repository.
+//! finds those items with two lists, and reads each item it finds alone: its own text, its
+//! comments and review comments changed since the item was last read, and its reviews, never the
+//! rest of its repository. Its text, when it was opened before then, and its reviews submitted
+//! before then are history, which the fetch keeps only where a window delivered them before or
+//! beside a new message of the item ([`SourceOutcome::history`](crate::source::SourceOutcome)).
 //!
 //! - GitHub's issue search, `involves:<login>` less the owners the key leaves out, once for
 //!   issues and once for pull requests, as GitHub refuses an installation token's issue search
@@ -60,7 +62,10 @@ use serde_json::Value;
 use crate::api::client::percent_encode;
 use crate::api::github::{api_base, is_gone, PageKind, Repo, RepositoryRead};
 use crate::record::Record;
-use crate::source::{emit_stream_with_stop, token_cursor, window_start, TokenCursor, Warning};
+use crate::source::{
+    emit_stream_with_history, emit_stream_with_stop, token_cursor, window_start, TokenCursor,
+    Warning,
+};
 
 use super::bus::changes::belongs;
 use super::collect::{self, Collected, Governor, Reader, Stop};
@@ -68,7 +73,7 @@ use super::cursor_state::rfc3339;
 use super::events::{log_request_counts, RestCounts};
 use super::planning::Patterns;
 use super::public::Named;
-use super::records::{issue_built, item_time, stream_id, PAGE_SIZE};
+use super::records::{issue_built, item_time, stream_id, Built, PAGE_SIZE};
 use super::{FetchRequest, GithubApi, Out};
 
 /// How long after an item's last activity a run still reads an item the activity list named.
@@ -1118,6 +1123,8 @@ enum Read {
         /// Whether something of it changed after the window end, which a later run reads.
         held: bool,
         updated: Option<DateTime<Utc>>,
+        /// The pointers of its records written before the time it is read from.
+        history: BTreeSet<String>,
     },
     /// GitHub no longer shows it here, for the reason given: it was deleted, moved to another
     /// repository, or moved where the token cannot see it.
@@ -1131,6 +1138,8 @@ enum Read {
 #[derive(Default)]
 struct Outcome {
     records: Vec<Record>,
+    /// The pointers of its records written before the time their item is read from.
+    history: BTreeSet<String>,
     warnings: Vec<Warning>,
     counts: RestCounts,
     stop: Option<&'static str>,
@@ -1155,8 +1164,10 @@ impl Outcome {
                 records,
                 held,
                 updated,
+                history,
             } => {
                 self.records.extend(records);
+                self.history.extend(history);
                 match finished(candidate, held, updated, end) {
                     Some(entry) => entries.insert(key, entry),
                     None => entries.remove(&key),
@@ -1363,10 +1374,11 @@ fn end_repositories(
                 request.backfill_hours,
             )?),
         };
-        emit_stream_with_stop(
+        emit_stream_with_history(
             &stream,
             Ok((outcome.warnings, outcome.records, cursor)),
             outcome.stop.is_some(),
+            outcome.history,
             out.sink,
         )?;
     }
@@ -1374,7 +1386,10 @@ fn end_repositories(
 }
 
 /// Reads one item: its own text unless search gave it, then, when it changed since the time it
-/// is read from, its comments, reviews and review comments since then.
+/// is read from, its comments and review comments changed since then and its reviews. Its text,
+/// when it was opened before that time, and each review submitted before then were written
+/// before that time: the read names them as history, which the fetch keeps only where a window
+/// delivered their message before, or as context beside a new message of the item.
 fn read_item<C: GithubApi + ?Sized>(
     repo: &Repo,
     candidate: &Candidate,
@@ -1420,13 +1435,18 @@ fn read_item<C: GithubApi + ?Sized>(
             records: Vec::new(),
             held: false,
             updated,
+            history: BTreeSet::new(),
         };
     }
+    let text = issue_built(&item, repo, &request.source.scheme, request.window_end);
+    let opened_before =
+        item_time(&item, "created_at").is_some_and(|opened| opened < candidate.since);
+    let mut history = match &text {
+        Built::Record(record) if opened_before => BTreeSet::from([record.pointer.clone()]),
+        _ => BTreeSet::new(),
+    };
     let mut collected = Collected::new(String::new());
-    collect::push_built(
-        &mut collected,
-        issue_built(&item, repo, &request.source.scheme, request.window_end),
-    );
+    collect::push_built(&mut collected, text);
     match collect::follow_item(
         repo,
         request,
@@ -1435,11 +1455,22 @@ fn read_item<C: GithubApi + ?Sized>(
         reader,
         &mut collected,
     ) {
-        Ok(None) => Read::Done {
-            records: collected.records,
-            held: collected.held > 0,
-            updated,
-        },
+        Ok(None) => {
+            // Comments changed before that time are not listed, but reviews are listed whole.
+            history.extend(
+                collected
+                    .records
+                    .iter()
+                    .filter(|record| record.ts < candidate.since)
+                    .map(|record| record.pointer.clone()),
+            );
+            Read::Done {
+                records: collected.records,
+                held: collected.held > 0,
+                updated,
+                history,
+            }
+        }
         Ok(Some(stop)) => Read::Stopped(stop),
         Err(error) if is_gone(&error) => Read::Gone(DELETED),
         Err(error) => Read::Failed(error),

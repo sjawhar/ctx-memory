@@ -241,7 +241,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use anyhow::Result;
     use chrono::{DateTime, Utc};
@@ -434,6 +434,7 @@ mod tests {
             error: error.map(str::to_owned),
             unlisted: false,
             hello: error.is_none(),
+            history: BTreeSet::new(),
         };
         let mut lags = Lags::default();
         lags.note(
@@ -470,6 +471,7 @@ mod tests {
             error: None,
             unlisted: true,
             hello: true,
+            history: BTreeSet::new(),
         };
         let mut lags = Lags::default();
         lags.note(
@@ -519,6 +521,7 @@ mod tests {
             error: Some("failed".to_owned()),
             unlisted: false,
             hello,
+            history: BTreeSet::new(),
         };
         let mut lags = Lags::default();
         lags.note(
