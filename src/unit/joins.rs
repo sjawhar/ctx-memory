@@ -81,12 +81,19 @@ pub struct ZoneMiss {
     pub miss: Miss,
 }
 
+/// The Calendar event a meeting's notes, transcript or event is matched to, and when it starts.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Matched {
+    pub event: String,
+    pub start: DateTime<Utc>,
+}
+
 /// What the joins found: the candidates' paths in the order the unit gives them, each with how
 /// it was found, the Calendar event of each new message that is a meeting's notes, transcript or
-/// event, both by pointer, and the notes that matched no event.
+/// event, by the message's pointer, and the notes that matched no event.
 pub(crate) struct Joined {
     pub(crate) candidates: Vec<(String, Vec<FoundBy>)>,
-    pub(crate) events: BTreeMap<String, String>,
+    pub(crate) events: BTreeMap<String, Matched>,
     pub(crate) zone_misses: Vec<ZoneMiss>,
 }
 
@@ -406,7 +413,7 @@ fn meeting_series(
     sources: &Sources<'_>,
     new: &[&Stored],
     citing: &BTreeSet<&str>,
-    events: &mut BTreeMap<String, String>,
+    events: &mut BTreeMap<String, Matched>,
     misses: &mut Vec<ZoneMiss>,
 ) -> Result<Vec<(String, FoundBy)>> {
     let mut found: Vec<(String, FoundBy, Option<NaiveDate>)> = Vec::new();
@@ -414,7 +421,13 @@ fn meeting_series(
         let Some(event) = event_of(sources, message, misses)? else {
             continue;
         };
-        events.insert(message.record.pointer.clone(), event.record.pointer.clone());
+        events.insert(
+            message.record.pointer.clone(),
+            Matched {
+                event: event.record.pointer.clone(),
+                start: event.record.ts,
+            },
+        );
         for (path, meeting, date) in series_records(sources, &event, citing)? {
             if found.iter().any(|(known, ..)| *known == path) {
                 continue;

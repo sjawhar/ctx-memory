@@ -44,7 +44,7 @@ use super::given::{cites, given, sources, written_by, Given, Source};
 use super::inventory::{self, changeable, changes_status, status_of, unsettled, Shape};
 use super::mend::misquotes;
 use super::tier::tier;
-use super::verdict::{NewRecord, Reason, RecordVerdict, Verdict};
+use super::verdict::{without_unwritten_rows, NewRecord, Reason, RecordVerdict, Verdict};
 use crate::extract_toml::Config;
 use crate::resolve::{long_enough, quote_holds, quote_starts};
 use crate::tree::{instruction_file, same_name};
@@ -177,12 +177,10 @@ pub fn without_refused(
             Some((given.id.as_str(), (path, why)))
         })
         .collect();
-    let mut answer = answer.clone();
+    // A new record that goes must leave no link to it, which only its key tells from a wrong one.
+    let mut answer = without_unwritten_rows(answer.clone());
     // The paths of given records and the keys of new ones that do not get the status the answer gives.
     let mut lost: BTreeSet<String> = BTreeSet::new();
-    if reasons.iter().any(|reason| reason.kind == QUOTE) {
-        without_misquotes(unit, &mut answer, &records, &mut lost)?;
-    }
     for verdict in answer.get_mut("records")?.as_array_mut()? {
         let id = said(verdict, "id")?;
         if let Some((path, why)) = refused.get(id.as_str()) {
@@ -220,6 +218,10 @@ pub fn without_refused(
             lost.insert(key);
             new.as_object_mut()?.insert("state".to_owned(), json!(left));
         }
+    }
+    // After the states: the words of one refused for more than its quote are evidence by now.
+    if reasons.iter().any(|reason| reason.kind == QUOTE) {
+        without_misquotes(unit, &mut answer, &records, &mut lost)?;
     }
     let resting = without_replaced(answer.get_mut("records")?.as_array_mut()?, &records, lost)?;
     let dispositions = answer.get_mut("dispositions")?.as_array_mut()?;

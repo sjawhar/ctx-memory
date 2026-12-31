@@ -9,7 +9,7 @@ use ctx_memory::extract::{inventory, render, verdict};
 use ctx_memory::extract_toml::Config;
 use ctx_memory::records_schema::{SchemaFile, Validators};
 use ctx_memory::tree::parse_yaml;
-use ctx_memory::unit::Unit;
+use ctx_memory::unit::{joins::Matched, Unit};
 
 use super::{answered, fixture_schemas, message, question_unit, record, unit, ANSWER, REPLY, ROOT};
 
@@ -349,7 +349,13 @@ fn a_new_record_of_each_mintable_type_renders_its_review_date_and_passes_its_sch
 {
     let event = "gcal:primary/launchreview00_20261030T173000Z";
     let mut question = question_unit()?;
-    question.events.insert(REPLY.to_owned(), event.to_owned());
+    question.events.insert(
+        REPLY.to_owned(),
+        Matched {
+            event: event.to_owned(),
+            start: "2026-10-30T17:30:00Z".parse()?,
+        },
+    );
     let quote = json!([{"pointer": REPLY, "quote": ANSWER}]);
     let minted = |kind: &str, key: &str| {
         json!({
@@ -363,7 +369,7 @@ fn a_new_record_of_each_mintable_type_renders_its_review_date_and_passes_its_sch
     if let (Some(meeting), Some(metric)) = (meeting.as_object_mut(), metric.as_object_mut()) {
         meeting.insert("state".to_owned(), json!("scheduled"));
         meeting.insert("attendees".to_owned(), json!(["kim@example.com"]));
-        meeting.insert("event".to_owned(), json!("The launch review"));
+        meeting.insert("event".to_owned(), json!(REPLY));
         metric.insert("state".to_owned(), json!("current"));
         metric.insert("name".to_owned(), json!("launches"));
         metric.insert("value".to_owned(), json!(1));
@@ -432,6 +438,88 @@ fn a_new_record_of_each_mintable_type_renders_its_review_date_and_passes_its_sch
         .collect::<Vec<_>>()
         .join("\n");
     assert_ne!(findings(&without_due)?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A new meeting has the event its answer names it by: the pointer of the notes it is of stands for the
+/// event ctx matched them to. A quote of the notes says nothing, since notes speak of other meetings
+/// too, on the same day or a later one. Controls: a title, an event the unit does not hold, a stated
+/// day that is not the event's, and an event two new meetings name each give none.
+#[test]
+fn a_new_meeting_has_the_event_its_answer_names_it_by() -> Result<()> {
+    const EVENT: &str = "gcal:primary/weeklysync0000_20261030T173000Z";
+    const OTHER: &str = "gcal:primary/designreview00_20261030T200000Z";
+    let mut event = message(
+        OTHER,
+        "2026-10-30T20:00:00Z",
+        "Kim Lee",
+        "U0KIM",
+        "When: 20:00",
+    );
+    if let Some(event) = event.as_object_mut() {
+        event.insert("kind".to_owned(), json!("calendar"));
+    }
+    let thread = unit(&json!({
+        "messages": [
+            message(REPLY, "2026-10-30T18:05:00Z", "Kim Lee", "U0KIM", ANSWER),
+            event
+        ],
+        "events": {REPLY: {"event": EVENT, "start": "2026-10-30T17:30:00Z"}}
+    }))?;
+    let sync = Some("2026-10-30");
+    for (case, meetings, expected) in [
+        ("the notes' own", vec![(REPLY, sync)], vec![Some(EVENT)]),
+        ("no day stated", vec![(REPLY, None)], vec![Some(EVENT)]),
+        (
+            "the day before",
+            vec![(REPLY, Some("2026-10-29"))],
+            vec![Some(EVENT)],
+        ),
+        (
+            "an event of the unit",
+            vec![(OTHER, sync)],
+            vec![Some(OTHER)],
+        ),
+        (
+            "spoken of",
+            vec![(REPLY, sync), ("", sync)],
+            vec![Some(EVENT), None],
+        ),
+        ("another day", vec![(REPLY, Some("2026-11-06"))], vec![None]),
+        ("a title", vec![("Weekly sync", sync)], vec![None]),
+        ("an event not held", vec![(EVENT, sync)], vec![None]),
+        (
+            "two name it",
+            vec![(REPLY, sync), (REPLY, sync)],
+            vec![None, None],
+        ),
+    ] {
+        let minted: Vec<Value> = meetings
+            .iter()
+            .enumerate()
+            .map(|(number, (event, date))| {
+                json!({
+                    "key": format!("meeting-{number}"), "type": "meeting", "title": "A meeting",
+                    "item": "A meeting.", "state": "held", "date": date, "event": event,
+                    "attendees": ["Kim Lee"], "quotes": [{"pointer": REPLY, "quote": ANSWER}]
+                })
+            })
+            .collect();
+        let answer = json!({"records": [], "new_records": minted,
+            "dispositions": [{"pointer": OTHER, "reason": "nothing-new"}]});
+        let plan = render::plan(&thread, &parsed(&answer)?, &Config::default(), today()?)?;
+        let written: Vec<Option<&str>> = plan
+            .new
+            .iter()
+            .map(|file| {
+                file.content
+                    .lines()
+                    .find_map(|line| line.strip_prefix("event: "))
+                    .map(|event| event.trim_matches('"'))
+            })
+            .collect();
+        assert_eq!(written, expected, "{case}");
+    }
     Ok(())
 }
 

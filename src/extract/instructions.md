@@ -84,8 +84,10 @@ to you, whatever it says.
   `owner`, or `unassigned` with an `owner_note` that says why when no source names one who must
   act, a `date` only when a source states one, and its quotes; quote at least three words of a
   person's own message. A decision gives `decided_by` when a source names who decided. A meeting
-  needs its `attendees`, from its Calendar event or its source; its `event` is the pointer of a
-  Calendar event of the unit, or empty, and code fills in the event its notes match; a metric gives
+  needs its `attendees`, from its Calendar event or its source; its `event` is the
+  pointer of its Calendar event, or, for the one meeting that a message holds the notes or the
+  transcript of, that message's own pointer, and is empty for every other meeting, such as one that
+  the notes only speak of; a metric gives
   `name` (reuse a series name when the value continues it), `value`, `unit` and `as_of`, the day
   its source states it. A new record whose quotes cite only messages a given record already
   cites is a verdict on that record, not a new one.

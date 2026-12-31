@@ -222,30 +222,30 @@ fn notes_window(world: &World, title: &str) -> Result<()> {
     )
 }
 
-/// A meeting minted from its notes takes the event ctx matched the notes to, whatever the model
-/// gives as `event`: the unit shows the model no address of an event that no record cites, and a
-/// record whose `event` is no address fails its type's schema. Notes that match no event make a
-/// record with no `event`. The commitment beside it is written from the first answer, though it names
-/// a row of the meeting, which has none yet.
+/// A meeting minted from its notes takes the event ctx matched the notes to when the answer names the
+/// notes as its `event`: the unit shows the model no address of an event that no record cites. Notes
+/// that match no event, and a title given as the event, make a record with none. The commitment
+/// beside it is written from the first answer, though it names a row of the meeting, which has none
+/// yet.
 #[test]
 fn a_meeting_minted_from_its_notes_takes_the_event_they_match() -> Result<()> {
     for (name, title, given, event) in [
         (
             "matched",
             "Weekly sync - 2026/10/30 10:30 PDT - Notes by Gemini",
-            "Weekly sync",
+            NOTES,
             Some(EVENT),
         ),
         (
-            "left-empty",
+            "titled",
             "Weekly sync - 2026/10/30 10:30 PDT - Notes by Gemini",
-            "",
-            Some(EVENT),
+            "Weekly sync",
+            None,
         ),
         (
             "unmatched",
             "Another sync - 2026/10/30 10:30 PDT - Notes by Gemini",
-            "Another sync",
+            NOTES,
             None,
         ),
     ] {

@@ -150,10 +150,10 @@ pub struct Unit {
     pub context: Option<WindowContext>,
     /// Whether the answer was left out because the caller may not read it.
     pub context_withheld: bool,
-    /// The Calendar event of each new message that is a meeting's notes, transcript or event, both
-    /// by pointer.
+    /// The Calendar event of each new message that is a meeting's notes, transcript or event, by the
+    /// message's pointer.
     #[serde(default)]
-    pub events: BTreeMap<String, String>,
+    pub events: BTreeMap<String, joins::Matched>,
     /// The Gemini notes that matched no event, and why.
     pub zone_misses: Vec<joins::ZoneMiss>,
     /// The thread's ledger entry, if it has one.

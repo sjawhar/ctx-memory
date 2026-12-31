@@ -149,7 +149,8 @@ pub struct Plan {
 /// What the renderer reads of the unit.
 struct Reading<'u> {
     sources: BTreeMap<&'u str, Source<'u>>,
-    events: &'u BTreeMap<String, String>,
+    /// The Calendar event of each new meeting that has one ([`events`]), by the meeting's key.
+    events: BTreeMap<&'u str, &'u str>,
     config: &'u Config,
     today: NaiveDate,
 }
@@ -193,22 +194,6 @@ impl Reading<'_> {
         }
     }
 
-    /// The Calendar event of the new meeting `new`: the one a message it quotes matches, else the
-    /// one it names, when that is an event of the unit.
-    fn event<'n>(&'n self, new: &'n NewRecord) -> Option<&'n str> {
-        let matched = new
-            .quotes
-            .iter()
-            .find_map(|quote| self.events.get(&quote.pointer));
-        matched.map(String::as_str).or_else(|| {
-            new.event.as_deref().filter(|event| {
-                self.sources
-                    .get(event)
-                    .is_some_and(|source| source.facts.kind == Some("calendar"))
-            })
-        })
-    }
-
     fn generated(&self, pointer: &str) -> bool {
         self.sources
             .get(pointer)
@@ -232,9 +217,10 @@ struct StatusChange<'v> {
 ///
 /// Returns an error when a date of the verdict is not a date.
 pub fn plan(unit: &Unit, verdict: &Verdict, config: &Config, today: NaiveDate) -> Result<Plan> {
+    let sources = sources(unit);
     let reading = Reading {
-        sources: sources(unit),
-        events: &unit.events,
+        events: events(unit, &sources, verdict),
+        sources,
         config,
         today,
     };
@@ -564,6 +550,50 @@ pub(crate) fn stem(path: &str) -> &str {
     path.strip_suffix(".md").unwrap_or(path)
 }
 
+/// How many days a new meeting's stated date may be from the day its event starts, in UTC: a source
+/// may state the day of another zone.
+const EVENT_SLACK_DAYS: i64 = 1;
+
+/// The Calendar event of each new meeting of `verdict` that has one, by the meeting's key: the event
+/// its `event` names, or the one ctx matched the notes or the transcript to that its `event` names. A
+/// message may speak of several meetings, so only the answer says which one it is of, and a quote
+/// says nothing of it. A meeting that states another day has none, and neither has one of two that
+/// name the same event, since the event is one meeting.
+fn events<'u>(
+    unit: &'u Unit,
+    sources: &BTreeMap<&'u str, Source<'u>>,
+    verdict: &'u Verdict,
+) -> BTreeMap<&'u str, &'u str> {
+    let named = |new: &'u NewRecord| {
+        let pointer = new.event.as_deref()?;
+        let (event, start) = match unit.events.get(pointer) {
+            Some(matched) => (matched.event.as_str(), matched.start),
+            None => sources
+                .get(pointer)
+                .filter(|source| source.facts.kind == Some("calendar"))
+                .map(|source| (pointer, source.ts))?,
+        };
+        let stated = new.date.as_deref().map(str::parse::<NaiveDate>);
+        let near = match stated {
+            Some(Ok(day)) => (start.date_naive() - day).num_days().abs() <= EVENT_SLACK_DAYS,
+            Some(Err(_)) => false,
+            None => true,
+        };
+        near.then_some((new.key.as_str(), event))
+    };
+    let named: Vec<(&str, &str)> = verdict
+        .new_records
+        .iter()
+        .filter(|new| inventory::shape(Some(&new.kind)) == Some(Shape::Meeting))
+        .filter_map(named)
+        .collect();
+    named
+        .iter()
+        .filter(|(_, event)| named.iter().filter(|(_, other)| other == event).count() == 1)
+        .copied()
+        .collect()
+}
+
 /// The new record `new`, at `path`, rendered from its type's template.
 fn new_file(
     reading: &Reading<'_>,
@@ -601,7 +631,7 @@ fn new_file(
         ("status", Value::String(status.to_owned())),
         ("title", Value::String(one_line(&new.title))),
     ];
-    let event = reading.event(new);
+    let event = reading.events.get(new.key.as_str()).copied();
     let no_date = typed_fields(new, record_type, (stated, source_day), event, &mut fields);
     if let Some(by) = superseded_by {
         fields.push(("superseded_by", Value::String(by.to_owned())));
