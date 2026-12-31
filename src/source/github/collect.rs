@@ -1590,8 +1590,9 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     /// it sends as [`Reader::page`] does: from the reader's own budget, from the run's when the
     /// reader charges it, and counted as `repository`. The outside reader reads a repository
     /// for each the person's items are in, which anyone who names the person adds to, so its
-    /// limit must cover those reads. Returns the stop, and sends nothing, when a budget is spent
-    /// or the rate limit blocks the read.
+    /// limit must cover those reads. Returns the stop when a budget is spent, the rate limit blocks
+    /// the read, or GitHub refuses it to protect its rate limit: a limit kept the run from
+    /// reading the repository, which says nothing of whether GitHub answers on it.
     pub(super) fn paid_repository(
         &mut self,
         owner: &str,
@@ -1601,8 +1602,9 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     }
 
     /// Reads repository `owner/name`, retrying a transient failure, and waiting out once a
-    /// refusal that protects GitHub's rate limit; a refusal it does not wait out, or a lasting
-    /// gateway failure, reads as no answer. A `paid` read pays for each attempt it sends.
+    /// refusal that protects GitHub's rate limit; a lasting gateway failure reads as no answer, and
+    /// so does a refusal it does not wait out unless the read is `paid`, which pays for each
+    /// attempt it sends and stops for that refusal.
     fn read_repository(
         &mut self,
         owner: &str,
@@ -1618,7 +1620,11 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         let mut retried = false;
         loop {
             if self.globally_stopped() {
-                return Ok(Ok(refused()));
+                return Ok(if paid {
+                    Err(Stop::Throttled)
+                } else {
+                    Ok(refused())
+                });
             }
             if let Some(stop) = self.rest_blocked().filter(|_| paid) {
                 return Ok(Err(stop));
@@ -1644,7 +1650,11 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                     .governor
                     .discovery_pause(self.installation, refusal, retried)
                 {
-                    return Ok(Ok(refused()));
+                    return Ok(if paid {
+                        Err(Stop::Throttled)
+                    } else {
+                        Ok(refused())
+                    });
                 }
                 retried = true;
                 retry.restart_deadline();
@@ -2216,8 +2226,9 @@ fn follow_issue<C: GithubApi + ?Sized>(
 }
 
 /// A listing of an item's comments or reviews answered one of another item: GitHub follows an
-/// item that moved to the repository it is in now, which can be a private one, so nothing of the
-/// item may be stored.
+/// item that moved, or a repository renamed, to where it is now, which can be a private
+/// repository, so nothing of the item may be stored. The caller reads the item again on the next
+/// run, whose own read of it decides whether it is gone.
 #[derive(Debug)]
 pub(super) struct Moved;
 

@@ -1807,7 +1807,7 @@ fn an_unanswered_repository_holds_the_mark_for_a_day_of_runs() -> Result<()> {
 
 /// A comment whose own address names another repository or another number, as when the item
 /// moved between the search answer and the request for its comments, is not stored, and the item
-/// is no longer read. Each guard stops it alone; control: a comment of the item itself is stored.
+/// is kept for the next run, whose own read of it decides. Each guard stops it alone; control: a comment of the item itself is stored.
 #[test]
 fn a_comment_of_another_item_is_not_stored() -> Result<()> {
     for (repository, number, kept) in [
@@ -1842,7 +1842,7 @@ fn a_comment_of_another_item_is_not_stored() -> Result<()> {
         );
         if !kept {
             assert!(stored.is_empty(), "{case}");
-            assert!(!lists_cursor(&outcome)?.contains("tasks#83"), "{case}");
+            assert!(lists_cursor(&outcome)?.contains("tasks#83~"), "{case}");
             assert!(
                 outcome
                     .warnings
@@ -1958,5 +1958,199 @@ fn a_rewind_reads_a_repository_that_answers_on_the_next_run() -> Result<()> {
     let cursor = lists_cursor(&read)?;
     assert!(!cursor.contains("held~"), "{cursor}");
     assert!(cursor.ends_with(&format!("@{LATER_END}")), "{cursor}");
+    Ok(())
+}
+
+/// Watched pull requests in three repositories, each taking four requests, with a limit that
+/// leaves six: a run reserves what a pull request takes before it checks another repository, so
+/// each run reads one to its end, and all are read in the end.
+#[test]
+fn watched_pull_requests_in_many_repositories_are_each_read_to_their_end() -> Result<()> {
+    let mut fake = fake();
+    six_repositories(&mut fake, "2026-10-26");
+    for number in 1..=3_u64 {
+        let subject = Repo {
+            id: 7100 + number,
+            ..repo("example-upstream", &format!("repo-{number}"))
+        };
+        let mut pull = issue(number, "2026-10-26T20:00:00Z");
+        if let Some(fields) = pull.as_object_mut() {
+            let url = format!(
+                "{}/repos/example-upstream/repo-{number}/pulls/{number}",
+                api_base()
+            );
+            fields.insert("pull_request".to_owned(), json!({ "url": url }));
+        }
+        item_reads(&fake, &subject, number, pull);
+        follow_ups(
+            &fake,
+            &subject,
+            number,
+            true,
+            vec![said(number * 100, MAINTAINER, "2026-10-26T20:00:00Z")],
+        );
+    }
+    let cursor = concat!(
+        "items=example-upstream/repo-1#1~2026-10-26T01:00:00Z~2026-12-01T00:00:00Z,",
+        "example-upstream/repo-2#2~2026-10-26T02:00:00Z~2026-12-01T00:00:00Z,",
+        "example-upstream/repo-3#3~2026-10-26T03:00:00Z~2026-12-01T00:00:00Z",
+        "@2026-10-27T00:00:00Z"
+    );
+    let config = outside_config(&json!({"request_budget": 9}))?;
+    let mut request = request(BTreeMap::from([(STREAM.to_owned(), cursor.to_owned())]))?;
+    let mut turns = Vec::new();
+    for (from, end) in [
+        (OVERLAPPED, WINDOW_END),
+        (OVERLAPPED, LATER_END),
+        ("2026-10-26T18:15:00Z", "2026-10-27T00:30:00Z"),
+    ] {
+        request.window_end = at(end)?;
+        lists_quiet(&fake, from)?;
+        let outcome = run(&fake, &request, &config)?;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        let comments: Vec<String> = pointers(&outcome)
+            .into_iter()
+            .filter(|pointer| pointer.contains("/comment/"))
+            .collect();
+        turns.push(comments);
+        request = next_request(&request, &outcome)?;
+    }
+    assert_eq!(
+        turns,
+        vec![
+            vec!["github:example-upstream/repo-1#1/comment/100".to_owned()],
+            vec!["github:example-upstream/repo-2#2/comment/200".to_owned()],
+            vec!["github:example-upstream/repo-3#3/comment/300".to_owned()],
+        ]
+    );
+    Ok(())
+}
+
+/// A repository read GitHub refuses to protect its rate limit, with none of it left, on every run
+/// for more than 24 hours of window ends is a limit stop: it holds the mark with no bound and
+/// begins no hold for a repository that does not answer. The item is read once the refusal ends.
+#[test]
+fn a_repository_read_refused_for_the_rate_limit_holds_the_mark_until_it_is_read() -> Result<()> {
+    let fake = fake();
+    let item = found(UPSTREAM, 9, "2026-10-26T10:00:00Z", false);
+    follow_ups(
+        &fake,
+        &upstream(),
+        9,
+        false,
+        vec![said(901, MAINTAINER, "2026-10-26T10:00:00Z")],
+    );
+    let config = outside_config(&json!({}))?;
+    let mut request = request(BTreeMap::new())?;
+    for (from, end, refused) in [
+        (START, WINDOW_END, true),
+        ("2026-10-25T18:00:00Z", "2026-10-27T12:00:00Z", true),
+        ("2026-10-25T18:00:00Z", "2026-10-28T00:00:00Z", true),
+        ("2026-10-25T18:00:00Z", "2026-10-28T00:15:00Z", false),
+    ] {
+        searched(&fake, false, from, vec![item.clone()])?;
+        searched(&fake, true, from, Vec::new())?;
+        active(&fake, Vec::new());
+        if refused {
+            fake.public_throttles.borrow_mut().insert(
+                UPSTREAM.to_owned(),
+                crate::api::github::Throttled {
+                    status: 403,
+                    retry_after: Some(std::time::Duration::ZERO),
+                    remaining: Some(0),
+                    resource: None,
+                },
+            );
+        }
+        request.window_end = at(end)?;
+        let outcome = run(&fake, &request, &config)?;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        let stored = pointers(&outcome);
+        let cursor = lists_cursor(&outcome)?;
+        if refused {
+            assert!(stored.is_empty(), "{end}: {stored:?}");
+            assert_eq!(cursor, format!("items=@{START}"), "{end}");
+        } else {
+            assert!(
+                stored.contains("github:example-upstream/tasks#9/comment/901"),
+                "{stored:?}"
+            );
+            assert!(cursor.ends_with(&format!("@{end}")), "{cursor}");
+        }
+        request = next_request(&request, &outcome)?;
+    }
+    Ok(())
+}
+
+/// A rewind more than 30 days back keeps, as it was, a pending entry whose repository the limit
+/// defers: the limit, not GitHub, kept the run from reading it, so its place is not lost.
+#[test]
+fn a_rewind_past_thirty_days_keeps_a_pending_entry_the_limit_defers() -> Result<()> {
+    let fake = fake();
+    let stored = "items=example-upstream/tasks#5~2026-10-26T12:00:00Z~pending@2026-10-27T00:00:00Z";
+    let cursor = Cursor::parse(stored)
+        .context("a lists cursor")??
+        .rewound(at("2026-09-20T00:00:00Z")?)
+        .to_string();
+    lists_quiet(&fake, "2026-09-19T18:00:00Z")?;
+    // Two searches and one activity page leave one request, too few to check a repository.
+    let config = outside_config(&json!({"request_budget": 4}))?;
+    let request = request(BTreeMap::from([(STREAM.to_owned(), cursor)]))?;
+    let outcome = run(&fake, &request, &config)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let cursor = lists_cursor(&outcome)?;
+    assert!(
+        cursor.contains("example-upstream/tasks#5~2026-09-20T00:00:00Z~pending"),
+        "{cursor}"
+    );
+    Ok(())
+}
+
+/// A repository renamed between the search answer and the request for an item's comments: the
+/// comment, which names the new name, is not stored, and the item is kept. The next run, whose
+/// lists no longer name the item, finds the repository's new name through the old one, and reads
+/// the item there from where it was read through.
+#[test]
+fn an_item_whose_repository_is_renamed_between_two_requests_is_read_under_its_new_name(
+) -> Result<()> {
+    let mut fake = fake();
+    let renamed = "example-upstream/renamed";
+    let comment = |id: u64| {
+        let mut comment = said(id, MAINTAINER, "2026-10-26T10:00:00Z");
+        if let Some(fields) = comment.as_object_mut() {
+            let url = format!("{}/repos/{renamed}/issues/85", api_base());
+            fields.insert("issue_url".to_owned(), json!(url));
+        }
+        comment
+    };
+    let found_item = found(UPSTREAM, 85, "2026-10-26T10:00:00Z", false);
+    searched(&fake, false, START, vec![found_item])?;
+    searched(&fake, true, START, Vec::new())?;
+    active(&fake, Vec::new());
+    follow_ups(&fake, &upstream(), 85, false, vec![comment(8501)]);
+    let config = outside_config(&json!({}))?;
+    let first = request(BTreeMap::new())?;
+    let kept = run(&fake, &first, &config)?;
+    assert!(kept.records.is_empty(), "{:?}", pointers(&kept));
+    let cursor = lists_cursor(&kept)?;
+    assert!(cursor.contains("example-upstream/tasks#85~"), "{cursor}");
+
+    let moved = Repo {
+        id: UPSTREAM_ID,
+        ..repo("example-upstream", "renamed")
+    };
+    fake.public
+        .insert(UPSTREAM.to_owned(), shown(renamed, UPSTREAM_ID, false));
+    let second = next_request(&first, &kept)?;
+    lists_quiet(&fake, OVERLAPPED)?;
+    item_reads(&fake, &moved, 85, issue(85, "2026-10-26T10:00:00Z"));
+    follow_ups(&fake, &moved, 85, false, vec![comment(8501)]);
+    let read = run(&fake, &second, &config)?;
+    assert!(read.error.is_none(), "{:?}", read.error);
+    let stored = pointers(&read);
+    assert!(
+        stored.contains("github:example-upstream/renamed#85/comment/8501"),
+        "{stored:?}"
+    );
     Ok(())
 }

@@ -121,8 +121,7 @@ const OUTSIDE_BUDGET: &str = "outside-budget";
 const DELETED: &str = "GitHub answers 410 Gone to it, as for a deleted issue";
 
 /// Why an item that moved to another repository is no longer read.
-const MOVED: &str =
-    "GitHub answers it, or a comment or review of it, as another item, as for one moved to another repository";
+const MOVED: &str = "GitHub answers it with another item, as for one moved to another repository";
 
 /// How long, in window ends, a new item of a repository GitHub gives no answer on holds the mark
 /// at most: then the mark moves on, so a repository that never answers cannot keep each run
@@ -566,13 +565,15 @@ impl Sighting {
         self.entry.map_or(from, |entry| entry.stored)
     }
 
-    /// About the requests reading its item takes: its own read unless search gave it, else its
-    /// follow-ups, one listing for an issue and three for a pull request. A run reads what more
-    /// it takes, or the next run does.
+    /// The requests reading its item takes when one page of each listing holds what it reads:
+    /// its own read and three listings, as a pull request takes, when search did not give it;
+    /// else one listing for an issue and three for a pull request. A run reads what more it
+    /// takes, or the next run does.
     fn cost(&self) -> u32 {
         match &self.item {
+            None => 4,
             Some(item) if item.get("pull_request").is_some() => 3,
-            _ => 1,
+            Some(_) => 1,
         }
     }
 
@@ -870,7 +871,13 @@ fn accept<C: GithubApi + ?Sized>(
                 Some(label(stop))
             }
         };
-        if keep_unread((&repository, &spelled), items, end, &mut acceptance.carried) {
+        let expires = unread.is_none();
+        if keep_unread(
+            (&repository, &spelled),
+            items,
+            (end, expires),
+            &mut acceptance.carried,
+        ) {
             match unread {
                 None => acceptance.waiting = true,
                 Some(why) => acceptance.limited = acceptance.limited.or(Some(why)),
@@ -881,22 +888,23 @@ fn accept<C: GithubApi + ?Sized>(
 }
 
 /// Keeps what the cursor knows of the `items` of a repository the run did not read
-/// (`repository`, spelled as the lists spell it), in `carried`: each entry until its watch ends
-/// before the window end `end`, as any other, so a repository that never answers ends the
-/// watches on its items. Returns whether a list named an item the cursor has no entry for: the
+/// (`repository`, spelled as the lists spell it), in `carried`. When a limit kept the run from
+/// reading it, each entry is kept as it is, since its place must not be lost. When GitHub gave no
+/// answer on it (`expires`), each is kept until its watch ends before the window end `end`, as any
+/// other, so a repository that never answers ends the watches on its items. Returns whether a list named an item the cursor has no entry for: the
 /// repository may be a private one, so the cursor must not name the item, and the mark stays
 /// where the next run's lists name it again.
 fn keep_unread(
     (repository, spelled): (&str, &str),
     items: BTreeMap<u64, Sighting>,
-    end: DateTime<Utc>,
+    (end, expires): (DateTime<Utc>, bool),
     carried: &mut BTreeMap<Key, Entry>,
 ) -> bool {
     let mut waits = false;
     for (number, sighting) in items {
         match sighting.entry {
             None => waits = true,
-            Some(entry) if entry.live(end) => {
+            Some(entry) if !expires || entry.live(end) => {
                 carried.insert(Key::new(repository, number), entry);
             }
             Some(_) => eprintln!(
@@ -1257,7 +1265,8 @@ pub(super) fn read<C: GithubApi + ?Sized>(
         found.coverage.max(found.mark)
     }
     .min(found.end);
-    // The hold's start stays while the mark does, and goes once it moves.
+    // The hold's start stays while an item still waits on a repository that does not answer and
+    // the mark stays; it goes as soon as either ends.
     let still = began.filter(|_| hold.is_some());
     // An item read within the look-back stays, so a list that shows it again unchanged costs
     // no request.
@@ -1433,7 +1442,6 @@ fn read_item<C: GithubApi + ?Sized>(
         },
         Ok(Some(stop)) => Read::Stopped(stop),
         Err(error) if is_gone(&error) => Read::Gone(DELETED),
-        Err(error) if error.is::<collect::Moved>() => Read::Gone(MOVED),
         Err(error) => Read::Failed(error),
     }
 }
