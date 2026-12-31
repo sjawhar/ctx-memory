@@ -1105,4 +1105,35 @@ mod tests {
         assert!(!holds(reading, "the vendor never signed"));
         Ok(())
     }
+
+    /// An approval submitted with no text and its later dismissal are two versions, each with its
+    /// own words, so a quote of the approval still finds the version that gave it.
+    #[test]
+    fn a_dismissed_approval_with_no_text_keeps_both_versions() {
+        let review = |state: &str| Record {
+            pointer: "github:example-org/widgets#9/review/9001".to_owned(),
+            stream: "github:example-org/widgets".to_owned(),
+            ts: DateTime::UNIX_EPOCH,
+            label: Some(state.to_owned()),
+            author: Some("ada".to_owned()),
+            author_id: None,
+            thread: None,
+            title: None,
+            url: None,
+            text: String::new(),
+            aliases: Vec::new(),
+            context: false,
+            raw: json!({ "author_type": "User" }),
+        };
+        let (approved, dismissed) = (review("APPROVED"), review("DISMISSED"));
+
+        assert_ne!(
+            super::version_key(&approved),
+            super::version_key(&dismissed)
+        );
+        for (record, holds_approval) in [(&approved, true), (&dismissed, false)] {
+            let reading = Reading::new(literal_parts(record).0, false);
+            assert_eq!(holds(&reading, "approved these changes"), holds_approval);
+        }
+    }
 }
