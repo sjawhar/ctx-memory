@@ -1102,6 +1102,149 @@ fn a_context_page_past_the_fact_budget_is_read_by_a_later_fetch() -> Result<()> 
     Ok(())
 }
 
+/// How many head queries asked GitHub for pull request `number` of the public repository.
+fn head_reads(git: &FakeGithub, number: u64) -> usize {
+    git.graphql_log
+        .borrow()
+        .iter()
+        .filter(|request| {
+            request["query"]
+                .as_str()
+                .is_some_and(|query| query.contains("mergeStateStatus"))
+                && request.pointer("/variables/n").and_then(Value::as_str) == Some("tasks")
+                && request["variables"].as_object().is_some_and(|variables| {
+                    variables
+                        .iter()
+                        .any(|(key, value)| key.starts_with('i') && value.as_u64() == Some(number))
+                })
+        })
+        .count()
+}
+
+/// Four fetches of a served repository whose watch list holds pull requests `numbers`, each
+/// waiting on the person alone as code owner, with a fact budget of three queries a fetch.
+/// Each head's check contexts go on to a second page when `paged`. Answers `seen` of GitHub
+/// after each fetch.
+fn four_fetches_of_watched_heads<T>(
+    now: DateTime<Utc>,
+    numbers: &[u64],
+    paged: bool,
+    seen: impl Fn(&FakeGithub) -> T,
+) -> Result<Vec<T>> {
+    use super::super::requests::{changed, fact_head, owner_pull, HEAD};
+    let (mut request, git, config) = served(now, now - TimeDelta::minutes(12), true)?;
+    let config = GithubConfig {
+        person_login: Some(PERSON_LOGIN.to_owned()),
+        facts_query_budget: 3,
+        ..config
+    };
+    for &number in numbers {
+        let key = format!("example-upstream/tasks#{number}");
+        git.items
+            .borrow_mut()
+            .insert(key.clone(), owner_pull(number));
+        let mut head = fact_head(HEAD, "COMPLETED", Some("SUCCESS"));
+        if paged {
+            head = changed(
+                head,
+                "/commits/nodes/0/commit/statusCheckRollup/contexts/pageInfo",
+                json!({"hasNextPage": true, "hasPreviousPage": false, "endCursor": "page-2"}),
+            )?;
+            git.context_pages
+                .borrow_mut()
+                .insert(format!("{key}@page-2"), super::context_page(2, false));
+        }
+        git.heads.borrow_mut().insert(key, head);
+    }
+    watching(&request, &json!({"version":1, "items":{UPSTREAM: numbers}}))?;
+    let ends = [
+        now - TimeDelta::minutes(7),
+        now - TimeDelta::minutes(5),
+        now - TimeDelta::minutes(3),
+        now - TimeDelta::seconds(100),
+    ];
+    let mut after = Vec::new();
+    for end in ends {
+        git.changed(
+            &upstream(),
+            &stamp(now - TimeDelta::minutes(9) - TimeDelta::seconds(5)),
+        );
+        request.window_end = end;
+        let read = run(&git, &request, &config)?;
+        after.push(seen(&git));
+        request = next_request(&request, &read)?;
+    }
+    Ok(after)
+}
+
+/// The clock and rows of [`four_fetches_of_watched_heads`]: one delivery, of a comment on
+/// issue 7.
+fn one_delivery(now: DateTime<Utc>) -> (DateTime<Utc>, Vec<Value>) {
+    let written = now - TimeDelta::minutes(9);
+    (
+        live(now),
+        vec![upstream_comment(
+            written,
+            written - TimeDelta::seconds(5),
+            8,
+        )],
+    )
+}
+
+/// Watched pull requests whose check contexts the fact budget cannot read in one run take
+/// turns, also when the budget runs out in one head's last page and the next head gets none of
+/// its pages. Pull requests 50 and 51 each have a second page of contexts, and a budget of three
+/// queries pays for the item query, the head query and one page. The first fetch reads 50's
+/// page; each later fetch begins at the pull request whose page the one before did not read.
+#[test]
+fn a_watched_head_that_gets_no_context_page_is_read_first_next_fetch() -> Result<()> {
+    scenario(
+        "served::a_watched_head_that_gets_no_context_page_is_read_first_next_fetch",
+        one_delivery,
+        |now| {
+            let reads = four_fetches_of_watched_heads(now, &[50, 51], true, |git| {
+                (
+                    super::context_page_reads(git, 50),
+                    super::context_page_reads(git, 51),
+                )
+            })?;
+            assert_eq!(
+                reads,
+                [(1, 0), (1, 1), (2, 1), (2, 2)],
+                "the reads of the second pages of 50 and 51 after each fetch"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// Watched pull requests whose head query the fact budget leaves unsent take turns. Pull
+/// requests 41 to 51 wait on the person alone as code owner, so they take two item queries,
+/// and a budget of three queries pays for both and for the head query of the first. Each later
+/// fetch begins at the first pull request whose head the fetch before did not read: 51, the
+/// last, is read from the second fetch on, and 41 on every fetch.
+#[test]
+fn a_watched_head_whose_query_the_budget_left_unsent_is_read_first_next_fetch() -> Result<()> {
+    scenario(
+        "served::a_watched_head_whose_query_the_budget_left_unsent_is_read_first_next_fetch",
+        one_delivery,
+        |now| {
+            let numbers: Vec<u64> = (41..=51).collect();
+            let reads = four_fetches_of_watched_heads(now, &numbers, false, |git| {
+                (head_reads(git, 41), head_reads(git, 51))
+            })?;
+            assert_eq!(
+                reads,
+                [(1, 0), (2, 1), (3, 2), (4, 3)],
+                "the head reads of 41 and 51 after each fetch"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
 /// The store is asked for a served repository's rows by the start of their subject, and the
 /// subject of a repository whose name only begins with it (`tasks.x`) starts the same way.
 /// A row that names its repository by its subject alone, as an old envelope without the

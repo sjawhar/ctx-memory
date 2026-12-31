@@ -202,6 +202,9 @@ pub(super) struct HeadFacts {
     /// when the branch's rules, read in full, name none.
     pub(super) no_checks: bool,
     pub(super) unread: Option<Wait>,
+    /// How many later pages of the head's check contexts the read got; the first page comes
+    /// with the head.
+    pub(super) context_pages: usize,
 }
 
 /// Why a pending review request does not need the person yet; a log line names it as
@@ -726,6 +729,7 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         merge_state: optional_text(node, "mergeStateStatus").map(|state| MergeState::parse(&state)),
         no_checks,
         unread: None,
+        context_pages: 0,
     })
 }
 

@@ -178,14 +178,15 @@ impl ItemReads<'_> {
 /// that waits on the person alone as code owner. Each query costs one unit of the run's
 /// budget; an item the budget does not reach, or whose query GitHub did not answer, stays on
 /// the watch list for the next fetch, with a warning, and the next fetch's reads begin at the
-/// first item, from the watch list's resume point on, that the budget did not reach, among
-/// them each head whose pages of check contexts it cut but the first ([`Left::resume`]). Each
-/// item read becomes a review-request record when its request needs the person, and an
-/// assigned record while it is open and assigned to the person; it stays on the watch list
-/// while a review is pending from the person, and leaves it otherwise, as an item GitHub no
-/// longer has does. An item the read leaves a fact of unread is marked for the next read
-/// ([`RunMarks::mark`]). A marked item it reads in full keeps its mark and its watch entry
-/// until a later run knows the read's window was stored ([`RunMarks::read_in_full`]).
+/// first item, from the watch list's resume point on, that the budget did not reach
+/// ([`Left::resume`]), a pull request whose head query it did not send, or whose head got none
+/// of its later pages of check contexts, among them. Each item read becomes a review-request
+/// record when its request needs the person, and an assigned record while it is open and
+/// assigned to the person; it stays on the watch list while a review is pending from the
+/// person, and leaves it otherwise, as an item GitHub no longer has does. An item the read
+/// leaves a fact of unread is marked for the next read ([`RunMarks::mark`]). A marked item it
+/// reads in full keeps its mark and its watch entry until a later run knows the read's window
+/// was stored ([`RunMarks::read_in_full`]).
 pub(super) fn follow_items<C: GithubApi + ?Sized>(
     repo: &Repo,
     scheme: &str,
@@ -260,7 +261,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             let found = kind(&item, item.read_head.as_ref(), people);
             let reason = unread_reason(&item, &found);
             if let Some(reason) = reason {
-                left.item(*number, reason);
+                left.item(&item, reason);
                 *gaps.entry(reason).or_default() += 1;
             }
             request_lines(&stream, &item, &found, &mut followed.requests);
@@ -323,16 +324,14 @@ fn hold_chunk(facts: &mut FactsRun<'_>, stream: &str, chunk: &[u64], active: &BT
 }
 
 /// The items one read left unread: each whose facts a spent budget or an unanswered query left
-/// for a later run, among them each the spent budget reached no query for, each pull request
-/// whose head's pages of check contexts it cut, and how many of them the budget left (`unread`)
-/// or GitHub did not answer (`unanswered`).
+/// for a later run, among them each the spent budget did not reach (`unreached`), and how many
+/// of them the budget left (`unread`) or GitHub did not answer (`unanswered`). The budget did
+/// not reach an item when it sent no item query of it, no head query of it, or none of the
+/// later pages of its head's check contexts.
 #[derive(Default)]
 struct Left {
     held: BTreeSet<u64>,
     unreached: Vec<u64>,
-    /// Each pull request whose head's pages of check contexts the spent budget cut, in the order
-    /// the head reads took.
-    cut: Vec<u64>,
     unread: usize,
     unanswered: usize,
 }
@@ -355,26 +354,30 @@ impl Left {
         self.held.extend(named);
     }
 
-    /// Notes item `number`, whose facts the read left unread for `reason`: one the REST budget
-    /// left is held, and a head whose pages of check contexts the GraphQL budget cut is noted
-    /// in the order the head reads took ([`Self::resume`]).
-    fn item(&mut self, number: u64, reason: UnreadReason) {
+    /// Notes `item`, whose facts the read left unread for `reason`: one the REST budget left is
+    /// held, and one whose head got none of its later pages of check contexts before the
+    /// GraphQL budget ran out is one the budget did not reach. The head the budget ran out in
+    /// after one of its pages is not, so the next run begins after it, not at it again.
+    fn item(&mut self, item: &ItemFacts, reason: UnreadReason) {
         match reason {
             UnreadReason::RestBudget => {
-                self.held.insert(number);
+                self.held.insert(item.number);
             }
-            UnreadReason::GraphqlBudget => self.cut.push(number),
+            UnreadReason::GraphqlBudget
+                if item
+                    .read_head
+                    .as_ref()
+                    .is_some_and(|head| head.context_pages == 0) =>
+            {
+                self.unreached.push(item.number);
+            }
             _ => {}
         }
     }
 
     /// Makes the first item the budget did not reach, counting from the watch list's resume
     /// point round the repository's item numbers, where the next run's reads begin, unless a
-    /// repository read before this one already left the run's first. A head whose pages of
-    /// check contexts the budget cut counts as one it did not reach, but for the first such
-    /// head: that one had what the budget left once the heads before it were read, so the next
-    /// run begins at the head after it rather than at it again, and a single such head moves
-    /// nothing.
+    /// repository read before this one already left the run's first.
     fn resume(&self, facts: &mut FactsRun<'_>, stream: &str) {
         let from = facts
             .watch
@@ -384,7 +387,6 @@ impl Left {
         if let Some(&number) = self
             .unreached
             .iter()
-            .chain(self.cut.iter().skip(1))
             .min_by_key(|number| (**number < from, **number))
         {
             facts
@@ -396,7 +398,8 @@ impl Left {
 
 /// The heads of the pull requests `wanted`, each of which waits on the person alone as code
 /// owner, with each head the budget or GitHub left unread noted in `left`, or in `gaps` when
-/// the run was stopped before it could ask.
+/// the run was stopped before it could ask. A head query the spent budget did not send leaves
+/// each of `wanted` unreached.
 fn wanted_heads<C: GithubApi + ?Sized>(
     reader: &mut Reader<'_, C>,
     repo: &Repo,
@@ -426,6 +429,7 @@ fn wanted_heads<C: GithubApi + ?Sized>(
         }
         Err(FactBudgetExhausted) => {
             left.unread += wanted.len();
+            left.unreached.extend(wanted);
             left.held.extend(wanted);
             BTreeMap::new()
         }
@@ -777,11 +781,13 @@ fn read_heads<C: GithubApi + ?Sized>(
         Err(_) => return Ok(None),
     };
     let mut unread = BTreeMap::new();
+    let mut pages = BTreeMap::new();
     for (index, number) in numbers.iter().enumerate() {
         let Some(node) = answer.pointer_mut(&format!("/data/repository/i{index}")) else {
             continue;
         };
-        if let Err(reason) = read_contexts(node, reader, repo, *number, budget) {
+        let read = pages.entry(*number).or_default();
+        if let Err(reason) = read_contexts(node, reader, repo, *number, budget, read) {
             unread.insert(*number, reason);
         }
     }
@@ -795,18 +801,22 @@ fn read_heads<C: GithubApi + ?Sized>(
             .filter_map(|(number, head)| {
                 let mut head = head?;
                 head.unread = unread.remove(number);
+                head.context_pages = pages.remove(number).unwrap_or_default();
                 Some((*number, head))
             })
             .collect(),
     ))
 }
 
+/// Reads the later pages of the check contexts of `node`, the head of pull request `number`,
+/// into it, and counts each page it reads in `pages`.
 fn read_contexts<C: GithubApi + ?Sized>(
     node: &mut Value,
     reader: &mut Reader<'_, C>,
     repo: &Repo,
     number: u64,
     budget: &mut FactsBudget,
+    pages: &mut usize,
 ) -> Result<(), Wait> {
     let mut seen = BTreeSet::new();
     while node
@@ -838,6 +848,7 @@ fn read_contexts<C: GithubApi + ?Sized>(
                 }
             })?;
         append_contexts(node, &page).map_err(|_| Wait::IncompleteFacts)?;
+        *pages += 1;
     }
     Ok(())
 }

@@ -2154,12 +2154,13 @@ fn marked(request: &FetchRequest, stream: &str) -> Result<BTreeSet<u64>> {
 
 /// Marked pull requests whose check contexts the fact budget cannot read in one run take turns:
 /// the run after one whose budget ran out in a head's context pages begins its reads at the next
-/// head the budget cut, not at the same head again. Pull requests 51 and 52 wait on the person
-/// alone as code owner; 51's head has two more pages of contexts and 52's one, and the budget of
-/// three queries pays for the item query, the head query and one page. The first fetch reads
-/// 51's second page and marks both; the second reads 52 first, which its one page finishes, so
-/// its review request is stored; the third, handed the second's cursor, drops 52's mark. The
-/// second and third fetches each cut one head, 51, which moves no resume point.
+/// head, not at the same head again. Pull requests 51 and 52 wait on the person alone as code
+/// owner; 51's head has two more pages of contexts and 52's one, and the budget of three queries
+/// pays for the item query, the head query and one page. The first fetch reads 51's second page
+/// and marks both. The second reads 52 first, which its one page finishes, so its review request
+/// is stored; it gets none of 51's pages, so it resumes at 51. The third, handed the second's
+/// cursor, drops 52's mark, and reads one of 51's pages, which the budget runs out in after it:
+/// that head moves no resume point.
 #[test]
 fn a_head_whose_context_pages_the_budget_cut_gives_way_to_the_next() -> Result<()> {
     use super::requests::{changed, fact_head, owner_pull, HEAD};
@@ -2227,7 +2228,7 @@ fn a_head_whose_context_pages_the_budget_cut_gives_way_to_the_next() -> Result<(
                     requests
                 ),
                 (
-                    vec![Some(json!([STREAM, 52])), None, None],
+                    vec![Some(json!([STREAM, 52])), Some(json!([STREAM, 51])), None],
                     BTreeSet::from([51]),
                     1,
                     1
