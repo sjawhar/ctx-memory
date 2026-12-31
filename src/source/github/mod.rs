@@ -456,15 +456,15 @@ struct Out<'a> {
 
 /// What the run's fact reads start from under the eligibility rule: the watch list the last
 /// run left, which brings back each pull request still waiting on the person, the items the
-/// last run marked (`marks`, the state's [`cursor_state::State::unread_items`], taken from it
-/// only when the run reads facts), and the run's budget of fact queries. Without the rule
-/// nothing is read and `watch.json` is never written. A watch list that cannot be read is kept
-/// as it is, with a warning, and the run holds the cursor of each stream it reads
-/// ([`Facts::Held`]).
+/// last run marked (the state's [`cursor_state::State::unread_items`]) and each repository's
+/// point (its [`cursor_state::State::fact_resume`]), both taken from the state only when the
+/// run reads facts, and the run's budget of fact queries. Without the rule nothing is read and
+/// `watch.json` is never written. A watch list that cannot be read is kept as it is, with a
+/// warning, and the run holds the cursor of each stream it reads ([`Facts::Held`]).
 fn facts_run<'a>(
     rule: Option<&'a SourceRule>,
     request: &FetchRequest,
-    marks: &mut BTreeMap<String, marks::Marks>,
+    state: &mut State,
     out: &mut Out<'_>,
 ) -> Result<Facts<'a>> {
     let Some(rule) = rule else {
@@ -497,15 +497,26 @@ fn facts_run<'a>(
         }
     };
     // A mark of a read whose window the fetch stored goes now; the run reads each other item.
-    let marks = RunMarks::resume(std::mem::take(marks), &request.cursors, &mut watch);
-    Ok(Facts::Read(FactsRun {
+    let marks = RunMarks::resume(
+        std::mem::take(&mut state.unread_items),
+        &request.cursors,
+        &mut watch,
+    );
+    // A state from before the points has the watch list's start alone.
+    let mut points = std::mem::take(&mut state.fact_resume);
+    if let Some((stream, number)) = watch.resume() {
+        points.entry(stream.to_owned()).or_insert(number);
+    }
+    Ok(Facts::Read(Box::new(FactsRun {
         rule,
         budget: FactsBudget(rule.facts_query_budget),
         watch,
-        first_unread: None,
+        points,
+        reached: Vec::new(),
+        start: None,
         rules: BTreeMap::new(),
         marks,
-    }))
+    })))
 }
 
 /// Reads every repository the installations list, a stream each, from `lane`. Under the
@@ -582,7 +593,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         ruled: rule.is_some(),
     };
     // The run's reads mark items and finish them; the state saves the marks again at its end.
-    let mut facts = facts_run(rule.as_ref(), request, &mut state.unread_items, out)?;
+    let mut facts = facts_run(rule.as_ref(), request, &mut state, out)?;
     // The run starts at the repository the last run's budget stopped at and goes round, so the
     // budget reaches every installed repository in turn rather than the same ones first on every
     // run. Those no installation lists get what is left ([`reading_order`]). A repository its
@@ -597,6 +608,9 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         facts.run().map(|run| &*run),
         previous.as_deref(),
     );
+    if let Some(run) = facts.run() {
+        run.start = repos.get(start).map(|(_, repo)| stream_id(repo));
+    }
     // A start at a repository the deployment excludes is no start: that repository is not read.
     let unplanned = previous.filter(|first| !streams.contains(first) && !withheld.contains(first));
     let first_stopped = read_repositories(
@@ -1290,13 +1304,8 @@ fn finish_missing_reads<C: GithubApi + ?Sized>(
                 if let Some(facts) = facts.run() {
                     facts.watch.forget_stream(&stream);
                     facts.marks.forget(&stream);
-                    if facts
-                        .first_unread
-                        .as_ref()
-                        .is_some_and(|(pending, _)| pending == &stream)
-                    {
-                        facts.first_unread = None;
-                    }
+                    facts.points.remove(&stream);
+                    facts.reached.retain(|(read, _)| *read != stream);
                 }
                 (out.log)(Event::RepositoryRetired {
                     stream: stream.clone(),
@@ -1438,12 +1447,14 @@ fn finish_source_run(
 ) -> Result<()> {
     if let Some(run) = facts.run() {
         state.unread_items = run.marks.finish();
+        state.fact_resume.clone_from(&run.points);
     }
     // The state never names a repository the deployment excludes, its event checkpoint included.
     for stream in withheld {
         state.unsettle(stream);
         state.events.remove(stream);
         state.unread_items.remove(stream);
+        state.fact_resume.remove(stream);
     }
     if !any_throttled {
         state.retain(streams);
@@ -1533,9 +1544,10 @@ fn reading_order<'a>(
     order
 }
 
-/// Where the run's round starts: at the repository whose item facts the last run's fact queries
-/// stopped at, else at the one its REST requests did (`previous`). An installed one comes before
-/// one no installation lists, which is read last wherever the round starts.
+/// Where the run's round starts: at the repository the last run's fact reads chose
+/// ([`FactsRun::next_start`]), else at the one its REST requests stopped at (`previous`). An
+/// installed one comes before one no installation lists, which is read last wherever the round
+/// starts.
 fn starting_repository(
     repos: &[(u64, Repo)],
     uninstalled_ids: &BTreeSet<u64>,

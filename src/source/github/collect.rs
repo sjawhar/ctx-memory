@@ -199,7 +199,8 @@ pub(super) struct RepoWindow<'a> {
 /// the rest of the watch list, as a REST window reads it, in the queries the deliveries' items
 /// leave room in, and one kept for it when they would fill the budget
 /// ([`super::facts::ItemReads::watch_tail`]); a marked item, which waits on the watch list, is
-/// read there, after the deliveries' items. A window, as a REST window, keeps its records
+/// read there, after the deliveries' items, but for the one at the repository's point, which is
+/// read first ([`super::facts::FactsRun::points`]). A window, as a REST window, keeps its records
 /// when the fact budget, an unanswered query or a page cut short leaves an item's facts
 /// unread: the item is marked, and the next event window reads it. A window whose records are
 /// dropped gives the watch list and the marks back what they held before the read, as a

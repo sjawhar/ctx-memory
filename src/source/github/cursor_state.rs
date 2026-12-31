@@ -61,6 +61,11 @@ pub(super) struct State {
     /// saves the file.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) unread_items: BTreeMap<String, Marks>,
+    /// Where the fact budget stopped in each repository stream: the item it did not reach that
+    /// waited longest, which the stream's next read asks for first. It only orders the reads.
+    /// The watch list's `resume` pair says where the next run starts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) fact_resume: BTreeMap<String, u64>,
 }
 
 /// The installation allowlist, never populated from an event alone.
@@ -169,6 +174,7 @@ impl State {
         self.comment_parents.remove(stream);
         self.events.remove(stream);
         self.unread_items.remove(stream);
+        self.fact_resume.remove(stream);
     }
 
     /// Forgets every stream this run did not plan, such as a repository the app has left.
@@ -183,6 +189,8 @@ impl State {
             .retain(|stream, _| planned.contains(&**stream));
         self.events.retain(|stream, _| planned.contains(&**stream));
         self.unread_items
+            .retain(|stream, _| planned.contains(&**stream));
+        self.fact_resume
             .retain(|stream, _| planned.contains(&**stream));
     }
 

@@ -37,7 +37,7 @@ pub(super) enum Facts<'a> {
     /// stream read holds the cursor it was given, so the items it lists are listed again, and
     /// their facts read, once the list can be read.
     Held,
-    Read(FactsRun<'a>),
+    Read(Box<FactsRun<'a>>),
 }
 
 impl<'a> Facts<'a> {
@@ -56,7 +56,15 @@ pub(super) struct FactsRun<'a> {
     pub(super) rule: &'a SourceRule,
     pub(super) budget: FactsBudget,
     pub(super) watch: Watch,
-    pub(super) first_unread: Option<(String, u64)>,
+    /// Where the fact budget stopped in each repository: the item it did not reach that waited
+    /// longest, which the repository's next read asks for first. The source's state keeps them
+    /// ([`super::cursor_state::State::fact_resume`]); they only order the reads.
+    pub(super) points: BTreeMap<String, u64>,
+    /// Each repository this run's fact reads read, in the order they read them, and whether the
+    /// budget left an item of it unreached ([`Self::next_start`]).
+    pub(super) reached: Vec<(String, bool)>,
+    /// The repository the run's round started at.
+    pub(super) start: Option<String>,
     pub(super) rules: BTreeMap<(String, String), RulesRead>,
     /// Each stream's items whose facts a read left unread, which its next event window reads
     /// though no delivery names them, and the marked items this run's reads finished
@@ -72,14 +80,30 @@ pub(super) enum RulesRead {
 }
 
 impl FactsRun<'_> {
-    /// Saves the watch list for the next run, first forgetting each stream not in `streams`
-    /// when the run knows every repository the app reads.
+    /// Saves the watch list for the next run, with where that run starts ([`Self::next_start`]),
+    /// first forgetting each stream not in `streams` when the run knows every repository the app
+    /// reads.
     pub(super) fn finish(mut self, streams: Option<&[String]>, dir: &Path) -> Result<()> {
-        self.watch.set_resume(self.first_unread);
+        let next = self.next_start();
+        self.watch.set_resume(next);
         if let Some(streams) = streams {
             self.watch.retain_streams(streams);
         }
         self.watch.save(dir)
+    }
+
+    /// Where the next run starts, with that repository's point: at the first repository after
+    /// this run's start, in the order this run read them, that the budget left an item of
+    /// unreached, else at the start when it left one there. The installed repositories are read
+    /// before the public ones, so they come first.
+    pub(super) fn next_start(&self) -> Option<(String, u64)> {
+        let start = |stream: &String| self.start.as_ref() == Some(stream);
+        let unreached = self.reached.iter().filter(|(_, unreached)| *unreached);
+        unreached
+            .clone()
+            .filter(|(stream, _)| !start(stream))
+            .chain(unreached.filter(|(stream, _)| start(stream)))
+            .find_map(|(stream, _)| Some((stream.clone(), *self.points.get(stream)?)))
     }
 }
 
@@ -136,8 +160,9 @@ struct ReadPlan {
 }
 
 impl ItemReads<'_> {
-    /// The read's items, `queries` being how many fact queries the budget has left.
-    fn plan(self, stream: &str, watch: &Watch, queries: u32) -> ReadPlan {
+    /// The read's items, `queries` being how many fact queries the budget has left and `resume`
+    /// the repository's point ([`FactsRun::points`]).
+    fn plan(self, stream: &str, watch: &Watch, resume: Option<u64>, queries: u32) -> ReadPlan {
         let mut active: BTreeSet<_> = self
             .active
             .iter()
@@ -151,14 +176,14 @@ impl ItemReads<'_> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        prioritize_resume(&mut asked, stream, watch);
+        prioritize_resume(&mut asked, resume);
         let tail: BTreeSet<u64> = watch
             .items(stream)
             .filter(|number| self.watch_tail && !asked.contains(number))
             .collect();
         if !tail.is_empty() {
             let mut rest: Vec<_> = tail.iter().copied().collect();
-            prioritize_resume(&mut rest, stream, watch);
+            prioritize_resume(&mut rest, resume);
             let first = usize::try_from(queries.saturating_sub(1))
                 .map_or(usize::MAX, |queries| {
                     queries.saturating_mul(ITEMS_PER_QUERY)
@@ -169,6 +194,13 @@ impl ItemReads<'_> {
             asked.extend(later);
             active.extend(&tail);
         }
+        // The item at the point goes first, before the deliveries' items, so the head reads, which
+        // go in this order, read its head and its pages of check contexts first: each run reads at
+        // least the item that waited longest, and the point goes round.
+        let at = resume.and_then(|number| asked.iter().position(|item| *item == number));
+        if let Some(front) = at.and_then(|at| asked.get_mut(..=at)) {
+            front.rotate_right(1);
+        }
         ReadPlan { active, asked }
     }
 }
@@ -177,16 +209,16 @@ impl ItemReads<'_> {
 /// that `numbers` leaves out, [`ITEMS_PER_QUERY`] a query, and the head of each pull request
 /// that waits on the person alone as code owner. Each query costs one unit of the run's
 /// budget; an item the budget does not reach, or whose query GitHub did not answer, stays on
-/// the watch list for the next fetch, with a warning, and the next fetch's reads begin at the
-/// first item, from the watch list's resume point on, that the budget did not reach
-/// ([`Left::resume`]), a pull request whose head query it did not send, or whose head got none
-/// of its later pages of check contexts, among them. Each item read becomes a review-request
-/// record when its request needs the person, and an assigned record while it is open and
-/// assigned to the person; it stays on the watch list while a review is pending from the
-/// person, and leaves it otherwise, as an item GitHub no longer has does. An item the read
-/// leaves a fact of unread is marked for the next read ([`RunMarks::mark`]). A marked item it
-/// reads in full keeps its mark and its watch entry until a later run knows the read's window
-/// was stored ([`RunMarks::read_in_full`]).
+/// the watch list for the next fetch, with a warning. The repository's point moves to the first
+/// item, from the point on, that the budget did not reach ([`Left::resume`]), a pull request
+/// whose head query it did not send, or whose head got none of its later pages of check
+/// contexts, among them; the next read asks for that item first. Each item read becomes a
+/// review-request record when its request needs the person, and an assigned record while it is
+/// open and assigned to the person; it stays on the watch list while a review is pending from
+/// the person, and leaves it otherwise, as an item GitHub no longer has does. An item the read
+/// leaves a fact of unread is marked for the next read ([`RunMarks::mark`]), unless no later
+/// read can read it ([`readable`]). A marked item it reads in full keeps its mark and its watch
+/// entry until a later run knows the read's window was stored ([`RunMarks::read_in_full`]).
 pub(super) fn follow_items<C: GithubApi + ?Sized>(
     repo: &Repo,
     scheme: &str,
@@ -200,7 +232,8 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     let people = &rule.people;
     let person = people.person();
     let mut gaps = BTreeMap::new();
-    let ReadPlan { active, asked } = reads.plan(&stream, &facts.watch, facts.budget.0);
+    let resume = facts.points.get(&stream).copied();
+    let ReadPlan { active, asked } = reads.plan(&stream, &facts.watch, resume, facts.budget.0);
     let mut left = Left::default();
     let mut followed = Followed::default();
     for chunk in asked.chunks(ITEMS_PER_QUERY) {
@@ -307,12 +340,10 @@ fn record_metadata_parents(
 }
 
 /// Resume only orders the reads: fresh items below it are still read or kept for the next run.
-fn prioritize_resume(asked: &mut [u64], stream: &str, watch: &Watch) {
-    if let Some((resume_stream, number)) = watch.resume() {
-        if resume_stream == stream {
-            let split = asked.partition_point(|candidate| *candidate < number);
-            asked.rotate_left(split);
-        }
+fn prioritize_resume(asked: &mut [u64], resume: Option<u64>) {
+    if let Some(number) = resume {
+        let split = asked.partition_point(|candidate| *candidate < number);
+        asked.rotate_left(split);
     }
 }
 
@@ -375,24 +406,21 @@ impl Left {
         }
     }
 
-    /// Makes the first item the budget did not reach, counting from the watch list's resume
-    /// point round the repository's item numbers, where the next run's reads begin, unless a
-    /// repository read before this one already left the run's first.
+    /// Moves `stream`'s point to the first item the budget did not reach, counting from the
+    /// point round the repository's item numbers, or drops it when the budget reached every
+    /// item; and notes the repository in the order the run read it ([`FactsRun::next_start`]).
     fn resume(&self, facts: &mut FactsRun<'_>, stream: &str) {
-        let from = facts
-            .watch
-            .resume()
-            .filter(|(resumed, _)| *resumed == stream)
-            .map_or(0, |(_, number)| number);
-        if let Some(&number) = self
+        let from = facts.points.get(stream).copied().unwrap_or(0);
+        let first = self
             .unreached
             .iter()
-            .min_by_key(|number| (**number < from, **number))
-        {
-            facts
-                .first_unread
-                .get_or_insert_with(|| (stream.to_owned(), number));
-        }
+            .copied()
+            .min_by_key(|number| (*number < from, *number));
+        match first {
+            Some(number) => facts.points.insert(stream.to_owned(), number),
+            None => facts.points.remove(stream),
+        };
+        facts.reached.push((stream.to_owned(), first.is_some()));
     }
 }
 

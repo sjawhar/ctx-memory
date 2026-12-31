@@ -334,7 +334,9 @@ fn facts_after_stop(stopped: bool, budget: u32) -> Result<FactObservation> {
         rule: &rule,
         budget: FactsBudget(budget),
         watch: Watch::load(&request.state_dir)?,
-        first_unread: None,
+        points: BTreeMap::new(),
+        reached: Vec::new(),
+        start: None,
         rules: BTreeMap::new(),
         marks: super::super::marks::RunMarks::default(),
     };
@@ -367,7 +369,7 @@ fn facts_after_stop(stopped: bool, budget: u32) -> Result<FactObservation> {
     Ok(FactObservation {
         unread: followed.unread,
         budget: facts.budget.0,
-        resume: facts.first_unread,
+        resume: facts.next_start(),
         watched,
         queries: fake.fact_queries(),
     })
