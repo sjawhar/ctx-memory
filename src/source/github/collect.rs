@@ -1445,6 +1445,8 @@ pub(super) struct Reader<'r, C: ?Sized> {
     pub(super) installation: u64,
     governor: &'r mut Governor,
     repository_budget: Option<u32>,
+    /// Whether each request is charged to the run's budget as well ([`Reader::for_discovery`]).
+    charges_run: bool,
     pub(super) rest_counts: RestCounts,
     pub(super) graphql_items: u32,
 }
@@ -1470,6 +1472,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             installation,
             governor,
             repository_budget: None,
+            charges_run: true,
             rest_counts: RestCounts::default(),
             graphql_items: 0,
         }
@@ -1488,6 +1491,26 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         }
     }
 
+    /// A reader that finds what a run reads before it reads anything: its requests count
+    /// against `budget` alone, not the run's budget, which the repositories the run lists spend
+    /// first, and share the run's rate floor and secondary-limit state.
+    pub(super) fn for_discovery(
+        api: &'r C,
+        installation: u64,
+        governor: &'r mut Governor,
+        budget: u32,
+    ) -> Self {
+        Self {
+            charges_run: false,
+            ..Self::for_repository(api, installation, governor, budget)
+        }
+    }
+
+    /// What is left of the reader's own budget, when it has one.
+    pub(super) const fn repository_budget(&self) -> Option<u32> {
+        self.repository_budget
+    }
+
     fn repository_limited(&self) -> bool {
         self.repository_budget
             .is_some_and(|left| left < self.governor.budget)
@@ -1496,6 +1519,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     fn rest_blocked(&self) -> Option<Stop> {
         self.governor
             .blocked(self.installation)
+            .filter(|stop| self.charges_run || !matches!(stop, Stop::Budget))
             .or_else(|| (self.repository_budget == Some(0)).then_some(Stop::RepositoryBudget))
     }
 
@@ -1915,7 +1939,9 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     fn paid_page(&mut self, url: &str, deadline: std::time::Instant) -> Result<Page> {
         let answer = self.api.get(self.installation, url, deadline);
         if !crate::api::client::expired_before_send(&answer) {
-            self.governor.charge();
+            if self.charges_run {
+                self.governor.charge();
+            }
             if let Some(left) = &mut self.repository_budget {
                 *left = left.saturating_sub(1);
                 self.rest_counts.charge(url);
@@ -2026,6 +2052,29 @@ fn unique_by_id(items: Vec<Value>) -> Vec<Value> {
     by_id.into_values().collect()
 }
 
+/// Reads `item`, an issue or pull request no feed of this run lists, as [`follow_issue`] reads
+/// one the feed lists: its comments changed at or after `since`, and for a pull request its
+/// reviews and the review comments changed since then, each listing read whole or from a single
+/// filtered page. Returns why it stopped, when it did not finish them.
+pub(super) fn follow_item<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    request: &FetchRequest,
+    item: &Value,
+    since: DateTime<Utc>,
+    reader: &mut Reader<'_, C>,
+    collected: &mut Collected,
+) -> Result<Option<Stop>> {
+    follow_issue(
+        repo,
+        request,
+        item,
+        since,
+        reader,
+        collected,
+        &CommentSource::Item,
+    )
+}
+
 /// Reads one issue's comments and, for a pull request, its reviews and review comments.
 /// Returns why it stopped, when it did not finish them.
 ///
@@ -2132,7 +2181,9 @@ fn read_follow_up<C: GithubApi + ?Sized>(
     }
 }
 
-fn push_built(collected: &mut Collected, built: Built) {
+/// Keeps what one item became in `collected`: its record, or one more item held past the
+/// window end for a later window.
+pub(super) fn push_built(collected: &mut Collected, built: Built) {
     match built {
         Built::Record(record) => collected.records.push(*record),
         Built::Held => collected.held += 1,

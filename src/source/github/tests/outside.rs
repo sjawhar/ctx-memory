@@ -1,0 +1,1203 @@
+//! The `outside_items` key: the configured person's issues and pull requests in public
+//! repositories that no installation lists and `public_repositories` does not name, found by
+//! GitHub's issue search and by the person's public activity list, and read item by item.
+
+use crate::config::TreeConfig;
+use crate::eligibility::Eligibility;
+use crate::exclude::Exclusion;
+
+use super::super::outside::{events_url, search_url, Cursor};
+use super::super::{check_rewind_stream, cursor_in_window, RestCounts};
+use super::fixtures::*;
+use super::requests::{tasks, PERSON};
+
+/// The lists stream of [`PERSON`].
+const STREAM: &str = "github:@example-person";
+/// The repository the person takes part in, which nothing else reads.
+const UPSTREAM: &str = "example-upstream/tasks";
+const UPSTREAM_ID: u64 = 7001;
+/// Where a first run starts: [`WINDOW_END`] less the request's 24 hours of backfill.
+const START: &str = "2026-10-26T00:00:00Z";
+/// Where the run after a finished one searches from: its mark, [`WINDOW_END`], less an hour.
+const OVERLAPPED: &str = "2026-10-26T23:00:00Z";
+const MAINTAINER: &str = "example-maintainer";
+
+fn upstream() -> Repo {
+    Repo {
+        id: UPSTREAM_ID,
+        ..repo("example-upstream", "tasks")
+    }
+}
+
+fn upstream_stream() -> String {
+    stream_id(&upstream())
+}
+
+/// GitHub's answer to `GET /repos/<full_name>`.
+fn shown(full_name: &str, id: u64, private: bool) -> (u16, Value) {
+    (
+        200,
+        json!({"id": id, "full_name": full_name, "private": private, "default_branch": "main"}),
+    )
+}
+
+/// A GitHub whose installation 1 lists `installed`, and which answers [`UPSTREAM`] as public.
+fn fake_listing(installed: Vec<Repo>) -> FakeGithub {
+    FakeGithub {
+        repos: BTreeMap::from([(1, installed)]),
+        public: BTreeMap::from([(UPSTREAM.to_owned(), shown(UPSTREAM, UPSTREAM_ID, false))]),
+        ..FakeGithub::default()
+    }
+}
+
+fn fake() -> FakeGithub {
+    fake_listing(Vec::new())
+}
+
+/// Installation 1, under the rule for [`PERSON`], with `outside_items` set to `outside`.
+fn outside_config(outside: &Value) -> Result<GithubConfig> {
+    parse_config(&json!({
+        "installations": [1],
+        "person_login": PERSON,
+        "outside_items": outside,
+    }))
+}
+
+/// Search answers `items` for the person's issues (or pull requests, `pulls`) changed from
+/// `from` to `to`.
+fn searched(fake: &FakeGithub, pulls: bool, from: &str, to: &str, items: Vec<Value>) -> Result<()> {
+    let url = search_url(&api_base(), PERSON, pulls, at(from)?, at(to)?, &[]);
+    let total = u64::try_from(items.len())?;
+    fake.page(
+        &url,
+        Page {
+            items,
+            total: Some(total),
+            ..Page::default()
+        },
+    );
+    Ok(())
+}
+
+/// The person's activity list holds `events`, newest first.
+fn active(fake: &FakeGithub, events: Vec<Value>) {
+    fake.page(&events_url(&api_base(), PERSON), page(events));
+}
+
+/// Neither list names anything from `from` to `to`.
+fn lists_quiet(fake: &FakeGithub, from: &str, to: &str) -> Result<()> {
+    searched(fake, false, from, to, Vec::new())?;
+    searched(fake, true, from, to, Vec::new())?;
+    active(fake, Vec::new());
+    Ok(())
+}
+
+/// An item of `repository` as search answers it, written by the person.
+fn found(repository: &str, number: u64, updated: &str, pull: bool) -> Value {
+    let mut item = json!({
+        "id": 900_000 + number,
+        "number": number,
+        "title": format!("Item {number}"),
+        "body": "the item body",
+        "user": {"login": PERSON, "id": 9, "type": "User"},
+        "state": "open",
+        "assignees": [],
+        "updated_at": updated,
+        "html_url": format!("https://github.com/{repository}/issues/{number}"),
+        "repository_url": format!("{}/repos/{repository}", api_base()),
+    });
+    if pull {
+        if let Some(fields) = item.as_object_mut() {
+            fields.insert(
+                "pull_request".to_owned(),
+                json!({"url": format!("{}/repos/{repository}/pulls/{number}", api_base())}),
+            );
+        }
+    }
+    item
+}
+
+/// One event of the person's activity list.
+fn acted(kind: &str, repository: &str, id: u64, number: u64, created: &str) -> Value {
+    let payload = if kind.starts_with("PullRequestReview") {
+        json!({"pull_request": {"number": number}})
+    } else {
+        json!({"issue": {"number": number}})
+    };
+    json!({
+        "id": format!("{number}{created}"),
+        "type": kind,
+        "actor": {"login": PERSON},
+        "repo": {"id": id, "name": repository},
+        "payload": payload,
+        "created_at": created,
+    })
+}
+
+/// The person's comment on [`UPSTREAM`]'s item `number`, in the activity list.
+fn commented(number: u64, created: &str) -> Value {
+    acted("IssueCommentEvent", UPSTREAM, UPSTREAM_ID, number, created)
+}
+
+/// A comment by `login`.
+fn said(id: u64, login: &str, updated: &str) -> Value {
+    json!({
+        "id": id,
+        "body": format!("comment {id}"),
+        "user": {"login": login, "id": id, "type": "User"},
+        "created_at": updated,
+        "updated_at": updated,
+    })
+}
+
+/// `subject`'s item `number` has `comments`, and, as a pull request (`pull`), no review and no
+/// review comment.
+fn follow_ups(fake: &FakeGithub, subject: &Repo, number: u64, pull: bool, comments: Vec<Value>) {
+    let base = api_base();
+    fake.page(&issue_comments_url(&base, subject, number), page(comments));
+    if pull {
+        fake.page(&pull_reviews_url(&base, subject, number), page(Vec::new()));
+        fake.page(
+            &pull_review_comments_url(&base, subject, number),
+            page(Vec::new()),
+        );
+    }
+}
+
+/// `GET /repos/<repo>/issues/<number>` answers `item`.
+fn item_reads(fake: &FakeGithub, subject: &Repo, number: u64, item: Value) {
+    fake.page(
+        &format!(
+            "{}/repos/{}/{}/issues/{number}",
+            api_base(),
+            subject.owner,
+            subject.name
+        ),
+        page(vec![item]),
+    );
+}
+
+fn sent(fake: &FakeGithub, part: &str) -> usize {
+    fake.get_log
+        .borrow()
+        .iter()
+        .filter(|url| url.contains(part))
+        .count()
+}
+
+fn lists_cursor(outcome: &SourceOutcome) -> Result<String> {
+    cursor_of(outcome, STREAM)?.context("the lists stream has a cursor")
+}
+
+#[test]
+fn an_item_only_in_search_is_read() -> Result<()> {
+    let fake = fake();
+    searched(&fake, false, START, WINDOW_END, Vec::new())?;
+    searched(
+        &fake,
+        true,
+        START,
+        WINDOW_END,
+        vec![found(UPSTREAM, 12, "2026-10-26T10:00:00Z", true)],
+    )?;
+    active(&fake, Vec::new());
+    follow_ups(
+        &fake,
+        &upstream(),
+        12,
+        true,
+        vec![said(501, MAINTAINER, "2026-10-26T09:30:00Z")],
+    );
+
+    let outcome = run(
+        &fake,
+        &request(BTreeMap::new())?,
+        &outside_config(&json!({}))?,
+    )?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        pointers(&outcome),
+        BTreeSet::from([
+            "github:example-upstream/tasks#12".to_owned(),
+            "github:example-upstream/tasks#12/comment/501".to_owned(),
+        ])
+    );
+    assert!(outcome
+        .records
+        .iter()
+        .all(|record| record.stream == upstream_stream()));
+    assert!(!stopped_of(&outcome, &upstream_stream())?);
+    assert!(!stopped_of(&outcome, STREAM)?);
+    // Search gave the item's own text, so the item is not read again.
+    assert_eq!(sent(&fake, "/issues/12?"), 0);
+    assert!(!fake
+        .get_log
+        .borrow()
+        .iter()
+        .any(|url| url.ends_with("/issues/12")));
+    assert!(lists_cursor(&outcome)?.ends_with(&format!("@{WINDOW_END}")));
+    Ok(())
+}
+
+/// An item only the activity list names is read, and watched: the next run reads it again
+/// though neither list names it, and stores a maintainer's later comment on it.
+#[test]
+fn an_item_only_in_the_activity_list_is_read_and_watched() -> Result<()> {
+    let fake = fake();
+    let subject = upstream();
+    searched(&fake, false, START, WINDOW_END, Vec::new())?;
+    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    active(&fake, vec![commented(5, "2026-10-26T12:00:00Z")]);
+    item_reads(&fake, &subject, 5, issue(5, "2026-10-26T12:00:00Z"));
+    follow_ups(
+        &fake,
+        &subject,
+        5,
+        false,
+        vec![said(601, PERSON, "2026-10-26T12:00:00Z")],
+    );
+    let config = outside_config(&json!({}))?;
+    let first = request(BTreeMap::new())?;
+    let read = run(&fake, &first, &config)?;
+    assert!(read.error.is_none(), "{:?}", read.error);
+    assert_eq!(
+        pointers(&read),
+        BTreeSet::from([
+            "github:example-upstream/tasks#5".to_owned(),
+            "github:example-upstream/tasks#5/comment/601".to_owned(),
+        ])
+    );
+    assert!(lists_cursor(&read)?.contains("example-upstream/tasks#5~"));
+
+    // Neither list names the item again; a maintainer answers after the window.
+    let second = next_request(&first, &read)?;
+    lists_quiet(&fake, OVERLAPPED, LATER_END)?;
+    item_reads(&fake, &subject, 5, issue(5, "2026-10-27T00:10:00Z"));
+    follow_ups(
+        &fake,
+        &subject,
+        5,
+        false,
+        vec![
+            said(601, PERSON, "2026-10-26T12:00:00Z"),
+            said(602, MAINTAINER, "2026-10-27T00:10:00Z"),
+        ],
+    );
+    let again = run(&fake, &second, &config)?;
+    assert!(again.error.is_none(), "{:?}", again.error);
+    assert_eq!(
+        pointers(&again),
+        BTreeSet::from([
+            "github:example-upstream/tasks#5".to_owned(),
+            "github:example-upstream/tasks#5/comment/602".to_owned(),
+        ])
+    );
+    assert!(!stopped_of(&again, &upstream_stream())?);
+    assert!(!stopped_of(&again, STREAM)?);
+    Ok(())
+}
+
+/// Search returns private repositories an installation's token sees: the repository's own
+/// answer says so, and nothing of it is read, stored or named.
+#[test]
+fn a_private_repositorys_item_in_search_is_not_stored() -> Result<()> {
+    let mut fake = fake();
+    fake.public.insert(
+        "example-org/secret".to_owned(),
+        shown("example-org/secret", 7002, true),
+    );
+    searched(
+        &fake,
+        false,
+        START,
+        WINDOW_END,
+        vec![found(
+            "example-org/secret",
+            3,
+            "2026-10-26T10:00:00Z",
+            false,
+        )],
+    )?;
+    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    active(
+        &fake,
+        vec![acted(
+            "IssueCommentEvent",
+            "example-org/secret",
+            7002,
+            4,
+            "2026-10-26T11:00:00Z",
+        )],
+    );
+
+    let outcome = run(
+        &fake,
+        &request(BTreeMap::new())?,
+        &outside_config(&json!({}))?,
+    )?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(outcome.records.is_empty(), "{:?}", pointers(&outcome));
+    assert_eq!(outcome.streams.keys().collect::<Vec<_>>(), vec![STREAM]);
+    assert!(!lists_cursor(&outcome)?.contains("secret"));
+    assert_eq!(sent(&fake, "example-org/secret"), 0);
+    assert!(outcome
+        .warnings
+        .iter()
+        .all(|warning| !warning.message.contains("secret")));
+    assert!(fake
+        .logged
+        .borrow()
+        .iter()
+        .all(|event| !event.line().contains("secret")));
+    assert!(!stopped_of(&outcome, STREAM)?);
+    Ok(())
+}
+
+/// An item of a repository an installation lists, or `public_repositories` names, is left to
+/// that reader, whatever case or old name the lists give it.
+#[test]
+fn an_item_of_an_installed_or_listed_repository_is_not_read_twice() -> Result<()> {
+    let installed = Repo {
+        id: 1001,
+        ..tasks()
+    };
+    let docs = Repo {
+        id: 2003,
+        ..repo("example-org", "docs")
+    };
+    let mut fake = fake_listing(vec![installed.clone()]);
+    fake.public.insert(
+        "example-org/docs".to_owned(),
+        shown("example-org/docs", 2003, false),
+    );
+    quiet(&fake, &installed);
+    quiet(&fake, &docs);
+    searched(
+        &fake,
+        false,
+        START,
+        WINDOW_END,
+        vec![
+            found("example-org/tasks", 1, "2026-10-26T10:00:00Z", false),
+            found("Example-Org/Docs", 2, "2026-10-26T10:00:00Z", false),
+        ],
+    )?;
+    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    active(
+        &fake,
+        vec![
+            acted(
+                "IssueCommentEvent",
+                "example-org/tasks",
+                1001,
+                1,
+                "2026-10-26T12:00:00Z",
+            ),
+            acted(
+                "IssueCommentEvent",
+                "example-org/docs",
+                2003,
+                2,
+                "2026-10-26T12:00:00Z",
+            ),
+            // An old name GitHub still gives the installed repository's id.
+            acted(
+                "IssueCommentEvent",
+                "example-org/old-tasks",
+                1001,
+                3,
+                "2026-10-26T12:00:00Z",
+            ),
+        ],
+    );
+    let config = parse_config(&json!({
+        "installations": [1],
+        "person_login": PERSON,
+        "public_repositories": ["example-org/docs"],
+        "outside_items": {},
+    }))?;
+    let request = request(BTreeMap::from([
+        (stream_id(&installed), CURSOR.to_owned()),
+        (stream_id(&docs), CURSOR.to_owned()),
+    ]))?;
+
+    let outcome = run(&fake, &request, &config)?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        outcome.streams.keys().cloned().collect::<BTreeSet<_>>(),
+        BTreeSet::from([stream_id(&docs), stream_id(&installed), STREAM.to_owned()])
+    );
+    for number in 1..=3 {
+        assert_eq!(sent(&fake, &format!("/issues/{number}")), 0, "#{number}");
+    }
+    assert_eq!(
+        fake.public_reads.borrow().clone(),
+        vec![(1, "example-org/docs".to_owned())]
+    );
+    let cursor = lists_cursor(&outcome)?;
+    assert!(!cursor.contains("example-org"), "{cursor}");
+    Ok(())
+}
+
+/// A search answer GitHub marks incomplete is no full answer: what it lists is read, and the
+/// mark stays where that search started, so the next run searches the range again, and stores
+/// nothing twice.
+#[test]
+fn incomplete_search_results_hold_the_mark() -> Result<()> {
+    let fake = fake();
+    let subject = upstream();
+    let issues = search_url(&api_base(), PERSON, false, at(START)?, at(WINDOW_END)?, &[]);
+    fake.page(
+        &issues,
+        Page {
+            items: vec![found(UPSTREAM, 8, "2026-10-26T10:00:00Z", false)],
+            total: Some(40),
+            incomplete_listing: true,
+            ..Page::default()
+        },
+    );
+    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    active(&fake, Vec::new());
+    follow_ups(
+        &fake,
+        &subject,
+        8,
+        false,
+        vec![said(801, MAINTAINER, "2026-10-26T10:00:00Z")],
+    );
+    let config = outside_config(&json!({}))?;
+    let first = request(BTreeMap::new())?;
+    let read = run(&fake, &first, &config)?;
+
+    assert!(read.error.is_none(), "{:?}", read.error);
+    assert!(pointers(&read).contains("github:example-upstream/tasks#8/comment/801"));
+    assert!(stopped_of(&read, STREAM)?);
+    assert_eq!(stop_label(&fake, STREAM)?, Some("search-incomplete"));
+    assert!(lists_cursor(&read)?.ends_with(&format!("@{START}")));
+
+    let second = next_request(&first, &read)?;
+    let from = "2026-10-25T23:00:00Z";
+    searched(
+        &fake,
+        false,
+        from,
+        LATER_END,
+        vec![found(UPSTREAM, 8, "2026-10-26T10:00:00Z", false)],
+    )?;
+    searched(&fake, true, from, LATER_END, Vec::new())?;
+    let comments_before = sent(&fake, "/issues/8/comments");
+    let again = run(&fake, &second, &config)?;
+    assert!(again.error.is_none(), "{:?}", again.error);
+    assert!(again.records.is_empty(), "{:?}", pointers(&again));
+    assert_eq!(sent(&fake, "/issues/8/comments"), comments_before);
+    assert!(!stopped_of(&again, STREAM)?);
+    assert!(lists_cursor(&again)?.ends_with(&format!("@{LATER_END}")));
+    Ok(())
+}
+
+/// A run that reaches the key's request limit keeps the items it did not read for the next
+/// run, which reads them though no list names them again.
+#[test]
+fn a_reached_limit_keeps_the_unread_items_for_the_next_run() -> Result<()> {
+    let fake = fake();
+    let subject = upstream();
+    searched(
+        &fake,
+        false,
+        START,
+        WINDOW_END,
+        vec![
+            found(UPSTREAM, 21, "2026-10-26T10:00:00Z", false),
+            found(UPSTREAM, 22, "2026-10-26T11:00:00Z", false),
+            found(UPSTREAM, 23, "2026-10-26T12:00:00Z", false),
+        ],
+    )?;
+    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    active(&fake, Vec::new());
+    for number in 21..=23 {
+        follow_ups(
+            &fake,
+            &subject,
+            number,
+            false,
+            vec![said(number * 10, MAINTAINER, "2026-10-26T12:00:00Z")],
+        );
+    }
+    // Three requests find the items; two are left to read them.
+    let config = outside_config(&json!({"request_budget": 5}))?;
+    let first = request(BTreeMap::new())?;
+    let read = run(&fake, &first, &config)?;
+
+    assert!(read.error.is_none(), "{:?}", read.error);
+    let stored = pointers(&read);
+    assert!(stored.contains("github:example-upstream/tasks#21/comment/210"));
+    assert!(stored.contains("github:example-upstream/tasks#22/comment/220"));
+    assert!(
+        !stored.iter().any(|pointer| pointer.contains("#23")),
+        "{stored:?}"
+    );
+    assert!(stopped_of(&read, &upstream_stream())?);
+    assert!(stopped_of(&read, STREAM)?);
+    assert_eq!(
+        stop_label(&fake, &upstream_stream())?,
+        Some("outside-budget")
+    );
+    assert!(lists_cursor(&read)?.contains("example-upstream/tasks#23~"));
+
+    let second = next_request(&first, &read)?;
+    lists_quiet(&fake, OVERLAPPED, LATER_END)?;
+    item_reads(
+        &fake,
+        &subject,
+        23,
+        found(UPSTREAM, 23, "2026-10-26T12:00:00Z", false),
+    );
+    let again = run(&fake, &second, &config)?;
+    assert!(again.error.is_none(), "{:?}", again.error);
+    assert_eq!(
+        pointers(&again),
+        BTreeSet::from([
+            "github:example-upstream/tasks#23".to_owned(),
+            "github:example-upstream/tasks#23/comment/230".to_owned(),
+        ])
+    );
+    assert!(!stopped_of(&again, &upstream_stream())?);
+    assert!(!stopped_of(&again, STREAM)?);
+    assert!(!lists_cursor(&again)?.contains("pending"));
+    Ok(())
+}
+
+/// A repository GitHub gives no answer on is not named, and the mark stays, so the next run
+/// finds its items again.
+#[test]
+fn a_repository_github_does_not_answer_holds_the_mark() -> Result<()> {
+    let mut fake = fake();
+    fake.public.insert(
+        UPSTREAM.to_owned(),
+        (502, json!({"message": "Bad Gateway"})),
+    );
+    searched(
+        &fake,
+        false,
+        START,
+        WINDOW_END,
+        vec![found(UPSTREAM, 9, "2026-10-26T10:00:00Z", false)],
+    )?;
+    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    active(&fake, Vec::new());
+
+    let outcome = run(
+        &fake,
+        &request(BTreeMap::new())?,
+        &outside_config(&json!({}))?,
+    )?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(outcome.records.is_empty());
+    assert_eq!(outcome.streams.keys().collect::<Vec<_>>(), vec![STREAM]);
+    assert!(stopped_of(&outcome, STREAM)?);
+    assert_eq!(lists_cursor(&outcome)?, format!("items=@{START}"));
+    Ok(())
+}
+
+/// A watched item is read again for 30 days after its last activity, then dropped. Control: an
+/// item active since stays watched.
+#[test]
+fn a_watched_item_is_dropped_thirty_days_after_its_last_activity() -> Result<()> {
+    let fake = fake();
+    let subject = upstream();
+    lists_quiet(&fake, OVERLAPPED, WINDOW_END)?;
+    item_reads(&fake, &subject, 5, issue(5, "2026-09-01T00:00:00Z"));
+    item_reads(&fake, &subject, 6, issue(6, "2026-10-20T00:00:00Z"));
+    let cursor = concat!(
+        "items=example-upstream/tasks#5~2026-10-26T00:00:00Z~2026-10-01T00:00:00Z,",
+        "example-upstream/tasks#6~2026-10-26T00:00:00Z~2026-10-01T00:00:00Z",
+        "@2026-10-27T00:00:00Z"
+    );
+    // The window ends at the mark, so this run searches the hour before it.
+    let request = request(BTreeMap::from([(STREAM.to_owned(), cursor.to_owned())]))?;
+    let outcome = run(&fake, &request, &outside_config(&json!({}))?)?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(outcome.records.is_empty(), "{:?}", pointers(&outcome));
+    let kept = lists_cursor(&outcome)?;
+    assert!(!kept.contains("tasks#5~"), "{kept}");
+    assert!(
+        kept.contains("example-upstream/tasks#6~2026-10-27T00:00:00Z~2026-11-19T00:00:00Z"),
+        "{kept}"
+    );
+    Ok(())
+}
+
+/// An item search names needs no watch, though the activity list names it too: its next change
+/// moves it into a later search's range. An item only the activity list names is watched, until
+/// search names it.
+#[test]
+fn only_an_item_search_does_not_name_is_watched() -> Result<()> {
+    let fake = fake();
+    let subject = upstream();
+    searched(
+        &fake,
+        false,
+        START,
+        WINDOW_END,
+        vec![found(UPSTREAM, 31, "2026-10-26T12:00:00Z", false)],
+    )?;
+    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    active(
+        &fake,
+        vec![
+            commented(32, "2026-10-26T13:00:00Z"),
+            commented(31, "2026-10-26T12:00:00Z"),
+        ],
+    );
+    follow_ups(
+        &fake,
+        &subject,
+        31,
+        false,
+        vec![said(3101, PERSON, "2026-10-26T12:00:00Z")],
+    );
+    item_reads(&fake, &subject, 32, issue(32, "2026-10-26T13:00:00Z"));
+    follow_ups(
+        &fake,
+        &subject,
+        32,
+        false,
+        vec![said(3201, PERSON, "2026-10-26T13:00:00Z")],
+    );
+    let config = outside_config(&json!({}))?;
+    let first = request(BTreeMap::new())?;
+    let read = run(&fake, &first, &config)?;
+    assert!(read.error.is_none(), "{:?}", read.error);
+    assert_eq!(
+        lists_cursor(&read)?,
+        concat!(
+            "items=example-upstream/tasks#31~2026-10-27T00:00:00Z,",
+            "example-upstream/tasks#32~2026-10-27T00:00:00Z~2026-11-25T13:00:00Z",
+            "@2026-10-27T00:00:00Z"
+        )
+    );
+
+    // Neither list names either item: the watched one is read, the other is not.
+    let second = next_request(&first, &read)?;
+    lists_quiet(&fake, OVERLAPPED, LATER_END)?;
+    let reads_of_31 = sent(&fake, "/issues/31");
+    let again = run(&fake, &second, &config)?;
+    assert!(again.error.is_none(), "{:?}", again.error);
+    assert!(again.records.is_empty(), "{:?}", pointers(&again));
+    assert_eq!(sent(&fake, "/issues/31"), reads_of_31);
+    assert!(fake
+        .get_log
+        .borrow()
+        .iter()
+        .any(|url| url.ends_with("/issues/32")));
+
+    // Search names the watched item, with a maintainer's answer: it is read, and no longer
+    // watched.
+    let third_end = "2026-10-27T00:30:00Z";
+    let mut third = next_request(&second, &again)?;
+    third.window_end = at(third_end)?;
+    let from = "2026-10-26T23:15:00Z";
+    searched(
+        &fake,
+        false,
+        from,
+        third_end,
+        vec![found(UPSTREAM, 32, "2026-10-27T00:20:00Z", false)],
+    )?;
+    searched(&fake, true, from, third_end, Vec::new())?;
+    follow_ups(
+        &fake,
+        &subject,
+        32,
+        false,
+        vec![
+            said(3201, PERSON, "2026-10-26T13:00:00Z"),
+            said(3202, MAINTAINER, "2026-10-27T00:20:00Z"),
+        ],
+    );
+    let last = run(&fake, &third, &config)?;
+    assert!(last.error.is_none(), "{:?}", last.error);
+    assert!(pointers(&last).contains("github:example-upstream/tasks#32/comment/3202"));
+    assert_eq!(
+        lists_cursor(&last)?,
+        concat!(
+            "items=example-upstream/tasks#31~2026-10-27T00:00:00Z,",
+            "example-upstream/tasks#32~2026-10-27T00:30:00Z",
+            "@2026-10-27T00:30:00Z"
+        )
+    );
+    Ok(())
+}
+
+/// Watched items past what the key's limit leaves take turns: each run reads first the item
+/// read longest ago, so each is read in the end.
+#[test]
+fn watched_items_past_the_limit_take_turns() -> Result<()> {
+    let fake = fake();
+    let subject = upstream();
+    for number in 41..=43 {
+        item_reads(
+            &fake,
+            &subject,
+            number,
+            issue(number, "2026-10-20T00:00:00Z"),
+        );
+    }
+    let cursor = concat!(
+        "items=example-upstream/tasks#41~2026-10-26T01:00:00Z~2026-12-01T00:00:00Z,",
+        "example-upstream/tasks#42~2026-10-26T02:00:00Z~2026-12-01T00:00:00Z,",
+        "example-upstream/tasks#43~2026-10-26T03:00:00Z~2026-12-01T00:00:00Z",
+        "@2026-10-27T00:00:00Z"
+    );
+    // Two searches and one page of the activity list leave one request: one item a run.
+    let config = outside_config(&json!({"request_budget": 4}))?;
+    let mut request = request(BTreeMap::from([(STREAM.to_owned(), cursor.to_owned())]))?;
+    let mut turns = Vec::new();
+    for (from, end) in [
+        (OVERLAPPED, WINDOW_END),
+        (OVERLAPPED, LATER_END),
+        ("2026-10-26T23:15:00Z", "2026-10-27T00:30:00Z"),
+    ] {
+        request.window_end = at(end)?;
+        lists_quiet(&fake, from, end)?;
+        let before = fake.get_log.borrow().len();
+        let outcome = run(&fake, &request, &config)?;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(stopped_of(&outcome, &upstream_stream())?);
+        let read: Vec<String> = fake
+            .get_log
+            .borrow()
+            .iter()
+            .skip(before)
+            .filter_map(|url| {
+                url.rsplit_once("/issues/")
+                    .map(|(_, number)| number.to_owned())
+            })
+            .collect();
+        turns.push(read);
+        request = next_request(&request, &outcome)?;
+    }
+    assert_eq!(
+        turns,
+        vec![
+            vec!["41".to_owned()],
+            vec!["42".to_owned()],
+            vec!["43".to_owned()]
+        ]
+    );
+    Ok(())
+}
+
+/// A full search page asks again from its last item's time, not for a next page, and the item
+/// both answers list is read once.
+#[test]
+fn a_full_search_page_asks_again_from_its_last_items_time() -> Result<()> {
+    let fake = fake();
+    let subject = upstream();
+    let time = |minute: u64| format!("2026-10-26T{:02}:{:02}:00Z", minute / 60, minute % 60);
+    let full: Vec<Value> = (1..=100)
+        .map(|number| found(UPSTREAM, number, &time(number), false))
+        .collect();
+    let issues = search_url(&api_base(), PERSON, false, at(START)?, at(WINDOW_END)?, &[]);
+    fake.page(
+        &issues,
+        Page {
+            items: full,
+            total: Some(101),
+            ..Page::default()
+        },
+    );
+    let last = time(100);
+    searched(
+        &fake,
+        false,
+        &last,
+        WINDOW_END,
+        vec![
+            found(UPSTREAM, 100, &last, false),
+            found(UPSTREAM, 101, &time(101), false),
+        ],
+    )?;
+    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    active(&fake, Vec::new());
+    for number in 1..=101 {
+        follow_ups(&fake, &subject, number, false, Vec::new());
+    }
+    let outcome = run(
+        &fake,
+        &request(BTreeMap::new())?,
+        &outside_config(&json!({"request_budget": 200}))?,
+    )?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let stored = pointers(&outcome);
+    for number in 1..=101 {
+        assert!(
+            stored.contains(&format!("github:example-upstream/tasks#{number}")),
+            "#{number}"
+        );
+    }
+    assert_eq!(sent(&fake, "updated%3A2026-10-26T01%3A40%3A00Z.."), 1);
+    assert_eq!(sent(&fake, "/issues/100/comments"), 1);
+    assert!(!stopped_of(&outcome, STREAM)?);
+    assert!(lists_cursor(&outcome)?.ends_with(&format!("@{WINDOW_END}")));
+    Ok(())
+}
+
+/// An activity list that ends, at GitHub's 300 events, after the time the run reads it from is
+/// warned of, and no fourth page is asked for. Control: one that reaches that time is not.
+#[test]
+fn an_activity_list_that_ends_before_the_time_it_is_read_from_is_warned_of() -> Result<()> {
+    let first = events_url(&api_base(), PERSON);
+    let pages: Vec<String> = (1..=4)
+        .map(|page| {
+            if page == 1 {
+                first.clone()
+            } else {
+                format!("{first}&page={page}")
+            }
+        })
+        .collect();
+    // 300 events, one a minute back from 23:59, newest first; `oldest` dates the last.
+    let listing = |oldest: &str| -> Result<FakeGithub> {
+        let fake = fake();
+        lists_quiet(&fake, START, WINDOW_END)?;
+        let mut events: Vec<Value> = (0..300_u64)
+            .map(|index| {
+                let minute = 23 * 60 + 59 - index;
+                json!({
+                    "id": index.to_string(),
+                    "type": "WatchEvent",
+                    "repo": {"id": 7003, "name": "example-org/other"},
+                    "created_at": format!("2026-10-26T{:02}:{:02}:00Z", minute / 60, minute % 60),
+                })
+            })
+            .collect();
+        if let Some(last) = events.last_mut().and_then(Value::as_object_mut) {
+            last.insert("created_at".to_owned(), json!(oldest));
+        }
+        let mut chunks = events.chunks(100);
+        for (url, next) in pages.iter().zip(pages.iter().skip(1)) {
+            fake.page(
+                url,
+                Page {
+                    items: chunks.next().map(<[Value]>::to_vec).unwrap_or_default(),
+                    next: Some(next.clone()),
+                    ..Page::default()
+                },
+            );
+        }
+        if let Some(last) = pages.last() {
+            fake.page(last, page(Vec::new()));
+        }
+        Ok(fake)
+    };
+    let gap = |fake: &FakeGithub| -> Result<bool> {
+        let outcome = run(
+            fake,
+            &request(BTreeMap::new())?,
+            &outside_config(&json!({}))?,
+        )?;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(!stopped_of(&outcome, STREAM)?);
+        Ok(outcome.warnings.iter().any(|warning| {
+            warning
+                .message
+                .contains("activity list ends at its 300 events")
+        }))
+    };
+
+    let short = listing("2026-10-26T19:00:00Z")?;
+    assert!(gap(&short)?);
+    let fourth = pages.last().context("four pages")?;
+    assert_eq!(sent(&short, fourth), 0);
+    let reached = listing("2026-10-25T23:00:00Z")?;
+    assert!(!gap(&reached)?);
+    Ok(())
+}
+
+/// A failed item read is warned of in the source's own words, under the item's pointer, so a
+/// pattern that names the item drops the warning; GitHub's answer reaches only the job log.
+#[test]
+fn a_failed_item_read_is_warned_of_without_githubs_answer() -> Result<()> {
+    let fake = fake();
+    lists_quiet(&fake, START, WINDOW_END)?;
+    active(&fake, vec![commented(15, "2026-10-26T12:00:00Z")]);
+    fake.failures.borrow_mut().insert(
+        format!("{}/repos/{UPSTREAM}/issues/15", api_base()),
+        "GitHub answered 500 Internal Server Error example-answer-text".to_owned(),
+    );
+    let outcome = run(
+        &fake,
+        &request(BTreeMap::new())?,
+        &outside_config(&json!({}))?,
+    )?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let warning = outcome
+        .warnings
+        .iter()
+        .find(|warning| warning.message.contains("#15"))
+        .context("the failed read is warned of")?;
+    assert!(
+        !warning.message.contains("example-answer-text"),
+        "{}",
+        warning.message
+    );
+    assert!(
+        warning.whole().contains("example-answer-text"),
+        "{}",
+        warning.whole()
+    );
+    assert_eq!(
+        warning.about.as_deref(),
+        Some("github:example-upstream/tasks#15")
+    );
+    assert!(stopped_of(&outcome, &upstream_stream())?);
+    assert!(lists_cursor(&outcome)?.contains("example-upstream/tasks#15~"));
+    Ok(())
+}
+
+/// Without the key, the source sends no search, reads no activity list and plans no lists
+/// stream.
+#[test]
+fn no_configuration_sends_no_new_request() -> Result<()> {
+    let fake = fake();
+    let config = parse_config(&json!({"installations": [1], "person_login": PERSON}))?;
+    let outcome = run(&fake, &request(BTreeMap::new())?, &config)?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(outcome.streams.is_empty(), "{:?}", outcome.streams.keys());
+    assert!(
+        fake.get_log.borrow().is_empty(),
+        "{:?}",
+        fake.get_log.borrow()
+    );
+    assert!(fake.public_reads.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_key_needs_the_person_and_reads_its_own_fields() -> Result<()> {
+    let old = parse_config(&json!({"installations": [1], "person_login": PERSON}))?;
+    assert!(old.outside_items.is_none());
+    let set = outside_config(&json!({"exclude_owners": ["example-org"], "request_budget": 50}))?;
+    let settings = set.outside_items.context("the key is read")?;
+    assert_eq!(settings.exclude_owners, vec!["example-org".to_owned()]);
+    assert_eq!(settings.request_budget, 50);
+    assert_eq!(
+        outside_config(&json!({}))?
+            .outside_items
+            .context("the key is read")?
+            .request_budget,
+        100
+    );
+    let refused = |config: Value, says: &str| -> Result<()> {
+        let error = parse_config(&config)
+            .err()
+            .with_context(|| format!("{config} was taken"))?;
+        assert!(format!("{error:#}").contains(says), "{error:#}");
+        Ok(())
+    };
+    refused(json!({"outside_items": {}}), "person_login")?;
+    refused(
+        json!({"person_login": "example/person", "outside_items": {}}),
+        "person_login",
+    )?;
+    refused(
+        json!({"person_login": PERSON, "outside_items": {"request_budget": 0}}),
+        "request_budget",
+    )?;
+    refused(
+        json!({"person_login": PERSON, "outside_items": {"exclude_owners": ["example org"]}}),
+        "example org",
+    )?;
+    let many: Vec<String> = (0..11)
+        .map(|index| format!("example-org-{index}"))
+        .collect();
+    refused(
+        json!({"person_login": PERSON, "outside_items": {"exclude_owners": many}}),
+        "exclude_owners",
+    )?;
+    refused(
+        json!({"person_login": PERSON, "outside_items": {"owners": []}}),
+        "owners",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn the_search_names_the_person_the_kind_the_range_and_the_owners_left_out() -> Result<()> {
+    let url = search_url(
+        "https://api.github.com",
+        PERSON,
+        true,
+        at(START)?,
+        at(WINDOW_END)?,
+        &["example-org".to_owned()],
+    );
+    assert_eq!(
+        url,
+        concat!(
+            "https://api.github.com/search/issues?q=involves%3Aexample-person%20is%3Apr%20",
+            "updated%3A2026-10-26T00%3A00%3A00Z..2026-10-27T00%3A00%3A00Z%20-user%3Aexample-org",
+            "&sort=updated&order=asc&per_page=100"
+        )
+    );
+    assert_eq!(
+        events_url("https://api.github.com", PERSON),
+        "https://api.github.com/users/example-person/events/public?per_page=100"
+    );
+    Ok(())
+}
+
+/// The lists cursor reads back as it was written, a rewind keeps its watched items and reads
+/// each from the rewind's time, and a window holds it without an item a pattern names.
+#[test]
+fn the_lists_cursor_round_trips_rewinds_and_drops_named_items() -> Result<()> {
+    let written = concat!(
+        "items=example-upstream/tasks#5~2026-10-27T00:00:00Z~2026-11-26T00:00:00Z,",
+        "example-upstream/tasks#6~2026-10-27T00:00:00Z,",
+        "example-upstream/tasks#7~2026-10-26T00:00:00Z~pending",
+        "@2026-10-27T00:00:00Z"
+    );
+    let cursor = Cursor::parse(written).context("an outside cursor")??;
+    assert_eq!(cursor.to_string(), written);
+    assert!(Cursor::parse(WINDOW_END).is_none());
+    assert!(Cursor::parse("feed=2026-10-25T10:00:00Z,issue=7@2026-10-01T00:00:00Z").is_none());
+    assert!(Cursor::parse(
+        "items=example-upstream/tasks#x~2026-10-27T00:00:00Z@2026-10-27T00:00:00Z"
+    )
+    .is_some_and(|read| read.is_err()));
+    assert_eq!(crate::source::cursor_time(written), Some(at(WINDOW_END)?));
+
+    let rewound =
+        crate::source::rewind_cursor("github", Some(written), at("2026-10-26T12:00:00Z")?);
+    assert_eq!(
+        rewound,
+        concat!(
+            "items=example-upstream/tasks#5~2026-10-26T12:00:00Z~2026-11-26T00:00:00Z,",
+            "example-upstream/tasks#6~2026-10-26T12:00:00Z,",
+            "example-upstream/tasks#7~2026-10-26T00:00:00Z~pending",
+            "@2026-10-26T12:00:00Z"
+        )
+    );
+    // A first run told to read from a fixed time starts there.
+    assert_eq!(
+        crate::source::rewind_cursor("github", None, at("2026-10-26T02:00:00Z")?),
+        "2026-10-26T02:00:00Z"
+    );
+    check_rewind_stream(STREAM)?;
+    for refused in [
+        "github:@",
+        "github:@example person",
+        "github:@example/person",
+    ] {
+        assert!(check_rewind_stream(refused).is_err(), "{refused}");
+    }
+
+    let exclusion = Exclusion::new(&["github:example-upstream/tasks#6".to_owned()])?
+        .with_github_schemes(["github".to_owned()]);
+    assert_eq!(
+        cursor_in_window(STREAM, written, "github", &exclusion).as_deref(),
+        Some(concat!(
+            "items=example-upstream/tasks#5~2026-10-27T00:00:00Z~2026-11-26T00:00:00Z,",
+            "example-upstream/tasks#7~2026-10-26T00:00:00Z~pending",
+            "@2026-10-27T00:00:00Z"
+        ))
+    );
+    Ok(())
+}
+
+/// The run's first fetch reads from the time a rewind of the lists stream gives it.
+#[test]
+fn a_first_run_starts_at_the_time_a_rewind_gives() -> Result<()> {
+    let fake = fake();
+    let from = "2026-10-20T02:00:00Z";
+    lists_quiet(&fake, from, WINDOW_END)?;
+    let request = request(BTreeMap::from([(STREAM.to_owned(), from.to_owned())]))?;
+    let outcome = run(&fake, &request, &outside_config(&json!({}))?)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(!stopped_of(&outcome, STREAM)?);
+    assert_eq!(
+        sent(
+            &fake,
+            "updated%3A2026-10-20T02%3A00%3A00Z..2026-10-27T00%3A00%3A00Z"
+        ),
+        2
+    );
+    Ok(())
+}
+
+/// The rule keeps a maintainer's comment on the person's own pull request, as the source
+/// stores it.
+#[test]
+fn a_maintainers_comment_on_the_persons_pull_request_passes_the_rule() -> Result<()> {
+    let fake = fake();
+    searched(&fake, false, START, WINDOW_END, Vec::new())?;
+    searched(
+        &fake,
+        true,
+        START,
+        WINDOW_END,
+        vec![found(UPSTREAM, 14, "2026-10-26T10:00:00Z", true)],
+    )?;
+    active(&fake, Vec::new());
+    follow_ups(
+        &fake,
+        &upstream(),
+        14,
+        true,
+        vec![said(1401, MAINTAINER, "2026-10-26T10:00:00Z")],
+    );
+    let outcome = run(
+        &fake,
+        &request(BTreeMap::new())?,
+        &outside_config(&json!({}))?,
+    )?;
+    let comment = outcome
+        .records
+        .iter()
+        .find(|record| record.pointer == "github:example-upstream/tasks#14/comment/1401")
+        .context("the maintainer's comment is stored")?;
+
+    let tree: TreeConfig = toml::from_str(concat!(
+        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\n",
+        "person_login = \"example-person\"\noutside_items = { exclude_owners = [\"example-org\"] }\n"
+    ))?;
+    let rule = Eligibility::configured(&tree)?;
+    assert!(rule.admits(comment));
+    // Control: the rule is on, and drops a bot's comment on the same pull request.
+    let mut bot = comment.clone();
+    bot.raw = json!({"author_type": "Bot"});
+    bot.author = Some("example-reviewer[bot]".to_owned());
+    assert!(!rule.admits(&bot));
+    Ok(())
+}
+
+#[test]
+fn searches_and_activity_pages_are_counted_apart() -> Result<()> {
+    let mut counts = RestCounts::default();
+    counts.charge(&search_url(
+        "https://api.github.com",
+        PERSON,
+        false,
+        at(START)?,
+        at(WINDOW_END)?,
+        &[],
+    ));
+    counts.charge(&events_url("https://api.github.com", PERSON));
+    counts.charge("https://api.github.com/user/9/events/public?per_page=100&page=2");
+    counts.charge("https://api.github.com/repos/example-upstream/tasks/issues/5");
+    assert_eq!(
+        serde_json::to_value(counts)?,
+        json!({"search": 1, "user-events": 2, "comment-parent": 1})
+    );
+    assert_eq!(counts.total(), 4);
+    Ok(())
+}

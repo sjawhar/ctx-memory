@@ -641,7 +641,8 @@ pub struct Page {
     pub next: Option<String>,
     /// The `rel="last"` URL from the `Link` header, which a listing paged by page number names.
     pub last: Option<String>,
-    /// This reply was not a complete array listing, even if it named no next page.
+    /// This reply was not a complete listing, even if it named no next page: an answer that is
+    /// not an array, other than a search, or a search GitHub says is incomplete.
     pub incomplete_listing: bool,
     /// How many entries a comparison or combined-status response holds.
     pub total: Option<u64>,
@@ -1130,9 +1131,12 @@ impl GithubClient {
             items,
             total,
             combined_status,
+            search_incomplete,
         } = page_payload(&body, url)?;
         let next = link(&headers, "next");
-        let incomplete_listing = !body.is_array() || invalid_listing_links(&headers);
+        // A search answer is an object, which is complete when GitHub says its search was.
+        let incomplete_listing =
+            search_incomplete.unwrap_or(!body.is_array()) || invalid_listing_links(&headers);
         Ok(Page {
             items,
             next,
@@ -1250,6 +1254,8 @@ struct Payload {
     items: Vec<Value>,
     total: Option<u64>,
     combined_status: bool,
+    /// For a search answer, whether GitHub says its results are incomplete.
+    search_incomplete: Option<bool>,
 }
 
 fn page_payload(body: &Value, url: &str) -> Result<Payload> {
@@ -1258,6 +1264,7 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
             items: items.clone(),
             total: None,
             combined_status: false,
+            search_incomplete: None,
         });
     }
     if let (Some(items), Some(total)) = (
@@ -1268,6 +1275,7 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
             items: items.clone(),
             total: Some(total),
             combined_status: false,
+            search_incomplete: None,
         });
     }
     if let (Some(items), Some(total), Some("pending" | "success" | "failure" | "error")) = (
@@ -1279,7 +1287,28 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
             items: items.clone(),
             total: Some(total),
             combined_status: true,
+            search_incomplete: None,
         });
+    }
+    // `GET /search/issues` answers its page's items beside how many it found, and whether its
+    // search ran out of time before it looked at everything it holds.
+    if url
+        .split('?')
+        .next()
+        .is_some_and(|path| path.ends_with("/search/issues"))
+    {
+        if let (Some(items), Some(total), Some(incomplete)) = (
+            body.get("items").and_then(Value::as_array),
+            body.get("total_count").and_then(Value::as_u64),
+            body.get("incomplete_results").and_then(Value::as_bool),
+        ) {
+            return Ok(Payload {
+                items: items.clone(),
+                total: Some(total),
+                combined_status: false,
+                search_incomplete: Some(incomplete),
+            });
+        }
     }
     // `GET /issues/{number}` provides the same fields as an entry in the issues listing.
     if url.rsplit_once('/').is_some_and(|(path, number)| {
@@ -1293,6 +1322,7 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
             items: vec![body.clone()],
             total: None,
             combined_status: false,
+            search_incomplete: None,
         });
     }
     bail!("GitHub answered an unrecognized page body, to GET {url}")
@@ -1615,6 +1645,32 @@ mod tests {
         let item = serde_json::json!({"id": 8, "body": "an example"});
         assert!(super::page_payload(&serde_json::json!({"id": 9}), &url).is_err());
         assert_eq!(super::page_payload(&item, &url)?.items, vec![item]);
+        Ok(())
+    }
+
+    /// A search answer is an object whose `items` are the page's items and whose
+    /// `incomplete_results` says whether GitHub searched everything it holds.
+    #[test]
+    fn a_search_answer_is_read_as_its_items_and_says_whether_it_is_complete() -> anyhow::Result<()>
+    {
+        let url = "https://api.github.com/search/issues?q=involves%3Aexample-person&per_page=100";
+        let item = serde_json::json!({"id": 8, "number": 3});
+        for incomplete in [false, true] {
+            let body = serde_json::json!({
+                "total_count": 41, "incomplete_results": incomplete, "items": [item]
+            });
+            let payload = super::page_payload(&body, url)?;
+            assert_eq!(payload.items, vec![item.clone()]);
+            assert_eq!(payload.total, Some(41));
+            assert_eq!(payload.search_incomplete, Some(incomplete));
+        }
+        // Control: an object of that shape from another listing is not taken for a search.
+        let body = serde_json::json!({"total_count": 1, "incomplete_results": false, "items": []});
+        assert!(super::page_payload(
+            &body,
+            "https://api.github.com/repos/example-org/tasks/issues"
+        )
+        .is_err());
         Ok(())
     }
 

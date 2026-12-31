@@ -178,7 +178,7 @@ The first fetch whose window ends at or after `at` hands the source a cursor tha
 
 - **Drive, Gmail, Calendar:** the bare time. Google's MCP tools keep no token a rewind could carry, so the source lists by time from `from`, a Gmail or Drive stream from an hour before it with no message or revision seen, and a calendar from a day before it ([sources.md](sources.md#google-sources)). A listing by time names only what changed in its span: a file shared with an old modified time, or mail imported with an old date, is not read. A rewound calendar's listing no longer names an event the store holds that was deleted or moved out of the span, so that event is recorded as cancelled, as any listing records it.
 - **Matrix:** never rewound. A room's timeline order and its message dates disagree when a bridge delivers late, so a rewind could not promise to lose nothing. Loading the tree refuses an entry that names a Matrix source, naming the entry and why, and a fetch leaves one alone the same way.
-- **GitHub:** the head the stream held, as `feed=<from>,head=<sha>,rewound@<from>`. The issues feed and every follow-up are read since `from`, the branch head's commits since `from`, and once that listing ends, the commits the branch head has that the held head lacks, so a commit of a branch merged since the last fetch and dated before `from` is read too. A commit both listings name is read once.
+- **GitHub:** the head the stream held, as `feed=<from>,head=<sha>,rewound@<from>`. The issues feed and every follow-up are read since `from`, the branch head's commits since `from`, and once that listing ends, the commits the branch head has that the held head lacks, so a commit of a branch merged since the last fetch and dated before `from` is read too. A commit both listings name is read once. The person's lists stream of `outside_items`, `github:@<login>`, keeps the items it reads and their watches: its searches start an hour before `from`, and each item it keeps is read from `from` at the latest ([sources.md](sources.md#github-source)).
 - **Slack:** its cursor is a time, so it is handed the bare time.
 
 A stream with no cursor is handed the bare time too. The stream then reads from `from` as it reads from any cursor: a stream that lists by time reads at most seven days a run ([sources.md](sources.md#cursors)), so it takes one run for each seven days between `from` and the window end, and the stream's new messages wait until it catches up. A message the store already holds unchanged is not new ([sources.md](sources.md#excluded-and-repeated-messages)), so only what the stream had not delivered reaches the ingest.
@@ -199,7 +199,7 @@ Every command that loads the tree checks each entry, `ctx fetch` and `ctx serve`
 | `gmail` | `me` |
 | `calendar` | a calendar id; the fetch skips one not in its `calendars` |
 | `slack` | a channel id, `C…` or `G…`, or `D…` with `direct_messages = true`: one entry per channel |
-| `github` | a repository, `github:<owner>/<name>` |
+| `github` | a repository, `github:<owner>/<name>`, or the person's lists of `outside_items`, `github:@<login>` with the login in lower case |
 | `matrix` | none: refused, because a room's timeline order and its message dates disagree when a bridge delivers late |
 
 A Slack or GitHub source learns which streams it reads as it fetches, so neither the load nor the fetch can tell beforehand whether it reads a stream; an entry for a channel or repository the source does not read is said by the `did not move its cursor` line on every fetch until the entry is removed.

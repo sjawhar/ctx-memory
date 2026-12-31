@@ -523,8 +523,13 @@ impl Position {
 /// since `from`, and then the commits that head has which the head the stream held lacks
 /// ([`Position::rewound`]), so a commit of a branch merged since the last fetch and dated before
 /// `from` is read too. A stream that held no head, or whose cursor this build cannot read, is
-/// handed the bare time.
+/// handed the bare time. The lists stream of the person's items outside the listed repositories
+/// keeps the items its cursor names, each read from `from` at the latest, and searches from
+/// `from` ([`super::outside::Cursor::rewound`]).
 pub(crate) fn rewind_cursor(stored: Option<&str>, from: DateTime<Utc>) -> String {
+    if let Some(Ok(lists)) = stored.and_then(super::outside::Cursor::parse) {
+        return lists.rewound(from).to_string();
+    }
     let head = stored
         .and_then(|cursor| Position::read(Some(cursor), from, 0).ok())
         .and_then(|position| position.head);
