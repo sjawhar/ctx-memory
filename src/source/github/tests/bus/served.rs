@@ -1102,8 +1102,8 @@ fn a_context_page_past_the_fact_budget_is_read_by_a_later_fetch() -> Result<()> 
     Ok(())
 }
 
-/// How many head queries asked GitHub for pull request `number` of public repository `name`.
-fn head_reads(git: &FakeGithub, name: &str, number: u64) -> usize {
+/// How many head queries asked GitHub for pull request `number` of repository `name`.
+pub(super) fn head_reads(git: &FakeGithub, name: &str, number: u64) -> usize {
     git.graphql_log
         .borrow()
         .iter()

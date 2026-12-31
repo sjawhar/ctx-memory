@@ -2161,6 +2161,134 @@ fn a_list_longer_than_its_page_marks_nothing_and_a_null_field_marks() -> Result<
     Ok(())
 }
 
+/// A head whose list of latest reviews is longer than the one page the head query asks for
+/// marks nothing either: every later head read asks for the same page. A list GitHub answered
+/// null may be filled next time, so it is marked. Pull requests 61 and 62 wait on the person
+/// alone as code owner; GitHub cuts 61's latest reviews short and answers 62's null. The run
+/// reads both heads, both stay on the watch list, and only 62 is marked.
+#[test]
+fn a_review_list_longer_than_its_page_marks_nothing_and_a_null_one_marks() -> Result<()> {
+    use super::requests::{changed, fact_head, owner_pull, HEAD};
+    scenario(
+        "a_review_list_longer_than_its_page_marks_nothing_and_a_null_one_marks",
+        |now| {
+            let written = now - TimeDelta::minutes(4);
+            let rows = [61, 62]
+                .into_iter()
+                .map(|issue| issue_comment(written, written - TimeDelta::seconds(5), issue))
+                .collect();
+            (live(now), rows)
+        },
+        |now| {
+            let (mut request, git) = fixture(now)?;
+            let head = || fact_head(HEAD, "COMPLETED", Some("SUCCESS"));
+            let cut = changed(
+                head(),
+                "/latestOpinionatedReviews/pageInfo/hasNextPage",
+                json!(true),
+            )?;
+            let null = changed(head(), "/latestOpinionatedReviews", Value::Null)?;
+            for (number, head) in [(61, cut), (62, null)] {
+                let key = format!("example-org/tasks#{number}");
+                git.items
+                    .borrow_mut()
+                    .insert(key.clone(), owner_pull(number));
+                git.heads.borrow_mut().insert(key, head);
+            }
+            request.window_end = now - TimeDelta::minutes(3);
+            let read = run(&git, &request, &watching_config())?;
+            assert_eq!(
+                (
+                    cursor_of(&read, STREAM)?,
+                    [61, 62].map(|number| served::head_reads(&git, "tasks", number)),
+                    marked(&request, STREAM)?,
+                    super::requests::watched_numbers(&request)?
+                ),
+                (
+                    Some(stamp(request.window_end)),
+                    [1, 1],
+                    BTreeSet::from([62]),
+                    vec![61, 62]
+                ),
+                "the cursor, the head reads of 61 and 62, the marks and the watch list"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// A branch whose rules are longer than the one page the rules read asks for marks nothing:
+/// every later read asks for the same page. Rules GitHub answered without a field may be read
+/// in full next time, so they mark. Pull request 61, on `main`, and 62, on `release`, wait on
+/// the person alone as code owner; GitHub answers `main`'s rules with a next page, and
+/// `release`'s with a rule that lacks its parameters. Both stay on the watch list, and only 62
+/// is marked.
+#[test]
+fn a_rule_list_longer_than_its_page_marks_nothing_and_a_rule_without_a_field_marks() -> Result<()> {
+    use super::requests::{changed, owner_pull};
+    scenario(
+        "a_rule_list_longer_than_its_page_marks_nothing_and_a_rule_without_a_field_marks",
+        |now| {
+            let written = now - TimeDelta::minutes(4);
+            let rows = [61, 62]
+                .into_iter()
+                .map(|issue| issue_comment(written, written - TimeDelta::seconds(5), issue))
+                .collect();
+            (live(now), rows)
+        },
+        |now| {
+            let (mut request, git) = fixture(now)?;
+            let rules = |branch: &str| {
+                format!(
+                    "{}/repos/example-org/tasks/rules/branches/{branch}?per_page=100",
+                    api_base()
+                )
+            };
+            let rule =
+                json!({"type":"pull_request","parameters":{"require_code_owner_review":true}});
+            let mut cut = page(vec![rule]);
+            cut.next = Some(format!("{}&page=2", rules("main")));
+            git.page(&rules("main"), cut);
+            git.page(
+                &rules("release"),
+                page(vec![json!({"type":"pull_request"})]),
+            );
+            let release = changed(owner_pull(62), "/baseRefName", json!("release"))?;
+            git.items.borrow_mut().extend([
+                ("example-org/tasks#61".to_owned(), owner_pull(61)),
+                ("example-org/tasks#62".to_owned(), release),
+            ]);
+            request.window_end = now - TimeDelta::minutes(3);
+            let read = run(&git, &request, &watching_config())?;
+            let rule_reads = |branch: &str| {
+                git.get_log
+                    .borrow()
+                    .iter()
+                    .filter(|url| **url == rules(branch))
+                    .count()
+            };
+            assert_eq!(
+                (
+                    cursor_of(&read, STREAM)?,
+                    [rule_reads("main"), rule_reads("release")],
+                    marked(&request, STREAM)?,
+                    super::requests::watched_numbers(&request)?
+                ),
+                (
+                    Some(stamp(request.window_end)),
+                    [1, 1],
+                    BTreeSet::from([62]),
+                    vec![61, 62]
+                ),
+                "the cursor, the rules reads of main and release, the marks and the watch list"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
 /// Page `page` of a head's check contexts as GitHub answers it: one check the branch does not
 /// require, and a page after it when `more`.
 fn context_page(page: u32, more: bool) -> Value {

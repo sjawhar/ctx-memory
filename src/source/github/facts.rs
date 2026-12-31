@@ -77,6 +77,8 @@ pub(super) enum RulesRead {
     Known(BranchRules),
     Unavailable,
     Incomplete(Wait),
+    /// The rules are longer than the one page the read asks for ([`Completeness::Cut`]).
+    Cut,
 }
 
 impl FactsRun<'_> {
@@ -95,7 +97,9 @@ impl FactsRun<'_> {
     /// Where the next run starts, with that repository's point: at the first repository after
     /// this run's start, in the order this run read them, that the budget left an item of
     /// unreached, else at the start when it left one there. The installed repositories are read
-    /// before the public ones, so they come first.
+    /// before the public ones, so they come first. A start at a public repository does not put
+    /// it before them: each run reads the installed ones first, wherever it starts, and a public
+    /// one gets only the queries they leave ([`super::reading_order`]).
     pub(super) fn next_start(&self) -> Option<(String, u64)> {
         let start = |stream: &String| self.start.as_ref() == Some(stream);
         let unreached = self.reached.iter().filter(|(_, unreached)| *unreached);
@@ -517,25 +521,29 @@ fn read_head_statuses<C: GithubApi + ?Sized>(
 }
 
 /// Whether a later read can read the facts `reason` names of `item`: not a list longer than the
-/// page the item query asks for ([`Completeness::Cut`]), which every read asks for the same page
-/// of, nor the required statuses of a token ctx minted itself without the check permissions,
-/// which no read of that token reads. A token from the secret is never taken for one without
-/// them, so an item whose statuses GitHub refuses it stays marked.
+/// one page its read asks for, which every read asks for the same page of: the item query's
+/// lists or the branch's rules ([`Completeness::Cut`]), or the head's latest reviews when they
+/// are what is missing ([`HeadFacts::cut`]); nor the required statuses of a token ctx minted
+/// itself without the check permissions, which no read of that token reads. A token from the
+/// secret is never taken for one without them, so an item whose statuses GitHub refuses it
+/// stays marked.
 fn readable<C: GithubApi + ?Sized>(
     item: &ItemFacts,
     reason: UnreadReason,
     reader: &Reader<'_, C>,
 ) -> bool {
-    item.completeness != Completeness::Cut
-        && (reason != UnreadReason::UnreadRequiredStatuses
-            || !reader.api.readiness_limited(reader.installation))
+    let cut = matches!(item.completeness, Completeness::Cut(_))
+        || (reason == UnreadReason::IncompleteFacts
+            && item.read_head.as_ref().is_some_and(|head| head.cut));
+    !cut && (reason != UnreadReason::UnreadRequiredStatuses
+        || !reader.api.readiness_limited(reader.installation))
 }
 
 fn unread_reason(item: &ItemFacts, found: &Kind) -> Option<UnreadReason> {
     if let Some(reason) = item.read_head.as_ref().and_then(|head| head.unread) {
         return reason.unread();
     }
-    if let Completeness::Incomplete(reason) = item.completeness {
+    if let Completeness::Incomplete(reason) | Completeness::Cut(reason) = item.completeness {
         return reason.unread();
     }
     match found {
@@ -650,6 +658,7 @@ fn read_branch_rules<C: GithubApi + ?Sized>(
             RulesRead::Incomplete(reason) => {
                 item.completeness = Completeness::Incomplete(*reason);
             }
+            RulesRead::Cut => item.completeness = Completeness::Cut(Wait::BranchRules),
         }
     }
 }
@@ -697,8 +706,11 @@ fn branch_rules<C: GithubApi + ?Sized>(
     if page.kind == PageKind::Missing {
         return RulesRead::Unavailable;
     }
-    if page.kind != PageKind::Items || page.next.is_some() {
+    if page.kind != PageKind::Items {
         return RulesRead::Incomplete(Wait::BranchRules);
+    }
+    if page.next.is_some() {
+        return RulesRead::Cut;
     }
     let parse = || -> Option<BranchRules> {
         let mut rules = BranchRules {

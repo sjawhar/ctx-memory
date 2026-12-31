@@ -145,10 +145,11 @@ pub(super) struct ItemFacts {
 pub(super) enum Completeness {
     Complete,
     Incomplete(Wait),
-    /// Every field is read, but a list (the timeline, the assignees or the review requests) is
-    /// longer than the one page the item query asks for. Every later read asks for the same
-    /// page, so no read of the item reads more of it.
-    Cut,
+    /// The facts are read but for a list longer than the one page its read asks for, `Wait`
+    /// saying which read: the item query's timeline, assignees or review requests
+    /// ([`Wait::IncompleteFacts`]), or the branch's rules ([`Wait::BranchRules`]). Every later
+    /// read asks for the same page, so no read of the item reads more of it.
+    Cut(Wait),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,6 +206,9 @@ pub(super) struct HeadFacts {
     /// context), and every other fact of the head is read: the head has no required check
     /// when the branch's rules, read in full, name none.
     pub(super) no_checks: bool,
+    /// The list of latest reviews is longer than the one page the head query asks for, which
+    /// every later head read asks for again, so no read makes the head complete.
+    pub(super) cut: bool,
     pub(super) unread: Option<Wait>,
     /// How many later pages of the head's check contexts the read got; the first page comes
     /// with the head.
@@ -722,6 +726,7 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         complete,
         merge_state: optional_text(node, "mergeStateStatus").map(|state| MergeState::parse(&state)),
         no_checks,
+        cut: page(node, "latestOpinionatedReviews") == Some(false),
         unread: None,
         context_pages: 0,
     })
@@ -795,7 +800,7 @@ fn completeness(node: &Value, is_pull: bool) -> Completeness {
     } else if lists.iter().all(|list| page(node, list) == Some(true)) {
         Completeness::Complete
     } else {
-        Completeness::Cut
+        Completeness::Cut(Wait::IncompleteFacts)
     }
 }
 
