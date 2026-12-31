@@ -190,11 +190,11 @@ impl QuoteSource {
     }
 }
 
-/// What tells one stored version of a record from another for a quote: a digest of its text
+/// What tells one stored version of a record from another for a quote: a digest of its words
 /// and of the source's own text, so a long document is not copied to tell.
 fn version_key(record: &Record) -> [u8; 32] {
     let mut digest = Sha256::new();
-    digest.update(record.text.as_bytes());
+    digest.update(record.words().as_bytes());
     if let Some(own) = source_text(record) {
         digest.update([0]);
         digest.update(own.as_bytes());
@@ -250,15 +250,15 @@ fn record_parts<'r>(record: &'r Record, mentions: &Mentions<'_>) -> Result<Recor
     })
 }
 
-/// `record` as its stored text, with the source's own text as another reading where it is
-/// not the same text.
+/// `record` as its stored text ([`Record::words`]), with the source's own text as another
+/// reading where it is not the same text.
 fn literal_parts(record: &Record) -> (Vec<Part<'_>>, Vec<Vec<Part<'_>>>) {
     let others = source_text(record)
         .filter(|own| *own != record.text)
         .map(|own| vec![Part::Text(Cow::Borrowed(own))])
         .into_iter()
         .collect();
-    (vec![Part::Text(Cow::Borrowed(&record.text))], others)
+    (vec![Part::Text(Cow::Borrowed(record.words()))], others)
 }
 
 /// The source's own text of a record, as its `raw` keeps it: for Slack, the message as Slack
