@@ -2111,6 +2111,56 @@ fn an_item_whose_facts_a_read_leaves_unread_is_read_by_the_next_fetch() -> Resul
     Ok(())
 }
 
+/// A list longer than the one page the item query asks for marks nothing: every later read asks
+/// for the same page. A field GitHub answered null may be filled next time, so it is marked.
+/// Pull requests 61 and 62 wait on the person alone as code owner; GitHub cuts 61's timeline
+/// short and answers 62's assignees null. Both stay on the watch list, and only 62 is marked.
+#[test]
+fn a_list_longer_than_its_page_marks_nothing_and_a_null_field_marks() -> Result<()> {
+    use super::requests::{changed, owner_pull};
+    scenario(
+        "a_list_longer_than_its_page_marks_nothing_and_a_null_field_marks",
+        |now| {
+            let written = now - TimeDelta::minutes(4);
+            let rows = [61, 62]
+                .into_iter()
+                .map(|issue| issue_comment(written, written - TimeDelta::seconds(5), issue))
+                .collect();
+            (live(now), rows)
+        },
+        |now| {
+            let (mut request, git) = fixture(now)?;
+            let cut = changed(
+                owner_pull(61),
+                "/timelineItems/pageInfo",
+                json!({"hasNextPage": false, "hasPreviousPage": true}),
+            )?;
+            let null = changed(owner_pull(62), "/assignees", Value::Null)?;
+            git.items.borrow_mut().extend([
+                ("example-org/tasks#61".to_owned(), cut),
+                ("example-org/tasks#62".to_owned(), null),
+            ]);
+            request.window_end = now - TimeDelta::minutes(3);
+            let read = run(&git, &request, &watching_config())?;
+            assert_eq!(
+                (
+                    cursor_of(&read, STREAM)?,
+                    marked(&request, STREAM)?,
+                    super::requests::watched_numbers(&request)?
+                ),
+                (
+                    Some(stamp(request.window_end)),
+                    BTreeSet::from([62]),
+                    vec![61, 62]
+                ),
+                "the cursor, the marks and the watch list"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
 /// Page `page` of a head's check contexts as GitHub answers it: one check the branch does not
 /// require, and a page after it when `more`.
 fn context_page(page: u32, more: bool) -> Value {

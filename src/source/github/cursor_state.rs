@@ -54,11 +54,11 @@ pub(super) struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) events: BTreeMap<String, EventCursor>,
     /// Each stream's marked items ([`Marks`]): those whose facts a read left unread, to a spent
-    /// budget, a query GitHub did not answer, or a list or page GitHub cut short, while the
-    /// read's records were stored, so an event window could move its cursor past the delivery
-    /// that named the item; and those a run read in full, until a later run knows that the
-    /// read's window was stored. An earlier build ignores the field and drops it when it saves
-    /// the file.
+    /// budget, a query GitHub did not answer, a page GitHub cut short or a field it left null,
+    /// while the read's records were stored, so an event window could move its cursor past the
+    /// delivery that named the item; and those a run read in full, until a later run knows that
+    /// the read's window was stored. An earlier build ignores the field and drops it when it
+    /// saves the file.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) unread_items: BTreeMap<String, Marks>,
 }

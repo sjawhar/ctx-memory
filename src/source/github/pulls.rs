@@ -145,6 +145,10 @@ pub(super) struct ItemFacts {
 pub(super) enum Completeness {
     Complete,
     Incomplete(Wait),
+    /// Every field is read, but a list (the timeline, the assignees or the review requests) is
+    /// longer than the one page the item query asks for. Every later read asks for the same
+    /// page, so no read of the item reads more of it.
+    Cut,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -596,17 +600,7 @@ fn item_facts(node: &Value) -> Result<ItemFacts> {
         base: optional_text(node, "baseRefName"),
         rules,
         classic_protection,
-        completeness: if complete(node, "timelineItems")
-            && complete(node, "assignees")
-            && (!is_pull
-                || (complete(node, "reviewRequests")
-                    && node.get("reviewDecision").is_some()
-                    && node.get("baseRefName").is_some_and(Value::is_string)))
-        {
-            Completeness::Complete
-        } else {
-            Completeness::Incomplete(Wait::IncompleteFacts)
-        },
+        completeness: completeness(node, is_pull),
         read_head: None,
         review_decision: optional_text(node, "reviewDecision")
             .map(|decision| ReviewDecision::parse(&decision)),
@@ -783,21 +777,52 @@ fn nodes<'a>(node: &'a Value, connection: &str) -> impl Iterator<Item = &'a Valu
         .filter(|found| !found.is_null())
 }
 
-fn complete(node: &Value, connection: &str) -> bool {
-    node.get(connection).is_some_and(|connection| {
+/// Whether the item query read every field of `node`'s item ([`Completeness`]): a list that is
+/// one page of a longer one cuts it, and a list or field GitHub left out or null leaves it
+/// incomplete.
+fn completeness(node: &Value, is_pull: bool) -> Completeness {
+    let lists: &[&str] = if is_pull {
+        &["timelineItems", "assignees", "reviewRequests"]
+    } else {
+        &["timelineItems", "assignees"]
+    };
+    let read = lists.iter().all(|list| page(node, list).is_some())
+        && (!is_pull
+            || (node.get("reviewDecision").is_some()
+                && node.get("baseRefName").is_some_and(Value::is_string)));
+    if !read {
+        Completeness::Incomplete(Wait::IncompleteFacts)
+    } else if lists.iter().all(|list| page(node, list) == Some(true)) {
+        Completeness::Complete
+    } else {
+        Completeness::Cut
+    }
+}
+
+/// Whether `connection` of `node` is one page that holds the whole list (`Some(true)`) or one
+/// page of a longer list (`Some(false)`); `None` when GitHub answered it null, without it, or
+/// with a node or a page field missing.
+fn page(node: &Value, connection: &str) -> Option<bool> {
+    let connection = node.get(connection)?;
+    if !connection
+        .get("nodes")?
+        .as_array()?
+        .iter()
+        .all(Value::is_object)
+    {
+        return None;
+    }
+    let more = |field: &str| {
         connection
-            .get("nodes")
-            .and_then(Value::as_array)
-            .is_some_and(|nodes| nodes.iter().all(Value::is_object))
-            && connection
-                .pointer("/pageInfo/hasNextPage")
-                .and_then(Value::as_bool)
-                == Some(false)
-            && connection
-                .pointer("/pageInfo/hasPreviousPage")
-                .and_then(Value::as_bool)
-                == Some(false)
-    })
+            .pointer(&format!("/pageInfo/{field}"))
+            .and_then(Value::as_bool)
+    };
+    let (next, previous) = (more("hasNextPage")?, more("hasPreviousPage")?);
+    Some(!next && !previous)
+}
+
+fn complete(node: &Value, connection: &str) -> bool {
+    page(node, connection) == Some(true)
 }
 
 fn text<'a>(node: &'a Value, field: &str) -> Result<&'a str> {

@@ -271,7 +271,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             let watching = watched(&item, person);
             let unread = watching
                 && (left.held.contains(number)
-                    || reason.is_some_and(|reason| readable(reason, reader)));
+                    || reason.is_some_and(|reason| readable(&item, reason, reader)));
             let finished = if unread {
                 facts.marks.mark(&stream, *number);
                 false
@@ -488,11 +488,19 @@ fn read_head_statuses<C: GithubApi + ?Sized>(
     }
 }
 
-/// Whether a later read can read the facts `reason` names: any but the required statuses of a
-/// token without the check permissions, which no read of that token reads.
-fn readable<C: GithubApi + ?Sized>(reason: UnreadReason, reader: &Reader<'_, C>) -> bool {
-    reason != UnreadReason::UnreadRequiredStatuses
-        || !reader.api.readiness_limited(reader.installation)
+/// Whether a later read can read the facts `reason` names of `item`: not a list longer than the
+/// page the item query asks for ([`Completeness::Cut`]), which every read asks for the same page
+/// of, nor the required statuses of a token ctx minted itself without the check permissions,
+/// which no read of that token reads. A token from the secret is never taken for one without
+/// them, so an item whose statuses GitHub refuses it stays marked.
+fn readable<C: GithubApi + ?Sized>(
+    item: &ItemFacts,
+    reason: UnreadReason,
+    reader: &Reader<'_, C>,
+) -> bool {
+    item.completeness != Completeness::Cut
+        && (reason != UnreadReason::UnreadRequiredStatuses
+            || !reader.api.readiness_limited(reader.installation))
 }
 
 fn unread_reason(item: &ItemFacts, found: &Kind) -> Option<UnreadReason> {
