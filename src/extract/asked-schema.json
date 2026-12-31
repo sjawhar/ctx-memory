@@ -192,13 +192,13 @@
         },
         "as_of": {"type": "string", "description": "YYYY-MM-DD."},
         "attendees": {"type": "array", "items": {"type": "string"}},
-        "event": {"type": "string"},
+        "event": {"type": "string", "description": "A meeting's Calendar event, by its pointer. For the one meeting that a message of the unit holds the notes or the transcript of, that message's pointer: code puts the event in its place. Empty for every other meeting, such as one that the notes only speak of."},
         "from_row": {
           "type": "object",
           "additionalProperties": false,
           "required": ["id", "row"],
           "properties": {"id": {"type": "string"}, "row": {"type": "string"}},
-          "description": "The action row of a given meeting record that the commitment comes from: the record's id and the row's, or both empty when it comes from none."
+          "description": "The action row of a given meeting record that the commitment comes from: the record's id and the row's, or both empty when it comes from none. A meeting that is a new record of the answer has no rows."
         }
       }
     },

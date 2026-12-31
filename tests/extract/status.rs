@@ -427,23 +427,23 @@ fn first_written(
     Ok((world, output))
 }
 
-/// [`answered`] with a quote its message does not hold, which code refuses.
-fn misquoted() -> Value {
-    let mut misquoted = answered();
-    if let Some(quote) = misquoted.pointer_mut("/records/0/evidence/0/quote") {
-        *quote = json!("The widget release has no date");
+/// [`answered`] with evidence from a message the unit does not hold, which code refuses.
+fn unheld() -> Value {
+    let mut unheld = answered();
+    if let Some(pointer) = unheld.pointer_mut("/records/0/evidence/0/pointer") {
+        *pointer = json!("slack:C0EXAMPLE01/1793009999.000100");
     }
-    misquoted
+    unheld
 }
 
 /// A first answer that only the check of its statuses refuses is written, without them, when no second
-/// answer can be: when code refuses it for a misquote, when it makes no tool call, and when its call
+/// answer can be: when code refuses it for a message the unit does not hold, when it makes no tool call, and when its call
 /// stops at `max_tokens`, is refused by the model or fails. The line names what the first answer lost,
 /// and nothing is asked again. A new record refused in the state it is written in anyway loses nothing,
 /// so no line names it.
 #[test]
 fn a_first_answer_is_written_when_the_second_cannot_be() -> Result<()> {
-    let misquoted = tool_answer(&misquoted(), "tool_use");
+    let unheld = tool_answer(&unheld(), "tool_use");
     let mut silent = tool_answer(&json!({}), "end_turn");
     if let Some(content) = silent.get_mut("content") {
         *content = json!([{"type": "text", "text": "The answer stands."}]);
@@ -451,15 +451,15 @@ fn a_first_answer_is_written_when_the_second_cannot_be() -> Result<()> {
     let refused = || (unsupported("r1"), Some("status-unsupported \"r1\""), "open");
     for (label, (code, second), paid, (check, left, status)) in [
         (
-            "extract-first-misquoted",
-            (200, misquoted.clone()),
+            "extract-first-unheld",
+            (200, unheld.clone()),
             3.0,
             refused(),
         ),
         ("extract-first-silent", (200, silent), 3.0, refused()),
         (
             "extract-first-whole",
-            (200, misquoted),
+            (200, unheld),
             3.0,
             (supported("r1"), None, "answered"),
         ),
@@ -547,7 +547,7 @@ fn a_first_answer_is_written_when_the_check_of_the_second_fails() -> Result<()> 
 #[test]
 fn a_first_answer_code_refuses_is_not_written_when_the_second_call_stops() -> Result<()> {
     let world = started("extract-first-refused")?;
-    world.model.answer(&misquoted())?;
+    world.model.answer(&unheld())?;
     world
         .model
         .raw(200, tool_answer(&answered(), "max_tokens"))?;

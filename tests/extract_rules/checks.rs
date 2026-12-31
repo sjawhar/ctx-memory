@@ -1,6 +1,8 @@
 //! What code checks in an answer before anything is written, each case with the answer that
 //! passes beside it.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
@@ -747,6 +749,136 @@ fn a_verdict_that_rests_on_a_state_left_out_loses_its_own() -> Result<()> {
 fn refused(thread: &Unit, answer: &Value) -> Result<Vec<Reason>> {
     let verdict = verdict::parse(answer).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
     Ok(check::check(thread, &verdict, &[], &Config::default()))
+}
+
+/// Words of the reply with the ones between them left out, which its text does not hold.
+const JOINED: &str = "The widget release launches as planned";
+
+/// A new record of `kind` at `key` that quotes `words` of the reply, with `fields` besides.
+fn minted(kind: &str, key: &str, words: &str, fields: &Value) -> Value {
+    let mut new = json!({
+        "key": key, "type": kind, "title": "The launch", "item": "The launch.", "owner": "Kim Lee",
+        "state": if kind == "meeting" { "held" } else { "open" },
+        "quotes": [{"pointer": REPLY, "quote": words}]
+    });
+    if let (Some(new), Some(fields)) = (new.as_object_mut(), fields.as_object()) {
+        new.extend(fields.clone());
+    }
+    new
+}
+
+/// A link to a row of a meeting the answer mints is dropped, since that meeting has no rows yet; one
+/// with the form of a given record's id stays, though a new record has the same key.
+#[test]
+fn only_a_row_link_to_a_meeting_being_minted_is_dropped() -> Result<()> {
+    for (key, kept) in [("launch-review", false), ("r1", true)] {
+        let mut answer = answered();
+        *answer.pointer_mut("/new_records").context("the list")? = json!([
+            minted("meeting", key, ANSWER, &json!({"attendees": ["Kim Lee"]})),
+            minted(
+                "commitment",
+                "announce-the-launch",
+                ANSWER,
+                &json!({"from_row": {"id": key, "row": "a1"}})
+            )
+        ]);
+        let verdict = verdict::parse(&answer).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+        let commitment = verdict.new_records.last().context("the commitment")?;
+        assert_eq!(commitment.from_row.is_some(), kept, "{key}");
+    }
+    Ok(())
+}
+
+/// A new meeting that goes, for a misquote, takes the link to its rows with it: the commitment beside
+/// it is left, and the rest passes.
+#[test]
+fn a_new_meeting_that_goes_leaves_no_row_link_behind() -> Result<()> {
+    let thread = question_unit()?;
+    let mut answer = answered();
+    *answer.pointer_mut("/new_records").context("the list")? = json!([
+        minted(
+            "meeting",
+            "launch-review",
+            JOINED,
+            &json!({"attendees": ["Kim Lee"]})
+        ),
+        minted(
+            "commitment",
+            "announce-the-launch",
+            ANSWER,
+            &json!({"from_row": {"id": "launch-review", "row": "a1"}})
+        )
+    ]);
+    let reasons = refused(&thread, &answer)?;
+    let kinds: Vec<_> = reasons.iter().map(|reason| reason.kind).collect();
+    assert_eq!(kinds, ["quote"], "{reasons:?}");
+    let (rest, _) = check::without_refused(&thread, &answer, &reasons).context("the rest")?;
+    let still = refused(&thread, &rest)?;
+    assert!(still.is_empty(), "{still:?}");
+    let rest = verdict::parse(&rest).map_err(|reasons| anyhow::anyhow!("{reasons:?}"))?;
+    let keys: Vec<&str> = rest.new_records.iter().map(|new| &*new.key).collect();
+    assert_eq!(keys, ["announce-the-launch"]);
+    Ok(())
+}
+
+/// A state refused for its age and for its quote goes once, and its words, which the message does not
+/// hold, do not stay as evidence. A field change and a row's outcome with such a quote go too, and
+/// those beside them stay.
+#[test]
+fn each_part_with_a_misquote_goes_and_the_parts_beside_it_stay() -> Result<()> {
+    let mut held = record(
+        "commitments/launch.md",
+        "commitment",
+        "completed",
+        (ROOT, ROOT_TEXT),
+    );
+    if let Some(held) = held.as_object_mut() {
+        held.insert("newest_elsewhere".to_owned(), json!("2026-10-30T11:00:01Z"));
+    }
+    let mut meeting = record("meetings/launch.md", "meeting", "held", (ROOT, ROOT_TEXT));
+    if let Some(meeting) = meeting.as_object_mut() {
+        meeting.insert(
+            "rows".to_owned(),
+            json!([{"id": "a1", "text": "Bo | Book the room", "open": true},
+                {"id": "a2", "text": "Kim | Tell the team", "open": true}]),
+        );
+    }
+    let thread = unit(&json!({
+        "messages": [
+            message(ROOT, "2026-10-30T10:00:00Z", "Ana Ortiz", "U0ANA", ROOT_TEXT),
+            message(REPLY, "2026-10-30T11:00:00Z", "Kim Lee", "U0KIM", REPLY_TEXT)
+        ],
+        "records": [held, meeting]
+    }))?;
+    let row = |row: &str, quote: &str| json!({"row": row, "outcome": "Done.", "pointer": REPLY, "quote": quote});
+    let answer = json!({
+        "records": [
+            {
+                "id": "r1", "evidence": [{"pointer": REPLY, "quote": ANSWER, "bears": "progress"}],
+                "state": "open", "state_pointer": REPLY, "state_quote": JOINED,
+                "changes": [
+                    {"field": "owner", "value": "Bo Berg", "pointer": ROOT, "quote": JOINED},
+                    {"field": "waiting_on", "value": ["Ana Ortiz"], "pointer": ROOT, "quote": ROOT_TEXT}
+                ]
+            },
+            {"id": "r2", "evidence": [], "rows": [row("a1", JOINED), row("a2", ANSWER)]}
+        ],
+        "new_records": [],
+        "dispositions": []
+    });
+    let reasons = refused(&thread, &answer)?;
+    let kinds: BTreeSet<_> = reasons.iter().map(|reason| reason.kind).collect();
+    assert_eq!(kinds, BTreeSet::from(["quote", "undone"]), "{reasons:?}");
+    assert_eq!(
+        left(&thread, &answer, &reasons)?,
+        Some((vec!["waiting_on".to_owned()], vec![ANSWER.to_owned()]))
+    );
+    let (rest, _) = check::without_refused(&thread, &answer, &reasons).context("the rest")?;
+    assert_eq!(
+        rest.pointer("/records/1/rows"),
+        Some(&json!([row("a2", ANSWER)]))
+    );
+    Ok(())
 }
 
 /// The fields the first record's verdict still changes and the words it still quotes once what

@@ -188,3 +188,114 @@ fn a_meeting_minted_from_a_calendar_event_cites_it_in_its_sources() -> Result<()
     assert!(!record.contains(EVENT_QUOTE), "{record}");
     Ok(())
 }
+
+/// Gemini's notes of the weekly sync, which name the event by its title and time.
+const NOTES: &str = "drive:1WeeklySyncNotesExample0000";
+const NOTES_TEXT: &str = "Kim Lee and Bo Chen agreed to freeze the release branch on Monday.";
+const NOTES_QUOTE: &str = "agreed to freeze the release branch on Monday";
+/// The tool the call for an answer forces; the check of its statuses forces another.
+const TOOL: &str = "submit_verdicts";
+
+/// The notes, titled `title`, in a window with the event.
+fn notes_window(world: &World, title: &str) -> Result<()> {
+    world.window(
+        W,
+        &[
+            (
+                "calendar",
+                json!({
+                    "pointer": EVENT, "stream": "primary", "ts": "2026-10-30T17:30:00Z",
+                    "label": "primary", "author": "Kim Lee", "author_id": "kim@example.com",
+                    "title": "Weekly sync", "text": EVENT_TEXT,
+                    "aliases": ["weeklysync0000_20261030T173000Z"]
+                }),
+            ),
+            (
+                "drive",
+                json!({
+                    "pointer": NOTES, "stream": "drive", "ts": "2026-10-30T18:05:00Z",
+                    "label": "application/vnd.google-apps.document", "author": "Kim Lee",
+                    "author_id": "kim@example.com", "title": title, "text": NOTES_TEXT
+                }),
+            ),
+        ],
+    )
+}
+
+/// A meeting minted from its notes takes the event ctx matched the notes to when the answer names the
+/// notes as its `event`: the unit shows the model no address of an event that no record cites. Notes
+/// that match no event, and a title given as the event, make a record with none. The commitment
+/// beside it is written from the first answer, though it names a row of the meeting, which has none
+/// yet.
+#[test]
+fn a_meeting_minted_from_its_notes_takes_the_event_they_match() -> Result<()> {
+    for (name, title, given, event) in [
+        (
+            "matched",
+            "Weekly sync - 2026/10/30 10:30 PDT - Notes by Gemini",
+            NOTES,
+            Some(EVENT),
+        ),
+        (
+            "titled",
+            "Weekly sync - 2026/10/30 10:30 PDT - Notes by Gemini",
+            "Weekly sync",
+            None,
+        ),
+        (
+            "unmatched",
+            "Another sync - 2026/10/30 10:30 PDT - Notes by Gemini",
+            NOTES,
+            None,
+        ),
+    ] {
+        let mut world = World::new(&format!("extract-notes-mint-{name}"))?;
+        notes_window(&world, title)?;
+        world.start()?;
+        world.model.answer(&json!({
+            "records": [],
+            "new_records": [{
+                "key": "2026-10-30-weekly-sync", "type": "meeting",
+                "title": "Weekly sync 2026-10-30", "item": "The weekly sync of the release team.",
+                "state": "held", "date": "2026-10-30", "attendees": ["Kim Lee", "Bo Chen"],
+                "event": given, "quotes": [{"pointer": NOTES, "quote": NOTES_QUOTE}]
+            }, {
+                "key": "freeze-the-release-branch", "type": "commitment",
+                "title": "Freeze the release branch", "item": "Freeze the release branch.",
+                "owner": "Kim Lee", "state": "open",
+                "from_row": {"id": "2026-10-30-weekly-sync", "row": "a1"},
+                "quotes": [{"pointer": NOTES, "quote": NOTES_QUOTE}]
+            }],
+            "dispositions": []
+        }))?;
+
+        let output = world.extract(&["--session", "test-run", NOTES])?;
+
+        assert_eq!(output.exit_code, 0, "{name}: {output:?}");
+        assert_eq!(outcome(&output, NOTES)?, "written", "{name}: {output:?}");
+        let answers = world
+            .model
+            .requests()?
+            .iter()
+            .filter(|(_, request)| request.pointer("/tool_choice/name") == Some(&json!(TOOL)))
+            .count();
+        assert_eq!(answers, 1, "{name}: {output:?}");
+        assert!(
+            world
+                .read("commitments/freeze-the-release-branch.md")?
+                .contains(NOTES_QUOTE),
+            "{name}"
+        );
+        let record = world.read(MEETING)?;
+        let lines =
+            event.map(|event| format!("\nevent: \"{event}\"\nseries: \"weeklysync0000\"\n"));
+        match lines {
+            Some(lines) => assert!(record.contains(&lines), "{name}: {record}"),
+            None => assert!(
+                !record.contains("\nevent:") && !record.contains("\nseries:"),
+                "{name}: {record}"
+            ),
+        }
+    }
+    Ok(())
+}

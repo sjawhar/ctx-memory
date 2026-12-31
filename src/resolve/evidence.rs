@@ -877,6 +877,22 @@ pub(crate) fn plain(text: &str) -> String {
     normalise_piece(text)
 }
 
+/// The longest start of `quote` that `text` holds, when it does not hold the whole: the words of its
+/// first part that is not there, as [`quote_holds`] normalises both. None when the text does not
+/// hold that part's first [`FRAGMENT_WORDS`] words in order.
+pub(crate) fn quote_starts(text: &str, quote: &str) -> Option<String> {
+    let quote = normalise_quote_text(quote);
+    let text = normalise_piece(text);
+    let words: Vec<&str> = fragments(&quote)
+        .find(|part| !text.contains(part))?
+        .split(' ')
+        .collect();
+    (FRAGMENT_WORDS..words.len())
+        .rev()
+        .filter_map(|held| Some(words.get(..held)?.join(" ")))
+        .find(|start| text.contains(start.as_str()))
+}
+
 /// `text` as a quote is compared: trimmed, and read as [`normalise_piece`] reads it.
 fn normalise_quote_text(text: &str) -> String {
     normalise_piece(text).trim().to_owned()

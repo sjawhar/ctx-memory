@@ -1041,3 +1041,83 @@ fn gemini_notes_join_an_event_whose_span_holds_their_time() -> Result<()> {
     );
     Ok(())
 }
+
+/// The unit names the event of a transcript or of notes only when one event fits, since a new meeting
+/// record takes it: a second event at the same time leaves a transcript none, and one of the same
+/// title leaves the notes none too. The series is still found by the nearest. Control: the same event
+/// held in a second calendar is one event.
+#[test]
+fn the_unit_names_an_event_only_when_one_fits() -> Result<()> {
+    const TRANSCRIPT: &str = "1transcript00000000000000000";
+    const NOTES: &str = "1notes0000000000000000000000";
+    for (second, transcript, titled) in [
+        (None, true, true),
+        (
+            Some((
+                "gcal:primary/design0review_20261030T171500Z",
+                "Design review",
+            )),
+            false,
+            true,
+        ),
+        (
+            Some(("gcal:primary/other0sync00_20261030T171500Z", "Weekly sync")),
+            false,
+            false,
+        ),
+        (
+            Some(("gcal:team/stand0series_20261030T173000Z", "Weekly sync")),
+            true,
+            true,
+        ),
+    ] {
+        let f = Fixture::new()?;
+        standup(&f)?;
+        if let Some((pointer, title)) = second {
+            let start = if pointer.ends_with("T171500Z") {
+                "2026-10-30T17:15:00Z"
+            } else {
+                "2026-10-30T17:30:00Z"
+            };
+            f.window(
+                "20261030T171000Z-0000",
+                &[(
+                    "calendar",
+                    event(pointer, start, "2026-10-30T18:00:00Z", title),
+                )],
+            )?;
+        }
+        let at = "2026-10-30T17:35:00Z";
+        let title = "Weekly sync - 2026/10/30 10:30 PDT - Notes by Gemini";
+        f.window(
+            "20261030T190000Z-0000",
+            &[
+                (
+                    "drive",
+                    notes(TRANSCRIPT, TRANSCRIPTS, at, "Transcript", "Ada: on track."),
+                ),
+                ("drive", notes(NOTES, "drive", at, title, NOTES_TEXT)),
+            ],
+        )?;
+        for (id, named) in [(TRANSCRIPT, transcript), (NOTES, titled)] {
+            let key = format!("drive:{id}");
+            let (unit, _) = f.unit(&key, &[])?;
+            let event = unit
+                .get("events")
+                .and_then(|events| events.get(&key))
+                .and_then(|matched| matched.get("event"))
+                .and_then(Value::as_str);
+            assert_eq!(event.is_some(), named, "{second:?} {id}: {unit}");
+            assert!(
+                event.is_none_or(|event| event.ends_with("/stand0series_20261030T173000Z")),
+                "{second:?} {id}: {event:?}"
+            );
+            assert_eq!(
+                series_candidates(&unit)?,
+                own_and_earlier(),
+                "{second:?} {id}: {unit}"
+            );
+        }
+    }
+    Ok(())
+}

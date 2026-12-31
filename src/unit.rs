@@ -150,6 +150,10 @@ pub struct Unit {
     pub context: Option<WindowContext>,
     /// Whether the answer was left out because the caller may not read it.
     pub context_withheld: bool,
+    /// The Calendar event of each new message that is a meeting's notes, transcript or event, by the
+    /// message's pointer; none for a message that more than one event fits.
+    #[serde(default)]
+    pub events: BTreeMap<String, joins::Matched>,
     /// The Gemini notes that matched no event, and why.
     pub zone_misses: Vec<joins::ZoneMiss>,
     /// The thread's ledger entry, if it has one.
@@ -522,6 +526,7 @@ pub fn build(
         series: series(&sources, &eligible)?,
         context: context_answer,
         context_withheld,
+        events: joined.events,
         zone_misses: joined.zone_misses,
         ledger: entry,
     };
