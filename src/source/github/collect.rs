@@ -2326,8 +2326,8 @@ fn read_follow_up<C: GithubApi + ?Sized>(
 /// history. A run that reads an item changed after the window end holds the item's text for a
 /// later window, yet moves the item's read point, or its repository's cursor, to the window end,
 /// so a text or review written shortly before that point can be one no window delivered. A day
-/// is longer than the window a run on schedule reads, and it counts from the read point, not
-/// from now, so a run after an outage keeps it.
+/// covers a text held for one window or a few; one held until its opening is further than that
+/// from the next read point, after an outage or by a change in every gap, is history.
 pub(super) const HISTORY_MARGIN: chrono::Duration = chrono::Duration::days(1);
 
 /// Whether a message written at `written`, of an item read from `since`, is history: written
