@@ -139,6 +139,10 @@ pub(super) struct FakeGithub {
     /// What it answers of a pull request's head from the second read on, when GitHub answers
     /// a later read differently: a merge state it had not worked out the first time.
     pub(super) heads_again: RefCell<BTreeMap<String, Value>>,
+    /// What the GraphQL API answers to a query for a later page of a head's check contexts, by
+    /// pull request (`owner/name#n`) and the page's cursor: `owner/name#n@<cursor>`. A page
+    /// with no entry is answered as an item query, without the contexts.
+    pub(super) context_pages: RefCell<BTreeMap<String, Value>>,
     /// Errors the GraphQL API answers to every fact query, with no data, when set.
     pub(super) fact_errors: RefCell<Option<Value>>,
     /// Whether the token lacks the check and status permissions.
@@ -254,6 +258,16 @@ impl FakeGithub {
                 .and_then(|n| n.as_str().map(str::to_owned))
                 .unwrap_or_default(),
         );
+        // A later page of a head's check contexts, which a query asks for after `after`.
+        if let (Some(after), Some(number)) = (
+            variable("after").and_then(|after| after.as_str().map(str::to_owned)),
+            variable("i0").and_then(|number| number.as_u64()),
+        ) {
+            let key = format!("{repository}#{number}@{after}");
+            if let Some(page) = self.context_pages.borrow().get(&key) {
+                return json!({"data": {"repository": {"i0": page}}});
+            }
+        }
         let mut nodes = serde_json::Map::new();
         for index in 0.. {
             let Some(number) = variable(&format!("i{index}")).and_then(|n| n.as_u64()) else {

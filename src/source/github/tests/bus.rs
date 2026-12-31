@@ -2111,6 +2111,136 @@ fn an_item_whose_facts_a_read_leaves_unread_is_read_by_the_next_fetch() -> Resul
     Ok(())
 }
 
+/// Page `page` of a head's check contexts as GitHub answers it: one check the branch does not
+/// require, and a page after it when `more`.
+fn context_page(page: u32, more: bool) -> Value {
+    use super::requests::HEAD;
+    json!({"headRefOid": HEAD, "commits": {"nodes": [{"commit": {"oid": HEAD,
+        "statusCheckRollup": {"contexts": {
+            "pageInfo": {"hasNextPage": more, "hasPreviousPage": true,
+                "endCursor": format!("page-{}", page + 1)},
+            "nodes": [{"__typename": "CheckRun", "name": format!("lint-{page}"),
+                "status": "COMPLETED", "conclusion": "SUCCESS",
+                "completedAt": "2026-10-25T11:00:00Z", "isRequired": false}]}}}}]}})
+}
+
+/// How many queries asked GitHub for a later page of the check contexts of pull request
+/// `number` in example-org/tasks.
+fn context_page_reads(git: &FakeGithub, number: u64) -> usize {
+    git.graphql_log
+        .borrow()
+        .iter()
+        .filter(|request| {
+            request.pointer("/variables/after").is_some()
+                && request.pointer("/variables/n").and_then(Value::as_str) == Some("tasks")
+                && request.pointer("/variables/i0").and_then(Value::as_u64) == Some(number)
+        })
+        .count()
+}
+
+/// The items the marks of `stream` in the source's state name: each unread, and each a read
+/// finished whose window the next run does not yet know was stored.
+fn marked(request: &FetchRequest, stream: &str) -> Result<BTreeSet<u64>> {
+    let state: Value = serde_json::from_slice(&std::fs::read(request.state_dir.join(STATE_FILE))?)?;
+    let marks = state.pointer(&format!("/unread_items/{}", stream.replace('/', "~1")));
+    Ok(["/unread", "/read/items"]
+        .into_iter()
+        .filter_map(|pointer| marks.and_then(|marks| marks.pointer(pointer)))
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_u64)
+        .collect())
+}
+
+/// Marked pull requests whose check contexts the fact budget cannot read in one run take turns:
+/// the run after one whose budget ran out in a head's context pages begins its reads at the next
+/// head the budget cut, not at the same head again. Pull requests 51 and 52 wait on the person
+/// alone as code owner; 51's head has two more pages of contexts and 52's one, and the budget of
+/// three queries pays for the item query, the head query and one page. The first fetch reads
+/// 51's second page and marks both; the second reads 52 first, which its one page finishes, so
+/// its review request is stored; the third, handed the second's cursor, drops 52's mark. The
+/// second and third fetches each cut one head, 51, which moves no resume point.
+#[test]
+fn a_head_whose_context_pages_the_budget_cut_gives_way_to_the_next() -> Result<()> {
+    use super::requests::{changed, fact_head, owner_pull, HEAD};
+    scenario(
+        "a_head_whose_context_pages_the_budget_cut_gives_way_to_the_next",
+        |now| {
+            let written = now - TimeDelta::minutes(4);
+            let rows = [51, 52]
+                .into_iter()
+                .map(|issue| issue_comment(written, written - TimeDelta::seconds(5), issue))
+                .collect();
+            (live(now), rows)
+        },
+        |now| {
+            let (mut request, git) = fixture(now)?;
+            let config = GithubConfig {
+                facts_query_budget: 3,
+                ..watching_config()
+            };
+            for (number, pages) in [(51, 3), (52, 2)] {
+                let key = format!("example-org/tasks#{number}");
+                git.items
+                    .borrow_mut()
+                    .insert(key.clone(), owner_pull(number));
+                let head = changed(
+                    fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+                    "/commits/nodes/0/commit/statusCheckRollup/contexts/pageInfo",
+                    json!({"hasNextPage": true, "hasPreviousPage": false, "endCursor": "page-2"}),
+                )?;
+                git.heads.borrow_mut().insert(key.clone(), head);
+                for page in 2..=pages {
+                    git.context_pages.borrow_mut().insert(
+                        format!("{key}@page-{page}"),
+                        context_page(page, page < pages),
+                    );
+                }
+            }
+            let ready = format!("{STREAM}#52/review-request/");
+            let mut requests = 0;
+            let mut resumes = Vec::new();
+            let ends = [
+                now - TimeDelta::minutes(3),
+                now - TimeDelta::minutes(2),
+                now - TimeDelta::seconds(100),
+            ];
+            for end in ends {
+                request.window_end = end;
+                let read = run(&git, &request, &config)?;
+                requests += pointers(&read)
+                    .iter()
+                    .filter(|pointer| pointer.starts_with(&ready))
+                    .count();
+                resumes.push(
+                    super::requests::watch_file(&request)?
+                        .get("resume")
+                        .cloned(),
+                );
+                request = next_request(&request, &read)?;
+            }
+            assert_eq!(
+                (
+                    resumes,
+                    marked(&request, STREAM)?,
+                    context_page_reads(&git, 52),
+                    requests
+                ),
+                (
+                    vec![Some(json!([STREAM, 52])), None, None],
+                    BTreeSet::from([51]),
+                    1,
+                    1
+                ),
+                "each fetch's resume point, the marks the third fetch left, the reads of 52's \
+                 second page of contexts, and the review requests of 52 stored"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
 /// An installed repository's window dropped because a delivery's object changed after its end
 /// keeps the marks its read cleared, and the watch entries it let go, so the next fetch reads
 /// those items again. Issue 111, assigned to the person, is marked when the first fetch's budget

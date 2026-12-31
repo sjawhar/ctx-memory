@@ -178,13 +178,14 @@ impl ItemReads<'_> {
 /// that waits on the person alone as code owner. Each query costs one unit of the run's
 /// budget; an item the budget does not reach, or whose query GitHub did not answer, stays on
 /// the watch list for the next fetch, with a warning, and the next fetch's reads begin at the
-/// first item, from the watch list's resume point on, that the budget did not reach. Each item
-/// read becomes a review-request record when its request needs the person, and an assigned
-/// record while it is open and assigned to the person; it stays on the watch list while a
-/// review is pending from the person, and leaves it otherwise, as an item GitHub no longer
-/// has does. An item the read leaves a fact of unread is marked for the next read
-/// ([`RunMarks::mark`]). A marked item it reads in full keeps its mark and its watch entry until
-/// a later run knows the read's window was stored ([`RunMarks::read_in_full`]).
+/// first item, from the watch list's resume point on, that the budget did not reach, among
+/// them each head whose pages of check contexts it cut but the first ([`Left::resume`]). Each
+/// item read becomes a review-request record when its request needs the person, and an
+/// assigned record while it is open and assigned to the person; it stays on the watch list
+/// while a review is pending from the person, and leaves it otherwise, as an item GitHub no
+/// longer has does. An item the read leaves a fact of unread is marked for the next read
+/// ([`RunMarks::mark`]). A marked item it reads in full keeps its mark and its watch entry
+/// until a later run knows the read's window was stored ([`RunMarks::read_in_full`]).
 pub(super) fn follow_items<C: GithubApi + ?Sized>(
     repo: &Repo,
     scheme: &str,
@@ -259,9 +260,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             let found = kind(&item, item.read_head.as_ref(), people);
             let reason = unread_reason(&item, &found);
             if let Some(reason) = reason {
-                if matches!(reason, UnreadReason::RestBudget) {
-                    left.held.insert(*number);
-                }
+                left.item(*number, reason);
                 *gaps.entry(reason).or_default() += 1;
             }
             request_lines(&stream, &item, &found, &mut followed.requests);
@@ -324,12 +323,16 @@ fn hold_chunk(facts: &mut FactsRun<'_>, stream: &str, chunk: &[u64], active: &BT
 }
 
 /// The items one read left unread: each whose facts a spent budget or an unanswered query left
-/// for a later run, among them each the spent budget reached no query for, and how many of
-/// them the budget left (`unread`) or GitHub did not answer (`unanswered`).
+/// for a later run, among them each the spent budget reached no query for, each pull request
+/// whose head's pages of check contexts it cut, and how many of them the budget left (`unread`)
+/// or GitHub did not answer (`unanswered`).
 #[derive(Default)]
 struct Left {
     held: BTreeSet<u64>,
     unreached: Vec<u64>,
+    /// Each pull request whose head's pages of check contexts the spent budget cut, in the order
+    /// the head reads took.
+    cut: Vec<u64>,
     unread: usize,
     unanswered: usize,
 }
@@ -352,9 +355,26 @@ impl Left {
         self.held.extend(named);
     }
 
+    /// Notes item `number`, whose facts the read left unread for `reason`: one the REST budget
+    /// left is held, and a head whose pages of check contexts the GraphQL budget cut is noted
+    /// in the order the head reads took ([`Self::resume`]).
+    fn item(&mut self, number: u64, reason: UnreadReason) {
+        match reason {
+            UnreadReason::RestBudget => {
+                self.held.insert(number);
+            }
+            UnreadReason::GraphqlBudget => self.cut.push(number),
+            _ => {}
+        }
+    }
+
     /// Makes the first item the budget did not reach, counting from the watch list's resume
     /// point round the repository's item numbers, where the next run's reads begin, unless a
-    /// repository read before this one already left the run's first.
+    /// repository read before this one already left the run's first. A head whose pages of
+    /// check contexts the budget cut counts as one it did not reach, but for the first such
+    /// head: that one had what the budget left once the heads before it were read, so the next
+    /// run begins at the head after it rather than at it again, and a single such head moves
+    /// nothing.
     fn resume(&self, facts: &mut FactsRun<'_>, stream: &str) {
         let from = facts
             .watch
@@ -364,6 +384,7 @@ impl Left {
         if let Some(&number) = self
             .unreached
             .iter()
+            .chain(self.cut.iter().skip(1))
             .min_by_key(|number| (**number < from, **number))
         {
             facts
