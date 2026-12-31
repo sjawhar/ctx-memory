@@ -128,9 +128,9 @@ impl Store {
     }
 
     /// Stores a window under its retention policy. Existing noted versions are read back before
-    /// a message is held whole. A context copy is not a delivery: the version it holds takes the
-    /// newest window that delivered any version of the message as new, or none when no window
-    /// did. The count is the versions added.
+    /// a message is held whole. A context copy is not a delivery, so it gives its version no
+    /// window; a delivery of a version stored before keeps the newer of its two windows. The
+    /// count is the versions added.
     fn put(
         &self,
         source: &str,
@@ -210,13 +210,11 @@ impl Store {
                 .context("preparing record insertion")?;
             let mut touch = transaction
                 .prepare(
-                    "UPDATE record SET last_seen = ?3, window = COALESCE(?4, window)
-                     WHERE pointer = ?1 AND version = ?2 AND last_seen < ?3",
+                    "UPDATE record SET last_seen = MAX(last_seen, ?3),
+                         window = COALESCE(MAX(window, ?4), window, ?4)
+                     WHERE pointer = ?1 AND version = ?2",
                 )
                 .context("preparing record refresh")?;
-            let mut delivering = transaction
-                .prepare("SELECT MAX(window) FROM record WHERE pointer = ?1")
-                .context("preparing the delivering window lookup")?;
             let mut inserted = 0;
             for (place, (record, held)) in records.iter().zip(held).enumerate() {
                 let scheme = Self::record_scheme(record)?;
@@ -257,18 +255,10 @@ impl Store {
                 }
                 let json = serde_json::to_string(record)
                     .with_context(|| format!("serializing record {}", record.pointer))?;
-                // A window that holds a message only as context did not deliver it: the version
-                // takes the newest window that delivered any version of the message, or none when
-                // no window did, whether this stores the version or refreshes it.
-                let delivered_in: Option<String> = if record.context {
-                    delivering
-                        .query_row(params![record.pointer], |row| row.get(0))
-                        .with_context(|| {
-                            format!("reading the window that delivered {}", record.pointer)
-                        })?
-                } else {
-                    window.map(str::to_owned)
-                };
+                // A window that holds a message only as context did not deliver it, so it gives
+                // the version no window: a read gives the message the newest window that
+                // delivered any of its versions ([`super::Stored::window`]).
+                let delivered_in = (!record.context).then_some(window).flatten();
                 let added = insert
                     .execute(params![
                         record.pointer,

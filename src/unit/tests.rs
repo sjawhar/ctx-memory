@@ -424,6 +424,139 @@ fn a_context_version_held_again_takes_a_later_delivery_of_the_message() -> Resul
     result
 }
 
+/// The store of `context` loaded while the window `id` cannot be read: the load leaves `id`
+/// unread, and the next load reads it after every other window.
+fn loaded_without(context: &Context, id: &str) -> Result<Store> {
+    let data = context.data()?;
+    std::fs::write(data.windows().join(id).join("records.jsonl"), b"{\n")?;
+    Store::load(data, context.state()?, &Keep::of(context)?)
+}
+
+/// A Slack thread's parent whose delivering window the store reads only after a later window
+/// that holds an edit of it as context: the message keeps the window that delivered it, so the
+/// unit gives it as new and covers that window.
+#[test]
+fn a_parent_delivered_in_a_window_read_late_keeps_that_window() -> Result<()> {
+    const PARENT: &str = "slack:C0EXAMPLE01/1729850000.000100";
+    let root = scratch("late-delivery")?;
+    let result = (|| -> Result<()> {
+        let data = ruleless_tree(&root)?;
+        let slack = |text: &str| Record {
+            stream: "C0EXAMPLE01".to_owned(),
+            label: Some("general".to_owned()),
+            ..comment(PARENT, "ada", text, 1)
+        };
+        let delivered = [slack("who has the gear?")];
+        sourced_window(&data, PEOPLE, 10, "slack", &delivered)?;
+        let mut edited = slack("who has the small gear?");
+        edited.context = true;
+        sourced_window(&data, BOT_HERE, 11, "slack", &[edited])?;
+        let context = Context::open_isolated(&root, &root.join("state"))?;
+        let early = loaded_without(&context, PEOPLE)?
+            .stored(PARENT)?
+            .context("the parent is stored")?;
+        assert_eq!(
+            early.window, None,
+            "the first load reads only the context copy"
+        );
+        sourced_window(&data, PEOPLE, 10, "slack", &delivered)?;
+        let store = Store::load(context.data()?, context.state()?, &Keep::of(&context)?)?;
+        let stored = store.stored(PARENT)?.context("the parent is stored")?;
+        let unit = build(&context, PARENT, OPTIONS, ContextAccess::Withheld)?;
+        assert_eq!(
+            (stored.record.text.as_str(), stored.window.as_deref()),
+            ("who has the small gear?", Some(PEOPLE))
+        );
+        assert_eq!(new_in_unit(&context, PARENT, &[PARENT])?, [Some(true)]);
+        assert_eq!(unit.covered_through.as_deref(), Some(PEOPLE));
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root)?;
+    result
+}
+
+/// A GitHub item's text delivered by a window the store reads only after a later window that
+/// holds the same version as context: the delivery gives that version its window, so the unit
+/// gives the text as new.
+#[test]
+fn a_version_held_as_context_takes_a_delivery_read_later() -> Result<()> {
+    let root = scratch("late-same-version")?;
+    let result = (|| -> Result<()> {
+        let data = ruleless_tree(&root)?;
+        let delivered = [comment(ITEM, "ada", "the widget needs a new gear", 1)];
+        window(&data, PEOPLE, 10, &delivered)?;
+        window(
+            &data,
+            BOT_HERE,
+            11,
+            &[
+                item_as_context(),
+                comment(PERSON, "ada", "the gear is in", 11),
+            ],
+        )?;
+        let context = Context::open_isolated(&root, &root.join("state"))?;
+        let early = loaded_without(&context, PEOPLE)?
+            .stored(ITEM)?
+            .context("the item is stored")?;
+        assert_eq!(
+            early.window, None,
+            "the first load reads only the context copy"
+        );
+        window(&data, PEOPLE, 10, &delivered)?;
+        let store = Store::load(context.data()?, context.state()?, &Keep::of(&context)?)?;
+        assert_eq!(
+            store
+                .stored(ITEM)?
+                .context("the item is stored")?
+                .window
+                .as_deref(),
+            Some(PEOPLE)
+        );
+        assert_eq!(
+            new_in_unit(&context, ITEM, &[ITEM, PERSON])?,
+            [Some(true), Some(true)]
+        );
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root)?;
+    result
+}
+
+/// One version delivered by two windows, the older of which a later fetch wrote, as a replay of
+/// it does, and the store reads last: the version keeps the newer window.
+#[test]
+fn a_version_delivered_again_by_an_older_window_keeps_the_newer_window() -> Result<()> {
+    let root = scratch("older-window-later")?;
+    let result = (|| -> Result<()> {
+        let data = ruleless_tree(&root)?;
+        let delivered = [comment(ITEM, "ada", "the widget needs a new gear", 1)];
+        window(&data, PEOPLE, 12, &delivered)?;
+        window(&data, BOT_HERE, 11, &delivered)?;
+        let context = Context::open_isolated(&root, &root.join("state"))?;
+        let early = loaded_without(&context, PEOPLE)?
+            .stored(ITEM)?
+            .context("the item is stored")?;
+        assert_eq!(
+            early.window.as_deref(),
+            Some(BOT_HERE),
+            "the first load reads only the newer window"
+        );
+        window(&data, PEOPLE, 12, &delivered)?;
+        let store = Store::load(context.data()?, context.state()?, &Keep::of(&context)?)?;
+        assert_eq!(
+            store
+                .stored(ITEM)?
+                .context("the item is stored")?
+                .window
+                .as_deref(),
+            Some(BOT_HERE)
+        );
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root)?;
+    result
+}
+
 /// A unit build, a stamp's read of the thread and the test of whether a cited thread has a
 /// unit of its own read no window for a message the reader's eligibility rule noted: that
 /// rule drops it, so only its window counts, and the index's note holds the window. Each

@@ -97,10 +97,17 @@ pub(super) fn note_stuck(conn: &Connection, pointer: &str, window: &str) -> Resu
 }
 
 /// The newest of `rows` for each pointer: the version seen last, the later in a whole replay's
-/// order on a tie, as a whole index's read of its newest row picks it.
+/// order on a tie, as a whole index's read of its newest row picks it, with the newest window
+/// that delivered any of the pointer's versions, as a whole index's read gives it
+/// ([`super::Stored::window`]).
 fn newest_of(rows: Vec<Row>) -> BTreeMap<String, Row> {
     let mut newest = BTreeMap::<String, Row>::new();
+    let mut delivering = BTreeMap::<String, String>::new();
     for row in rows {
+        let window = delivering.entry(row.record.pointer.clone()).or_default();
+        if row.window > *window {
+            row.window.clone_into(window);
+        }
         match newest.entry(row.record.pointer.clone()) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(row);
@@ -110,6 +117,11 @@ fn newest_of(rows: Vec<Row>) -> BTreeMap<String, Row> {
                     entry.insert(row);
                 }
             }
+        }
+    }
+    for (pointer, row) in &mut newest {
+        if let Some(window) = delivering.remove(pointer) {
+            row.window = window;
         }
     }
     newest
@@ -287,14 +299,15 @@ pub struct ThreadMessages {
 #[derive(Debug)]
 pub struct ThreadHeld {
     /// The messages of [`ThreadMessages::held`], each with the source that stored it and the
-    /// window that last delivered it.
+    /// newest window that delivered any of its versions ([`Stored::window`]).
     pub held: Vec<Stored>,
     /// [`ThreadMessages::dropped`].
     pub dropped: usize,
-    /// The newest window that last delivered one of the messages [`ThreadHeld::dropped`]
-    /// counts, taken from their notes: the reader's rule drops each of them, so its window is
-    /// all a reader needs of it, and no window is read for it. A note keeps the window it
-    /// records even when that window was removed or edited by hand, as the count keeps it.
+    /// The newest window that delivered any version of one of the messages
+    /// [`ThreadHeld::dropped`] counts, taken from their notes: the reader's rule drops each of
+    /// them, so its window is all a reader needs of it, and no window is read for it. A note keeps
+    /// the window it records even when that window was removed or edited by hand, as the count
+    /// keeps it.
     pub dropped_window: Option<String>,
 }
 
@@ -573,7 +586,9 @@ impl Store {
             let (count, dropped_window): (i64, Option<String>) = self
                 .conn
                 .prepare_cached(
-                    "SELECT COUNT(*), MAX(COALESCE(delivered_window, window))
+                    "SELECT COUNT(*), MAX((
+                         SELECT MAX(COALESCE(delivered_window, window)) FROM dropped
+                         WHERE pointer = newest.pointer))
                      FROM dropped AS newest
                      WHERE thread_key = ?1
                        AND rowid = (
