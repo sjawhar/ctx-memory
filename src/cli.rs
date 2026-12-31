@@ -285,7 +285,8 @@ pub enum Command {
     /// server, with no model call.
     Settle(crate::settle::SettleArgs),
     /// Extract threads through the server: build each thread's unit, make one model call,
-    /// check the answer and write the thread's records in one stamped change.
+    /// check the answer, check the statuses it gives in a second call, and write the thread's
+    /// records in one stamped change.
     Extract(ExtractArgs),
     /// Forward requests on loopback to a model gateway using the job's identity.
     ModelProxy {

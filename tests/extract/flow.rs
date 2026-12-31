@@ -70,9 +70,10 @@ fn metadata_extract_retries_a_refused_token_and_writes_the_answer() -> Result<()
 /// A settled question is written in one change: the record's status, its new quote with the
 /// colleague's tier, and one `## Changes` line; the change carries the stamp, so the server
 /// writes the thread's `written` entry with the commit, whose trailers name the thread and the
-/// extractor. The call prints one `message_end` line in the shape the cost and refusal filters
-/// read, with the cost the model file's prices give and no `covered_through`, and the thread ends
-/// with `{"type":"extract_end","thread":<key>,"covered_through":<window>}`.
+/// extractor. The call, and the one that checks its status, print one `message_end` line each in
+/// the shape the cost and refusal filters read, with the cost the model file's prices give and no
+/// `covered_through`, and the thread ends with
+/// `{"type":"extract_end","thread":<key>,"covered_through":<window>}`.
 #[test]
 fn a_settled_question_is_written_in_one_stamped_change() -> Result<()> {
     let mut world = World::new("extract-written")?;
@@ -84,8 +85,8 @@ fn a_settled_question_is_written_in_one_stamped_change() -> Result<()> {
     assert_eq!(world.model.calls()?, 1);
 
     let lines = message_ends(&output);
-    let [line] = lines.as_slice() else {
-        anyhow::bail!("one message_end line, not {lines:?}");
+    let [line, _] = lines.as_slice() else {
+        anyhow::bail!("two message_end lines, not {lines:?}");
     };
     assert_eq!(line.get("session"), Some(&json!("test-run.t1")), "{line}");
     assert_eq!(line.get("thread"), Some(&json!(ROOT_Q)), "{line}");
@@ -145,7 +146,7 @@ fn a_settled_question_is_written_in_one_stamped_change() -> Result<()> {
     );
     assert_eq!(extractor.len(), 64, "{extractor}");
     assert_eq!(outcome(&output, ROOT_Q)?, "written");
-    assert_eq!(summary_field(&output, ROOT_Q, "calls")?, "1");
+    assert_eq!(summary_field(&output, ROOT_Q, "calls")?, "2");
     assert_eq!(summary_field(&output, ROOT_Q, "puts")?, "1");
     assert_eq!(summary_field(&output, ROOT_Q, "covered_through")?, W1);
     assert_eq!(covered(&output, ROOT_Q)?, json!(W1), "{output:?}");
@@ -664,7 +665,7 @@ fn an_invalid_ingest_notes_setting_holds_every_thread_and_no_setting_runs_withou
     Ok(())
 }
 
-/// The K-th thread of a run's `message_end` line names the session `<run>.t<K>`, counted from
+/// The K-th thread of a run's `message_end` lines name the session `<run>.t<K>`, counted from
 /// `--first`. Control: a build that counts from 1 whatever `--first` says names `test-run.t1`.
 #[test]
 fn session_ids_count_from_first() -> Result<()> {
@@ -678,7 +679,7 @@ fn session_ids_count_from_first() -> Result<()> {
         .iter()
         .filter_map(|line| line.get("session").cloned())
         .collect();
-    assert_eq!(sessions, vec![json!("test-run.t7")], "{output:?}");
+    assert_eq!(sessions, vec![json!("test-run.t7"); 2], "{output:?}");
     Ok(())
 }
 

@@ -653,7 +653,7 @@ fn no_message_older_than_one_of_another_thread_undoes_a_status() -> Result<()> {
             if refused { vec!["undone"] } else { vec![] },
             "{case}"
         );
-        let Some(rest) = check::without_refused(&thread, &answer, &reasons) else {
+        let Some((rest, _)) = check::without_refused(&thread, &answer, &reasons) else {
             assert!(!refused, "{case}");
             continue;
         };
@@ -679,12 +679,13 @@ fn no_message_older_than_one_of_another_thread_undoes_a_status() -> Result<()> {
     Ok(())
 }
 
-/// A state refused for its age is not left out alone when another verdict of the answer names its
-/// record as the replacement, since neither of the two would then be in force: the thread is held.
-/// Its words are kept when the only evidence that quotes them bears nothing, which is not written.
-/// Control: with no such verdict the state alone is left out.
+/// A verdict that names a record as its replacement loses its own state when that record's state is
+/// refused for its age, since neither of the two would then be in force: both keep their status, and
+/// the reasons name the verdict. The words of a state are kept when the only evidence that quotes
+/// them bears nothing, which is not written. Control: with no such verdict the state alone is left
+/// out.
 #[test]
-fn a_state_another_verdict_rests_on_is_not_left_out_alone() -> Result<()> {
+fn a_verdict_that_rests_on_a_state_left_out_loses_its_own() -> Result<()> {
     let mut old = record(
         "decisions/old.md",
         "decision",
@@ -719,17 +720,25 @@ fn a_state_another_verdict_rests_on_is_not_left_out_alone() -> Result<()> {
         let reasons = check::check(&thread, &verdict, &[], &Config::default());
         let kinds: Vec<_> = reasons.iter().map(|reason| reason.kind).collect();
         assert_eq!(kinds, vec!["undone"], "rests {rests}: {reasons:?}");
-        let rest = check::without_refused(&thread, &answer, &reasons);
-        assert_eq!(rest.is_none(), rests, "rests {rests}: {rest:?}");
-        if let Some(rest) = rest {
-            assert_eq!(
-                rest.pointer("/records/0/evidence"),
-                Some(&json!([
-                    {"pointer": REPLY, "quote": ANSWER, "bears": "none"},
-                    {"pointer": REPLY, "quote": ANSWER, "bears": "progress"}
-                ]))
-            );
+        let (rest, resting) = check::without_refused(&thread, &answer, &reasons)
+            .context("an answer without the state")?;
+        assert_eq!(
+            rest.pointer("/records/0/evidence"),
+            Some(&json!([
+                {"pointer": REPLY, "quote": ANSWER, "bears": "none"},
+                {"pointer": REPLY, "quote": ANSWER, "bears": "progress"}
+            ]))
+        );
+        let named: Vec<String> = resting.iter().map(Reason::summary).collect();
+        let mut second = json!({"id": "r2", "evidence": []});
+        if rests {
+            assert_eq!(named, ["replacement-lost \"r2\""]);
+            second = json!({"id": "r2",
+                "evidence": [{"pointer": REPLY, "quote": ANSWER, "bears": "progress"}]});
+        } else {
+            assert!(named.is_empty(), "{named:?}");
         }
+        assert_eq!(rest.pointer("/records/1"), Some(&second));
     }
     Ok(())
 }
@@ -747,7 +756,7 @@ fn left(
     answer: &Value,
     reasons: &[Reason],
 ) -> Result<Option<(Vec<String>, Vec<String>)>> {
-    let Some(rest) = check::without_refused(thread, answer, reasons) else {
+    let Some((rest, _)) = check::without_refused(thread, answer, reasons) else {
         return Ok(None);
     };
     let still = refused(thread, &rest)?;
@@ -764,11 +773,11 @@ fn left(
 }
 
 /// A state with no message goes alone, of a record of the thread or of another one's that a message
-/// here found, and the record keeps the field changes, which name their own message. A given record
-/// its schema refuses loses its state and every field change, whose words stay as evidence. Controls:
-/// nothing is left out when the state gives a message or words the verdict writes nowhere else, when
-/// another verdict rests on it, when the schema refused a new record, or when the refused verdict
-/// holds nothing but evidence.
+/// here found, and the record keeps the field changes, which name their own message, even when
+/// another verdict rests on it. A given record its schema refuses loses its state and every field
+/// change, whose words stay as evidence. Controls: nothing is left out when the state gives a message
+/// or words the verdict writes nowhere else, when the schema refused a new record, or when the refused
+/// verdict holds nothing but evidence.
 #[test]
 fn a_record_loses_the_state_its_check_or_its_schema_refuses() -> Result<()> {
     const PATH: &str = "questions/launch-date.md";
@@ -829,11 +838,15 @@ fn a_record_loses_the_state_its_check_or_its_schema_refuses() -> Result<()> {
         answer
     };
     let replaced = beside(replaced, json!({"id": "r2", "evidence": []}));
+    let rests = json!({"id": "r2", "evidence": [], "state": "replaced", "state_pointer": REPLY,
+        "state_quote": ANSWER, "superseded_by": PATH});
+    let rests = beside(no_message.clone(), rests);
     for (case, unit, answer) in [
         ("no words", &thread, &no_words),
         ("no message", &thread, &no_message),
         ("replaced", &both, &replaced),
         ("another thread's", &other, &no_message),
+        ("another verdict rests on it", &both, &rests),
     ] {
         let reasons = refused(unit, answer)?;
         let kinds: Vec<_> = reasons.iter().map(|reason| reason.kind).collect();
@@ -858,13 +871,6 @@ fn a_record_loses_the_state_its_check_or_its_schema_refuses() -> Result<()> {
         assert_eq!(kinds, vec!["state-pointer"], "{field}: {reasons:?}");
         assert_eq!(left(&thread, &half, &reasons)?, None, "{field}");
     }
-    let rests = json!({"id": "r2", "evidence": [], "state": "replaced", "state_pointer": REPLY,
-        "state_quote": ANSWER, "superseded_by": PATH});
-    let rests = beside(no_message.clone(), rests);
-    let reasons = refused(&both, &rests)?;
-    let kinds: Vec<_> = reasons.iter().map(|reason| reason.kind).collect();
-    assert_eq!(kinds, vec!["state-pointer"], "{reasons:?}");
-    assert_eq!(left(&both, &rests, &reasons)?, None);
     assert_eq!(
         left(&thread, &pointed, &[schema("questions/new.md")])?,
         None
@@ -1300,6 +1306,115 @@ fn superseded_by_comes_only_with_replaced_and_names_a_record_the_answer_can_name
     ));
     let refused = refusals(&question, &answered_and_replaced)?;
     assert!(mentions(&refused, "replaced"), "{refused:?}");
+    Ok(())
+}
+
+/// The answer that gives the decision `r1` as replaced by `by`, or by nothing it names, beside `second`
+/// and a new decision `new-plan` in the state `minted`.
+fn replacing(by: Option<&str>, second: &Value, minted: &str) -> Value {
+    let mut first = json!({"id": "r1", "evidence": [], "state": "replaced",
+        "state_pointer": REPLY, "state_quote": ANSWER});
+    if let (Some(first), Some(by)) = (first.as_object_mut(), by) {
+        first.insert("superseded_by".to_owned(), json!(by));
+    }
+    let mut new = new_question("new-plan", ANSWER);
+    if let Some(new) = new.as_object_mut() {
+        new.insert("type".to_owned(), json!("decision"));
+        new.insert("state".to_owned(), json!(minted));
+    }
+    json!({"records": [first, second], "new_records": [new],
+           "dispositions": [{"pointer": ROOT, "reason": "already-recorded"}]})
+}
+
+/// A decision is replaced only by a decision that is decided once the whole answer is applied: a new
+/// one given as `decided`, or a given one that stays or becomes so. One the answer gives `open`, leaves
+/// `open`, puts off or replaces in turn is refused, and so is a record of another type, or none. The
+/// decision then loses its state alone and keeps the words as evidence, and what is left passes.
+/// Controls: a decision that is superseded already, given as replaced again by nothing, writes nothing
+/// and passes; a question is replaced by one that is `open`, as the test above has it.
+#[test]
+fn a_decision_is_replaced_only_by_one_that_is_decided_after_the_answer() -> Result<()> {
+    const NEXT: Option<&str> = Some("items/next.md");
+    const NEW: Option<&str> = Some("new-plan");
+    let plan = |kind: &str, status: &str, first: &str| {
+        unit(&json!({
+            "messages": [
+                message(ROOT, "2026-10-30T10:00:00Z", "Ana Ortiz", "U0ANA", ROOT_TEXT),
+                message(REPLY, "2026-10-30T11:00:00Z", "Kim Lee", "U0KIM", REPLY_TEXT)
+            ],
+            "records": [record("items/first.md", "decision", first, (ROOT, ROOT_TEXT)),
+                        record("items/next.md", kind, status, (ROOT, ROOT_TEXT))]
+        }))
+    };
+    for (by, (kind, status, state), minted, passes) in [
+        (NEW, ("decision", "open", None), "decided", true),
+        (NEW, ("decision", "decided", None), "open", false),
+        (NEW, ("decision", "decided", None), "deferred", false),
+        (NEXT, ("decision", "decided", None), "open", true),
+        (NEXT, ("decision", "decided", Some("decided")), "open", true),
+        (NEXT, ("decision", "open", Some("decided")), "open", true),
+        (NEXT, ("decision", "open", None), "decided", false),
+        (
+            NEXT,
+            ("decision", "decided", Some("open")),
+            "decided",
+            false,
+        ),
+        (
+            NEXT,
+            ("decision", "decided", Some("replaced")),
+            "decided",
+            false,
+        ),
+        (NEXT, ("question", "open", None), "decided", false),
+        (None, ("decision", "decided", None), "decided", false),
+    ] {
+        let case = format!("{by:?}, {kind} {status} to {state:?}, new {minted}");
+        let thread = plan(kind, status, "decided")?;
+        let mut second = json!({"id": "r2", "evidence": []});
+        if let (Some(second), Some(state)) = (second.as_object_mut(), state) {
+            second.insert("state".to_owned(), json!(state));
+            second.insert("state_pointer".to_owned(), json!(REPLY));
+            second.insert("state_quote".to_owned(), json!(ANSWER));
+            if state == "replaced" {
+                second.insert("superseded_by".to_owned(), json!("new-plan"));
+            }
+        }
+        let answer = replacing(by, &second, minted);
+        let reasons = refused(&thread, &answer)?;
+        let named: Vec<String> = reasons.iter().map(Reason::summary).collect();
+        if passes {
+            assert!(named.is_empty(), "{case}: {named:?}");
+            continue;
+        }
+        assert_eq!(named, ["replacement-not-in-force \"r1\""], "{case}");
+        let detail = reasons.first().map_or("", |reason| reason.detail.as_str());
+        for words in [by.unwrap_or("names none"), "decided", "evidence"] {
+            assert!(detail.contains(words), "{case}: {words}: {detail}");
+        }
+        let (rest, resting) = check::without_refused(&thread, &answer, &reasons)
+            .with_context(|| format!("{case}: an answer without the state"))?;
+        assert!(resting.is_empty(), "{case}: {resting:?}");
+        let evidence = json!([{"pointer": REPLY, "quote": ANSWER, "bears": "progress"}]);
+        assert_eq!(
+            rest.get("records"),
+            Some(&json!([{"id": "r1", "evidence": evidence}, second])),
+            "{case}"
+        );
+        assert_eq!(rest.get("new_records"), answer.get("new_records"), "{case}");
+        let still = refused(&thread, &rest)?;
+        assert!(still.is_empty(), "{case}: {still:?}");
+    }
+    let settled = plan("decision", "decided", "superseded")?;
+    let quiet = json!({"id": "r2", "evidence": []});
+    let replaced = json!({
+        "id": "r2", "evidence": [], "state": "replaced", "state_pointer": REPLY,
+        "state_quote": ANSWER, "superseded_by": "new-plan"
+    });
+    for (by, second, minted) in [(None, &quiet, "open"), (NEXT, &replaced, "decided")] {
+        let reasons = refused(&settled, &replacing(by, second, minted))?;
+        assert!(reasons.is_empty(), "{by:?}: {reasons:?}");
+    }
     Ok(())
 }
 
