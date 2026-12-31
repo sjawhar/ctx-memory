@@ -200,6 +200,9 @@ pub(super) struct RepoWindow<'a> {
 /// for it when they would fill the budget ([`super::facts::ItemReads::watch_tail`]). Such a
 /// window, as a REST window, keeps its records when the fact budget or an unanswered query
 /// leaves an item's facts unread: the item waits on the watch list, whose later read reads it.
+/// A window whose records are dropped gives the watch list back what it held before the read,
+/// as a stream the rate limit stops does: the next run reads the window again, but not a
+/// watched item this read finished and let go, which no delivery of the window may name.
 pub(super) fn collect_events<C: GithubApi + ?Sized>(
     projection: changes::Projection<'_>,
     events: &[&Delivery],
@@ -222,19 +225,16 @@ pub(super) fn collect_events<C: GithubApi + ?Sized>(
     }
     let head = projected.head.take();
     collected.held = usize::from(projected.held);
+    let stream = stream_id(projection.repo);
+    let watched = super::watched_items(facts, &stream);
     let mut numbers = std::mem::take(&mut projected.numbers);
     if let Some(facts) = facts.run() {
         // A watched item the window does not name is read when a delivery concerns it: a
         // check of its head, a rule of its repository, or a code-owner change on its base.
-        numbers.extend(
-            facts
-                .watch
-                .follows(&stream_id(projection.repo), &projected.signals),
-        );
+        numbers.extend(facts.watch.follows(&stream, &projected.signals));
     }
     let numbers: Vec<_> = numbers.into_iter().collect();
     collected.records = projected.records().into_values().collect();
-    let stream = stream_id(projection.repo);
     if let Some(facts) = facts.run().filter(|facts| {
         !numbers.is_empty() || (whole_watch && facts.watch.items(&stream).next().is_some())
     }) {
@@ -257,6 +257,7 @@ pub(super) fn collect_events<C: GithubApi + ?Sized>(
     let facts_left = collected.facts_left && !whole_watch;
     if facts_left || collected.held > 0 || matches!(facts, Facts::Held) {
         collected.records.clear();
+        super::restore_watched(facts, &stream, &watched);
     }
     Ok((collected, head))
 }

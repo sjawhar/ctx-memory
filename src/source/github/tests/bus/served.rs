@@ -839,6 +839,181 @@ fn deliveries_past_the_fact_budget_move_the_cursor_and_wait_on_the_watch_list() 
     Ok(())
 }
 
+/// Issue `number` of the public repository as GitHub answers its facts: open, and assigned to
+/// the person, which makes an assigned record but keeps it off the watch list once read.
+fn assigned_issue(git: &FakeGithub, number: u64) {
+    use super::super::requests::{actor, REQUESTED};
+    let page = json!({"hasNextPage": false, "hasPreviousPage": false});
+    git.items.borrow_mut().insert(
+        format!("example-upstream/tasks#{number}"),
+        json!({"__typename": "Issue", "number": number, "state": "OPEN",
+            "title": format!("Task {number}"),
+            "url": format!("https://github.com/example-upstream/tasks/issues/{number}"),
+            "assignees": {"pageInfo": page, "nodes": [{"login": PERSON_LOGIN}]},
+            "timelineItems": {"pageInfo": page, "nodes": [{"__typename": "AssignedEvent",
+                "createdAt": REQUESTED, "actor": actor("Bot", "example-implementer"),
+                "assignee": {"__typename": "User", "login": PERSON_LOGIN}}]}}),
+    );
+}
+
+/// A window dropped because a delivery's object changed after its end is read again by the
+/// next fetch, and gives the watch list back what its read took off it. Issue 111, assigned
+/// to the person, waits on the watch list when the first fetch's budget does not reach it; the
+/// second fetch reads it, which takes it off the watch list, but drops its window for a comment
+/// changed after that window's end; the third fetch reads the issue again and stores its
+/// assignment.
+#[test]
+fn a_dropped_window_gives_back_the_watched_items_its_read_let_go() -> Result<()> {
+    let written = |now: DateTime<Utc>, issue: u64| {
+        if issue == 120 {
+            now - TimeDelta::seconds(310)
+        } else {
+            now - TimeDelta::minutes(9)
+                + TimeDelta::seconds(i64::try_from(issue.saturating_sub(100)).unwrap_or_default())
+        }
+    };
+    scenario(
+        "served::a_dropped_window_gives_back_the_watched_items_its_read_let_go",
+        |now| {
+            let mut rows: Vec<Value> = (101..=111)
+                .map(|issue| {
+                    let at = written(now, issue);
+                    upstream_issue_comment(at, at - TimeDelta::seconds(5), issue, 1000 + issue)
+                })
+                .collect();
+            // Written before the second fetch's end, of a comment changed after it.
+            let late = now - TimeDelta::seconds(290);
+            rows.push(upstream_issue_comment(written(now, 120), late, 120, 1120));
+            (live(now), rows)
+        },
+        |now| {
+            let (mut request, git, config) = served(now, now - TimeDelta::minutes(12), true)?;
+            let config = GithubConfig {
+                person_login: Some(PERSON_LOGIN.to_owned()),
+                facts_query_budget: 1,
+                ..config
+            };
+            assigned_issue(&git, 111);
+            let assigned = format!("{UPSTREAM}#111/assigned/");
+            let fetches = [
+                (
+                    111,
+                    now - TimeDelta::minutes(7),
+                    now - TimeDelta::minutes(7),
+                    0,
+                ),
+                (
+                    120,
+                    now - TimeDelta::minutes(5),
+                    now - TimeDelta::minutes(7),
+                    1,
+                ),
+                (
+                    120,
+                    now - TimeDelta::seconds(100),
+                    now - TimeDelta::seconds(100),
+                    2,
+                ),
+            ];
+            let mut stored = BTreeSet::new();
+            for (fetch, (newest, end, cursor, reads)) in fetches.into_iter().enumerate() {
+                git.changed(
+                    &upstream(),
+                    &stamp(written(now, newest) - TimeDelta::seconds(5)),
+                );
+                request.window_end = end;
+                let read = run(&git, &request, &config)?;
+                let cursor_after = Some(stamp(cursor));
+                assert_eq!(
+                    cursor_of(&read, UPSTREAM)?,
+                    cursor_after,
+                    "fetch {fetch}'s cursor"
+                );
+                let read_111 = item_reads(&git, "tasks", 111);
+                assert_eq!(read_111, reads, "#111's fact reads by fetch {fetch}");
+                stored.extend(pointers(&read));
+                request = next_request(&request, &read)?;
+            }
+            assert!(
+                stored.contains(&format!("{UPSTREAM}#120/comment/1120")),
+                "{stored:?}"
+            );
+            assert!(
+                stored.iter().any(|pointer| pointer.starts_with(&assigned)),
+                "no assignment of #111 was stored: {stored:?}"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// A served repository's pull request whose check contexts go on past a page the fact budget
+/// cannot pay for stays on the watch list, and the next fetch reads it again.
+#[test]
+fn a_context_page_past_the_fact_budget_is_read_by_a_later_fetch() -> Result<()> {
+    use super::super::requests::{changed, fact_head, owner_pull, watch_file, HEAD};
+    scenario(
+        "served::a_context_page_past_the_fact_budget_is_read_by_a_later_fetch",
+        |now| {
+            let written = now - TimeDelta::minutes(9);
+            (
+                live(now),
+                vec![upstream_comment(
+                    written,
+                    written - TimeDelta::seconds(5),
+                    8,
+                )],
+            )
+        },
+        |now| {
+            let (mut request, git, config) = served(now, now - TimeDelta::minutes(12), true)?;
+            // The item query and the head query take the budget; the head's second page of
+            // check contexts would need a third query.
+            let config = GithubConfig {
+                person_login: Some(PERSON_LOGIN.to_owned()),
+                facts_query_budget: 2,
+                ..config
+            };
+            let key = "example-upstream/tasks#51".to_owned();
+            git.items.borrow_mut().insert(key.clone(), owner_pull(51));
+            let head = changed(
+                fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+                "/commits/nodes/0/commit/statusCheckRollup/contexts/pageInfo",
+                json!({"hasNextPage": true, "hasPreviousPage": false, "endCursor": "page-2"}),
+            )?;
+            git.heads.borrow_mut().insert(key, head);
+            watching(&request, &json!({"version":1, "items":{UPSTREAM:[51]}}))?;
+            git.changed(
+                &upstream(),
+                &stamp(now - TimeDelta::minutes(9) - TimeDelta::seconds(5)),
+            );
+            request.window_end = now - TimeDelta::minutes(7);
+            let first = run(&git, &request, &config)?;
+            let unread = first.warnings.iter().any(|warning| {
+                warning.stream.as_deref() == Some(UPSTREAM)
+                    && warning.message.contains("reason=graphql-budget")
+            });
+            assert!(unread, "{:?}", first.warnings);
+            assert_eq!(
+                watch_file(&request)?.pointer("/items/github:example-upstream~1tasks"),
+                Some(&json!([51])),
+                "the watch list let the pull request go"
+            );
+            let mut next = next_request(&request, &first)?;
+            next.window_end = now - TimeDelta::minutes(5);
+            run(&git, &next, &config)?;
+            assert_eq!(
+                item_reads(&git, "tasks", 51),
+                2,
+                "a later fetch read it again"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
 /// The store is asked for a served repository's rows by the start of their subject, and the
 /// subject of a repository whose name only begins with it (`tasks.x`) starts the same way.
 /// A row that names its repository by its subject alone, as an old envelope without the
