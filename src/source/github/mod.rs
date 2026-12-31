@@ -998,6 +998,7 @@ fn read_repositories<C: GithubApi + ?Sized>(
             &result,
             request.cursors.get(&stream),
             matches!(facts, Facts::Held) || reader.globally_stopped() || unconfirmed,
+            served,
         );
         pass.events.count += event_count;
         pass.events.rest += u64::from(counts.0.total());
@@ -1101,7 +1102,7 @@ fn collect_bus_repo<C: GithubApi + ?Sized>(
         reader,
         served,
     )?;
-    if event_complete(&collected) && !matches!(facts, Facts::Held) {
+    if event_complete(&collected, served) && !matches!(facts, Facts::Held) {
         collected.cursor = selected.cursor(to, head);
     }
     Ok(collected)
@@ -1180,6 +1181,7 @@ fn events_checkpoint(
     result: &Result<Collected>,
     given: Option<&String>,
     held: bool,
+    served: bool,
 ) -> (usize, Option<cursor_state::EventCursor>) {
     let Some((selected, to)) = selection else {
         return (0, None);
@@ -1189,15 +1191,19 @@ fn events_checkpoint(
         .ok()
         .filter(|collected| {
             !held
-                && event_complete(collected)
+                && event_complete(collected, served)
                 && (given != Some(&collected.cursor) || collected.records.is_empty())
         })
         .map(|collected| selected.checkpoint(&collected.cursor, to));
     (selected.events.len(), checkpoint)
 }
 
-fn event_complete(collected: &Collected) -> bool {
-    collected.stop.is_none() && collected.held == 0 && !collected.facts_left
+/// Whether a delivery window read to its end and holds nothing back, so its cursor and the
+/// store's checkpoint move: no read stopped it and no item changed after its end. A window
+/// whose items' facts a spent budget or an unanswered query left unread holds too, except a
+/// served repository's (`served`), whose watch list keeps those items for a later read.
+fn event_complete(collected: &Collected, served: bool) -> bool {
+    collected.stop.is_none() && collected.held == 0 && (served || !collected.facts_left)
 }
 
 fn emit_unchanged(

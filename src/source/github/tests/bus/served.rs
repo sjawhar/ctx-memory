@@ -4,7 +4,6 @@
 //! where the store cannot serve it. GitHub's pre-pass tells a quiet repository from one the store
 //! holds nothing of, and a switch of the key either way loses nothing.
 
-use super::super::requests::{actor, asked, fact_pull, to_person};
 use super::*;
 
 const UPSTREAM: &str = "github:example-upstream/tasks";
@@ -54,15 +53,7 @@ fn upstream_issue_comment(
 /// waiting on the person's review, as GitHub answers their facts.
 fn waiting_requests(git: &FakeGithub, request: &FetchRequest, numbers: &[u64]) -> Result<()> {
     for &number in numbers {
-        git.items.borrow_mut().insert(
-            format!("example-upstream/tasks#{number}"),
-            fact_pull(
-                number,
-                "OPEN",
-                vec![to_person(false)],
-                vec![asked(&actor("User", "example-reviewer"))],
-            ),
-        );
+        waiting_pull(git, "example-upstream/tasks", number);
     }
     watching(request, &json!({"version":1, "items":{UPSTREAM:numbers}}))
 }
@@ -639,8 +630,9 @@ fn a_served_repository_github_shows_quiet_still_reads_its_new_deliveries() -> Re
 }
 
 /// The rest of a served repository's watch list goes round the runs, as a REST read's does:
-/// what one run's fact budget does not reach waits for a later run. It does not hold the
-/// window of deliveries, whose own items' facts the run reads first.
+/// what one run's fact budget does not reach waits for a later run, and the stream says it
+/// stopped short. It does not hold the window of deliveries, whose own items' facts the run
+/// reads first.
 #[test]
 fn a_watch_list_past_the_fact_budget_does_not_hold_the_deliveries() -> Result<()> {
     scenario(
@@ -677,6 +669,7 @@ fn a_watch_list_past_the_fact_budget_does_not_hold_the_deliveries() -> Result<()
                 BTreeSet::from([format!("{UPSTREAM}#7/comment/8")])
             );
             assert_eq!(cursor_of(&read, UPSTREAM)?, Some(stamp(live(now))));
+            assert!(stopped_of(&read, UPSTREAM)?, "the watch list was all read");
             assert_eq!(
                 item_reads(&git, "tasks", 7),
                 1,
@@ -741,8 +734,8 @@ fn one_fact_query_reads_the_watch_list_beside_each_fetchs_delivery() -> Result<(
 
 /// Deliveries that name more items than the fact budget covers leave one of its queries to
 /// the watch list: the watched requests are read on every fetch, and the delivery items the
-/// budget did not reach are read first on the next fetch, which reads the held window again
-/// with what the store wrote since.
+/// budget did not reach wait on the watch list, which the next fetch reads after the items
+/// of what the store wrote since.
 #[test]
 fn deliveries_past_the_fact_budget_leave_a_query_to_the_watch_list() -> Result<()> {
     let written = |now: DateTime<Utc>, issue: u64| {
@@ -801,6 +794,45 @@ fn deliveries_past_the_fact_budget_leave_a_query_to_the_watch_list() -> Result<(
             for number in 101..=130 {
                 assert!(item_reads(&git, "tasks", number) >= 1, "#{number}");
             }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// Deliveries that name more items than the fact budget covers do not hold the window, as a
+/// REST window's items do not: the run stores the window's records and moves its cursor, and
+/// the items the budget did not reach wait on the watch list, which a later fetch reads after
+/// its deliveries' items. A window that would otherwise grow by a delivery each fetch so ends,
+/// and loses no message.
+#[test]
+fn deliveries_past_the_fact_budget_move_the_cursor_and_wait_on_the_watch_list() -> Result<()> {
+    scenario(
+        "served::deliveries_past_the_fact_budget_move_the_cursor_and_wait_on_the_watch_list",
+        |now| {
+            let rows = (101..=128)
+                .map(|issue| {
+                    let at = grown_written(now, issue);
+                    upstream_issue_comment(at, at - TimeDelta::seconds(5), issue, 1000 + issue)
+                })
+                .collect();
+            (live(now), rows)
+        },
+        |now| {
+            let (request, git, config) = served(now, now - TimeDelta::minutes(12), true)?;
+            let config = GithubConfig {
+                person_login: Some(PERSON_LOGIN.to_owned()),
+                facts_query_budget: 2,
+                ..config
+            };
+            for number in [101, 125] {
+                waiting_pull(&git, "example-upstream/tasks", number);
+            }
+            let grown = fetch_grown(now, &git, request, &config, UPSTREAM, |newest| {
+                let changed = grown_written(now, newest) - TimeDelta::seconds(5);
+                git.changed(&upstream(), &stamp(changed));
+            })?;
+            assert_grown_finished(now, &git, "example-upstream/tasks", &grown);
             Ok(())
         },
     )?;

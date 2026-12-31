@@ -197,9 +197,9 @@ pub(super) struct RepoWindow<'a> {
 /// a window whose items' facts are left unread holds its cursor. With `whole_watch`, as for a
 /// public repository the store serves, the same read goes on to the rest of the watch list,
 /// as a REST window reads it, in the queries the deliveries' items leave room in, and one kept
-/// for it when they would fill the budget ([`super::facts::ItemReads::watch_tail`]): what the
-/// fact budget does not reach of that rest waits on the watch list for a later run, and does
-/// not hold the window.
+/// for it when they would fill the budget ([`super::facts::ItemReads::watch_tail`]). Such a
+/// window, as a REST window, keeps its records when the fact budget or an unanswered query
+/// leaves an item's facts unread: the item waits on the watch list, whose later read reads it.
 pub(super) fn collect_events<C: GithubApi + ?Sized>(
     projection: changes::Projection<'_>,
     events: &[&Delivery],
@@ -254,7 +254,8 @@ pub(super) fn collect_events<C: GithubApi + ?Sized>(
         );
         collected.add_facts(projection.repo, scheme, followed);
     }
-    if collected.facts_left || collected.held > 0 || matches!(facts, Facts::Held) {
+    let facts_left = collected.facts_left && !whole_watch;
+    if facts_left || collected.held > 0 || matches!(facts, Facts::Held) {
         collected.records.clear();
     }
     Ok((collected, head))

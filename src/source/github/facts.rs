@@ -99,9 +99,8 @@ pub(super) struct Followed {
     pub(super) warnings: Vec<Warning>,
     pub(super) unread: Vec<Unread>,
     pub(super) requests: Vec<RequestLine>,
-    /// Whether a spent budget or an unanswered query left the facts of an item the reads name
-    /// unread, so its stream stopped short and the watch list keeps the item for a later run.
-    /// An item of the watch tail ([`ItemReads::watch_tail`]) waits on the watch list alone.
+    /// Whether a spent budget or an unanswered query left an item's facts unread, so its
+    /// stream stopped short and the watch list keeps the item for a later run.
     pub(super) held: bool,
 }
 
@@ -115,21 +114,19 @@ pub(super) struct ItemReads<'a> {
     pub(super) event_only: bool,
     /// Whether the rest of the watch list, the tail, is read after `active`, in the same
     /// queries, as for an event window of a public repository the event store serves. The
-    /// tail goes on from the watch list's resume point, and what the budget leaves of it waits
-    /// on the watch list without holding the stream. When `active` alone would fill every
-    /// query the budget has left, the last one is the tail's, so no delivery starves the watch
-    /// list; with one query left, the first item of `active` shares it.
+    /// tail goes on from the watch list's resume point, and what the budget leaves of it, as
+    /// of `active`, waits on the watch list for a later run. When `active` alone would fill
+    /// every query the budget has left, the last one is the tail's, so no delivery starves the
+    /// watch list; with one query left, the first item of `active` shares it.
     pub(super) watch_tail: bool,
 }
 
 /// The items one read asks GitHub about, in the order its queries ask for them.
 struct ReadPlan {
-    /// Each item whose facts the read reads, the tail's included.
+    /// Each item whose facts the read reads, the watch list's tail included.
     active: BTreeSet<u64>,
     /// Every item the queries ask about, parents included, in order.
     asked: Vec<u64>,
-    /// The watched items the read reads after the others ([`ItemReads::watch_tail`]).
-    tail: BTreeSet<u64>,
 }
 
 impl ItemReads<'_> {
@@ -166,11 +163,7 @@ impl ItemReads<'_> {
             asked.extend(later);
             active.extend(&tail);
         }
-        ReadPlan {
-            active,
-            asked,
-            tail,
-        }
+        ReadPlan { active, asked }
     }
 }
 
@@ -197,11 +190,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     let people = &rule.people;
     let person = people.person();
     let mut gaps = BTreeMap::new();
-    let ReadPlan {
-        active,
-        asked,
-        tail,
-    } = reads.plan(&stream, &facts.watch, facts.budget.0);
+    let ReadPlan { active, asked } = reads.plan(&stream, &facts.watch, facts.budget.0);
     let mut left = Left::default();
     let mut followed = Followed::default();
     for chunk in asked.chunks(ITEMS_PER_QUERY) {
@@ -277,7 +266,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             followed.facts.insert(*number, item);
         }
     }
-    followed.held = left.held.iter().any(|number| !tail.contains(number));
+    followed.held = !left.held.is_empty();
     left.resume(facts, &stream);
     fact_warnings(&mut followed, &stream, gaps, left.unread, left.unanswered);
     followed
