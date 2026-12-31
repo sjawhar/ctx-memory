@@ -22,7 +22,7 @@ use chrono::{
     DateTime, Duration, NaiveDate, NaiveDateTime, SecondsFormat, SubsecRound as _, TimeZone as _,
     Utc,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::api::client;
@@ -321,6 +321,25 @@ const CANCELLED: &str = "[event cancelled]";
 /// The events a calendar's fetches recorded, each with the latest start a record of it may have.
 type Recorded = BTreeMap<String, DateTime<Utc>>;
 
+/// Reads the entries of a list: each event's bare start, as this release writes it, or an object
+/// that holds the start beside what is known of the event's version, as v0.5.0 and later write
+/// it. So the list outlives a rollback to this release.
+fn recorded_starts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Recorded, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Start(DateTime<Utc>),
+        Listed { start: DateTime<Utc> },
+    }
+    let entries = BTreeMap::<String, Entry>::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .map(|(id, entry)| match entry {
+            Entry::Start(start) | Entry::Listed { start } => (id, start),
+        })
+        .collect())
+}
+
 /// What each calendar's fetches recorded, kept in `<state_dir>/emitted.json`.
 ///
 /// A fetch has no view of the store, and Google names a cancelled event by its id, often with
@@ -348,7 +367,7 @@ struct Emitted {
 /// costs less than a cancelled meeting the tree shows as still on.
 #[derive(Deserialize, Serialize)]
 struct CalendarList {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "recorded_starts")]
     stored: Recorded,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proposed: Option<Proposed>,
@@ -358,6 +377,7 @@ struct CalendarList {
 #[derive(Deserialize, Serialize)]
 struct Proposed {
     cursor: String,
+    #[serde(deserialize_with = "recorded_starts")]
     recorded: Recorded,
 }
 
@@ -523,13 +543,15 @@ fn collect_calendar<C: CalendarApi + ?Sized>(
     };
     // A cursor's time lies past the horizon only in a fetch given a much older window end. Such
     // a listing starts at the horizon, since Google refuses one whose start is not before its end.
+    // The sync token it returns names no event deleted before it, so with a list of the events
+    // stored, the listing names the deleted ones too.
     let list_from = |start: DateTime<Utc>| {
         list_by_time(
             api,
             calendar,
             start.min(horizon),
             horizon + LISTING_MARGIN,
-            false,
+            held.is_some(),
         )
     };
     let mut collected = Collected {
@@ -596,19 +618,18 @@ fn collect_calendar<C: CalendarApi + ?Sized>(
     };
     for event in &page.items {
         let stored = event_id(event).and_then(|id| collected.recorded.get(id).copied());
+        // A record of a cancelled event may be stored. It is recorded as cancelled, at the start
+        // the list keeps for it, since Google may name it by its id alone.
+        if let Some(stored) = stored.filter(|_| is_cancelled(event)) {
+            let mut cancelled = record(event, stored)?;
+            CANCELLED.clone_into(&mut cancelled.text);
+            collected.keep(net, cancelled, event, stored);
+            continue;
+        }
         let start = match stored {
             // A record of an event the sync token names may be stored, so the change reaches it
-            // wherever the event now starts. A cancelled one is recorded as cancelled, at the
-            // start the list keeps for it, since Google may name it by its id alone.
-            Some(stored) if named_by_token => {
-                if is_cancelled(event) {
-                    let mut cancelled = record(event, stored)?;
-                    CANCELLED.clone_into(&mut cancelled.text);
-                    collected.keep(net, cancelled, event, stored);
-                    continue;
-                }
-                recorded_start(event, &..)?
-            }
+            // wherever the event now starts.
+            Some(_) if named_by_token => recorded_start(event, &..)?,
             _ if named_by_token => token_named_start(event, horizon)?,
             _ => recorded_start(event, &(..horizon))?,
         };
@@ -2559,6 +2580,55 @@ mod tests {
         let list = std::fs::read_to_string(request.state_dir.join("emitted.json"))?;
         assert!(list.contains("BIRTHDAY-EXAMPLE_20271103"), "{list}");
         assert!(!list.contains("BIRTHDAY-EXAMPLE_20281103"), "{list}");
+        Ok(())
+    }
+
+    /// The first fetch after a rollback from v0.5.0 or later: the cursor is a bare time, and the
+    /// list holds an object for each event. The event deleted since the last fetch before the
+    /// rollback is recorded as cancelled, and the entries of a calendar this fetch does not read
+    /// stay in the list. Control: a listing without the deleted events is not what it asks for.
+    #[test]
+    fn an_event_deleted_before_a_rollback_from_v0_5_is_recorded_cancelled() -> Result<()> {
+        let stored_through = "2026-10-25T17:45:00Z";
+        let updated = "2026-10-20T08:00:00.000Z";
+        let list = json!({"calendars": {
+            "team@example.com": {
+                "stored": {"EVENT-EXAMPLE": {"start": "2026-10-26T09:00:00Z", "unsure": true}},
+                "proposed": {"cursor": stored_through, "recorded": {
+                    "EVENT-EXAMPLE": {"start": "2026-10-26T09:00:00Z", "updated": updated}
+                }}
+            },
+            "other@example.com": {"stored": {
+                "EVENT-LISTED": {"start": "2026-10-26T09:00:00Z", "updated": updated},
+                "EVENT-BARE": "2026-10-26T09:00:00Z"
+            }}
+        }});
+        let request = request(Some(stored_through))?;
+        std::fs::create_dir_all(&request.state_dir)?;
+        std::fs::write(request.state_dir.join(EMITTED_FILE), list.to_string())?;
+
+        let cancelled = json!({"id": "EVENT-EXAMPLE", "status": "cancelled"});
+        let never_stored = json!({"id": "EVENT-UNKNOWN", "status": "cancelled"});
+        let api = api(vec![listing("sync-3", vec![cancelled, never_stored])]);
+        let messages = run_fetch(&api, &request)?;
+
+        assert!(
+            api.calls
+                .borrow()
+                .iter()
+                .all(|call| query_value(call, "showDeleted") == Some("true".to_owned())),
+            "the listing names deleted events"
+        );
+        let records = records(&messages);
+        assert_eq!(pointers(&records), ["gcal:team@example.com/EVENT-EXAMPLE"]);
+        assert_eq!(starts(&records), ["2026-10-26T09:00:00Z"]);
+        assert!(records.iter().all(|record| record.text == CANCELLED));
+        assert!(warnings(&messages).is_empty(), "{messages:?}");
+        let list = std::fs::read_to_string(request.state_dir.join(EMITTED_FILE))?;
+        assert!(
+            list.contains("EVENT-LISTED") && list.contains("EVENT-BARE"),
+            "{list}"
+        );
         Ok(())
     }
 

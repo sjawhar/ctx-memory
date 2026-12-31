@@ -506,6 +506,9 @@ pub fn cursor_time(cursor: &str) -> Option<DateTime<Utc>> {
     if let Some(slice) = SliceCursor::parse(cursor) {
         return Some(slice.through);
     }
+    if let Some(stored_through) = time_before_listed(cursor) {
+        return Some(stored_through);
+    }
     match TokenCursor::parse(cursor) {
         TokenCursor::Time(time) => Some(time),
         TokenCursor::Token { stored_through, .. } => stored_through,
@@ -585,6 +588,9 @@ pub fn window_start(
     window_end: DateTime<Utc>,
     backfill_hours: u32,
 ) -> Result<DateTime<Utc>> {
+    if let Some(from) = cursor.and_then(listed_again_from) {
+        return Ok(from);
+    }
     match cursor {
         Some(cursor) => DateTime::parse_from_rfc3339(cursor)
             .map(|timestamp| timestamp.with_timezone(&Utc))
@@ -632,6 +638,21 @@ pub fn latest_believable(window_end: DateTime<Utc>) -> DateTime<Utc> {
 /// What separates a token from the time beside it in a cursor.
 const STORED_THROUGH: char = '@';
 
+/// The time a Gmail or Drive stream is stored through when v0.5.0 or a later release wrote its
+/// cursor, or `None` for any other cursor. Those releases list by time, and write that time and
+/// what the last listing saw: `<rfc3339>;<id>,…`.
+fn time_before_listed(cursor: &str) -> Option<DateTime<Utc>> {
+    timestamp(cursor.split_once(';')?.0)
+}
+
+/// Where a stream with such a cursor lists from. Each fetch of those releases lists the hour
+/// before its stored time again, since Google's search can name an item some minutes after its
+/// date, so this does too: what that hour stored may be stored once more. A listing here keeps
+/// what is later than its start, so it starts a second before that hour.
+fn listed_again_from(cursor: &str) -> Option<DateTime<Utc>> {
+    Some(time_before_listed(cursor)? - Duration::hours(1) - Duration::seconds(1))
+}
+
 /// What a cursor names when a stream's position is a token its API issued.
 ///
 /// A token — a Gmail history ID, a Calendar sync token — says nothing about time, so a run
@@ -650,9 +671,13 @@ pub enum TokenCursor<'a> {
 }
 
 impl<'a> TokenCursor<'a> {
-    /// Reads a stored cursor. A cursor an earlier build wrote names no time.
+    /// Reads a stored cursor. A cursor an earlier build wrote names no time. One that v0.5.0 or
+    /// a later release wrote is the time to list from after a rollback to this one.
     #[must_use]
     pub fn parse(cursor: &'a str) -> Self {
+        if let Some(from) = listed_again_from(cursor) {
+            return Self::Time(from);
+        }
         if let Some((token, time)) = cursor.rsplit_once(STORED_THROUGH) {
             if let Some(stored_through) = timestamp(time) {
                 return Self::Token {
