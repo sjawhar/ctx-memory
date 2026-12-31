@@ -47,6 +47,7 @@ mod comments;
 mod cursor_state;
 mod events;
 mod facts;
+mod outside;
 mod planning;
 mod public;
 mod pulls;
@@ -207,6 +208,11 @@ pub(super) struct GithubConfig {
     public_repositories: Vec<public::Named>,
     #[serde(default)]
     repository_comment_reads: Vec<String>,
+    /// The configured person's issues and pull requests in public repositories that no
+    /// installation lists and `public_repositories` does not name ([`outside`]); off while
+    /// unset.
+    #[serde(default)]
+    outside_items: Option<outside::Settings>,
 }
 
 /// What the source does under the eligibility rule: whose review requests and assignments it
@@ -274,6 +280,7 @@ pub(super) fn parse_config(value: &Value) -> Result<GithubConfig> {
             facts_query_budget: DEFAULT_FACTS_QUERIES,
             public_repositories: Vec::new(),
             repository_comment_reads: Vec::new(),
+            outside_items: None,
         });
     }
     let config = GithubConfig::deserialize(value).context("parsing GitHub source configuration")?;
@@ -283,15 +290,28 @@ pub(super) fn parse_config(value: &Value) -> Result<GithubConfig> {
     for entry in &config.repository_comment_reads {
         public::Named::parse(entry).context("parsing repository_comment_reads")?;
     }
+    if let Some(settings) = &config.outside_items {
+        settings.check(config.person_login.as_deref())?;
+    }
     Ok(config)
 }
 
 /// Checks that `stream` has the shape of a repository's stream, `github:<owner>/<name>`
-/// ([`records::stream_id`]). Which repositories the source reads it learns as it fetches. A
-/// rewind hands each stream a cursor whose issues feed resumes at the rewind's time and that
-/// keeps the head the stream held, so its commits are read since that time and then compared
-/// from that head ([`rewind_cursor`]).
+/// ([`records::stream_id`]), or of the lists stream of the person's items outside the listed
+/// repositories, `github:@<login>` ([`outside::stream`]). Which repositories the source reads it
+/// learns as it fetches. A rewind hands each repository's stream a cursor whose issues feed
+/// resumes at the rewind's time and that keeps the head the stream held, so its commits are
+/// read since that time and then compared from that head, and the lists stream one that
+/// searches from that time and reads each item it keeps from then ([`rewind_cursor`]).
 pub(super) fn check_rewind_stream(stream: &str) -> Result<()> {
+    if let Some(login) = stream.strip_prefix("github:@") {
+        // The stream names the login in lower case, so a rewind in another case would match no
+        // stream and do nothing.
+        if outside::is_login(login) && !login.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Ok(());
+        }
+        bail!("a github source's lists stream is github:@<login>, in lower case, not {stream}");
+    }
     let repository = stream
         .strip_prefix("github:")
         .and_then(|repository| repository.split_once('/'));
@@ -304,7 +324,7 @@ pub(super) fn check_rewind_stream(stream: &str) -> Result<()> {
     if well_formed {
         return Ok(());
     }
-    bail!("a github source's streams are github:<owner>/<name>, not {stream}")
+    bail!("a github source's streams are github:<owner>/<name> or github:@<login>, not {stream}")
 }
 
 /// The installations to read: the configuration's list, or the environment's.
@@ -492,6 +512,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         streams,
         unreached,
         mut state,
+        outside,
     } = planned;
     let rule = config.rule()?;
     let asked = rule.as_ref().map_or(Asked::All, |_| Asked::ItemsOnly);
@@ -550,6 +571,10 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         out,
     )?;
     hold_unreached(request, &exclusion, unreached, &mut state, out)?;
+    // The person's items outside the listed repositories spend what the listed ones leave.
+    if let Some(plan) = outside {
+        outside::read(plan, request, api, governor, out)?;
+    }
     state.first = first_stopped.or(unplanned);
     finish_source_run(
         state,
@@ -1079,15 +1104,24 @@ fn finish_missing_reads<C: GithubApi + ?Sized>(
 
 /// `cursor`, the one a GitHub source whose pointers are under `scheme` was given for `stream`,
 /// as a window may hold it: without the issue it resumes after when a pattern of `exclusion`
-/// names that issue, as the source holds it. The fetch writes this as the stream's
-/// `cursor_used`, and writes none for a cursor this build cannot read, which could name an
-/// issue a pattern names.
+/// names that issue, as the source holds it, and a lists cursor without each item such a
+/// pattern names ([`outside::Cursor`]). The fetch writes this as the stream's `cursor_used`, and
+/// writes none for a cursor this build cannot read, which could name an issue a pattern names.
 pub(crate) fn cursor_in_window(
     stream: &str,
     cursor: &str,
     scheme: &str,
     exclusion: &Exclusion,
 ) -> Option<String> {
+    if let Some(lists) = outside::Cursor::parse(cursor) {
+        return lists.ok().map(|lists| {
+            lists
+                .without(|repository, number| {
+                    collect::excludes_issue(exclusion, scheme, repository, number)
+                })
+                .to_string()
+        });
+    }
     let repository = stream.strip_prefix("github:").unwrap_or(stream);
     collect::cursor_in_window(cursor, |number| {
         collect::excludes_issue(exclusion, scheme, repository, number)

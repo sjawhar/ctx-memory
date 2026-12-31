@@ -3,7 +3,8 @@
 //! The installations' listings and the reads of the repositories `public_repositories` names
 //! say which repositories a run reads ([`list_repositories`]), which of them the deployment
 //! excludes, and which streams no listing reached while a listing was refused
-//! ([`unreached_streams`]). [`plan`] sends the hello that declares them.
+//! ([`unreached_streams`]). The person's items outside those repositories are found next
+//! ([`outside_plan`]). [`plan`] sends the hello that declares them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,7 +18,7 @@ use super::collect::{self, Governor, Reader};
 use super::cursor_state::State;
 use super::events::{Unread, UnreadReason};
 use super::records::stream_id;
-use super::{public, Excluded, FetchRequest, GithubApi, GithubConfig, Message};
+use super::{outside, public, Excluded, FetchRequest, GithubApi, GithubConfig, Message};
 
 /// What every installation's listing names, and the reads of the repositories
 /// `public_repositories` names, as one run reads them.
@@ -78,6 +79,12 @@ impl Patterns {
             self.exclusion
                 .covers(&format!("{}:{repository}{mark}", self.scheme))
         })
+    }
+
+    /// Whether the patterns name issue or pull request `number` of `repository`, `owner/name`,
+    /// as [`collect::excludes_issue`] asks it of a stream's issues.
+    pub(super) fn excludes_item(&self, repository: &str, number: u64) -> bool {
+        collect::excludes_issue(&self.exclusion, &self.scheme, repository, number)
     }
 }
 
@@ -271,11 +278,14 @@ pub(super) struct Planned {
     /// The streams the run could not list ([`unreached_streams`]).
     pub(super) unreached: Vec<String>,
     pub(super) state: State,
+    /// The person's items outside the listed repositories, which the run reads after them,
+    /// when the configuration asks for them and every listing answered whole.
+    pub(super) outside: Option<outside::Plan>,
 }
 
-/// Lists the repositories, or takes the catalog's list when `discovery` may reuse it, sends the
-/// hello that plans their streams and those the run could not list, then the listings'
-/// warnings and the state's.
+/// Lists the repositories, or takes the catalog's list when `discovery` may reuse it, finds the
+/// person's items outside them ([`outside_plan`]), sends the hello that plans their streams and
+/// those the run could not list, then the listings' warnings and the state's.
 pub(super) fn plan<C: GithubApi + ?Sized>(
     request: &FetchRequest,
     config: &GithubConfig,
@@ -321,6 +331,15 @@ pub(super) fn plan<C: GithubApi + ?Sized>(
     } else {
         state.catalog = None;
     }
+    let outside = outside_plan(
+        request,
+        config,
+        installations,
+        excluded,
+        &patterns,
+        &listed,
+        (api, governor),
+    );
     finish_plan(
         request,
         excluded,
@@ -328,7 +347,59 @@ pub(super) fn plan<C: GithubApi + ?Sized>(
         &patterns,
         listed,
         (state, warnings),
+        outside,
     )
+}
+
+/// Finds the person's items outside the repositories the run lists, when the configuration
+/// asks for them ([`outside`]). The items of a repository `listed` names, or withholds, or
+/// `public_repositories` names, or whose id `excluded` names, stay with that reader or
+/// unread. A run whose listings did not answer whole cannot tell those, so it finds nothing,
+/// plans no lists stream, and leaves its cursor to the next run.
+fn outside_plan<C: GithubApi + ?Sized>(
+    request: &FetchRequest,
+    config: &GithubConfig,
+    installations: &[u64],
+    excluded: &Excluded,
+    patterns: &Patterns,
+    listed: &Listed,
+    (api, governor): (&C, &mut Governor),
+) -> Option<outside::Plan> {
+    let settings = config.outside_items.as_ref()?;
+    let login = config.person_login.as_deref()?;
+    let &installation = installations.first()?;
+    if listed.any_throttled || !listed.complete {
+        eprintln!(
+            "ctx fetch: source github: a repository listing did not answer whole, so the person's items outside the listed repositories wait for the next fetch"
+        );
+        return None;
+    }
+    let mut taken = outside::Taken::default();
+    for (_, repo) in &listed.repos {
+        taken.name(&format!("{}/{}", repo.owner, repo.name));
+        taken.id(repo.id);
+    }
+    for stream in &listed.withheld {
+        taken.name(stream.strip_prefix("github:").unwrap_or(stream));
+    }
+    for named in &config.public_repositories {
+        taken.name(&named.to_string());
+    }
+    for &id in &excluded.ids {
+        taken.id(id);
+    }
+    Some(outside::discover(
+        &outside::Ask {
+            request,
+            settings,
+            login,
+            taken: &taken,
+            patterns,
+            installation,
+        },
+        api,
+        governor,
+    ))
 }
 
 fn finish_plan(
@@ -338,6 +409,7 @@ fn finish_plan(
     patterns: &Patterns,
     listed: Listed,
     (mut state, warnings): (State, Vec<Warning>),
+    outside: Option<outside::Plan>,
 ) -> Result<Planned> {
     let Listed {
         repos,
@@ -359,7 +431,17 @@ fn finish_plan(
         &excluded.ids,
         patterns,
     );
-    hello_declaring(request, &streams, &unreached, any_throttled, sink)?;
+    let outside_streams = outside.as_ref().map(outside::Plan::streams);
+    hello_declaring(
+        request,
+        (
+            &streams,
+            &unreached,
+            outside_streams.as_deref().unwrap_or_default(),
+        ),
+        any_throttled,
+        sink,
+    )?;
     warn(sink, listing_warnings)?;
     note_ids(&mut state, &repos, &excluded.ids, patterns);
     warn(sink, warnings)?;
@@ -373,6 +455,7 @@ fn finish_plan(
         streams,
         unreached,
         state,
+        outside,
     })
 }
 
@@ -442,17 +525,22 @@ fn note_ids(
 }
 
 /// The fetch's hello: the streams of the repositories the listings reached, then those of
-/// `unreached` ([`unreached_streams`]). When a listing was refused (`any_throttled`) and the run
-/// can name no stream, the hello says the streams are unlisted: the run could not tell which
-/// they are, so the fetch keeps counting their lag rather than forget them, and names none.
+/// `unreached` ([`unreached_streams`]), then those of the person's items outside them
+/// ([`outside::Plan::streams`]). When a listing was refused (`any_throttled`) and the run can
+/// name no stream, the hello says the streams are unlisted: the run could not tell which they
+/// are, so the fetch keeps counting their lag rather than forget them, and names none.
 fn hello_declaring(
     request: &FetchRequest,
-    streams: &[String],
-    unreached: &[String],
+    (streams, unreached, outside): (&[String], &[String], &[String]),
     any_throttled: bool,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
-    let declared: Vec<String> = streams.iter().chain(unreached).cloned().collect();
+    let declared: Vec<String> = streams
+        .iter()
+        .chain(unreached)
+        .chain(outside)
+        .cloned()
+        .collect();
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),

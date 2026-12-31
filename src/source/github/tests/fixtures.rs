@@ -125,6 +125,9 @@ pub(super) struct FakeGithub {
     /// What GitHub answers to each URL it refuses with an HTTP status, as the client reports
     /// that refusal: `GitHub answered <status> <body>, to GET <url>`.
     pub(super) failures: RefCell<BTreeMap<String, String>>,
+    /// GETs GitHub refuses with a status, each failing with the error the client gives for it
+    /// ([`crate::api::github::refusal`]).
+    pub(super) statuses: RefCell<BTreeMap<String, u16>>,
     /// For each time the source read the token secret again, how many reads it had sent then.
     pub(super) tokens_read_at: RefCell<Vec<usize>>,
     /// Refresh calls, one-based, that fail before another request can be sent.
@@ -333,6 +336,14 @@ impl GithubApi for FakeGithub {
         if let Some(failure) = self.failures.borrow().get(url) {
             return Err(anyhow!("{failure}"));
         }
+        if let Some(&status) = self.statuses.borrow().get(url) {
+            let status = reqwest::StatusCode::from_u16(status)?;
+            return Err(crate::api::github::refusal(
+                status,
+                &json!({"message": "an example refusal"}),
+                url,
+            ));
+        }
         if let Some(answers) = self.queued.borrow_mut().get_mut(url) {
             if answers.len() > 1 {
                 return Ok(answers.remove(0));
@@ -381,6 +392,7 @@ impl GithubApi for FakeGithub {
         let Some((status, body)) = self.public.get(&full_name) else {
             return Ok(RepositoryRead::Refused(reqwest::StatusCode::NOT_FOUND));
         };
+        let code = reqwest::StatusCode::from_u16(*status)?;
         Ok(match status {
             200 => {
                 let answered = body
@@ -398,7 +410,7 @@ impl GithubApi for FakeGithub {
                     private: body.get("private").and_then(Value::as_bool) == Some(true),
                 }
             }
-            403 | 404 => RepositoryRead::Refused(reqwest::StatusCode::from_u16(*status)?),
+            _ if crate::api::github::refuses(code) => RepositoryRead::Refused(code),
             _ => RepositoryRead::Unanswered(format!("GitHub answered {status}")),
         })
     }
@@ -606,6 +618,7 @@ fn run_with(
         api.get_log.borrow().len(),
         api.graphql_log.borrow().len(),
         api.logged.borrow().len(),
+        api.public_reads.borrow().len(),
     );
     let run = fetch_with_api(
         request,
@@ -623,14 +636,19 @@ fn run_with(
     let completed = run.is_ok();
     let outcome = session.finish(run);
     if completed {
-        assert_request_counts(api, offsets, &outcome)?;
+        assert_request_counts(api, offsets, config, &outcome)?;
     }
     Ok(outcome)
 }
 
+/// Checks the run's `request-counts` lines against what it sent: one line for each stream, a
+/// stop named exactly when the stream stopped, the `rest` counts summed over the lines as the
+/// pages sent charge them, and `repository` as the reads of a repository `config`'s
+/// `public_repositories` does not name, which the outside reader pays for.
 fn assert_request_counts(
     api: &FakeGithub,
-    (rest_offset, graphql_offset, event_offset): (usize, usize, usize),
+    (rest_offset, graphql_offset, event_offset, public_offset): (usize, usize, usize, usize),
+    config: &GithubConfig,
     outcome: &SourceOutcome,
 ) -> Result<()> {
     let mut streams = Vec::new();
@@ -669,6 +687,20 @@ fn assert_request_counts(
     }
     streams.sort();
     assert_eq!(streams, outcome.streams.keys().cloned().collect::<Vec<_>>());
+    let repository = rest.remove("repository").unwrap_or(0);
+    let listed: BTreeSet<String> = config
+        .public_repositories
+        .iter()
+        .map(|named| format!("{}/{}", named.owner, named.name).to_ascii_lowercase())
+        .collect();
+    let paid = api
+        .public_reads
+        .borrow()
+        .iter()
+        .skip(public_offset)
+        .filter(|(_, full_name)| !listed.contains(&full_name.to_ascii_lowercase()))
+        .count();
+    assert_eq!(repository, u32::try_from(paid)?);
     let mut sent = super::super::RestCounts::default();
     for url in api.get_log.borrow().iter().skip(rest_offset) {
         sent.charge(url);
@@ -715,6 +747,7 @@ pub(super) fn config(installations: Vec<u64>, budget: u32, floor: u32) -> Github
         facts_query_budget: 60,
         public_repositories: Vec::new(),
         repository_comment_reads: Vec::new(),
+        outside_items: None,
     }
 }
 
