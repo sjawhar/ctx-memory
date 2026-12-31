@@ -37,8 +37,8 @@
 //! only while the limit left covers the items of those read before it, so each run reads items.
 //! While GitHub gives no answer on one, or the limit does not reach it, the cursor keeps the
 //! entries of its items until their watches end; an item a list named that the cursor has no
-//! entry for holds the mark, at most [`MAX_HOLD`] behind the window end, since the cursor must
-//! not name a repository that may be private. The records are those an installed repository's items
+//! entry for holds the mark, since the cursor must not name a repository that may be private;
+//! for a repository that does not answer, for at most [`MAX_HOLD`] of runs. The records are those an installed repository's items
 //! give, in their repository's stream (`github:<owner>/<repo>`), under the same pointer form and
 //! eligibility rule. No item facts (review requests, assignments) are read for them.
 //!
@@ -124,13 +124,17 @@ const DELETED: &str = "GitHub answers 410 Gone to it, as for a deleted issue";
 const MOVED: &str =
     "GitHub answers it, or a comment or review of it, as another item, as for one moved to another repository";
 
-/// How far behind the window end a run holds the mark at most: an item it waits for that does
-/// not change again in that time is no longer read, so a repository GitHub never answers, or a
-/// limit that never reaches it, cannot keep each run searching a growing range.
+/// How long, in window ends, a new item of a repository GitHub gives no answer on holds the mark
+/// at most: then the mark moves on, so a repository that never answers cannot keep each run
+/// searching a growing range. A hold for a limit has no such bound: the repositories take turns,
+/// so the next runs read on from it.
 const MAX_HOLD: Duration = Duration::hours(24);
 
 /// What the cursor's text starts with.
 const ITEMS: &str = "items=";
+
+/// What the part of the cursor that names where a hold began starts with.
+const HELD: &str = "held~";
 
 /// The `outside_items` key of a GitHub source: its presence turns the reader on, for the person
 /// `person_login` names.
@@ -294,8 +298,9 @@ impl Entry {
 
 /// The cursor of the lists stream: the time through which both lists are read, and the items
 /// a later run must know of. Written
-/// `items=<owner>/<repo>#<n>~<stored>[~<until>|~pending],…@<mark>`, with nothing between `=`
-/// and `@` when it keeps no item. Each entry holds the time its item is stored through, and
+/// `items=[held~<began>,]<owner>/<repo>#<n>~<stored>[~<until>|~pending],…@<mark>`, with nothing
+/// between `=` and `@` when it keeps no item and no hold. `held~<began>` is the window end of the
+/// run that began holding the mark for a repository GitHub gave no answer on ([`MAX_HOLD`]). Each entry holds the time its item is stored through, and
 /// whether it is watched until a time or waits to be finished; an entry with neither is one
 /// search found and a run read. The time after `@` is where the cursor says the stream is read
 /// through ([`crate::source::cursor_time`]), and no other cursor of this source starts `items=`,
@@ -305,6 +310,7 @@ impl Entry {
 pub(super) struct Cursor {
     mark: DateTime<Utc>,
     entries: BTreeMap<Key, Entry>,
+    held: Option<DateTime<Utc>>,
 }
 
 impl Cursor {
@@ -327,17 +333,27 @@ impl Cursor {
     fn read(listed: &str, mark: Option<DateTime<Utc>>) -> Result<Self> {
         let mark = mark.context("it names no time it is read through")?;
         let mut entries = BTreeMap::new();
+        let mut held = None;
         for part in listed.split(',').filter(|part| !part.is_empty()) {
+            if let Some(began) = part.strip_prefix(HELD) {
+                held = Some(parse_time(began)?);
+                continue;
+            }
             let (key, entry) = read_entry(part).with_context(|| format!("entry {part}"))?;
             entries.insert(key, entry);
         }
-        Ok(Self { mark, entries })
+        Ok(Self {
+            mark,
+            entries,
+            held,
+        })
     }
 
     /// The cursor a rewind to `from` hands the stream: it searches from `from`, and reads each
     /// item it keeps from `from` at the latest, so a watched item stays watched.
     pub(super) fn rewound(mut self, from: DateTime<Utc>) -> Self {
         self.mark = from;
+        self.held = None;
         for entry in self.entries.values_mut() {
             entry.stored = entry.stored.min(from);
         }
@@ -383,10 +399,10 @@ fn parse_time(text: &str) -> Result<DateTime<Utc>> {
 
 impl fmt::Display for Cursor {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let entries: Vec<String> = self
-            .entries
-            .iter()
-            .map(|(key, entry)| {
+        let held = self.held.map(|began| format!("{HELD}{}", rfc3339(began)));
+        let entries: Vec<String> = held
+            .into_iter()
+            .chain(self.entries.iter().map(|(key, entry)| {
                 let watch = match entry.watch {
                     Watch::Seen => String::new(),
                     Watch::Pending => "~pending".to_owned(),
@@ -398,7 +414,7 @@ impl fmt::Display for Cursor {
                     key.number,
                     rfc3339(entry.stored)
                 )
-            })
+            }))
             .collect();
         formatter.write_str(&token_cursor(
             &format!("{ITEMS}{}", entries.join(",")),
@@ -486,9 +502,14 @@ struct Found {
     /// How far both searches read: the window end, or where a search stopped.
     coverage: DateTime<Utc>,
     /// Why the mark stays where it was: the activity list stopped, or an item a list named, with
-    /// no entry in the cursor, waits on a repository the run did not read, so the next run must
-    /// see the same range again, at most [`MAX_HOLD`] behind the window end.
+    /// no entry in the cursor, waits on a repository a limit kept the run from reading, so the
+    /// next run must see the same range again.
     hold: Option<&'static str>,
+    /// Whether such an item waits on a repository GitHub gave no answer on, which holds the mark
+    /// for at most [`MAX_HOLD`] of runs.
+    waiting: bool,
+    /// The window end of the run that began that hold, as the cursor keeps it.
+    held: Option<DateTime<Utc>>,
     /// Why a search stopped short.
     stop: Option<&'static str>,
     repos: Vec<Repository>,
@@ -606,6 +627,7 @@ fn given(request: &FetchRequest, stream: &str) -> Result<(Cursor, bool)> {
         Cursor {
             mark: start,
             entries: BTreeMap::new(),
+            held: None,
         },
         true,
     ))
@@ -657,7 +679,9 @@ fn find<C: GithubApi + ?Sized>(ask: &Ask<'_>, reader: &mut Reader<'_, C>) -> Res
         end,
         mark: cursor.mark,
         coverage: searched.coverage,
-        hold: acted.stop.or(acceptance.hold),
+        hold: acted.stop.or(acceptance.limited),
+        waiting: acceptance.waiting,
+        held: cursor.held,
         stop: searched.stop,
         repos,
         carried: acceptance.carried,
@@ -748,9 +772,11 @@ struct Acceptance {
     carried: BTreeMap<Key, Entry>,
     /// Whether GitHub gave no answer on a repository.
     unanswered: bool,
-    /// Why the mark must stay: an item a list named waits on a repository the run could not
-    /// read, and the cursor has no entry for it.
-    hold: Option<&'static str>,
+    /// Why the mark must stay: an item a list named, with no entry in the cursor, waits on a
+    /// repository a limit kept the run from reading.
+    limited: Option<&'static str>,
+    /// Whether such an item waits on a repository GitHub gave no answer on.
+    waiting: bool,
 }
 
 /// Reads the repositories `sightings` names that no other reader reads by its name or id, the
@@ -771,7 +797,8 @@ fn accept<C: GithubApi + ?Sized>(
         accepted: Accepted::new(),
         carried,
         unanswered: false,
-        hold: None,
+        limited: None,
+        waiting: false,
     };
     let mut groups: Vec<_> = named
         .into_iter()
@@ -833,18 +860,21 @@ fn accept<C: GithubApi + ?Sized>(
                 eprintln!(
                     "ctx fetch: source github: GitHub gave no answer on {spelled}, which the person's items are in: {reason}"
                 );
-                REPOSITORY_UNANSWERED
+                None
             }
             Err(stop) => {
                 eprintln!(
                     "ctx fetch: source github: {spelled} is not read, which the person's items are in: the run stopped first ({})",
                     label(stop)
                 );
-                label(stop)
+                Some(label(stop))
             }
         };
         if keep_unread((&repository, &spelled), items, end, &mut acceptance.carried) {
-            acceptance.hold = acceptance.hold.or(Some(unread));
+            match unread {
+                None => acceptance.waiting = true,
+                Some(why) => acceptance.limited = acceptance.limited.or(Some(why)),
+            }
         }
     }
     acceptance
@@ -855,7 +885,7 @@ fn accept<C: GithubApi + ?Sized>(
 /// before the window end `end`, as any other, so a repository that never answers ends the
 /// watches on its items. Returns whether a list named an item the cursor has no entry for: the
 /// repository may be a private one, so the cursor must not name the item, and the mark stays
-/// where the next run's lists name it again, at most [`MAX_HOLD`] behind the window end.
+/// where the next run's lists name it again.
 fn keep_unread(
     (repository, spelled): (&str, &str),
     items: BTreeMap<u64, Sighting>,
@@ -1203,33 +1233,48 @@ pub(super) fn read<C: GithubApi + ?Sized>(
     );
     let unfinished = end_repositories(&found.repos, outcomes, request, out)?;
     // A search that stopped holds the mark where it started. A stop of the activity list, or a
-    // new item of a repository the run did not read, holds it where it was, so the next run sees
-    // again what this one could not use, but never more than MAX_HOLD behind the window end.
-    let bound = (found.end - MAX_HOLD).min(found.coverage);
-    let mark = match found.hold {
-        Some(why) if found.mark < bound => {
-            eprintln!(
-                "ctx fetch: source github: {stream}: the mark moves to {}, {} hours behind the window end, though the run held it ({why}); an item it waited for that does not change again is no longer read",
-                rfc3339(bound),
-                MAX_HOLD.num_hours()
-            );
-            bound
-        }
-        Some(_) => found.mark,
-        None => found.coverage.max(found.mark),
+    // new item of a repository a limit kept the run from reading, holds it where it was, so the
+    // next run sees again what this one could not use. A new item of a repository GitHub gave no
+    // answer on holds it too, until that hold has lasted MAX_HOLD of runs, counted from the window
+    // end of the run that began it: then the mark moves on to where both searches read, as if
+    // nothing held it. That loses nothing of a repository that answered, as each of its items was
+    // read or keeps its entry; only the new items of the one that did not, which the cursor may
+    // not name, are not read unless a list names them again.
+    let began = found.waiting.then(|| found.held.unwrap_or(found.end));
+    let lasted = began.is_some_and(|began| found.end - began >= MAX_HOLD);
+    if lasted {
+        eprintln!(
+            "ctx fetch: source github: {stream}: GitHub has given no answer for {} hours of runs on a repository the person's new items are in; the mark moves on, and those items are not read unless a list names them again",
+            MAX_HOLD.num_hours()
+        );
+    }
+    let hold = found
+        .hold
+        .or_else(|| (found.waiting && !lasted).then_some(REPOSITORY_UNANSWERED));
+    let mark = if hold.is_some() {
+        found.mark
+    } else {
+        found.coverage.max(found.mark)
     }
     .min(found.end);
+    // The hold's start stays while the mark does, and goes once it moves.
+    let still = began.filter(|_| hold.is_some());
     // An item read within the look-back stays, so a list that shows it again unchanged costs
     // no request.
     entries.retain(|_, entry| entry.watch != Watch::Seen || entry.stored >= mark - LOOK_BACK);
-    let stopped = found.stop.or(found.hold).or(unfinished);
+    let stopped = found.stop.or(hold).or(unfinished);
     log_request_counts(out, &stream, (counts, 0), stopped);
     emit_stream_with_stop(
         &stream,
         Ok((
             found.warnings,
             Vec::new(),
-            Cursor { mark, entries }.to_string(),
+            Cursor {
+                mark,
+                entries,
+                held: still,
+            }
+            .to_string(),
         )),
         stopped.is_some(),
         out.sink,

@@ -619,7 +619,10 @@ fn a_repository_github_does_not_answer_holds_the_mark() -> Result<()> {
     assert!(outcome.records.is_empty());
     assert_eq!(outcome.streams.keys().collect::<Vec<_>>(), vec![STREAM]);
     assert!(stopped_of(&outcome, STREAM)?);
-    assert_eq!(lists_cursor(&outcome)?, format!("items=@{START}"));
+    assert_eq!(
+        lists_cursor(&outcome)?,
+        format!("items=held~{WINDOW_END}@{START}")
+    );
     Ok(())
 }
 
@@ -1563,7 +1566,10 @@ fn the_run_after_a_repository_answers_again_reads_its_items() -> Result<()> {
     let first = request(BTreeMap::new())?;
     let held = run(&fake, &first, &config)?;
     assert!(held.records.is_empty(), "{:?}", pointers(&held));
-    assert_eq!(lists_cursor(&held)?, format!("items=@{START}"));
+    assert_eq!(
+        lists_cursor(&held)?,
+        format!("items=held~{WINDOW_END}@{START}")
+    );
 
     fake.public
         .insert(UPSTREAM.to_owned(), shown(UPSTREAM, UPSTREAM_ID, false));
@@ -1709,24 +1715,7 @@ fn a_full_page_that_holds_the_whole_total_is_complete() -> Result<()> {
 #[test]
 fn repositories_past_the_limit_take_turns_and_every_run_reads_items() -> Result<()> {
     let mut fake = fake();
-    let mut items = Vec::new();
-    for number in 1..=6_u64 {
-        let name = format!("repo-{number}");
-        let full_name = format!("example-upstream/{name}");
-        fake.public
-            .insert(full_name.clone(), shown(&full_name, 7100 + number, false));
-        let subject = Repo {
-            id: 7100 + number,
-            ..repo("example-upstream", &name)
-        };
-        follow_ups(&fake, &subject, number, false, Vec::new());
-        items.push(found(
-            &full_name,
-            number,
-            &format!("2026-10-26T1{number}:00:00Z"),
-            false,
-        ));
-    }
+    let items = six_repositories(&mut fake, "2026-10-26");
     searched(&fake, false, START, items.clone())?;
     searched(&fake, true, START, Vec::new())?;
     active(&fake, Vec::new());
@@ -1780,11 +1769,11 @@ fn a_repository_blocked_by_law_is_refused() -> Result<()> {
     Ok(())
 }
 
-/// A repository GitHub keeps giving no answer on holds the mark for an item search keeps naming
-/// at most 24 hours behind the window end: past that the mark moves, and the cursor never names
-/// the item.
+/// A repository GitHub keeps giving no answer on holds the mark, for an item search keeps
+/// naming, for 24 hours of runs, counted from the window end of the run that began the hold,
+/// which the cursor keeps; then the mark moves on, and the cursor never names the item.
 #[test]
-fn an_unanswered_repository_holds_the_mark_at_most_a_day() -> Result<()> {
+fn an_unanswered_repository_holds_the_mark_for_a_day_of_runs() -> Result<()> {
     let mut fake = fake();
     fake.public.insert(
         UPSTREAM.to_owned(),
@@ -1792,14 +1781,15 @@ fn an_unanswered_repository_holds_the_mark_at_most_a_day() -> Result<()> {
     );
     let item = found(UPSTREAM, 9, "2026-10-26T10:00:00Z", false);
     let config = outside_config(&json!({}))?;
+    let held = "items=held~2026-10-27T00:00:00Z@2026-10-26T00:00:00Z";
     let mut request = request(BTreeMap::new())?;
-    for (from, end, mark) in [
-        (START, WINDOW_END, START),
-        ("2026-10-25T18:00:00Z", LATER_END, "2026-10-26T00:15:00Z"),
+    for (from, end, cursor) in [
+        (START, WINDOW_END, held),
+        ("2026-10-25T18:00:00Z", "2026-10-27T12:00:00Z", held),
         (
-            "2026-10-25T18:15:00Z",
-            "2026-10-27T00:30:00Z",
-            "2026-10-26T00:30:00Z",
+            "2026-10-25T18:00:00Z",
+            "2026-10-28T00:00:00Z",
+            "items=@2026-10-28T00:00:00Z",
         ),
     ] {
         searched(&fake, false, from, vec![item.clone()])?;
@@ -1809,7 +1799,7 @@ fn an_unanswered_repository_holds_the_mark_at_most_a_day() -> Result<()> {
         let outcome = run(&fake, &request, &config)?;
         assert!(outcome.error.is_none(), "{:?}", outcome.error);
         assert!(outcome.records.is_empty(), "{:?}", pointers(&outcome));
-        assert_eq!(lists_cursor(&outcome)?, format!("items=@{mark}"), "{end}");
+        assert_eq!(lists_cursor(&outcome)?, cursor, "{end}");
         request = next_request(&request, &outcome)?;
     }
     Ok(())
@@ -1869,5 +1859,104 @@ fn a_comment_of_another_item_is_not_stored() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// Six public repositories, `example-upstream/repo-1` to `repo-6`, each with its item of the
+/// same number, which search answers as changed on `day` (`YYYY-MM-DD`): the items, in order.
+fn six_repositories(fake: &mut FakeGithub, day: &str) -> Vec<Value> {
+    let mut items = Vec::new();
+    for number in 1..=6_u64 {
+        let name = format!("repo-{number}");
+        let full_name = format!("example-upstream/{name}");
+        fake.public
+            .insert(full_name.clone(), shown(&full_name, 7100 + number, false));
+        let subject = Repo {
+            id: 7100 + number,
+            ..repo("example-upstream", &name)
+        };
+        follow_ups(fake, &subject, number, false, Vec::new());
+        items.push(found(
+            &full_name,
+            number,
+            &format!("{day}T1{number}:00:00Z"),
+            false,
+        ));
+    }
+    items
+}
+
+/// A rewind of several days whose items take more than one run's limit holds the mark where the
+/// rewind began until every item is read: none is dropped, however far behind the window end.
+#[test]
+fn a_rewind_of_days_past_the_limit_reads_every_item() -> Result<()> {
+    let mut fake = fake();
+    let rewound = "2026-10-22T00:00:00Z";
+    let items = six_repositories(&mut fake, "2026-10-22");
+    searched(&fake, false, rewound, items.clone())?;
+    searched(&fake, true, rewound, Vec::new())?;
+    active(&fake, Vec::new());
+    let config = outside_config(&json!({"request_budget": 9}))?;
+    let first = request(BTreeMap::from([(STREAM.to_owned(), rewound.to_owned())]))?;
+    let one = run(&fake, &first, &config)?;
+    assert!(one.error.is_none(), "{:?}", one.error);
+    let mut read = pointers(&one);
+    assert_eq!(read.len(), 3, "{read:?}");
+    assert!(lists_cursor(&one)?.ends_with(&format!("@{rewound}")));
+
+    let second = next_request(&first, &one)?;
+    let from = "2026-10-21T18:00:00Z";
+    searched(&fake, false, from, items)?;
+    searched(&fake, true, from, Vec::new())?;
+    let two = run(&fake, &second, &config)?;
+    assert!(two.error.is_none(), "{:?}", two.error);
+    read.extend(pointers(&two));
+    assert_eq!(read.len(), 6, "{read:?}");
+    assert!(lists_cursor(&two)?.ends_with(&format!("@{LATER_END}")));
+    Ok(())
+}
+
+/// A rewind of several days whose first run gets no answer on a repository, and whose second
+/// does: the repository's item is read from where the rewind began.
+#[test]
+fn a_rewind_reads_a_repository_that_answers_on_the_next_run() -> Result<()> {
+    let mut fake = fake();
+    fake.public.insert(
+        UPSTREAM.to_owned(),
+        (500, json!({"message": "Server Error"})),
+    );
+    let rewound = "2026-10-22T00:00:00Z";
+    let item = found(UPSTREAM, 9, "2026-10-22T10:00:00Z", false);
+    searched(&fake, false, rewound, vec![item.clone()])?;
+    searched(&fake, true, rewound, Vec::new())?;
+    active(&fake, Vec::new());
+    follow_ups(
+        &fake,
+        &upstream(),
+        9,
+        false,
+        vec![said(901, MAINTAINER, "2026-10-22T10:00:00Z")],
+    );
+    let config = outside_config(&json!({}))?;
+    let first = request(BTreeMap::from([(STREAM.to_owned(), rewound.to_owned())]))?;
+    let held = run(&fake, &first, &config)?;
+    assert!(held.records.is_empty(), "{:?}", pointers(&held));
+    assert_eq!(
+        lists_cursor(&held)?,
+        format!("items=held~{WINDOW_END}@{rewound}")
+    );
+
+    fake.public
+        .insert(UPSTREAM.to_owned(), shown(UPSTREAM, UPSTREAM_ID, false));
+    let second = next_request(&first, &held)?;
+    let from = "2026-10-21T18:00:00Z";
+    searched(&fake, false, from, vec![item])?;
+    searched(&fake, true, from, Vec::new())?;
+    let read = run(&fake, &second, &config)?;
+    assert!(read.error.is_none(), "{:?}", read.error);
+    assert!(pointers(&read).contains("github:example-upstream/tasks#9/comment/901"));
+    let cursor = lists_cursor(&read)?;
+    assert!(!cursor.contains("held~"), "{cursor}");
+    assert!(cursor.ends_with(&format!("@{LATER_END}")), "{cursor}");
     Ok(())
 }
