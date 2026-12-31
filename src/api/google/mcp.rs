@@ -18,6 +18,7 @@ use std::cell::Cell;
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, NaiveDate, Utc};
+use reqwest::StatusCode;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -36,6 +37,13 @@ const ACCEPT: &str = "application/json, text/event-stream";
 const TOOLS_CALL: &str = "tools/call";
 /// The name the requests give their client, which Google writes into an approval question.
 const CLIENT_NAME: &str = "ctx-memory";
+/// Google's words for a failure on its side, which it can answer as an error result that names no
+/// `google.com/error`, and the HTTP status each stands for.
+const SERVER_FAILURES: [(&str, u16); 3] = [
+    ("Internal error encountered.", 500),
+    ("The service is currently unavailable.", 503),
+    ("Deadline expired before operation could complete.", 504),
+];
 /// What a `search_threads` call costs of the daily allowance; every other tool ctx calls costs 1.
 const SEARCH_THREADS_COST: u64 = 10;
 
@@ -219,6 +227,25 @@ impl ToolError {
         let errors: Vec<&Value> = self.error.iter().collect();
         daily_limit(None, &errors, &[&self.text]).then(|| self.message().to_owned())
     }
+
+    /// The HTTP status this error stands for when it is about the moment and not about what was
+    /// asked, so the same call can succeed a little later: a quota of a minute (`429`) or a
+    /// failure on Google's side (`5xx`).
+    fn passing(&self) -> Option<StatusCode> {
+        if self.daily_limit().is_some() {
+            return None;
+        }
+        let words = || {
+            SERVER_FAILURES
+                .iter()
+                .find(|(words, _)| self.text.trim() == *words)
+                .map(|(_, status)| *status)
+        };
+        self.code()
+            .map_or_else(words, |code| u16::try_from(code).ok())
+            .and_then(|code| StatusCode::from_u16(code).ok())
+            .filter(|status| *status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+    }
 }
 
 impl std::fmt::Display for ToolError {
@@ -386,6 +413,8 @@ impl Mcp {
             ("Mcp-Name", tool.to_owned()),
         ];
         let title = self.product.title();
+        // Whether the last answer is an error result that only stands for its status.
+        let stands_for = Cell::new(false);
         let (status, body) = with_retries(
             &self.transient_retries,
             |deadline| {
@@ -404,19 +433,26 @@ impl Mcp {
                 )
                 .with_context(|| format!("calling Google's {title} MCP tool {tool}"))?;
                 // A refusal of the day's allowance is final, whatever its status: it is not
-                // sent again until the Pacific date changes.
-                if let (status, _, Ok(body)) = &answer {
-                    if !status.is_success() {
-                        if let Some(message) = http_daily_limit(status.as_u16(), body) {
-                            return Err(self.reached(date, message));
-                        }
+                // sent again until the Pacific date changes. A tool's error result comes in a
+                // `200`; one that is about the moment is sent again as the status it stands for,
+                // and is still the tool's error result once no attempt is left.
+                stands_for.set(false);
+                if let (status, headers, Ok(body)) = answer {
+                    if status.is_success() {
+                        let passing = passing_failure(tool, &body, id);
+                        stands_for.set(passing.is_some());
+                        return Ok((passing.unwrap_or(status), headers, Ok(body)));
                     }
+                    if let Some(message) = http_daily_limit(status.as_u16(), &body) {
+                        return Err(self.reached(date, message));
+                    }
+                    return Ok((status, headers, Ok(body)));
                 }
                 Ok(answer)
             },
             std::thread::sleep,
         )?;
-        if !(200..300).contains(&status) {
+        if !(200..300).contains(&status) && !stands_for.get() {
             // Google answers a refusal such as a token it does not take (`401`) with a JSON-RPC
             // error result in the body, whose words are its first content item's text.
             let words = body
@@ -558,12 +594,32 @@ fn response_to(body: Value, id: u64) -> Option<Value> {
         Value::Array(messages) => messages,
         message => vec![message],
     };
-    messages.into_iter().find(|message| {
-        let answered = message.get("id");
-        message.get("method").is_none()
-            && (answered.and_then(Value::as_u64) == Some(id)
-                || (answered.is_none_or(Value::is_null) && message.get("error").is_some()))
-    })
+    messages.into_iter().find(|message| responds(message, id))
+}
+
+/// Whether `message` is the response to the request `id`, as [`response_to`] says.
+fn responds(message: &Value, id: u64) -> bool {
+    let answered = message.get("id");
+    message.get("method").is_none()
+        && (answered.and_then(Value::as_u64) == Some(id)
+            || (answered.is_none_or(Value::is_null) && message.get("error").is_some()))
+}
+
+/// The status that the error result of `tool` in `body`, the answer to the request `id`, stands
+/// for when it is about the moment ([`ToolError::passing`]).
+fn passing_failure(tool: &str, body: &Value, id: u64) -> Option<StatusCode> {
+    let messages = match body {
+        Value::Array(messages) => messages.as_slice(),
+        message => std::slice::from_ref(message),
+    };
+    let result = messages
+        .iter()
+        .find(|message| responds(message, id))?
+        .get("result")?;
+    if result.get("isError").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    ToolError::of(tool, result.clone()).passing()
 }
 
 /// What a complete `result` of `tool` answers: its `structuredContent`, or the JSON of the text
