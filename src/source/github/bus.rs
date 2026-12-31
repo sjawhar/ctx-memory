@@ -45,6 +45,9 @@ const SILENCE: TimeDelta = OVERLAP;
 /// Why a public repository the store serves is read through the REST feed when GitHub shows a
 /// change the store holds no delivery for ([`Run::select`]).
 pub(super) const STORE_SILENT: &str = "store-silent";
+/// Why a public repository the store serves is read from the store but holds its cursor: the
+/// pre-pass gave no answer of when the repository last changed ([`Selection::unconfirmed`]).
+pub(super) const ACTIVITY_UNREAD: &str = "activity-unread";
 
 // The global lane is also the liveness signal: a quiet owner is not a stale store. Read the
 // first row using the table order, independently of the one-hour filter on the latest write.
@@ -1140,6 +1143,11 @@ pub(super) struct Selection<'a> {
     /// Where the run's read of the repository ends ([`Window::end`]), or, for a public
     /// repository the store serves, where the store is shown to hold it to, and so its cursor.
     pub(super) end: DateTime<Utc>,
+    /// Whether GitHub gave no answer of when the repository, a public one the store serves,
+    /// last changed ([`ACTIVITY_UNREAD`]). The run then reads the store to `end` all the same,
+    /// but cannot tell that the store still receives the repository, so the stream holds the
+    /// cursor it was given, and the next run that GitHub answers reads the window again.
+    pub(super) unconfirmed: bool,
 }
 
 impl Run {
@@ -1161,7 +1169,8 @@ impl Run {
     /// to read alone than `requests`, the most the run can spend on it, covers ([`affordable`]).
     /// A public repository the store serves (`changed`, when GitHub's pre-pass says it last
     /// changed) is read through the feed too when the store is not shown to hold it
-    /// ([`Run::served`]).
+    /// ([`Run::served`]); with no answer from GitHub it is read from the store and holds its
+    /// cursor ([`Selection::unconfirmed`]).
     pub(super) fn select<'a>(
         &'a self,
         repo: &Repo,
@@ -1224,6 +1233,7 @@ impl Run {
             events,
             fallback,
             end,
+            unconfirmed: matches!(changed, Some(Changed::Unknown)),
         }
     }
 
@@ -1237,7 +1247,8 @@ impl Run {
     /// holds of it, or its watermark when that is later, while that is within [`SILENCE`] of
     /// `end`. So a store that stops receiving it part way through a window leaves the rest of
     /// the window to the next run, which finds the store silent and reads the REST feed from
-    /// there. Otherwise it is `store-silent`, and with no answer from GitHub `activity-unread`.
+    /// there. Otherwise it is `store-silent`. One GitHub gave no answer of is read to `end`,
+    /// since nothing can be told of it: its stream holds its cursor ([`Selection::unconfirmed`]).
     fn served(
         &self,
         repo: &Repo,
@@ -1247,7 +1258,6 @@ impl Run {
     ) -> Result<DateTime<Utc>, &'static str> {
         let heard = self.batch.newest(repo);
         match changed {
-            Changed::Unknown => Err("activity-unread"),
             // GitHub gives whole seconds, so a change dated the watermark's second may follow it.
             Changed::At(at) if at + TimeDelta::seconds(1) > watermark => {
                 if at <= end {
@@ -1262,7 +1272,7 @@ impl Run {
                         .ok_or(STORE_SILENT)
                 }
             }
-            Changed::Never | Changed::At(_) => Ok(end),
+            Changed::Unknown | Changed::Never | Changed::At(_) => Ok(end),
         }
     }
 }

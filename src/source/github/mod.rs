@@ -30,6 +30,8 @@
 //! a delivery names without the body a record needs; and the commits of a push the delivery
 //! truncates or that starts a branch. A public repository the store serves is read so too, and
 //! through REST besides when GitHub's pre-pass shows a change the store holds no delivery for.
+//! When the pre-pass gives no answer for it, it is read from the store and its stream holds
+//! its cursor until a run can check that read ([`hold_unconfirmed`]).
 //! Other public repositories that no installation lists are read through REST as before, and
 //! the first run after the store stops serving one reads from ten minutes before where the
 //! store's read ended ([`after_the_lane`]).
@@ -911,6 +913,12 @@ fn read_repositories<C: GithubApi + ?Sized>(
             let end = selected.end;
             Some((selected, end))
         };
+        // With no answer from GitHub's pre-pass, a served repository is read from the store all
+        // the same and holds its cursor ([`bus::Selection::unconfirmed`]).
+        let unconfirmed = blocked.is_none()
+            && selection
+                .as_ref()
+                .is_some_and(|(selected, _)| selected.unconfirmed && selected.fallback.is_none());
         let result = if let Some(reason) = blocked {
             held_after_limit(hold, repo, kept, reason, None)
         } else if let Some(head) = head {
@@ -925,6 +933,12 @@ fn read_repositories<C: GithubApi + ?Sized>(
             .as_ref()
             .filter(|(selected, _)| selected.fallback.is_none())
         {
+            if unconfirmed {
+                (out.log)(Event::CursorHeld {
+                    stream: stream.clone(),
+                    why: bus::ACTIVITY_UNREAD,
+                });
+            }
             collect_bus_repo(
                 repo,
                 collect::RepoWindow {
@@ -938,6 +952,12 @@ fn read_repositories<C: GithubApi + ?Sized>(
                 &mut reader,
                 served,
             )
+            .map(|mut collected| {
+                if unconfirmed {
+                    hold_unconfirmed(&mut collected, request.cursors.get(&stream), kept);
+                }
+                collected
+            })
         } else {
             let why = selection
                 .as_ref()
@@ -977,7 +997,7 @@ fn read_repositories<C: GithubApi + ?Sized>(
             selection,
             &result,
             request.cursors.get(&stream),
-            matches!(facts, Facts::Held) || reader.globally_stopped(),
+            matches!(facts, Facts::Held) || reader.globally_stopped() || unconfirmed,
         );
         pass.events.count += event_count;
         pass.events.rest += u64::from(counts.0.total());
@@ -1026,15 +1046,18 @@ fn read_repositories<C: GithubApi + ?Sized>(
             out,
             &stream,
             counts,
-            request_stop(&collected, limited, facts_held),
+            request_stop(&collected, limited, facts_held)
+                .or_else(|| unconfirmed.then_some(bus::ACTIVITY_UNREAD)),
         );
         if head.is_some() && blocked.is_none() {
             let collected = collected?;
             emit_unchanged(out, state, &stream, collected, facts_held)?;
             continue;
         }
-        mark_stream_state(state, &stream, &collected, facts_held, &mut first_stopped);
-        emit_repository(&stream, collected, facts_held, out)?;
+        // A stream holds its cursor when its item facts cannot be read or GitHub gave no answer.
+        let cursor_held = facts_held || unconfirmed;
+        mark_stream_state(state, &stream, &collected, cursor_held, &mut first_stopped);
+        emit_repository(&stream, collected, cursor_held, out)?;
     }
     finish_missing_reads(missing, api, governor, state, facts, out)?;
     eprintln!(
@@ -1134,6 +1157,22 @@ fn store_silent() -> Warning {
     Warning::new(
         "public_repositories_from_events names this repository, but the GitHub event store holds no delivery of a change GitHub shows in it, so this run read it through its REST feed; check that another installation of the webhook app sends its deliveries",
     )
+}
+
+/// Ends the read of a public repository the store serves, which GitHub gave no answer of
+/// ([`bus::ACTIVITY_UNREAD`]), with the cursor it was `given` and the issue `kept` beside it.
+/// Its deliveries are sent, but the run cannot tell that the store still receives it, so the
+/// next run that GitHub answers reads the same window again, checks the store, and moves the
+/// cursor; what comes again unchanged is not new. The stream says it stopped, so its lag
+/// shows how long GitHub gives no answer.
+fn hold_unconfirmed(collected: &mut Collected, given: Option<&String>, kept: Option<u64>) {
+    if let Some(given) = given {
+        collected.cursor.clone_from(given);
+        collected.skip = kept;
+    }
+    collected.warnings.push(Warning::new(
+        "activity-unread: GitHub gave no answer of when this repository last changed, so this run read it from the GitHub event store without checking that the store holds its newest change; its cursor is held for the next fetch",
+    ));
 }
 
 fn events_checkpoint(
@@ -1325,11 +1364,11 @@ fn mark_stream_state(
     state: &mut State,
     stream: &str,
     collected: &Result<Collected>,
-    facts_held: bool,
+    held: bool,
     first_stopped: &mut Option<String>,
 ) {
     match collected {
-        Ok(collected) if collected.stop.is_none() && collected.held == 0 && !facts_held => {
+        Ok(collected) if collected.stop.is_none() && collected.held == 0 && !held => {
             state.settle(stream, &collected.cursor);
             state.note_skip(stream, &collected.cursor, collected.skip);
         }
@@ -1347,17 +1386,18 @@ fn mark_stream_state(
 
 /// Emits a repository's stream. It stopped before it read to the window end when its reads
 /// stopped ([`Collected::stop`]), when a spent budget or unanswered query left a watched item's
-/// facts for a later run ([`Collected::facts_left`]), or when it holds its cursor because its
-/// item facts cannot be read (`facts_held`). An item held past the window end is no stop: the
-/// stream read to the window's end.
+/// facts for a later run ([`Collected::facts_left`]), or when it holds its cursor (`held`)
+/// because its item facts cannot be read or, for a public repository the store serves, GitHub
+/// gave no answer of when it last changed ([`hold_unconfirmed`]). An item held past the window
+/// end is no stop: the stream read to the window's end.
 fn emit_repository(
     stream: &str,
     collected: Result<Collected>,
-    facts_held: bool,
+    held: bool,
     out: &mut Out<'_>,
 ) -> Result<()> {
     events::log_comment_scan_limit(out, stream, &collected);
-    let stopped = facts_held
+    let stopped = held
         || collected
             .as_ref()
             .is_ok_and(|read| read.stop.is_some() || read.facts_left);

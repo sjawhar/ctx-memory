@@ -476,6 +476,13 @@ pub enum Event {
         stream: String,
         why: &'static str,
     },
+    /// The run reads a public repository the event store serves from the store, and holds the
+    /// cursor its stream was given, and why: the run cannot tell that the store still receives
+    /// the repository. No REST feed is read, so this is no `rest-feed`.
+    CursorHeld {
+        stream: String,
+        why: &'static str,
+    },
     /// The comment scan hit a paid REST limit before certifying the window.
     CommentScanLimit {
         stream: String,
@@ -515,6 +522,7 @@ impl Event {
             Self::RepositoryRetired { .. } => "repository-retired",
             Self::RequestCounts { .. } => "request-counts",
             Self::RestFeed { .. } => "rest-feed",
+            Self::CursorHeld { .. } => "cursor-held",
             Self::RepositoryCommentFallback { .. } => "repository-comment-fallback",
             Self::RepositoryCommentSecondHeld { .. } => "repository-comment-second-held",
             Self::CommentScanLimit { .. } => "comment-scan-limit",

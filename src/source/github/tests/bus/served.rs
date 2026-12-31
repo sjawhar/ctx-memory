@@ -745,3 +745,180 @@ fn a_served_name_with_a_dot_asks_for_its_whole_name() -> Result<()> {
     );
     Ok(())
 }
+
+/// The lines that say a run read a served repository from the store and held its cursor.
+fn cursor_holds(git: &FakeGithub) -> Result<Vec<Value>> {
+    let events = git
+        .logged
+        .borrow()
+        .iter()
+        .map(|event| serde_json::from_str::<Value>(&event.line()))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(events
+        .into_iter()
+        .filter(|event| event["event"] == "cursor-held")
+        .collect())
+}
+
+/// The store's deliveries of two comments on issue 7: comment 9 changed before the cursor a
+/// read of the store leaves at ten minutes ago, and the store wrote it five minutes ago, after
+/// that read; comment 10 changed and was written four minutes ago.
+fn late_rows(now: DateTime<Utc>) -> Vec<Value> {
+    vec![
+        upstream_comment(now - TimeDelta::minutes(5), now - TimeDelta::minutes(11), 9),
+        upstream_comment(now - TimeDelta::minutes(4), now - TimeDelta::minutes(4), 10),
+    ]
+}
+
+/// A run that reads the served repository from the store to ten minutes ago, GitHub showing it
+/// quiet, and the run after it, to `now`, which GitHub gives no answer of when the repository
+/// last changed. A REST feed from the cursor would list issue 7 with comment 10 alone.
+fn unanswered(
+    now: DateTime<Utc>,
+) -> Result<(FakeGithub, GithubConfig, TestRequest, SourceOutcome)> {
+    let (mut request, git, config) = served(now, now - TimeDelta::minutes(30), true)?;
+    let end = now - TimeDelta::minutes(10);
+    request.window_end = end;
+    git.changed(&upstream(), &stamp(now - TimeDelta::hours(1)));
+    let first = run(&git, &request, &config)?;
+    assert!(first.records.is_empty(), "{:?}", pointers(&first));
+    assert_eq!(cursor_of(&first, UPSTREAM)?, Some(stamp(end)));
+    git.activity.borrow_mut().clear();
+    rest_issue(
+        &git,
+        &[end],
+        now - TimeDelta::minutes(4),
+        vec![
+            comment(9, &stamp(now - TimeDelta::minutes(11))),
+            comment(10, &stamp(now - TimeDelta::minutes(4))),
+        ],
+    );
+    git.get_log.borrow_mut().clear();
+    let mut next = next_request(&request, &first)?;
+    next.window_end = now;
+    let second = run(&git, &next, &config)?;
+    Ok((git, config, next, second))
+}
+
+/// When GitHub gives no answer of when a served repository last changed, the run cannot tell
+/// a quiet store from a silent one. It reads the store all the same and holds the cursor it
+/// was given: a delivery the store wrote late, of a change from before the cursor, is stored,
+/// and no REST feed is read.
+#[test]
+fn a_run_github_gives_no_answer_reads_the_store_and_holds_the_cursor() -> Result<()> {
+    scenario(
+        "served::a_run_github_gives_no_answer_reads_the_store_and_holds_the_cursor",
+        |now| (live(now), late_rows(now)),
+        |now| {
+            let (git, _, _, second) = unanswered(now)?;
+            assert_eq!(
+                pointers(&second),
+                BTreeSet::from([
+                    format!("{UPSTREAM}#7/comment/9"),
+                    format!("{UPSTREAM}#7/comment/10"),
+                ])
+            );
+            assert_eq!(
+                cursor_of(&second, UPSTREAM)?,
+                Some(stamp(now - TimeDelta::minutes(10)))
+            );
+            assert!(stopped_of(&second, UPSTREAM)?, "the run held its cursor");
+            assert!(
+                git.get_log.borrow().is_empty(),
+                "{:?}",
+                git.get_log.borrow()
+            );
+            assert!(rest_feeds(&git)?.is_empty(), "{:?}", rest_feeds(&git)?);
+            assert_eq!(
+                cursor_holds(&git)?,
+                [json!({"event":"cursor-held", "stream":UPSTREAM, "why":"activity-unread"})]
+            );
+            let warned = second.warnings.iter().any(|warning| {
+                warning.stream.as_deref() == Some(UPSTREAM)
+                    && warning.message.starts_with("activity-unread")
+            });
+            assert!(warned, "{:?}", second.warnings);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// The run after one that held its cursor for want of GitHub's answer, once GitHub answers,
+/// reads the same window again, finds that the store holds the newest change GitHub shows, and
+/// moves the cursor to its end. What the held run sent comes again as the same version, which
+/// the fetch does not take as new.
+#[test]
+fn the_run_github_answers_again_reads_the_held_window_and_moves_the_cursor() -> Result<()> {
+    scenario(
+        "served::the_run_github_answers_again_reads_the_held_window_and_moves_the_cursor",
+        |now| (live(now), late_rows(now)),
+        |now| {
+            let (git, config, next, second) = unanswered(now)?;
+            git.changed(&upstream(), &stamp(now - TimeDelta::minutes(4)));
+            git.get_log.borrow_mut().clear();
+            let mut after = next_request(&next, &second)?;
+            after.window_end = now;
+            let third = run(&git, &after, &config)?;
+            for id in [9, 10] {
+                let pointer = format!("{UPSTREAM}#7/comment/{id}");
+                assert_eq!(record_of(&third, &pointer)?, record_of(&second, &pointer)?);
+            }
+            assert_eq!(pointers(&third), pointers(&second));
+            assert!(!stopped_of(&third, UPSTREAM)?, "the third run stopped");
+            assert_eq!(cursor_of(&third, UPSTREAM)?, Some(stamp(live(now))));
+            assert!(
+                git.get_log.borrow().is_empty(),
+                "{:?}",
+                git.get_log.borrow()
+            );
+            assert!(rest_feeds(&git)?.is_empty(), "{:?}", rest_feeds(&git)?);
+            assert_eq!(cursor_holds(&git)?.len(), 1);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// GitHub gives no answer while the store holds nothing of the repository: the run stores
+/// nothing and holds its cursor. The run after, which GitHub answers with a change the store
+/// holds no delivery of, finds the store silent and reads the REST feed from that cursor.
+#[test]
+fn a_silent_store_is_read_through_rest_once_github_answers() -> Result<()> {
+    scenario(
+        "served::a_silent_store_is_read_through_rest_once_github_answers",
+        |now| (live(now), Vec::new()),
+        |now| {
+            let cursor = now - TimeDelta::minutes(20);
+            let (request, git, config) = served(now, cursor, true)?;
+            let changed = now - TimeDelta::minutes(8);
+            rest_issue(&git, &[cursor], changed, vec![comment(8, &stamp(changed))]);
+            let first = run(&git, &request, &config)?;
+            assert!(first.records.is_empty(), "{:?}", pointers(&first));
+            assert_eq!(cursor_of(&first, UPSTREAM)?, Some(stamp(cursor)));
+            assert!(stopped_of(&first, UPSTREAM)?, "the run held its cursor");
+            assert!(
+                git.get_log.borrow().is_empty(),
+                "{:?}",
+                git.get_log.borrow()
+            );
+
+            git.changed(&upstream(), &stamp(changed));
+            let mut next = next_request(&request, &first)?;
+            next.window_end = now;
+            let second = run(&git, &next, &config)?;
+            assert_eq!(
+                pointers(&second),
+                BTreeSet::from([format!("{UPSTREAM}#7"), format!("{UPSTREAM}#7/comment/8")])
+            );
+            assert_eq!(
+                rest_feeds(&git)?,
+                [json!({"event":"rest-feed", "stream":UPSTREAM, "why":"store-silent"})]
+            );
+            assert!(!stopped_of(&second, UPSTREAM)?, "the second run stopped");
+            assert_eq!(cursor_of(&second, UPSTREAM)?, Some(stamp(now)));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
