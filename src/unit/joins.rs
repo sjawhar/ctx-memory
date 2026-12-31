@@ -408,7 +408,8 @@ fn references(
 }
 
 /// Join 3: for each new message that is a meeting's notes, transcript or event, the records of
-/// its event's series. The event goes in `events`, whether or not it has such a record.
+/// its event's series. An event that is the only one to fit goes in `events`, whether or not it has
+/// such a record.
 fn meeting_series(
     sources: &Sources<'_>,
     new: &[&Stored],
@@ -418,16 +419,18 @@ fn meeting_series(
 ) -> Result<Vec<(String, FoundBy)>> {
     let mut found: Vec<(String, FoundBy, Option<NaiveDate>)> = Vec::new();
     for message in new {
-        let Some(event) = event_of(sources, message, misses)? else {
+        let Some(EventMatch { event, alone }) = event_of(sources, message, misses)? else {
             continue;
         };
-        events.insert(
-            message.record.pointer.clone(),
-            Matched {
-                event: event.record.pointer.clone(),
-                start: event.record.ts,
-            },
-        );
+        if alone {
+            events.insert(
+                message.record.pointer.clone(),
+                Matched {
+                    event: event.record.pointer.clone(),
+                    start: event.record.ts,
+                },
+            );
+        }
         for (path, meeting, date) in series_records(sources, &event, citing)? {
             if found.iter().any(|(known, ..)| *known == path) {
                 continue;
@@ -481,6 +484,14 @@ fn events_between(
 /// meeting may run for hours, and a transcript's file is written when its recording ends.
 const EVENT_LOOKBACK: Duration = Duration::days(1);
 
+/// The event join 3 matches a message to, and whether it is the only one that fits, however many
+/// calendars hold it. The nearest of several is a guess: good enough to find a series' records by, not
+/// to write in one.
+struct EventMatch {
+    event: Stored,
+    alone: bool,
+}
+
 /// The stored Calendar event a meeting's notes or transcript made at `at` joins: one their time
 /// is at ([`at_event`]: inside its span, or within [`MEETING_SLACK`] of its start), whose title
 /// is `title` once normalized when one is given, the one starting nearest `at` when several
@@ -489,21 +500,25 @@ fn event_at(
     sources: &Sources<'_>,
     at: DateTime<Utc>,
     title: Option<&str>,
-) -> Result<Option<Stored>> {
-    Ok(
-        events_between(sources, at - EVENT_LOOKBACK, at + MEETING_SLACK)?
-            .into_iter()
-            .filter(|event| {
-                title.is_none_or(|title| {
-                    event
-                        .record
-                        .title
-                        .as_deref()
-                        .is_some_and(|stored| same_title(stored, title))
-                }) && at_event(event.record.ts, event_end(&event.record), at)
-            })
-            .min_by_key(|event| (event.record.ts - at).abs()),
-    )
+) -> Result<Option<EventMatch>> {
+    let events: Vec<Stored> = events_between(sources, at - EVENT_LOOKBACK, at + MEETING_SLACK)?
+        .into_iter()
+        .filter(|event| {
+            title.is_none_or(|title| {
+                event
+                    .record
+                    .title
+                    .as_deref()
+                    .is_some_and(|stored| same_title(stored, title))
+            }) && at_event(event.record.ts, event_end(&event.record), at)
+        })
+        .collect();
+    let ids: BTreeSet<Option<&str>> = events.iter().map(event_id).collect();
+    let alone = ids.len() == 1;
+    Ok(events
+        .into_iter()
+        .min_by_key(|event| (event.record.ts - at).abs())
+        .map(|event| EventMatch { event, alone }))
 }
 
 /// The event join 3 matches `message` to: the event its Gemini notes title names, the event a
@@ -513,10 +528,13 @@ fn event_of(
     sources: &Sources<'_>,
     message: &Stored,
     misses: &mut Vec<ZoneMiss>,
-) -> Result<Option<Stored>> {
+) -> Result<Option<EventMatch>> {
     let record = &message.record;
     match sources.kind(&message.source) {
-        Some("calendar") => Ok(Some(message.clone())),
+        Some("calendar") => Ok(Some(EventMatch {
+            event: message.clone(),
+            alone: true,
+        })),
         Some("drive") => {
             let notes = record
                 .title

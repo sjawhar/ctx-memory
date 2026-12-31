@@ -151,7 +151,7 @@ pub struct Unit {
     /// Whether the answer was left out because the caller may not read it.
     pub context_withheld: bool,
     /// The Calendar event of each new message that is a meeting's notes, transcript or event, by the
-    /// message's pointer.
+    /// message's pointer; none for a message that more than one event fits.
     #[serde(default)]
     pub events: BTreeMap<String, joins::Matched>,
     /// The Gemini notes that matched no event, and why.

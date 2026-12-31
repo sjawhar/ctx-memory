@@ -557,8 +557,8 @@ const EVENT_SLACK_DAYS: i64 = 1;
 /// The Calendar event of each new meeting of `verdict` that has one, by the meeting's key: the event
 /// its `event` names, or the one ctx matched the notes or the transcript to that its `event` names. A
 /// message may speak of several meetings, so only the answer says which one it is of, and a quote
-/// says nothing of it. A meeting that states another day has none, and neither has one of two that
-/// name the same event, since the event is one meeting.
+/// says nothing of it. A meeting whose stated day is more than one day from the event's start has
+/// none, and neither has one of two that name the same event, since the event is one meeting.
 fn events<'u>(
     unit: &'u Unit,
     sources: &BTreeMap<&'u str, Source<'u>>,
