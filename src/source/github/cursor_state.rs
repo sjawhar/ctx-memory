@@ -52,6 +52,13 @@ pub(super) struct State {
     pub(super) catalog: Option<Catalog>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) events: BTreeMap<String, EventCursor>,
+    /// Each installed repository's stream whose last read left an item's facts unread, to a
+    /// spent fact budget or a query GitHub did not answer. The item waits on the watch list,
+    /// and the stream's next event window reads the whole watch list after its deliveries'
+    /// items, as a served repository's does ([`super::facts::ItemReads::watch_tail`]), until a
+    /// read of the whole list leaves none unread. An earlier build ignores it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) watch_tails: BTreeSet<String>,
 }
 
 /// The installation allowlist, never populated from an event alone.
@@ -159,6 +166,7 @@ impl State {
         self.comment_holds.remove(stream);
         self.comment_parents.remove(stream);
         self.events.remove(stream);
+        self.watch_tails.remove(stream);
     }
 
     /// Forgets every stream this run did not plan, such as a repository the app has left.
@@ -172,6 +180,28 @@ impl State {
         self.comment_parents
             .retain(|stream, _| planned.contains(&**stream));
         self.events.retain(|stream, _| planned.contains(&**stream));
+        self.watch_tails
+            .retain(|stream| planned.contains(stream.as_str()));
+    }
+
+    /// Notes whether `stream`'s next event window reads its whole watch list
+    /// ([`Self::watch_tails`]): it does once a read of the stream left an item's facts unread,
+    /// and no longer once a read of its whole watch list (`whole`) left none.
+    pub(super) fn note_watch_tail(
+        &mut self,
+        stream: &str,
+        collected: Option<&super::collect::Collected>,
+        whole: bool,
+    ) {
+        match collected {
+            Some(read) if read.facts_left => {
+                self.watch_tails.insert(stream.to_owned());
+            }
+            Some(read) if whole && read.stop.is_none() => {
+                self.watch_tails.remove(stream);
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn note_comment_coverage(

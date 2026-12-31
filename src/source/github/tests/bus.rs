@@ -1967,6 +1967,58 @@ fn assert_grown_finished(now: DateTime<Utc>, git: &FakeGithub, repository: &str,
     assert_eq!(stopped, [true, false, false, false], "stopped short");
 }
 
+/// An installed repository's deliveries that name more items than the fact budget covers do
+/// not hold its window: the run stores the window's records and moves its cursor, and the next
+/// fetch reads the repository's whole watch list once, where the items the budget did not
+/// reach wait. A window that would otherwise grow by a delivery each fetch so ends, and loses
+/// no message.
+#[test]
+fn deliveries_past_the_fact_budget_move_the_cursor_and_are_read_next_fetch() -> Result<()> {
+    scenario(
+        "deliveries_past_the_fact_budget_move_the_cursor_and_are_read_next_fetch",
+        |now| {
+            let rows = (101..=128)
+                .map(|issue| {
+                    let at = grown_written(now, issue);
+                    let id = 1000 + issue;
+                    row(
+                        at,
+                        &format!("issue.{issue}.comment.{id}"),
+                        &format!("delivery-{id}"),
+                        "issue_comment",
+                        json!({"action":"created", "issue":{"number":issue},
+                            "repository":repository(), "installation":{"id":42},
+                            "comment":comment(id, &stamp(at - TimeDelta::seconds(5)))}),
+                    )
+                })
+                .collect();
+            (live(now), rows)
+        },
+        |now| {
+            let (mut request, git) = fixture(now)?;
+            request
+                .cursors
+                .insert(STREAM.to_owned(), stamp(now - TimeDelta::minutes(12)));
+            for number in [101, 125] {
+                waiting_pull(&git, "example-org/tasks", number);
+            }
+            let config = GithubConfig {
+                facts_query_budget: 2,
+                ..watching_config()
+            };
+            let grown = fetch_grown(now, &git, request, &config, STREAM, |_| {})?;
+            assert_grown_finished(now, &git, "example-org/tasks", &grown);
+            assert_eq!(
+                item_reads(&git, "tasks", 101),
+                2,
+                "its delivery's read, and the one watch-list read after it"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
 #[test]
 fn a_ruleset_delivery_rereads_each_watched_item_of_its_repository_once() -> Result<()> {
     scenario(

@@ -919,6 +919,16 @@ fn read_repositories<C: GithubApi + ?Sized>(
             && selection
                 .as_ref()
                 .is_some_and(|(selected, _)| selected.unconfirmed && selected.fallback.is_none());
+        // A served repository's event window reads its whole watch list, as its REST read does,
+        // and so does an installed one's after a read that left an item's facts unread. Every
+        // other read that starts reads the whole list too (`reads_watch`), but an event window.
+        let whole_watch = served || state.watch_tails.contains(&stream);
+        let reads_watch = blocked.is_none()
+            && (whole_watch
+                || head.is_some()
+                || selection
+                    .as_ref()
+                    .is_none_or(|(selected, _)| selected.fallback.is_some()));
         let result = if let Some(reason) = blocked {
             held_after_limit(hold, repo, kept, reason, None)
         } else if let Some(head) = head {
@@ -950,7 +960,7 @@ fn read_repositories<C: GithubApi + ?Sized>(
                 *to,
                 facts,
                 &mut reader,
-                served,
+                whole_watch,
             )
             .map(|mut collected| {
                 if unconfirmed {
@@ -998,7 +1008,6 @@ fn read_repositories<C: GithubApi + ?Sized>(
             &result,
             request.cursors.get(&stream),
             matches!(facts, Facts::Held) || reader.globally_stopped() || unconfirmed,
-            served,
         );
         pass.events.count += event_count;
         pass.events.rest += u64::from(counts.0.total());
@@ -1031,6 +1040,10 @@ fn read_repositories<C: GithubApi + ?Sized>(
             }
             _ => collected,
         };
+        if !pass.uninstalled_ids.contains(&repo.id) {
+            let whole = reads_watch && limited.is_none() && !matches!(facts, Facts::Held);
+            state.note_watch_tail(&stream, collected.as_ref().ok(), whole);
+        }
         // The store's checkpoint names the cursor its last read published, and so where the
         // next run would read REST from less [`bus::OVERLAP`]; once REST moves the cursor on,
         // the checkpoint names a cursor the stream no longer holds.
@@ -1068,8 +1081,8 @@ fn read_repositories<C: GithubApi + ?Sized>(
     Ok(first_stopped)
 }
 
-/// Reads `repo`'s deliveries `selected` names to `to`. A public repository the store serves
-/// (`served`) reads the facts of its whole watch list too, as its REST read did.
+/// Reads `repo`'s deliveries `selected` names to `to`, and with `whole_watch` the facts of its
+/// whole watch list too ([`collect::collect_events`]).
 fn collect_bus_repo<C: GithubApi + ?Sized>(
     repo: &Repo,
     window: collect::RepoWindow<'_>,
@@ -1077,7 +1090,7 @@ fn collect_bus_repo<C: GithubApi + ?Sized>(
     to: chrono::DateTime<chrono::Utc>,
     facts: &mut Facts<'_>,
     reader: &mut Reader<'_, C>,
-    served: bool,
+    whole_watch: bool,
 ) -> Result<Collected> {
     let cursor = window
         .request
@@ -1100,9 +1113,9 @@ fn collect_bus_repo<C: GithubApi + ?Sized>(
         cursor,
         facts,
         reader,
-        served,
+        whole_watch,
     )?;
-    if event_complete(&collected, served) && !matches!(facts, Facts::Held) {
+    if event_complete(&collected) && !matches!(facts, Facts::Held) {
         collected.cursor = selected.cursor(to, head);
     }
     Ok(collected)
@@ -1181,7 +1194,6 @@ fn events_checkpoint(
     result: &Result<Collected>,
     given: Option<&String>,
     held: bool,
-    served: bool,
 ) -> (usize, Option<cursor_state::EventCursor>) {
     let Some((selected, to)) = selection else {
         return (0, None);
@@ -1191,7 +1203,7 @@ fn events_checkpoint(
         .ok()
         .filter(|collected| {
             !held
-                && event_complete(collected, served)
+                && event_complete(collected)
                 && (given != Some(&collected.cursor) || collected.records.is_empty())
         })
         .map(|collected| selected.checkpoint(&collected.cursor, to));
@@ -1199,11 +1211,11 @@ fn events_checkpoint(
 }
 
 /// Whether a delivery window read to its end and holds nothing back, so its cursor and the
-/// store's checkpoint move: no read stopped it and no item changed after its end. A window
-/// whose items' facts a spent budget or an unanswered query left unread holds too, except a
-/// served repository's (`served`), whose watch list keeps those items for a later read.
-fn event_complete(collected: &Collected, served: bool) -> bool {
-    collected.stop.is_none() && collected.held == 0 && (served || !collected.facts_left)
+/// store's checkpoint move: no read stopped it and no item changed after its end. An item whose
+/// facts a spent budget or an unanswered query left unread holds nothing: it waits on the watch
+/// list, which a later read reads ([`cursor_state::State::watch_tails`]).
+fn event_complete(collected: &Collected) -> bool {
+    collected.stop.is_none() && collected.held == 0
 }
 
 fn emit_unchanged(
