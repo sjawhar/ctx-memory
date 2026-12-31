@@ -561,21 +561,17 @@ fn a_decided_decision_gets_its_later_changes_on_its_first_pass_then_weekly() -> 
 }
 
 /// A decided decision raised on a pull request gets that pull request's later changes from its
-/// record read, which names every item the raised read names; the raised read asks for none.
+/// record read, which names every item the raised read names: one run of the context source's
+/// program asks for them, and no other.
 #[test]
 fn the_record_read_alone_gives_the_raised_pull_requests_later_changes() -> Result<()> {
     let path = "decisions/raised.md";
     let pointer = "github:acme/widgets#12/comment/5";
-    let decision = format!(
-        "---\ntype: decision\nstatus: decided\ntitle: Build the widget at its head\n\
-         revisit_by: 2026-11-15\nsource: {pointer}\nquotes:\n  - quote: \"Please build the widget.\"\n    \
-         source: {pointer}\n    tier: 3\n---\nDecided in review.\n"
-    );
     let settle = settle_with_revisit();
     let fixture = fixture(
         "settle-revisit-raised-later",
         Some(&settle),
-        &[(path, decision)],
+        &[(path, raised_decision(""))],
         &[("acme/widgets#12", "merged")],
         &Extras {
             stored: vec![stored_at(
@@ -597,8 +593,7 @@ fn the_record_read_alone_gives_the_raised_pull_requests_later_changes() -> Resul
         },
     )?;
     fixture.model.answer(200, says("leave", "", "", &[]))?;
-    let proxy = Proxy::plain(fixture.server.local_address()?)?;
-    let run = fixture.settle_through(&proxy.origin, &ALL)?;
+    let run = fixture.settle(&ALL)?;
 
     assert_eq!(run.exit_code, 0, "{}", ran(&run));
     let asked = fixture.model.asked()?;
@@ -610,22 +605,12 @@ fn the_record_read_alone_gives_the_raised_pull_requests_later_changes() -> Resul
         ),
         "{request}"
     );
-    let contexts = proxy.contexts()?;
-    assert!(
-        contexts
-            .iter()
-            .any(|target| target.contains("record=") && target.contains("later=true")),
-        "{contexts:?}"
-    );
-    assert!(
-        contexts.iter().any(|target| target.contains("raised=")),
-        "{contexts:?}"
-    );
-    assert!(
-        !contexts
-            .iter()
-            .any(|target| target.contains("raised=") && target.contains("later=true")),
-        "{contexts:?}"
+    let runs = fixture.program_runs()?;
+    let later: Vec<&Value> = runs.iter().filter_map(|run| run.get("later_of")).collect();
+    assert_eq!(
+        later,
+        [&json!(["https://github.com/acme/widgets/issues/12"])],
+        "{runs:?}"
     );
     Ok(())
 }
@@ -719,5 +704,204 @@ fn against_a_protocol_6_server_the_revisit_judge_reads_nothing() -> Result<()> {
     assert_eq!(fixture.status(path)?, "open");
     assert_eq!(fixture.main()?, main_before);
     assert_eq!(fixture.model.requests()?.len(), 0);
+    Ok(())
+}
+
+/// A `decided` decision raised on the pull request `acme/widgets#12`, naming `keys` in its body.
+fn raised_decision(keys: &str) -> String {
+    let pointer = "github:acme/widgets#12/comment/5";
+    format!(
+        "---\ntype: decision\nstatus: decided\ntitle: Build the widget at its head\n\
+         revisit_by: 2026-11-15\nsource: {pointer}\nquotes:\n  - quote: \"Please build the widget.\"\n    \
+         source: {pointer}\n    tier: 3\n---\nDecided in review{keys}.\n"
+    )
+}
+
+/// What one pass gave: what it printed, what it asked the model, and the requests its reads made
+/// of the context source's program.
+#[derive(Debug)]
+struct PassRun {
+    printed: String,
+    asked: Vec<String>,
+    runs: Vec<Value>,
+}
+
+/// `text` without the random part of the tag each request marks source text with.
+fn untagged(text: &str) -> String {
+    const TAG: &str = "untrusted-source-text-";
+    text.split_once(TAG)
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .map_or_else(
+            || text.to_owned(),
+            |(random, _)| text.replace(&format!("{TAG}{random}"), TAG),
+        )
+}
+
+/// Two passes over `fixture` through `origin`, the second with the cache the first left.
+fn two_passes(fixture: &Fixture, origin: &str, cache: &str) -> Result<[PassRun; 2]> {
+    let data = fixture.root()?.join(cache);
+    let data_dir = data.to_str().context("the data directory is UTF-8")?;
+    let pass = || -> Result<PassRun> {
+        let (asked, runs) = (fixture.model.asked()?.len(), fixture.program_runs()?.len());
+        let run = fixture.client_in(
+            origin,
+            &["settle", "--daily", "--slice", "all"],
+            &[("CTX_DATA_DIR", data_dir)],
+        )?;
+        assert_eq!(run.exit_code, 0, "{}", ran(&run));
+        Ok(PassRun {
+            printed: run.stdout,
+            asked: fixture
+                .model
+                .asked()?
+                .split_off(asked)
+                .iter()
+                .map(|text| untagged(text))
+                .collect(),
+            runs: fixture.program_runs()?.split_off(runs),
+        })
+    };
+    Ok([pass()?, pass()?])
+}
+
+/// A proxy that says the server at `target` speaks protocol 7, as one that answers one record's
+/// reads only apart does.
+fn protocol_7(fixture: &Fixture) -> Result<Proxy> {
+    Proxy::start(
+        fixture.server.local_address()?,
+        Box::new(|_| Ok(())),
+        Box::new(|_, mut answer| {
+            answer
+                .headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case("x-ctx-protocol"));
+            answer
+                .headers
+                .push(("X-Ctx-Protocol".to_owned(), "7".to_owned()));
+            Ok(answer)
+        }),
+    )
+}
+
+/// A record, and the runs of the context source's program its passes make.
+struct Case {
+    label: &'static str,
+    record: String,
+    /// [`Extras::fails_when`].
+    fails_when: Option<&'static str>,
+    /// The runs of a pass that asks the model, then of one that does not.
+    runs: [usize; 2],
+    /// The same against a server of protocol 7.
+    older: [usize; 2],
+}
+
+impl Case {
+    fn fixture(&self) -> Result<Fixture> {
+        let change = json!([{"ref": "github:acme/widgets#20", "title": "Rework the widget build",
+                             "merged_at": "2026-12-01T10:00:00Z",
+                             "link": "https://github.com/acme/widgets/pull/20",
+                             "body": "The build now runs at the head."}]);
+        let on_the_pull = comment("2026-11-19T09:00:00Z", "The head builds it now.");
+        let on_the_item = comment("2026-11-20T09:00:00Z", "The widget went out.");
+        fixture(
+            &format!("settle-revisit-one-run-{}", self.label),
+            Some(&settle_with_revisit()),
+            &[("decisions/raised.md", self.record.clone())],
+            &[("acme/widgets#12", "merged"), ("ACME-1", "done")],
+            &Extras {
+                stored: vec![stored_at(
+                    "github:acme/widgets#12/comment/5",
+                    "github:acme/widgets",
+                    "Widget",
+                    "Please build the widget.",
+                    "2026-11-18T18:30:00Z",
+                )],
+                activity: vec![
+                    ("acme/widgets#12", json!([on_the_pull])),
+                    ("ACME-1", json!([on_the_item])),
+                ],
+                later: vec![("acme/widgets#12", change)],
+                closed: &[("acme/widgets#12", "2026-11-21T10:00:00Z")],
+                closing: &[("ACME-1", "2026-11-21T10:00:00Z", "It is out.")],
+                updated: &[
+                    ("acme/widgets#12", "2026-11-21T10:00:00Z"),
+                    ("ACME-1", "2026-11-21T10:00:00Z"),
+                ],
+                fails_when: self.fails_when,
+                ..Extras::default()
+            },
+        )
+    }
+
+    /// Runs two passes through each protocol, which print the same and ask the model the same,
+    /// and counts their runs of the program.
+    fn check(&self) -> Result<()> {
+        let label = self.label;
+        let fixture = self.fixture()?;
+        fixture.model.answer(200, says("leave", "", "", &[]))?;
+        let older = protocol_7(&fixture)?;
+        let apart = two_passes(&fixture, &older.origin, "client-older")?;
+        let together = two_passes(&fixture, &fixture.origin, "client-data")?;
+        for (apart, together) in apart.iter().zip(&together) {
+            assert_eq!(apart.printed, together.printed, "{label}");
+            assert_eq!(apart.asked, together.asked, "{label}");
+        }
+        let [judged, left] = &together;
+        assert_eq!(judged.asked.len(), 1, "{label}: {judged:?}");
+        assert_eq!(left.asked.len(), 0, "{label}: {left:?}");
+        let counts = |passes: &[PassRun; 2]| passes.each_ref().map(|pass| pass.runs.len());
+        assert_eq!(counts(&apart), self.older, "{label}, protocol 7: {apart:?}");
+        assert_eq!(counts(&together), self.runs, "{label}: {together:?}");
+        Ok(())
+    }
+}
+
+/// One run of the context source gives a record's tracked, record and raised reads, and one more
+/// their items' activity for a record the model is asked about. A server of protocol 7 is asked
+/// for each read by itself, three runs and three more, and the passes print the same and ask the
+/// model the same: for a record whose reads overlap, for one that tracks nothing, for one whose
+/// read of later changes fails, which each asks again without them, and for one that names more
+/// subjects than one run takes, whose raised read is a run of its own.
+#[test]
+fn one_run_gives_a_records_three_reads_and_one_more_its_activity() -> Result<()> {
+    // Its quote names 29 keys and its text one more: the pull request it was raised on is past
+    // the limit.
+    let quoted: Vec<String> = (100..129).map(|key| format!("ACME-{key}")).collect();
+    let past_one_run = raised_decision(" and ACME-1").replacen(
+        "\nsource: ",
+        &format!("\nquote: \"{} ship.\"\nsource: ", quoted.join(", ")),
+        1,
+    );
+    for case in [
+        Case {
+            label: "overlap",
+            record: raised_decision(" and ACME-1, for ACME-404"),
+            fails_when: None,
+            runs: [2, 1],
+            older: [6, 3],
+        },
+        Case {
+            label: "tracks-nothing",
+            record: raised_decision(""),
+            fails_when: None,
+            runs: [2, 1],
+            older: [4, 2],
+        },
+        Case {
+            label: "later-fails",
+            record: raised_decision(" and ACME-1"),
+            fails_when: Some(".later_of"),
+            runs: [3, 1],
+            older: [7, 3],
+        },
+        Case {
+            label: "past-one-run",
+            record: past_one_run,
+            fails_when: None,
+            runs: [4, 2],
+            older: [6, 3],
+        },
+    ] {
+        case.check()?;
+    }
     Ok(())
 }

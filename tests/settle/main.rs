@@ -175,7 +175,8 @@ def links_of:
 
 /// The stand-in context source's script: [`STUB_PROGRAM`] in `program`, run with each item's
 /// status by `ref` in `states`, and what `extras` gives the items: their `updated_at`,
-/// `closed_at`, closing words, carried links, activity and later changes.
+/// `closed_at`, closing words, carried links, activity and later changes. It keeps each request
+/// ([`Fixture::program_runs`]), and fails on those `extras.fails_when` holds for.
 fn stub(program: &Path, states: &[(&str, &str)], extras: &Extras<'_>) -> String {
     let map = |pairs: &[(&str, &str)]| {
         Value::Object(
@@ -213,7 +214,11 @@ fn stub(program: &Path, states: &[(&str, &str)], extras: &Extras<'_>) -> String 
         )
     };
     format!(
-        "#!/bin/sh\nexec jq -c --arg tracker '{TRACKER}' --argjson states '{}' --argjson updated '{}' --argjson closed '{}' --argjson closing '{}' --argjson carries '{}' --argjson activity '{}' --argjson later '{}' -f '{}'\n",
+        "#!/bin/sh\nset -e\nrequest=$(cat)\nprintf '%s\\n' \"$request\" >> '{}'\n\
+         if printf '%s' \"$request\" | jq -e '{}' > /dev/null; then exit 1; fi\n\
+         printf '%s' \"$request\" | jq -c --arg tracker '{TRACKER}' --argjson states '{}' --argjson updated '{}' --argjson closed '{}' --argjson closing '{}' --argjson carries '{}' --argjson activity '{}' --argjson later '{}' -f '{}'\n",
+        program.with_extension("runs").display(),
+        extras.fails_when.unwrap_or("false"),
         map(states),
         map(extras.updated),
         map(extras.closed),
@@ -253,6 +258,8 @@ struct Extras<'a> {
     /// The later changes the context source gives an item to a read that asks `later`, by its
     /// `ref`.
     later: Vec<(&'a str, Value)>,
+    /// A jq condition on the request the context source's program gets: it fails when it holds.
+    fails_when: Option<&'a str>,
 }
 
 /// The reason the stand-in model gives until a test sets another answer.
@@ -418,6 +425,18 @@ impl Fixture {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .with_context(|| format!("{path} has no status: {frontmatter}"))
+    }
+
+    /// The request of each run of the context source's program so far.
+    fn program_runs(&self) -> Result<Vec<Value>> {
+        let log = self.root()?.join("context-stub.runs");
+        if !log.exists() {
+            return Ok(Vec::new());
+        }
+        std::fs::read_to_string(log)?
+            .lines()
+            .map(|line| Ok(serde_json::from_str(line)?))
+            .collect()
     }
 
     /// The commit the bare remote's `main` names.

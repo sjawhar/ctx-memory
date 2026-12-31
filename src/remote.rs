@@ -808,60 +808,78 @@ impl Client {
         limits: crate::context_source::Limits,
         asks: crate::context_source::Asks,
     ) -> Result<crate::context_source::WindowContext> {
-        use crate::context_source::Scope;
-        let (path, named) = match scope {
-            Scope::Window(window) => (protocol::context_path(window), None),
+        use crate::context_source::{Asks, Scope};
+        let scoped = protocol::SCOPED_CONTEXT_ROUTE;
+        let (path, named, asks) = match scope {
+            Scope::Window(window) => (protocol::context_path(window), None, Asks::default()),
             Scope::Thread(pointer) => (
-                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
+                scoped.to_owned(),
                 Some(("thread", pointer)),
+                Asks::default(),
             ),
-            Scope::Record(record) => (
-                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
-                Some(("record", record)),
-            ),
-            Scope::Tracked(record) => (
-                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
-                Some(("tracked", record)),
-            ),
-            Scope::Raised(record) => (
-                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
-                Some(("raised", record)),
-            ),
+            Scope::Record(record) => (scoped.to_owned(), Some(("record", record)), asks),
+            Scope::Tracked(record) => (scoped.to_owned(), Some(("tracked", record)), asks),
+            Scope::Raised(record) => (scoped.to_owned(), Some(("raised", record)), asks),
         };
-        let mut asked: Vec<(&str, String)> = Vec::new();
-        if matches!(
-            scope,
-            Scope::Record(_) | Scope::Tracked(_) | Scope::Raised(_)
-        ) {
-            if let Some(since) = asks.since {
-                asked.push((
-                    "since",
-                    since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                ));
-            }
-            if asks.later {
-                asked.push(("later", "true".to_owned()));
-            }
+        self.ask_context(&path, named, limits, asks)
+    }
+
+    /// Reads the tracked, record and raised scopes of the record at `path` in one read, which
+    /// runs the context source once: each is what [`Client::context_asking`] gives of it, or
+    /// `None` where one run cannot show it, and the caller reads that scope by itself. Only the
+    /// record scope answers `asks.later`. Only a server of [`protocol::SCOPES_SINCE`] has the
+    /// read; the caller checks the server's protocol first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::context`].
+    pub fn record_context(
+        &self,
+        path: &str,
+        limits: crate::context_source::Limits,
+        asks: crate::context_source::Asks,
+    ) -> Result<crate::context_source::record::RecordContext> {
+        self.ask_context(
+            protocol::SCOPED_CONTEXT_ROUTE,
+            Some(("scopes", path)),
+            limits,
+            asks,
+        )
+    }
+
+    /// Asks the context route `path` about what `named` names.
+    fn ask_context<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        named: Option<(&str, &str)>,
+        limits: crate::context_source::Limits,
+        asks: crate::context_source::Asks,
+    ) -> Result<T> {
+        let mut asked: Vec<(&str, String)> = vec![
+            ("max_subjects", limits.max_subjects.to_string()),
+            ("seconds", limits.seconds.to_string()),
+        ];
+        if let Some(since) = asks.since {
+            asked.push((
+                "since",
+                since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ));
+        }
+        if asks.later {
+            asked.push(("later", "true".to_owned()));
+        }
+        if let Some((name, value)) = named {
+            asked.push((name, value.to_owned()));
         }
         let url = format!("{}{path}", self.base);
         let response = self
-            .carried(|| {
-                let request = self.http.get(url.as_str()).query(&[
-                    ("max_subjects", limits.max_subjects.to_string()),
-                    ("seconds", limits.seconds.to_string()),
-                ]);
-                let request = request.query(&asked);
-                match named {
-                    Some(named) => request.query(&[named]),
-                    None => request,
-                }
-            })?
+            .carried(|| self.http.get(url.as_str()).query(&asked))?
             .with_context(|| format!("asking {url}"))?;
         let status = response.status();
         let text = response
             .text()
             .with_context(|| format!("reading the answer to {path} ({status})"))?;
-        let value = answer_body(&path, status, &text)?;
+        let value = answer_body(path, status, &text)?;
         if !status.is_success() {
             return Err(Failure::answered(status, error_text(status, &value)));
         }

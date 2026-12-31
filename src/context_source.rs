@@ -23,7 +23,8 @@
 //! A subject is a key the configured pattern matches or a web address under a configured
 //! prefix. A window uses the messages `ctx pending` lists of it, each by the record that stands
 //! for it (of a window worked in pages, the page `ctx pending` lists), and every open record's
-//! `tracked_by`; a thread or record uses only its own messages and citations.
+//! `tracked_by`; a thread or record uses only its own messages and citations. A record's
+//! three reads may come from one run ([`record`]).
 //!
 //! What it answers reaches an agent that reads text outside parties wrote, so every field is
 //! cut and cleaned here, whatever the program did: control characters go, a title is at most
@@ -37,6 +38,7 @@
 //! sees why it failed, or what it counted when it answered; nothing it wrote there reaches the
 //! answer. One that prints more than [`OUTPUT_BYTES`] adds no such line.
 
+pub mod record;
 pub mod scope;
 
 use std::process::Command;
@@ -48,7 +50,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::ContextSourceConfig;
-use crate::eligibility::{AuthorKind, GithubAgents};
+use crate::eligibility::{AuthorKind, Eligibility, GithubAgents};
 use crate::pointer::{is_web_address, Schemes};
 use crate::proc;
 use crate::redact::{flattened, one_line};
@@ -356,6 +358,14 @@ impl WindowContext {
             unavailable: None,
         }
     }
+
+    /// Whether the answer may lack an item its scope names, or an item's later changes: it left a
+    /// subject or an item out past one read's limits, or the later changes of an item past its
+    /// bytes.
+    #[must_use]
+    pub const fn left_out(&self) -> bool {
+        self.subjects_dropped > 0 || self.dropped > 0 || self.activity_dropped > 0
+    }
 }
 
 /// Checks a `[context_source]` table.
@@ -462,94 +472,113 @@ pub struct Prepared {
     pub authors: GithubAgents,
 }
 
+impl Prepared {
+    /// This read, asking the program for what `asks` names too, with the tree's rule that reads
+    /// who wrote an item's activity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tree's eligibility rule cannot be read.
+    pub fn asking(mut self, context: &crate::context::Context, asks: Asks) -> Result<Self> {
+        if asks != Asks::default() {
+            self.asks = asks;
+            self.authors = Eligibility::configured(&context.config)?.github_agents();
+        }
+        Ok(self)
+    }
+
+    /// What the items may take: the answer's cap less everything else it holds, with room for
+    /// the largest `dropped` count and `unavailable` reason it can carry.
+    fn budget(&self) -> usize {
+        let envelope = serde_json::to_vec(&WindowContext {
+            window: self.window.clone(),
+            subjects: self.subjects.clone(),
+            items: Vec::new(),
+            dropped: usize::MAX,
+            subjects_dropped: usize::MAX,
+            activity_dropped: usize::MAX,
+            newest_cited: Some(CitedMessage {
+                pointer: "x".repeat(LINK_CHARS),
+                ts: DateTime::<Utc>::MAX_UTC,
+            }),
+            unavailable: Some("x".repeat(REASON_CHARS)),
+        })
+        .map_or(ANSWER_BYTES, |json| json.len());
+        ANSWER_BYTES.saturating_sub(envelope)
+    }
+
+    /// Runs the program on this read's subjects, or does not when it has none or no time. A line
+    /// the program wrote on its standard error is relayed to this one's.
+    fn run(&self) -> Ran {
+        if self.subjects.is_empty() {
+            return Ran::default();
+        }
+        if self.seconds == 0 {
+            let reason = "the caller's time for context ran out";
+            return Ran::unavailable(reason, reason);
+        }
+        let request = Request {
+            window: &self.window,
+            subjects: &self.subjects,
+            closing: self.closing,
+            since: self
+                .asks
+                .since
+                .map(|since| since.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            later_of: if self.asks.later { &self.later_of } else { &[] },
+        };
+        let relay = |ended: &str, line: Option<&String>| {
+            if let Some(line) = line {
+                eprintln!("{}", relay_line(&self.window, &self.config, ended, line));
+            }
+        };
+        match call(&self.config, &request, self.seconds) {
+            Ok((ran, said)) => {
+                relay("it answered", said.as_ref());
+                ran
+            }
+            Err(failure) => {
+                relay(&failure.reason, failure.stderr.as_ref());
+                Ran::unavailable(&failure.reason, &failure.detail)
+            }
+        }
+    }
+
+    /// What this read answers when the program gave `ran` for its subjects.
+    fn answer(self, ran: Ran) -> WindowContext {
+        let cleaning = Cleaning {
+            schemes: &self.schemes,
+            closing: self.closing,
+            asks: self.asks,
+            authors: &self.authors,
+        };
+        let cleaned = clean(ran.items, &cleaning, self.budget());
+        WindowContext {
+            window: self.window,
+            subjects: self.subjects,
+            items: cleaned.items,
+            dropped: cleaned.dropped,
+            subjects_dropped: self.subjects_dropped,
+            newest_cited: self.newest_cited,
+            // The items whose activity and later changes the program itself left out, past its
+            // bounds, are among them.
+            activity_dropped: cleaned
+                .activity_dropped
+                .saturating_add(ran.activity_dropped),
+            unavailable: ran.unavailable,
+        }
+    }
+}
+
 /// Runs the context source for one window and answers with what it said, cleaned, or with
 /// why it could not. Never fails: a program that fails makes the answer `unavailable`. One
 /// line on standard error says what the run did.
 #[must_use]
 pub fn read(prepared: Prepared) -> WindowContext {
     let started = Instant::now();
-    let Prepared {
-        window,
-        config,
-        subjects,
-        subjects_dropped,
-        schemes,
-        seconds,
-        newest_cited,
-        closing,
-        asks,
-        later_of,
-        authors,
-    } = prepared;
-    // What the items may take: the answer's cap less everything else it holds, with room for
-    // the largest `dropped` count and `unavailable` reason it can carry.
-    let envelope = serde_json::to_vec(&WindowContext {
-        window: window.clone(),
-        subjects: subjects.clone(),
-        items: Vec::new(),
-        dropped: usize::MAX,
-        subjects_dropped: usize::MAX,
-        activity_dropped: usize::MAX,
-        newest_cited: Some(CitedMessage {
-            pointer: "x".repeat(LINK_CHARS),
-            ts: DateTime::<Utc>::MAX_UTC,
-        }),
-        unavailable: Some("x".repeat(REASON_CHARS)),
-    })
-    .map_or(ANSWER_BYTES, |json| json.len());
-    let budget = ANSWER_BYTES.saturating_sub(envelope);
-    let (items, dropped, activity_dropped, unavailable, detail) = if subjects.is_empty() {
-        (Vec::new(), 0, 0, None, None)
-    } else if seconds == 0 {
-        let reason = "the caller's time for context ran out".to_owned();
-        (Vec::new(), 0, 0, Some(reason.clone()), Some(reason))
-    } else {
-        let request = Request {
-            window: &window,
-            subjects: &subjects,
-            closing,
-            since: asks
-                .since
-                .map(|since| since.to_rfc3339_opts(SecondsFormat::Secs, true)),
-            later_of: if asks.later { &later_of } else { &[] },
-        };
-        let cleaning = Cleaning {
-            schemes: &schemes,
-            closing,
-            asks,
-            authors: &authors,
-        };
-        match call(&config, &request, &cleaning, budget, seconds) {
-            Ok(called) => {
-                if let Some(line) = &called.said {
-                    eprintln!("{}", relay_line(&window, &config, "it answered", line));
-                }
-                (
-                    called.items,
-                    called.dropped,
-                    called.activity_dropped,
-                    called.unavailable.clone(),
-                    called.unavailable,
-                )
-            }
-            Err(failure) => {
-                if let Some(line) = &failure.stderr {
-                    eprintln!("{}", relay_line(&window, &config, &failure.reason, line));
-                }
-                (Vec::new(), 0, 0, Some(failure.reason), Some(failure.detail))
-            }
-        }
-    };
-    let answer = WindowContext {
-        window,
-        subjects,
-        items,
-        dropped,
-        subjects_dropped,
-        newest_cited,
-        activity_dropped,
-        unavailable,
-    };
+    let ran = prepared.run();
+    let detail = ran.detail.clone();
+    let answer = prepared.answer(ran);
     eprintln!(
         "{}",
         log_line(&answer, started.elapsed(), detail.as_deref())
@@ -627,15 +656,34 @@ impl Failure {
     }
 }
 
-/// What one run of the program gave: its items, how many were left out, the items whose activity
-/// and later changes were left out, why it could not answer, if it said so, and the last line it
-/// wrote on its standard error, which goes to the log and nowhere else.
-struct Called {
+/// What one run of the program gave, its items as it printed them.
+#[derive(Clone, Debug, Default)]
+struct Ran {
+    items: Vec<serde_json::Value>,
+    /// How many items the program gave without the activity and later changes asked of them.
+    activity_dropped: usize,
+    /// Why there are none: what the answer says.
+    unavailable: Option<String>,
+    /// Why there are none: what the log line says.
+    detail: Option<String>,
+}
+
+impl Ran {
+    fn unavailable(reason: &str, detail: &str) -> Self {
+        Self {
+            unavailable: Some(reason.to_owned()),
+            detail: Some(detail.to_owned()),
+            ..Self::default()
+        }
+    }
+}
+
+/// The items of an answer, cleaned, how many were left out, and those of them whose activity and
+/// later changes were left out.
+struct Cleaned {
     items: Vec<Item>,
     dropped: usize,
     activity_dropped: usize,
-    unavailable: Option<String>,
-    said: Option<String>,
 }
 
 /// What cleaning an answer reads beside the answer: the pointer schemes the tree's sources own,
@@ -647,13 +695,13 @@ struct Cleaning<'a> {
     authors: &'a GithubAgents,
 }
 
+/// Runs the program once: what it gave, and the last line it wrote on its standard error, which
+/// goes to the log and nowhere else.
 fn call(
     config: &ContextSourceConfig,
     asked: &Request<'_>,
-    cleaning: &Cleaning<'_>,
-    budget: usize,
     seconds: u64,
-) -> Result<Called, Failure> {
+) -> Result<(Ran, Option<String>), Failure> {
     let request = serde_json::to_vec(asked)
         .map_err(|error| Failure::new("the request could not be written", error.to_string()))?;
     let Some((program, arguments)) = config.command.split_first() else {
@@ -701,17 +749,14 @@ fn call(
         let reason = format!("the context source {status}");
         return Err(Failure::new(&reason, reason.clone()).with_stderr(&output.stderr));
     }
-    match answered(&output.stdout, cleaning, budget) {
-        Ok(called) => Ok(Called {
-            said: last_stderr_line(&output.stderr),
-            ..called
-        }),
+    match answered(&output.stdout) {
+        Ok(ran) => Ok((ran, last_stderr_line(&output.stderr))),
         Err(failure) => Err(failure.with_stderr(&output.stderr)),
     }
 }
 
 /// What `stdout`, the standard output of a program that exited with status 0, answers.
-fn answered(stdout: &str, cleaning: &Cleaning<'_>, budget: usize) -> Result<Called, Failure> {
+fn answered(stdout: &str) -> Result<Ran, Failure> {
     let answer: Answer = serde_json::from_str::<serde_json::Value>(stdout)
         .ok()
         .filter(serde_json::Value::is_object)
@@ -729,27 +774,20 @@ fn answered(stdout: &str, cleaning: &Cleaning<'_>, budget: usize) -> Result<Call
         }
         Some(_) => Some("the context source said it could not answer".to_owned()),
     };
-    if unavailable.is_some() {
-        return Ok(Called {
-            items: Vec::new(),
-            dropped: 0,
-            activity_dropped: 0,
-            unavailable,
-            said: None,
-        });
+    if let Some(reason) = unavailable {
+        return Ok(Ran::unavailable(&reason, &reason));
     }
-    let Some(raw) = answer.items else {
+    let Some(items) = answer.items else {
         return Err(Failure::new(
             "the context source printed something other than its JSON answer",
             "its answer has neither items nor unavailable",
         ));
     };
-    let mut called = clean(raw, cleaning, budget);
-    // The items whose activity and later changes the program itself left out, past its bounds.
-    called.activity_dropped = called
-        .activity_dropped
-        .saturating_add(answer.activity_dropped);
-    Ok(called)
+    Ok(Ran {
+        items,
+        activity_dropped: answer.activity_dropped,
+        ..Ran::default()
+    })
 }
 
 /// The items a program answered with, each cleaned, while they take at most `budget` bytes,
@@ -758,7 +796,7 @@ fn answered(stdout: &str, cleaning: &Cleaning<'_>, budget: usize) -> Result<Call
 /// those join their item while the answer has room and the answer's together take at most
 /// [`ACTIVITY_BYTES`], with as many of its entries and changes as fit ([`fitted`]); an item they
 /// cannot join even as counts is counted.
-fn clean(raw: Vec<serde_json::Value>, cleaning: &Cleaning<'_>, budget: usize) -> Called {
+fn clean(raw: Vec<serde_json::Value>, cleaning: &Cleaning<'_>, budget: usize) -> Cleaned {
     let mut items = Vec::new();
     let mut extras = Vec::new();
     let mut dropped = 0;
@@ -798,12 +836,10 @@ fn clean(raw: Vec<serde_json::Value>, cleaning: &Cleaning<'_>, budget: usize) ->
         activity_bytes += added;
         *item = joined;
     }
-    Called {
+    Cleaned {
         items,
         dropped,
         activity_dropped,
-        unavailable: None,
-        said: None,
     }
 }
 

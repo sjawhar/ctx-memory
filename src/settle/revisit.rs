@@ -10,8 +10,12 @@
 //! cites ([`newer`]), no line an earlier pass wrote already covers it ([`already_read`]), and the
 //! last judgement of the same record text did not read the same evidence (the [`Cache`]).
 //!
-//! It then reads the items again with what was written on them since that time, and the model
-//! answers through a forced tool: the record's parts with the entry that settles each, then close,
+//! The record's own reads, of what it tracks, where it was raised and what its cited messages name,
+//! are one run of the context source ([`Client::record_context`]), and a scope that run cannot
+//! answer is read by itself, as a server older than [`SCOPES_SINCE`] is asked for each.
+//!
+//! It then reads the items again, in one more run, with what was written on them since that time,
+//! and the model answers through a forced tool: the record's parts with the entry that settles each, then close,
 //! track, note or leave, with a line and the evidence it rests on, each entry quoted. Code checks
 //! the answer before anything is written ([`checked`]); an answer a check refuses writes nothing.
 //! A close sets the record's status; a track adds
@@ -34,13 +38,14 @@ use super::{
     CLOSED_BY_STATE, FAILED_CALLS, REVISITED, REVISIT_CLOSED, STILL_OPEN,
 };
 use crate::config::{RevisitSettle, SettleConfig};
+use crate::context_source::record::RecordContext;
 use crate::context_source::{Asks, Item, LaterChange, Limits, Scope, WindowContext};
 use crate::eligibility::AuthorKind;
 use crate::extract::line::{self, Turn, Usage};
 use crate::extract::model::Model;
 use crate::extract::prompt;
 use crate::open::{is_listed, OpenKind};
-use crate::protocol::{sha256_hex, REVISIT_SINCE};
+use crate::protocol::{sha256_hex, REVISIT_SINCE, SCOPES_SINCE};
 use crate::redact;
 use crate::remote::Client;
 use crate::resolve::quote_holds;
@@ -1060,12 +1065,6 @@ fn close_checks(cited: &[&Entry], entries: &[Entry], judged: &Judged<'_>) -> Res
     Ok(())
 }
 
-/// Whether `answer` may lack an item it would name, or an item's later changes: it left a subject
-/// or an item out past one read's limits, or the later changes of an item past its bytes.
-fn left_out_of(answer: &WindowContext) -> bool {
-    answer.subjects_dropped > 0 || answer.dropped > 0 || answer.activity_dropped > 0
-}
-
 /// Whether a write can change `document`'s frontmatter in place, with a `revisit_by`, a quote and
 /// a line, keeping `status`. It tries no `tracked_by`, which only a track writes: a plan the write
 /// cannot apply is kept in the cache as judged.
@@ -1536,16 +1535,24 @@ pub(super) struct Pending {
 pub(super) struct Revisit<'a> {
     days: u32,
     states: States<'a>,
+    /// Whether the server answers a record's three reads in one ([`SCOPES_SINCE`]).
+    one_read: bool,
     cache: RefCell<Cache>,
     /// What the last record's judgement leaves for the cache.
     pending: RefCell<Option<Pending>>,
 }
 
 impl<'a> Revisit<'a> {
-    pub(super) fn new(config: &RevisitSettle, table: &'a SettleConfig, cache: Cache) -> Self {
+    pub(super) fn new(
+        config: &RevisitSettle,
+        table: &'a SettleConfig,
+        one_read: bool,
+        cache: Cache,
+    ) -> Self {
         Self {
             days: config.days,
             states: States::of(table),
+            one_read,
             cache: RefCell::new(cache),
             pending: RefCell::default(),
         }
@@ -1581,7 +1588,12 @@ impl<'a> Revisit<'a> {
         let data_dir = std::env::var_os("CTX_DATA_DIR")
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from);
-        Ok(Self::new(config, table, Cache::load(data_dir)?))
+        Ok(Self::new(
+            config,
+            table,
+            server >= SCOPES_SINCE,
+            Cache::load(data_dir)?,
+        ))
     }
 
     /// Keeps in the cache what the last record's pass left, once it is known that `verdict`
@@ -1656,7 +1668,7 @@ impl Pass<'_> {
         let decided = document.front.kind.as_deref() == Some("decision")
             && is_listed(document, Some(OpenKind::Standing));
         let later_now = decided && later_due(cached.as_ref(), today);
-        let (mut first, later_unread) = self.revisit_reads(document, None, later_now)?;
+        let (mut first, later_unread) = self.revisit_reads(revisit, document, None, later_now)?;
         let since = newest_source(&first, document);
         first.linking = self.linking(document, since)?;
         if let Some(why) = disagreeing(&first) {
@@ -1722,7 +1734,7 @@ impl Pass<'_> {
             return Err(Verdict::Left);
         }
         // The later changes are the weekly read's, kept in `last`: step 2 asks for none.
-        let (mut second, _) = self.revisit_reads(document, since, false)?;
+        let (mut second, _) = self.revisit_reads(revisit, document, since, false)?;
         second.linking = first.linking;
         self.judge_revisit(revisit, model, document, &second, since, last)
     }
@@ -1993,18 +2005,35 @@ impl Pass<'_> {
     /// and, with `later`, the later changes of the record's own merged changes: those its own text
     /// names and those it was raised on, which the server names to the program. The record read
     /// names every item the raised read names, so it alone asks for later changes, but when it
-    /// left a subject, an item or an item's later changes out ([`left_out_of`]); then the raised
-    /// read asks too. A read that asked for later changes and failed is made again without them,
-    /// and the second value says so, so that a later read that fails costs a week of later
-    /// changes, said to the model, and not a read a day.
+    /// left a subject, an item or an item's later changes out ([`WindowContext::left_out`]); then
+    /// the raised read asks too. A read that asked for later changes and failed is made again
+    /// without them, and the second value says so, so that a later read that fails costs a week of
+    /// later changes, said to the model, and not a read a day.
+    ///
+    /// A server that answers the three in one read is asked for them so, and for each it leaves
+    /// out by itself.
     fn revisit_reads(
         &self,
+        revisit: &Revisit<'_>,
         document: &Doc,
         since: Option<DateTime<Utc>>,
-        later: bool,
+        mut later: bool,
     ) -> std::result::Result<(Reads, bool), Verdict> {
         let path = document.rel.to_string_lossy();
         let mut later_unread = false;
+        let mut one = RecordContext::default();
+        if revisit.one_read {
+            let read = |later| {
+                self.client
+                    .record_context(path.as_ref(), Limits::default(), Asks { since, later })
+                    .map_err(|error| failed(&error))
+            };
+            one = read(later)?;
+            if later && one.unavailable() {
+                (later, later_unread) = (false, true);
+                one = read(later)?;
+            }
+        }
         let mut context = |scope: Scope<&str>, later: bool| {
             let read = |later| {
                 self.client
@@ -2018,10 +2047,19 @@ impl Pass<'_> {
             }
             Ok(answer)
         };
-        let tracked = context(Scope::Tracked(path.as_ref()), false)?;
+        let tracked = match one.tracked {
+            Some(tracked) => tracked,
+            None => context(Scope::Tracked(path.as_ref()), false)?,
+        };
         judge::read_whole(&tracked)?;
-        let record = context(Scope::Record(path.as_ref()), later)?;
-        let raised = context(Scope::Raised(path.as_ref()), later && left_out_of(&record))?;
+        let record = match one.record {
+            Some(record) => record,
+            None => context(Scope::Record(path.as_ref()), later)?,
+        };
+        let raised = match one.raised {
+            Some(raised) => raised,
+            None => context(Scope::Raised(path.as_ref()), later && record.left_out())?,
+        };
         for (scope, answer) in [("raised", &raised), ("record", &record)] {
             if let Some(why) = &answer.unavailable {
                 return Err(unreadable(format!(
@@ -2154,8 +2192,8 @@ mod tests {
 
     use super::{
         already_read, checked, entries, fingerprint, in_population, later_due, later_read_day,
-        left_out_of, newer, Answer, Cache, Cached, CachedLater, Cite, Earlier, Entry, Judged,
-        Linking, Part, Plan, Reads, Refusal, Source, States, When, CACHE_FILE, COMPACT_AFTER,
+        newer, Answer, Cache, Cached, CachedLater, Cite, Earlier, Entry, Judged, Linking, Part,
+        Plan, Reads, Refusal, Source, States, When, CACHE_FILE, COMPACT_AFTER,
     };
     use crate::context_source::{Activity, Item, LaterChange, WindowContext};
     use crate::eligibility::AuthorKind;
@@ -2981,7 +3019,7 @@ mod tests {
     #[test]
     fn the_raised_read_asks_for_later_changes_only_when_the_record_read_left_some_out() {
         let whole = WindowContext::default();
-        assert!(!left_out_of(&whole));
+        assert!(!whole.left_out());
         for left in [
             WindowContext {
                 subjects_dropped: 1,
@@ -2996,7 +3034,7 @@ mod tests {
                 ..WindowContext::default()
             },
         ] {
-            assert!(left_out_of(&left));
+            assert!(left.left_out());
         }
     }
 
