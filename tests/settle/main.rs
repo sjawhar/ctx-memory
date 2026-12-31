@@ -176,7 +176,8 @@ def links_of:
 /// The stand-in context source's script: [`STUB_PROGRAM`] in `program`, run with each item's
 /// status by `ref` in `states`, and what `extras` gives the items: their `updated_at`,
 /// `closed_at`, closing words, carried links, activity and later changes. It keeps each request
-/// ([`Fixture::program_runs`]), and fails on those `extras.fails_when` holds for.
+/// ([`Fixture::program_runs`]), fails on those `extras.fails_when` holds for, and never answers
+/// those `extras.hangs_when` holds for.
 fn stub(program: &Path, states: &[(&str, &str)], extras: &Extras<'_>) -> String {
     let map = |pairs: &[(&str, &str)]| {
         Value::Object(
@@ -216,9 +217,11 @@ fn stub(program: &Path, states: &[(&str, &str)], extras: &Extras<'_>) -> String 
     format!(
         "#!/bin/sh\nset -e\nrequest=$(cat)\nprintf '%s\\n' \"$request\" >> '{}'\n\
          if printf '%s' \"$request\" | jq -e '{}' > /dev/null; then exit 1; fi\n\
+         if printf '%s' \"$request\" | jq -e '{}' > /dev/null; then exec sleep 60; fi\n\
          printf '%s' \"$request\" | jq -c --arg tracker '{TRACKER}' --argjson states '{}' --argjson updated '{}' --argjson closed '{}' --argjson closing '{}' --argjson carries '{}' --argjson activity '{}' --argjson later '{}' -f '{}'\n",
         program.with_extension("runs").display(),
         extras.fails_when.unwrap_or("false"),
+        extras.hangs_when.unwrap_or("false"),
         map(states),
         map(extras.updated),
         map(extras.closed),
@@ -260,7 +263,14 @@ struct Extras<'a> {
     later: Vec<(&'a str, Value)>,
     /// A jq condition on the request the context source's program gets: it fails when it holds.
     fails_when: Option<&'a str>,
+    /// The same, but it gives no answer within the tree's `timeout_secs`, which is then
+    /// [`HANG_SECONDS`].
+    hangs_when: Option<&'a str>,
 }
+
+/// The seconds the context source's program has where a test makes it hang: enough for a run that
+/// does not.
+const HANG_SECONDS: u64 = 10;
 
 /// The reason the stand-in model gives until a test sets another answer.
 const REASON: &str = "The widget shipped with it.";
@@ -473,6 +483,9 @@ fn fixture(
          key_pattern = 'tracker://ACME-[0-9]+/ask/[0-9a-f-]+|\\bACME-[0-9]+\\b'\nlink_prefixes = ['{TRACKER}', '{OLD_TRACKER}', 'https://github.com/']\n",
         program.display()
     )?;
+    if extras.hangs_when.is_some() {
+        writeln!(config, "timeout_secs = {HANG_SECONDS}")?;
+    }
     if let Some(settle) = settle {
         config.push('\n');
         config.push_str(settle);

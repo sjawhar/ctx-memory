@@ -7,9 +7,10 @@
 //!
 //! The program does not say which subject an item answers, and it bounds its whole answer. So a
 //! scope gets an answer only where the run shows what its own read would have given, and `None`
-//! elsewhere: when the union has no room for its subjects, when an item may be one of theirs and
-//! may not be, or when the other scopes' items may have taken room theirs would have had. Its
-//! caller then reads that scope by itself.
+//! elsewhere: when the union has no room for its subjects, when one of them is no item's by its
+//! reference or address, or when the other scopes' items may have taken room theirs would have
+//! had. A run that gives no context answers none of them, since it asks for more than each scope's
+//! own read does and may fail where that would not. Its caller then reads that scope by itself.
 
 use std::time::Instant;
 
@@ -43,15 +44,6 @@ impl RecordContext {
             record: empty(),
             raised: empty(),
         }
-    }
-
-    /// Whether the program ran and gave no context.
-    #[must_use]
-    pub fn unavailable(&self) -> bool {
-        [&self.tracked, &self.record, &self.raised]
-            .into_iter()
-            .flatten()
-            .any(|answer| answer.unavailable.is_some())
     }
 }
 
@@ -98,38 +90,25 @@ pub fn prepare(
     }))
 }
 
-/// Runs the program once for a record's three reads and answers each. One line on standard error
-/// says what the run did.
+/// Runs the program once for a record's three reads and answers each, or none when the run gives
+/// no context. One line on standard error says what the run did.
 #[must_use]
 pub fn read(prepared: PreparedRecord) -> RecordContext {
     let started = Instant::now();
-    let PreparedRecord {
-        tracked,
-        record,
-        raised,
-    } = prepared;
-    let union = union(&tracked, &record, &raised);
+    let union = union(&prepared.tracked, &prepared.record, &prepared.raised);
     let ran = union.run();
     let elapsed = started.elapsed();
-    let run = Run::of(&union, &ran);
-    let later = record.asks.later;
-    let tracked = run.answer(tracked);
-    let record = run.answer(record);
-    // A record read that left something out has the raised read ask for the later changes too,
-    // which this run asked for the record read's subjects alone.
-    let raised_asks_later =
-        later && !raised.subjects.is_empty() && record.as_ref().is_none_or(WindowContext::left_out);
-    let raised = (!raised_asks_later).then(|| run.answer(raised)).flatten();
+    let answers = if ran.unavailable.is_some() {
+        RecordContext::default()
+    } else {
+        Run::of(&union, &ran).answers(prepared)
+    };
     let detail = ran.detail.clone();
     eprintln!(
         "{}",
         log_line(&union.answer(ran), elapsed, detail.as_deref())
     );
-    RecordContext {
-        tracked,
-        record,
-        raised,
-    }
+    answers
 }
 
 /// The one read whose subjects are the record read's, then those only the tracked and the raised
@@ -162,17 +141,6 @@ fn union(tracked: &Prepared, record: &Prepared, raised: &Prepared) -> Prepared {
         later_of: record.later_of.clone(),
         authors: record.authors.clone(),
     }
-}
-
-/// What a subject of the union has in the run's answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Named {
-    /// No item, as its own run would give none.
-    Nothing,
-    /// The item at this place.
-    Item(usize),
-    /// An item may be its own, and it may not.
-    Unsure,
 }
 
 /// What names an item, as the program printed it.
@@ -208,17 +176,6 @@ impl<'a> Name<'a> {
         self.own
             .is_some_and(|own| is_the_items_elsewhere(self.reference, own, subject))
     }
-
-    /// Whether the program may have answered `subject`, which is not known to be this item, with
-    /// it: a GitHub item that moved comes back at its new address, and a page of an unknown form
-    /// may be a page of the item whose key is part of its path.
-    fn may_be(&self, subject: &str) -> bool {
-        let key = self.reference.rsplit('/').next().unwrap_or_default();
-        github_item(subject).is_some() && self.own.is_some_and(is_github)
-            || subject
-                .split(['/', '?', '#'])
-                .any(|part| part.eq_ignore_ascii_case(key))
-    }
 }
 
 /// The repository, in lower case, and the number of the issue or pull request whose page, or a
@@ -236,12 +193,12 @@ fn github_item(address: &str) -> Option<(String, &str)> {
         .then(|| (format!("{owner}/{repository}").to_ascii_lowercase(), number))
 }
 
-/// One run for the union, and what it shows of each scope.
+/// One run for the union, which gave context, and what it shows of each scope.
 struct Run<'a> {
     union: &'a Prepared,
     ran: &'a Ran,
-    /// What each subject of the union has, in their order.
-    named: Vec<Named>,
+    /// The place of the item each subject of the union has ([`named`]), in their order.
+    named: Vec<Option<usize>>,
     /// Whether some item is no subject's for certain, so that any scope may own it.
     stray: bool,
     /// The bytes of the answer without the items' activity and later changes.
@@ -251,12 +208,12 @@ struct Run<'a> {
 impl<'a> Run<'a> {
     fn of(union: &'a Prepared, ran: &'a Ran) -> Self {
         let known: Vec<Option<Name<'_>>> = ran.items.iter().map(Name::of).collect();
-        let named: Vec<Named> = union
+        let named: Vec<Option<usize>> = union
             .subjects
             .iter()
             .map(|subject| named(&known, subject))
             .collect();
-        let stray = (0..known.len()).any(|place| !named.contains(&Named::Item(place)));
+        let stray = (0..known.len()).any(|place| !named.contains(&Some(place)));
         let items: usize = ran.items.iter().map(state_bytes).sum();
         Self {
             bytes: ANSWER_BYTES.saturating_sub(union.budget()) + items,
@@ -264,6 +221,29 @@ impl<'a> Run<'a> {
             ran,
             named,
             stray,
+        }
+    }
+
+    /// What each of the three reads `prepared` describes answers.
+    fn answers(&self, prepared: PreparedRecord) -> RecordContext {
+        let PreparedRecord {
+            tracked,
+            record,
+            raised,
+        } = prepared;
+        let later = record.asks.later;
+        let tracked = self.answer(tracked);
+        let record = self.answer(record);
+        // A record read that left something out has the raised read ask for the later changes too,
+        // which this run asked for the record read's subjects alone.
+        let raised_asks_later = later
+            && !raised.subjects.is_empty()
+            && record.as_ref().is_none_or(WindowContext::left_out);
+        let raised = (!raised_asks_later).then(|| self.answer(raised)).flatten();
+        RecordContext {
+            tracked,
+            record,
+            raised,
         }
     }
 
@@ -275,9 +255,6 @@ impl<'a> Run<'a> {
         let holds = |subject| self.union.subjects.contains(subject);
         if !scope.subjects.iter().all(holds) {
             return None;
-        }
-        if self.ran.unavailable.is_some() {
-            return Some(scope.answer(self.ran.clone()));
         }
         let whole = scope.subjects == self.union.subjects;
         let same_closing = scope.closing == self.union.closing;
@@ -313,7 +290,9 @@ impl<'a> Run<'a> {
     }
 
     /// The items `subjects` name, each at the first of them that names it, as the program orders
-    /// them; `None` when one of the items may be theirs and may not be.
+    /// them; `None` when one of them has no item for certain. The program may then have answered
+    /// it with none, or with an item that shows no tie to it, such as one that moved, and which
+    /// another subject may name too.
     fn items_of(&self, subjects: &[String]) -> Option<Vec<Value>> {
         if self.stray {
             return None;
@@ -321,11 +300,9 @@ impl<'a> Run<'a> {
         let mut places: Vec<usize> = Vec::new();
         for subject in subjects {
             let known = self.union.subjects.iter().position(|one| one == subject)?;
-            match self.named.get(known)? {
-                Named::Nothing => {}
-                Named::Item(place) if places.contains(place) => {}
-                Named::Item(place) => places.push(*place),
-                Named::Unsure => return None,
+            let place = (*self.named.get(known)?)?;
+            if !places.contains(&place) {
+                places.push(place);
             }
         }
         places
@@ -335,8 +312,9 @@ impl<'a> Run<'a> {
     }
 }
 
-/// What `subject` has among the items `names` names.
-fn named(names: &[Option<Name<'_>>], subject: &str) -> Named {
+/// The place of the one item of `names` that `subject` names by its reference or its own address,
+/// or else by that address on another host; `None` when it names none so, or several.
+fn named(names: &[Option<Name<'_>>], subject: &str) -> Option<usize> {
     let places = |is: &dyn Fn(&Name<'_>) -> bool| -> Vec<usize> {
         names
             .iter()
@@ -350,9 +328,8 @@ fn named(names: &[Option<Name<'_>>], subject: &str) -> Named {
         known = places(&|name| name.is_elsewhere(subject));
     }
     match known.as_slice() {
-        [place] => Named::Item(*place),
-        [] if places(&|name| name.may_be(subject)).is_empty() => Named::Nothing,
-        _ => Named::Unsure,
+        [place] => Some(*place),
+        _ => None,
     }
 }
 
@@ -460,13 +437,12 @@ mod tests {
             "OPS-1",
             ISSUE,
             "https://old-tracker.example/OPS-2",
-            "OPS-3",
             "https://tracker.example/OPS-1/comments/4",
             "https://github.com/example-org/widgets/pull/12/files#r1",
         ];
         for (subjects, references) in [
             (
-                vec!["https://old-tracker.example/OPS-2", "OPS-3", ISSUE],
+                vec!["https://old-tracker.example/OPS-2", ISSUE],
                 vec!["OPS-2", "github:example-org/widgets#12"],
             ),
             (
@@ -477,7 +453,6 @@ mod tests {
                 ],
                 vec!["github:example-org/widgets#12", "OPS-1"],
             ),
-            (vec!["OPS-3"], vec![]),
             (vec![], vec![]),
         ] {
             assert_eq!(
@@ -489,17 +464,19 @@ mod tests {
         assert_eq!(given(&union, &items, &["OPS-4"]), None, "never asked");
     }
 
-    /// A scope gets no answer when one of the items may be its own: one no subject names, a
-    /// GitHub item that may be the moved form of one of its subjects, the item whose key a page of
-    /// an unknown form holds, and two items that answer one subject. A scope that names none of
-    /// these still gets its answer, but for an item no subject names, which may be any scope's.
-    /// The scope whose subjects the run was asked gets every item.
+    /// A scope gets no answer when one of the items may be its own: one no subject names, one that
+    /// may answer a subject of the scope that no item is known to answer (a GitHub item that may
+    /// have moved, a key that may have been renamed, a page of an unknown form, a short link, or a
+    /// key the program may have answered with nothing), and two items that answer one subject. A
+    /// scope that names none of these still gets its answer, but for an item no subject names,
+    /// which may be any scope's. The scope whose subjects the run was asked gets every item.
     #[test]
     fn an_item_that_may_be_a_scopes_leaves_it_without_an_answer() {
         let ops = item("OPS-1", "https://tracker.example/OPS-1");
         let pull = item("github:example-org/widgets#12", PULL);
         let moved = "https://github.com/example-org/gadgets/issues/3";
         let page = "https://tracker.example/boards/ops-1/view";
+        let short = "https://tracker.example/i/4815";
         for (union, items, unsure) in [
             (
                 vec!["OPS-1", ISSUE, moved],
@@ -510,6 +487,13 @@ mod tests {
                 vec!["OPS-1", ISSUE, page],
                 vec![ops.clone(), pull.clone()],
                 page,
+            ),
+            (vec!["OPS-1", ISSUE, short], vec![ops.clone()], short),
+            (vec!["OPS-1", ISSUE, short], vec![], short),
+            (
+                vec!["OPS-1", ISSUE, "OLD-7"],
+                vec![ops.clone(), pull.clone()],
+                "OLD-7",
             ),
             (
                 vec!["OPS-1", ISSUE, "https://tracker.example/OPS-9"],

@@ -12,7 +12,8 @@
 //!
 //! The record's own reads, of what it tracks, where it was raised and what its cited messages name,
 //! are one run of the context source ([`Client::record_context`]), and a scope that run cannot
-//! answer is read by itself, as a server older than [`SCOPES_SINCE`] is asked for each.
+//! answer is read by itself, as each is when the run fails and from a server older than
+//! [`SCOPES_SINCE`].
 //!
 //! It then reads the items again, in one more run, with what was written on them since that time,
 //! and the model answers through a forced tool: the record's parts with the entry that settles each, then close,
@@ -2011,29 +2012,24 @@ impl Pass<'_> {
     /// later changes, said to the model, and not a read a day.
     ///
     /// A server that answers the three in one read is asked for them so, and for each it leaves
-    /// out by itself.
+    /// out by itself: that is each of the three when their one run failed, which may be for what it
+    /// asks beyond any of them, so a failed run costs one run more and no verdict.
     fn revisit_reads(
         &self,
         revisit: &Revisit<'_>,
         document: &Doc,
         since: Option<DateTime<Utc>>,
-        mut later: bool,
+        later: bool,
     ) -> std::result::Result<(Reads, bool), Verdict> {
         let path = document.rel.to_string_lossy();
+        let one = if revisit.one_read {
+            self.client
+                .record_context(path.as_ref(), Limits::default(), Asks { since, later })
+                .map_err(|error| failed(&error))?
+        } else {
+            RecordContext::default()
+        };
         let mut later_unread = false;
-        let mut one = RecordContext::default();
-        if revisit.one_read {
-            let read = |later| {
-                self.client
-                    .record_context(path.as_ref(), Limits::default(), Asks { since, later })
-                    .map_err(|error| failed(&error))
-            };
-            one = read(later)?;
-            if later && one.unavailable() {
-                (later, later_unread) = (false, true);
-                one = read(later)?;
-            }
-        }
         let mut context = |scope: Scope<&str>, later: bool| {
             let read = |later| {
                 self.client

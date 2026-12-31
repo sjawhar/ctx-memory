@@ -195,7 +195,7 @@ const SINCE: &str = "&since=2026-11-01T00%3A00%3A00Z";
 /// item at all.
 fn compared_records(label: &str) -> Result<Scoped> {
     let overlapping = raised_on_the_issue(
-        "Tracked by ACME-1, https://tracker.example/ACME-1#comment-2, ACME-2 and ACME-404.",
+        "Tracked by ACME-1, https://tracker.example/ACME-1#comment-2 and ACME-2.",
     );
     let nothing = raised_on_the_issue("It tracks no item.");
     let unsourced = |body: &str| {
@@ -210,35 +210,29 @@ fn compared_records(label: &str) -> Result<Scoped> {
                 "decisions/unsourced.md",
                 &unsourced("Tracked by ACME-2 and ACME-1."),
             ),
-            ("decisions/subjectless.md", &unsourced("It names no item.")),
+            (SUBJECTLESS, &unsourced("It names no item.")),
         ],
     )
 }
 
 const OVERLAPPING: &str = "decisions/overlapping.md";
+const SUBJECTLESS: &str = "decisions/subjectless.md";
 
 impl Scoped {
     /// Checks the one read of each of [`compared_records`]' records against their own reads,
-    /// asked plainly, with the later changes, and with the activity after a time. Each gives
-    /// every scope, but where the record read of [`OVERLAPPING`] left an item out (`left_out`)
-    /// and asked for later changes: its raised read asks for them too, so it is not given.
-    fn every(&self, what: &str, left_out: bool) -> Result<()> {
+    /// asked plainly, with the later changes, and with the activity after a time. The one read
+    /// of a record asked so gives the scopes `answered` names.
+    fn every(&self, what: &str, answered: fn(&str, &str) -> &'static [&'static str]) -> Result<()> {
         for path in [
             OVERLAPPING,
             "decisions/nothing.md",
             "decisions/unsourced.md",
-            "decisions/subjectless.md",
+            SUBJECTLESS,
         ] {
             for asks in ["", "&later=true", SINCE] {
-                let answered: &[&str] = if left_out && path == OVERLAPPING && asks == "&later=true"
-                {
-                    &["tracked", "record"]
-                } else {
-                    &ALL
-                };
                 assert_eq!(
                     self.compared(path, asks)?,
-                    answered,
+                    answered(path, asks),
                     "{what}: {path} with {asks:?}"
                 );
             }
@@ -247,21 +241,20 @@ impl Scoped {
     }
 }
 
-/// One run answers the three reads of a record, each as its own read does: when each item is
-/// known, when the program leaves two out as excluded, at each scope's own `max_subjects`, and
-/// with no time to run it.
+/// One run answers the three reads of a record, each as its own read does, when each item is
+/// known, and at each scope's own `max_subjects`. When the program leaves an item out as
+/// excluded, the scope that names it beside others is left to its own read.
 #[test]
 fn one_read_answers_each_scope_as_its_own_read_does() -> Result<()> {
     let scoped = compared_records("context-one-read")?;
     scoped.answers(&known(), &json!({}))?;
-    scoped.every("each item is known", false)?;
+    scoped.every("each item is known", |_, _| &ALL)?;
     for max in 0..=5 {
         for path in [OVERLAPPING, "decisions/unsourced.md"] {
             let asks = format!("&max_subjects={max}");
             assert_eq!(scoped.compared(path, &asks)?, ALL, "{path}{asks}");
         }
     }
-    assert_eq!(scoped.compared(OVERLAPPING, "&seconds=0")?, ALL);
 
     // The reads compared are not of nothing: each scope has its own items.
     let given = scoped.get("scopes=decisions%2Foverlapping.md")?.body;
@@ -295,13 +288,17 @@ fn one_read_answers_each_scope_as_its_own_read_does() -> Result<()> {
         items.remove("ACME-2");
     }
     scoped.answers(&excluded, &json!({}))?;
-    scoped.every("two items are excluded", false)
+    scoped.every("two items are excluded", |path, _| match path {
+        OVERLAPPING => &["record", "raised"],
+        _ => &ALL,
+    })
 }
 
-/// The one read is each scope's own read too when an item comes back malformed or too large, and
-/// when the program fails, says it cannot answer or prints no answer.
+/// The one read is each scope's own read too when an item comes back malformed or too large. The
+/// record read of [`OVERLAPPING`] then left an item out, so where it asks for later changes its
+/// raised read asks for them too, and is not given.
 #[test]
-fn one_read_answers_dropped_items_and_a_failed_program_as_each_read_does() -> Result<()> {
+fn one_read_answers_dropped_items_as_each_read_does() -> Result<()> {
     let scoped = compared_records("context-one-read-spoiled")?;
     // An item with no status, and one too large even without its links.
     let mut malformed = item("ACME-1", "https://tracker.example/ACME-1");
@@ -324,7 +321,10 @@ fn one_read_answers_dropped_items_and_a_failed_program_as_each_read_does() -> Re
         large,
     );
     scoped.answers(&spoiled, &json!({}))?;
-    scoped.every("two items are dropped", true)?;
+    scoped.every("two items are dropped", |path, asks| match (path, asks) {
+        (OVERLAPPING, "&later=true") => &["tracked", "record"],
+        _ => &ALL,
+    })?;
     let dropped = scoped.get("scopes=decisions%2Foverlapping.md")?.body;
     assert_eq!(
         dropped.pointer("/tracked/dropped"),
@@ -332,7 +332,15 @@ fn one_read_answers_dropped_items_and_a_failed_program_as_each_read_does() -> Re
         "{dropped}"
     );
     assert_eq!(dropped.pointer("/raised/dropped"), None, "{dropped}");
+    Ok(())
+}
 
+/// A run that fails, says it cannot answer, prints no answer or has no time says nothing of a
+/// scope whose own read asks for less, so each scope is left to its own read. A record with no
+/// subject needs no run.
+#[test]
+fn a_run_that_gives_no_context_leaves_each_scope_to_its_own_read() -> Result<()> {
+    let scoped = compared_records("context-one-read-failed")?;
     for (what, script) in [
         ("it exits with a failure", "exit 3"),
         (
@@ -342,13 +350,93 @@ fn one_read_answers_dropped_items_and_a_failed_program_as_each_read_does() -> Re
         ("it prints no answer", "printf 'no JSON'"),
     ] {
         scoped.program(script)?;
-        scoped.every(what, false)?;
-        let failed = scoped.get("scopes=decisions%2Foverlapping.md")?.body;
-        assert!(
-            failed
-                .pointer("/record/unavailable")
-                .is_some_and(Value::is_string),
-            "{what}: {failed}"
+        scoped.every(what, |path, _| match path {
+            SUBJECTLESS => &ALL,
+            _ => &[],
+        })?;
+    }
+    scoped.answers(&known(), &json!({}))?;
+    assert_eq!(
+        scoped.compared(OVERLAPPING, "&seconds=0")?,
+        Vec::<&str>::new()
+    );
+    Ok(())
+}
+
+/// The pull request [`SOURCE`] is a message on, whose own address is its pull request form.
+const PULL: &str = "https://github.com/example-org/widgets/pull/42";
+
+/// [`known`] with [`ISSUE`] as a pull request, and with its item, or [`known`]'s for the key
+/// `ACME-7`, as what the program answers `subject`.
+fn known_by(subject: &str) -> Value {
+    let pull = item("github:example-org/widgets#42", PULL);
+    let known = with(known(), ISSUE, pull.clone());
+    let named = if subject.starts_with("https://github.com/") {
+        pull
+    } else {
+        item("ACME-7", "https://tracker.example/ACME-7")
+    };
+    with(known, subject, named)
+}
+
+/// A page of a GitHub item, with whatever follows its number, is the item's in both forms of its
+/// address, so the run answers the scope that names it.
+#[test]
+fn a_page_of_a_github_item_is_the_items_in_either_form() -> Result<()> {
+    let pages = [
+        format!("{PULL}/"),
+        format!("{ISSUE}/"),
+        format!("{ISSUE}/comments/9"),
+        format!("{PULL}/files?w=1#r2"),
+    ];
+    for (place, page) in pages.iter().enumerate() {
+        let record = raised_on_the_issue(&format!("It tracks {page} today."));
+        let scoped = Scoped::start(
+            &format!("context-one-read-page-{place}"),
+            &[("decisions/page.md", &record)],
+        )?;
+        scoped.answers(&known_by(page), &json!({}))?;
+        assert_eq!(scoped.compared("decisions/page.md", "")?, ALL, "{page}");
+        let given = scoped.get("scopes=decisions%2Fpage.md")?.body;
+        assert_eq!(
+            given.pointer("/tracked/subjects"),
+            Some(&json!([page])),
+            "{given}"
+        );
+        assert_eq!(
+            given.pointer("/tracked/items/0/ref"),
+            Some(&json!("github:example-org/widgets#42")),
+            "{given}"
+        );
+    }
+    Ok(())
+}
+
+/// The program may answer a subject with an item whose reference and address do not show it, as a
+/// short link does, and that item may be another subject's too, so nothing in the answer tells of
+/// it. A scope with a subject no item is known to answer is left to its own read, which gives the
+/// item, or shows that there is none.
+#[test]
+fn a_scope_with_a_subject_of_no_known_item_is_left_to_its_own_read() -> Result<()> {
+    let short = "https://tracker.example/i/4815";
+    for (place, (subject, items)) in [
+        (short, known_by(short)),
+        ("ACME-404", known()),
+        ("https://github.com/example-org/widgets", known()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let record = raised_on_the_issue(&format!("It tracks {subject} today."));
+        let scoped = Scoped::start(
+            &format!("context-one-read-unknown-{place}"),
+            &[("decisions/unknown.md", &record)],
+        )?;
+        scoped.answers(&items, &json!({}))?;
+        assert_eq!(
+            scoped.compared("decisions/unknown.md", "")?,
+            ["record", "raised"],
+            "{subject}"
         );
     }
     Ok(())

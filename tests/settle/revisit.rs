@@ -783,11 +783,14 @@ fn protocol_7(fixture: &Fixture) -> Result<Proxy> {
 }
 
 /// A record, and the runs of the context source's program its passes make.
+#[derive(Default)]
 struct Case {
     label: &'static str,
     record: String,
     /// [`Extras::fails_when`].
     fails_when: Option<&'static str>,
+    /// [`Extras::hangs_when`].
+    hangs_when: Option<&'static str>,
     /// The runs of a pass that asks the model, then of one that does not.
     runs: [usize; 2],
     /// The same against a server of protocol 7.
@@ -827,6 +830,7 @@ impl Case {
                     ("ACME-1", "2026-11-21T10:00:00Z"),
                 ],
                 fails_when: self.fails_when,
+                hangs_when: self.hangs_when,
                 ..Extras::default()
             },
         )
@@ -858,8 +862,9 @@ impl Case {
 /// One run of the context source gives a record's tracked, record and raised reads, and one more
 /// their items' activity for a record the model is asked about. A server of protocol 7 is asked
 /// for each read by itself, three runs and three more, and the passes print the same and ask the
-/// model the same: for a record whose reads overlap, for one that tracks nothing, for one whose
-/// read of later changes fails, which each asks again without them, and for one that names more
+/// model the same: for a record whose reads overlap, for one that tracks nothing, for one that
+/// tracks a key no item is known to answer, whose tracked read is a run of its own, for one whose
+/// read of later changes fails, which is asked again without them, and for one that names more
 /// subjects than one run takes, whose raised read is a run of its own.
 #[test]
 fn one_run_gives_a_records_three_reads_and_one_more_its_activity() -> Result<()> {
@@ -874,34 +879,94 @@ fn one_run_gives_a_records_three_reads_and_one_more_its_activity() -> Result<()>
     for case in [
         Case {
             label: "overlap",
-            record: raised_decision(" and ACME-1, for ACME-404"),
-            fails_when: None,
+            record: raised_decision(" and ACME-1"),
             runs: [2, 1],
             older: [6, 3],
+            ..Case::default()
         },
         Case {
             label: "tracks-nothing",
             record: raised_decision(""),
-            fails_when: None,
             runs: [2, 1],
             older: [4, 2],
+            ..Case::default()
+        },
+        Case {
+            label: "unknown-key",
+            record: raised_decision(" and ACME-1, for ACME-404"),
+            runs: [4, 2],
+            older: [6, 3],
+            ..Case::default()
         },
         Case {
             label: "later-fails",
             record: raised_decision(" and ACME-1"),
             fails_when: Some(".later_of"),
-            runs: [3, 1],
+            runs: [6, 1],
             older: [7, 3],
+            ..Case::default()
         },
         Case {
             label: "past-one-run",
             record: past_one_run,
-            fails_when: None,
             runs: [4, 2],
             older: [6, 3],
+            ..Case::default()
         },
     ] {
         case.check()?;
     }
     Ok(())
+}
+
+/// A record whose tracked and raised reads each name one item: the one run for its three reads is
+/// the only request that asks for `closing` on two subjects.
+fn of_two_items() -> String {
+    raised_decision(" and ACME-1")
+}
+
+/// The one run asks more of the context source than any read it stands for, so it may fail alone.
+/// Each read is then a run of its own, as from a server of protocol 7, and the pass prints and
+/// asks the model the same: a failed run costs one run, and no verdict.
+#[test]
+fn a_failed_run_for_the_three_reads_leaves_each_to_its_own() -> Result<()> {
+    Case {
+        label: "run-fails",
+        record: of_two_items(),
+        fails_when: Some(".closing and (.subjects | length) > 1"),
+        runs: [8, 4],
+        older: [6, 3],
+        ..Case::default()
+    }
+    .check()
+}
+
+/// The same for the one run that asks for the later changes: the record read then asks for them,
+/// so the week's later changes are read, and are not said to be missing.
+#[test]
+fn a_failed_weekly_run_leaves_the_later_changes_to_the_record_read() -> Result<()> {
+    Case {
+        label: "weekly-run-fails",
+        record: of_two_items(),
+        fails_when: Some(".closing and (.subjects | length) > 1 and .later_of != null"),
+        runs: [5, 1],
+        older: [6, 3],
+        ..Case::default()
+    }
+    .check()
+}
+
+/// The same for a run that takes longer than the tree gives the program, as one for all the
+/// subjects may where one for each read does not.
+#[test]
+fn a_run_past_its_time_leaves_each_read_to_its_own() -> Result<()> {
+    Case {
+        label: "run-hangs",
+        record: of_two_items(),
+        hangs_when: Some(".closing and (.subjects | length) > 1 and .later_of != null"),
+        runs: [5, 1],
+        older: [6, 3],
+        ..Case::default()
+    }
+    .check()
 }

@@ -826,9 +826,10 @@ impl Client {
 
     /// Reads the tracked, record and raised scopes of the record at `path` in one read, which
     /// runs the context source once: each is what [`Client::context_asking`] gives of it, or
-    /// `None` where one run cannot show it, and the caller reads that scope by itself. Only the
-    /// record scope answers `asks.later`. Only a server of [`protocol::SCOPES_SINCE`] has the
-    /// read; the caller checks the server's protocol first.
+    /// `None` where one run cannot show it, all three when that run gives no context, and the
+    /// caller reads that scope by itself. Only the record scope answers `asks.later`. Only a
+    /// server of [`protocol::SCOPES_SINCE`] has the read; the caller checks the server's protocol
+    /// first.
     ///
     /// # Errors
     ///
