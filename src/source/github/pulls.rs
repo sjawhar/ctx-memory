@@ -208,7 +208,7 @@ pub(super) struct HeadFacts {
     pub(super) no_checks: bool,
     /// The list of latest reviews is longer than the one page the head query asks for, which
     /// every later head read asks for again, and is the head's one gap: its checks are read in
-    /// full and its merge state is worked out. A head with no check is not cut.
+    /// full and its merge state is one the source judges. A head with no check is not cut.
     pub(super) cut: bool,
     pub(super) unread: Option<Wait>,
     /// How many later pages of the head's check contexts the read got; the first page comes
@@ -729,7 +729,12 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         reviews,
         required,
         complete: complete && whole,
-        cut: !whole && complete && !matches!(merge_state, None | Some(MergeState::NotComputed)),
+        cut: !whole
+            && complete
+            && !matches!(
+                merge_state,
+                None | Some(MergeState::NotComputed | MergeState::Other)
+            ),
         merge_state,
         no_checks: no_checks && whole,
         unread: None,

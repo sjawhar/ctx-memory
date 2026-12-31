@@ -2355,6 +2355,12 @@ fn cut_list_rows() -> Result<Vec<CutRow>> {
             head(&[(CONTEXT_PAGES, page_two)])?,
             true,
         ),
+        (
+            68,
+            pull(68, &[])?,
+            head(&[("/mergeStateStatus", json!("DRAFT"))])?,
+            true,
+        ),
         (71, pull(71, &[timeline])?, None, false),
         (
             72,
@@ -2409,10 +2415,10 @@ fn answer_cut_list_rows(git: &FakeGithub, rows: &[CutRow]) {
 /// gap a later read can fill marks it, whichever read finds the two ([`cut_list_rows`]). The
 /// gaps: null assignees beside a branch whose rules pass their page (61); latest reviews past
 /// their page beside a check without `isRequired` (62), a null check rollup (63), a merge state
-/// GitHub has not worked out (64), a second page of check contexts GitHub does not answer (65),
-/// or one it answers without its cursor, after which the contexts look whole (67); and a cut
-/// timeline beside a rule without its parameters (66). Each list past its page alone marks
-/// nothing (71 to 75). Every item stays on the watch list.
+/// GitHub has not worked out (64) or one the source does not judge (68), a second page of check
+/// contexts GitHub does not answer (65), or one it answers without its cursor, after which the
+/// contexts look whole (67); and a cut timeline beside a rule without its parameters (66). Each
+/// list past its page alone marks nothing (71 to 75). Every item stays on the watch list.
 #[test]
 fn only_a_list_longer_than_its_page_and_no_other_gap_leaves_an_item_unmarked() -> Result<()> {
     let rows = cut_list_rows()?;
@@ -2445,7 +2451,7 @@ fn only_a_list_longer_than_its_page_and_no_other_gap_leaves_an_item_unmarked() -
                     super::requests::watched_numbers(&request)?
                 ),
                 (
-                    BTreeSet::from([62, 63, 64, 65, 67, 74]),
+                    BTreeSet::from([62, 63, 64, 65, 67, 68, 74]),
                     [1, 1],
                     rows.iter()
                         .filter(|(.., marks)| *marks)
