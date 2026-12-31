@@ -54,7 +54,12 @@ use crate::{ledger, marker};
 ///   merged change's `later_changes`. An older server refuses the kind and ignores both fields,
 ///   answering items with neither, which a client would read as no activity; a client sends
 ///   them only from [`REVISIT_SINCE`]. What a client of protocol 6 sends means what it meant.
-pub const VERSION: u32 = 7;
+/// - 8: [`SCOPED_CONTEXT_ROUTE`] takes `scopes`, a record's path, and answers its tracked, record
+///   and raised reads from one run of the context source
+///   ([`crate::context_source::record::RecordContext`]). An older server refuses it as a read of
+///   no scope, so a client sends it only from [`SCOPES_SINCE`] and asks an older server for each
+///   read. What a client of protocol 7 sends means what it meant.
+pub const VERSION: u32 = 8;
 
 /// The header in which a request names its deadline: the milliseconds its client will still
 /// wait for the answer, its request timeout, which the server counts from when the request
@@ -120,6 +125,10 @@ pub const LEDGER_SINCE: u32 = 6;
 /// protocol or later.
 pub const REVISIT_SINCE: u32 = 7;
 
+/// The oldest server protocol that takes a scoped context read's `scopes`. An older server
+/// answers `400`, so a client asks it for each of a record's reads.
+pub const SCOPES_SINCE: u32 = 8;
+
 /// The `expect_sha256` of a writer that found no record at the path: the put creates it, and is
 /// stale if a record is there.
 pub const ABSENT: &str = "absent";
@@ -182,7 +191,8 @@ pub const PAGE_ROUTE: &str = "/v1/marker/page";
 /// The route that answers what the tree's context source says about one window, with the
 /// window id in place of `{id}`.
 pub const CONTEXT_ROUTE: &str = "/v1/windows/{id}/context";
-/// The route that answers context for a thread key or record path.
+/// The route that answers context for a thread key or record path, or for a record's three reads
+/// at once.
 pub const SCOPED_CONTEXT_ROUTE: &str = "/v1/context";
 
 /// [`CONTEXT_ROUTE`] for one window.

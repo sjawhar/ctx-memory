@@ -1,4 +1,5 @@
-//! Context-source reads scoped to a window, thread or record.
+//! Context-source reads scoped to a window, thread or record, and the one read that answers a
+//! record's three scopes ([`record`]).
 //!
 //! The caller is identified by the rule of the port, as every other request is, and must then
 //! be one of the `callers` the tree's `[context_source]` names: the context of a window is
@@ -17,13 +18,14 @@ use super::command::error_response;
 use super::identity::Allowed;
 use super::request_log::Note;
 use super::{dropped, Deadline, Listener};
-use crate::context_source::{self, Refused, Scope, WindowContext};
+use crate::context_source::record::{self, RecordContext};
+use crate::context_source::{self, Asks, Limits, Refused, Scope, WindowContext};
 use crate::protocol::{CONTEXT_ROUTE, SCOPED_CONTEXT_ROUTE};
 use crate::redact::one_line;
 
 /// How a request for a window's context ends, once the caller is known.
 enum Ended {
-    Answered(WindowContext),
+    Answered(Response),
     Forbidden(String),
     Refused(Refused),
     /// Its deadline passed while it waited for the tree, so it read nothing.
@@ -44,12 +46,12 @@ pub struct Asked {
 }
 
 impl Asked {
-    fn limits(&self) -> context_source::Limits {
-        context_source::Limits::capped(self.max_subjects, self.seconds)
+    fn limits(&self) -> Limits {
+        Limits::capped(self.max_subjects, self.seconds)
     }
 
     /// What the read asks beside the states, or why `since` is no RFC 3339 time.
-    fn asks(&self) -> Result<context_source::Asks, String> {
+    fn asks(&self) -> Result<Asks, String> {
         let since = match self.since.as_deref() {
             None => None,
             Some(since) => Some(
@@ -58,7 +60,7 @@ impl Asked {
                     .with_timezone(&chrono::Utc),
             ),
         };
-        Ok(context_source::Asks {
+        Ok(Asks {
             since,
             later: self.later.unwrap_or(false),
         })
@@ -66,13 +68,91 @@ impl Asked {
 }
 
 /// What `GET /v1/context` is about: exactly one of a thread, a record, a record read for what it
-/// tracks, and a record read for where it was raised.
+/// tracks, a record read for where it was raised, and a record read for these last three at once.
 #[derive(serde::Deserialize)]
 pub struct AskedScope {
     thread: Option<String>,
     record: Option<String>,
     tracked: Option<String>,
     raised: Option<String>,
+    scopes: Option<String>,
+}
+
+/// What a request reads.
+enum Reads {
+    /// One scope, answered as a [`WindowContext`].
+    One(Scope),
+    /// The record, tracked and raised scopes of the record at a path, answered as a
+    /// [`RecordContext`].
+    Record(String),
+}
+
+impl Reads {
+    fn names_nothing(&self) -> bool {
+        match self {
+            Self::One(
+                Scope::Window(name)
+                | Scope::Thread(name)
+                | Scope::Record(name)
+                | Scope::Tracked(name)
+                | Scope::Raised(name),
+            )
+            | Self::Record(name) => name.is_empty(),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::One(scope) => scope.label(),
+            Self::Record(path) => Scope::Record(path.as_str()).label(),
+        }
+    }
+
+    /// Reads from the tree what the program is asked, and gives the rest of the read, which runs
+    /// the program and needs no tree.
+    fn prepare(
+        &self,
+        context: &crate::context::Context,
+        limits: Limits,
+        asks: Asks,
+    ) -> anyhow::Result<Box<dyn FnOnce() -> Response>> {
+        let label = self.label();
+        Ok(match self {
+            Self::One(scope) => {
+                let prepared = context_source::scope::prepare(context, scope.as_deref(), limits)?
+                    .map(|prepared| prepared.asking(context, asks))
+                    .transpose()?;
+                Box::new(move || {
+                    let answer =
+                        prepared.map_or_else(|| WindowContext::empty(&label), context_source::read);
+                    Json(answer).into_response()
+                })
+            }
+            Self::Record(path) => {
+                let prepared = record::prepare(context, path, limits, asks)?;
+                Box::new(move || {
+                    let answer =
+                        prepared.map_or_else(|| RecordContext::empty(&label), record::read);
+                    Json(answer).into_response()
+                })
+            }
+        })
+    }
+
+    /// The answer when the server could not read what the request needs: a scope says so, and
+    /// each scope of a record is left to its own read, which may still have what it needs. The
+    /// label is the caller's text, so the answer carries it cleaned and cut.
+    fn unread(&self) -> Response {
+        match self {
+            Self::One(scope) => {
+                let mut answer = WindowContext::empty(&shown(&scope.label()));
+                answer.unavailable =
+                    Some("the server could not read this window's context".to_owned());
+                Json(answer).into_response()
+            }
+            Self::Record(_) => Json(RecordContext::default()).into_response(),
+        }
+    }
 }
 
 /// Answers `GET /v1/windows/{id}/context`.
@@ -93,17 +173,17 @@ pub async fn window_context(
     serve_context(
         listener,
         note,
-        Scope::Window(window),
+        Reads::One(Scope::Window(window)),
         asked.limits(),
-        context_source::Asks::default(),
+        Asks::default(),
         headers,
         CONTEXT_ROUTE,
     )
     .await
 }
 
-/// Answers `GET /v1/context?thread=<pointer>`, `?record=<path>`, `?tracked=<path>` and
-/// `?raised=<path>`.
+/// Answers `GET /v1/context?thread=<pointer>`, `?record=<path>`, `?tracked=<path>`,
+/// `?raised=<path>` and `?scopes=<path>`.
 pub async fn scoped_context(
     State(listener): State<Listener>,
     Extension(note): Extension<Note>,
@@ -111,21 +191,27 @@ pub async fn scoped_context(
     Query(named): Query<AskedScope>,
     headers: HeaderMap,
 ) -> Response {
-    let scope = match (named.thread, named.record, named.tracked, named.raised) {
-        (Some(thread), None, None, None) if !thread.is_empty() => Scope::Thread(thread),
-        (None, Some(record), None, None) if !record.is_empty() => Scope::Record(record),
-        (None, None, Some(record), None) if !record.is_empty() => Scope::Tracked(record),
-        (None, None, None, Some(record)) if !record.is_empty() => Scope::Raised(record),
-        _ => return error_response(
-            &listener.shared,
-            StatusCode::BAD_REQUEST,
-            "context needs exactly one nonempty thread, record, tracked record or raised record",
-        ),
-    };
+    let mut named = [
+        named.thread.map(|thread| Reads::One(Scope::Thread(thread))),
+        named.record.map(|path| Reads::One(Scope::Record(path))),
+        named.tracked.map(|path| Reads::One(Scope::Tracked(path))),
+        named.raised.map(|path| Reads::One(Scope::Raised(path))),
+        named.scopes.map(Reads::Record),
+    ]
+    .into_iter()
+    .flatten();
+    let reads =
+        match (named.next(), named.next()) {
+            (Some(reads), None) if !reads.names_nothing() => reads,
+            _ => return error_response(
+                &listener.shared,
+                StatusCode::BAD_REQUEST,
+                "context needs exactly one nonempty thread, record, tracked record, raised record \
+                 or record's scopes",
+            ),
+        };
     let asks = match asked.asks() {
-        Ok(asks)
-            if matches!(scope, Scope::Thread(_)) && asks != context_source::Asks::default() =>
-        {
+        Ok(asks) if matches!(reads, Reads::One(Scope::Thread(_))) && asks != Asks::default() => {
             return error_response(
                 &listener.shared,
                 StatusCode::BAD_REQUEST,
@@ -138,7 +224,7 @@ pub async fn scoped_context(
     serve_context(
         listener,
         note,
-        scope,
+        reads,
         asked.limits(),
         asks,
         headers,
@@ -147,18 +233,18 @@ pub async fn scoped_context(
     .await
 }
 
-/// Answers a request for the context of `scope`, asking the program for what `asks` names; `route`
+/// Answers a request for what `reads` names, asking the program for what `asks` names; `route`
 /// names it in the line of a request whose deadline passed.
 async fn serve_context(
     listener: Listener,
     note: Note,
-    scope: Scope,
-    limits: context_source::Limits,
-    asks: context_source::Asks,
+    reads: Reads,
+    limits: Limits,
+    asks: Asks,
     headers: HeaderMap,
     route: &'static str,
 ) -> Response {
-    let label = scope.label();
+    let reads = Arc::new(reads);
     let shared = &listener.shared;
     note.command("context".to_owned());
     let caller = match listener.caller(&headers).await {
@@ -180,10 +266,11 @@ async fn serve_context(
         return dropped(shared, route);
     }
     let running = Arc::clone(shared);
+    let asked = Arc::clone(&reads);
     let ended = tokio::task::spawn_blocking(move || -> anyhow::Result<Ended> {
         // The tree is held only to read the configuration and the window: the program runs
         // without it, so a slow context source holds up no other request.
-        let prepared = {
+        let read = {
             let context = running.tree()?;
             if deadline.is_some_and(Deadline::passed) {
                 return Ok(Ended::Expired);
@@ -193,32 +280,20 @@ async fn serve_context(
                     return Ok(Ended::Forbidden(caller.email));
                 }
             }
-            match context_source::scope::prepare(&context, scope.as_deref(), limits) {
-                Ok(Some(mut prepared)) => {
-                    if asks != context_source::Asks::default() {
-                        prepared.asks = asks;
-                        prepared.authors =
-                            crate::eligibility::Eligibility::configured(&context.config)?
-                                .github_agents();
-                    }
-                    Some(prepared)
-                }
-                Ok(None) => None,
+            match asked.prepare(&context, limits, asks) {
+                Ok(read) => read,
                 Err(error) => match error.downcast::<Refused>() {
                     Ok(refused) => return Ok(Ended::Refused(refused)),
                     Err(error) => return Err(error),
                 },
             }
         };
-        Ok(Ended::Answered(prepared.map_or_else(
-            || WindowContext::empty(&scope.label()),
-            context_source::read,
-        )))
+        Ok(Ended::Answered(read()))
     })
     .await;
     match ended {
         Ok(Ok(Ended::Expired)) => dropped(shared, route),
-        Ok(Ok(Ended::Answered(answer))) => (StatusCode::OK, Json(answer)).into_response(),
+        Ok(Ok(Ended::Answered(answer))) => answer,
         Ok(Ok(Ended::Forbidden(email))) => error_response(
             shared,
             StatusCode::FORBIDDEN,
@@ -232,24 +307,26 @@ async fn serve_context(
         }
         // The server could not read what the request needs. Context is optional, so this is
         // an answer the cycle goes on from, said once in the log, not an error status.
-        Ok(Err(error)) => unavailable(shared, &label, &format!("{error:#}")),
+        Ok(Err(error)) => unavailable(shared, &reads, &format!("{error:#}")),
         Err(error) => unavailable(
             shared,
-            &label,
+            &reads,
             &format!("the context read stopped: {error}"),
         ),
     }
 }
 
-/// The answer when the server could not read what a scope needs. The scope's label is the
-/// caller's text, so the log and the answer carry it cleaned and cut.
-fn unavailable(shared: &super::Shared, scope: &str, detail: &str) -> Response {
-    let label: String = one_line(scope).chars().take(64).collect();
+/// The answer when the server could not read what a request needs, said once in the log.
+fn unavailable(shared: &super::Shared, reads: &Reads, detail: &str) -> Response {
     eprintln!(
-        "context source: window {label}: unavailable: {}",
+        "context source: window {}: unavailable: {}",
+        shown(&reads.label()),
         one_line(&shared.hide_paths(detail))
     );
-    let mut answer = WindowContext::empty(&label);
-    answer.unavailable = Some("the server could not read this window's context".to_owned());
-    (StatusCode::OK, Json(answer)).into_response()
+    reads.unread()
+}
+
+/// A scope's label, which holds the caller's text, on one line and cut.
+fn shown(label: &str) -> String {
+    one_line(label).chars().take(64).collect()
 }

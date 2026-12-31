@@ -232,7 +232,7 @@ fn healthz_reports_the_loaded_tree() -> Result<()> {
 
 /// The protocol version this release's server speaks, pinned as the wire carries it, so a
 /// release that changes it changes these tests too.
-const PROTOCOL: &str = "7";
+const PROTOCOL: &str = "8";
 
 /// The server names its protocol version in `/healthz` and in `X-Ctx-Protocol` on every answer,
 /// a refusal and an unknown path among them, so a deployment and a client can each read it
@@ -250,7 +250,7 @@ fn healthz_and_every_answer_name_the_server_s_protocol_version() -> Result<()> {
     remove_fixture(&tree)?;
 
     assert_eq!(health.status, 200, "{}", health.body);
-    assert_eq!(health.field("protocol")?, &json!(7), "{}", health.body);
+    assert_eq!(health.field("protocol")?, &json!(8), "{}", health.body);
     assert_eq!(anonymous.status, 401, "{}", anonymous.body);
     assert_eq!(unknown.0, 404);
     for (what, status, protocol) in [
@@ -283,7 +283,7 @@ fn the_protocol_route_names_the_version_at_either_door_without_an_identity() -> 
 
     for (door, reply) in [("tailnet", &tailnet), ("identity-token", &ingress)] {
         assert_eq!(reply.status, 200, "{door}: {}", reply.body);
-        assert_eq!(reply.body, json!({ "protocol": 7 }), "{door}");
+        assert_eq!(reply.body, json!({ "protocol": 8 }), "{door}");
         assert_eq!(reply.protocol.as_deref(), Some(PROTOCOL), "{door}");
     }
     let lines = request_lines(&printed)?;
@@ -324,7 +324,7 @@ fn the_ready_route_answers_at_either_door_without_an_identity() -> Result<()> {
         assert_eq!(reply.status, 200, "{door}: {}", reply.body);
         assert_eq!(
             reply.body,
-            json!({ "ready": true, "protocol": 7 }),
+            json!({ "ready": true, "protocol": 8 }),
             "{door}"
         );
         assert_eq!(reply.protocol.as_deref(), Some(PROTOCOL), "{door}");
@@ -386,10 +386,10 @@ fn ready_answers_503_while_the_index_build_runs_and_200_after() -> Result<()> {
         "while the build is held: {}",
         building.body
     );
-    assert_eq!(building.body, json!({ "ready": false, "protocol": 7 }));
+    assert_eq!(building.body, json!({ "ready": false, "protocol": 8 }));
     assert_eq!(building.protocol.as_deref(), Some(PROTOCOL));
     assert_eq!(built.status, 200, "once the build is free: {}", built.body);
-    assert_eq!(built.body, json!({ "ready": true, "protocol": 7 }));
+    assert_eq!(built.body, json!({ "ready": true, "protocol": 8 }));
     let lines = request_lines(&printed)?;
     let [first, .., last] = lines.as_slice() else {
         anyhow::bail!("fewer than two request lines: {}", printed.join("\n"));

@@ -95,6 +95,7 @@ use crate::remote::{Client, Written};
 use crate::tree::Doc;
 use crate::windows::WindowId;
 use edit::{edited, Quote};
+pub(crate) use judge::{is_the_items, is_the_items_elsewhere};
 
 /// The sentence a meeting the rule marks gains, before its read date: the ingest skill's own for
 /// that status, so both writers mark a meeting with one text.

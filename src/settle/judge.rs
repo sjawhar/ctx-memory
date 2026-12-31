@@ -267,7 +267,7 @@ pub(super) fn answering<'a>(
 
 /// Whether `subject` is the item whose own address is `own`: the address alone, with a fragment
 /// or a query, or with one of [`ITEM_PAGES`] under it.
-fn is_the_items(own: &str, subject: &str) -> bool {
+pub(crate) fn is_the_items(own: &str, subject: &str) -> bool {
     let Some(rest) = subject.strip_prefix(own) else {
         return false;
     };
@@ -286,7 +286,7 @@ fn is_the_items(own: &str, subject: &str) -> bool {
 /// item whose reference and address have the same last part after a `/`, one that is no number, as
 /// a key or an ask's id is: a pull request's number names nothing without its host. A tree has one
 /// context source, so two trackers that give the same path and key are not told apart.
-fn is_the_items_elsewhere(reference: &str, own: &str, subject: &str) -> bool {
+pub(crate) fn is_the_items_elsewhere(reference: &str, own: &str, subject: &str) -> bool {
     let last = reference.rsplit('/').next().unwrap_or_default();
     own.rsplit('/').next() == Some(last)
         && !last.bytes().all(|byte| byte.is_ascii_digit())
