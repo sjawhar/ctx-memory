@@ -294,9 +294,11 @@ fn a_message_that_only_mentions_a_signature_is_a_person_s() -> Result<()> {
     Ok(())
 }
 
-/// A comment that the context source's program cut short, its lines joined into one, is signed by the
-/// words it starts with, or by the whole text's last line, which the program gives apart. Controls: a
-/// longer first word, a signature within the text, and a bot's text, which stays a bot's.
+/// A comment that the context source's program cut short is signed by its first line, or by the
+/// whole text's last line, which the program gives apart. One whose lines it joined into one is
+/// signed by the words it starts with. Controls: a first line that goes on after the signature or
+/// is indented as code, a longer first word, a signature within the text, and a bot's text, which
+/// stays a bot's.
 #[test]
 fn a_cut_comment_is_signed_by_its_start_or_by_its_last_line() -> Result<()> {
     let authors = signed_rule()?.github_agents();
@@ -306,6 +308,24 @@ fn a_cut_comment_is_signed_by_its_start_or_by_its_last_line() -> Result<()> {
             format!("{SIGNATURE} Two cuts, then I appr"),
             Some("END"),
             AuthorKind::Agent,
+        ),
+        (
+            "ada",
+            format!("\r\n {SIGNATURE}\r\nTwo cuts, then I appr"),
+            Some("END"),
+            AuthorKind::Agent,
+        ),
+        (
+            "ada",
+            format!("{SIGNATURE} is what an agent posts first.\nTwo cuts."),
+            Some("Two cuts."),
+            AuthorKind::Person,
+        ),
+        (
+            "ada",
+            format!("    {SIGNATURE}\n\nThis is the line to post first."),
+            Some("This is the line to post first."),
+            AuthorKind::Person,
         ),
         (
             "ada",

@@ -18,7 +18,7 @@
 //! Each verdict also says who wrote the message ([`AuthorKind`]), and readers write it in the
 //! slot before each author (`record::render`). Every Slack, GitHub and Gmail scheme tells its
 //! author one way, whether the rule judges it or not: a Slack message by what Slack says of its
-//! sender, a GitHub record by its account and by the line that ends its text, and GitHub's
+//! sender, a GitHub record by its account and by the first and last lines of its text, and GitHub's
 //! notification mail by its sender's account.
 
 #[cfg(test)]
@@ -788,9 +788,10 @@ impl GithubAgents {
     /// Who wrote `text` on GitHub as `login`, whose account GitHub calls `user_type`: a bot when
     /// GitHub says so or the login ends in `[bot]`; with no agent pattern and no signature, which
     /// cannot tell an agent from a person, unknown; else an agent when a pattern matches the login
-    /// or a signature is the text's first or last line, and a person otherwise. `text` may be cut
-    /// short with its lines joined into one, so a signature it starts with counts as its first line,
-    /// and `ending` is the whole text's last line, where the caller has it.
+    /// or a signature is the text's first or last line, and a person otherwise. `ending` is the
+    /// whole text's last line, where the caller has it, since `text` may be cut short. Its lines may
+    /// also be joined into one, which hides where the first one ended: a `text` of one line is
+    /// signed when it starts with a signature.
     #[must_use]
     pub fn kind(
         &self,
@@ -806,10 +807,17 @@ impl GithubAgents {
         if self.agents.is_empty() && self.signatures.is_empty() {
             return AuthorKind::Unknown;
         }
-        if self.signatures.iter().any(|one| starts_with(text, one)) {
-            return AuthorKind::Agent;
+        let first = first_line(text);
+        let joined = text.trim().lines().nth(1).is_none();
+        let starts = |line| self.signatures.iter().any(|one| starts_with(line, one));
+        if is_signature(&self.signatures, first)
+            || is_signature(&self.signatures, last_line(ending.unwrap_or(text)))
+            || (joined && first.is_some_and(starts))
+        {
+            AuthorKind::Agent
+        } else {
+            account
         }
-        text_kind(account, &self.signatures, ending.unwrap_or(text))
     }
 }
 
@@ -817,12 +825,8 @@ impl GithubAgents {
 /// last line of the text is one of `signatures`, whatever login posted it, and `account`
 /// otherwise. A bot's text stays a bot's.
 fn text_kind(account: AuthorKind, signatures: &[String], text: &str) -> AuthorKind {
-    let signed = || {
-        [first_line(text), last_line(text)]
-            .into_iter()
-            .flatten()
-            .any(|line| signatures.iter().any(|one| one == line))
-    };
+    let signed =
+        || is_signature(signatures, first_line(text)) || is_signature(signatures, last_line(text));
     if account != AuthorKind::Bot && signed() {
         AuthorKind::Agent
     } else {
@@ -830,10 +834,15 @@ fn text_kind(account: AuthorKind, signatures: &[String], text: &str) -> AuthorKi
     }
 }
 
-/// Whether `text`, whose lines may have been joined into one, starts with the words of
+/// Whether `line` is one of `signatures`.
+fn is_signature(signatures: &[String], line: Option<&str>) -> bool {
+    line.is_some_and(|line| signatures.iter().any(|one| one == line))
+}
+
+/// Whether `line`, which may be several lines joined into one, starts with the words of
 /// `signature`, and not with a longer word that begins as it does.
-fn starts_with(text: &str, signature: &str) -> bool {
-    text.strip_prefix(signature)
+fn starts_with(line: &str, signature: &str) -> bool {
+    line.strip_prefix(signature)
         .is_some_and(|rest| rest.chars().next().is_none_or(char::is_whitespace))
 }
 

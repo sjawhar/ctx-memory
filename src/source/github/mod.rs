@@ -203,7 +203,7 @@ pub(super) struct GithubConfig {
     /// Logins that are agents, `*` standing for any run of characters.
     #[serde(default)]
     agent_logins: Vec<String>,
-    /// The lines an agent that posts from a person's login ends its texts with.
+    /// The lines an agent that posts from a person's login starts or ends its texts with.
     #[serde(default)]
     agent_signatures: Vec<String>,
     /// GraphQL fact queries one run may send under the eligibility rule.

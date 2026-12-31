@@ -18,8 +18,8 @@
 //! text and the GitHub items its sources are messages on, never one a thread it cites only
 //! mentions. Each
 //! activity entry's `author_kind` is the server's, by the tree's GitHub agent patterns and
-//! signatures ([`crate::eligibility::GithubAgents`]) read on the text's start and on `last_line`, or
-//! on the text's end when the program gives none, never the program's.
+//! signatures ([`crate::eligibility::GithubAgents`]) read on the text's first line and on
+//! `last_line`, or on the text's last line when the program gives none, never the program's.
 //! A subject is a key the configured pattern matches or a web address under a configured
 //! prefix. A window uses the messages `ctx pending` lists of it, each by the record that stands
 //! for it (of a window worked in pages, the page `ctx pending` lists), and every open record's
@@ -215,8 +215,8 @@ struct RawEntry {
     #[serde(default)]
     link: Option<String>,
     /// The last line of the raw text that is not blank, before the program cut or joined it,
-    /// with its leading white space: where an agent can sign, as at the start of `text`. A program
-    /// that gives none leaves both to be read from `text`.
+    /// with its leading white space: where an agent can sign, as on the first line. A program that
+    /// gives none leaves both to be read from `text`.
     #[serde(default)]
     last_line: Option<String>,
 }
@@ -1330,6 +1330,50 @@ mod tests {
         assert_eq!(kept("Done.".to_owned(), at, false), [(None, false, 1)]);
         assert_eq!(kept("Done.".to_owned(), "", true), [(None, false, 1)]);
         assert_eq!(kept(" \n".to_owned(), at, true), [(None, false, 1)]);
+    }
+
+    /// An entry that starts with a signature is an agent's, though its last line is another one.
+    /// Control: the same entry with the signature within its words is the person's.
+    #[test]
+    fn an_entry_that_starts_with_a_signature_is_an_agent_s() -> Result<()> {
+        let config: crate::config::TreeConfig = toml::from_str(
+            "version = 1\n[[sources]]\nid = \"github\"\nkind = \"github\"\n\
+             person_login = \"ada\"\nagent_signatures = [\"Posted by an agent\"]\n",
+        )?;
+        let authors = crate::eligibility::Eligibility::configured(&config)?.github_agents();
+        let schemes = Schemes::new(Vec::new());
+        let asks = Asks {
+            since: utc("2026-11-20T00:00:00Z"),
+            later: false,
+        };
+        for (text, kind) in [
+            (
+                "Posted by an agent Reverted the fix. EOF",
+                AuthorKind::Agent,
+            ),
+            (
+                "Reverted the fix. Posted by an agent EOF",
+                AuthorKind::Person,
+            ),
+        ] {
+            let items = clean(
+                vec![serde_json::json!({
+                    "ref": "example-org/repo#12", "title": "A plan", "status": "open",
+                    "links": ["https://github.com/example-org/repo/issues/12"],
+                    "activity": [{"at": "2026-11-21T10:56:00Z", "author": "ada",
+                                  "author_type": "User", "text": text, "last_line": "EOF"}]})],
+                &cleaning(&schemes, &authors, false, asks),
+                ANSWER_BYTES,
+            )
+            .items;
+            let kinds: Vec<_> = items
+                .iter()
+                .flat_map(|item| &item.activity)
+                .map(|entry| entry.author_kind)
+                .collect();
+            assert_eq!(kinds, [kind], "{text}");
+        }
+        Ok(())
     }
 
     /// A GitHub item's comments after the asked time stay, oldest first, each on one line cut to
