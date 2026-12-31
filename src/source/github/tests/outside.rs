@@ -66,18 +66,43 @@ fn outside_config(outside: &Value) -> Result<GithubConfig> {
 
 /// Search answers `items` for the person's issues (or pull requests, `pulls`) changed from
 /// `from` to `to`.
-fn searched(fake: &FakeGithub, pulls: bool, from: &str, to: &str, items: Vec<Value>) -> Result<()> {
-    let url = search_url(&api_base(), PERSON, pulls, at(from)?, at(to)?, &[]);
-    let total = u64::try_from(items.len())?;
+fn searched_range(
+    fake: &FakeGithub,
+    pulls: bool,
+    from: &str,
+    to: &str,
+    items: Vec<Value>,
+) -> Result<()> {
+    search_answers(fake, pulls, at(from)?, Some(at(to)?), items);
+    Ok(())
+}
+
+/// Search answers `items` for the person's issues (or pull requests, `pulls`) changed since
+/// `from`.
+fn searched(fake: &FakeGithub, pulls: bool, from: &str, items: Vec<Value>) -> Result<()> {
+    search_answers(fake, pulls, at(from)?, None, items);
+    Ok(())
+}
+
+/// Search answers `items` for the person's issues (or pull requests, `pulls`) changed from
+/// `from` to `to`, or since `from` when `to` is `None`.
+fn search_answers(
+    fake: &FakeGithub,
+    pulls: bool,
+    from: DateTime<Utc>,
+    to: Option<DateTime<Utc>>,
+    items: Vec<Value>,
+) {
+    let url = search_url(&api_base(), PERSON, pulls, from, to, &[]);
+    let total = u64::try_from(items.len()).ok();
     fake.page(
         &url,
         Page {
             items,
-            total: Some(total),
+            total,
             ..Page::default()
         },
     );
-    Ok(())
 }
 
 /// The person's activity list holds `events`, newest first.
@@ -85,10 +110,10 @@ fn active(fake: &FakeGithub, events: Vec<Value>) {
     fake.page(&events_url(&api_base(), PERSON), page(events));
 }
 
-/// Neither list names anything from `from` to `to`.
-fn lists_quiet(fake: &FakeGithub, from: &str, to: &str) -> Result<()> {
-    searched(fake, false, from, to, Vec::new())?;
-    searched(fake, true, from, to, Vec::new())?;
+/// Neither list names anything since `from`.
+fn lists_quiet(fake: &FakeGithub, from: &str) -> Result<()> {
+    searched(fake, false, from, Vec::new())?;
+    searched(fake, true, from, Vec::new())?;
     active(fake, Vec::new());
     Ok(())
 }
@@ -193,12 +218,11 @@ fn lists_cursor(outcome: &SourceOutcome) -> Result<String> {
 #[test]
 fn an_item_only_in_search_is_read() -> Result<()> {
     let fake = fake();
-    searched(&fake, false, START, WINDOW_END, Vec::new())?;
+    searched(&fake, false, START, Vec::new())?;
     searched(
         &fake,
         true,
         START,
-        WINDOW_END,
         vec![found(UPSTREAM, 12, "2026-10-26T10:00:00Z", true)],
     )?;
     active(&fake, Vec::new());
@@ -247,8 +271,8 @@ fn an_item_only_in_search_is_read() -> Result<()> {
 fn an_item_only_in_the_activity_list_is_read_and_watched() -> Result<()> {
     let fake = fake();
     let subject = upstream();
-    searched(&fake, false, START, WINDOW_END, Vec::new())?;
-    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    searched(&fake, false, START, Vec::new())?;
+    searched(&fake, true, START, Vec::new())?;
     active(&fake, vec![commented(5, "2026-10-26T12:00:00Z")]);
     item_reads(&fake, &subject, 5, issue(5, "2026-10-26T12:00:00Z"));
     follow_ups(
@@ -273,7 +297,7 @@ fn an_item_only_in_the_activity_list_is_read_and_watched() -> Result<()> {
 
     // Neither list names the item again; a maintainer answers after the window.
     let second = next_request(&first, &read)?;
-    lists_quiet(&fake, OVERLAPPED, LATER_END)?;
+    lists_quiet(&fake, OVERLAPPED)?;
     item_reads(&fake, &subject, 5, issue(5, "2026-10-27T00:10:00Z"));
     follow_ups(
         &fake,
@@ -312,7 +336,6 @@ fn a_private_repositorys_item_in_search_is_not_stored() -> Result<()> {
         &fake,
         false,
         START,
-        WINDOW_END,
         vec![found(
             "example-org/secret",
             3,
@@ -320,7 +343,7 @@ fn a_private_repositorys_item_in_search_is_not_stored() -> Result<()> {
             false,
         )],
     )?;
-    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    searched(&fake, true, START, Vec::new())?;
     active(
         &fake,
         vec![acted(
@@ -379,13 +402,12 @@ fn an_item_of_an_installed_or_listed_repository_is_not_read_twice() -> Result<()
         &fake,
         false,
         START,
-        WINDOW_END,
         vec![
             found("example-org/tasks", 1, "2026-10-26T10:00:00Z", false),
             found("Example-Org/Docs", 2, "2026-10-26T10:00:00Z", false),
         ],
     )?;
-    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    searched(&fake, true, START, Vec::new())?;
     active(
         &fake,
         vec![
@@ -450,7 +472,7 @@ fn an_item_of_an_installed_or_listed_repository_is_not_read_twice() -> Result<()
 fn incomplete_search_results_hold_the_mark() -> Result<()> {
     let fake = fake();
     let subject = upstream();
-    let issues = search_url(&api_base(), PERSON, false, at(START)?, at(WINDOW_END)?, &[]);
+    let issues = search_url(&api_base(), PERSON, false, at(START)?, None, &[]);
     fake.page(
         &issues,
         Page {
@@ -460,7 +482,7 @@ fn incomplete_search_results_hold_the_mark() -> Result<()> {
             ..Page::default()
         },
     );
-    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    searched(&fake, true, START, Vec::new())?;
     active(&fake, Vec::new());
     follow_ups(
         &fake,
@@ -485,10 +507,9 @@ fn incomplete_search_results_hold_the_mark() -> Result<()> {
         &fake,
         false,
         from,
-        LATER_END,
         vec![found(UPSTREAM, 8, "2026-10-26T10:00:00Z", false)],
     )?;
-    searched(&fake, true, from, LATER_END, Vec::new())?;
+    searched(&fake, true, from, Vec::new())?;
     let comments_before = sent(&fake, "/issues/8/comments");
     let again = run(&fake, &second, &config)?;
     assert!(again.error.is_none(), "{:?}", again.error);
@@ -509,14 +530,13 @@ fn a_reached_limit_keeps_the_unread_items_for_the_next_run() -> Result<()> {
         &fake,
         false,
         START,
-        WINDOW_END,
         vec![
             found(UPSTREAM, 21, "2026-10-26T10:00:00Z", false),
             found(UPSTREAM, 22, "2026-10-26T11:00:00Z", false),
             found(UPSTREAM, 23, "2026-10-26T12:00:00Z", false),
         ],
     )?;
-    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    searched(&fake, true, START, Vec::new())?;
     active(&fake, Vec::new());
     for number in 21..=23 {
         follow_ups(
@@ -549,7 +569,7 @@ fn a_reached_limit_keeps_the_unread_items_for_the_next_run() -> Result<()> {
     assert!(lists_cursor(&read)?.contains("example-upstream/tasks#23~"));
 
     let second = next_request(&first, &read)?;
-    lists_quiet(&fake, OVERLAPPED, LATER_END)?;
+    lists_quiet(&fake, OVERLAPPED)?;
     item_reads(
         &fake,
         &subject,
@@ -584,10 +604,9 @@ fn a_repository_github_does_not_answer_holds_the_mark() -> Result<()> {
         &fake,
         false,
         START,
-        WINDOW_END,
         vec![found(UPSTREAM, 9, "2026-10-26T10:00:00Z", false)],
     )?;
-    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    searched(&fake, true, START, Vec::new())?;
     active(&fake, Vec::new());
 
     let outcome = run(
@@ -610,7 +629,7 @@ fn a_repository_github_does_not_answer_holds_the_mark() -> Result<()> {
 fn a_watched_item_is_dropped_thirty_days_after_its_last_activity() -> Result<()> {
     let fake = fake();
     let subject = upstream();
-    lists_quiet(&fake, OVERLAPPED, WINDOW_END)?;
+    lists_quiet(&fake, OVERLAPPED)?;
     item_reads(&fake, &subject, 5, issue(5, "2026-09-01T00:00:00Z"));
     item_reads(&fake, &subject, 6, issue(6, "2026-10-20T00:00:00Z"));
     let cursor = concat!(
@@ -644,10 +663,9 @@ fn only_an_item_search_does_not_name_is_watched() -> Result<()> {
         &fake,
         false,
         START,
-        WINDOW_END,
         vec![found(UPSTREAM, 31, "2026-10-26T12:00:00Z", false)],
     )?;
-    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    searched(&fake, true, START, Vec::new())?;
     active(
         &fake,
         vec![
@@ -685,7 +703,7 @@ fn only_an_item_search_does_not_name_is_watched() -> Result<()> {
 
     // Neither list names either item: the watched one is read, the other is not.
     let second = next_request(&first, &read)?;
-    lists_quiet(&fake, OVERLAPPED, LATER_END)?;
+    lists_quiet(&fake, OVERLAPPED)?;
     let reads_of_31 = sent(&fake, "/issues/31");
     let again = run(&fake, &second, &config)?;
     assert!(again.error.is_none(), "{:?}", again.error);
@@ -707,10 +725,9 @@ fn only_an_item_search_does_not_name_is_watched() -> Result<()> {
         &fake,
         false,
         from,
-        third_end,
         vec![found(UPSTREAM, 32, "2026-10-27T00:20:00Z", false)],
     )?;
-    searched(&fake, true, from, third_end, Vec::new())?;
+    searched(&fake, true, from, Vec::new())?;
     follow_ups(
         &fake,
         &subject,
@@ -766,7 +783,7 @@ fn watched_items_past_the_limit_take_turns() -> Result<()> {
         ("2026-10-26T18:15:00Z", "2026-10-27T00:30:00Z"),
     ] {
         request.window_end = at(end)?;
-        lists_quiet(&fake, from, end)?;
+        lists_quiet(&fake, from)?;
         let before = fake.get_log.borrow().len();
         let outcome = run(&fake, &request, &config)?;
         assert!(outcome.error.is_none(), "{:?}", outcome.error);
@@ -805,7 +822,7 @@ fn a_full_search_page_asks_again_from_its_last_items_time() -> Result<()> {
     let full: Vec<Value> = (1..=100)
         .map(|number| found(UPSTREAM, number, &time(number), false))
         .collect();
-    let issues = search_url(&api_base(), PERSON, false, at(START)?, at(WINDOW_END)?, &[]);
+    let issues = search_url(&api_base(), PERSON, false, at(START)?, None, &[]);
     fake.page(
         &issues,
         Page {
@@ -819,13 +836,12 @@ fn a_full_search_page_asks_again_from_its_last_items_time() -> Result<()> {
         &fake,
         false,
         &last,
-        WINDOW_END,
         vec![
             found(UPSTREAM, 100, &last, false),
             found(UPSTREAM, 101, &time(101), false),
         ],
     )?;
-    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    searched(&fake, true, START, Vec::new())?;
     active(&fake, Vec::new());
     for number in 1..=101 {
         follow_ups(&fake, &subject, number, false, Vec::new());
@@ -844,7 +860,7 @@ fn a_full_search_page_asks_again_from_its_last_items_time() -> Result<()> {
             "#{number}"
         );
     }
-    assert_eq!(sent(&fake, "updated%3A2026-10-26T01%3A40%3A00Z.."), 1);
+    assert_eq!(sent(&fake, "updated%3A%3E%3D2026-10-26T01%3A40%3A00Z"), 1);
     assert_eq!(sent(&fake, "/issues/100/comments"), 1);
     assert!(!stopped_of(&outcome, STREAM)?);
     assert!(lists_cursor(&outcome)?.ends_with(&format!("@{WINDOW_END}")));
@@ -863,15 +879,9 @@ fn a_change_the_search_index_shows_late_is_read_once() -> Result<()> {
     // it; six hours back, it does.
     let changed = "2026-10-26T21:00:00Z";
     let late = found(UPSTREAM, 61, changed, false);
-    lists_quiet(&fake, "2026-10-26T23:00:00Z", LATER_END)?;
-    searched(
-        &fake,
-        false,
-        "2026-10-26T18:00:00Z",
-        LATER_END,
-        vec![late.clone()],
-    )?;
-    searched(&fake, true, "2026-10-26T18:00:00Z", LATER_END, Vec::new())?;
+    lists_quiet(&fake, "2026-10-26T23:00:00Z")?;
+    searched(&fake, false, "2026-10-26T18:00:00Z", vec![late.clone()])?;
+    searched(&fake, true, "2026-10-26T18:00:00Z", Vec::new())?;
     follow_ups(
         &fake,
         &subject,
@@ -897,8 +907,8 @@ fn a_change_the_search_index_shows_late_is_read_once() -> Result<()> {
     let end = "2026-10-27T00:30:00Z";
     let mut second = next_request(&first, &read)?;
     second.window_end = at(end)?;
-    searched(&fake, false, "2026-10-26T18:15:00Z", end, vec![late])?;
-    searched(&fake, true, "2026-10-26T18:15:00Z", end, Vec::new())?;
+    searched(&fake, false, "2026-10-26T18:15:00Z", vec![late])?;
+    searched(&fake, true, "2026-10-26T18:15:00Z", Vec::new())?;
     let reads = sent(&fake, "/issues/61");
     let again = run(&fake, &second, &config)?;
     assert!(again.error.is_none(), "{:?}", again.error);
@@ -924,7 +934,7 @@ fn an_activity_list_that_ends_before_the_time_it_is_read_from_is_warned_of() -> 
     // 300 events, one a minute back from 23:59, newest first; `oldest` dates the last.
     let listing = |oldest: &str| -> Result<FakeGithub> {
         let fake = fake();
-        lists_quiet(&fake, START, WINDOW_END)?;
+        lists_quiet(&fake, START)?;
         let mut events: Vec<Value> = (0..300_u64)
             .map(|index| {
                 let minute = 23 * 60 + 59 - index;
@@ -984,7 +994,7 @@ fn an_activity_list_that_ends_before_the_time_it_is_read_from_is_warned_of() -> 
 #[test]
 fn a_failed_item_read_is_warned_of_without_githubs_answer() -> Result<()> {
     let fake = fake();
-    lists_quiet(&fake, START, WINDOW_END)?;
+    lists_quiet(&fake, START)?;
     active(&fake, vec![commented(15, "2026-10-26T12:00:00Z")]);
     fake.failures.borrow_mut().insert(
         format!("{}/repos/{UPSTREAM}/issues/15", api_base()),
@@ -1089,20 +1099,39 @@ fn the_key_needs_the_person_and_reads_its_own_fields() -> Result<()> {
     Ok(())
 }
 
+/// The search names the person, the kind and the owners left out, and asks for items changed
+/// since its start, with no upper bound; a range a full page splits has an end.
 #[test]
 fn the_search_names_the_person_the_kind_the_range_and_the_owners_left_out() -> Result<()> {
+    let owners = ["example-org".to_owned()];
     let url = search_url(
         "https://api.github.com",
         PERSON,
         true,
         at(START)?,
-        at(WINDOW_END)?,
-        &["example-org".to_owned()],
+        None,
+        &owners,
     );
     assert_eq!(
         url,
         concat!(
             "https://api.github.com/search/issues?q=involves%3Aexample-person%20is%3Apr%20",
+            "updated%3A%3E%3D2026-10-26T00%3A00%3A00Z%20-user%3Aexample-org",
+            "&sort=updated&order=asc&per_page=100"
+        )
+    );
+    let range = search_url(
+        "https://api.github.com",
+        PERSON,
+        false,
+        at(START)?,
+        Some(at(WINDOW_END)?),
+        &owners,
+    );
+    assert_eq!(
+        range,
+        concat!(
+            "https://api.github.com/search/issues?q=involves%3Aexample-person%20is%3Aissue%20",
             "updated%3A2026-10-26T00%3A00%3A00Z..2026-10-27T00%3A00%3A00Z%20-user%3Aexample-org",
             "&sort=updated&order=asc&per_page=100"
         )
@@ -1177,18 +1206,12 @@ fn the_lists_cursor_round_trips_rewinds_and_drops_named_items() -> Result<()> {
 fn a_first_run_starts_at_the_time_a_rewind_gives() -> Result<()> {
     let fake = fake();
     let from = "2026-10-20T02:00:00Z";
-    lists_quiet(&fake, from, WINDOW_END)?;
+    lists_quiet(&fake, from)?;
     let request = request(BTreeMap::from([(STREAM.to_owned(), from.to_owned())]))?;
     let outcome = run(&fake, &request, &outside_config(&json!({}))?)?;
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
     assert!(!stopped_of(&outcome, STREAM)?);
-    assert_eq!(
-        sent(
-            &fake,
-            "updated%3A2026-10-20T02%3A00%3A00Z..2026-10-27T00%3A00%3A00Z"
-        ),
-        2
-    );
+    assert_eq!(sent(&fake, "updated%3A%3E%3D2026-10-20T02%3A00%3A00Z"), 2);
     Ok(())
 }
 
@@ -1197,12 +1220,11 @@ fn a_first_run_starts_at_the_time_a_rewind_gives() -> Result<()> {
 #[test]
 fn a_maintainers_comment_on_the_persons_pull_request_passes_the_rule() -> Result<()> {
     let fake = fake();
-    searched(&fake, false, START, WINDOW_END, Vec::new())?;
+    searched(&fake, false, START, Vec::new())?;
     searched(
         &fake,
         true,
         START,
-        WINDOW_END,
         vec![found(UPSTREAM, 14, "2026-10-26T10:00:00Z", true)],
     )?;
     active(&fake, Vec::new());
@@ -1246,7 +1268,7 @@ fn searches_and_activity_pages_are_counted_apart() -> Result<()> {
         PERSON,
         false,
         at(START)?,
-        at(WINDOW_END)?,
+        None,
         &[],
     ));
     counts.charge(&events_url("https://api.github.com", PERSON));
@@ -1280,7 +1302,7 @@ fn watching_5() -> Result<TestRequest> {
 fn an_item_moved_to_another_repository_is_no_longer_read() -> Result<()> {
     let fake = fake();
     let subject = upstream();
-    lists_quiet(&fake, OVERLAPPED, WINDOW_END)?;
+    lists_quiet(&fake, OVERLAPPED)?;
     let mut moved = issue(77, "2026-10-26T22:00:00Z");
     if let Some(fields) = moved.as_object_mut() {
         let url = format!("{}/repos/example-org/elsewhere/issues/77", api_base());
@@ -1319,7 +1341,7 @@ fn an_item_moved_to_another_repository_is_no_longer_read() -> Result<()> {
 #[test]
 fn a_deleted_item_github_answers_410_to_is_no_longer_read() -> Result<()> {
     let fake = fake();
-    lists_quiet(&fake, OVERLAPPED, WINDOW_END)?;
+    lists_quiet(&fake, OVERLAPPED)?;
     fake.statuses
         .borrow_mut()
         .insert(format!("{}/repos/{UPSTREAM}/issues/5", api_base()), 410);
@@ -1340,8 +1362,8 @@ fn an_action_the_activity_list_names_again_is_not_read_again() -> Result<()> {
     let fake = fake();
     let subject = upstream();
     let acted_at = "2026-10-26T23:50:00Z";
-    searched(&fake, false, START, WINDOW_END, Vec::new())?;
-    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    searched(&fake, false, START, Vec::new())?;
+    searched(&fake, true, START, Vec::new())?;
     active(&fake, vec![commented(71, acted_at)]);
     item_reads(&fake, &subject, 71, issue(71, acted_at));
     follow_ups(
@@ -1359,8 +1381,8 @@ fn an_action_the_activity_list_names_again_is_not_read_again() -> Result<()> {
 
     // The list names the same action on the next run.
     let second = next_request(&first, &read)?;
-    searched(&fake, false, OVERLAPPED, LATER_END, Vec::new())?;
-    searched(&fake, true, OVERLAPPED, LATER_END, Vec::new())?;
+    searched(&fake, false, OVERLAPPED, Vec::new())?;
+    searched(&fake, true, OVERLAPPED, Vec::new())?;
     let comment_reads = sent(&fake, "/issues/71/comments");
     let again = run(&fake, &second, &config)?;
     assert!(again.error.is_none(), "{:?}", again.error);
@@ -1399,8 +1421,8 @@ fn a_repository_read_is_charged_to_the_limit_and_counted() -> Result<()> {
     ];
     let listing = |budget: u32| -> Result<(FakeGithub, SourceOutcome)> {
         let fake = fake();
-        searched(&fake, false, START, WINDOW_END, items.clone())?;
-        searched(&fake, true, START, WINDOW_END, Vec::new())?;
+        searched(&fake, false, START, items.clone())?;
+        searched(&fake, true, START, Vec::new())?;
         active(&fake, Vec::new());
         for number in [91, 92] {
             follow_ups(&fake, &upstream(), number, false, Vec::new());
@@ -1434,7 +1456,7 @@ fn a_repository_that_never_answers_lets_its_watches_end_and_the_mark_move() -> R
         UPSTREAM.to_owned(),
         (451, json!({"message": "Unavailable For Legal Reasons"})),
     );
-    lists_quiet(&fake, OVERLAPPED, LATER_END)?;
+    lists_quiet(&fake, OVERLAPPED)?;
     let cursor = concat!(
         "items=example-upstream/tasks#5~2026-10-26T12:00:00Z~2026-11-20T00:00:00Z,",
         "example-upstream/tasks#6~2026-09-20T00:00:00Z~2026-10-20T00:00:00Z",
@@ -1471,8 +1493,8 @@ fn the_run_after_a_repository_answers_again_reads_its_items() -> Result<()> {
         (502, json!({"message": "Bad Gateway"})),
     );
     let item = found(UPSTREAM, 9, "2026-10-26T10:00:00Z", false);
-    searched(&fake, false, START, WINDOW_END, vec![item.clone()])?;
-    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    searched(&fake, false, START, vec![item.clone()])?;
+    searched(&fake, true, START, Vec::new())?;
     active(&fake, Vec::new());
     follow_ups(
         &fake,
@@ -1491,8 +1513,8 @@ fn the_run_after_a_repository_answers_again_reads_its_items() -> Result<()> {
         .insert(UPSTREAM.to_owned(), shown(UPSTREAM, UPSTREAM_ID, false));
     let second = next_request(&first, &held)?;
     let from = "2026-10-25T18:00:00Z";
-    searched(&fake, false, from, LATER_END, vec![item])?;
-    searched(&fake, true, from, LATER_END, Vec::new())?;
+    searched(&fake, false, from, vec![item])?;
+    searched(&fake, true, from, Vec::new())?;
     let read = run(&fake, &second, &config)?;
     assert!(read.error.is_none(), "{:?}", read.error);
     assert!(pointers(&read).contains("github:example-upstream/tasks#9/comment/901"));
@@ -1514,9 +1536,9 @@ fn a_search_github_refuses_holds_the_mark() -> Result<()> {
         }),
         ..Page::default()
     };
-    let issues = search_url(&api_base(), PERSON, false, at(START)?, at(WINDOW_END)?, &[]);
+    let issues = search_url(&api_base(), PERSON, false, at(START)?, None, &[]);
     fake.page(&issues, refused);
-    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    searched(&fake, true, START, Vec::new())?;
     active(&fake, Vec::new());
     let outcome = run(
         &fake,
@@ -1529,5 +1551,64 @@ fn a_search_github_refuses_holds_the_mark() -> Result<()> {
     assert!(stopped_of(&outcome, STREAM)?);
     assert_eq!(stop_label(&fake, STREAM)?, Some("rest-throttled"));
     assert_eq!(lists_cursor(&outcome)?, format!("items=@{START}"));
+    Ok(())
+}
+
+/// An item whose last change is after the window end is found by the search of the window,
+/// which has no upper bound: GitHub's search bounded at the window end does not name it, and
+/// the next run's starts after the maintainer's comment within the window. The comment within
+/// the window is stored now; the one after the window end is held back, and stored by the next
+/// run.
+#[test]
+fn an_item_changed_after_the_window_end_is_read_to_the_window_end() -> Result<()> {
+    let fake = fake();
+    let subject = upstream();
+    let after = "2026-10-27T00:00:20Z";
+    let item = found(UPSTREAM, 81, after, false);
+    // What GitHub answers a search bounded at the window end: the item changed after it.
+    searched_range(&fake, false, START, WINDOW_END, Vec::new())?;
+    searched_range(&fake, true, START, WINDOW_END, Vec::new())?;
+    searched(&fake, false, START, vec![item.clone()])?;
+    searched(&fake, true, START, Vec::new())?;
+    active(&fake, Vec::new());
+    follow_ups(
+        &fake,
+        &subject,
+        81,
+        false,
+        vec![
+            said(8101, MAINTAINER, "2026-10-26T04:00:00Z"),
+            said(8102, MAINTAINER, after),
+        ],
+    );
+    let config = outside_config(&json!({}))?;
+    let first = request(BTreeMap::new())?;
+    let read = run(&fake, &first, &config)?;
+
+    assert!(read.error.is_none(), "{:?}", read.error);
+    let stored = pointers(&read);
+    assert!(
+        stored.contains("github:example-upstream/tasks#81/comment/8101"),
+        "{stored:?}"
+    );
+    assert!(
+        !stored.contains("github:example-upstream/tasks#81/comment/8102"),
+        "{stored:?}"
+    );
+
+    let second = next_request(&first, &read)?;
+    searched(&fake, false, OVERLAPPED, vec![item])?;
+    searched(&fake, true, OVERLAPPED, Vec::new())?;
+    let later = run(&fake, &second, &config)?;
+    assert!(later.error.is_none(), "{:?}", later.error);
+    let stored = pointers(&later);
+    assert!(
+        stored.contains("github:example-upstream/tasks#81/comment/8102"),
+        "{stored:?}"
+    );
+    assert!(
+        !stored.contains("github:example-upstream/tasks#81/comment/8101"),
+        "{stored:?}"
+    );
     Ok(())
 }

@@ -178,22 +178,22 @@ pub(super) fn stream(login: &str) -> String {
     format!("github:@{}", login.to_ascii_lowercase())
 }
 
-/// The search for `login`'s issues, or pull requests (`pulls`), changed from `from` to `to`,
-/// less the repositories of `owners`, oldest change first.
+/// The search for `login`'s issues, or pull requests (`pulls`), changed from `from` to `to`, or
+/// since `from` when `to` is `None`, less the repositories of `owners`, oldest change first.
 pub(super) fn search_url(
     base: &str,
     login: &str,
     pulls: bool,
     from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    to: Option<DateTime<Utc>>,
     owners: &[String],
 ) -> String {
     let kind = if pulls { "pr" } else { "issue" };
-    let mut query = format!(
-        "involves:{login} is:{kind} updated:{}..{}",
-        rfc3339(from),
-        rfc3339(to)
-    );
+    let range = match to {
+        Some(to) => format!("{}..{}", rfc3339(from), rfc3339(to)),
+        None => format!(">={}", rfc3339(from)),
+    };
+    let mut query = format!("involves:{login} is:{kind} updated:{range}");
     for owner in owners {
         query.push_str(" -user:");
         query.push_str(owner);
@@ -863,7 +863,10 @@ impl Searched {
     }
 }
 
-/// Searches the person's issues, then pull requests, changed from `from` to `end`.
+/// Searches the person's issues, then pull requests, changed since `from`, with no upper bound:
+/// an item that changed again after the window end (`end`) is in no search that ends there, and
+/// the next run's starts after what it holds within the window. The record builders hold back
+/// what it holds after `end`, which a later run reads.
 fn search<C: GithubApi + ?Sized>(
     reader: &mut Reader<'_, C>,
     ask: &Ask<'_>,
@@ -884,7 +887,7 @@ fn search<C: GithubApi + ?Sized>(
                 ask.login,
                 pulls,
                 start,
-                end,
+                None,
                 &ask.settings.exclude_owners,
             );
             let page = match reader.page(&url, 0, false)? {
