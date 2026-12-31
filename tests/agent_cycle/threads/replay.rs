@@ -1,9 +1,13 @@
 //! Operator replay and release through the current thread runner.
 
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 
 use super::harness::Harness;
+use crate::filesystem::{AgentUser, CycleRig};
 
 /// The `ctx` of these tests, in the harness's stand-in's place: it notes each call in `calls`,
 /// resolves any pointers to two fixed threads, answers the harness's pending page, and fails each
@@ -220,5 +224,158 @@ fn release_refuses_a_key_the_pending_answer_does_not_list_and_a_reason_not_in_th
         .root
         .join("data/agent-sessions/thread-state.json")
         .exists());
+    Ok(())
+}
+
+/// The `ctx` of a replay through the whole runner, `run-cycle.sh replay`: it notes each call in
+/// `calls` in `root`, answers the runner's read of the marker, resolves any pointer to the thread
+/// `echo:C0EXAMPLE01`, and after the call of a replay extract notes `credential given` when that
+/// call holds the model key in the file `CTX_MODEL_KEY_FILE` names and not in its environment.
+/// Any other call it notes and fails.
+fn whole_runner_server(root: &Path) -> String {
+    let root = root.display();
+    format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> '{root}/calls'
+case "$*" in
+    'marker show --json')
+        printf '%s\n' '{{"version":1,"command":"marker show","data":{{"marker":{{"version":1,"window":"20261127T010000Z-0000"}}}}}}' ;;
+    'thread --json '*)
+        printf '%s\n' '{{"data":{{"threads":[{{"thread_key":"echo:C0EXAMPLE01","records":[],"stored_messages":2}}]}}}}' ;;
+    'extract --replay '*)
+        if [ -z "${{ANTHROPIC_API_KEY-}}" ] && [ "$(cat "$CTX_MODEL_KEY_FILE")" = not-a-key ]; then
+            echo 'credential given' >> '{root}/calls'
+        fi
+        printf '%s\n' '{{"type":"extract_end","thread":"echo:C0EXAMPLE01","covered_through":"20261127T020000Z-0000"}}' ;;
+    *) echo "unexpected ctx call: $*" >&2; exit 1 ;;
+esac
+"#
+    )
+}
+
+/// Whether a replay through the whole runner did what a replay does: it exited 0, called
+/// `ctx extract --replay` for the thread of its one pointer with the model key in a file and not
+/// in its environment, read no pending page, moved no marker and started no session. `calls` is
+/// [`whole_runner_server`]'s log, `started` the stand-in session's, `said` the runner's output.
+fn replayed_without_a_session(success: bool, calls: &str, started: &str, said: &str) -> Result<()> {
+    ensure!(success, "the replay failed: {said}");
+    ensure!(
+        calls.contains(
+            "extract --replay --session ctx-agent-test-1 --first 1 echo:C0EXAMPLE01\n\
+             credential given\n"
+        ),
+        "the replay did not reach ctx extract with the model key in a file (calls: {calls:?}): \
+         {said}"
+    );
+    ensure!(
+        !calls
+            .lines()
+            .any(|line| line.starts_with("pending") || line.starts_with("marker advance")),
+        "the replay read a pending page or moved the marker (calls: {calls:?}): {said}"
+    );
+    ensure!(
+        started.is_empty(),
+        "the replay started a session (started: {started:?}): {said}"
+    );
+    Ok(())
+}
+
+/// Runs `run-cycle.sh replay <absolute pointers file>`, the runner itself from its first line,
+/// over `rig`, with a pointers file naming one message of the thread `echo:C0EXAMPLE01`,
+/// [`whole_runner_server`] as `ctx`, and as `omp` a stand-in that notes each start in a directory
+/// any user can write, so a session started as `ctx-agent` is noted too. Removes the rig, then
+/// checks the run with [`replayed_without_a_session`].
+fn replay_through_the_whole_runner(rig: CycleRig) -> Result<()> {
+    let pointers = rig.root.join("pointers.txt");
+    std::fs::write(&pointers, "echo:C0EXAMPLE01/reply\n")?;
+    let sessions = rig.root.join("sessions");
+    std::fs::create_dir(&sessions)?;
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o1777))?;
+    let omp = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+        sessions.join("started").display()
+    );
+    let out = rig
+        .stand_ins_command(&whole_runner_server(&rig.root), &omp, &[])?
+        .arg("replay")
+        .arg(&pointers)
+        .output()?;
+    let calls = std::fs::read_to_string(rig.root.join("calls")).unwrap_or_default();
+    let started = std::fs::read_to_string(sessions.join("started")).unwrap_or_default();
+    rig.remove()?;
+    replayed_without_a_session(
+        out.status.success(),
+        &calls,
+        &started,
+        &format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
+}
+
+/// The whole runner takes `replay <absolute pointers file>` through its argument parsing, its
+/// credential handoff and its dispatch to `ctx extract --replay` for the thread of each pointer,
+/// and moves no marker and starts no session. The runner believes it started as root
+/// ([`CycleRig::pretend_root`]); [`a_replay_through_the_whole_runner_extracts_its_thread_as_root`]
+/// runs it as root.
+#[test]
+fn a_replay_through_the_whole_runner_extracts_its_thread() -> Result<()> {
+    let rig = CycleRig::new("whole-runner-replay")?;
+    rig.pretend_root()?;
+    replay_through_the_whole_runner(rig)
+}
+
+/// [`a_replay_through_the_whole_runner_extracts_its_thread`] as a real root run, with `ctx-agent`
+/// a real user, so `id`, `setpriv` and the `chown` of the key file to that user are the system's.
+///
+/// The test makes and removes the system user `ctx-agent`, so it runs as root only where
+/// `CI=true` or `CTX_TEST_THROWAWAY_MACHINE=1` says the machine is a throwaway one; CI's step
+/// "agent cycle as root, with a real second user" runs it (`.github/workflows/ci.yml`).
+#[test]
+#[ignore = "makes and removes the user ctx-agent: runs as root only with CI=true or CTX_TEST_THROWAWAY_MACHINE=1"]
+fn a_replay_through_the_whole_runner_extracts_its_thread_as_root() -> Result<()> {
+    let _user = AgentUser::make()?;
+    replay_through_the_whole_runner(CycleRig::new("whole-runner-replay-as-root")?)
+}
+
+/// [`replayed_without_a_session`] passes a replay that extracted its thread with the key file, and
+/// fails a failed run, a run that never reached `ctx extract`, an extract given no key file, a
+/// pending read, a marker move and a session, so the root test, which only CI runs, can fail.
+#[test]
+fn the_whole_runner_replay_check_fails_each_broken_replay() -> Result<()> {
+    let extracted = "marker show --json\nthread --json echo:C0EXAMPLE01/reply\n\
+                     extract --replay --session ctx-agent-test-1 --first 1 echo:C0EXAMPLE01\n\
+                     credential given\n";
+    replayed_without_a_session(true, extracted, "", "")?;
+    for (what, success, calls, started) in [
+        ("a failed run", false, extracted.to_owned(), ""),
+        ("no extract", true, "marker show --json\n".to_owned(), ""),
+        (
+            "an extract with no key file",
+            true,
+            extracted.replace("credential given\n", ""),
+            "",
+        ),
+        (
+            "a pending read",
+            true,
+            format!("pending --threads --json\n{extracted}"),
+            "",
+        ),
+        (
+            "a marker move",
+            true,
+            format!("{extracted}marker advance 20261127T020000Z-0000\n"),
+            "",
+        ),
+        ("a session", true, extracted.to_owned(), "--mode json\n"),
+    ] {
+        ensure!(
+            replayed_without_a_session(success, &calls, started, "").is_err(),
+            "control: the check passes {what}"
+        );
+    }
     Ok(())
 }

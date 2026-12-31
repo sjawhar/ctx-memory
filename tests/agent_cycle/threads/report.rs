@@ -20,8 +20,9 @@ fn report(log: &Path) -> Result<Output> {
 
 /// A thread-mode job log: the runner's own lines, the `message_end` and `extract_end` lines
 /// `ctx extract` printed for execution `trial-A` (thread `A` twice called, thread `B` skipped,
-/// thread `C` filtered), a windows session's turn, which names no thread, a line of execution
-/// `trial-AB`, whose name `trial-A` begins, and a line of thread `A` that names no session.
+/// thread `C` filtered, and thread `D` called once, a call that failed with a 429), a windows
+/// session's turn, which names no thread, a line of execution `trial-AB`, whose name `trial-A`
+/// begins, and a line of thread `A` that names no session.
 fn job_log(cost_of_a: serde_json::Value) -> String {
     let turn =
         |session: &str, thread: Option<&str>, cost: serde_json::Value, stop: &str, ms: u64| {
@@ -41,6 +42,11 @@ fn job_log(cost_of_a: serde_json::Value) -> String {
         "ctx extract: A written calls 2 cost 0.75 seconds 40 puts 2 extractor x covered_through 20261127T020000Z-0000".to_owned(),
         turn("trial-A.a1.t2", Some("B"), json!(0), "skipped", 500),
         turn("trial-A.a1.t3", Some("C"), json!(0), "filtered", 1500),
+        json!({"type":"message_end","session":"trial-A.t4","thread":"D","cost":0,
+            "usage":{"input":0,"cacheRead":0,"cacheWrite":0,"output":0},
+            "message":{"role":"assistant","stopReason":"error","errorStatus":429},
+            "tool_calls":0,"duration_ms":6000})
+        .to_string(),
         turn("trial-A", None, json!(4), "stop", 9000),
         turn("trial-AB.t1", Some("wrong"), json!(9), "toolUse", 9000),
         json!({"type":"message_end","thread":"A","cost":5,"message":{"role":"assistant","stopReason":"toolUse"},"duration_ms":9000}).to_string(),
@@ -51,8 +57,8 @@ fn job_log(cost_of_a: serde_json::Value) -> String {
 
 /// thread-report.sh over a job log gives each thread of the execution the sum of its
 /// `message_end` lines' cost and `duration_ms`, counts as turns only the lines of a model call,
-/// and says which threads made none; it reads no line of another execution, no turn that names
-/// no thread and no line that names no session.
+/// a call that failed among them, and says which threads made none; it reads no line of another
+/// execution, no turn that names no thread and no line that names no session.
 #[test]
 fn thread_report_gives_each_thread_of_a_job_log_its_lines_cost_seconds_and_turns() -> Result<()> {
     let dir = scratch("thread-report-lines")?;
@@ -72,7 +78,8 @@ fn thread_report_gives_each_thread_of_a_job_log_its_lines_cost_seconds_and_turns
             "A\ttrial-A.t1\tcalled\t0.75\t40\t2",
             "B\ttrial-A.a1.t2\tskipped\t0\t0.5\t0",
             "C\ttrial-A.a1.t3\tfiltered\t0\t1.5\t0",
-            "total\t\t\t0.75\t42\t2"
+            "D\ttrial-A.t4\tcalled\t0\t6\t1",
+            "total\t\t\t0.75\t48\t3"
         ]
     );
     Ok(())

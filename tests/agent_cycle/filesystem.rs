@@ -296,7 +296,14 @@ impl CycleRig {
             .context("running run-cycle.sh")
     }
 
-    fn stand_ins_command(&self, ctx: &str, omp: &str, env: &[(&str, &str)]) -> Result<Command> {
+    /// The command [`Self::run_with_stand_ins_and`] runs, for a test that adds the runner's
+    /// arguments.
+    pub(crate) fn stand_ins_command(
+        &self,
+        ctx: &str,
+        omp: &str,
+        env: &[(&str, &str)],
+    ) -> Result<Command> {
         write_ctx(&self.bin, ctx)?;
         write_executable(&self.bin.join("omp"), omp)?;
         let key_file = self.root.join("run/model-key");
