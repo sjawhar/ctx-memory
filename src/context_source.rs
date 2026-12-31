@@ -18,8 +18,8 @@
 //! text and the GitHub items its sources are messages on, never one a thread it cites only
 //! mentions. Each
 //! activity entry's `author_kind` is the server's, by the tree's GitHub agent patterns and
-//! signatures ([`crate::eligibility::GithubAgents`]) read on `last_line`, or on the text when
-//! the program gives none, never the program's.
+//! signatures ([`crate::eligibility::GithubAgents`]) read on the text's start and on `last_line`, or
+//! on the text's end when the program gives none, never the program's.
 //! A subject is a key the configured pattern matches or a web address under a configured
 //! prefix. A window uses the messages `ctx pending` lists of it, each by the record that stands
 //! for it (of a window worked in pages, the page `ctx pending` lists), and every open record's
@@ -215,8 +215,8 @@ struct RawEntry {
     #[serde(default)]
     link: Option<String>,
     /// The last line of the raw text that is not blank, before the program cut or joined it,
-    /// with its leading white space: where an agent signs. A program that gives none leaves the
-    /// signature to be read from `text`.
+    /// with its leading white space: where an agent can sign, as at the start of `text`. A program
+    /// that gives none leaves both to be read from `text`.
     #[serde(default)]
     last_line: Option<String>,
 }
@@ -1023,9 +1023,9 @@ fn clean_activity(
         let author_type = raw.author_type.as_deref().map(str::trim);
         // The program's last raw line, where it gives one: what it sends as `text` may be cut
         // or joined into one line, which would lose a signature on the last line.
-        let signed = raw.last_line.as_deref().unwrap_or(&raw.text);
+        let ending = raw.last_line.as_deref();
         let author_kind = authors.map_or(AuthorKind::Unknown, |authors| {
-            authors.kind(&author, author_type, signed)
+            authors.kind(&author, author_type, &raw.text, ending)
         });
         let link = raw
             .link
