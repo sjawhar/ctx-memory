@@ -931,6 +931,111 @@ fn a_dropped_window_gives_back_the_watched_items_its_read_let_go() -> Result<()>
     Ok(())
 }
 
+/// A served repository reads its marked items from the watch list, so a mark keeps the item's
+/// watch entry, even after a run that let the entry go and then could not save its state. Issue
+/// 111, assigned to the person, is marked when the first fetch's budget does not reach it; the
+/// second fetch reads it in full, which keeps the mark with that fetch's cursor. The third
+/// fetch, handed that cursor, drops the mark and the issue's watch entry, and saves the watch
+/// list, but the state file can no longer be written: the file keeps the mark, and the stream
+/// ends with a moved cursor all the same. The fourth fetch, handed that cursor, cannot know that
+/// the second fetch's window was stored, so it reads the issue again. No delivery of a later
+/// window names the issue, the ten minutes a window reads again before its cursor included.
+/// Pull request 112, which waits on the person's review, stays on the watch list, so that the
+/// third fetch sends a fact query.
+#[test]
+fn a_mark_a_failed_state_save_leaves_keeps_its_watch_entry() -> Result<()> {
+    use super::super::requests::watch_file;
+    let written = |now: DateTime<Utc>, issue: u64| {
+        now - TimeDelta::minutes(40)
+            + TimeDelta::seconds(i64::try_from(issue.saturating_sub(100)).unwrap_or_default())
+    };
+    scenario(
+        "served::a_mark_a_failed_state_save_leaves_keeps_its_watch_entry",
+        |now| {
+            let rows = (101..=111)
+                .map(|issue| {
+                    let at = written(now, issue);
+                    upstream_issue_comment(at, at - TimeDelta::seconds(5), issue, 1000 + issue)
+                })
+                .collect();
+            (live(now), rows)
+        },
+        |now| {
+            let (mut request, git, config) = served(now, now - TimeDelta::minutes(45), true)?;
+            let config = GithubConfig {
+                person_login: Some(PERSON_LOGIN.to_owned()),
+                facts_query_budget: 1,
+                ..config
+            };
+            assigned_issue(&git, "example-upstream/tasks", 111);
+            waiting_requests(&git, &request, &[112])?;
+            let watched = |request: &TestRequest| -> Result<Vec<u64>> {
+                Ok(watch_file(request)?
+                    .pointer("/items/github:example-upstream~1tasks")
+                    .and_then(Value::as_array)
+                    .map_or_default(|numbers| numbers.iter().filter_map(Value::as_u64).collect()))
+            };
+            let newest = stamp(written(now, 111) - TimeDelta::seconds(5));
+            let fetch = |request: &TestRequest| {
+                git.changed(&upstream(), &newest);
+                run(&git, request, &config)
+            };
+
+            request.window_end = now - TimeDelta::minutes(25);
+            let first = fetch(&request)?;
+            assert_eq!(item_reads(&git, "tasks", 111), 0, "the first fetch's reads");
+
+            let mut second_request = next_request(&request, &first)?;
+            second_request.window_end = now - TimeDelta::minutes(15);
+            let second = fetch(&second_request)?;
+            assert_eq!(
+                cursor_of(&second, UPSTREAM)?,
+                Some(stamp(second_request.window_end)),
+                "the second fetch's cursor"
+            );
+            assert_eq!(
+                (item_reads(&git, "tasks", 111), watched(&second_request)?),
+                (1, vec![111, 112]),
+                "the second fetch's reads of #111, and the watch list it saved"
+            );
+
+            let mut third_request = next_request(&second_request, &second)?;
+            third_request.window_end = now - TimeDelta::minutes(5);
+            let state_file = request.state_dir.join(STATE_FILE);
+            let state = std::fs::read(&state_file)?;
+            git.unwritable_at_fact_query
+                .replace(Some(state_file.clone()));
+            let third = fetch(&third_request)?;
+            assert!(third.error.is_some(), "the third fetch saved its state");
+            assert_eq!(
+                cursor_of(&third, UPSTREAM)?,
+                Some(stamp(third_request.window_end)),
+                "the third fetch's cursor: {:?}",
+                third.warnings
+            );
+            assert_eq!(
+                (item_reads(&git, "tasks", 111), watched(&third_request)?),
+                (1, vec![112]),
+                "the third fetch's reads of #111, and the watch list it saved"
+            );
+            // The save failed, and the file is as the second fetch left it.
+            std::fs::remove_dir(&state_file)?;
+            std::fs::write(&state_file, state)?;
+
+            let mut fourth_request = next_request(&third_request, &third)?;
+            fourth_request.window_end = now - TimeDelta::seconds(100);
+            fetch(&fourth_request)?;
+            assert_eq!(
+                (item_reads(&git, "tasks", 111), watched(&fourth_request)?),
+                (2, vec![111, 112]),
+                "the fourth fetch's reads of #111, and the watch list it saved"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
 /// A served repository's pull request whose check contexts go on past a page the fact budget
 /// cannot pay for stays on the watch list, and the next fetch reads it again.
 #[test]

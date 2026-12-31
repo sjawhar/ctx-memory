@@ -76,7 +76,9 @@ impl RunMarks {
     /// The marks the state file holds (`saved`), as a run handed `cursors` finds them. A read
     /// whose stream is handed the cursor it ended at was stored: its marks go, and the watch
     /// list forgets each item the read found no longer watched. A read whose stream is handed
-    /// another cursor may never have been stored, so each item it read is unread again.
+    /// another cursor may never have been stored, so each item it read is unread again. Each
+    /// unread item is kept on the watch list, where a served repository reads its marks: a run
+    /// whose state save failed after it saved the watch list can have let the entry go.
     pub(super) fn resume(
         saved: BTreeMap<String, Marks>,
         cursors: &BTreeMap<String, String>,
@@ -93,6 +95,9 @@ impl RunMarks {
                 } else {
                     unread.extend(read.items);
                 }
+            }
+            for number in &unread {
+                watch.keep(&stream, *number);
             }
             let marks = StreamMarks {
                 unread,
