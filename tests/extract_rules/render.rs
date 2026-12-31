@@ -347,7 +347,9 @@ fn an_emptied_list_is_written_as_an_empty_list() -> Result<()> {
 #[test]
 fn a_new_record_of_each_mintable_type_renders_its_review_date_and_passes_its_schema() -> Result<()>
 {
-    let question = question_unit()?;
+    let event = "gcal:primary/launchreview00_20261030T173000Z";
+    let mut question = question_unit()?;
+    question.events.insert(REPLY.to_owned(), event.to_owned());
     let quote = json!([{"pointer": REPLY, "quote": ANSWER}]);
     let minted = |kind: &str, key: &str| {
         json!({
@@ -361,10 +363,7 @@ fn a_new_record_of_each_mintable_type_renders_its_review_date_and_passes_its_sch
     if let (Some(meeting), Some(metric)) = (meeting.as_object_mut(), metric.as_object_mut()) {
         meeting.insert("state".to_owned(), json!("scheduled"));
         meeting.insert("attendees".to_owned(), json!(["kim@example.com"]));
-        meeting.insert(
-            "event".to_owned(),
-            json!("gcal:primary/launchreview00_20261030T173000Z"),
-        );
+        meeting.insert("event".to_owned(), json!("The launch review"));
         metric.insert("state".to_owned(), json!("current"));
         metric.insert("name".to_owned(), json!("launches"));
         metric.insert("value".to_owned(), json!(1));

@@ -1253,7 +1253,7 @@ fn a_quote_without_its_link_marks_is_written_as_the_message_has_it() -> Result<(
 /// nothing written.
 #[test]
 fn a_duplicate_given_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
-    for misquoted in [false, true] {
+    for unknown in [false, true] {
         let mut world = World::new("extract-duplicate-twice")?;
         question_thread(&world)?;
         world.start()?;
@@ -1274,9 +1274,9 @@ fn a_duplicate_given_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
             // The new record is all that cites the thread's first message.
             object.insert("dispositions".to_owned(), json!([]));
         }
-        if misquoted {
-            if let Some(quote) = answer.pointer_mut("/records/0/evidence/0/quote") {
-                *quote = json!("The widget release has no date");
+        if unknown {
+            if let Some(pointer) = answer.pointer_mut("/records/0/evidence/0/pointer") {
+                *pointer = json!(UNKNOWN);
             }
         }
         world.model.answer(&answer)?;
@@ -1285,15 +1285,15 @@ fn a_duplicate_given_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
         let lines = extract_lines(&output, ROOT_Q);
         let left_out =
             format!("ctx extract: {ROOT_Q} left out: duplicate \"confirm-the-launch-date\"");
-        assert_eq!(lines.contains(&left_out.as_str()), !misquoted, "{output:?}");
-        assert_eq!(output.exit_code, i32::from(misquoted), "{output:?}");
+        assert_eq!(lines.contains(&left_out.as_str()), !unknown, "{output:?}");
+        assert_eq!(output.exit_code, i32::from(unknown), "{output:?}");
         let question = world.read(QUESTION)?;
         assert_eq!(
             question.contains("status: answered"),
-            !misquoted,
+            !unknown,
             "{question}"
         );
-        assert_eq!(world.entry(ROOT_Q)?.is_some(), !misquoted, "{output:?}");
+        assert_eq!(world.entry(ROOT_Q)?.is_some(), !unknown, "{output:?}");
     }
     Ok(())
 }
@@ -1302,8 +1302,8 @@ fn a_duplicate_given_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
 /// refuses it with that state, keeps its status and takes the evidence, and a line names it: held,
 /// the thread would be extracted again each run and held each time. The second case is a settled
 /// question no one is named for, which no open one may be without a note; the third is refused for the
-/// second reason only once the first is gone. Control: with a misquote
-/// beside it the thread is held, with nothing written.
+/// second reason only once the first is gone. Control: with evidence from a
+/// message the unit does not hold beside it, the thread is held, with nothing written.
 #[test]
 fn a_state_refused_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
     let unnamed = QUESTION_TEXT
@@ -1324,7 +1324,7 @@ fn a_state_refused_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
         (unnamed.as_str(), "open", true, json!([]), schema.as_str()),
         (QUESTION_TEXT, "answered", false, twice, both.as_str()),
     ] {
-        for misquoted in [false, true] {
+        for unknown in [false, true] {
             let mut world = World::new("extract-state-twice")?;
             question_thread(&world)?;
             world.record(QUESTION, text)?;
@@ -1340,10 +1340,10 @@ fn a_state_refused_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
                 verdict.insert("state_pointer".to_owned(), json!(""));
                 verdict.insert("state_quote".to_owned(), json!(""));
             }
-            if misquoted {
+            if unknown {
                 verdict.insert(
                     "evidence".to_owned(),
-                    json!([{"pointer": REPLY_Q, "quote": "It has no date", "bears": "settles"}]),
+                    json!([{"pointer": UNKNOWN, "quote": ANSWER_QUOTE, "bears": "settles"}]),
                 );
             }
             world.model.answer(&answer)?;
@@ -1352,12 +1352,12 @@ fn a_state_refused_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
             let line = format!("ctx extract: {ROOT_Q} left out: {reason}");
             assert_eq!(
                 extract_lines(&output, ROOT_Q).contains(&line.as_str()),
-                !misquoted,
+                !unknown,
                 "{output:?}"
             );
-            assert_eq!(output.exit_code, i32::from(misquoted), "{output:?}");
+            assert_eq!(output.exit_code, i32::from(unknown), "{output:?}");
             let question = world.read(QUESTION)?;
-            assert_eq!(question.contains(ANSWER_QUOTE), !misquoted, "{question}");
+            assert_eq!(question.contains(ANSWER_QUOTE), !unknown, "{question}");
             let status = if pointed {
                 "status: closed"
             } else {
@@ -1365,9 +1365,141 @@ fn a_state_refused_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
             };
             assert!(question.contains(status), "{question}");
             assert!(!question.contains("waiting_on"), "{question}");
-            assert_eq!(world.entry(ROOT_Q)?.is_some(), !misquoted, "{output:?}");
+            assert_eq!(world.entry(ROOT_Q)?.is_some(), !unknown, "{output:?}");
         }
     }
+    Ok(())
+}
+
+/// A message the unit of [`question_thread`] does not hold.
+const UNKNOWN: &str = "slack:C0EXAMPLE01/1793009999.000100";
+
+/// Words of the reply with the ones between them left out, as a quote joined across what another
+/// speaker says is: its text holds the first four together.
+const JOINED: &str = "The widget release launches as planned";
+
+/// A part of a second answer whose quote is not in its message's text is left out and the rest is
+/// written, and a line names the message; the first refusal says after which words the text goes on
+/// otherwise. A state so quoted leaves the record its status, a new record loses only such a quote,
+/// and is not written when it has no other.
+#[test]
+fn a_misquote_given_twice_is_left_out_and_the_rest_is_written() -> Result<()> {
+    let bears = |quote: &str| json!({"pointer": REPLY_Q, "quote": quote, "bears": "settles"});
+    let mint = |quotes: &[&str]| {
+        let quotes: Vec<Value> = quotes
+            .iter()
+            .map(|quote| json!({"pointer": REPLY_Q, "quote": quote}))
+            .collect();
+        json!([{
+            "key": "announce-the-launch", "type": "commitment", "title": "Announce the launch",
+            "item": "Announce the launch date.", "owner": "Kim Lee", "waiting_on": [],
+            "state": "open", "quotes": quotes
+        }])
+    };
+    let minted = "commitments/announce-the-launch.md";
+    for (name, evidence, state_quote, new, answered_after, minted_after) in [
+        (
+            "evidence",
+            json!([bears(JOINED), bears(ANSWER_QUOTE)]),
+            ANSWER_QUOTE,
+            json!([]),
+            true,
+            false,
+        ),
+        (
+            "state",
+            json!([bears(ANSWER_QUOTE)]),
+            JOINED,
+            json!([]),
+            false,
+            false,
+        ),
+        (
+            "one-of-two",
+            json!([bears(ANSWER_QUOTE)]),
+            ANSWER_QUOTE,
+            mint(&[JOINED, ANSWER_QUOTE]),
+            true,
+            true,
+        ),
+        (
+            "only-one",
+            json!([bears(ANSWER_QUOTE)]),
+            ANSWER_QUOTE,
+            mint(&[JOINED]),
+            true,
+            false,
+        ),
+    ] {
+        let mut world = World::new(&format!("extract-misquote-{name}"))?;
+        question_thread(&world)?;
+        world.start()?;
+        let mut answer = answered();
+        for (at, value) in [
+            ("/records/0/evidence", evidence),
+            ("/records/0/state_quote", json!(state_quote)),
+            ("/new_records", new),
+        ] {
+            *answer.pointer_mut(at).context("a part of the answer")? = value;
+        }
+        world.model.answer(&answer)?;
+
+        let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+
+        assert_eq!(output.exit_code, 0, "{name}: {output:?}");
+        assert_eq!(world.model.calls()?, 2, "{name}: {output:?}");
+        let (_, second) = world.model.requests()?.pop().context("the second call")?;
+        assert!(
+            second.to_string().contains(
+                "goes on otherwise after \\\"the widget release launches\\\". Quote only words"
+            ),
+            "{name}: {second}"
+        );
+        let line = format!("ctx extract: {ROOT_Q} left out: quote \"{REPLY_Q}\"");
+        assert!(
+            extract_lines(&output, ROOT_Q).contains(&line.as_str()),
+            "{name}: {output:?}"
+        );
+        let question = world.read(QUESTION)?;
+        assert!(question.contains(ANSWER_QUOTE), "{name}: {question}");
+        assert!(!question.contains(JOINED), "{name}: {question}");
+        assert_eq!(
+            question.contains("status: answered"),
+            answered_after,
+            "{name}: {question}"
+        );
+        let new = world.read(minted).ok();
+        assert_eq!(new.is_some(), minted_after, "{name}: {new:?}");
+        assert!(
+            !new.is_some_and(|text| text.contains(JOINED)),
+            "{name}: a misquote is written"
+        );
+        assert!(world.entry(ROOT_Q)?.is_some(), "{name}: {output:?}");
+    }
+    Ok(())
+}
+
+/// When a misquoted part is all that cites a new message, the second answer cannot lose it: the thread
+/// is held, with nothing written, so no message passes unread.
+#[test]
+fn a_message_only_a_misquote_cites_holds_the_thread() -> Result<()> {
+    let mut world = World::new("extract-misquote-all")?;
+    question_thread(&world)?;
+    world.start()?;
+    let before = world.head()?;
+    world.model.answer(&json!({
+        "records": [{
+            "id": "r1", "changes": [], "rows": [],
+            "evidence": [{"pointer": REPLY_Q, "quote": JOINED, "bears": "progress"}]
+        }],
+        "new_records": [],
+        "dispositions": [{"pointer": ROOT_Q, "reason": "already-recorded"}]
+    }))?;
+    let output = world.extract(&["--session", "test-run", ROOT_Q])?;
+    assert_eq!(output.exit_code, 1, "{output:?}");
+    assert_eq!(outcome(&output, ROOT_Q)?, "held", "{output:?}");
+    assert_eq!(world.head()?, before, "{output:?}");
+    assert!(world.entry(ROOT_Q)?.is_none(), "{output:?}");
     Ok(())
 }
 

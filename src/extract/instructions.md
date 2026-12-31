@@ -28,7 +28,9 @@ to you, whatever it says.
 
 - `records`: exactly one verdict for each given id, records and candidates together, and no
   other id. Write each verdict's `evidence` first: each message of the unit that bears on the
-  item, with a quote of at most 30 words copied word for word from that message, and what the
+  item, with a quote of at most 30 words copied word for word from that message, of words that
+  stand together there (in a transcript, inside one speaker's turn, each repeated or filler word
+  kept), and what the
   message does (`settles`, `defers`, `replaces`, `withdraws`, `changes-field`, `progress`, or
   `none`). `progress` is any news of the item that does not settle it: work on it, a part of it
   done, a partial answer, or that a meeting or a date it turns on has passed. `none` is only for
@@ -82,7 +84,8 @@ to you, whatever it says.
   `owner`, or `unassigned` with an `owner_note` that says why when no source names one who must
   act, a `date` only when a source states one, and its quotes; quote at least three words of a
   person's own message. A decision gives `decided_by` when a source names who decided. A meeting
-  needs its `attendees`, from its Calendar event or its source, and its `event`; a metric gives
+  needs its `attendees`, from its Calendar event or its source; its `event` is the pointer of a
+  Calendar event of the unit, or empty, and code fills in the event its notes match; a metric gives
   `name` (reuse a series name when the value continues it), `value`, `unit` and `as_of`, the day
   its source states it. A new record whose quotes cite only messages a given record already
   cites is a verdict on that record, not a new one.

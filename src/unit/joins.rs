@@ -82,9 +82,11 @@ pub struct ZoneMiss {
 }
 
 /// What the joins found: the candidates' paths in the order the unit gives them, each with how
-/// it was found, and the notes that matched no event.
+/// it was found, the Calendar event of each new message that is a meeting's notes, transcript or
+/// event, both by pointer, and the notes that matched no event.
 pub(crate) struct Joined {
     pub(crate) candidates: Vec<(String, Vec<FoundBy>)>,
+    pub(crate) events: BTreeMap<String, String>,
     pub(crate) zone_misses: Vec<ZoneMiss>,
 }
 
@@ -135,7 +137,8 @@ pub(crate) fn find(
     citing: &BTreeSet<&str>,
 ) -> Result<Joined> {
     let mut zone_misses = Vec::new();
-    let series = meeting_series(sources, new, citing, &mut zone_misses)?;
+    let mut events = BTreeMap::new();
+    let series = meeting_series(sources, new, citing, &mut events, &mut zone_misses)?;
     let mut others = BTreeMap::<String, Vec<FoundBy>>::new();
     for (path, found) in same_author(sources, new, citing)?
         .into_iter()
@@ -164,6 +167,7 @@ pub(crate) fn find(
     candidates.truncate(MAX_CANDIDATES);
     Ok(Joined {
         candidates,
+        events,
         zone_misses,
     })
 }
@@ -397,11 +401,12 @@ fn references(
 }
 
 /// Join 3: for each new message that is a meeting's notes, transcript or event, the records of
-/// its event's series.
+/// its event's series. The event goes in `events`, whether or not it has such a record.
 fn meeting_series(
     sources: &Sources<'_>,
     new: &[&Stored],
     citing: &BTreeSet<&str>,
+    events: &mut BTreeMap<String, String>,
     misses: &mut Vec<ZoneMiss>,
 ) -> Result<Vec<(String, FoundBy)>> {
     let mut found: Vec<(String, FoundBy, Option<NaiveDate>)> = Vec::new();
@@ -409,6 +414,7 @@ fn meeting_series(
         let Some(event) = event_of(sources, message, misses)? else {
             continue;
         };
+        events.insert(message.record.pointer.clone(), event.record.pointer.clone());
         for (path, meeting, date) in series_records(sources, &event, citing)? {
             if found.iter().any(|(known, ..)| *known == path) {
                 continue;

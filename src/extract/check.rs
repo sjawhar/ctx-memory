@@ -6,7 +6,8 @@
 //!    evidence alone.
 //! 3. Every quote is in its pointer's text, as `ctx cite verify` normalises both and once the link
 //!    marks it dropped are put back ([`super::mend`]), and every
-//!    pointer is a message or a cited excerpt of the unit; a new record's tier 1 or 2 quotes are
+//!    pointer is a message or a cited excerpt of the unit; a second answer loses each part whose
+//!    quote is not there ([`without_refused`]); a new record's tier 1 or 2 quotes are
 //!    not all too short to count, as the server's write check counts them.
 //! 4. A state change names its message and quote, and its message is no older than the
 //!    record's first source ([`super::given::written_by`]), nor, when it undoes a settled record's
@@ -41,10 +42,11 @@ use serde_json::{json, Value};
 
 use super::given::{cites, given, sources, written_by, Given, Source};
 use super::inventory::{self, changeable, changes_status, status_of, unsettled, Shape};
+use super::mend::misquotes;
 use super::tier::tier;
 use super::verdict::{NewRecord, Reason, RecordVerdict, Verdict};
 use crate::extract_toml::Config;
-use crate::resolve::{long_enough, quote_holds};
+use crate::resolve::{long_enough, quote_holds, quote_starts};
 use crate::tree::{instruction_file, same_name};
 use crate::unit::joins::{FoundBy, Meeting};
 use crate::unit::Unit;
@@ -55,6 +57,10 @@ const AS_OF_SLACK_DAYS: i64 = 1;
 
 /// The rule a new record breaks that quotes only messages given records already cite.
 const DUPLICATE: &str = "duplicate";
+
+/// The kind of reason an answer is refused for when a quote is not in its message's text. Its `about`
+/// is the message's pointer.
+const QUOTE: &str = "quote";
 
 /// The kind of reason a state is refused for when an older message would undo a status.
 const UNDONE: &str = "undone";
@@ -124,7 +130,8 @@ pub fn check(unit: &Unit, verdict: &Verdict, disposed: &[String], config: &Confi
     reasons
 }
 
-/// `answer` without what `reasons` refuse, when they are nothing but duplicates ([`new_record`]),
+/// `answer` without what `reasons` refuse, when they are nothing but parts whose quotes are not in
+/// their messages' text ([`without_misquotes`]), duplicates ([`new_record`]),
 /// states that undo a status ([`undone_by_an_older_message`]), states without a message or its words,
 /// decisions replaced by none in force ([`replaced_by_one_in_force`]), statuses the messages do not
 /// show ([`STATUS_UNSUPPORTED`]), and given records that fail their type's schema as the answer would
@@ -147,7 +154,7 @@ pub fn without_refused(
     };
     let records = given(unit);
     let droppable = |reason: &Reason| match reason.kind {
-        DUPLICATE | UNDONE | STATE_POINTER | NOT_IN_FORCE | STATUS_UNSUPPORTED => true,
+        QUOTE | DUPLICATE | UNDONE | STATE_POINTER | NOT_IN_FORCE | STATUS_UNSUPPORTED => true,
         RECORD_SCHEMA => records
             .iter()
             .any(|given| given.record.path == reason.about),
@@ -173,6 +180,9 @@ pub fn without_refused(
     let mut answer = answer.clone();
     // The paths of given records and the keys of new ones that do not get the status the answer gives.
     let mut lost: BTreeSet<String> = BTreeSet::new();
+    if reasons.iter().any(|reason| reason.kind == QUOTE) {
+        without_misquotes(unit, &mut answer, &records, &mut lost)?;
+    }
     for verdict in answer.get_mut("records")?.as_array_mut()? {
         let id = said(verdict, "id")?;
         if let Some((path, why)) = refused.get(id.as_str()) {
@@ -225,6 +235,67 @@ pub fn without_refused(
         }
     }
     Some((answer, resting))
+}
+
+/// Takes away each part of `answer` whose quote is not in its message's text: an evidence entry, a
+/// field change, a row's outcome, a state, a new record's quote, and a new record left with none.
+/// `lost` gains the path of each given record that loses its state and the key of each new record that
+/// goes. A new message that only such a part cites is then cited by nothing, which the next check
+/// refuses.
+fn without_misquotes(
+    unit: &Unit,
+    answer: &mut Value,
+    given: &[Given<'_>],
+    lost: &mut BTreeSet<String>,
+) -> Option<()> {
+    let sources = sources(unit);
+    let holds = |entry: &Value, pointer: &str, quote: &str| {
+        let words = said(entry, pointer).zip(said(entry, quote));
+        !words.is_some_and(|(pointer, quote)| {
+            sources
+                .get(pointer.as_str())
+                .is_some_and(|source| misquotes(source.text, &quote))
+        })
+    };
+    for verdict in answer.get_mut("records")?.as_array_mut()? {
+        for part in ["evidence", "changes", "rows"] {
+            if let Some(entries) = verdict.get_mut(part).and_then(Value::as_array_mut) {
+                entries.retain(|entry| holds(entry, "pointer", "quote"));
+            }
+        }
+        if !holds(verdict, "state_pointer", "state_quote") {
+            let id = said(verdict, "id")?;
+            if said(verdict, "state").is_some() {
+                lost.insert(
+                    given
+                        .iter()
+                        .find(|given| given.id == id)?
+                        .record
+                        .path
+                        .clone(),
+                );
+            }
+            for field in ["state", "state_pointer", "state_quote", "superseded_by"] {
+                verdict.as_object_mut()?.remove(field);
+            }
+        }
+    }
+    answer
+        .get_mut("new_records")?
+        .as_array_mut()?
+        .retain_mut(|new| {
+            let Some(quotes) = new.get_mut("quotes").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let given = quotes.len();
+            quotes.retain(|entry| holds(entry, "pointer", "quote"));
+            let goes = quotes.is_empty() && given > 0;
+            if goes {
+                lost.extend(said(new, "key"));
+            }
+            !goes
+        });
+    Some(())
 }
 
 /// Takes the state away ([`without_state`]) from each of `verdicts` whose `superseded_by` names one of
@@ -657,14 +728,20 @@ fn quote(
             pointer,
             format!("{what}: {pointer} is no message or cited excerpt of the unit"),
         )),
-        Some(source) if !quote_holds(source.text, words) => reasons.push(Reason::new(
-            "quote",
-            pointer,
-            format!(
-                "{what}: the quote \"{words}\" is not in the text of {pointer}; copy it word for \
-                 word"
-            ),
-        )),
+        Some(source) if !quote_holds(source.text, words) => {
+            let fix = match quote_starts(source.text, words) {
+                Some(start) => format!(
+                    "the text goes on otherwise after \"{start}\". Quote only words that stand \
+                     together in it, inside one speaker's turn"
+                ),
+                None => "copy it word for word".to_owned(),
+            };
+            reasons.push(Reason::new(
+                QUOTE,
+                pointer,
+                format!("{what}: the quote \"{words}\" is not in the text of {pointer}; {fix}"),
+            ));
+        }
         Some(_) => {}
     }
 }

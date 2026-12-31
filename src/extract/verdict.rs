@@ -246,7 +246,7 @@ static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
             "event": nullable,
             "from_row": {
                 "type": ["object", "null"], "additionalProperties": false,
-                "description": "The action row of a given meeting record that the commitment comes from: the record's id and the row's, or both empty when it comes from none.",
+                "description": "The action row of a given meeting record that the commitment comes from: the record's id and the row's, or both empty when it comes from none. A meeting that is a new record of the answer has no rows.",
                 "required": ["id", "row"],
                 "properties": {"id": {"type": "string", "pattern": "^r[0-9]+$"},
                                "row": {"type": "string", "pattern": "^a[0-9]+$"}}
@@ -391,6 +391,28 @@ fn without_open_rows(mut answer: Value) -> Value {
     answer
 }
 
+/// `answer` without each `from_row` that names a new record of the answer: a meeting it mints has no
+/// action rows yet, so no commitment comes from one. One that names anything else is checked as it is.
+fn without_unwritten_rows(mut answer: Value) -> Value {
+    let new_records = answer.get_mut("new_records").and_then(Value::as_array_mut);
+    if let Some(new_records) = new_records {
+        let keys: Vec<Value> = new_records
+            .iter()
+            .filter_map(|new| new.get("key").cloned())
+            .collect();
+        for new in new_records.iter_mut().filter_map(Value::as_object_mut) {
+            if new
+                .get("from_row")
+                .and_then(|from| from.get("id"))
+                .is_some_and(|id| keys.contains(id))
+            {
+                new.remove("from_row");
+            }
+        }
+    }
+    answer
+}
+
 /// Whether `value` stands for no value: an empty text or list, or an object of nothing else.
 fn is_empty(value: &Value) -> bool {
     match value {
@@ -401,8 +423,8 @@ fn is_empty(value: &Value) -> bool {
     }
 }
 
-/// The answer in a tool's input, its empty optional fields and its rows with no outcome dropped,
-/// checked against [`schema`]
+/// The answer in a tool's input, its empty optional fields, its rows with no outcome and each
+/// `from_row` onto a meeting it mints dropped, checked against [`schema`]
 /// first: the reasons it does not match, one per error, when it does not.
 ///
 /// # Errors
@@ -412,7 +434,7 @@ pub fn parse(input: &Value) -> Result<Verdict, Vec<Reason>> {
     let validator = VALIDATOR
         .as_ref()
         .map_err(|why| vec![Reason::new("schema", "/", why.clone())])?;
-    let input = &without_open_rows(without_empty(input, schema()));
+    let input = &without_unwritten_rows(without_open_rows(without_empty(input, schema())));
     let errors: Vec<Reason> = validator
         .iter_errors(input)
         .map(|error| {

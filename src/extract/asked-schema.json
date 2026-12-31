@@ -198,7 +198,7 @@
           "additionalProperties": false,
           "required": ["id", "row"],
           "properties": {"id": {"type": "string"}, "row": {"type": "string"}},
-          "description": "The action row of a given meeting record that the commitment comes from: the record's id and the row's, or both empty when it comes from none."
+          "description": "The action row of a given meeting record that the commitment comes from: the record's id and the row's, or both empty when it comes from none. A meeting that is a new record of the answer has no rows."
         }
       }
     },

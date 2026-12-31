@@ -37,7 +37,7 @@ use crate::unit::Unit;
 /// writes, what the checks refuse and the tier each quote takes. It is part of the extractor
 /// version. `tests/extract_rules/golden.rs` records it beside selected render, check and tier
 /// outputs and catches changes to those outputs without a bump; other paths still need review.
-pub const RENDERER_VERSION: u32 = 7;
+pub const RENDERER_VERSION: u32 = 8;
 
 /// The `owner` of an item nobody owns, whose `owner_note` says why.
 const UNASSIGNED: &str = "unassigned";
@@ -149,6 +149,7 @@ pub struct Plan {
 /// What the renderer reads of the unit.
 struct Reading<'u> {
     sources: BTreeMap<&'u str, Source<'u>>,
+    events: &'u BTreeMap<String, String>,
     config: &'u Config,
     today: NaiveDate,
 }
@@ -192,6 +193,22 @@ impl Reading<'_> {
         }
     }
 
+    /// The Calendar event of the new meeting `new`: the one a message it quotes matches, else the
+    /// one it names, when that is an event of the unit.
+    fn event<'n>(&'n self, new: &'n NewRecord) -> Option<&'n str> {
+        let matched = new
+            .quotes
+            .iter()
+            .find_map(|quote| self.events.get(&quote.pointer));
+        matched.map(String::as_str).or_else(|| {
+            new.event.as_deref().filter(|event| {
+                self.sources
+                    .get(event)
+                    .is_some_and(|source| source.facts.kind == Some("calendar"))
+            })
+        })
+    }
+
     fn generated(&self, pointer: &str) -> bool {
         self.sources
             .get(pointer)
@@ -217,6 +234,7 @@ struct StatusChange<'v> {
 pub fn plan(unit: &Unit, verdict: &Verdict, config: &Config, today: NaiveDate) -> Result<Plan> {
     let reading = Reading {
         sources: sources(unit),
+        events: &unit.events,
         config,
         today,
     };
@@ -583,7 +601,8 @@ fn new_file(
         ("status", Value::String(status.to_owned())),
         ("title", Value::String(one_line(&new.title))),
     ];
-    let no_date = typed_fields(new, record_type, stated, source_day, &mut fields);
+    let event = reading.event(new);
+    let no_date = typed_fields(new, record_type, (stated, source_day), event, &mut fields);
     if let Some(by) = superseded_by {
         fields.push(("superseded_by", Value::String(by.to_owned())));
     }
@@ -627,14 +646,14 @@ fn new_file(
 }
 
 /// The fields of a new record that its type has, after its type, status and title: an item's
-/// statement, date, owner and who it waits on; a meeting's date, attendees and event; a
+/// statement, date, owner and who it waits on; a meeting's date, attendees and `event`; a
 /// metric's value. An item with no stated date is reviewed 14 days after its source message,
 /// which the answer names so its body can say so.
 fn typed_fields(
     new: &NewRecord,
     record_type: &RecordType,
-    stated: Option<NaiveDate>,
-    source_day: NaiveDate,
+    (stated, source_day): (Option<NaiveDate>, NaiveDate),
+    event: Option<&str>,
     fields: &mut Vec<(&'static str, Value)>,
 ) -> Option<NaiveDate> {
     let text = |value: &str| Value::String(value.to_owned());
@@ -676,7 +695,7 @@ fn typed_fields(
         Shape::Meeting => {
             fields.push(("date", text(&stated.unwrap_or(source_day).to_string())));
             fields.push(("attendees", strings(&new.attendees)));
-            if let Some(event) = &new.event {
+            if let Some(event) = event {
                 let id = event.rsplit('/').next().unwrap_or(event);
                 fields.push(("event", text(event)));
                 fields.push(("series", text(id.split('_').next().unwrap_or(id))));

@@ -43,6 +43,14 @@ pub fn mend(unit: &Unit, verdict: &mut Verdict) {
     }
 }
 
+/// Whether the message's `text` does not hold `quote`, with or without its link marks: a quote
+/// [`mend`] leaves for the check to refuse.
+#[must_use]
+pub fn misquotes(text: &str, quote: &str) -> bool {
+    let mended = || long_enough(quote) && linked(text, quote).is_some();
+    !(quote_holds(text, quote) || mended())
+}
+
 /// The most bytes a link's target is read for.
 const TARGET: usize = 2048;
 
