@@ -839,23 +839,6 @@ fn deliveries_past_the_fact_budget_move_the_cursor_and_wait_on_the_watch_list() 
     Ok(())
 }
 
-/// Issue `number` of the public repository as GitHub answers its facts: open, and assigned to
-/// the person, which makes an assigned record but keeps it off the watch list once read.
-fn assigned_issue(git: &FakeGithub, number: u64) {
-    use super::super::requests::{actor, REQUESTED};
-    let page = json!({"hasNextPage": false, "hasPreviousPage": false});
-    git.items.borrow_mut().insert(
-        format!("example-upstream/tasks#{number}"),
-        json!({"__typename": "Issue", "number": number, "state": "OPEN",
-            "title": format!("Task {number}"),
-            "url": format!("https://github.com/example-upstream/tasks/issues/{number}"),
-            "assignees": {"pageInfo": page, "nodes": [{"login": PERSON_LOGIN}]},
-            "timelineItems": {"pageInfo": page, "nodes": [{"__typename": "AssignedEvent",
-                "createdAt": REQUESTED, "actor": actor("Bot", "example-implementer"),
-                "assignee": {"__typename": "User", "login": PERSON_LOGIN}}]}}),
-    );
-}
-
 /// A window dropped because a delivery's object changed after its end is read again by the
 /// next fetch, and gives the watch list back what its read took off it. Issue 111, assigned
 /// to the person, waits on the watch list when the first fetch's budget does not reach it; the
@@ -893,7 +876,7 @@ fn a_dropped_window_gives_back_the_watched_items_its_read_let_go() -> Result<()>
                 facts_query_budget: 1,
                 ..config
             };
-            assigned_issue(&git, 111);
+            assigned_issue(&git, "example-upstream/tasks", 111);
             let assigned = format!("{UPSTREAM}#111/assigned/");
             let fetches = [
                 (

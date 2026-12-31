@@ -1968,10 +1968,10 @@ fn assert_grown_finished(now: DateTime<Utc>, git: &FakeGithub, repository: &str,
 }
 
 /// An installed repository's deliveries that name more items than the fact budget covers do
-/// not hold its window: the run stores the window's records and moves its cursor, and the next
-/// fetch reads the repository's whole watch list once, where the items the budget did not
-/// reach wait. A window that would otherwise grow by a delivery each fetch so ends, and loses
-/// no message.
+/// not hold its window: the run stores the window's records and moves its cursor, and marks
+/// each item the budget did not reach, which the next fetch reads beside its own deliveries'
+/// items. A window that would otherwise grow by a delivery each fetch so ends, and loses no
+/// message, and no item the first fetch read is read again.
 #[test]
 fn deliveries_past_the_fact_budget_move_the_cursor_and_are_read_next_fetch() -> Result<()> {
     scenario(
@@ -1980,16 +1980,7 @@ fn deliveries_past_the_fact_budget_move_the_cursor_and_are_read_next_fetch() -> 
             let rows = (101..=128)
                 .map(|issue| {
                     let at = grown_written(now, issue);
-                    let id = 1000 + issue;
-                    row(
-                        at,
-                        &format!("issue.{issue}.comment.{id}"),
-                        &format!("delivery-{id}"),
-                        "issue_comment",
-                        json!({"action":"created", "issue":{"number":issue},
-                            "repository":repository(), "installation":{"id":42},
-                            "comment":comment(id, &stamp(at - TimeDelta::seconds(5)))}),
-                    )
+                    issue_comment(at, at - TimeDelta::seconds(5), issue)
                 })
                 .collect();
             (live(now), rows)
@@ -2008,10 +1999,191 @@ fn deliveries_past_the_fact_budget_move_the_cursor_and_are_read_next_fetch() -> 
             };
             let grown = fetch_grown(now, &git, request, &config, STREAM, |_| {})?;
             assert_grown_finished(now, &git, "example-org/tasks", &grown);
-            assert_eq!(
-                item_reads(&git, "tasks", 101),
-                2,
-                "its delivery's read, and the one watch-list read after it"
+            // Two queries of ten items read 101 to 120; 121 to 125 wait on their marks.
+            let reads: Vec<_> = [101, 120, 121, 125]
+                .into_iter()
+                .map(|number| item_reads(&git, "tasks", number))
+                .collect();
+            assert_eq!(reads, [1, 1, 1, 1], "fact reads of 101, 120, 121 and 125");
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// Issue `number` of `repository` (`owner/name`) as GitHub answers its facts: open, and
+/// assigned to the person, which makes an assigned record but keeps it off the watch list once
+/// read.
+fn assigned_issue(git: &FakeGithub, repository: &str, number: u64) {
+    use super::requests::{actor, REQUESTED};
+    let page = json!({"hasNextPage": false, "hasPreviousPage": false});
+    git.items.borrow_mut().insert(
+        format!("{repository}#{number}"),
+        json!({"__typename": "Issue", "number": number, "state": "OPEN",
+            "title": format!("Task {number}"),
+            "url": format!("https://github.com/{repository}/issues/{number}"),
+            "assignees": {"pageInfo": page, "nodes": [{"login": PERSON_LOGIN}]},
+            "timelineItems": {"pageInfo": page, "nodes": [{"__typename": "AssignedEvent",
+                "createdAt": REQUESTED, "actor": actor("Bot", "example-implementer"),
+                "assignee": {"__typename": "User", "login": PERSON_LOGIN}}]}}),
+    );
+}
+
+/// A delivery of comment `1000 + issue` on `issue` of example-org/tasks, which the store wrote
+/// at `written` and which changed at `changed`.
+fn issue_comment(written: DateTime<Utc>, changed: DateTime<Utc>, issue: u64) -> Value {
+    let id = 1000 + issue;
+    row(
+        written,
+        &format!("issue.{issue}.comment.{id}"),
+        &format!("delivery-{id}"),
+        "issue_comment",
+        json!({"action":"created", "issue":{"number":issue}, "repository":repository(),
+            "installation":{"id":42}, "comment":comment(id, &stamp(changed))}),
+    )
+}
+
+/// An installed repository's pull request whose facts a read leaves unread is read by the next
+/// fetch, though no delivery of that fetch's window concerns it: the first window's cursor
+/// moved on, and the source's state marks the item (`unread_items` in `state.json`). Each
+/// case leaves another fact unread: a page of the head's check contexts past the fact budget, a page that
+/// GitHub answers without the contexts, and an item query that GitHub does not answer.
+#[test]
+fn an_item_whose_facts_a_read_leaves_unread_is_read_by_the_next_fetch() -> Result<()> {
+    use super::requests::{changed, fact_head, owner_pull, HEAD};
+    scenario(
+        "an_item_whose_facts_a_read_leaves_unread_is_read_by_the_next_fetch",
+        |now| {
+            let written = now - TimeDelta::minutes(4);
+            let rows = vec![issue_comment(written, written - TimeDelta::seconds(5), 51)];
+            (live(now), rows)
+        },
+        |now| {
+            // Each case: the fact budget, whether GitHub answers no fact query of the first
+            // fetch, and the reason the first fetch's warning names. The item query and the
+            // head query take two queries; the head's second page of contexts takes a third.
+            let cases = [
+                (2, false, "reason=graphql-budget"),
+                (3, false, "reason=incomplete-facts"),
+                (2, true, "reason=unanswered-query"),
+            ];
+            let mut missed = Vec::new();
+            for (budget, unanswered, reason) in cases {
+                let (mut request, git) = fixture(now)?;
+                let config = GithubConfig {
+                    facts_query_budget: budget,
+                    ..watching_config()
+                };
+                let key = "example-org/tasks#51".to_owned();
+                git.items.borrow_mut().insert(key.clone(), owner_pull(51));
+                let head = changed(
+                    fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+                    "/commits/nodes/0/commit/statusCheckRollup/contexts/pageInfo",
+                    json!({"hasNextPage": true, "hasPreviousPage": false, "endCursor": "page-2"}),
+                )?;
+                git.heads.borrow_mut().insert(key, head);
+                if unanswered {
+                    git.fact_errors
+                        .replace(Some(json!([{"message": "Something went wrong"}])));
+                }
+                request.window_end = now - TimeDelta::minutes(3);
+                let first = run(&git, &request, &config)?;
+                git.fact_errors.replace(None);
+                let moved = cursor_of(&first, STREAM)? == Some(stamp(request.window_end));
+                let warned = first.warnings.iter().any(|warning| {
+                    warning.stream.as_deref() == Some(STREAM) && warning.message.contains(reason)
+                });
+                let mut next = next_request(&request, &first)?;
+                next.window_end = now - TimeDelta::seconds(100);
+                run(&git, &next, &config)?;
+                let reads = item_reads(&git, "tasks", 51);
+                if !(moved && warned && reads == 2) {
+                    missed.push(format!(
+                        "{reason}: cursor moved {moved}, warned {warned}, {reads} read(s): {:?}",
+                        first.warnings
+                    ));
+                }
+            }
+            assert!(missed.is_empty(), "{missed:#?}");
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// An installed repository's window dropped because a delivery's object changed after its end
+/// keeps the marks its read cleared, and the watch entries it let go, so the next fetch reads
+/// those items again. Issue 111, assigned to the person, is marked when the first fetch's budget
+/// does not reach it; the second fetch reads it, but drops its window for a comment changed
+/// after that window's end; the third fetch reads the issue again and stores its assignment.
+#[test]
+fn a_dropped_window_keeps_the_marks_its_read_cleared() -> Result<()> {
+    let written = |now: DateTime<Utc>, issue: u64| {
+        if issue == 120 {
+            now - TimeDelta::seconds(310)
+        } else {
+            now - TimeDelta::minutes(9)
+                + TimeDelta::seconds(i64::try_from(issue.saturating_sub(100)).unwrap_or_default())
+        }
+    };
+    scenario(
+        "a_dropped_window_keeps_the_marks_its_read_cleared",
+        |now| {
+            let mut rows: Vec<Value> = (101..=111)
+                .map(|issue| {
+                    let at = written(now, issue);
+                    issue_comment(at, at - TimeDelta::seconds(5), issue)
+                })
+                .collect();
+            // Written before the second fetch's end, of a comment changed after it.
+            let late = now - TimeDelta::seconds(290);
+            rows.push(issue_comment(written(now, 120), late, 120));
+            (live(now), rows)
+        },
+        |now| {
+            let (mut request, git) = fixture(now)?;
+            request
+                .cursors
+                .insert(STREAM.to_owned(), stamp(now - TimeDelta::minutes(12)));
+            let config = GithubConfig {
+                facts_query_budget: 1,
+                ..watching_config()
+            };
+            assigned_issue(&git, "example-org/tasks", 111);
+            // Each fetch: its window's end, its cursor after it, and how many fact queries have
+            // asked about issue 111 by then.
+            let fetches = [
+                (now - TimeDelta::minutes(7), now - TimeDelta::minutes(7), 0),
+                (now - TimeDelta::minutes(5), now - TimeDelta::minutes(7), 1),
+                (
+                    now - TimeDelta::seconds(100),
+                    now - TimeDelta::seconds(100),
+                    2,
+                ),
+            ];
+            let mut stored = BTreeSet::new();
+            for (fetch, (end, cursor, reads)) in fetches.into_iter().enumerate() {
+                request.window_end = end;
+                let read = run(&git, &request, &config)?;
+                let cursor_after = Some(stamp(cursor));
+                assert_eq!(
+                    cursor_of(&read, STREAM)?,
+                    cursor_after,
+                    "fetch {fetch}'s cursor"
+                );
+                let read_111 = item_reads(&git, "tasks", 111);
+                assert_eq!(read_111, reads, "#111's fact reads by fetch {fetch}");
+                stored.extend(pointers(&read));
+                request = next_request(&request, &read)?;
+            }
+            assert!(
+                stored.contains(&format!("{STREAM}#120/comment/1120")),
+                "{stored:?}"
+            );
+            let assigned = format!("{STREAM}#111/assigned/");
+            assert!(
+                stored.iter().any(|pointer| pointer.starts_with(&assigned)),
+                "no assignment of #111 was stored: {stored:?}"
             );
             Ok(())
         },

@@ -193,16 +193,17 @@ pub(super) struct RepoWindow<'a> {
 
 /// A partial recovery never certifies the delivery window. The next run tries it from the
 /// same cursor; unlike an issue feed there is no partial REST position to publish. Under the
-/// eligibility rule the facts read are those of the watched items the deliveries concern. With
-/// `whole_watch`, as for a public repository the store serves, the same read goes on to the
-/// rest of the watch list, as a REST window reads it, in the queries the deliveries' items
+/// eligibility rule the facts read are those of the watched items the deliveries concern, and
+/// of each item whose facts an earlier read left unread ([`super::facts::FactsRun::unread`]).
+/// With `whole_watch`, as for a public repository the store serves, the same read goes on to
+/// the rest of the watch list, as a REST window reads it, in the queries the deliveries' items
 /// leave room in, and one kept for it when they would fill the budget
 /// ([`super::facts::ItemReads::watch_tail`]). A window, as a REST window, keeps its records
-/// when the fact budget or an unanswered query leaves an item's facts unread: the item waits on
-/// the watch list, and the next read of the whole list reads it.
-/// A window whose records are dropped gives the watch list back what it held before the read,
-/// as a stream the rate limit stops does: the next run reads the window again, but not a
-/// watched item this read finished and let go, which no delivery of the window may name.
+/// when the fact budget, an unanswered query or a page cut short leaves an item's facts
+/// unread: the item is marked, and the next event window reads it. A window whose records are
+/// dropped gives the watch list and the marks back what they held before the read, as a
+/// stream the rate limit stops does: the next run reads the window again, but not an item this
+/// read finished and let go, which no delivery of the window may name.
 pub(super) fn collect_events<C: GithubApi + ?Sized>(
     projection: changes::Projection<'_>,
     events: &[&Delivery],
@@ -232,6 +233,7 @@ pub(super) fn collect_events<C: GithubApi + ?Sized>(
         // A watched item the window does not name is read when a delivery concerns it: a
         // check of its head, a rule of its repository, or a code-owner change on its base.
         numbers.extend(facts.watch.follows(&stream, &projected.signals));
+        numbers.extend(facts.unread(&stream));
     }
     let numbers: Vec<_> = numbers.into_iter().collect();
     collected.records = projected.records().into_values().collect();

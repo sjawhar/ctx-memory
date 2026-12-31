@@ -52,13 +52,15 @@ pub(super) struct State {
     pub(super) catalog: Option<Catalog>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) events: BTreeMap<String, EventCursor>,
-    /// Each installed repository's stream whose last read left an item's facts unread, to a
-    /// spent fact budget or a query GitHub did not answer. The item waits on the watch list,
-    /// and the stream's next event window reads the whole watch list after its deliveries'
-    /// items, as a served repository's does ([`super::facts::ItemReads::watch_tail`]), until a
-    /// read of the whole list leaves none unread. An earlier build ignores it.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub(super) watch_tails: BTreeSet<String>,
+    /// Each stream's items whose facts a read left unread, to a spent budget, a query GitHub did
+    /// not answer, or a list or page GitHub cut short, while the read's records were stored: so
+    /// an event window could move its cursor past the delivery that named the item. The next
+    /// event window of the stream reads each such item beside its deliveries' items, and a read
+    /// whose records are stored and which leaves none of the item's facts unread takes its
+    /// mark away ([`super::facts::FactsRun::unread_items`], which holds them during a run). An
+    /// earlier build ignores the field and drops it when it saves the file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) unread_items: BTreeMap<String, BTreeSet<u64>>,
 }
 
 /// The installation allowlist, never populated from an event alone.
@@ -166,7 +168,7 @@ impl State {
         self.comment_holds.remove(stream);
         self.comment_parents.remove(stream);
         self.events.remove(stream);
-        self.watch_tails.remove(stream);
+        self.unread_items.remove(stream);
     }
 
     /// Forgets every stream this run did not plan, such as a repository the app has left.
@@ -180,28 +182,8 @@ impl State {
         self.comment_parents
             .retain(|stream, _| planned.contains(&**stream));
         self.events.retain(|stream, _| planned.contains(&**stream));
-        self.watch_tails
-            .retain(|stream| planned.contains(stream.as_str()));
-    }
-
-    /// Notes whether `stream`'s next event window reads its whole watch list
-    /// ([`Self::watch_tails`]): it does once a read of the stream left an item's facts unread,
-    /// and no longer once a read of its whole watch list (`whole`) left none.
-    pub(super) fn note_watch_tail(
-        &mut self,
-        stream: &str,
-        collected: Option<&super::collect::Collected>,
-        whole: bool,
-    ) {
-        match collected {
-            Some(read) if read.facts_left => {
-                self.watch_tails.insert(stream.to_owned());
-            }
-            Some(read) if whole && read.stop.is_none() => {
-                self.watch_tails.remove(stream);
-            }
-            _ => {}
-        }
+        self.unread_items
+            .retain(|stream, _| planned.contains(&**stream));
     }
 
     pub(super) fn note_comment_coverage(

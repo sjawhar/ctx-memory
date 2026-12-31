@@ -50,13 +50,19 @@ impl<'a> Facts<'a> {
 }
 
 /// What one run's fact reads carry from repository to repository under the eligibility rule:
-/// the rule, the fact queries left, and the watch list.
+/// the rule, the fact queries left, the watch list, and the items whose facts are unread.
 pub(super) struct FactsRun<'a> {
     pub(super) rule: &'a SourceRule,
     pub(super) budget: FactsBudget,
     pub(super) watch: Watch,
     pub(super) first_unread: Option<(String, u64)>,
     pub(super) rules: BTreeMap<(String, String), RulesRead>,
+    /// Each stream's items whose facts a read left unread, which its next event window reads
+    /// though no delivery names them ([`super::cursor_state::State::unread_items`], which keeps
+    /// them between runs). Each read of an item marks it or takes its mark away
+    /// ([`follow_items`]), and a stream whose read stores nothing gives back the marks it had
+    /// before the read.
+    pub(super) unread_items: BTreeMap<String, BTreeSet<u64>>,
 }
 
 pub(super) enum RulesRead {
@@ -66,6 +72,26 @@ pub(super) enum RulesRead {
 }
 
 impl FactsRun<'_> {
+    /// The items of `stream` whose facts a read left unread ([`Self::unread_items`]).
+    pub(super) fn unread(&self, stream: &str) -> impl Iterator<Item = u64> + '_ {
+        self.unread_items.get(stream).into_iter().flatten().copied()
+    }
+
+    /// Marks item `number` of `stream` as one whose facts are unread, or takes its mark away.
+    pub(super) fn mark(&mut self, stream: &str, number: u64, unread: bool) {
+        if unread {
+            self.unread_items
+                .entry(stream.to_owned())
+                .or_default()
+                .insert(number);
+        } else if let Some(numbers) = self.unread_items.get_mut(stream) {
+            numbers.remove(&number);
+            if numbers.is_empty() {
+                self.unread_items.remove(stream);
+            }
+        }
+    }
+
     /// Saves the watch list for the next run, first forgetting each stream not in `streams`
     /// when the run knows every repository the app reads.
     pub(super) fn finish(mut self, streams: Option<&[String]>, dir: &Path) -> Result<()> {
@@ -176,7 +202,8 @@ impl ItemReads<'_> {
 /// read becomes a review-request record when its request needs the person, and an assigned
 /// record while it is open and assigned to the person; it stays on the watch list while a
 /// review is pending from the person, and leaves it otherwise, as an item GitHub no longer
-/// has does.
+/// has does. An item the read leaves a fact of unread is marked for the next read
+/// ([`FactsRun::unread_items`]), and one it reads in full loses its mark.
 pub(super) fn follow_items<C: GithubApi + ?Sized>(
     repo: &Repo,
     scheme: &str,
@@ -242,13 +269,15 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             }
             let Some(mut item) = item else {
                 facts.watch.forget(&stream, *number);
+                facts.mark(&stream, *number, false);
                 continue;
             };
             warn_hidden_reviewers(&mut followed, &stream, scheme, repo, &item);
             item.read_head = heads.remove(number);
             read_head_statuses(repo, &mut item, reader);
             let found = kind(&item, item.read_head.as_ref(), people);
-            if let Some(reason) = unread_reason(&item, &found) {
+            let reason = unread_reason(&item, &found);
+            if let Some(reason) = reason {
                 if matches!(reason, UnreadReason::RestBudget) {
                     left.held.insert(*number);
                 }
@@ -258,11 +287,15 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             followed.records.extend(item_records(
                 &item, &found, repo, scheme, person, window_end,
             ));
-            if watched(&item, person) {
+            let watching = watched(&item, person);
+            if watching {
                 facts.watch.keep_read(&stream, &item);
             } else {
                 facts.watch.forget(&stream, *number);
             }
+            let unread =
+                left.held.contains(number) || reason.is_some_and(|reason| readable(reason, reader));
+            facts.mark(&stream, *number, watching && unread);
             followed.facts.insert(*number, item);
         }
     }
@@ -299,6 +332,7 @@ fn prioritize_resume(asked: &mut [u64], stream: &str, watch: &Watch) {
 fn hold_chunk(facts: &mut FactsRun<'_>, stream: &str, chunk: &[u64], active: &BTreeSet<u64>) {
     for number in chunk.iter().filter(|number| active.contains(number)) {
         facts.watch.keep(stream, *number);
+        facts.mark(stream, *number, true);
     }
 }
 
@@ -440,6 +474,13 @@ fn read_head_statuses<C: GithubApi + ?Sized>(
     if reader.api.readiness_limited(reader.installation) {
         head.unread.get_or_insert(Wait::RequiredStatuses);
     }
+}
+
+/// Whether a later read can read the facts `reason` names: any but the required statuses of a
+/// token without the check permissions, which no read of that token reads.
+fn readable<C: GithubApi + ?Sized>(reason: UnreadReason, reader: &Reader<'_, C>) -> bool {
+    reason != UnreadReason::UnreadRequiredStatuses
+        || !reader.api.readiness_limited(reader.installation)
 }
 
 fn unread_reason(item: &ItemFacts, found: &Kind) -> Option<UnreadReason> {

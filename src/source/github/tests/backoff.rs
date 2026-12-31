@@ -336,6 +336,7 @@ fn facts_after_stop(stopped: bool, budget: u32) -> Result<FactObservation> {
         watch: Watch::load(&request.state_dir)?,
         first_unread: None,
         rules: BTreeMap::new(),
+        unread_items: BTreeMap::new(),
     };
     let mut governor = fake.governor(600, 0);
     let mut reader = Reader::new(&fake, 1, &mut governor);
