@@ -6,5 +6,6 @@ mod backlog;
 pub(crate) mod harness;
 mod lifecycle;
 mod replay;
+mod report;
 mod rounds;
 mod thread_extract;

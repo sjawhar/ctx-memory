@@ -41,17 +41,6 @@ def seconds_sum:
 # The shape of the record path a disposition or a note names.
 def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
 
-# Whether a line of the thread trial's settling map is `<record path><TAB><pointer>`, with, when
-# $joined is true, an optional field `joined`, as trial/c3-private.txt's lines may have, and
-# then an optional last field `expect=<status>[,<status>]...`, the statuses its record may end in.
-def settling_line($joined):
-	split("\t")
-	| (.[2:] | if $joined and .[0] == "joined" then .[1:] else . end) as $rest
-	| length >= 2
-	and (.[0] | record_path)
-	and (.[1] | test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$"))
-	and ($rest == [] or (($rest | length) == 1 and ($rest[0] | test("^expect=[a-z_]+(,[a-z_]+)*$"))));
-
 # The source-text wrappers a session wrote with nonce $nonce in the input text. An open tag is
 # `<untrusted-source-text-$nonce` and a close tag exactly `</untrusted-source-text-$nonce>`; each
 # close tag closes the last open tag not yet closed, as brackets do. `regions` are the closed
@@ -94,17 +83,10 @@ def minted_window_id: type == "string" and test("\\A[0-9]{8}T[0-9]{6}Z-[0-9A-Fa-
 # that extract's JSON lines: the `covered_through` of the thread's one `extract_end` line, when it
 # is a window id as the server mints one; null when the thread printed no such line or more than
 # one, or one whose `covered_through` has another shape (null for a held thread or a unit that
-# covers no window). Thread mode's runner moves the marker by it (threads.sh, extract_thread), and
-# the trial counts a thread done when it is a window.
+# covers no window). Thread mode's runner moves the marker by it (threads.sh, extract_thread).
 def extract_covered($key):
 	[.[] | select(.type == "extract_end" and .thread == $key)]
 	| if length == 1 and (.[0].covered_through | minted_window_id) then .[0].covered_through else null end;
-
-# The readings a run gives its threads, from an array of its JSON lines: thread mode prints an
-# `extract_again` line where it starts to read the threads held so far once more, so a thread
-# has at most one `extract_end` line in each reading, and extract_covered judges each alone.
-def readings:
-	reduce .[] as $line ([[]]; if $line.type == "extract_again" then . + [[]] else .[-1] += [$line] end);
 
 # The shape of a thread key that thread mode passes to `ctx extract`, one argument a key, and the
 # one `ctx extract` takes: a scheme of a lowercase letter, then lowercase letters, digits, `+`,

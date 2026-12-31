@@ -515,35 +515,10 @@ fn deleted_procedures(text: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// `text` without the Markdown section headed `heading`, which runs to the next heading of its
-/// level or higher.
-fn without_section(text: &str, heading: &str) -> String {
-    let level = heading.chars().take_while(|c| *c == '#').count();
-    let mut kept = String::new();
-    let mut inside = false;
-    for line in text.lines() {
-        let depth = line.chars().take_while(|c| *c == '#').count();
-        if line == heading {
-            inside = true;
-        } else if inside && depth > 0 && depth <= level && line[depth..].starts_with(' ') {
-            inside = false;
-        }
-        if !inside {
-            kept.push_str(line);
-            kept.push('\n');
-        }
-    }
-    kept
-}
-
-/// The trial driver's section of the deployment guide, which still describes the earlier thread
-/// mode's sessions: the trial driver moves onto `ctx extract` in its own change.
-const TRIAL_SECTION: &str = "### Measuring the thread ingest on a copy";
-
 /// The old thread-only procedures are gone, every remaining prompt, skill and guide reference has
 /// a target, and no kept file names a deleted procedure. Controls: a missing `threads.md` planted
-/// in a fixture is found while a real target is not, a planted deleted-procedure phrase is found,
-/// and one outside the trial driver's section is still found once that section is cut.
+/// in a fixture is found while a real target is not, and a planted deleted-procedure phrase is
+/// found.
 #[test]
 fn no_prompt_or_skill_references_a_missing_file() -> Result<()> {
     let root = scratch("extract-skill-links")?;
@@ -561,11 +536,8 @@ fn no_prompt_or_skill_references_a_missing_file() -> Result<()> {
         deleted_procedures("never one the thread-citation boundary forbids"),
         vec!["thread-citation boundary"]
     );
-    let guide = format!(
-        "## A\nthe cross-thread procedure\n{TRIAL_SECTION}\nrun-cycle.sh review\n### B\nkept\n"
-    );
     assert_eq!(
-        deleted_procedures(&without_section(&guide, TRIAL_SECTION)),
+        deleted_procedures("## A\nthe cross-thread procedure\n"),
         vec!["cross-thread procedure"]
     );
 
@@ -591,9 +563,7 @@ fn no_prompt_or_skill_references_a_missing_file() -> Result<()> {
     ] {
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
-            let name = entry.file_name();
-            let trial = name.to_string_lossy().starts_with("trial-");
-            if entry.file_type()?.is_file() && !trial {
+            if entry.file_type()?.is_file() {
                 files.push(entry.path());
             }
         }
@@ -602,7 +572,7 @@ fn no_prompt_or_skill_references_a_missing_file() -> Result<()> {
         let text = std::fs::read_to_string(&file)?;
         let missing = missing_references(&text, &skill)?;
         assert!(missing.is_empty(), "{}: {missing:?}", file.display());
-        let named = deleted_procedures(&without_section(&text, TRIAL_SECTION));
+        let named = deleted_procedures(&text);
         assert!(named.is_empty(), "{} names {named:?}", file.display());
     }
     Ok(())

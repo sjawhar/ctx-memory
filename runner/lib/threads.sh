@@ -114,13 +114,13 @@ release_window_thread() {
 
 # One extract invocation streams its output to the job log and retains it long enough to print
 # the alert's refused line for each model refusal. It writes to file $3 the window the thread's
-# ledger entry covers once it ended, by contract.jq's `extract_covered`, the one coverage rule
-# the trial also counts done threads by: the `covered_through` of the thread's one `extract_end`
-# line, when it has the shape of a window id as the server mints one. When it gives none (null
-# for a held thread or a unit that covers no window, no such line from an extract that failed or
-# was stopped first, or more than one), it writes the entry the server holds, which a replay does
-# not read. No other line gives coverage: the `message_end` lines carry none, and the human
-# `ctx extract:` lines carry text the model chose. The directory and FIFO belong to this worker.
+# ledger entry covers once it ended, by contract.jq's `extract_covered`, the one coverage rule:
+# the `covered_through` of the thread's one `extract_end` line, when it has the shape of a window
+# id as the server mints one. When it gives none (null for a held thread or a unit that covers no
+# window, no such line from an extract that failed or was stopped first, or more than one), it
+# writes the entry the server holds, which a replay does not read. No other line gives coverage:
+# the `message_end` lines carry none, and the human `ctx extract:` lines carry text the model
+# chose. The directory and FIFO belong to this worker.
 extract_thread() (
 	extract_dir="$(mktemp -d "${TMPDIR:-/tmp}/ctx-extract.XXXXXX")" || return 1
 	if ! mkfifo "$extract_dir/out"; then rmdir "$extract_dir"; return 1; fi
