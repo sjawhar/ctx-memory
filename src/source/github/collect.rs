@@ -1577,31 +1577,87 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             .flatten())
     }
 
+    /// Reads repository `owner/name` outside every budget, as discovery reads each repository
+    /// `public_repositories` names before the run's hello.
     pub(super) fn repository(&mut self, owner: &str, name: &str) -> Result<RepositoryRead> {
-        let mut retry = RetryRead::default();
+        // An unpaid read checks no budget, so it never stops for one.
         Ok(self
-            .discovery(|api, installation, _, rate_resend| {
-                if rate_resend {
-                    retry.restart_deadline();
+            .read_repository(owner, name, false)?
+            .unwrap_or_else(|stop| RepositoryRead::Unanswered(stop.count_reason().to_owned())))
+    }
+
+    /// Reads repository `owner/name` as [`Reader::repository`] does, and pays for each attempt
+    /// it sends as [`Reader::page`] does: from the reader's own budget, from the run's when the
+    /// reader charges it, and counted as `repository`. The outside reader reads a repository
+    /// for each the person's items are in, which anyone who names the person adds to, so its
+    /// limit must cover those reads. Returns the stop, and sends nothing, when a budget is spent
+    /// or the rate limit blocks the read.
+    pub(super) fn paid_repository(
+        &mut self,
+        owner: &str,
+        name: &str,
+    ) -> Result<Result<RepositoryRead, Stop>> {
+        self.read_repository(owner, name, true)
+    }
+
+    /// Reads repository `owner/name`, retrying a transient failure, and waiting out once a
+    /// refusal that protects GitHub's rate limit; a refusal it does not wait out, or a lasting
+    /// gateway failure, reads as no answer. A `paid` read pays for each attempt it sends.
+    fn read_repository(
+        &mut self,
+        owner: &str,
+        name: &str,
+        paid: bool,
+    ) -> Result<Result<RepositoryRead, Stop>> {
+        let refused = || {
+            RepositoryRead::Unanswered(
+                "GitHub refused the read to protect its rate limit".to_owned(),
+            )
+        };
+        let mut retry = RetryRead::default();
+        let mut retried = false;
+        loop {
+            if self.globally_stopped() {
+                return Ok(Ok(refused()));
+            }
+            if let Some(stop) = self.rest_blocked().filter(|_| paid) {
+                return Ok(Err(stop));
+            }
+            let answer = self
+                .api
+                .repository(self.installation, owner, name, retry.deadline());
+            if paid && !crate::api::client::expired_before_send(&answer) {
+                if self.charges_run {
+                    self.governor.charge();
                 }
-                loop {
-                    match api.repository(installation, owner, name, retry.deadline()) {
-                        Ok(read) => return Ok(read),
-                        Err(error) => match retry.again(api.transient_retries(), error, true) {
-                            Ok(_) => {}
-                            Err(error) if error.is::<Gateway>() => {
-                                return Ok(RepositoryRead::Unanswered(error.to_string()));
-                            }
-                            Err(error) => return Err(error),
-                        },
-                    }
+                if let Some(left) = &mut self.repository_budget {
+                    *left = left.saturating_sub(1);
                 }
-            })?
-            .unwrap_or_else(|| {
-                RepositoryRead::Unanswered(
-                    "GitHub refused the read to protect its rate limit".to_owned(),
-                )
-            }))
+                self.rest_counts.count_repository();
+            }
+            let error = match answer {
+                Ok(read) => return Ok(Ok(read)),
+                Err(error) => error,
+            };
+            if let Some(refusal) = error.downcast_ref::<Throttled>() {
+                if !self
+                    .governor
+                    .discovery_pause(self.installation, refusal, retried)
+                {
+                    return Ok(Ok(refused()));
+                }
+                retried = true;
+                retry.restart_deadline();
+                continue;
+            }
+            match retry.again(self.api.transient_retries(), error, true) {
+                Ok(_) => {}
+                Err(error) if error.is::<Gateway>() => {
+                    return Ok(Ok(RepositoryRead::Unanswered(error.to_string())));
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Sends a pre-pass query under the run's shared secondary-limit state.

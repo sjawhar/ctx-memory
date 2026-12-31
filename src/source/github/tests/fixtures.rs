@@ -617,6 +617,7 @@ fn run_with(
         api.get_log.borrow().len(),
         api.graphql_log.borrow().len(),
         api.logged.borrow().len(),
+        api.public_reads.borrow().len(),
     );
     let run = fetch_with_api(
         request,
@@ -634,14 +635,19 @@ fn run_with(
     let completed = run.is_ok();
     let outcome = session.finish(run);
     if completed {
-        assert_request_counts(api, offsets, &outcome)?;
+        assert_request_counts(api, offsets, config, &outcome)?;
     }
     Ok(outcome)
 }
 
+/// Checks the run's `request-counts` lines against what it sent: one line for each stream, a
+/// stop named exactly when the stream stopped, the `rest` counts summed over the lines as the
+/// pages sent charge them, and `repository` as the reads of a repository `config`'s
+/// `public_repositories` does not name, which the outside reader pays for.
 fn assert_request_counts(
     api: &FakeGithub,
-    (rest_offset, graphql_offset, event_offset): (usize, usize, usize),
+    (rest_offset, graphql_offset, event_offset, public_offset): (usize, usize, usize, usize),
+    config: &GithubConfig,
     outcome: &SourceOutcome,
 ) -> Result<()> {
     let mut streams = Vec::new();
@@ -680,6 +686,20 @@ fn assert_request_counts(
     }
     streams.sort();
     assert_eq!(streams, outcome.streams.keys().cloned().collect::<Vec<_>>());
+    let repository = rest.remove("repository").unwrap_or(0);
+    let listed: BTreeSet<String> = config
+        .public_repositories
+        .iter()
+        .map(|named| format!("{}/{}", named.owner, named.name).to_ascii_lowercase())
+        .collect();
+    let paid = api
+        .public_reads
+        .borrow()
+        .iter()
+        .skip(public_offset)
+        .filter(|(_, full_name)| !listed.contains(&full_name.to_ascii_lowercase()))
+        .count();
+    assert_eq!(repository, u32::try_from(paid)?);
     let mut sent = super::super::RestCounts::default();
     for url in api.get_log.borrow().iter().skip(rest_offset) {
         sent.charge(url);

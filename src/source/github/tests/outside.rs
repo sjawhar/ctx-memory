@@ -527,8 +527,8 @@ fn a_reached_limit_keeps_the_unread_items_for_the_next_run() -> Result<()> {
             vec![said(number * 10, MAINTAINER, "2026-10-26T12:00:00Z")],
         );
     }
-    // Three requests find the items; two are left to read them.
-    let config = outside_config(&json!({"request_budget": 5}))?;
+    // Three requests find the items and one reads their repository; two are left to read them.
+    let config = outside_config(&json!({"request_budget": 6}))?;
     let first = request(BTreeMap::new())?;
     let read = run(&fake, &first, &config)?;
 
@@ -755,8 +755,9 @@ fn watched_items_past_the_limit_take_turns() -> Result<()> {
         "example-upstream/tasks#43~2026-10-26T03:00:00Z~2026-12-01T00:00:00Z",
         "@2026-10-27T00:00:00Z"
     );
-    // Two searches and one page of the activity list leave one request: one item a run.
-    let config = outside_config(&json!({"request_budget": 4}))?;
+    // Two searches, one page of the activity list and the read of the items' repository leave
+    // one request: one item a run.
+    let config = outside_config(&json!({"request_budget": 5}))?;
     let mut request = request(BTreeMap::from([(STREAM.to_owned(), cursor.to_owned())]))?;
     let mut turns = Vec::new();
     for (from, end) in [
@@ -1365,5 +1366,168 @@ fn an_action_the_activity_list_names_again_is_not_read_again() -> Result<()> {
     assert!(again.error.is_none(), "{:?}", again.error);
     assert!(again.records.is_empty(), "{:?}", pointers(&again));
     assert_eq!(sent(&fake, "/issues/71/comments"), comment_reads);
+    Ok(())
+}
+
+/// The `rest` counts of the last `request-counts` line `fake` logged for `stream`, as JSON.
+fn counts_of(fake: &FakeGithub, stream: &str) -> Result<Value> {
+    let lines = fake.logged.borrow();
+    let rest = lines
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::RequestCounts {
+                stream: named,
+                rest,
+                ..
+            } if named == stream => Some(*rest),
+            _ => None,
+        })
+        .context("missing request-counts line")?;
+    Ok(serde_json::to_value(rest)?)
+}
+
+/// Each repository the lists name is asked of GitHub once a run, however many of its items they
+/// name, and the read is charged to the key's limit and counted as `repository`. Control: a run
+/// whose limit the lists spent asks it nothing, and holds the mark for the items it could not
+/// read.
+#[test]
+fn a_repository_read_is_charged_to_the_limit_and_counted() -> Result<()> {
+    let items = vec![
+        found(UPSTREAM, 91, "2026-10-26T10:00:00Z", false),
+        found(UPSTREAM, 92, "2026-10-26T11:00:00Z", false),
+    ];
+    let listing = |budget: u32| -> Result<(FakeGithub, SourceOutcome)> {
+        let fake = fake();
+        searched(&fake, false, START, WINDOW_END, items.clone())?;
+        searched(&fake, true, START, WINDOW_END, Vec::new())?;
+        active(&fake, Vec::new());
+        for number in [91, 92] {
+            follow_ups(&fake, &upstream(), number, false, Vec::new());
+        }
+        let config = outside_config(&json!({ "request_budget": budget }))?;
+        let outcome = run(&fake, &request(BTreeMap::new())?, &config)?;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        Ok((fake, outcome))
+    };
+
+    let (read, outcome) = listing(100)?;
+    assert_eq!(read.public_reads.borrow().len(), 1);
+    assert_eq!(counts_of(&read, STREAM)?.get("repository"), Some(&json!(1)));
+    assert_eq!(pointers(&outcome).len(), 2, "{:?}", pointers(&outcome));
+    // Two searches and one page of the activity list spend a limit of three.
+    let (spent, outcome) = listing(3)?;
+    assert!(spent.public_reads.borrow().is_empty());
+    assert!(outcome.records.is_empty(), "{:?}", pointers(&outcome));
+    assert!(stopped_of(&outcome, STREAM)?);
+    assert_eq!(lists_cursor(&outcome)?, format!("items=@{START}"));
+    Ok(())
+}
+
+/// A repository GitHub never answers, as it answers `451` for one blocked by law: its watched
+/// item is kept until its watch ends, an item whose watch ended is dropped, the window's words
+/// do not name it, and the mark moves, since no item a list named waits on it.
+#[test]
+fn a_repository_that_never_answers_lets_its_watches_end_and_the_mark_move() -> Result<()> {
+    let mut fake = fake();
+    fake.public.insert(
+        UPSTREAM.to_owned(),
+        (451, json!({"message": "Unavailable For Legal Reasons"})),
+    );
+    lists_quiet(&fake, OVERLAPPED, LATER_END)?;
+    let cursor = concat!(
+        "items=example-upstream/tasks#5~2026-10-26T12:00:00Z~2026-11-20T00:00:00Z,",
+        "example-upstream/tasks#6~2026-09-20T00:00:00Z~2026-10-20T00:00:00Z",
+        "@2026-10-27T00:00:00Z"
+    );
+    let mut request = request(BTreeMap::from([(STREAM.to_owned(), cursor.to_owned())]))?;
+    request.window_end = at(LATER_END)?;
+    let outcome = run(&fake, &request, &outside_config(&json!({}))?)?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(outcome.records.is_empty(), "{:?}", pointers(&outcome));
+    assert_eq!(
+        lists_cursor(&outcome)?,
+        concat!(
+            "items=example-upstream/tasks#5~2026-10-26T12:00:00Z~2026-11-20T00:00:00Z",
+            "@2026-10-27T00:15:00Z"
+        )
+    );
+    assert!(!stopped_of(&outcome, STREAM)?);
+    assert!(outcome
+        .warnings
+        .iter()
+        .all(|warning| !warning.message.contains("example-upstream")));
+    Ok(())
+}
+
+/// The run after one that held the mark for a repository GitHub gave no answer on reads the
+/// repository's item once GitHub answers, and moves the mark.
+#[test]
+fn the_run_after_a_repository_answers_again_reads_its_items() -> Result<()> {
+    let mut fake = fake();
+    fake.public.insert(
+        UPSTREAM.to_owned(),
+        (502, json!({"message": "Bad Gateway"})),
+    );
+    let item = found(UPSTREAM, 9, "2026-10-26T10:00:00Z", false);
+    searched(&fake, false, START, WINDOW_END, vec![item.clone()])?;
+    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    active(&fake, Vec::new());
+    follow_ups(
+        &fake,
+        &upstream(),
+        9,
+        false,
+        vec![said(901, MAINTAINER, "2026-10-26T10:00:00Z")],
+    );
+    let config = outside_config(&json!({}))?;
+    let first = request(BTreeMap::new())?;
+    let held = run(&fake, &first, &config)?;
+    assert!(held.records.is_empty(), "{:?}", pointers(&held));
+    assert_eq!(lists_cursor(&held)?, format!("items=@{START}"));
+
+    fake.public
+        .insert(UPSTREAM.to_owned(), shown(UPSTREAM, UPSTREAM_ID, false));
+    let second = next_request(&first, &held)?;
+    let from = "2026-10-25T18:00:00Z";
+    searched(&fake, false, from, LATER_END, vec![item])?;
+    searched(&fake, true, from, LATER_END, Vec::new())?;
+    let read = run(&fake, &second, &config)?;
+    assert!(read.error.is_none(), "{:?}", read.error);
+    assert!(pointers(&read).contains("github:example-upstream/tasks#9/comment/901"));
+    assert!(lists_cursor(&read)?.ends_with(&format!("@{LATER_END}")));
+    Ok(())
+}
+
+/// GitHub refuses the person's issue search twice to protect its rate limit: the run stores
+/// nothing, and holds the mark where the search began, so the next run searches again.
+#[test]
+fn a_search_github_refuses_holds_the_mark() -> Result<()> {
+    let fake = fake();
+    let refused = Page {
+        kind: PageKind::Throttled(crate::api::github::Throttled {
+            status: 403,
+            retry_after: Some(std::time::Duration::ZERO),
+            remaining: Some(4000),
+            resource: None,
+        }),
+        ..Page::default()
+    };
+    let issues = search_url(&api_base(), PERSON, false, at(START)?, at(WINDOW_END)?, &[]);
+    fake.page(&issues, refused);
+    searched(&fake, true, START, WINDOW_END, Vec::new())?;
+    active(&fake, Vec::new());
+    let outcome = run(
+        &fake,
+        &request(BTreeMap::new())?,
+        &outside_config(&json!({}))?,
+    )?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(outcome.records.is_empty(), "{:?}", pointers(&outcome));
+    assert!(stopped_of(&outcome, STREAM)?);
+    assert_eq!(stop_label(&fake, STREAM)?, Some("rest-throttled"));
+    assert_eq!(lists_cursor(&outcome)?, format!("items=@{START}"));
     Ok(())
 }

@@ -311,6 +311,11 @@ pub struct RestCounts {
     /// Pages of the configured person's public activity list ([`super::outside`]).
     #[serde(skip_serializing_if = "zero")]
     user_events: u32,
+    /// Reads of a repository the person's items are in, which say whether it is public
+    /// ([`super::outside`]). They are counted here, not by URL, since the client reads a
+    /// repository with a call of its own, not a page.
+    #[serde(skip_serializing_if = "zero")]
+    repository: u32,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes the field by reference.
@@ -335,9 +340,15 @@ impl RestCounts {
             self.other,
             self.search,
             self.user_events,
+            self.repository,
         ]
         .into_iter()
         .sum()
+    }
+
+    /// Counts one read of a repository the person's items are in.
+    pub(super) fn count_repository(&mut self) {
+        self.repository += 1;
     }
 
     /// Pagination links can name the same repository by numeric ID rather than owner and name,
@@ -419,6 +430,7 @@ impl std::ops::AddAssign for RestCounts {
             other: others,
             search,
             user_events,
+            repository,
         } = other;
         self.issue_feed += issue_feed;
         self.issue_comments += issue_comments;
@@ -434,6 +446,7 @@ impl std::ops::AddAssign for RestCounts {
         self.other += others;
         self.search += search;
         self.user_events += user_events;
+        self.repository += repository;
     }
 }
 
