@@ -3130,3 +3130,99 @@ fn a_codeowners_push_to_a_base_rereads_the_watched_items_on_it() -> Result<()> {
     )?;
     Ok(())
 }
+
+/// An issue opened more than a day before the stream is read from, which a label or a close
+/// carries, gives its text as history; one whose body an `edited` delivery's `changes` names
+/// gives it as new, and so does one a label and such an edit both carry, in either order. An
+/// `edited` delivery whose body was left out shows no `changes`, so its issue's text is new; one
+/// labeled whose body was left out is history. Control: a label on an issue opened an hour
+/// before is no history, and the window sends every text.
+#[test]
+fn an_old_issue_a_label_carries_is_history_and_an_edit_of_its_text_is_new() -> Result<()> {
+    scenario(
+        "an_old_issue_a_label_carries_is_history_and_an_edit_of_its_text_is_new",
+        |now| {
+            let written = now - TimeDelta::minutes(2);
+            let changed = stamp(now - TimeDelta::minutes(3));
+            let old = stamp(now - TimeDelta::days(90));
+            let opened = |number: u64, created: &str| {
+                with_field(issue(number, &changed), "created_at", json!(created))
+            };
+            let delivered = |key: &str, number: u64, body: Value| {
+                row(
+                    written,
+                    &format!("issue.{number}"),
+                    key,
+                    "issues",
+                    with_field(body, "repository", repository()),
+                )
+            };
+            let labeled = |number: u64, created: &str| {
+                json!({"action":"labeled", "issue":opened(number, created),
+                    "label":{"name":"widget"}})
+            };
+            let edited = |number: u64| {
+                json!({"action":"edited", "issue":opened(number, &old),
+                    "changes":{"body":{"from":"the first body"}}})
+            };
+            (
+                live(now),
+                vec![
+                    delivered("labeled-7", 7, labeled(7, &old)),
+                    delivered(
+                        "closed-8",
+                        8,
+                        json!({"action":"closed", "issue":opened(8, &old)}),
+                    ),
+                    delivered("edited-9", 9, edited(9)),
+                    delivered("labeled-10", 10, labeled(10, &old)),
+                    delivered("edited-10", 10, edited(10)),
+                    delivered("edited-11", 11, edited(11)),
+                    delivered("labeled-11", 11, labeled(11, &old)),
+                    delivered(
+                        "labeled-14",
+                        14,
+                        labeled(14, &stamp(now - TimeDelta::hours(1))),
+                    ),
+                    summarized(
+                        written,
+                        "issue.12",
+                        "edited-12",
+                        json!({"kind":"issue", "action":"edited", "number":"12"}),
+                    ),
+                    summarized(
+                        written,
+                        "issue.13",
+                        "labeled-13",
+                        json!({"kind":"issue", "action":"labeled", "number":"13"}),
+                    ),
+                ],
+            )
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            let old = stamp(now - TimeDelta::days(90));
+            let changed = stamp(now - TimeDelta::minutes(3));
+            for number in [12, 13] {
+                git.page(
+                    &object_url(&format!("issues/{number}")),
+                    page(vec![with_field(
+                        issue(number, &changed),
+                        "created_at",
+                        json!(old),
+                    )]),
+                );
+            }
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            let item = |number: u64| format!("{STREAM}#{number}");
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([7, 8, 9, 10, 11, 12, 13, 14].map(item)),
+                "control: the window sends every text"
+            );
+            assert_eq!(read.history, BTreeSet::from([7, 8, 13].map(item)));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}

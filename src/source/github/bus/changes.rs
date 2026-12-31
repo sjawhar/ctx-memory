@@ -9,10 +9,10 @@ use serde_json::Value;
 use crate::api::github::{api_base, Repo};
 use crate::record::Record;
 
-use super::super::collect::{excludes_issue, RepoWindow};
+use super::super::collect::{excludes_issue, is_history, RepoWindow};
 use super::super::cursor_state::{is_sha, rfc3339};
 use super::super::records::{
-    comment_built, commit_built, commits_url, compare_url, issue_built, pull_as_issue,
+    comment_built, commit_built, commits_url, compare_url, issue_built, item_time, pull_as_issue,
     push_as_commit, review_built, review_comment_built, Built,
 };
 use super::super::watch::Signals;
@@ -36,6 +36,13 @@ pub(in super::super) struct Projected {
     /// object, since it comes after them all.
     looked_up: BTreeSet<String>,
     pub(in super::super) numbers: BTreeSet<u64>,
+    /// The items whose text it holds as history ([`super::super::collect::Collected::history`]):
+    /// each one opened more than a day
+    /// ([`HISTORY_MARGIN`](super::super::collect::HISTORY_MARGIN)) before the time the stream is
+    /// read from that no delivery of the window shows its text edited in.
+    pub(in super::super) history: BTreeSet<String>,
+    /// The items a delivery of the window shows their text edited in.
+    edited: BTreeSet<String>,
     /// What the window says about watched items it does not name.
     pub(in super::super) signals: Signals,
     pub(in super::super) held: bool,
@@ -144,7 +151,8 @@ impl Projection<'_> {
         };
         if let Some(object) = item.object {
             self.add(projected, build(object, end), false);
-        } else if projected.looked_up.insert(pointer) {
+            note_text(projected, &item, &pointer, object, self.since);
+        } else if projected.looked_up.insert(pointer.clone()) {
             let lookup = item
                 .lookup(self.repo)
                 .context("GitHub omission marker does not name its follow-up")?;
@@ -166,6 +174,7 @@ impl Projection<'_> {
                     record.ts = record.ts.min(end);
                 }
                 self.add(projected, recovered, false);
+                note_text(projected, &item, &pointer, &object, self.since);
             }
         }
         Ok(())
@@ -265,12 +274,40 @@ pub(in super::super) fn belongs(object: &Value, repo: &Repo) -> bool {
         .is_none_or(|url| url.to_ascii_lowercase().contains(&place))
 }
 
+/// Notes the text `object` of `item`, of a stream read from `since`, as history when the item
+/// was opened more than a day ([`HISTORY_MARGIN`](super::super::collect::HISTORY_MARGIN)) before
+/// then and no delivery of the window edited its text: a label, a close or a new sub-issue moves
+/// the item's `updated_at` as an edit of its text does, and only an edit's `changes` tells the
+/// two apart.
+fn note_text(
+    projected: &mut Projected,
+    item: &Item<'_>,
+    pointer: &str,
+    object: &Value,
+    since: DateTime<Utc>,
+) {
+    if !matches!(item.kind, Kind::Issue | Kind::Pull | Kind::SubIssue) {
+        return;
+    }
+    if item.edits_text {
+        projected.history.remove(pointer);
+        projected.edited.insert(pointer.to_owned());
+    } else if !projected.edited.contains(pointer)
+        && item_time(object, "created_at").is_some_and(|opened| is_history(opened, since))
+    {
+        projected.history.insert(pointer.to_owned());
+    }
+}
+
 struct Item<'a> {
     action: &'a str,
     kind: Kind,
     number: u64,
     id: u64,
     object: Option<&'a Value>,
+    /// Whether the delivery edited its item's text: an `edited` one whose `changes` names the
+    /// body or the title, or an `edited` one whose body was left out, which shows no `changes`.
+    edits_text: bool,
 }
 
 impl<'a> Item<'a> {
@@ -289,6 +326,7 @@ impl<'a> Item<'a> {
                 number,
                 id: marker.object_id.parse().unwrap_or(0),
                 object: None,
+                edits_text: marker.action == "edited",
             }));
         }
         let Some(body) = &event.body else {
@@ -319,12 +357,18 @@ impl<'a> Item<'a> {
                 .context("GitHub delivery does not name its follow-up")?,
             None => item,
         };
+        let action = text(body, "action");
+        let edits_text = action == "edited"
+            && body.get("changes").is_some_and(|changes| {
+                changes.get("body").is_some() || changes.get("title").is_some()
+            });
         Ok(Some(Self {
-            action: text(body, "action"),
+            action,
             kind,
             number,
             id: object.get("id").and_then(Value::as_u64).unwrap_or(0),
             object: Some(object),
+            edits_text,
         }))
     }
 
