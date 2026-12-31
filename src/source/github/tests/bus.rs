@@ -2289,6 +2289,179 @@ fn a_rule_list_longer_than_its_page_marks_nothing_and_a_rule_without_a_field_mar
     Ok(())
 }
 
+/// A row of [`only_a_list_longer_than_its_page_and_no_other_gap_leaves_an_item_unmarked`]: a
+/// pull request, its head when the run reads one, and whether the run marks it.
+type CutRow = (u64, Value, Option<Value>, bool);
+
+/// The rows of [`only_a_list_longer_than_its_page_and_no_other_gap_leaves_an_item_unmarked`],
+/// each pull request waiting on the person alone as code owner.
+fn cut_list_rows() -> Result<Vec<CutRow>> {
+    use super::requests::{changed, fact_head, owner_pull, HEAD};
+    const ROLLUP: &str = "/commits/nodes/0/commit/statusCheckRollup";
+    const IS_REQUIRED: &str =
+        "/commits/nodes/0/commit/statusCheckRollup/contexts/nodes/0/isRequired";
+    const CONTEXT_PAGES: &str = "/commits/nodes/0/commit/statusCheckRollup/contexts/pageInfo";
+    let with = |value: Value, gaps: &[(&str, Value)]| -> Result<Value> {
+        gaps.iter().try_fold(value, |value, (pointer, gap)| {
+            changed(value, pointer, gap.clone())
+        })
+    };
+    let pull = |number: u64, gaps: &[(&str, Value)]| with(owner_pull(number), gaps);
+    // A head whose latest reviews GitHub cuts short, with `gaps`.
+    let head = |gaps: &[(&str, Value)]| -> Result<Option<Value>> {
+        let mut all = vec![(
+            "/latestOpinionatedReviews/pageInfo/hasNextPage",
+            json!(true),
+        )];
+        all.extend(gaps.iter().cloned());
+        Ok(Some(with(
+            fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+            &all,
+        )?))
+    };
+    let timeline = ("/timelineItems/pageInfo/hasPreviousPage", json!(true));
+    let on = |branch: &str| ("/baseRefName", json!(branch));
+    let page_two = json!({"hasNextPage": true, "hasPreviousPage": false, "endCursor": "page-2"});
+    Ok(vec![
+        (
+            61,
+            pull(61, &[("/assignees", Value::Null), on("cut")])?,
+            None,
+            true,
+        ),
+        (
+            62,
+            pull(62, &[])?,
+            head(&[(IS_REQUIRED, Value::Null)])?,
+            true,
+        ),
+        (63, pull(63, &[])?, head(&[(ROLLUP, Value::Null)])?, true),
+        (
+            64,
+            pull(64, &[])?,
+            head(&[("/mergeStateStatus", json!("UNKNOWN"))])?,
+            true,
+        ),
+        (
+            65,
+            pull(65, &[])?,
+            head(&[(CONTEXT_PAGES, page_two.clone())])?,
+            true,
+        ),
+        (66, pull(66, &[timeline.clone(), on("bad")])?, None, true),
+        (
+            67,
+            pull(67, &[])?,
+            head(&[(CONTEXT_PAGES, page_two)])?,
+            true,
+        ),
+        (71, pull(71, &[timeline])?, None, false),
+        (
+            72,
+            pull(72, &[("/assignees/pageInfo/hasNextPage", json!(true))])?,
+            None,
+            false,
+        ),
+        (
+            73,
+            pull(73, &[("/reviewRequests/pageInfo/hasNextPage", json!(true))])?,
+            None,
+            false,
+        ),
+        (74, pull(74, &[])?, head(&[])?, false),
+        (75, pull(75, &[on("cut")])?, None, false),
+    ])
+}
+
+/// Has `git` answer `rows`, the rules of branch `cut` with a next page, those of `bad` with one
+/// rule without its parameters, and 67's second page of check contexts without its cursor.
+fn answer_cut_list_rows(git: &FakeGithub, rows: &[CutRow]) {
+    use super::requests::HEAD;
+    let rules = |branch: &str| {
+        format!(
+            "{}/repos/example-org/tasks/rules/branches/{branch}?per_page=100",
+            api_base()
+        )
+    };
+    let rule = json!({"type":"pull_request","parameters":{"require_code_owner_review":true}});
+    let mut cut = page(vec![rule]);
+    cut.next = Some(format!("{}&page=2", rules("cut")));
+    git.page(&rules("cut"), cut);
+    git.page(&rules("bad"), page(vec![json!({"type":"pull_request"})]));
+    git.context_pages.borrow_mut().insert(
+        "example-org/tasks#67@page-2".to_owned(),
+        json!({"headRefOid": HEAD, "commits": {"nodes": [{"commit": {"oid": HEAD,
+            "statusCheckRollup": {"contexts": {"pageInfo": {"hasNextPage": false},
+            "nodes": [{"__typename": "CheckRun", "name": "lint", "status": "COMPLETED",
+                "conclusion": "SUCCESS", "completedAt": "2026-10-25T11:00:00Z",
+                "isRequired": false}]}}}}]}}),
+    );
+    for (number, item, head, _) in rows {
+        let key = format!("example-org/tasks#{number}");
+        git.items.borrow_mut().insert(key.clone(), item.clone());
+        if let Some(head) = head {
+            git.heads.borrow_mut().insert(key, head.clone());
+        }
+    }
+}
+
+/// A list longer than its page leaves an item unmarked only when it is the item's one gap: any
+/// gap a later read can fill marks it, whichever read finds the two ([`cut_list_rows`]). The
+/// gaps: null assignees beside a branch whose rules pass their page (61); latest reviews past
+/// their page beside a check without `isRequired` (62), a null check rollup (63), a merge state
+/// GitHub has not worked out (64), a second page of check contexts GitHub does not answer (65),
+/// or one it answers without its cursor, after which the contexts look whole (67); and a cut
+/// timeline beside a rule without its parameters (66). Each list past its page alone marks
+/// nothing (71 to 75). Every item stays on the watch list.
+#[test]
+fn only_a_list_longer_than_its_page_and_no_other_gap_leaves_an_item_unmarked() -> Result<()> {
+    let rows = cut_list_rows()?;
+    let numbers: Vec<u64> = rows.iter().map(|(number, ..)| *number).collect();
+    scenario(
+        "only_a_list_longer_than_its_page_and_no_other_gap_leaves_an_item_unmarked",
+        |now| {
+            let written = now - TimeDelta::minutes(4);
+            let comments = numbers
+                .iter()
+                .map(|issue| issue_comment(written, written - TimeDelta::seconds(5), *issue))
+                .collect();
+            (live(now), comments)
+        },
+        |now| {
+            let (mut request, git) = fixture(now)?;
+            answer_cut_list_rows(&git, &rows);
+            request.window_end = now - TimeDelta::minutes(3);
+            run(&git, &request, &watching_config())?;
+            let heads_read: BTreeSet<u64> = numbers
+                .iter()
+                .copied()
+                .filter(|number| served::head_reads(&git, "tasks", *number) > 0)
+                .collect();
+            assert_eq!(
+                (
+                    heads_read,
+                    [65, 67].map(|number| context_page_reads(&git, number)),
+                    marked(&request, STREAM)?,
+                    super::requests::watched_numbers(&request)?
+                ),
+                (
+                    BTreeSet::from([62, 63, 64, 65, 67, 74]),
+                    [1, 1],
+                    rows.iter()
+                        .filter(|(.., marks)| *marks)
+                        .map(|(number, ..)| *number)
+                        .collect(),
+                    numbers.clone()
+                ),
+                "the pull requests whose heads were read, the reads of the second context pages \
+                 of 65 and 67, the marks and the watch list"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
 /// Page `page` of a head's check contexts as GitHub answers it: one check the branch does not
 /// require, and a page after it when `more`.
 fn context_page(page: u32, more: bool) -> Value {

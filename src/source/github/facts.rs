@@ -520,21 +520,25 @@ fn read_head_statuses<C: GithubApi + ?Sized>(
     }
 }
 
-/// Whether a later read can read the facts `reason` names of `item`: not a list longer than the
-/// one page its read asks for, which every read asks for the same page of: the item query's
-/// lists or the branch's rules ([`Completeness::Cut`]), or the head's latest reviews when they
-/// are what is missing ([`HeadFacts::cut`]); nor the required statuses of a token ctx minted
-/// itself without the check permissions, which no read of that token reads. A token from the
-/// secret is never taken for one without them, so an item whose statuses GitHub refuses it
-/// stays marked.
+/// Whether a later read can read the facts `reason` names of `item`. It cannot when a list
+/// longer than the one page its read asks for, which every read asks for the same page of, is
+/// the item's one gap: the item query's lists or the branch's rules ([`Completeness::Cut`]),
+/// or the head's latest reviews ([`HeadFacts::cut`]), with no reason of the head's own; nor
+/// for the required statuses of a token ctx minted itself without the check permissions,
+/// which no read of that token reads. A token from the secret is never taken for one without
+/// them, so an item whose statuses GitHub refuses it stays marked.
 fn readable<C: GithubApi + ?Sized>(
     item: &ItemFacts,
     reason: UnreadReason,
     reader: &Reader<'_, C>,
 ) -> bool {
-    let cut = matches!(item.completeness, Completeness::Cut(_))
-        || (reason == UnreadReason::IncompleteFacts
-            && item.read_head.as_ref().is_some_and(|head| head.cut));
+    // A cut item gets no head read (`needs_head`), so its reason is its cut's own.
+    let cut = item
+        .read_head
+        .as_ref()
+        .map_or(matches!(item.completeness, Completeness::Cut(_)), |head| {
+            head.cut && head.unread.is_none() && reason == UnreadReason::IncompleteFacts
+        });
     !cut && (reason != UnreadReason::UnreadRequiredStatuses
         || !reader.api.readiness_limited(reader.installation))
 }
@@ -654,11 +658,14 @@ fn read_branch_rules<C: GithubApi + ?Sized>(
                 }
                 item.rules = Some(combined);
             }
-            RulesRead::Unavailable => {}
             RulesRead::Incomplete(reason) => {
                 item.completeness = Completeness::Incomplete(*reason);
             }
-            RulesRead::Cut => item.completeness = Completeness::Cut(Wait::BranchRules),
+            // A gap the item query left marks the item still.
+            RulesRead::Cut if item.completeness == Completeness::Complete => {
+                item.completeness = Completeness::Cut(Wait::BranchRules);
+            }
+            RulesRead::Unavailable | RulesRead::Cut => {}
         }
     }
 }

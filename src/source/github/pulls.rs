@@ -207,7 +207,8 @@ pub(super) struct HeadFacts {
     /// when the branch's rules, read in full, name none.
     pub(super) no_checks: bool,
     /// The list of latest reviews is longer than the one page the head query asks for, which
-    /// every later head read asks for again, so no read makes the head complete.
+    /// every later head read asks for again, and is the head's one gap: its checks are read in
+    /// full and its merge state is worked out. A head with no check is not cut.
     pub(super) cut: bool,
     pub(super) unread: Option<Wait>,
     /// How many later pages of the head's check contexts the read got; the first page comes
@@ -693,7 +694,8 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         .filter(|context| context.get("isRequired").and_then(Value::as_bool) == Some(true))
         .filter_map(|context| required_check(context))
         .collect();
-    let reviews_read = complete(node, "latestOpinionatedReviews")
+    let reviews_page = page(node, "latestOpinionatedReviews");
+    let reviews_read = reviews_page.is_some()
         && reviews.len() == nodes(node, "latestOpinionatedReviews").count()
         && reviews.iter().all(|review| review.at.is_some());
     let on_head = commit.and_then(|commit| commit.get("oid")) == node.get("headRefOid");
@@ -719,14 +721,17 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
                 Some("CheckRun" | "StatusContext")
             ) && context.get("isRequired").is_some_and(Value::is_boolean)
         });
+    let merge_state =
+        optional_text(node, "mergeStateStatus").map(|state| MergeState::parse(&state));
+    let whole = reviews_page == Some(true);
     Ok(HeadFacts {
         head: text(node, "headRefOid")?.to_owned(),
         reviews,
         required,
-        complete,
-        merge_state: optional_text(node, "mergeStateStatus").map(|state| MergeState::parse(&state)),
-        no_checks,
-        cut: page(node, "latestOpinionatedReviews") == Some(false),
+        complete: complete && whole,
+        cut: !whole && complete && !matches!(merge_state, None | Some(MergeState::NotComputed)),
+        merge_state,
+        no_checks: no_checks && whole,
         unread: None,
         context_pages: 0,
     })
