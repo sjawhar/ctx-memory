@@ -11,6 +11,11 @@
 //! patterns name is neither read nor named. A window's warning names one GitHub refuses, or
 //! gives no answer on, by no name: GitHub gave no id to check against the excluded ones, so only
 //! the job log names it ([`crate::source::Warning::detail`]).
+//!
+//! A repository `public_repositories_from_events` names as well, which must be one
+//! `public_repositories` names, is read from the GitHub event store as an installed one is
+//! ([`super::bus::Run::select`]), under the same budgets, reading order, rule, watch list and
+//! fact reads as any public one.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -84,6 +89,21 @@ impl<'de> Deserialize<'de> for Named {
         Self::parse(&text)
             .map_err(|error| de::Error::custom(format!("public_repositories names {error}")))
     }
+}
+
+/// Reads the `public_repositories_from_events` key, each entry an `owner/name`
+/// ([`Named::parse`]), so an entry it refuses is named under that key.
+pub(super) fn served_names<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Named>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .iter()
+        .map(|text| {
+            Named::parse(text).map_err(|error| {
+                de::Error::custom(format!("public_repositories_from_events names {error}"))
+            })
+        })
+        .collect()
 }
 
 /// What became of one repository the key names.

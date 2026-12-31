@@ -9,7 +9,9 @@
 //!
 //! A public repository that no installation lists is read when `public_repositories` names it,
 //! with the first installation's token, as GitHub lets any token read public data ([`public`]):
-//! no other token, permission or installation is needed, and no organization is searched.
+//! no other token, permission or installation is needed, and no organization is searched. One
+//! that `public_repositories_from_events` names too, whose deliveries the event store holds
+//! because another installation of the webhook app sends them, is read from the store.
 //!
 //! The run reads the repositories the installations list from the GitHub event store
 //! (`CTX_GITHUB_EVENTS_URL`): one paged `ClickHouse` window covers the configured
@@ -26,8 +28,11 @@
 //! delivery with no body and nothing that names its object, or naming more objects to read
 //! alone than the request budget covers; the facts of the items a delivery names; the object
 //! a delivery names without the body a record needs; and the commits of a push the delivery
-//! truncates or that starts a branch. Public repositories that no installation lists are read through
-//! REST as before.
+//! truncates or that starts a branch. A public repository the store serves is read so too, and
+//! through REST besides when GitHub's pre-pass shows a change the store holds no delivery for.
+//! Other public repositories that no installation lists are read through REST as before, and
+//! the first run after the store stops serving one reads from ten minutes before where the
+//! store's read ended ([`after_the_lane`]).
 //!
 //! For those REST reads the run guards the App's rate limit, which other clients of the App
 //! share, three ways. A GraphQL pre-pass asks, for 50 public repositories a query, when each
@@ -206,6 +211,14 @@ pub(super) struct GithubConfig {
     /// token as an installed one is read.
     #[serde(default)]
     public_repositories: Vec<public::Named>,
+    /// Those of `public_repositories`, in any case, whose webhook deliveries the GitHub event
+    /// store holds because another installation of the webhook app sends them: each is read
+    /// from the store as an installed repository is, and through REST only where the store
+    /// cannot serve it or is not shown to hold it ([`bus::Run::select`]). The budgets, the
+    /// reading order, the eligibility rule, the watch list and the fact reads stay a public
+    /// repository's.
+    #[serde(default, deserialize_with = "public::served_names")]
+    public_repositories_from_events: Vec<public::Named>,
     #[serde(default)]
     repository_comment_reads: Vec<String>,
     /// The configured person's issues and pull requests in public repositories that no
@@ -279,6 +292,7 @@ pub(super) fn parse_config(value: &Value) -> Result<GithubConfig> {
             agent_signatures: Vec::new(),
             facts_query_budget: DEFAULT_FACTS_QUERIES,
             public_repositories: Vec::new(),
+            public_repositories_from_events: Vec::new(),
             repository_comment_reads: Vec::new(),
             outside_items: None,
         });
@@ -292,6 +306,18 @@ pub(super) fn parse_config(value: &Value) -> Result<GithubConfig> {
     }
     if let Some(settings) = &config.outside_items {
         settings.check(config.person_login.as_deref())?;
+    }
+    if let Some(stray) = config
+        .public_repositories_from_events
+        .iter()
+        .find(|served| {
+            !config
+                .public_repositories
+                .iter()
+                .any(|named| named.stream().eq_ignore_ascii_case(&served.stream()))
+        })
+    {
+        bail!("public_repositories_from_events names {stray}, which public_repositories does not");
     }
     Ok(config)
 }
@@ -506,6 +532,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         repos,
         public_ids,
         uninstalled_ids,
+        served_ids,
         withheld,
         any_throttled,
         listing_unread,
@@ -516,14 +543,23 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     } = planned;
     let rule = config.rule()?;
     let asked = rule.as_ref().map_or(Asked::All, |_| Asked::ItemsOnly);
-    // The lane says what changed in an installed repository; only public ones are asked.
+    // The lane says what changed in an installed repository; only public ones are asked, and
+    // of those the store serves, when they last changed ([`bus::Run::select`]).
     let public: Vec<_> = repos
         .iter()
         .filter(|(_, repo)| uninstalled_ids.contains(&repo.id))
         .cloned()
         .collect();
-    let unchanged =
-        unchanged_repositories(&public, request, &state, api, out.sink, asked, governor)?;
+    let prepass = unchanged_repositories(
+        &public,
+        &served_ids,
+        request,
+        &state,
+        api,
+        out.sink,
+        asked,
+        governor,
+    )?;
     if rule.is_some() {
         for gap in listing_unread {
             (out.log)(Event::FactsUnread(gap));
@@ -556,11 +592,13 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         &mut RepositoryPass {
             repos: &repos,
             public_ids: &public_ids,
-            unchanged: &unchanged,
+            unchanged: &prepass.unchanged,
+            changed: &prepass.changed,
             start,
             repo_budget: config.repo_budget,
             config,
             uninstalled_ids: &uninstalled_ids,
+            served_ids: &served_ids,
             events,
         },
         &hold,
@@ -691,7 +729,7 @@ fn plan_event_run<C: GithubApi + ?Sized>(
             reuse,
         },
     )?;
-    let batch = if let Some((batch, _)) = options {
+    let mut batch = if let Some((batch, _)) = options {
         batch
     } else {
         let repos = planned
@@ -702,6 +740,14 @@ fn plan_event_run<C: GithubApi + ?Sized>(
         let reads = window.reads(request, &planned.state, repos.clone());
         bus::read_lane(lane, window, reads, bus::owners(repos))?
     };
+    // Only the listings say which public repositories the store serves, and by which ids, so
+    // those are read once the run is planned, each by itself.
+    let served = planned
+        .repos
+        .iter()
+        .filter(|(_, repo)| planned.served_ids.contains(&repo.id))
+        .map(|(_, repo)| repo);
+    bus::read_served(lane, window, request, &planned.state, served, &mut batch)?;
     Ok((planned, batch))
 }
 
@@ -764,10 +810,15 @@ struct RepositoryPass<'a> {
     repos: &'a [(u64, Repo)],
     public_ids: &'a BTreeSet<u64>,
     unchanged: &'a BTreeMap<String, Option<String>>,
+    /// When GitHub's pre-pass says each public repository the store serves last changed, by
+    /// stream ([`activity::Prepass::changed`]).
+    changed: &'a BTreeMap<String, Option<chrono::DateTime<chrono::Utc>>>,
     start: usize,
     repo_budget: u32,
     config: &'a GithubConfig,
     uninstalled_ids: &'a BTreeSet<u64>,
+    /// The public repositories among `uninstalled_ids` the run reads from the event store.
+    served_ids: &'a BTreeSet<u64>,
     events: bus::Run,
 }
 
@@ -777,13 +828,26 @@ impl<'a> RepositoryPass<'a> {
         self.repo_budget.min(self.config.request_budget)
     }
 
-    fn comment_mode(&self, repo: &Repo, stream: &str) -> collect::CommentMode<'a> {
+    /// How the run reads `repo`'s comments, `unchanged` when the pre-pass found its stream so.
+    fn comment_mode(
+        &self,
+        repo: &Repo,
+        unchanged: Option<&'a Option<String>>,
+    ) -> collect::CommentMode<'a> {
         if self.config.reads_repository_comments(repo) {
-            collect::CommentMode::Repository {
-                unchanged: self.unchanged.get(stream),
-            }
+            collect::CommentMode::Repository { unchanged }
         } else {
             collect::CommentMode::Item
+        }
+    }
+
+    /// What GitHub's pre-pass says of when `stream`, a public repository the store serves,
+    /// last changed.
+    fn changed(&self, stream: &str) -> bus::Changed {
+        match self.changed.get(stream) {
+            None => bus::Changed::Unknown,
+            Some(None) => bus::Changed::Never,
+            Some(Some(at)) => bus::Changed::At(*at),
         }
     }
 }
@@ -820,23 +884,30 @@ fn read_repositories<C: GithubApi + ?Sized>(
         let stream = stream_id(repo);
         let kept = state.skip(&stream, request.cursors.get(&stream).map(String::as_str));
         let mut reader = Reader::for_repository(api, *installation, governor, pass.repo_budget);
-        let comment_mode = pass.comment_mode(repo, &stream);
+        let served = pass.served_ids.contains(&repo.id);
+        let from_rest = pass.uninstalled_ids.contains(&repo.id) && !served;
+        let after_lane = if from_rest {
+            after_the_lane(request, &state.events, repo)
+        } else {
+            None
+        };
+        // The pre-pass compared GitHub with the cursor, not with where the REST read starts.
+        let unchanged = pass.unchanged.get(&stream).filter(|_| after_lane.is_none());
+        let comment_mode = pass.comment_mode(repo, unchanged);
         let blocked = reader.stop_reason();
-        let head = pass
-            .unchanged
-            .get(&stream)
-            .filter(|_| comment_mode == collect::CommentMode::Item);
+        let head = unchanged.filter(|_| comment_mode == collect::CommentMode::Item);
         let watched = if blocked.is_none() {
             watched_items(facts, &stream)
         } else {
             Vec::new()
         };
-        let selection = if pass.uninstalled_ids.contains(&repo.id) {
+        let selection = if from_rest {
             None
         } else {
-            let selected = pass
-                .events
-                .select(repo, request, &state.events, pass.requests());
+            let changed = served.then(|| pass.changed(&stream));
+            let selected =
+                pass.events
+                    .select(repo, request, &state.events, pass.requests(), changed);
             let end = selected.end;
             Some((selected, end))
         };
@@ -865,32 +936,41 @@ fn read_repositories<C: GithubApi + ?Sized>(
                 *to,
                 facts,
                 &mut reader,
+                served,
             )
         } else {
-            if let Some(why) = selection
+            let why = selection
                 .as_ref()
-                .and_then(|(selected, _)| selected.fallback)
-            {
+                .and_then(|(selected, _)| selected.fallback);
+            if let Some(why) = why {
                 (out.log)(Event::RestFeed {
                     stream: stream.clone(),
                     why,
                 });
             }
-            refresh_installation(api, &mut reading, *installation).and_then(|()| {
-                collect_repo(
-                    repo,
-                    collect::RepoWindow {
-                        request,
-                        exclusion: hold.exclusion,
-                        comment_mode,
-                    },
-                    kept,
-                    facts,
-                    &mut reader,
-                    (comment_mode != collect::CommentMode::Item)
-                        .then(|| state.comment_parents.entry(stream.clone()).or_default()),
-                )
-            })
+            let window = collect::RepoWindow {
+                request: after_lane.as_ref().unwrap_or(request),
+                exclusion: hold.exclusion,
+                comment_mode,
+            };
+            refresh_installation(api, &mut reading, *installation)
+                .and_then(|()| {
+                    collect_repo(
+                        repo,
+                        window,
+                        kept.filter(|_| after_lane.is_none()),
+                        facts,
+                        &mut reader,
+                        (comment_mode != collect::CommentMode::Item)
+                            .then(|| state.comment_parents.entry(stream.clone()).or_default()),
+                    )
+                })
+                .map(|mut collected| {
+                    if why == Some(bus::STORE_SILENT) {
+                        collected.warnings.push(store_silent());
+                    }
+                    collected
+                })
         };
         let counts = (reader.rest_counts, reader.graphql_items);
         let (event_count, checkpoint) = events_checkpoint(
@@ -930,6 +1010,16 @@ fn read_repositories<C: GithubApi + ?Sized>(
             }
             _ => collected,
         };
+        // The store's checkpoint names the cursor its last read published, and so where the
+        // next run would read REST from less [`bus::OVERLAP`]; once REST moves the cursor on,
+        // the checkpoint names a cursor the stream no longer holds.
+        if after_lane.is_some()
+            && collected
+                .as_ref()
+                .is_ok_and(|collected| request.cursors.get(&stream) != Some(&collected.cursor))
+        {
+            state.events.remove(&stream);
+        }
         let facts_held = blocked.is_none() && matches!(facts, Facts::Held);
         state.note_comment_coverage(&stream, comment_mode, collected.as_ref().ok(), out.log);
         log_request_counts(
@@ -954,6 +1044,8 @@ fn read_repositories<C: GithubApi + ?Sized>(
     Ok(first_stopped)
 }
 
+/// Reads `repo`'s deliveries `selected` names to `to`. A public repository the store serves
+/// (`served`) reads the facts of its whole watch list too, as its REST read did.
 fn collect_bus_repo<C: GithubApi + ?Sized>(
     repo: &Repo,
     window: collect::RepoWindow<'_>,
@@ -961,6 +1053,7 @@ fn collect_bus_repo<C: GithubApi + ?Sized>(
     to: chrono::DateTime<chrono::Utc>,
     facts: &mut Facts<'_>,
     reader: &mut Reader<'_, C>,
+    served: bool,
 ) -> Result<Collected> {
     let cursor = window
         .request
@@ -983,11 +1076,64 @@ fn collect_bus_repo<C: GithubApi + ?Sized>(
         cursor,
         facts,
         reader,
+        served,
     )?;
     if event_complete(&collected) && !matches!(facts, Facts::Held) {
         collected.cursor = selected.cursor(to, head);
     }
     Ok(collected)
+}
+
+/// The request to read `repo`, a public repository the store no longer serves, through REST
+/// with, when the store's read published its cursor (its checkpoint in `saved` names that
+/// cursor): its cursor moved back to [`bus::OVERLAP`] before where the store's read ended. A
+/// change shortly before that end whose delivery the store wrote after it would have reached
+/// the store's next read; the REST feed, which lists what changed since the cursor's time,
+/// lists it from there. What the store's read stored comes again as the same version, which
+/// the fetch takes as delivered again. `None` for any other repository, and for a cursor part
+/// way through a read, which REST resumes as it is.
+fn after_the_lane(
+    request: &FetchRequest,
+    saved: &BTreeMap<String, cursor_state::EventCursor>,
+    repo: &Repo,
+) -> Option<FetchRequest> {
+    let stream = stream_id(repo);
+    let checkpoint = saved
+        .get(&stream)
+        .filter(|saved| request.cursors.get(&stream) == Some(&saved.cursor))?;
+    let position = bus::position(request, repo)?;
+    if position.after.is_some()
+        || position.past != 0
+        || position.reading.is_some()
+        || position.rewound
+        || position.resume != position.stored
+    {
+        return None;
+    }
+    let from = position.stored.min(checkpoint.to) - bus::OVERLAP;
+    let cursor = Position {
+        resume: from,
+        stored: from,
+        after: None,
+        past: 0,
+        head: position.head,
+        reading: None,
+        rewound: false,
+    }
+    .cursor();
+    let mut moved = request.clone();
+    moved.cursors.insert(stream, cursor);
+    Some(moved)
+}
+
+/// The warning of a public repository the store serves whose read went through its REST feed
+/// because GitHub shows a change the store holds no delivery for ([`bus::STORE_SILENT`]): a
+/// key that names it by mistake, or a store that stopped receiving it, costs the REST feed on
+/// every run, so the deployment is told.
+fn store_silent() -> Warning {
+    Warning::new(
+        "public_repositories_from_events names this repository, but the GitHub event store holds no delivery of a change GitHub shows in it, so this run read it through its REST feed; check that another installation of the webhook app sends its deliveries",
+    )
 }
 
 fn events_checkpoint(

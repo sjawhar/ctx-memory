@@ -12,6 +12,8 @@ use axum::{
 };
 use chrono::{TimeDelta, Timelike};
 
+mod served;
+
 use super::super::bus::{Batch, Lane, Liveness, Store, Window, CATCH_UP, OVERLAP};
 use super::super::records::{
     comment_built, commit_built, issue_built, review_built, review_comment_built, Built,

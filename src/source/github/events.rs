@@ -470,8 +470,8 @@ pub enum Event {
         graphql_items: u32,
         stopped: Option<&'static str>,
     },
-    /// The run reads an installed repository through the REST feed, and why the lane cannot
-    /// serve it.
+    /// The run reads an installed repository, or a public one the event store serves, through
+    /// the REST feed, and why the lane cannot serve it.
     RestFeed {
         stream: String,
         why: &'static str,

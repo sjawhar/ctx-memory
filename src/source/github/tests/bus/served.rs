@@ -1,0 +1,698 @@
+//! The `public_repositories_from_events` key: a public repository whose deliveries the GitHub
+//! event store holds, because another installation of the webhook app sends them, is read from
+//! the store as an installed one is, and through REST only for the objects a delivery names and
+//! where the store cannot serve it. GitHub's pre-pass tells a quiet repository from one the store
+//! holds nothing of, and a switch of the key either way loses nothing.
+
+use super::*;
+
+const UPSTREAM: &str = "github:example-upstream/tasks";
+/// The id [`public_github`] gives the first public repository.
+const UPSTREAM_ID: u64 = 5001;
+/// The installation of the webhook app that sends the public repository's deliveries, which
+/// the source does not read.
+const OTHER_INSTALLATION: u64 = 77;
+
+fn upstream() -> Repo {
+    Repo {
+        id: UPSTREAM_ID,
+        ..repo("example-upstream", "tasks")
+    }
+}
+
+fn upstream_repository() -> Value {
+    json!({"id":UPSTREAM_ID, "name":"tasks", "full_name":"example-upstream/tasks",
+        "default_branch":"main", "owner":{"login":"example-upstream"}})
+}
+
+/// A delivery of the public repository with GitHub's body: comment `id` on issue 7, which
+/// changed at `changed` and which the store wrote at `written`.
+fn upstream_comment(written: DateTime<Utc>, changed: DateTime<Utc>, id: u64) -> Value {
+    delivery(
+        written,
+        &format!("example-upstream.tasks.issue.7.comment.{id}"),
+        &format!("upstream-comment-{id}"),
+        "issue_comment",
+        json!({"action":"created", "issue":{"number":7}, "repository":upstream_repository(),
+            "installation":{"id":OTHER_INSTALLATION}, "comment":comment(id, &stamp(changed))}),
+    )
+}
+
+/// A delivery of the public repository that carries no body, only the listener's summary that
+/// names comment `id` on issue 7.
+fn upstream_summary(written: DateTime<Utc>, id: u64) -> Value {
+    let summary = json!({"kind":"comment", "action":"created", "number":"7",
+        "parent_kind":"issue", "repo":"example-upstream/tasks", "repository_id":UPSTREAM_ID.to_string(),
+        "installation_id":OTHER_INSTALLATION.to_string(),
+        "url":format!("https://github.com/example-upstream/tasks/issues/7#issuecomment-{id}")});
+    json!({"subject":format!("notifications.github.example-upstream.tasks.issue.7.comment.{id}"),
+        "written_at_text":written.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+        "body":json!({"source":"github", "source_event_id":format!("summary-{id}"),
+            "dedupe_key":format!("github.summary-{id}"), "issued_at":written.timestamp_millis(),
+            "payload":summary.to_string()}).to_string()})
+}
+
+/// A GitHub whose installation 1 lists nothing and which shows the public repository, a
+/// request whose cursor for it is `cursor`, and a configuration that reads it, from the store
+/// when `served`.
+fn served(
+    now: DateTime<Utc>,
+    cursor: DateTime<Utc>,
+    from_store: bool,
+) -> Result<(TestRequest, FakeGithub, GithubConfig)> {
+    let git = public_github(&[&upstream()]);
+    let mut request = request(BTreeMap::from([(UPSTREAM.to_owned(), stamp(cursor))]))?;
+    request.window_end = now;
+    let mut config = reading_public(config(vec![1], 600, 0), &[&upstream()])?;
+    if from_store {
+        config
+            .public_repositories_from_events
+            .clone_from(&config.public_repositories);
+    }
+    Ok((request, git, config))
+}
+
+/// The REST reads of the public repository's issue 7 as GitHub answers them: the issues feed
+/// since each of `since` lists the issue, changed at `changed`, and its comments are `comments`.
+fn rest_issue(
+    git: &FakeGithub,
+    since: &[DateTime<Utc>],
+    changed: DateTime<Utc>,
+    comments: Vec<Value>,
+) {
+    let base = api_base();
+    for since in since {
+        git.page(
+            &issues_url(&base, &upstream(), &stamp(*since)),
+            page(vec![issue(7, &stamp(changed))]),
+        );
+    }
+    git.page(&issue_comments_url(&base, &upstream(), 7), page(comments));
+    git.page(&head_url(&base, &upstream()), page(Vec::new()));
+}
+
+fn comment_url(id: u64) -> String {
+    format!(
+        "{}/repos/example-upstream/tasks/issues/comments/{id}",
+        api_base()
+    )
+}
+
+/// The record of `pointer` in `outcome`, as JSON.
+fn record_of(outcome: &SourceOutcome, pointer: &str) -> Result<Value> {
+    let record = outcome
+        .records
+        .iter()
+        .find(|record| record.pointer == pointer)
+        .with_context(|| format!("no record {pointer}"))?;
+    Ok(serde_json::to_value(record)?)
+}
+
+/// A new comment arrives from the store, and the only REST read is of the object its
+/// delivery names, since the delivery carries no body.
+#[test]
+fn a_served_repository_reads_a_new_comment_from_the_store() -> Result<()> {
+    scenario(
+        "served::a_served_repository_reads_a_new_comment_from_the_store",
+        |now| {
+            (
+                live(now),
+                vec![upstream_summary(now - TimeDelta::minutes(2), 8)],
+            )
+        },
+        |now| {
+            let (request, git, config) = served(now, now - TimeDelta::minutes(5), true)?;
+            git.page(
+                &comment_url(8),
+                page(vec![comment(8, &stamp(now - TimeDelta::minutes(3)))]),
+            );
+            git.changed(&upstream(), &stamp(now - TimeDelta::minutes(3)));
+            let read = run(&git, &request, &config)?;
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([format!("{UPSTREAM}#7/comment/8")])
+            );
+            assert_eq!(*git.get_log.borrow(), [comment_url(8)]);
+            assert!(rest_feeds(&git)?.is_empty(), "{:?}", rest_feeds(&git)?);
+            assert_eq!(cursor_of(&read, UPSTREAM)?, Some(stamp(live(now))));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// Without the key the public repository is read as before: through its REST feed, whatever
+/// the store holds of it.
+#[test]
+fn a_public_repository_without_the_key_reads_its_rest_feed() -> Result<()> {
+    scenario(
+        "served::a_public_repository_without_the_key_reads_its_rest_feed",
+        |now| {
+            (
+                live(now),
+                vec![upstream_summary(now - TimeDelta::minutes(2), 8)],
+            )
+        },
+        |now| {
+            let cursor = now - TimeDelta::minutes(5);
+            let (request, git, config) = served(now, cursor, false)?;
+            let changed = now - TimeDelta::minutes(3);
+            rest_issue(&git, &[cursor], changed, vec![comment(8, &stamp(changed))]);
+            let read = run(&git, &request, &config)?;
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([format!("{UPSTREAM}#7"), format!("{UPSTREAM}#7/comment/8")])
+            );
+            assert!(git.get_log.borrow().contains(&issues_url(
+                &api_base(),
+                &upstream(),
+                &stamp(cursor)
+            )));
+            assert!(!git.get_log.borrow().contains(&comment_url(8)));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// Which lane queries a run sends: one of the public repository alone when the key names it,
+/// and none that names it without the key or while the deployment excludes it by id.
+#[test]
+fn only_a_served_repository_is_asked_of_the_store_and_by_itself() -> Result<()> {
+    let now = Utc::now()
+        .with_nanosecond(0)
+        .context("rounding the test clock")?;
+    let lane_reads = |from_store: bool, excluded: bool| -> Result<Vec<LaneRead>> {
+        let (request, git, mut config) = served(now, now - TimeDelta::minutes(5), from_store)?;
+        if excluded {
+            config.exclude_repository_ids = vec![UPSTREAM_ID];
+        }
+        // GitHub shows no change since an hour ago, so nothing is read through REST.
+        git.changed(&upstream(), &stamp(now - TimeDelta::hours(1)));
+        git.page(
+            &issues_url(
+                &api_base(),
+                &upstream(),
+                &stamp(now - TimeDelta::minutes(5)),
+            ),
+            page(Vec::new()),
+        );
+        git.page(&head_url(&api_base(), &upstream()), page(Vec::new()));
+        let lane = RecordingLane {
+            to: now,
+            reads: std::cell::RefCell::new(Vec::new()),
+        };
+        let read = run_reading(&git, &request, &config, &lane)?;
+        assert_eq!(
+            read.streams.contains_key(UPSTREAM),
+            !excluded,
+            "{:?}",
+            read.streams.keys()
+        );
+        let reads = lane.reads.borrow().clone();
+        Ok(reads)
+    };
+    let names_upstream = |reads: &[LaneRead]| {
+        reads.iter().any(|(_, _, scopes)| {
+            scopes
+                .iter()
+                .any(|scope| scope.starts_with("example-upstream"))
+        })
+    };
+    let served = lane_reads(true, false)?;
+    let watermark = now - TimeDelta::minutes(5);
+    assert!(
+        served.contains(&(
+            watermark - OVERLAP,
+            now,
+            BTreeSet::from(["example-upstream.tasks".to_owned()])
+        )),
+        "{served:?}"
+    );
+    assert!(!names_upstream(&lane_reads(false, false)?));
+    assert!(!names_upstream(&lane_reads(true, true)?));
+    Ok(())
+}
+
+/// The first run after the key is set reads the store from the REST cursor on: a comment the
+/// REST feed stored is not stored again, and one written since arrives.
+#[test]
+fn turning_the_key_on_reads_on_from_the_rest_cursor() -> Result<()> {
+    scenario(
+        "served::turning_the_key_on_reads_on_from_the_rest_cursor",
+        |now| {
+            let stored = now - TimeDelta::minutes(9);
+            let new = now - TimeDelta::minutes(3);
+            (
+                live(now),
+                vec![
+                    upstream_comment(stored, stored - TimeDelta::seconds(5), 8),
+                    upstream_comment(new, new - TimeDelta::seconds(5), 9),
+                ],
+            )
+        },
+        |now| {
+            let start = now - TimeDelta::minutes(20);
+            let (mut request, git, config) = served(now, start, false)?;
+            request.window_end = now - TimeDelta::minutes(6);
+            let changed = now - TimeDelta::minutes(9) - TimeDelta::seconds(5);
+            rest_issue(&git, &[start], changed, vec![comment(8, &stamp(changed))]);
+            let first = run(&git, &request, &config)?;
+            assert_eq!(
+                pointers(&first),
+                BTreeSet::from([format!("{UPSTREAM}#7"), format!("{UPSTREAM}#7/comment/8")])
+            );
+            let rest_reads = git.get_log.borrow().len();
+
+            let mut next = next_request(&request, &first)?;
+            next.window_end = now;
+            let from_store = GithubConfig {
+                public_repositories_from_events: config.public_repositories.clone(),
+                ..config
+            };
+            git.changed(
+                &upstream(),
+                &stamp(now - TimeDelta::minutes(3) - TimeDelta::seconds(5)),
+            );
+            let second = run(&git, &next, &from_store)?;
+            assert_eq!(
+                pointers(&second),
+                BTreeSet::from([format!("{UPSTREAM}#7/comment/9")])
+            );
+            assert_eq!(
+                git.get_log.borrow().len(),
+                rest_reads,
+                "{:?}",
+                git.get_log.borrow()
+            );
+            assert!(rest_feeds(&git)?.is_empty(), "{:?}", rest_feeds(&git)?);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// The first run after the key is taken out reads the REST feed from ten minutes before where
+/// the store's read would have resumed: a comment that changed before the store's last run
+/// ended, and whose delivery the store wrote after it, is read, and a comment the store's run
+/// stored comes again as the same version, which the fetch index takes as delivered again.
+#[test]
+fn turning_the_key_off_reads_what_the_store_wrote_late() -> Result<()> {
+    scenario(
+        "served::turning_the_key_off_reads_what_the_store_wrote_late",
+        |now| {
+            let on_time = now - TimeDelta::minutes(8);
+            (
+                live(now),
+                vec![
+                    upstream_comment(on_time, on_time - TimeDelta::seconds(5), 8),
+                    // Changed before comment 8, and written after the first run's window.
+                    upstream_comment(now - TimeDelta::minutes(4), now - TimeDelta::minutes(9), 9),
+                ],
+            )
+        },
+        |now| {
+            let (mut request, git, from_store) = served(now, now - TimeDelta::minutes(20), true)?;
+            let end = now - TimeDelta::minutes(5);
+            request.window_end = end;
+            let newest = now - TimeDelta::minutes(8) - TimeDelta::seconds(5);
+            git.changed(&upstream(), &stamp(newest));
+            let first = run(&git, &request, &from_store)?;
+            assert_eq!(
+                pointers(&first),
+                BTreeSet::from([format!("{UPSTREAM}#7/comment/8")])
+            );
+            assert_eq!(cursor_of(&first, UPSTREAM)?, Some(stamp(end)));
+            assert!(
+                git.get_log.borrow().is_empty(),
+                "{:?}",
+                git.get_log.borrow()
+            );
+
+            let mut next = next_request(&request, &first)?;
+            next.window_end = now;
+            let config = GithubConfig {
+                public_repositories_from_events: Vec::new(),
+                ..from_store
+            };
+            rest_issue(
+                &git,
+                &[end - OVERLAP],
+                newest,
+                vec![
+                    comment(9, &stamp(now - TimeDelta::minutes(9))),
+                    comment(8, &stamp(newest)),
+                ],
+            );
+            // Since the first run's end GitHub lists no issue: issue 7 last changed before it.
+            git.page(
+                &issues_url(&api_base(), &upstream(), &stamp(end)),
+                page(Vec::new()),
+            );
+            let second = run(&git, &next, &config)?;
+            let comment_8 = format!("{UPSTREAM}#7/comment/8");
+            assert!(
+                pointers(&second).contains(&format!("{UPSTREAM}#7/comment/9")),
+                "{:?}",
+                pointers(&second)
+            );
+            assert_eq!(
+                record_of(&second, &comment_8)?,
+                record_of(&first, &comment_8)?
+            );
+            assert!(git.get_log.borrow().contains(&issues_url(
+                &api_base(),
+                &upstream(),
+                &stamp(end - OVERLAP)
+            )));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// When GitHub shows a change and the store holds no delivery of the repository, the run reads
+/// it through REST, says why and warns; when GitHub shows none, the run reads nothing.
+#[test]
+fn a_served_repository_the_store_holds_nothing_of_is_read_through_rest() -> Result<()> {
+    scenario(
+        "served::a_served_repository_the_store_holds_nothing_of_is_read_through_rest",
+        |now| (live(now), Vec::new()),
+        |now| {
+            let cursor = now - TimeDelta::minutes(5);
+            let (request, git, config) = served(now, cursor, true)?;
+            git.changed(&upstream(), &stamp(now - TimeDelta::hours(1)));
+            let quiet = run(&git, &request, &config)?;
+            assert!(quiet.records.is_empty());
+            assert!(
+                git.get_log.borrow().is_empty(),
+                "{:?}",
+                git.get_log.borrow()
+            );
+            assert_eq!(rest_feeds(&git)?, Vec::<Value>::new());
+
+            let (request, git, config) = served(now, cursor, true)?;
+            let changed = now - TimeDelta::minutes(3);
+            git.changed(&upstream(), &stamp(changed));
+            rest_issue(&git, &[cursor], changed, vec![comment(8, &stamp(changed))]);
+            let read = run(&git, &request, &config)?;
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([format!("{UPSTREAM}#7"), format!("{UPSTREAM}#7/comment/8")])
+            );
+            assert_eq!(
+                rest_feeds(&git)?,
+                [json!({"event":"rest-feed", "stream":UPSTREAM, "why":"store-silent"})]
+            );
+            let warned = read.warnings.iter().any(|warning| {
+                warning.stream.as_deref() == Some(UPSTREAM)
+                    && warning.message.contains("public_repositories_from_events")
+            });
+            assert!(warned, "{:?}", read.warnings);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// A store that stops receiving the repository part way through a window serves the stream
+/// only to its last delivery, so the next run, which finds the store silent, reads the REST
+/// feed from there and loses no comment of the time between.
+#[test]
+fn a_store_that_stops_mid_window_serves_only_to_its_last_delivery() -> Result<()> {
+    scenario(
+        "served::a_store_that_stops_mid_window_serves_only_to_its_last_delivery",
+        |now| {
+            let last = now - TimeDelta::minutes(13);
+            (
+                live(now),
+                vec![upstream_comment(last, last - TimeDelta::seconds(5), 8)],
+            )
+        },
+        |now| {
+            let last = now - TimeDelta::minutes(13);
+            let (mut request, git, config) = served(now, now - TimeDelta::minutes(25), true)?;
+            request.window_end = now - TimeDelta::minutes(10);
+            let newest = now - TimeDelta::minutes(9);
+            git.changed(&upstream(), &stamp(newest));
+            let first = run(&git, &request, &config)?;
+            assert_eq!(
+                pointers(&first),
+                BTreeSet::from([format!("{UPSTREAM}#7/comment/8")])
+            );
+            assert_eq!(cursor_of(&first, UPSTREAM)?, Some(stamp(last)));
+
+            let mut next = next_request(&request, &first)?;
+            next.window_end = now;
+            rest_issue(
+                &git,
+                &[last, now - TimeDelta::minutes(10)],
+                newest,
+                vec![
+                    comment(8, &stamp(last - TimeDelta::seconds(5))),
+                    comment(9, &stamp(now - TimeDelta::minutes(11))),
+                    comment(10, &stamp(newest)),
+                ],
+            );
+            let second = run(&git, &next, &config)?;
+            assert_eq!(
+                pointers(&second),
+                BTreeSet::from([
+                    format!("{UPSTREAM}#7"),
+                    format!("{UPSTREAM}#7/comment/9"),
+                    format!("{UPSTREAM}#7/comment/10"),
+                ])
+            );
+            assert_eq!(
+                rest_feeds(&git)?,
+                [json!({"event":"rest-feed", "stream":UPSTREAM, "why":"store-silent"})]
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// Under the eligibility rule a served repository's watched items are read on every run, as a
+/// public repository's are, not only when a delivery concerns them.
+#[test]
+fn a_served_repository_reads_its_whole_watch_list() -> Result<()> {
+    scenario(
+        "served::a_served_repository_reads_its_whole_watch_list",
+        |now| {
+            let written = now - TimeDelta::minutes(2);
+            (
+                live(now),
+                vec![upstream_comment(
+                    written,
+                    written - TimeDelta::seconds(5),
+                    8,
+                )],
+            )
+        },
+        |now| {
+            let (request, git, config) = served(now, now - TimeDelta::minutes(5), true)?;
+            let config = GithubConfig {
+                person_login: Some(PERSON_LOGIN.to_owned()),
+                ..config
+            };
+            watching(&request, &json!({"version":1, "items":{UPSTREAM:[58]}}))?;
+            git.changed(
+                &upstream(),
+                &stamp(now - TimeDelta::minutes(2) - TimeDelta::seconds(5)),
+            );
+            run(&git, &request, &config)?;
+            assert_eq!(item_reads(&git, "tasks", 7), 1, "the item a delivery names");
+            assert_eq!(
+                item_reads(&git, "tasks", 58),
+                1,
+                "a watched item no delivery names"
+            );
+            assert!(
+                git.get_log.borrow().is_empty(),
+                "{:?}",
+                git.get_log.borrow()
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// The key names only repositories `public_repositories` names, in any case.
+#[test]
+fn the_key_names_only_public_repositories() -> Result<()> {
+    parse_config(&json!({"public_repositories":["example-upstream/tasks"],
+        "public_repositories_from_events":["Example-Upstream/Tasks"]}))?;
+    let error = parse_config(&json!({"public_repositories":["example-upstream/tasks"],
+        "public_repositories_from_events":["example-upstream/other"]}))
+    .err()
+    .context("a repository public_repositories does not name was taken")?;
+    assert!(
+        format!("{error:#}").contains("example-upstream/other"),
+        "{error:#}"
+    );
+    let error = parse_config(&json!({"public_repositories_from_events":["tasks"]}))
+        .err()
+        .context("a name that is not owner/name was taken")?;
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("\"tasks\"") && error.contains("public_repositories_from_events"),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// A delivery of comment `id` on issue 7 of the public repository, `action` (`created` or
+/// `edited`), with GitHub's body, which the comment changed at `changed` and the store wrote
+/// at `written`.
+fn upstream_comment_action(
+    written: DateTime<Utc>,
+    changed: DateTime<Utc>,
+    id: u64,
+    action: &str,
+) -> Value {
+    delivery(
+        written,
+        &format!("example-upstream.tasks.issue.7.comment.{id}"),
+        &format!("upstream-{action}-{id}"),
+        "issue_comment",
+        json!({"action":action, "issue":{"number":7}, "repository":upstream_repository(),
+            "installation":{"id":OTHER_INSTALLATION}, "comment":comment(id, &stamp(changed))}),
+    )
+}
+
+/// GitHub's pre-pass shows a served repository quiet when no issue or pull request changed
+/// since its cursor, and an edit of a comment changes no issue. The run still reads the
+/// deliveries the store wrote since its last read, so the edited comment is stored.
+#[test]
+fn a_served_repository_github_shows_quiet_still_reads_its_new_deliveries() -> Result<()> {
+    scenario(
+        "served::a_served_repository_github_shows_quiet_still_reads_its_new_deliveries",
+        |now| {
+            let written = now - TimeDelta::minutes(3);
+            (
+                live(now),
+                vec![upstream_comment_action(
+                    written,
+                    written - TimeDelta::seconds(5),
+                    8,
+                    "edited",
+                )],
+            )
+        },
+        |now| {
+            let (mut request, git, config) = served(now, now - TimeDelta::minutes(20), true)?;
+            let end = now - TimeDelta::minutes(6);
+            request.window_end = end;
+            git.changed(&upstream(), &stamp(now - TimeDelta::hours(1)));
+            let first = run(&git, &request, &config)?;
+            assert!(first.records.is_empty(), "{:?}", pointers(&first));
+            assert_eq!(cursor_of(&first, UPSTREAM)?, Some(stamp(end)));
+
+            let mut next = next_request(&request, &first)?;
+            next.window_end = now;
+            let second = run(&git, &next, &config)?;
+            assert_eq!(
+                pointers(&second),
+                BTreeSet::from([format!("{UPSTREAM}#7/comment/8")])
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// The rest of a served repository's watch list goes round the runs, as a REST read's does:
+/// what one run's fact budget does not reach waits for a later run. It does not hold the
+/// window of deliveries, whose own items' facts the run reads first.
+#[test]
+fn a_watch_list_past_the_fact_budget_does_not_hold_the_deliveries() -> Result<()> {
+    scenario(
+        "served::a_watch_list_past_the_fact_budget_does_not_hold_the_deliveries",
+        |now| {
+            let written = now - TimeDelta::minutes(2);
+            (
+                live(now),
+                vec![upstream_comment(
+                    written,
+                    written - TimeDelta::seconds(5),
+                    8,
+                )],
+            )
+        },
+        |now| {
+            let (request, git, config) = served(now, now - TimeDelta::minutes(5), true)?;
+            // One query asks about ten items: the delivery's issue and ten watched items need
+            // two, and the budget pays for one.
+            let config = GithubConfig {
+                person_login: Some(PERSON_LOGIN.to_owned()),
+                facts_query_budget: 1,
+                ..config
+            };
+            let watched: Vec<u64> = (51..=61).collect();
+            watching(&request, &json!({"version":1, "items":{UPSTREAM:watched}}))?;
+            git.changed(
+                &upstream(),
+                &stamp(now - TimeDelta::minutes(2) - TimeDelta::seconds(5)),
+            );
+            let read = run(&git, &request, &config)?;
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([format!("{UPSTREAM}#7/comment/8")])
+            );
+            assert_eq!(cursor_of(&read, UPSTREAM)?, Some(stamp(live(now))));
+            assert_eq!(
+                item_reads(&git, "tasks", 7),
+                1,
+                "the item the delivery names"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// The store is asked for a served repository's rows by the start of their subject, and the
+/// subject of a repository whose name only begins with it (`tasks.x`) starts the same way.
+/// A row that names its repository by its subject alone, as an old envelope without the
+/// repository's name and id does, cannot say which of the two it is, so the served repository
+/// takes nothing from it, and the sibling's comment is stored under no repository.
+#[test]
+fn a_row_only_its_subject_names_is_not_read_for_a_served_repository() -> Result<()> {
+    scenario(
+        "served::a_row_only_its_subject_names_is_not_read_for_a_served_repository",
+        |now| {
+            let written = now - TimeDelta::minutes(2);
+            let changed = written - TimeDelta::seconds(5);
+            (
+                live(now),
+                vec![
+                    upstream_comment(written, changed, 8),
+                    delivery(
+                        written,
+                        "example-upstream.tasks.x.issue.7.comment.9",
+                        "sibling-comment-9",
+                        "issue_comment",
+                        json!({"action":"created", "issue":{"number":7},
+                            "comment":comment(9, &stamp(changed))}),
+                    ),
+                ],
+            )
+        },
+        |now| {
+            let (request, git, config) = served(now, now - TimeDelta::minutes(5), true)?;
+            git.changed(
+                &upstream(),
+                &stamp(now - TimeDelta::minutes(2) - TimeDelta::seconds(5)),
+            );
+            let read = run(&git, &request, &config)?;
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([format!("{UPSTREAM}#7/comment/8")])
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
