@@ -247,7 +247,7 @@ pub(super) fn collect_events<C: GithubApi + ?Sized>(
         }
     }
     let numbers: Vec<_> = numbers.into_iter().collect();
-    collected.history = std::mem::take(&mut projected.history);
+    collected.history = projected.history();
     collected.records = projected.records().into_values().collect();
     if let Some(facts) = facts.run().filter(|facts| {
         !numbers.is_empty() || (whole_watch && facts.watch.items(&stream).next().is_some())

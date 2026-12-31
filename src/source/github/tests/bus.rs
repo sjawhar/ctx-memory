@@ -3136,7 +3136,8 @@ fn a_codeowners_push_to_a_base_rereads_the_watched_items_on_it() -> Result<()> {
 /// gives it as new, and so does one a label and such an edit both carry, in either order. An
 /// `edited` delivery whose body was left out shows no `changes`, so its issue's text is new; one
 /// labeled whose body was left out is history. Control: a label on an issue opened an hour
-/// before is no history, and the window sends every text.
+/// before is no history, and the window sends every text. An issue whose label and edit both
+/// left the body out is read once, and its text is new.
 #[test]
 fn an_old_issue_a_label_carries_is_history_and_an_edit_of_its_text_is_new() -> Result<()> {
     scenario(
@@ -3165,6 +3166,14 @@ fn an_old_issue_a_label_carries_is_history_and_an_edit_of_its_text_is_new() -> R
                 json!({"action":"edited", "issue":opened(number, &old),
                     "changes":{"body":{"from":"the first body"}}})
             };
+            let bare = |action: &str, number: u64| {
+                summarized(
+                    written,
+                    &format!("issue.{number}"),
+                    &format!("{action}-{number}"),
+                    json!({"kind":"issue", "action":action, "number":number.to_string()}),
+                )
+            };
             (
                 live(now),
                 vec![
@@ -3184,18 +3193,10 @@ fn an_old_issue_a_label_carries_is_history_and_an_edit_of_its_text_is_new() -> R
                         14,
                         labeled(14, &stamp(now - TimeDelta::hours(1))),
                     ),
-                    summarized(
-                        written,
-                        "issue.12",
-                        "edited-12",
-                        json!({"kind":"issue", "action":"edited", "number":"12"}),
-                    ),
-                    summarized(
-                        written,
-                        "issue.13",
-                        "labeled-13",
-                        json!({"kind":"issue", "action":"labeled", "number":"13"}),
-                    ),
+                    bare("edited", 12),
+                    bare("labeled", 13),
+                    bare("labeled", 15),
+                    bare("edited", 15),
                 ],
             )
         },
@@ -3203,7 +3204,7 @@ fn an_old_issue_a_label_carries_is_history_and_an_edit_of_its_text_is_new() -> R
             let (request, git) = fixture(now)?;
             let old = stamp(now - TimeDelta::days(90));
             let changed = stamp(now - TimeDelta::minutes(3));
-            for number in [12, 13] {
+            for number in [12, 13, 15] {
                 git.page(
                     &object_url(&format!("issues/{number}")),
                     page(vec![with_field(
@@ -3217,9 +3218,12 @@ fn an_old_issue_a_label_carries_is_history_and_an_edit_of_its_text_is_new() -> R
             let item = |number: u64| format!("{STREAM}#{number}");
             assert_eq!(
                 pointers(&read),
-                BTreeSet::from([7, 8, 9, 10, 11, 12, 13, 14].map(item)),
+                BTreeSet::from([7, 8, 9, 10, 11, 12, 13, 14, 15].map(item)),
                 "control: the window sends every text"
             );
+            let reads = git.get_log.borrow();
+            let both = reads.iter().filter(|url| **url == object_url("issues/15"));
+            assert_eq!(both.count(), 1, "one read serves both deliveries");
             assert_eq!(read.history, BTreeSet::from([7, 8, 13].map(item)));
             Ok(())
         },

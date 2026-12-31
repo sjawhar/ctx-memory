@@ -36,12 +36,11 @@ pub(in super::super) struct Projected {
     /// object, since it comes after them all.
     looked_up: BTreeSet<String>,
     pub(in super::super) numbers: BTreeSet<u64>,
-    /// The items whose text it holds as history ([`super::super::collect::Collected::history`]):
-    /// each one opened more than a day
+    /// The items whose text it holds that were opened more than a day
     /// ([`HISTORY_MARGIN`](super::super::collect::HISTORY_MARGIN)) before the time the stream is
-    /// read from that no delivery of the window shows its text edited in.
-    pub(in super::super) history: BTreeSet<String>,
-    /// The items a delivery of the window shows their text edited in.
+    /// read from.
+    old: BTreeSet<String>,
+    /// The items whose text a delivery of the window edited.
     edited: BTreeSet<String>,
     /// What the window says about watched items it does not name.
     pub(in super::super) signals: Signals,
@@ -50,6 +49,15 @@ pub(in super::super) struct Projected {
 }
 
 impl Projected {
+    /// The items whose text it holds as history
+    /// ([`super::super::collect::Collected::history`]): the old ones whose text no delivery of
+    /// the window edited, in whatever order the deliveries came. A label, a close or a new
+    /// sub-issue moves an item's `updated_at` as an edit of its text does, and only an `edited`
+    /// delivery tells the two apart.
+    pub(in super::super) fn history(&self) -> BTreeSet<String> {
+        &self.old - &self.edited
+    }
+
     pub(in super::super) fn records(self) -> BTreeMap<String, Record> {
         self.records
     }
@@ -131,6 +139,10 @@ impl Projection<'_> {
             return Ok(());
         }
         projected.numbers.insert(item.number);
+        // Before the lookup, which only the first delivery that needs it makes.
+        if item.edits_text {
+            projected.edited.insert(pointer.clone());
+        }
         let end = self.window.request.window_end;
         let build = |object: &Value, end: DateTime<Utc>| match item.kind {
             Kind::Issue | Kind::SubIssue => issue_built(object, self.repo, scheme, end),
@@ -151,7 +163,7 @@ impl Projection<'_> {
         };
         if let Some(object) = item.object {
             self.add(projected, build(object, end), false);
-            note_text(projected, &item, &pointer, object, self.since);
+            self.note_age(projected, &item, &pointer, object);
         } else if projected.looked_up.insert(pointer.clone()) {
             let lookup = item
                 .lookup(self.repo)
@@ -174,10 +186,21 @@ impl Projection<'_> {
                     record.ts = record.ts.min(end);
                 }
                 self.add(projected, recovered, false);
-                note_text(projected, &item, &pointer, &object, self.since);
+                self.note_age(projected, &item, &pointer, &object);
             }
         }
         Ok(())
+    }
+
+    /// Notes `item` as old when `object`, which holds its text, says it was opened more than a
+    /// day ([`HISTORY_MARGIN`](super::super::collect::HISTORY_MARGIN)) before the time the stream
+    /// is read from.
+    fn note_age(&self, projected: &mut Projected, item: &Item<'_>, pointer: &str, object: &Value) {
+        if matches!(item.kind, Kind::Issue | Kind::Pull | Kind::SubIssue)
+            && item_time(object, "created_at").is_some_and(|opened| is_history(opened, self.since))
+        {
+            projected.old.insert(pointer.to_owned());
+        }
     }
 
     fn add(&self, projected: &mut Projected, built: Built, commit: bool) {
@@ -272,31 +295,6 @@ pub(in super::super) fn belongs(object: &Value, repo: &Repo) -> bool {
         .get("url")
         .and_then(Value::as_str)
         .is_none_or(|url| url.to_ascii_lowercase().contains(&place))
-}
-
-/// Notes the text `object` of `item`, of a stream read from `since`, as history when the item
-/// was opened more than a day ([`HISTORY_MARGIN`](super::super::collect::HISTORY_MARGIN)) before
-/// then and no delivery of the window edited its text: a label, a close or a new sub-issue moves
-/// the item's `updated_at` as an edit of its text does, and only an edit's `changes` tells the
-/// two apart.
-fn note_text(
-    projected: &mut Projected,
-    item: &Item<'_>,
-    pointer: &str,
-    object: &Value,
-    since: DateTime<Utc>,
-) {
-    if !matches!(item.kind, Kind::Issue | Kind::Pull | Kind::SubIssue) {
-        return;
-    }
-    if item.edits_text {
-        projected.history.remove(pointer);
-        projected.edited.insert(pointer.to_owned());
-    } else if !projected.edited.contains(pointer)
-        && item_time(object, "created_at").is_some_and(|opened| is_history(opened, since))
-    {
-        projected.history.insert(pointer.to_owned());
-    }
 }
 
 struct Item<'a> {
