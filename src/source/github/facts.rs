@@ -18,6 +18,7 @@ use crate::source::Warning;
 
 use super::collect::{FactBudgetExhausted, Reader};
 use super::events::{Gates, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
+use super::marks::RunMarks;
 use super::pulls::{
     append_contexts, contexts_query, heads_query, items_query, kind, needs_head, parse_heads,
     parse_items, watched, BranchRules, Completeness, HeadFacts, ItemFacts, Kind, RequiredCheck,
@@ -58,11 +59,10 @@ pub(super) struct FactsRun<'a> {
     pub(super) first_unread: Option<(String, u64)>,
     pub(super) rules: BTreeMap<(String, String), RulesRead>,
     /// Each stream's items whose facts a read left unread, which its next event window reads
-    /// though no delivery names them ([`super::cursor_state::State::unread_items`], which keeps
-    /// them between runs). Each read of an item marks it or takes its mark away
-    /// ([`follow_items`]), and a stream whose read stores nothing gives back the marks it had
-    /// before the read.
-    pub(super) unread_items: BTreeMap<String, BTreeSet<u64>>,
+    /// though no delivery names them, and the marked items this run's reads finished
+    /// ([`RunMarks`]). Each read of an item marks it or finishes it ([`follow_items`]), and a
+    /// stream whose read stores nothing gives back the marks it had before the read.
+    pub(super) marks: RunMarks,
 }
 
 pub(super) enum RulesRead {
@@ -72,26 +72,6 @@ pub(super) enum RulesRead {
 }
 
 impl FactsRun<'_> {
-    /// The items of `stream` whose facts a read left unread ([`Self::unread_items`]).
-    pub(super) fn unread(&self, stream: &str) -> impl Iterator<Item = u64> + '_ {
-        self.unread_items.get(stream).into_iter().flatten().copied()
-    }
-
-    /// Marks item `number` of `stream` as one whose facts are unread, or takes its mark away.
-    pub(super) fn mark(&mut self, stream: &str, number: u64, unread: bool) {
-        if unread {
-            self.unread_items
-                .entry(stream.to_owned())
-                .or_default()
-                .insert(number);
-        } else if let Some(numbers) = self.unread_items.get_mut(stream) {
-            numbers.remove(&number);
-            if numbers.is_empty() {
-                self.unread_items.remove(stream);
-            }
-        }
-    }
-
     /// Saves the watch list for the next run, first forgetting each stream not in `streams`
     /// when the run knows every repository the app reads.
     pub(super) fn finish(mut self, streams: Option<&[String]>, dir: &Path) -> Result<()> {
@@ -203,7 +183,8 @@ impl ItemReads<'_> {
 /// record while it is open and assigned to the person; it stays on the watch list while a
 /// review is pending from the person, and leaves it otherwise, as an item GitHub no longer
 /// has does. An item the read leaves a fact of unread is marked for the next read
-/// ([`FactsRun::unread_items`]), and one it reads in full loses its mark.
+/// ([`RunMarks::mark`]). A marked item it reads in full keeps its mark and its watch entry until
+/// a later run knows the read's window was stored ([`RunMarks::read_in_full`]).
 pub(super) fn follow_items<C: GithubApi + ?Sized>(
     repo: &Repo,
     scheme: &str,
@@ -269,7 +250,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             }
             let Some(mut item) = item else {
                 facts.watch.forget(&stream, *number);
-                facts.mark(&stream, *number, false);
+                facts.marks.unmark(&stream, *number);
                 continue;
             };
             warn_hidden_reviewers(&mut followed, &stream, scheme, repo, &item);
@@ -288,14 +269,20 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
                 &item, &found, repo, scheme, person, window_end,
             ));
             let watching = watched(&item, person);
-            if watching {
+            let unread = watching
+                && (left.held.contains(number)
+                    || reason.is_some_and(|reason| readable(reason, reader)));
+            let finished = if unread {
+                facts.marks.mark(&stream, *number);
+                false
+            } else {
+                facts.marks.read_in_full(&stream, *number, watching)
+            };
+            if watching || finished {
                 facts.watch.keep_read(&stream, &item);
             } else {
                 facts.watch.forget(&stream, *number);
             }
-            let unread =
-                left.held.contains(number) || reason.is_some_and(|reason| readable(reason, reader));
-            facts.mark(&stream, *number, watching && unread);
             followed.facts.insert(*number, item);
         }
     }
@@ -332,7 +319,7 @@ fn prioritize_resume(asked: &mut [u64], stream: &str, watch: &Watch) {
 fn hold_chunk(facts: &mut FactsRun<'_>, stream: &str, chunk: &[u64], active: &BTreeSet<u64>) {
     for number in chunk.iter().filter(|number| active.contains(number)) {
         facts.watch.keep(stream, *number);
-        facts.mark(stream, *number, true);
+        facts.marks.mark(stream, *number);
     }
 }
 

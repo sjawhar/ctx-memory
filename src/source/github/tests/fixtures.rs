@@ -160,6 +160,10 @@ pub(super) struct FakeGithub {
     /// Each rate-limit wait and merge-state pause a governor from [`FakeGithub::governor`] took,
     /// in order, which it records instead of sleeping.
     pub(super) slept: Rc<RefCell<Vec<Duration>>>,
+    /// A file the first fact query sent makes a directory, as a disk that stops taking writes
+    /// part way through a run: a later write of the file fails, though the run read it at its
+    /// start.
+    pub(super) unwritable_at_fact_query: RefCell<Option<PathBuf>>,
 }
 
 impl FakeGithub {
@@ -418,6 +422,13 @@ impl GithubApi for FakeGithub {
     fn graphql(&self, _installation: u64, request: &Value, _: Instant) -> Result<Value> {
         self.graphql_log.borrow_mut().push(request.clone());
         if is_fact_query(request) {
+            if let Some(path) = self.unwritable_at_fact_query.borrow_mut().take() {
+                if path.is_file() {
+                    std::fs::remove_file(&path)?;
+                }
+                std::fs::create_dir(&path)
+                    .with_context(|| format!("making {} a directory", path.display()))?;
+            }
             let ordinal = self.fact_queries();
             if let Some(refusal) = self.fact_throttle_ordinals.borrow_mut().remove(&ordinal) {
                 return Err(anyhow::Error::new(refusal));

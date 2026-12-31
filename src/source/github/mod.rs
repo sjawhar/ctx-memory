@@ -54,6 +54,7 @@ mod comments;
 mod cursor_state;
 mod events;
 mod facts;
+mod marks;
 mod outside;
 mod planning;
 mod public;
@@ -89,6 +90,7 @@ pub use events::{
     Event, RequestLine, RequestTo, RequestVerdict, RestCounts, Unread, UnreadReason, Why,
 };
 use facts::{follow_items, Facts, FactsBudget, FactsRun, Followed};
+use marks::RunMarks;
 use planning::{declared_list_ids, hold_unreached, Planned};
 pub(crate) use public::open_requests_in_run;
 pub use public::{open_requests, OpenRequests};
@@ -453,19 +455,22 @@ struct Out<'a> {
 }
 
 /// What the run's fact reads start from under the eligibility rule: the watch list the last
-/// run left, which brings back each pull request still waiting on the person, and the run's
-/// budget of fact queries. Without the rule nothing is read and `watch.json` is never written.
-/// A watch list that cannot be read is kept as it is, with a warning, and the run holds the
-/// cursor of each stream it reads ([`Facts::Held`]).
+/// run left, which brings back each pull request still waiting on the person, the items the
+/// last run marked (`marks`, the state's [`cursor_state::State::unread_items`], taken from it
+/// only when the run reads facts), and the run's budget of fact queries. Without the rule
+/// nothing is read and `watch.json` is never written. A watch list that cannot be read is kept
+/// as it is, with a warning, and the run holds the cursor of each stream it reads
+/// ([`Facts::Held`]).
 fn facts_run<'a>(
     rule: Option<&'a SourceRule>,
     request: &FetchRequest,
+    marks: &mut BTreeMap<String, marks::Marks>,
     out: &mut Out<'_>,
 ) -> Result<Facts<'a>> {
     let Some(rule) = rule else {
         return Ok(Facts::Off);
     };
-    let watch = match Watch::load(&request.state_dir) {
+    let mut watch = match Watch::load(&request.state_dir) {
         Ok(watch) => watch,
         Err(error) => {
             let gap = Unread::new(None, UnreadReason::UnreadWatchList, None);
@@ -491,13 +496,15 @@ fn facts_run<'a>(
             return Ok(Facts::Held);
         }
     };
+    // A mark of a read whose window the fetch stored goes now; the run reads each other item.
+    let marks = RunMarks::resume(std::mem::take(marks), &request.cursors, &mut watch);
     Ok(Facts::Read(FactsRun {
         rule,
         budget: FactsBudget(rule.facts_query_budget),
         watch,
         first_unread: None,
         rules: BTreeMap::new(),
-        unread_items: BTreeMap::new(),
+        marks,
     }))
 }
 
@@ -574,11 +581,8 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         exclusion: &exclusion,
         ruled: rule.is_some(),
     };
-    let mut facts = facts_run(rule.as_ref(), request, out)?;
-    // The run's reads mark and unmark items; the state saves the marks again at its end.
-    if let Some(run) = facts.run() {
-        run.unread_items = std::mem::take(&mut state.unread_items);
-    }
+    // The run's reads mark items and finish them; the state saves the marks again at its end.
+    let mut facts = facts_run(rule.as_ref(), request, &mut state.unread_items, out)?;
     // The run starts at the repository the last run's budget stopped at and goes round, so the
     // budget reaches every installed repository in turn rather than the same ones first on every
     // run. Those no installation lists get what is left ([`reading_order`]). A repository its
@@ -1039,6 +1043,16 @@ fn read_repositories<C: GithubApi + ?Sized>(
             }
             _ => collected,
         };
+        // The stream's marks end with its read, and a mark it adds is saved before its cursor
+        // moves past the item's delivery.
+        let collected = end_marks(
+            facts,
+            &stream,
+            &watched,
+            collected,
+            request.cursors.get(&stream),
+            &request.state_dir,
+        );
         // The store's checkpoint names the cursor its last read published, and so where the
         // next run would read REST from less [`bus::OVERLAP`]; once REST moves the cursor on,
         // the checkpoint names a cursor the stream no longer holds.
@@ -1058,11 +1072,13 @@ fn read_repositories<C: GithubApi + ?Sized>(
             request_stop(&collected, limited, facts_held)
                 .or_else(|| unconfirmed.then_some(bus::ACTIVITY_UNREAD)),
         );
-        if head.is_some() && blocked.is_none() {
-            let collected = collected?;
-            emit_unchanged(out, state, &stream, collected, facts_held)?;
-            continue;
-        }
+        let collected = match collected {
+            Ok(collected) if head.is_some() && blocked.is_none() => {
+                emit_unchanged(out, state, &stream, collected, facts_held)?;
+                continue;
+            }
+            collected => collected,
+        };
         // A stream holds its cursor when its item facts cannot be read or GitHub gave no answer.
         let cursor_held = facts_held || unconfirmed;
         mark_stream_state(state, &stream, &collected, cursor_held, &mut first_stopped);
@@ -1273,7 +1289,7 @@ fn finish_missing_reads<C: GithubApi + ?Sized>(
                 state.forget(&stream);
                 if let Some(facts) = facts.run() {
                     facts.watch.forget_stream(&stream);
-                    facts.unread_items.remove(&stream);
+                    facts.marks.forget(&stream);
                     if facts
                         .first_unread
                         .as_ref()
@@ -1350,22 +1366,66 @@ fn watched_items(facts: &mut Facts<'_>, stream: &str) -> Watched {
         .run()
         .map(|facts| Watched {
             entries: facts.watch.entries(stream),
-            unread: facts.unread(stream).collect(),
+            unread: facts.marks.unread(stream).collect(),
         })
         .unwrap_or_default()
 }
 
 /// A held stream drops its records, so items watched or marked before the read must be
-/// revisited.
+/// revisited, and no mark the read finished is taken away.
 fn restore_watched(facts: &mut Facts<'_>, stream: &str, watched: &Watched) {
     if let Some(facts) = facts.run() {
         for (number, pull) in &watched.entries {
             facts.watch.restore(stream, *number, pull.clone());
         }
-        for number in &watched.unread {
-            facts.mark(stream, *number, true);
-        }
+        facts.marks.restore(stream, &watched.unread);
     }
+}
+
+/// Ends `stream`'s marks with its read, `collected`, whose stream was `given` its cursor
+/// ([`marks::RunMarks::end`]). The fetch stores the window, and moves the cursor, only after
+/// the source has ended, and the source saves its state only at its end; so a stream whose
+/// cursor moves while it marks an item the state file does not mark has the marks and the
+/// watch list saved first ([`save_marks`]), else a failed save at the end would leave the
+/// cursor past the item's delivery with nothing to read it again. When that save fails, the
+/// stream ends with the error, so its cursor stays, and its read gives back what it took.
+fn end_marks(
+    facts: &mut Facts<'_>,
+    stream: &str,
+    watched: &Watched,
+    collected: Result<Collected>,
+    given: Option<&String>,
+    dir: &std::path::Path,
+) -> Result<Collected> {
+    let moved = collected
+        .as_ref()
+        .ok()
+        .map(|read| read.cursor.clone())
+        .filter(|cursor| given != Some(cursor));
+    let saved = match facts.run() {
+        Some(run) if moved.is_some() && run.marks.unsaved(stream) => save_marks(run, dir),
+        _ => Ok(()),
+    };
+    if let Err(error) = saved {
+        restore_watched(facts, stream, watched);
+        return Err(error.context(
+            "this read left an item's facts unread, and saving that failed, so the stream keeps its cursor",
+        ));
+    }
+    if let Some(run) = facts.run() {
+        run.marks.end(stream, moved.as_deref());
+    }
+    collected
+}
+
+/// Saves the watch list and the marks as they stand, before the run's end
+/// ([`cursor_state::State::save_marks`]).
+fn save_marks(run: &mut FactsRun<'_>, dir: &std::path::Path) -> Result<()> {
+    run.watch.save(dir)?;
+    let marks = run.marks.to_save();
+    State::save_marks(dir, &marks)?;
+    run.marks.saved(&marks);
+    Ok(())
 }
 
 fn finish_source_run(
@@ -1377,7 +1437,7 @@ fn finish_source_run(
     state_dir: &std::path::Path,
 ) -> Result<()> {
     if let Some(run) = facts.run() {
-        state.unread_items = std::mem::take(&mut run.unread_items);
+        state.unread_items = run.marks.finish();
     }
     // The state never names a repository the deployment excludes, its event checkpoint included.
     for stream in withheld {

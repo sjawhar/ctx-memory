@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::atomic::write_private;
 
 use super::super::{token_cursor, window_start, TokenCursor, Warning};
+use super::marks::Marks;
 
 /// What one run leaves the next: where to start, and which streams the pre-pass may skip.
 pub(super) const STATE_FILE: &str = "state.json";
@@ -52,15 +53,14 @@ pub(super) struct State {
     pub(super) catalog: Option<Catalog>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) events: BTreeMap<String, EventCursor>,
-    /// Each stream's items whose facts a read left unread, to a spent budget, a query GitHub did
-    /// not answer, or a list or page GitHub cut short, while the read's records were stored: so
-    /// an event window could move its cursor past the delivery that named the item. The next
-    /// event window of the stream reads each such item beside its deliveries' items, and a read
-    /// whose records are stored and which leaves none of the item's facts unread takes its
-    /// mark away ([`super::facts::FactsRun::unread_items`], which holds them during a run). An
-    /// earlier build ignores the field and drops it when it saves the file.
+    /// Each stream's marked items ([`Marks`]): those whose facts a read left unread, to a spent
+    /// budget, a query GitHub did not answer, or a list or page GitHub cut short, while the
+    /// read's records were stored, so an event window could move its cursor past the delivery
+    /// that named the item; and those a run read in full, until a later run knows that the
+    /// read's window was stored. An earlier build ignores the field and drops it when it saves
+    /// the file.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) unread_items: BTreeMap<String, BTreeSet<u64>>,
+    pub(super) unread_items: BTreeMap<String, Marks>,
 }
 
 /// The installation allowlist, never populated from an event alone.
@@ -278,6 +278,15 @@ impl State {
         let path = dir.join(STATE_FILE);
         let bytes = serde_json::to_vec_pretty(self).context("serializing the GitHub state")?;
         write_private(&path, &bytes)
+    }
+
+    /// Writes `marks` into the state file as the file stands, every other field as the last
+    /// save left it. A run saves its marks so before it ends a stream whose cursor moves past an
+    /// item it marked ([`super::marks::RunMarks::unsaved`]), and the rest of its state at its end.
+    pub(super) fn save_marks(dir: &Path, marks: &BTreeMap<String, Marks>) -> Result<()> {
+        let (mut state, _) = Self::load(dir)?;
+        state.unread_items.clone_from(marks);
+        state.save(dir)
     }
 }
 

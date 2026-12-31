@@ -2191,6 +2191,170 @@ fn a_dropped_window_keeps_the_marks_its_read_cleared() -> Result<()> {
     Ok(())
 }
 
+/// An installed repository's mark goes only once the fetch has stored the window of the read
+/// that read the item in full: the run after that read drops it without a read when it is handed
+/// the cursor that read proposed, and reads the item again when it is not. Issue 111, assigned to
+/// the person, is marked when the first fetch's budget does not reach it; the second fetch reads
+/// it in full, and no delivery of the third fetch's window names it. In one case the fetch does
+/// not store the second window, so the third fetch is handed the first fetch's cursor and must
+/// read the issue again for its assignment; in the other the fetch stores it, and the third fetch
+/// reads nothing of the issue and lets its watch entry go.
+#[test]
+fn a_mark_goes_only_once_its_reads_window_is_stored() -> Result<()> {
+    let written = |now: DateTime<Utc>, issue: u64| {
+        now - TimeDelta::minutes(40)
+            + TimeDelta::seconds(i64::try_from(issue.saturating_sub(100)).unwrap_or_default())
+    };
+    scenario(
+        "a_mark_goes_only_once_its_reads_window_is_stored",
+        |now| {
+            let rows: Vec<Value> = (101..=111)
+                .map(|issue| {
+                    let at = written(now, issue);
+                    issue_comment(at, at - TimeDelta::seconds(5), issue)
+                })
+                .collect();
+            (live(now), rows)
+        },
+        |now| {
+            let config = GithubConfig {
+                facts_query_budget: 1,
+                ..watching_config()
+            };
+            let assigned = format!("{STREAM}#111/assigned/");
+            for stored in [false, true] {
+                let (mut request, git) = fixture(now)?;
+                request
+                    .cursors
+                    .insert(STREAM.to_owned(), stamp(now - TimeDelta::minutes(45)));
+                assigned_issue(&git, "example-org/tasks", 111);
+                request.window_end = now - TimeDelta::minutes(25);
+                let first = run(&git, &request, &config)?;
+                assert_eq!(item_reads(&git, "tasks", 111), 0, "the first fetch's reads");
+                let mut second_request = next_request(&request, &first)?;
+                second_request.window_end = now - TimeDelta::minutes(15);
+                let second = run(&git, &second_request, &config)?;
+                assert_eq!(
+                    item_reads(&git, "tasks", 111),
+                    1,
+                    "the second fetch's reads"
+                );
+                assert!(
+                    pointers(&second)
+                        .iter()
+                        .any(|pointer| pointer.starts_with(&assigned)),
+                    "the second fetch read no assignment of #111: {:?}",
+                    pointers(&second)
+                );
+                let mut third_request = if stored {
+                    next_request(&second_request, &second)?
+                } else {
+                    // The fetch stored the first window, not the second.
+                    next_request(&request, &first)?
+                };
+                third_request.window_end = now - TimeDelta::minutes(5);
+                let third = run(&git, &third_request, &config)?;
+                let reads = item_reads(&git, "tasks", 111);
+                let found = pointers(&third)
+                    .iter()
+                    .any(|pointer| pointer.starts_with(&assigned));
+                let watched = super::requests::watched_numbers(&third_request)?.contains(&111);
+                assert_eq!(
+                    (found, reads, watched),
+                    (!stored, if stored { 1 } else { 2 }, !stored),
+                    "stored {stored}: the third fetch's assignment of #111, the reads of #111 so \
+                     far, and whether the watch list keeps it: {:?}",
+                    pointers(&third)
+                );
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// An installed repository's stream whose read marks an item keeps its cursor when the source
+/// cannot save the mark: else the cursor would pass the item's delivery with nothing left to
+/// read the item again. Issue 111, assigned to the person, is marked when the first fetch's
+/// budget does not reach it, and the state file can no longer be written from the first fact
+/// query on. The next fetch, with the disk writable again, reads the window again and stores the
+/// assignment.
+#[test]
+fn a_mark_that_cannot_be_saved_keeps_the_cursor() -> Result<()> {
+    let written = |now: DateTime<Utc>, issue: u64| {
+        now - TimeDelta::minutes(9)
+            + TimeDelta::seconds(i64::try_from(issue.saturating_sub(100)).unwrap_or_default())
+    };
+    scenario(
+        "a_mark_that_cannot_be_saved_keeps_the_cursor",
+        |now| {
+            let rows: Vec<Value> = (101..=111)
+                .map(|issue| {
+                    let at = written(now, issue);
+                    issue_comment(at, at - TimeDelta::seconds(5), issue)
+                })
+                .collect();
+            (live(now), rows)
+        },
+        |now| {
+            let (mut request, git) = fixture(now)?;
+            let start = stamp(now - TimeDelta::minutes(12));
+            request.cursors.insert(STREAM.to_owned(), start.clone());
+            assigned_issue(&git, "example-org/tasks", 111);
+            let state_file = request.state_dir.join(STATE_FILE);
+            git.unwritable_at_fact_query
+                .replace(Some(state_file.clone()));
+            request.window_end = now - TimeDelta::minutes(7);
+            let first = run(
+                &git,
+                &request,
+                &GithubConfig {
+                    facts_query_budget: 1,
+                    ..watching_config()
+                },
+            )?;
+            let ended = first
+                .streams
+                .get(STREAM)
+                .context("the repository has a stream result")?;
+            assert_eq!(
+                (&ended.status, ended.cursor.as_deref()),
+                (&StreamStatus::Error, None),
+                "the first fetch's stream end: {:?}",
+                ended.error
+            );
+            assert!(first.error.is_some(), "the first fetch saved its state");
+            std::fs::remove_dir(&state_file)?;
+            let mut next = next_request(&request, &first)?;
+            assert_eq!(next.cursors.get(STREAM), Some(&start), "the cursor kept");
+            next.window_end = now - TimeDelta::minutes(5);
+            let second = run(
+                &git,
+                &next,
+                &GithubConfig {
+                    facts_query_budget: 2,
+                    ..watching_config()
+                },
+            )?;
+            assert_eq!(
+                cursor_of(&second, STREAM)?,
+                Some(stamp(next.window_end)),
+                "the second fetch's cursor"
+            );
+            let assigned = format!("{STREAM}#111/assigned/");
+            assert!(
+                pointers(&second)
+                    .iter()
+                    .any(|pointer| pointer.starts_with(&assigned)),
+                "no assignment of #111 was stored: {:?}",
+                pointers(&second)
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
 #[test]
 fn a_ruleset_delivery_rereads_each_watched_item_of_its_repository_once() -> Result<()> {
     scenario(
