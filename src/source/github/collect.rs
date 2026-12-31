@@ -194,15 +194,18 @@ pub(super) struct RepoWindow<'a> {
 /// A partial recovery never certifies the delivery window. The next run tries it from the
 /// same cursor; unlike an issue feed there is no partial REST position to publish. Under the
 /// eligibility rule the facts read are those of the watched items the deliveries concern, and
-/// a window whose items' facts are left unread holds its cursor. With `whole_watch`, as for a
-/// public repository the store serves, the same read goes on to the rest of the watch list,
-/// as a REST window reads it, in the queries the deliveries' items leave room in, and one kept
-/// for it when they would fill the budget ([`super::facts::ItemReads::watch_tail`]). Such a
-/// window, as a REST window, keeps its records when the fact budget or an unanswered query
-/// leaves an item's facts unread: the item waits on the watch list, whose later read reads it.
-/// A window whose records are dropped gives the watch list back what it held before the read,
-/// as a stream the rate limit stops does: the next run reads the window again, but not a
-/// watched item this read finished and let go, which no delivery of the window may name.
+/// of each item whose facts an earlier read left unread ([`super::marks::RunMarks::unread`]).
+/// With `whole_watch`, as for a public repository the store serves, the same read goes on to
+/// the rest of the watch list, as a REST window reads it, in the queries the deliveries' items
+/// leave room in, and one kept for it when they would fill the budget
+/// ([`super::facts::ItemReads::watch_tail`]); a marked item, which waits on the watch list, is
+/// read there, after the deliveries' items, but for the one at the repository's point, which is
+/// read first ([`super::facts::FactsRun::points`]). A window, as a REST window, keeps its records
+/// when the fact budget, an unanswered query or a page cut short leaves an item's facts
+/// unread: the item is marked, and the next event window reads it. A window whose records are
+/// dropped gives the watch list and the marks back what they held before the read, as a
+/// stream the rate limit stops does: the next run reads the window again, but not an item this
+/// read finished and let go, which no delivery of the window may name.
 pub(super) fn collect_events<C: GithubApi + ?Sized>(
     projection: changes::Projection<'_>,
     events: &[&Delivery],
@@ -232,6 +235,9 @@ pub(super) fn collect_events<C: GithubApi + ?Sized>(
         // A watched item the window does not name is read when a delivery concerns it: a
         // check of its head, a rule of its repository, or a code-owner change on its base.
         numbers.extend(facts.watch.follows(&stream, &projected.signals));
+        if !whole_watch {
+            numbers.extend(facts.marks.unread(&stream));
+        }
     }
     let numbers: Vec<_> = numbers.into_iter().collect();
     collected.records = projected.records().into_values().collect();
@@ -254,8 +260,7 @@ pub(super) fn collect_events<C: GithubApi + ?Sized>(
         );
         collected.add_facts(projection.repo, scheme, followed);
     }
-    let facts_left = collected.facts_left && !whole_watch;
-    if facts_left || collected.held > 0 || matches!(facts, Facts::Held) {
+    if collected.held > 0 || matches!(facts, Facts::Held) {
         collected.records.clear();
         super::restore_watched(facts, &stream, &watched);
     }

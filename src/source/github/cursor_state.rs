@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::atomic::write_private;
 
 use super::super::{token_cursor, window_start, TokenCursor, Warning};
+use super::marks::Marks;
 
 /// What one run leaves the next: where to start, and which streams the pre-pass may skip.
 pub(super) const STATE_FILE: &str = "state.json";
@@ -52,6 +53,19 @@ pub(super) struct State {
     pub(super) catalog: Option<Catalog>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) events: BTreeMap<String, EventCursor>,
+    /// Each stream's marked items ([`Marks`]): those whose facts a read left unread, to a spent
+    /// budget, a query GitHub did not answer, a page GitHub cut short or a field it left null,
+    /// while the read's records were stored, so an event window could move its cursor past the
+    /// delivery that named the item; and those a run read in full, until a later run knows that
+    /// the read's window was stored. An earlier build ignores the field and drops it when it
+    /// saves the file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) unread_items: BTreeMap<String, Marks>,
+    /// Where the fact budget stopped in each repository stream: the item it did not reach that
+    /// waited longest, which the stream's next read asks for first. It only orders the reads.
+    /// The watch list's `resume` pair says where the next run starts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) fact_resume: BTreeMap<String, u64>,
 }
 
 /// The installation allowlist, never populated from an event alone.
@@ -159,6 +173,8 @@ impl State {
         self.comment_holds.remove(stream);
         self.comment_parents.remove(stream);
         self.events.remove(stream);
+        self.unread_items.remove(stream);
+        self.fact_resume.remove(stream);
     }
 
     /// Forgets every stream this run did not plan, such as a repository the app has left.
@@ -172,6 +188,10 @@ impl State {
         self.comment_parents
             .retain(|stream, _| planned.contains(&**stream));
         self.events.retain(|stream, _| planned.contains(&**stream));
+        self.unread_items
+            .retain(|stream, _| planned.contains(&**stream));
+        self.fact_resume
+            .retain(|stream, _| planned.contains(&**stream));
     }
 
     pub(super) fn note_comment_coverage(
@@ -266,6 +286,15 @@ impl State {
         let path = dir.join(STATE_FILE);
         let bytes = serde_json::to_vec_pretty(self).context("serializing the GitHub state")?;
         write_private(&path, &bytes)
+    }
+
+    /// Writes `marks` into the state file as the file stands, every other field as the last
+    /// save left it. A run saves its marks so before it ends a stream whose cursor moves past an
+    /// item it marked ([`super::marks::RunMarks::unsaved`]), and the rest of its state at its end.
+    pub(super) fn save_marks(dir: &Path, marks: &BTreeMap<String, Marks>) -> Result<()> {
+        let (mut state, _) = Self::load(dir)?;
+        state.unread_items.clone_from(marks);
+        state.save(dir)
     }
 }
 

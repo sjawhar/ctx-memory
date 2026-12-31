@@ -839,23 +839,6 @@ fn deliveries_past_the_fact_budget_move_the_cursor_and_wait_on_the_watch_list() 
     Ok(())
 }
 
-/// Issue `number` of the public repository as GitHub answers its facts: open, and assigned to
-/// the person, which makes an assigned record but keeps it off the watch list once read.
-fn assigned_issue(git: &FakeGithub, number: u64) {
-    use super::super::requests::{actor, REQUESTED};
-    let page = json!({"hasNextPage": false, "hasPreviousPage": false});
-    git.items.borrow_mut().insert(
-        format!("example-upstream/tasks#{number}"),
-        json!({"__typename": "Issue", "number": number, "state": "OPEN",
-            "title": format!("Task {number}"),
-            "url": format!("https://github.com/example-upstream/tasks/issues/{number}"),
-            "assignees": {"pageInfo": page, "nodes": [{"login": PERSON_LOGIN}]},
-            "timelineItems": {"pageInfo": page, "nodes": [{"__typename": "AssignedEvent",
-                "createdAt": REQUESTED, "actor": actor("Bot", "example-implementer"),
-                "assignee": {"__typename": "User", "login": PERSON_LOGIN}}]}}),
-    );
-}
-
 /// A window dropped because a delivery's object changed after its end is read again by the
 /// next fetch, and gives the watch list back what its read took off it. Issue 111, assigned
 /// to the person, waits on the watch list when the first fetch's budget does not reach it; the
@@ -893,7 +876,7 @@ fn a_dropped_window_gives_back_the_watched_items_its_read_let_go() -> Result<()>
                 facts_query_budget: 1,
                 ..config
             };
-            assigned_issue(&git, 111);
+            assigned_issue(&git, "example-upstream/tasks", 111);
             let assigned = format!("{UPSTREAM}#111/assigned/");
             let fetches = [
                 (
@@ -941,6 +924,111 @@ fn a_dropped_window_gives_back_the_watched_items_its_read_let_go() -> Result<()>
             assert!(
                 stored.iter().any(|pointer| pointer.starts_with(&assigned)),
                 "no assignment of #111 was stored: {stored:?}"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// A served repository reads its marked items from the watch list, so a mark keeps the item's
+/// watch entry, even after a run that let the entry go and then could not save its state. Issue
+/// 111, assigned to the person, is marked when the first fetch's budget does not reach it; the
+/// second fetch reads it in full, which keeps the mark with that fetch's cursor. The third
+/// fetch, handed that cursor, drops the mark and the issue's watch entry, and saves the watch
+/// list, but the state file can no longer be written: the file keeps the mark, and the stream
+/// ends with a moved cursor all the same. The fourth fetch, handed that cursor, cannot know that
+/// the second fetch's window was stored, so it reads the issue again. No delivery of a later
+/// window names the issue, the ten minutes a window reads again before its cursor included.
+/// Pull request 112, which waits on the person's review, stays on the watch list, so that the
+/// third fetch sends a fact query.
+#[test]
+fn a_mark_a_failed_state_save_leaves_keeps_its_watch_entry() -> Result<()> {
+    use super::super::requests::watch_file;
+    let written = |now: DateTime<Utc>, issue: u64| {
+        now - TimeDelta::minutes(40)
+            + TimeDelta::seconds(i64::try_from(issue.saturating_sub(100)).unwrap_or_default())
+    };
+    scenario(
+        "served::a_mark_a_failed_state_save_leaves_keeps_its_watch_entry",
+        |now| {
+            let rows = (101..=111)
+                .map(|issue| {
+                    let at = written(now, issue);
+                    upstream_issue_comment(at, at - TimeDelta::seconds(5), issue, 1000 + issue)
+                })
+                .collect();
+            (live(now), rows)
+        },
+        |now| {
+            let (mut request, git, config) = served(now, now - TimeDelta::minutes(45), true)?;
+            let config = GithubConfig {
+                person_login: Some(PERSON_LOGIN.to_owned()),
+                facts_query_budget: 1,
+                ..config
+            };
+            assigned_issue(&git, "example-upstream/tasks", 111);
+            waiting_requests(&git, &request, &[112])?;
+            let watched = |request: &TestRequest| -> Result<Vec<u64>> {
+                Ok(watch_file(request)?
+                    .pointer("/items/github:example-upstream~1tasks")
+                    .and_then(Value::as_array)
+                    .map_or_default(|numbers| numbers.iter().filter_map(Value::as_u64).collect()))
+            };
+            let newest = stamp(written(now, 111) - TimeDelta::seconds(5));
+            let fetch = |request: &TestRequest| {
+                git.changed(&upstream(), &newest);
+                run(&git, request, &config)
+            };
+
+            request.window_end = now - TimeDelta::minutes(25);
+            let first = fetch(&request)?;
+            assert_eq!(item_reads(&git, "tasks", 111), 0, "the first fetch's reads");
+
+            let mut second_request = next_request(&request, &first)?;
+            second_request.window_end = now - TimeDelta::minutes(15);
+            let second = fetch(&second_request)?;
+            assert_eq!(
+                cursor_of(&second, UPSTREAM)?,
+                Some(stamp(second_request.window_end)),
+                "the second fetch's cursor"
+            );
+            assert_eq!(
+                (item_reads(&git, "tasks", 111), watched(&second_request)?),
+                (1, vec![111, 112]),
+                "the second fetch's reads of #111, and the watch list it saved"
+            );
+
+            let mut third_request = next_request(&second_request, &second)?;
+            third_request.window_end = now - TimeDelta::minutes(5);
+            let state_file = request.state_dir.join(STATE_FILE);
+            let state = std::fs::read(&state_file)?;
+            git.unwritable_at_fact_query
+                .replace(Some(state_file.clone()));
+            let third = fetch(&third_request)?;
+            assert!(third.error.is_some(), "the third fetch saved its state");
+            assert_eq!(
+                cursor_of(&third, UPSTREAM)?,
+                Some(stamp(third_request.window_end)),
+                "the third fetch's cursor: {:?}",
+                third.warnings
+            );
+            assert_eq!(
+                (item_reads(&git, "tasks", 111), watched(&third_request)?),
+                (1, vec![112]),
+                "the third fetch's reads of #111, and the watch list it saved"
+            );
+            // The save failed, and the file is as the second fetch left it.
+            std::fs::remove_dir(&state_file)?;
+            std::fs::write(&state_file, state)?;
+
+            let mut fourth_request = next_request(&third_request, &third)?;
+            fourth_request.window_end = now - TimeDelta::seconds(100);
+            fetch(&fourth_request)?;
+            assert_eq!(
+                (item_reads(&git, "tasks", 111), watched(&fourth_request)?),
+                (2, vec![111, 112]),
+                "the fourth fetch's reads of #111, and the watch list it saved"
             );
             Ok(())
         },
@@ -1007,6 +1095,455 @@ fn a_context_page_past_the_fact_budget_is_read_by_a_later_fetch() -> Result<()> 
                 item_reads(&git, "tasks", 51),
                 2,
                 "a later fetch read it again"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// How many head queries asked GitHub for pull request `number` of repository `name`.
+pub(super) fn head_reads(git: &FakeGithub, name: &str, number: u64) -> usize {
+    git.graphql_log
+        .borrow()
+        .iter()
+        .filter(|request| {
+            request["query"]
+                .as_str()
+                .is_some_and(|query| query.contains("mergeStateStatus"))
+                && request.pointer("/variables/n").and_then(Value::as_str) == Some(name)
+                && request["variables"].as_object().is_some_and(|variables| {
+                    variables
+                        .iter()
+                        .any(|(key, value)| key.starts_with('i') && value.as_u64() == Some(number))
+                })
+        })
+        .count()
+}
+
+/// Four fetches of a served repository whose watch list holds pull requests `numbers`, each
+/// waiting on the person alone as code owner, with a fact budget of three queries a fetch.
+/// Each head's check contexts go on to a second page when `paged`. Answers `seen` of GitHub
+/// after each fetch.
+fn four_fetches_of_watched_heads<T>(
+    now: DateTime<Utc>,
+    numbers: &[u64],
+    paged: bool,
+    seen: impl Fn(&FakeGithub) -> T,
+) -> Result<Vec<T>> {
+    use super::super::requests::{changed, fact_head, owner_pull, HEAD};
+    let (mut request, git, config) = served(now, now - TimeDelta::minutes(12), true)?;
+    let config = GithubConfig {
+        person_login: Some(PERSON_LOGIN.to_owned()),
+        facts_query_budget: 3,
+        ..config
+    };
+    for &number in numbers {
+        let key = format!("example-upstream/tasks#{number}");
+        git.items
+            .borrow_mut()
+            .insert(key.clone(), owner_pull(number));
+        let mut head = fact_head(HEAD, "COMPLETED", Some("SUCCESS"));
+        if paged {
+            head = changed(
+                head,
+                "/commits/nodes/0/commit/statusCheckRollup/contexts/pageInfo",
+                json!({"hasNextPage": true, "hasPreviousPage": false, "endCursor": "page-2"}),
+            )?;
+            git.context_pages
+                .borrow_mut()
+                .insert(format!("{key}@page-2"), super::context_page(2, false));
+        }
+        git.heads.borrow_mut().insert(key, head);
+    }
+    watching(&request, &json!({"version":1, "items":{UPSTREAM: numbers}}))?;
+    let ends = [
+        now - TimeDelta::minutes(7),
+        now - TimeDelta::minutes(5),
+        now - TimeDelta::minutes(3),
+        now - TimeDelta::seconds(100),
+    ];
+    let mut after = Vec::new();
+    for end in ends {
+        git.changed(
+            &upstream(),
+            &stamp(now - TimeDelta::minutes(9) - TimeDelta::seconds(5)),
+        );
+        request.window_end = end;
+        let read = run(&git, &request, &config)?;
+        after.push(seen(&git));
+        request = next_request(&request, &read)?;
+    }
+    Ok(after)
+}
+
+/// The clock and rows of [`four_fetches_of_watched_heads`]: one delivery, of a comment on
+/// issue 7.
+fn one_delivery(now: DateTime<Utc>) -> (DateTime<Utc>, Vec<Value>) {
+    let written = now - TimeDelta::minutes(9);
+    (
+        live(now),
+        vec![upstream_comment(
+            written,
+            written - TimeDelta::seconds(5),
+            8,
+        )],
+    )
+}
+
+/// Watched pull requests whose check contexts the fact budget cannot read in one run take
+/// turns, also when the budget runs out in one head's last page and the next head gets none of
+/// its pages. Pull requests 50 and 51 each have a second page of contexts, and a budget of three
+/// queries pays for the item query, the head query and one page. The first fetch reads 50's
+/// page; each later fetch begins at the pull request whose page the one before did not read.
+#[test]
+fn a_watched_head_that_gets_no_context_page_is_read_first_next_fetch() -> Result<()> {
+    scenario(
+        "served::a_watched_head_that_gets_no_context_page_is_read_first_next_fetch",
+        one_delivery,
+        |now| {
+            let reads = four_fetches_of_watched_heads(now, &[50, 51], true, |git| {
+                (
+                    super::context_page_reads(git, 50),
+                    super::context_page_reads(git, 51),
+                )
+            })?;
+            assert_eq!(
+                reads,
+                [(1, 0), (1, 1), (2, 1), (2, 2)],
+                "the reads of the second pages of 50 and 51 after each fetch"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// Watched pull requests whose head query the fact budget leaves unsent take turns. Pull
+/// requests 41 to 51 wait on the person alone as code owner, so they take two item queries,
+/// and a budget of three queries pays for both and for the head query of the first. Each later
+/// fetch begins at the first pull request whose head the fetch before did not read: 51, the
+/// last, is read from the second fetch on, and 41 on every fetch.
+#[test]
+fn a_watched_head_whose_query_the_budget_left_unsent_is_read_first_next_fetch() -> Result<()> {
+    scenario(
+        "served::a_watched_head_whose_query_the_budget_left_unsent_is_read_first_next_fetch",
+        one_delivery,
+        |now| {
+            let numbers: Vec<u64> = (41..=51).collect();
+            let reads = four_fetches_of_watched_heads(now, &numbers, false, |git| {
+                (head_reads(git, "tasks", 41), head_reads(git, "tasks", 51))
+            })?;
+            assert_eq!(
+                reads,
+                [(1, 0), (2, 1), (3, 2), (4, 3)],
+                "the head reads of 41 and 51 after each fetch"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+const WIKI: &str = "github:example-upstream/wiki";
+
+/// A second public repository the store serves, which [`upstream`] comes before.
+fn wiki() -> Repo {
+    Repo {
+        id: UPSTREAM_ID + 1,
+        ..repo("example-upstream", "wiki")
+    }
+}
+
+/// A delivery of `subject`, one of [`upstream`] and [`wiki`], with GitHub's body: comment `id`
+/// on issue `issue`, which changed five seconds before the store wrote it at `written`.
+fn comment_on(subject: &Repo, written: DateTime<Utc>, issue: u64, id: u64) -> Value {
+    let (owner, name) = (&subject.owner, &subject.name);
+    delivery(
+        written,
+        &format!("{owner}.{name}.issue.{issue}.comment.{id}"),
+        &format!("{name}-comment-{id}"),
+        "issue_comment",
+        json!({"action":"created", "issue":{"number":issue},
+            "repository":{"id":subject.id, "name":name, "full_name":format!("{owner}/{name}"),
+                "default_branch":"main", "owner":{"login":owner}},
+            "installation":{"id":OTHER_INSTALLATION},
+            "comment":comment(id, &stamp(written - TimeDelta::seconds(5)))}),
+    )
+}
+
+/// When the store wrote the deliveries of fetch `fetch` (from 0) of [`four_fetches`]: nine,
+/// seven, five and three minutes ago. Each fetch's window ends a minute later.
+fn fetch_written(now: DateTime<Utc>, fetch: u64) -> DateTime<Utc> {
+    now - TimeDelta::minutes(9) + TimeDelta::minutes(2 * i64::try_from(fetch).unwrap_or_default())
+}
+
+/// Four fetches of the served `subjects`, each from twelve minutes ago, with a fact budget of
+/// three queries a fetch, once `setup` has made what GitHub answers and what the source's state
+/// holds. GitHub shows each repository changed when the deliveries of the fetch's window
+/// changed ([`fetch_written`]). Answers `seen` of GitHub after each fetch.
+fn four_fetches<T>(
+    now: DateTime<Utc>,
+    subjects: &[&Repo],
+    setup: impl FnOnce(&FakeGithub, &TestRequest) -> Result<()>,
+    seen: impl Fn(&FakeGithub) -> T,
+) -> Result<Vec<T>> {
+    let git = public_github(subjects);
+    let start = stamp(now - TimeDelta::minutes(12));
+    let mut request = request(
+        subjects
+            .iter()
+            .map(|subject| (stream_id(subject), start.clone()))
+            .collect(),
+    )?;
+    let mut config = reading_public(config(vec![1], 600, 0), subjects)?;
+    config
+        .public_repositories_from_events
+        .clone_from(&config.public_repositories);
+    let config = GithubConfig {
+        person_login: Some(PERSON_LOGIN.to_owned()),
+        facts_query_budget: 3,
+        ..config
+    };
+    setup(&git, &request)?;
+    let mut after = Vec::new();
+    for fetch in 0..4 {
+        let written = fetch_written(now, fetch);
+        for subject in subjects {
+            git.changed(subject, &stamp(written - TimeDelta::seconds(5)));
+        }
+        request.window_end = written + TimeDelta::minutes(1);
+        let read = run(&git, &request, &config)?;
+        after.push(seen(&git));
+        request = next_request(&request, &read)?;
+    }
+    Ok(after)
+}
+
+/// The clock and rows of [`four_fetches`] of [`upstream`] and [`wiki`]: in each fetch's window,
+/// a delivery of each, of a comment on issue 7, which GitHub no longer has.
+fn two_served_rows(now: DateTime<Utc>) -> (DateTime<Utc>, Vec<Value>) {
+    let rows = (0..4)
+        .flat_map(|fetch| {
+            let written = fetch_written(now, fetch);
+            [
+                comment_on(&upstream(), written, 7, 8 + fetch),
+                comment_on(&wiki(), written, 7, 8 + fetch),
+            ]
+        })
+        .collect();
+    (live(now), rows)
+}
+
+/// Marks issue 61 of [`wiki`], assigned to the person, in the source's state, as a run whose
+/// budget did not reach it leaves it.
+fn wiki_marks_61(git: &FakeGithub, request: &TestRequest) -> Result<()> {
+    assigned_issue(git, "example-upstream/wiki", 61);
+    std::fs::create_dir_all(&request.state_dir)?;
+    std::fs::write(
+        request.state_dir.join(STATE_FILE),
+        json!({"unread_items": {WIKI: {"unread": [61]}}}).to_string(),
+    )?;
+    Ok(())
+}
+
+/// Whether issue 61 of [`wiki`] was read, and each of `numbers` of [`upstream`] whose facts
+/// `read` counts none of.
+fn wiki_61_and_upstream_unread(
+    git: &FakeGithub,
+    numbers: &[u64],
+    read: impl Fn(&FakeGithub, u64) -> usize,
+) -> (bool, Vec<u64>) {
+    (
+        item_reads(git, "wiki", 61) > 0,
+        numbers
+            .iter()
+            .copied()
+            .filter(|number| read(git, *number) == 0)
+            .collect(),
+    )
+}
+
+/// A repository whose last fact query leaves a head unsent does not keep the next run's start
+/// from a repository the budget did not reach. The served repository example-upstream/tasks
+/// watches pull requests 41 to 51, each waiting on the person alone as code owner, which with
+/// the issue its deliveries name take two item queries and a head query; example-upstream/wiki,
+/// read after it, has issue 61 marked. With three queries a fetch, a later fetch begins at
+/// example-upstream/wiki and reads issue 61, and every head of example-upstream/tasks is read.
+#[test]
+fn a_repository_that_leaves_a_head_unsent_does_not_keep_the_start() -> Result<()> {
+    use super::super::requests::{fact_head, owner_pull, HEAD};
+    scenario(
+        "served::a_repository_that_leaves_a_head_unsent_does_not_keep_the_start",
+        two_served_rows,
+        |now| {
+            let numbers: Vec<u64> = (41..=51).collect();
+            let seen = four_fetches(
+                now,
+                &[&upstream(), &wiki()],
+                |git, request| {
+                    for &number in &numbers {
+                        let key = format!("example-upstream/tasks#{number}");
+                        git.items
+                            .borrow_mut()
+                            .insert(key.clone(), owner_pull(number));
+                        git.heads
+                            .borrow_mut()
+                            .insert(key, fact_head(HEAD, "COMPLETED", Some("SUCCESS")));
+                    }
+                    watching(request, &json!({"version":1, "items":{UPSTREAM: numbers}}))?;
+                    wiki_marks_61(git, request)
+                },
+                |git| {
+                    wiki_61_and_upstream_unread(git, &numbers, |git, number| {
+                        head_reads(git, "tasks", number)
+                    })
+                },
+            )?;
+            assert_eq!(
+                seen.last(),
+                Some(&(true, Vec::new())),
+                "after each fetch, whether wiki#61 was read, and the heads of tasks no fetch \
+                 read: {seen:?}"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// A repository whose item queries alone spend the fact budget does not keep the next run's
+/// start either. example-upstream/tasks watches pull requests 41 to 71, each waiting on the
+/// person's review, which with the issue its deliveries name take four item queries; with three
+/// a fetch, a later fetch begins at example-upstream/wiki and reads its marked issue 61, and
+/// each pull request of example-upstream/tasks is read in turn.
+#[test]
+fn a_repository_whose_item_queries_spend_the_budget_does_not_keep_the_start() -> Result<()> {
+    scenario(
+        "served::a_repository_whose_item_queries_spend_the_budget_does_not_keep_the_start",
+        two_served_rows,
+        |now| {
+            let numbers: Vec<u64> = (41..=71).collect();
+            let seen = four_fetches(
+                now,
+                &[&upstream(), &wiki()],
+                |git, request| {
+                    waiting_requests(git, request, &numbers)?;
+                    wiki_marks_61(git, request)
+                },
+                |git| {
+                    wiki_61_and_upstream_unread(git, &numbers, |git, number| {
+                        item_reads(git, "tasks", number)
+                    })
+                },
+            )?;
+            assert_eq!(
+                seen.last(),
+                Some(&(true, Vec::new())),
+                "after each fetch, whether wiki#61 was read, and the pull requests of tasks no \
+                 fetch read: {seen:?}"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// A repository whose only gap is a head query the budget left unsent goes first next run,
+/// though no repository has an item query unsent. example-upstream/tasks watches pull requests
+/// 41 to 49, each waiting on the person alone as code owner, which with the issue its deliveries
+/// name take an item query and a head query; example-upstream/wiki, read after it, watches pull
+/// request 61, waiting the same way, whose item query takes the third query. A later fetch
+/// begins at example-upstream/wiki and reads the head of 61.
+#[test]
+fn a_repository_whose_head_query_went_unsent_goes_first_next_run() -> Result<()> {
+    use super::super::requests::{fact_head, owner_pull, HEAD};
+    scenario(
+        "served::a_repository_whose_head_query_went_unsent_goes_first_next_run",
+        two_served_rows,
+        |now| {
+            let numbers: Vec<u64> = (41..=49).collect();
+            let seen = four_fetches(
+                now,
+                &[&upstream(), &wiki()],
+                |git, request| {
+                    for (repository, number) in numbers
+                        .iter()
+                        .map(|number| ("example-upstream/tasks", *number))
+                        .chain([("example-upstream/wiki", 61)])
+                    {
+                        let key = format!("{repository}#{number}");
+                        git.items
+                            .borrow_mut()
+                            .insert(key.clone(), owner_pull(number));
+                        git.heads
+                            .borrow_mut()
+                            .insert(key, fact_head(HEAD, "COMPLETED", Some("SUCCESS")));
+                    }
+                    watching(
+                        request,
+                        &json!({"version":1, "items":{UPSTREAM: numbers, WIKI: [61]}}),
+                    )
+                },
+                |git| head_reads(git, "wiki", 61),
+            )?;
+            assert!(
+                seen.last().is_some_and(|reads| *reads > 0),
+                "the head reads of wiki#61 after each fetch: {seen:?}"
+            );
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// A watched pull request whose head the budget left unread is read first next run, before
+/// the items the deliveries name. Each fetch's window holds deliveries naming ten new issues of
+/// example-upstream/tasks, and pull request 51, which waits on the person alone as code owner
+/// and whose check contexts go on to a second page, is on the watch list. Three queries pay for
+/// the deliveries' item query, the watch list's and the head query, so the first fetch leaves
+/// the second page unread; a later fetch reads it.
+#[test]
+fn a_watched_head_the_deliveries_crowd_out_is_read_first_next_run() -> Result<()> {
+    use super::super::requests::{changed, fact_head, owner_pull, HEAD};
+    scenario(
+        "served::a_watched_head_the_deliveries_crowd_out_is_read_first_next_run",
+        |now| {
+            let rows = (0..4)
+                .flat_map(|fetch| {
+                    let written = fetch_written(now, fetch);
+                    (0..10).map(move |at| {
+                        let issue = 101 + 10 * fetch + at;
+                        let at = written + TimeDelta::seconds(i64::try_from(at).unwrap_or(0));
+                        comment_on(&upstream(), at, issue, 1000 + issue)
+                    })
+                })
+                .collect();
+            (live(now), rows)
+        },
+        |now| {
+            let seen = four_fetches(
+                now,
+                &[&upstream()],
+                |git, request| {
+                    let key = "example-upstream/tasks#51".to_owned();
+                    git.items.borrow_mut().insert(key.clone(), owner_pull(51));
+                    let head = changed(
+                        fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+                        "/commits/nodes/0/commit/statusCheckRollup/contexts/pageInfo",
+                        json!({"hasNextPage": true, "hasPreviousPage": false, "endCursor": "page-2"}),
+                    )?;
+                    git.heads.borrow_mut().insert(key.clone(), head);
+                    git.context_pages
+                        .borrow_mut()
+                        .insert(format!("{key}@page-2"), super::context_page(2, false));
+                    watching(request, &json!({"version":1, "items":{UPSTREAM: [51]}}))
+                },
+                |git| super::context_page_reads(git, 51),
+            )?;
+            assert!(
+                seen.last().is_some_and(|reads| *reads > 0),
+                "the reads of the second page of 51's contexts after each fetch: {seen:?}"
             );
             Ok(())
         },
