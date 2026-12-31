@@ -513,7 +513,10 @@ fn event_at(
             }) && at_event(event.record.ts, event_end(&event.record), at)
         })
         .collect();
-    let ids: BTreeSet<Option<&str>> = events.iter().map(event_id).collect();
+    let ids: BTreeSet<&str> = events
+        .iter()
+        .map(|event| event_id(event).unwrap_or(&event.record.pointer))
+        .collect();
     let alone = ids.len() == 1;
     Ok(events
         .into_iter()
