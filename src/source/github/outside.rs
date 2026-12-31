@@ -33,10 +33,12 @@
 //! Every other repository's own answer to `GET /repos/<owner>/<name>`, which the key's request
 //! limit pays for once a run, decides: one GitHub says is private, or refuses, is dropped and
 //! nothing names it, since search answers an installation's token with private repositories of
-//! that installation's organization too. While GitHub gives no answer on one, or the limit is
-//! spent before it, the cursor keeps the entries of its items until their watches end; an item
-//! a list named that the cursor has no entry for holds the mark, since the cursor must not name
-//! a repository that may be private. The records are those an installed repository's items
+//! that installation's organization too. The repositories are read longest unread first, each
+//! only while the limit left covers the items of those read before it, so each run reads items.
+//! While GitHub gives no answer on one, or the limit does not reach it, the cursor keeps the
+//! entries of its items until their watches end; an item a list named that the cursor has no
+//! entry for holds the mark, at most [`MAX_HOLD`] behind the window end, since the cursor must
+//! not name a repository that may be private. The records are those an installed repository's items
 //! give, in their repository's stream (`github:<owner>/<repo>`), under the same pointer form and
 //! eligibility rule. No item facts (review requests, assignments) are read for them.
 //!
@@ -117,6 +119,15 @@ const OUTSIDE_BUDGET: &str = "outside-budget";
 
 /// Why a deleted item is no longer read.
 const DELETED: &str = "GitHub answers 410 Gone to it, as for a deleted issue";
+
+/// Why an item that moved to another repository is no longer read.
+const MOVED: &str =
+    "GitHub answers it, or a comment or review of it, as another item, as for one moved to another repository";
+
+/// How far behind the window end a run holds the mark at most: an item it waits for that does
+/// not change again in that time is no longer read, so a repository GitHub never answers, or a
+/// limit that never reaches it, cannot keep each run searching a growing range.
+const MAX_HOLD: Duration = Duration::hours(24);
 
 /// What the cursor's text starts with.
 const ITEMS: &str = "items=";
@@ -475,8 +486,8 @@ struct Found {
     /// How far both searches read: the window end, or where a search stopped.
     coverage: DateTime<Utc>,
     /// Why the mark stays where it was: the activity list stopped, or an item a list named, with
-    /// no entry in the cursor, waits on a repository the run could not read, so the next run must
-    /// see the same range again.
+    /// no entry in the cursor, waits on a repository the run did not read, so the next run must
+    /// see the same range again, at most [`MAX_HOLD`] behind the window end.
     hold: Option<&'static str>,
     /// Why a search stopped short.
     stop: Option<&'static str>,
@@ -527,11 +538,26 @@ impl Sighting {
         };
     }
 
-    /// The item to read: from where it is stored through, else from where this run's lists
+    /// The time its item is read from: where it is stored through, else where this run's lists
     /// begin (`from`). An action of the person's that the activity list still names is no
     /// earlier start: the item was read past it, and the list names it for hours after.
+    fn since(&self, from: DateTime<Utc>) -> DateTime<Utc> {
+        self.entry.map_or(from, |entry| entry.stored)
+    }
+
+    /// About the requests reading its item takes: its own read unless search gave it, else its
+    /// follow-ups, one listing for an issue and three for a pull request. A run reads what more
+    /// it takes, or the next run does.
+    fn cost(&self) -> u32 {
+        match &self.item {
+            Some(item) if item.get("pull_request").is_some() => 3,
+            _ => 1,
+        }
+    }
+
+    /// The item to read, from [`Sighting::since`].
     fn candidate(self, number: u64, from: DateTime<Utc>) -> Candidate {
-        let since = self.entry.map_or(from, |entry| entry.stored);
+        let since = self.since(from);
         Candidate {
             number,
             since,
@@ -727,16 +753,18 @@ struct Acceptance {
     hold: Option<&'static str>,
 }
 
-/// Reads each repository `sightings` names that no other reader reads by its name or id, and
-/// keeps the items of each GitHub answers is public and no other reader reads by its current
-/// name or id. Each read is paid from the key's request limit. The items of a repository the
-/// run could not read, as GitHub gave no answer or the limit is spent, are kept as
-/// [`keep_unread`] says.
+/// Reads the repositories `sightings` names that no other reader reads by its name or id, the
+/// one whose items were read longest ago first, and keeps the items of each GitHub answers is
+/// public and no other reader reads by its current name or id. Each read is paid from the key's
+/// request limit, and sent only while the limit left after it covers one request more than the
+/// items of the repositories already kept take ([`Sighting::cost`]): every run reads items, and
+/// the repositories past the limit take turns. The items of a repository the run did not read,
+/// as GitHub gave no answer or the limit did not cover it, are kept as [`keep_unread`] says.
 fn accept<C: GithubApi + ?Sized>(
     ask: &Ask<'_>,
     reader: &mut Reader<'_, C>,
     sightings: Sightings,
-    times: (DateTime<Utc>, DateTime<Utc>),
+    (from, end): (DateTime<Utc>, DateTime<Utc>),
 ) -> Acceptance {
     let Sightings { named, carried } = sightings;
     let mut acceptance = Acceptance {
@@ -745,23 +773,38 @@ fn accept<C: GithubApi + ?Sized>(
         unanswered: false,
         hold: None,
     };
-    for (repository, group) in named {
-        if ask.leaves(&repository) || group.ids.iter().any(|id| ask.taken.ids.contains(id)) {
-            continue;
-        }
-        let items: BTreeMap<u64, Sighting> = group
-            .items
-            .into_iter()
-            .filter(|(number, _)| !ask.patterns.excludes_item(&repository, *number))
-            .collect();
-        let Some((owner, name)) = group.spelled.split_once('/').filter(|_| !items.is_empty())
-        else {
+    let mut groups: Vec<_> = named
+        .into_iter()
+        .filter(|(repository, group)| {
+            !ask.leaves(repository) && !group.ids.iter().any(|id| ask.taken.ids.contains(id))
+        })
+        .filter_map(|(repository, group)| {
+            let items: BTreeMap<u64, Sighting> = group
+                .items
+                .into_iter()
+                .filter(|(number, _)| !ask.patterns.excludes_item(&repository, *number))
+                .collect();
+            let oldest = items.values().map(|sighting| sighting.since(from)).min()?;
+            Some((oldest, repository, group.spelled, items))
+        })
+        .collect();
+    groups.sort_by(|one, two| (one.0, &one.1).cmp(&(two.0, &two.1)));
+    let mut reserved = 0_u32;
+    for (_, repository, spelled, items) in groups {
+        let Some((owner, name)) = spelled.split_once('/') else {
             continue;
         };
-        let read = reader
-            .paid_repository(owner, name)
-            .unwrap_or_else(|error| Ok(RepositoryRead::Unanswered(format!("{error:#}"))));
-        // The job log alone names a repository the run could not read: it may be a private one.
+        let covered = reader
+            .repository_budget()
+            .is_none_or(|left| left > reserved.saturating_add(1));
+        let read = if covered {
+            reader
+                .paid_repository(owner, name)
+                .unwrap_or_else(|error| Ok(RepositoryRead::Unanswered(format!("{error:#}"))))
+        } else {
+            Err(Stop::RepositoryBudget)
+        };
+        // The job log alone names a repository the run did not read: it may be a private one.
         let unread = match read {
             Ok(RepositoryRead::Found {
                 repo,
@@ -771,6 +814,7 @@ fn accept<C: GithubApi + ?Sized>(
                 if ask.leaves(&current) || ask.taken.ids.contains(&repo.id) {
                     continue;
                 }
+                reserved = reserved.saturating_add(items.values().map(Sighting::cost).sum());
                 let (_, kept) = acceptance
                     .accepted
                     .entry(repo.id)
@@ -787,64 +831,47 @@ fn accept<C: GithubApi + ?Sized>(
             Ok(RepositoryRead::Unanswered(reason)) => {
                 acceptance.unanswered = true;
                 eprintln!(
-                    "ctx fetch: source github: GitHub gave no answer on {}, which the person's items are in: {reason}",
-                    group.spelled
+                    "ctx fetch: source github: GitHub gave no answer on {spelled}, which the person's items are in: {reason}"
                 );
                 REPOSITORY_UNANSWERED
             }
             Err(stop) => {
                 eprintln!(
-                    "ctx fetch: source github: {} is not read, which the person's items are in: the run stopped first ({})",
-                    group.spelled,
+                    "ctx fetch: source github: {spelled} is not read, which the person's items are in: the run stopped first ({})",
                     label(stop)
                 );
                 label(stop)
             }
         };
-        if keep_unread(
-            (&repository, &group.spelled),
-            items,
-            times,
-            &mut acceptance.carried,
-        ) {
+        if keep_unread((&repository, &spelled), items, end, &mut acceptance.carried) {
             acceptance.hold = acceptance.hold.or(Some(unread));
         }
     }
     acceptance
 }
 
-/// Keeps what the cursor knows of the `items` of a repository the run could not read
-/// (`repository`, spelled as the lists spell it), in `carried`, with this run's lists from
-/// `times.0` and its window ending at `times.1`. An item a list named now keeps its entry and is
-/// read on a later run from where it is stored through; an entry no list renews is dropped once
-/// its watch has ended, as any other, so a repository that never answers ends the watches on its
-/// items. Returns whether a list named an item the cursor has no entry for: the repository may
-/// be a private one, so the cursor must not name the item, and the mark stays where the next
-/// run's lists name it again.
+/// Keeps what the cursor knows of the `items` of a repository the run did not read
+/// (`repository`, spelled as the lists spell it), in `carried`: each entry until its watch ends
+/// before the window end `end`, as any other, so a repository that never answers ends the
+/// watches on its items. Returns whether a list named an item the cursor has no entry for: the
+/// repository may be a private one, so the cursor must not name the item, and the mark stays
+/// where the next run's lists name it again, at most [`MAX_HOLD`] behind the window end.
 fn keep_unread(
     (repository, spelled): (&str, &str),
     items: BTreeMap<u64, Sighting>,
-    (from, end): (DateTime<Utc>, DateTime<Utc>),
+    end: DateTime<Utc>,
     carried: &mut BTreeMap<Key, Entry>,
 ) -> bool {
     let mut waits = false;
     for (number, sighting) in items {
-        let named = sighting.item.is_some() || sighting.acted.is_some();
-        let Some(entry) = sighting.entry else {
-            waits = true;
-            continue;
-        };
-        let kept = if named {
-            Some(unfinished(&sighting.candidate(number, from)))
-        } else {
-            Some(entry).filter(|entry| entry.live(end))
-        };
-        if let Some(entry) = kept {
-            carried.insert(Key::new(repository, number), entry);
-        } else {
-            eprintln!(
+        match sighting.entry {
+            None => waits = true,
+            Some(entry) if entry.live(end) => {
+                carried.insert(Key::new(repository, number), entry);
+            }
+            Some(_) => eprintln!(
                 "ctx fetch: source github: {spelled}#{number} is no longer read: its watch ended while its repository went unread"
-            );
+            ),
         }
     }
     waits
@@ -906,7 +933,10 @@ fn search<C: GithubApi + ?Sized>(
                     break;
                 }
             };
-            let full = u64::try_from(page.items.len()).is_ok_and(|count| count >= PAGE_SIZE);
+            // A full page that holds every item GitHub says match is the whole answer.
+            let full = u64::try_from(page.items.len()).is_ok_and(|count| {
+                count >= PAGE_SIZE && page.total.is_none_or(|total| total > count)
+            });
             for item in page.items {
                 if let Some(id) = item.get("id").and_then(Value::as_u64) {
                     searched.items.insert(id, item);
@@ -1172,13 +1202,21 @@ pub(super) fn read<C: GithubApi + ?Sized>(
         &mut entries,
     );
     let unfinished = end_repositories(&found.repos, outcomes, request, out)?;
-    // A search that stopped holds the mark where it started; a stop of the activity list, or a
-    // new item of a repository the run could not read, holds it where it was, so the next run
-    // sees again what this one could not use.
-    let mark = if found.hold.is_some() {
-        found.mark
-    } else {
-        found.coverage.max(found.mark)
+    // A search that stopped holds the mark where it started. A stop of the activity list, or a
+    // new item of a repository the run did not read, holds it where it was, so the next run sees
+    // again what this one could not use, but never more than MAX_HOLD behind the window end.
+    let bound = (found.end - MAX_HOLD).min(found.coverage);
+    let mark = match found.hold {
+        Some(why) if found.mark < bound => {
+            eprintln!(
+                "ctx fetch: source github: {stream}: the mark moves to {}, {} hours behind the window end, though the run held it ({why}); an item it waited for that does not change again is no longer read",
+                rfc3339(bound),
+                MAX_HOLD.num_hours()
+            );
+            bound
+        }
+        Some(_) => found.mark,
+        None => found.coverage.max(found.mark),
     }
     .min(found.end);
     // An item read within the look-back stays, so a list that shows it again unchanged costs
@@ -1312,11 +1350,7 @@ fn read_item<C: GithubApi + ?Sized>(
                 {
                     item
                 }
-                Some(_) => {
-                    return Read::Gone(
-                        "GitHub answers it with another item, as for one moved to another repository",
-                    );
-                }
+                Some(_) => return Read::Gone(MOVED),
                 None => return Read::Failed(anyhow!("GitHub answered no item, to GET {url}")),
             },
             Ok(Err(stop)) => return Read::Stopped(stop),
@@ -1354,6 +1388,7 @@ fn read_item<C: GithubApi + ?Sized>(
         },
         Ok(Some(stop)) => Read::Stopped(stop),
         Err(error) if is_gone(&error) => Read::Gone(DELETED),
+        Err(error) if error.is::<collect::Moved>() => Read::Gone(MOVED),
         Err(error) => Read::Failed(error),
     }
 }

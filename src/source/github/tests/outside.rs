@@ -877,21 +877,24 @@ fn a_full_search_page_splits_its_range() -> Result<()> {
     Ok(())
 }
 
-/// A full page of a range too short to split in two whole seconds is no full answer: what it
-/// lists is read, and the mark stays where the range starts.
+/// A full page of a range too short to split in two whole seconds, whose total GitHub says is
+/// more than it holds, is no full answer: what it lists is read, and the mark stays where the
+/// range starts.
 #[test]
 fn a_full_page_of_a_range_too_short_to_split_holds_the_mark() -> Result<()> {
     let fake = fake();
     let subject = upstream();
     let start = "2026-10-26T23:59:59Z";
-    searched(
-        &fake,
-        false,
-        start,
-        (1..=100)
-            .map(|number| found(UPSTREAM, number, start, false))
-            .collect(),
-    )?;
+    fake.page(
+        &search_url(&api_base(), PERSON, false, at(start)?, None, &[]),
+        Page {
+            items: (1..=100)
+                .map(|number| found(UPSTREAM, number, start, false))
+                .collect(),
+            total: Some(101),
+            ..Page::default()
+        },
+    );
     searched(&fake, true, start, Vec::new())?;
     active(&fake, Vec::new());
     for number in 1..=100 {
@@ -1341,44 +1344,51 @@ fn watching_5() -> Result<TestRequest> {
     )]))
 }
 
-/// GitHub answers a watched item that moved to another repository with the item it became
-/// there: it is no longer read, and nothing of the other item is stored under this
-/// repository's name.
+/// GitHub answers a watched item that moved with the item it became there: it is no longer
+/// read, and nothing of the other item is stored under this repository's name. Each guard stops
+/// it alone: an answer from another repository with the same number, and an answer from this
+/// repository with another number.
 #[test]
 fn an_item_moved_to_another_repository_is_no_longer_read() -> Result<()> {
-    let fake = fake();
-    let subject = upstream();
-    lists_quiet(&fake, OVERLAPPED)?;
-    let mut moved = issue(77, "2026-10-26T22:00:00Z");
-    if let Some(fields) = moved.as_object_mut() {
-        let url = format!("{}/repos/example-org/elsewhere/issues/77", api_base());
-        fields.insert("url".to_owned(), json!(url));
-    }
-    item_reads(&fake, &subject, 5, moved);
-    follow_ups(
-        &fake,
-        &subject,
-        77,
-        false,
-        vec![said(7701, MAINTAINER, "2026-10-26T22:00:00Z")],
-    );
-    let outcome = run(&fake, &watching_5()?, &outside_config(&json!({}))?)?;
+    for (repository, number) in [("example-org/elsewhere", 5), (UPSTREAM, 77)] {
+        let fake = fake();
+        let subject = upstream();
+        lists_quiet(&fake, OVERLAPPED)?;
+        let mut moved = issue(number, "2026-10-26T22:00:00Z");
+        if let Some(fields) = moved.as_object_mut() {
+            let url = format!("{}/repos/{repository}/issues/{number}", api_base());
+            fields.insert("url".to_owned(), json!(url));
+        }
+        item_reads(&fake, &subject, 5, moved);
+        follow_ups(
+            &fake,
+            &subject,
+            number,
+            false,
+            vec![said(7701, MAINTAINER, "2026-10-26T22:00:00Z")],
+        );
+        let outcome = run(&fake, &watching_5()?, &outside_config(&json!({}))?)?;
 
-    assert!(outcome.error.is_none(), "{:?}", outcome.error);
-    assert!(outcome.records.is_empty(), "{:?}", pointers(&outcome));
-    assert_eq!(sent(&fake, "/issues/77"), 0);
-    let cursor = lists_cursor(&outcome)?;
-    assert!(!cursor.contains("tasks#5~"), "{cursor}");
-    let warning = outcome
-        .warnings
-        .iter()
-        .find(|warning| warning.message.contains("#5"))
-        .context("the move is warned of")?;
-    assert!(
-        !warning.whole().contains("elsewhere"),
-        "{}",
-        warning.whole()
-    );
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(
+            outcome.records.is_empty(),
+            "{repository}#{number}: {:?}",
+            pointers(&outcome)
+        );
+        assert_eq!(sent(&fake, "/comments"), 0, "{repository}#{number}");
+        let cursor = lists_cursor(&outcome)?;
+        assert!(!cursor.contains("tasks#5~"), "{cursor}");
+        let warning = outcome
+            .warnings
+            .iter()
+            .find(|warning| warning.message.contains("#5"))
+            .context("the move is warned of")?;
+        assert!(
+            !warning.whole().contains("elsewhere"),
+            "{}",
+            warning.whole()
+        );
+    }
     Ok(())
 }
 
@@ -1492,7 +1502,7 @@ fn a_repository_read_is_charged_to_the_limit_and_counted() -> Result<()> {
     Ok(())
 }
 
-/// A repository GitHub never answers, as it answers `451` for one blocked by law: its watched
+/// A repository GitHub never answers, as when it keeps failing with `500`: its watched
 /// item is kept until its watch ends, an item whose watch ended is dropped, the window's words
 /// do not name it, and the mark moves, since no item a list named waits on it.
 #[test]
@@ -1500,7 +1510,7 @@ fn a_repository_that_never_answers_lets_its_watches_end_and_the_mark_move() -> R
     let mut fake = fake();
     fake.public.insert(
         UPSTREAM.to_owned(),
-        (451, json!({"message": "Unavailable For Legal Reasons"})),
+        (500, json!({"message": "Server Error"})),
     );
     lists_quiet(&fake, OVERLAPPED)?;
     let cursor = concat!(
@@ -1656,5 +1666,208 @@ fn an_item_changed_after_the_window_end_is_read_to_the_window_end() -> Result<()
         !stored.contains("github:example-upstream/tasks#81/comment/8101"),
         "{stored:?}"
     );
+    Ok(())
+}
+
+/// A full page that holds every item GitHub says match (`total_count`) is a full answer, however
+/// short its range: the mark moves.
+#[test]
+fn a_full_page_that_holds_the_whole_total_is_complete() -> Result<()> {
+    let fake = fake();
+    let subject = upstream();
+    let start = "2026-10-26T23:59:59Z";
+    searched(
+        &fake,
+        false,
+        start,
+        (1..=100)
+            .map(|number| found(UPSTREAM, number, start, false))
+            .collect(),
+    )?;
+    searched(&fake, true, start, Vec::new())?;
+    active(&fake, Vec::new());
+    for number in 1..=100 {
+        follow_ups(&fake, &subject, number, false, Vec::new());
+    }
+    let request = request(BTreeMap::from([(STREAM.to_owned(), start.to_owned())]))?;
+    let outcome = run(
+        &fake,
+        &request,
+        &outside_config(&json!({"request_budget": 300}))?,
+    )?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(!stopped_of(&outcome, STREAM)?);
+    assert_eq!(sent(&fake, "/search/issues"), 2);
+    assert!(lists_cursor(&outcome)?.ends_with(&format!("@{WINDOW_END}")));
+    Ok(())
+}
+
+/// Repositories past what the key's limit leaves take turns, the one read longest ago first, and
+/// a repository is checked only while the limit left after the check covers the items of those
+/// already checked: every run reads items, and every item is read in the end.
+#[test]
+fn repositories_past_the_limit_take_turns_and_every_run_reads_items() -> Result<()> {
+    let mut fake = fake();
+    let mut items = Vec::new();
+    for number in 1..=6_u64 {
+        let name = format!("repo-{number}");
+        let full_name = format!("example-upstream/{name}");
+        fake.public
+            .insert(full_name.clone(), shown(&full_name, 7100 + number, false));
+        let subject = Repo {
+            id: 7100 + number,
+            ..repo("example-upstream", &name)
+        };
+        follow_ups(&fake, &subject, number, false, Vec::new());
+        items.push(found(
+            &full_name,
+            number,
+            &format!("2026-10-26T1{number}:00:00Z"),
+            false,
+        ));
+    }
+    searched(&fake, false, START, items.clone())?;
+    searched(&fake, true, START, Vec::new())?;
+    active(&fake, Vec::new());
+    // Two searches and one activity page leave six requests: three repositories and their items.
+    let config = outside_config(&json!({"request_budget": 9}))?;
+    let first = request(BTreeMap::new())?;
+    let one = run(&fake, &first, &config)?;
+    assert!(one.error.is_none(), "{:?}", one.error);
+    let mut read = pointers(&one);
+    assert_eq!(read.len(), 3, "{read:?}");
+
+    let second = next_request(&first, &one)?;
+    let from = "2026-10-25T18:00:00Z";
+    searched(&fake, false, from, items)?;
+    searched(&fake, true, from, Vec::new())?;
+    let two = run(&fake, &second, &config)?;
+    assert!(two.error.is_none(), "{:?}", two.error);
+    let stored = pointers(&two);
+    assert_eq!(stored.len(), 3, "{stored:?}");
+    assert!(stored.is_disjoint(&read), "{stored:?} {read:?}");
+    read.extend(stored);
+    assert_eq!(read.len(), 6, "{read:?}");
+    assert!(lists_cursor(&two)?.ends_with(&format!("@{LATER_END}")));
+    Ok(())
+}
+
+/// GitHub answers `451` for a repository blocked by law, a refusal as `403` and `404` are: the
+/// item search keeps naming is dropped, nothing names it, and the mark moves on each run.
+#[test]
+fn a_repository_blocked_by_law_is_refused() -> Result<()> {
+    let mut fake = fake();
+    fake.public.insert(
+        UPSTREAM.to_owned(),
+        (451, json!({"message": "Unavailable For Legal Reasons"})),
+    );
+    let item = found(UPSTREAM, 9, "2026-10-26T10:00:00Z", false);
+    let config = outside_config(&json!({}))?;
+    let mut request = request(BTreeMap::new())?;
+    for (from, end) in [(START, WINDOW_END), (OVERLAPPED, LATER_END)] {
+        searched(&fake, false, from, vec![item.clone()])?;
+        searched(&fake, true, from, Vec::new())?;
+        active(&fake, Vec::new());
+        request.window_end = at(end)?;
+        let outcome = run(&fake, &request, &config)?;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(outcome.records.is_empty(), "{:?}", pointers(&outcome));
+        assert_eq!(lists_cursor(&outcome)?, format!("items=@{end}"));
+        assert!(!stopped_of(&outcome, STREAM)?);
+        request = next_request(&request, &outcome)?;
+    }
+    Ok(())
+}
+
+/// A repository GitHub keeps giving no answer on holds the mark for an item search keeps naming
+/// at most 24 hours behind the window end: past that the mark moves, and the cursor never names
+/// the item.
+#[test]
+fn an_unanswered_repository_holds_the_mark_at_most_a_day() -> Result<()> {
+    let mut fake = fake();
+    fake.public.insert(
+        UPSTREAM.to_owned(),
+        (500, json!({"message": "Server Error"})),
+    );
+    let item = found(UPSTREAM, 9, "2026-10-26T10:00:00Z", false);
+    let config = outside_config(&json!({}))?;
+    let mut request = request(BTreeMap::new())?;
+    for (from, end, mark) in [
+        (START, WINDOW_END, START),
+        ("2026-10-25T18:00:00Z", LATER_END, "2026-10-26T00:15:00Z"),
+        (
+            "2026-10-25T18:15:00Z",
+            "2026-10-27T00:30:00Z",
+            "2026-10-26T00:30:00Z",
+        ),
+    ] {
+        searched(&fake, false, from, vec![item.clone()])?;
+        searched(&fake, true, from, Vec::new())?;
+        active(&fake, Vec::new());
+        request.window_end = at(end)?;
+        let outcome = run(&fake, &request, &config)?;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(outcome.records.is_empty(), "{:?}", pointers(&outcome));
+        assert_eq!(lists_cursor(&outcome)?, format!("items=@{mark}"), "{end}");
+        request = next_request(&request, &outcome)?;
+    }
+    Ok(())
+}
+
+/// A comment whose own address names another repository or another number, as when the item
+/// moved between the search answer and the request for its comments, is not stored, and the item
+/// is no longer read. Each guard stops it alone; control: a comment of the item itself is stored.
+#[test]
+fn a_comment_of_another_item_is_not_stored() -> Result<()> {
+    for (repository, number, kept) in [
+        (UPSTREAM, 83, true),
+        ("example-org/private", 83, false),
+        (UPSTREAM, 84, false),
+    ] {
+        let fake = fake();
+        let found_item = found(UPSTREAM, 83, "2026-10-26T10:00:00Z", false);
+        searched(&fake, false, START, vec![found_item])?;
+        searched(&fake, true, START, Vec::new())?;
+        active(&fake, Vec::new());
+        let mut comment = said(8301, MAINTAINER, "2026-10-26T10:00:00Z");
+        if let Some(fields) = comment.as_object_mut() {
+            let url = format!("{}/repos/{repository}/issues/{number}", api_base());
+            fields.insert("issue_url".to_owned(), json!(url));
+        }
+        follow_ups(&fake, &upstream(), 83, false, vec![comment]);
+        let outcome = run(
+            &fake,
+            &request(BTreeMap::new())?,
+            &outside_config(&json!({}))?,
+        )?;
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        let stored = pointers(&outcome);
+        let case = format!("{repository}#{number}: {stored:?}");
+        assert_eq!(
+            stored.contains("github:example-upstream/tasks#83/comment/8301"),
+            kept,
+            "{case}"
+        );
+        if !kept {
+            assert!(stored.is_empty(), "{case}");
+            assert!(!lists_cursor(&outcome)?.contains("tasks#83"), "{case}");
+            assert!(
+                outcome
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.message.contains("#83")),
+                "{case}"
+            );
+            assert!(
+                outcome
+                    .warnings
+                    .iter()
+                    .all(|warning| !warning.whole().contains("private")),
+                "{case}"
+            );
+        }
+    }
     Ok(())
 }

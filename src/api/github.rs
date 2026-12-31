@@ -623,7 +623,8 @@ impl Listing {
 pub enum RepositoryRead {
     /// GitHub answered with the repository, as it names it now, and whether it is private.
     Found { repo: Repo, private: bool },
-    /// GitHub refused the read with `403` or `404`: the token cannot see the repository.
+    /// GitHub refused the read for good ([`refuses`]): the token cannot see the repository, or
+    /// the law blocks it.
     Refused(StatusCode),
     /// GitHub gave no verdict on the repository, as this says: it refused the read to protect a
     /// rate limit, or failed it. A later read may get one.
@@ -1038,7 +1039,7 @@ impl GithubClient {
             let refusal = throttle_details(status, &headers);
             return Err(anyhow::Error::new(refusal));
         }
-        if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
+        if refuses(status) {
             return Ok(RepositoryRead::Refused(status));
         }
         if !status.is_success() {
@@ -1576,6 +1577,16 @@ fn parse_repo(item: &Value) -> Option<Repo> {
     })
 }
 
+/// Whether GitHub's answer `status` to a repository read refuses it for good: `403` or `404`
+/// when the token cannot see the repository, and `451` when the law blocks it. A later read may
+/// answer any other status differently.
+pub(crate) fn refuses(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+    )
+}
+
 /// The error for GitHub's answer `status`, which is no success, with an excerpt of its `body`,
 /// to GET `url`: [`Gone`] for `410 Gone`, which a caller reading one item can tell apart.
 pub(crate) fn refusal(status: StatusCode, body: &Value, url: &str) -> anyhow::Error {
@@ -1725,6 +1736,24 @@ mod tests {
 
     /// GitHub's `410 Gone` reads as gone, in the words any refusal has, under any context;
     /// another refusal does not.
+    /// A repository read GitHub answers `403`, `404` or `451` is refused for good; any other
+    /// status may be answered differently later.
+    #[test]
+    fn a_repository_read_is_refused_by_403_404_and_451_alone() -> anyhow::Result<()> {
+        for (status, refused) in [
+            (403, true),
+            (404, true),
+            (451, true),
+            (429, false),
+            (500, false),
+            (502, false),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status)?;
+            assert_eq!(super::refuses(status), refused, "{status}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_410_reads_as_gone_and_another_refusal_does_not() {
         let body = serde_json::json!({"message": "Gone"});

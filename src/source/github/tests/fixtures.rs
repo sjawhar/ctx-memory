@@ -392,6 +392,7 @@ impl GithubApi for FakeGithub {
         let Some((status, body)) = self.public.get(&full_name) else {
             return Ok(RepositoryRead::Refused(reqwest::StatusCode::NOT_FOUND));
         };
+        let code = reqwest::StatusCode::from_u16(*status)?;
         Ok(match status {
             200 => {
                 let answered = body
@@ -409,7 +410,7 @@ impl GithubApi for FakeGithub {
                     private: body.get("private").and_then(Value::as_bool) == Some(true),
                 }
             }
-            403 | 404 => RepositoryRead::Refused(reqwest::StatusCode::from_u16(*status)?),
+            _ if crate::api::github::refuses(code) => RepositoryRead::Refused(code),
             _ => RepositoryRead::Unanswered(format!("GitHub answered {status}")),
         })
     }

@@ -2197,6 +2197,11 @@ fn follow_issue<C: GithubApi + ?Sized>(
             repo,
         };
         let (items, halted) = read_follow_up(&step, stored, reader)?;
+        if matches!(source, CommentSource::Item)
+            && items.iter().any(|item| !of_item(item, repo, number))
+        {
+            return Err(anyhow::Error::new(Moved));
+        }
         for item in items
             .iter()
             .filter(|item| !step.kind.stored_before(item, stored))
@@ -2208,6 +2213,39 @@ fn follow_issue<C: GithubApi + ?Sized>(
         }
     }
     Ok(None)
+}
+
+/// A listing of an item's comments or reviews answered one of another item: GitHub follows an
+/// item that moved to the repository it is in now, which can be a private one, so nothing of the
+/// item may be stored.
+#[derive(Debug)]
+pub(super) struct Moved;
+
+impl fmt::Display for Moved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GitHub answered a comment or review of another item")
+    }
+}
+
+impl std::error::Error for Moved {}
+
+/// Whether `object`, a comment or review GitHub listed for item `number` of `repo`, says it is
+/// one of that item: its `url`, `issue_url` and `pull_request_url`, those it has, name `repo`,
+/// and the last two name `number`.
+fn of_item(object: &Value, repo: &Repo, number: u64) -> bool {
+    let place = format!("/repos/{}/{}/", repo.owner, repo.name).to_ascii_lowercase();
+    let end = format!("/{number}");
+    ["url", "issue_url", "pull_request_url"]
+        .iter()
+        .all(|field| {
+            object
+                .get(*field)
+                .and_then(Value::as_str)
+                .is_none_or(|address| {
+                    let address = address.to_ascii_lowercase();
+                    address.contains(&place) && (*field == "url" || address.ends_with(&end))
+                })
+        })
 }
 
 /// Reads changed comments when they fit in one answer. A paged filtered listing is discarded,
