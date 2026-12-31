@@ -365,6 +365,8 @@ fn turning_the_key_off_reads_what_the_store_wrote_late() -> Result<()> {
                 &upstream(),
                 &stamp(end - OVERLAP)
             )));
+            assert!(!stopped_of(&second, UPSTREAM)?, "the second run stopped");
+            assert_eq!(cursor_of(&second, UPSTREAM)?, Some(stamp(now)));
             Ok(())
         },
     )?;
@@ -467,6 +469,8 @@ fn a_store_that_stops_mid_window_serves_only_to_its_last_delivery() -> Result<()
                 rest_feeds(&git)?,
                 [json!({"event":"rest-feed", "stream":UPSTREAM, "why":"store-silent"})]
             );
+            assert!(!stopped_of(&second, UPSTREAM)?, "the second run stopped");
+            assert_eq!(cursor_of(&second, UPSTREAM)?, Some(stamp(now)));
             Ok(())
         },
     )?;
@@ -597,6 +601,8 @@ fn a_served_repository_github_shows_quiet_still_reads_its_new_deliveries() -> Re
                 pointers(&second),
                 BTreeSet::from([format!("{UPSTREAM}#7/comment/8")])
             );
+            assert!(!stopped_of(&second, UPSTREAM)?, "the second run stopped");
+            assert_eq!(cursor_of(&second, UPSTREAM)?, Some(stamp(live(now))));
             Ok(())
         },
     )?;
@@ -691,8 +697,51 @@ fn a_row_only_its_subject_names_is_not_read_for_a_served_repository() -> Result<
                 pointers(&read),
                 BTreeSet::from([format!("{UPSTREAM}#7/comment/8")])
             );
+            assert!(!stopped_of(&read, UPSTREAM)?, "the run stopped");
+            assert_eq!(cursor_of(&read, UPSTREAM)?, Some(stamp(live(now))));
             Ok(())
         },
     )?;
+    Ok(())
+}
+
+/// A served name with a `.` is asked of the store as a delivery's subject spells it, the name
+/// whole after its owner (`notifications.github.<owner>.<name>.`), not cut at the `.`: a
+/// subject cannot say where such a name ends, so only a delivery that names its repository
+/// itself is taken ([`Event::belongs_to`]).
+#[test]
+fn a_served_name_with_a_dot_asks_for_its_whole_name() -> Result<()> {
+    let now = Utc::now()
+        .with_nanosecond(0)
+        .context("rounding the test clock")?;
+    let dotted = Repo {
+        id: UPSTREAM_ID,
+        ..repo("example-upstream", "tasks.v2")
+    };
+    let git = public_github(&[&dotted]);
+    let stream = "github:example-upstream/tasks.v2";
+    let cursor = now - TimeDelta::minutes(5);
+    let mut request = request(BTreeMap::from([(stream.to_owned(), stamp(cursor))]))?;
+    request.window_end = now;
+    let mut config = reading_public(config(vec![1], 600, 0), &[&dotted])?;
+    config
+        .public_repositories_from_events
+        .clone_from(&config.public_repositories);
+    git.changed(&dotted, &stamp(now - TimeDelta::hours(1)));
+    git.page(&head_url(&api_base(), &dotted), page(Vec::new()));
+    let lane = RecordingLane {
+        to: now,
+        reads: std::cell::RefCell::new(Vec::new()),
+    };
+    run_reading(&git, &request, &config, &lane)?;
+    let reads = lane.reads.borrow().clone();
+    assert!(
+        reads.contains(&(
+            cursor - OVERLAP,
+            now,
+            BTreeSet::from(["example-upstream.tasks.v2".to_owned()])
+        )),
+        "{reads:?}"
+    );
     Ok(())
 }

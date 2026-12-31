@@ -735,10 +735,13 @@ Rolling the fetch back to v0.4.19 or earlier after v0.4.20 or a later release ha
 
 Rolling the fetch back to a release that does not know `public_repositories_from_events` ([sources.md](sources.md#github-source)) needs the key out of the tree's `ctx.toml` first: such a release refuses a GitHub source whose configuration names a field it does not know, so that source fails every fetch while the key is there. The cursors and the state this release writes are ones the earlier release reads.
 
-1. While this release still runs, take the key out, and let one fetch read each repository it named without failing. That fetch reads each one's REST feed from ten minutes before where the store's read ended ([sources.md](sources.md#github-source)), and a read its budget stops goes on from where it stopped in the next fetch, on either release.
-2. Roll the image back.
+Taking the key out, for a rollback or not, reads each repository it named through its REST feed again, from about where the store's read ended ([sources.md](sources.md#github-source)). The store writes some deliveries late, and a change whose delivery came after the store's read had passed it is read only by a REST read that starts before that change. So rewind each such repository by a day as the key goes out:
 
-A rollback that takes the key out only on the earlier release reads each such repository's REST feed from its cursor, so a change made in the minutes before the store's last read ended, whose delivery the store wrote after that read, is not read. An `[[ingest.rewind]]` entry for each such stream, from ten minutes before the time `ctx cursor show` names for it, reads it ([Reading a stream again from an earlier time](#reading-a-stream-again-from-an-earlier-time)); what the store's read stored comes again as the same version, which the fetch leaves out.
+1. In one change of the tree's `ctx.toml`, take the key out, and add an `[[ingest.rewind]]` entry for each repository it named, from a day before the time `ctx cursor show` names for its stream ([Reading a stream again from an earlier time](#reading-a-stream-again-from-an-earlier-time)).
+2. While this release still runs, let one fetch read each such repository without failing. A read its budget stops goes on from where it stopped in the next fetch, on either release: a day of a busy repository's changes can take several fetches, and its new messages wait until the read reaches them.
+3. For a rollback, roll the image back.
+
+What the store's reads already stored comes again as the same version, which the fetch leaves out.
 
 ## One machine
 
