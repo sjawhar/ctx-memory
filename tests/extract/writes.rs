@@ -12,6 +12,12 @@ use super::{
     ROOT_Q, W1,
 };
 
+/// A pull request that waits on a review, the review itself, and the record that asks for it.
+const PULL: &str = "github:example-org/widgets#9";
+const REVIEW: &str = "github:example-org/widgets#9/review/9001";
+const REVIEW_QUESTION: &str = "questions/widgets-9-review.md";
+const REVIEW_TEXT: &str = "---\ntype: question\nstatus: open\ntitle: Does Ada review the widget pull request?\nquestion: Does Ada review the widget pull request?\nrevisit_by: 2026-11-13\nowner: Ada\nquotes:\n  - quote: \"@ada, could you review this pull request before the release?\"\n    source: \"github:example-org/widgets#9\"\n    tier: 2\n---\nAsked on the pull request.\n";
+
 /// A colleague's promise, in a channel no index page links yet.
 const PROMISE: &str = "slack:C0EXAMPLE03/1793200000.000100";
 const PROMISE_QUOTE: &str = "I will publish the release notes by November 6";
@@ -608,5 +614,67 @@ fn a_verdict_applied_twice_writes_nothing_the_second_time() -> Result<()> {
     let entry = world.entry(ROOT_Q)?.context("the thread has an entry")?;
     assert_eq!(entry.get("outcome"), Some(&json!("unchanged")), "{entry}");
     assert_eq!(entry.get("commit"), Some(&Value::Null), "{entry}");
+    Ok(())
+}
+
+/// A review submitted with no text says what GitHub's page says it did, so an approval settles the
+/// question that asked for it: the model reads those words, and its quote of them is written.
+/// Control: a review that only comments, with no text, says nothing, so a quote of it is refused
+/// and nothing is written.
+#[test]
+fn an_approval_with_no_text_settles_the_question_that_asked_for_it() -> Result<()> {
+    const APPROVED: &str = "approved these changes";
+    for (label, settles) in [("APPROVED", true), ("COMMENTED", false)] {
+        let mut world = World::new("extract-approval-without-text")?;
+        let message = |pointer: &str, ts: &str, author: &str, label: &str, text: &str| {
+            json!({
+                "pointer": pointer, "stream": "github:example-org/widgets", "ts": ts,
+                "author": author, "label": label, "text": text, "raw": {"author_type": "User"}
+            })
+        };
+        world.window(
+            W1,
+            &[
+                (
+                    "github",
+                    message(
+                        PULL,
+                        "2026-10-30T09:00:00Z",
+                        "kim-lee",
+                        "pull",
+                        "@ada, could you review this pull request before the release?",
+                    ),
+                ),
+                (
+                    "github",
+                    message(REVIEW, "2026-10-30T10:00:00Z", "ada", label, ""),
+                ),
+            ],
+        )?;
+        world.record(REVIEW_QUESTION, REVIEW_TEXT)?;
+        world.start()?;
+        world.model.answer(&json!({
+            "records": [{
+                "id": "r1",
+                "evidence": [{"pointer": REVIEW, "quote": APPROVED, "bears": "settles"}],
+                "state": "answered", "state_pointer": REVIEW, "state_quote": APPROVED,
+                "changes": [], "rows": []
+            }],
+            "new_records": [],
+            "dispositions": [{"pointer": PULL, "reason": "already-recorded"}]
+        }))?;
+        let output = world.extract(&["--session", "test-run", PULL])?;
+        let requests = world.model.requests()?;
+        let (_, asked) = requests.first().context("the model was asked")?;
+        assert_eq!(asked.to_string().contains(APPROVED), settles, "{asked}");
+        assert_eq!(
+            outcome(&output, PULL)?,
+            if settles { "written" } else { "held" },
+            "{output:?}"
+        );
+        let question = world.read(REVIEW_QUESTION)?;
+        assert_eq!(question.contains("status: answered"), settles, "{question}");
+        assert_eq!(question.contains(APPROVED), settles, "{question}");
+    }
     Ok(())
 }

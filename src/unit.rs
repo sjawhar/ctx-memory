@@ -119,7 +119,7 @@ impl ContextAccess {
 pub struct Unit {
     pub thread_key: String,
     /// The SHA-256 of the thread's eligible messages as the store holds them, each as its
-    /// pointer, the window that last delivered it as a new message and the SHA-256 of its text,
+    /// pointer, the window that last delivered it as a new message and the SHA-256 of its words,
     /// sorted.
     pub thread_version: String,
     /// The thread's stored messages the eligibility rule keeps.
@@ -555,7 +555,7 @@ fn message(
         author_id: record.author_id.clone(),
         author_kind: eligibility.author_kind(record),
         title: record.title.clone(),
-        text: record.text.clone(),
+        text: record.words().to_owned(),
         new,
         cited,
     }
@@ -611,7 +611,7 @@ fn citing_records(
 }
 
 /// The SHA-256 of `eligible` as the store holds it: one line a message, its pointer, the window
-/// that last delivered it as a new message and the SHA-256 of its text, the lines sorted.
+/// that last delivered it as a new message and the SHA-256 of its words, the lines sorted.
 fn thread_version(eligible: &[&Stored]) -> String {
     let mut lines: Vec<String> = eligible
         .iter()
@@ -620,7 +620,7 @@ fn thread_version(eligible: &[&Stored]) -> String {
                 "{}\t{}\t{}\n",
                 stored.record.pointer,
                 stored.window.as_deref().unwrap_or_default(),
-                sha256_hex(stored.record.text.as_bytes())
+                sha256_hex(stored.record.words().as_bytes())
             )
         })
         .collect();
@@ -875,13 +875,14 @@ fn cited_excerpts<'p>(
             kept
         };
         let record = stored.record;
+        let excerpt = excerpt(record.words(), quote.as_deref());
         let verdict = eligibility.verdict(&record);
         let kind = sources.kind(&stored.source);
         let (author, gmail_relay) = source_author(kind, &record.raw, record.author);
         found.push((
             own_unit,
             Cited {
-                excerpt: excerpt(&record.text, quote.as_deref()),
+                excerpt,
                 eligible: verdict.kept(),
                 author_kind: verdict.author_kind,
                 gmail_relay,
