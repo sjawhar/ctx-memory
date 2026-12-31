@@ -1387,9 +1387,9 @@ fn end_repositories(
 
 /// Reads one item: its own text unless search gave it, then, when it changed since the time it
 /// is read from, its comments and review comments changed since then and its reviews. Its text,
-/// when it was opened before that time, and each review submitted before then were written
-/// before that time: the read names them as history, which the fetch keeps only where a window
-/// delivered their message before, or as context beside a new message of the item.
+/// when it was opened before that time, and each review submitted before then are named as
+/// history, which the fetch keeps only where a window delivered their message before, or as
+/// context beside a new message of the item.
 fn read_item<C: GithubApi + ?Sized>(
     repo: &Repo,
     candidate: &Candidate,

@@ -1693,8 +1693,9 @@ fn decode_record(json: &str) -> Result<Record> {
 }
 
 /// One stored message: its newest version, the source that delivered it, and the window that
-/// last delivered that version as a new message, `None` for one only a live resolution stored or
-/// only windows that held it as context did.
+/// last delivered that version as a new message. A version a window held only as context has the
+/// newest window that delivered any version of the message, and `None` when no window did, as
+/// one only a live resolution stored has.
 #[derive(Clone, Debug)]
 pub struct Stored {
     pub source: String,

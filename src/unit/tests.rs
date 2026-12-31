@@ -312,6 +312,118 @@ fn a_slack_parent_stored_as_context_is_in_its_threads_unit_and_not_new() -> Resu
     result
 }
 
+/// A Slack thread's parent that a window delivered as new and the ingest has not read yet, then
+/// edited and carried by a later window only as context, as beside a reply the deployment
+/// excludes: its newest version takes the window that delivered the message, so the unit still
+/// gives it as new and covers that window.
+#[test]
+fn an_edited_parent_a_later_window_holds_as_context_keeps_the_window_that_delivered_it(
+) -> Result<()> {
+    const PARENT: &str = "slack:C0EXAMPLE01/1729850000.000100";
+    let root = scratch("edited-parent")?;
+    let result = (|| -> Result<()> {
+        let data = ruleless_tree(&root)?;
+        let slack = |text: &str| Record {
+            stream: "C0EXAMPLE01".to_owned(),
+            label: Some("general".to_owned()),
+            ..comment(PARENT, "ada", text, 1)
+        };
+        sourced_window(&data, PEOPLE, 10, "slack", &[slack("who has the gear?")])?;
+        let mut edited = slack("who has the small gear?");
+        edited.context = true;
+        sourced_window(&data, BOT_HERE, 11, "slack", &[edited])?;
+        let context = Context::open_isolated(&root, &root.join("state"))?;
+        let store = Store::load(context.data()?, context.state()?, &Keep::of(&context)?)?;
+        let stored = store.stored(PARENT)?.context("the parent is stored")?;
+        let unit = build(&context, PARENT, OPTIONS, ContextAccess::Withheld)?;
+        assert_eq!(
+            (stored.record.text.as_str(), stored.window.as_deref()),
+            ("who has the small gear?", Some(PEOPLE))
+        );
+        assert_eq!(new_in_unit(&context, PARENT, &[PARENT])?, [Some(true)]);
+        assert_eq!(unit.covered_through.as_deref(), Some(PEOPLE));
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root)?;
+    result
+}
+
+/// A GitHub item's text that a window delivered as new, held again by a later window as a
+/// changed version only as context beside a new comment: its newest version keeps the window
+/// that delivered the message, so the unit gives it as new.
+#[test]
+fn a_delivered_item_text_held_again_as_changed_context_keeps_its_window() -> Result<()> {
+    let root = scratch("item-context-again")?;
+    let result = (|| -> Result<()> {
+        let data = ruleless_tree(&root)?;
+        window(
+            &data,
+            PEOPLE,
+            10,
+            &[comment(ITEM, "ada", "the widget needs a new gear", 1)],
+        )?;
+        let mut edited = comment(ITEM, "ada", "the widget needs two new gears", 1);
+        edited.context = true;
+        window(
+            &data,
+            BOT_HERE,
+            11,
+            &[edited, comment(PERSON, "ada", "the gear is in", 11)],
+        )?;
+        let context = Context::open_isolated(&root, &root.join("state"))?;
+        let store = Store::load(context.data()?, context.state()?, &Keep::of(&context)?)?;
+        assert_eq!(
+            store
+                .stored(ITEM)?
+                .context("the item is stored")?
+                .window
+                .as_deref(),
+            Some(PEOPLE)
+        );
+        assert_eq!(
+            new_in_unit(&context, ITEM, &[ITEM, PERSON])?,
+            [Some(true), Some(true)]
+        );
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root)?;
+    result
+}
+
+/// A version first held only as context, which no window delivered, and held again as context
+/// after a window delivered another version of the message: it then takes that window, so the
+/// message's newest version does not hide the delivery.
+#[test]
+fn a_context_version_held_again_takes_a_later_delivery_of_the_message() -> Result<()> {
+    const LATER: &str = "20261025T120000Z-0000";
+    let root = scratch("context-again")?;
+    let result = (|| -> Result<()> {
+        let data = ruleless_tree(&root)?;
+        window(
+            &data,
+            PEOPLE,
+            10,
+            &[
+                item_as_context(),
+                comment(PERSON, "ada", "the gear is in", 10),
+            ],
+        )?;
+        let edited = comment(ITEM, "ada", "the widget needs two new gears", 1);
+        window(&data, BOT_HERE, 11, &[edited])?;
+        window(&data, LATER, 12, &[item_as_context()])?;
+        let context = Context::open_isolated(&root, &root.join("state"))?;
+        let store = Store::load(context.data()?, context.state()?, &Keep::of(&context)?)?;
+        let stored = store.stored(ITEM)?.context("the item is stored")?;
+        assert_eq!(
+            (stored.record.text.as_str(), stored.window.as_deref()),
+            ("the widget needs a new gear", Some(BOT_HERE))
+        );
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root)?;
+    result
+}
+
 /// A unit build, a stamp's read of the thread and the test of whether a cited thread has a
 /// unit of its own read no window for a message the reader's eligibility rule noted: that
 /// rule drops it, so only its window counts, and the index's note holds the window. Each

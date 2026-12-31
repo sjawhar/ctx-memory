@@ -37,11 +37,12 @@ pub(super) struct WindowRecords {
 /// text it answers; otherwise it is left out. A changed message has a new version and is new
 /// again. A record the source itself sent as context is kept as it is, held or not.
 ///
-/// History is a message a source read whole that was written before the time its item is read
-/// from and that no earlier window delivered: an old item's text, or an old review, read because
-/// something of the item changed since. Nobody wrote it since, so it is not new. It stays in the
-/// window as context only when a new message of its item comes with it, so the new message keeps
-/// the text it answers; otherwise it is left out.
+/// History is a message that a source names as written before the time its item is read from,
+/// the text of an item opened before then or a review submitted before then, and that no earlier
+/// window delivered. It is not new: the source cannot tell an edit of such a text from a change
+/// of its item that nobody wrote, such as a deleted branch. It stays in the window as context
+/// only when a new message of its item comes with it, so the new message keeps the text it
+/// answers; otherwise it is left out.
 ///
 /// Each version of a message is written once ([`extra_copies`]).
 ///
