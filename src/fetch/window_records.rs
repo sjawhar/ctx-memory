@@ -1,6 +1,7 @@
 //! Which of one source's records of a fetch its window holds: those the eligibility rule keeps,
-//! less what an earlier window delivered unchanged, each version of a message once, and how many
-//! of each stream's records each step left out.
+//! less what an earlier window delivered unchanged and history that nothing new of its item came
+//! with, each version of a message once, and how many of each stream's records each step left
+//! out.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,11 +19,15 @@ pub(super) struct WindowRecords {
     /// How many of each stream's records were left out because another record of the fetch
     /// carries the same version of the same message ([`extra_copies`]).
     pub(super) copies: BTreeMap<String, usize>,
+    /// How many of each stream's records were left out because they were history that nothing
+    /// new of their item came with.
+    pub(super) history: BTreeMap<String, usize>,
 }
 
 /// The records of `fetched` that go into the window, and how many of each stream's were left
-/// out because the store already held them (`held`, in `fetched`'s order) or because they
-/// repeated another.
+/// out because the store already held them (`held`, in `fetched`'s order), because they were
+/// history (`history`, in the same order) that nothing new of their item came with, or because
+/// they repeated another.
 ///
 /// A message whose newest delivered version is this one was handed to the agent by an earlier
 /// window, so it is not new: a source that reads a stretch of its feed again — a cursor held
@@ -32,23 +37,48 @@ pub(super) struct WindowRecords {
 /// text it answers; otherwise it is left out. A changed message has a new version and is new
 /// again. A record the source itself sent as context is kept as it is, held or not.
 ///
+/// History is a message that a source names as written more than a day before the time its
+/// item is read from, the text of an item opened by then or a review submitted by then, and that
+/// no earlier window delivered. It is not new: the source cannot tell an edit of such a text from
+/// a change of its item that nobody wrote, such as a deleted branch. It stays in the window as
+/// context only when a new message of its item comes with it, so the new message keeps the text it
+/// answers; otherwise it is left out.
+///
 /// Each version of a message is written once ([`extra_copies`]).
 ///
 /// # Errors
 ///
 /// Returns an error when the version of a message the window would hold more than once cannot
 /// be serialized.
-pub(super) fn window_records(fetched: &[Record], held: &[bool]) -> Result<WindowRecords> {
-    let answered = fetched
-        .iter()
-        .zip(held)
-        .filter(|(record, held)| !**held && !record.context)
-        .filter_map(|(record, _)| record.thread.as_deref())
+pub(super) fn window_records(
+    fetched: &[Record],
+    held: &[bool],
+    history: &[bool],
+) -> Result<WindowRecords> {
+    let new = || {
+        fetched
+            .iter()
+            .zip(held.iter().zip(history))
+            .filter(|(record, (held, history))| !**held && !**history && !record.context)
+            .map(|(record, _)| record)
+    };
+    let answered = new()
+        .filter_map(|record| record.thread.as_deref())
         .collect::<BTreeSet<_>>();
+    let changed = new().map(Record::thread_key).collect::<BTreeSet<_>>();
     let mut repeated = BTreeMap::<String, usize>::new();
+    let mut old = BTreeMap::<String, usize>::new();
     let mut records = Vec::with_capacity(fetched.len());
-    for (record, held) in fetched.iter().zip(held) {
-        if !*held || record.context {
+    for (record, (held, history)) in fetched.iter().zip(held.iter().zip(history)) {
+        if *history {
+            if changed.contains(&record.thread_key()) {
+                let mut context = record.clone();
+                context.context = true;
+                records.push(context);
+            } else {
+                *old.entry(record.stream.clone()).or_default() += 1;
+            }
+        } else if !*held || record.context {
             records.push(record.clone());
         } else if answered.contains(record.pointer.as_str()) {
             let mut context = record.clone();
@@ -71,6 +101,7 @@ pub(super) fn window_records(fetched: &[Record], held: &[bool]) -> Result<Window
         records,
         repeated,
         copies,
+        history: old,
     })
 }
 

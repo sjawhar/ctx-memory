@@ -2,9 +2,13 @@
 //! lists and `public_repositories` does not name: the `outside_items` key.
 //!
 //! The person takes part in repositories the deployment's GitHub App is not installed on. A run
-//! finds those items with two lists, and reads each item it finds alone: its own text, and its
-//! comments, reviews and review comments changed since the item was last read, never the rest
-//! of its repository.
+//! finds those items with two lists, and reads each item it finds alone: its own text, its
+//! comments and review comments changed since the item was last read, and its reviews, never the
+//! rest of its repository. Its text, when it was opened more than a day before then
+//! ([`HISTORY_MARGIN`](super::collect::HISTORY_MARGIN)), and its reviews submitted more than a
+//! day before then are history, which the fetch keeps only where a window delivered them before
+//! or beside a new message of the item
+//! ([`SourceOutcome::history`](crate::source::SourceOutcome)).
 //!
 //! - GitHub's issue search, `involves:<login>` less the owners the key leaves out, once for
 //!   issues and once for pull requests, as GitHub refuses an installation token's issue search
@@ -60,7 +64,10 @@ use serde_json::Value;
 use crate::api::client::percent_encode;
 use crate::api::github::{api_base, is_gone, PageKind, Repo, RepositoryRead};
 use crate::record::Record;
-use crate::source::{emit_stream_with_stop, token_cursor, window_start, TokenCursor, Warning};
+use crate::source::{
+    emit_stream_with_history, emit_stream_with_stop, token_cursor, window_start, TokenCursor,
+    Warning,
+};
 
 use super::bus::changes::belongs;
 use super::collect::{self, Collected, Governor, Reader, Stop};
@@ -1118,6 +1125,8 @@ enum Read {
         /// Whether something of it changed after the window end, which a later run reads.
         held: bool,
         updated: Option<DateTime<Utc>>,
+        /// The pointers of its history ([`Collected::history`]).
+        history: BTreeSet<String>,
     },
     /// GitHub no longer shows it here, for the reason given: it was deleted, moved to another
     /// repository, or moved where the token cannot see it.
@@ -1131,6 +1140,8 @@ enum Read {
 #[derive(Default)]
 struct Outcome {
     records: Vec<Record>,
+    /// The pointers of its records' history ([`Collected::history`]).
+    history: BTreeSet<String>,
     warnings: Vec<Warning>,
     counts: RestCounts,
     stop: Option<&'static str>,
@@ -1155,8 +1166,10 @@ impl Outcome {
                 records,
                 held,
                 updated,
+                history,
             } => {
                 self.records.extend(records);
+                self.history.extend(history);
                 match finished(candidate, held, updated, end) {
                     Some(entry) => entries.insert(key, entry),
                     None => entries.remove(&key),
@@ -1363,10 +1376,11 @@ fn end_repositories(
                 request.backfill_hours,
             )?),
         };
-        emit_stream_with_stop(
+        emit_stream_with_history(
             &stream,
             Ok((outcome.warnings, outcome.records, cursor)),
             outcome.stop.is_some(),
+            outcome.history,
             out.sink,
         )?;
     }
@@ -1374,7 +1388,11 @@ fn end_repositories(
 }
 
 /// Reads one item: its own text unless search gave it, then, when it changed since the time it
-/// is read from, its comments, reviews and review comments since then.
+/// is read from, its comments and review comments changed since then and its reviews. Its text,
+/// when it was opened more than [`HISTORY_MARGIN`](super::collect::HISTORY_MARGIN) before that
+/// time, and each review submitted more than that before then are named as history, which the
+/// fetch keeps only where a window delivered their message before, or as context beside a new
+/// message of the item.
 fn read_item<C: GithubApi + ?Sized>(
     repo: &Repo,
     candidate: &Candidate,
@@ -1420,13 +1438,12 @@ fn read_item<C: GithubApi + ?Sized>(
             records: Vec::new(),
             held: false,
             updated,
+            history: BTreeSet::new(),
         };
     }
     let mut collected = Collected::new(String::new());
-    collect::push_built(
-        &mut collected,
-        issue_built(&item, repo, &request.source.scheme, request.window_end),
-    );
+    let text = issue_built(&item, repo, &request.source.scheme, request.window_end);
+    collect::push_item(&mut collected, text, &item, candidate.since);
     match collect::follow_item(
         repo,
         request,
@@ -1439,6 +1456,7 @@ fn read_item<C: GithubApi + ?Sized>(
             records: collected.records,
             held: collected.held > 0,
             updated,
+            history: collected.history,
         },
         Ok(Some(stop)) => Read::Stopped(stop),
         Err(error) if is_gone(&error) => Read::Gone(DELETED),

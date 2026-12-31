@@ -1334,3 +1334,172 @@ fn a_default_branch_with_a_plus_still_reads_its_commits() -> Result<()> {
     );
     Ok(())
 }
+
+/// A pull request opened long before the stream's cursor, whose branch was deleted since: the
+/// feed lists it again, and its reviews are listed whole. Its text and the reviews submitted
+/// before the cursor are named as history, which the fetch keeps only where a window delivered
+/// their message before. Control: a review submitted since the cursor is not history.
+#[test]
+fn an_old_pull_request_the_feed_lists_again_names_its_older_messages_as_history() -> Result<()> {
+    let base = api_base();
+    let subject = repo("example-org", "tasks");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![subject.clone()])]),
+        ..FakeGithub::default()
+    };
+    fake.page(
+        &issues_url(&base, &subject, SINCE),
+        page(vec![json!({
+            "number": 40,
+            "title": "Add the widget gear",
+            "body": "the pull request body",
+            "pull_request": {"url": "https://api.github.com/repos/example-org/tasks/pulls/40"},
+            "user": {"login": "ada", "id": 1},
+            "created_at": "2026-08-20T10:00:00Z",
+            "updated_at": "2026-10-26T10:00:00Z",
+            "html_url": "https://github.com/example-org/tasks/pull/40"
+        })]),
+    );
+    fake.page(&issue_comments_url(&base, &subject, 40), page(Vec::new()));
+    let review = |id: u64, login: &str, submitted: &str| {
+        json!({
+            "id": id,
+            "body": "a review",
+            "state": "COMMENTED",
+            "user": {"login": login, "id": id},
+            "submitted_at": submitted
+        })
+    };
+    fake.page(
+        &pull_reviews_url(&base, &subject, 40),
+        page(vec![
+            review(4001, "carol", "2026-08-21T10:00:00Z"),
+            review(4002, "example-ci[bot]", "2026-08-22T10:00:00Z"),
+            review(4003, "carol", "2026-10-26T09:00:00Z"),
+        ]),
+    );
+    fake.page(
+        &pull_review_comments_url(&base, &subject, 40),
+        page(Vec::new()),
+    );
+    branch_at_a_merge(&fake, &base, &subject);
+
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+    let outcome = run(&fake, &request, &config(vec![1], 600, 2000))?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let item = |part: &str| format!("github:example-org/tasks#40{part}");
+    assert!(
+        pointers(&outcome).is_superset(&BTreeSet::from([
+            item(""),
+            item("/review/4001"),
+            item("/review/4002"),
+            item("/review/4003"),
+        ])),
+        "{:?}",
+        pointers(&outcome)
+    );
+    assert_eq!(
+        outcome.history,
+        BTreeSet::from([item(""), item("/review/4001"), item("/review/4002")])
+    );
+    Ok(())
+}
+
+/// An issue opened a minute before the window end and commented on after it: the first run
+/// holds its text for the next window, yet moves the cursor to the window end. The next run
+/// lists the issue from there, and its text is not history, as no window delivered it. Control:
+/// a pull request opened months before, which the second run lists first, and its review
+/// submitted months before, are history.
+#[test]
+fn an_item_held_past_the_window_end_is_no_history_in_the_next_run() -> Result<()> {
+    let base = api_base();
+    let subject = repo("example-org", "tasks");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![subject.clone()])]),
+        ..FakeGithub::default()
+    };
+    let after = "2026-10-27T00:00:20Z";
+    let issue = json!({
+        "number": 1,
+        "title": "The widget needs a gear",
+        "body": "the issue body",
+        "user": {"login": "ada", "id": 1},
+        "created_at": "2026-10-26T23:59:00Z",
+        "updated_at": after,
+        "html_url": "https://github.com/example-org/tasks/issues/1"
+    });
+    let old = json!({
+        "number": 40,
+        "title": "Add the widget gear",
+        "body": "the pull request body",
+        "pull_request": {"url": "https://api.github.com/repos/example-org/tasks/pulls/40"},
+        "user": {"login": "ada", "id": 1},
+        "created_at": "2026-08-20T10:00:00Z",
+        "updated_at": "2026-10-27T00:05:00Z",
+        "html_url": "https://github.com/example-org/tasks/pull/40"
+    });
+    fake.page(
+        &issues_url(&base, &subject, SINCE),
+        page(vec![issue.clone()]),
+    );
+    fake.page(
+        &issues_url(&base, &subject, WINDOW_END),
+        page(vec![issue, old]),
+    );
+    fake.page(
+        &issue_comments_url(&base, &subject, 1),
+        page(vec![comment(9001, after)]),
+    );
+    fake.page(&issue_comments_url(&base, &subject, 40), page(Vec::new()));
+    fake.page(
+        &pull_reviews_url(&base, &subject, 40),
+        page(vec![json!({
+            "id": 4001,
+            "body": "a review",
+            "state": "COMMENTED",
+            "user": {"login": "carol", "id": 3},
+            "submitted_at": "2026-08-21T10:00:00Z"
+        })]),
+    );
+    fake.page(
+        &pull_review_comments_url(&base, &subject, 40),
+        page(Vec::new()),
+    );
+    fake.page(&head_url(&base, &subject), page(Vec::new()));
+    let item = |part: &str| format!("github:example-org/tasks#{part}");
+
+    let first_request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+    let first = run(&fake, &first_request, &config(vec![1], 600, 2000))?;
+    assert!(first.error.is_none(), "{:?}", first.error);
+    assert!(
+        !pointers(&first).contains(&item("1")),
+        "run one holds the text: {:?}",
+        pointers(&first)
+    );
+    assert_eq!(
+        cursor_of(&first, &stream_id(&subject))?.as_deref(),
+        Some(WINDOW_END)
+    );
+
+    let second = run(
+        &fake,
+        &next_request(&first_request, &first)?,
+        &config(vec![1], 600, 2000),
+    )?;
+    assert!(second.error.is_none(), "{:?}", second.error);
+    assert!(
+        pointers(&second).contains(&item("1")),
+        "{:?}",
+        pointers(&second)
+    );
+    assert!(
+        second
+            .history
+            .is_superset(&BTreeSet::from([item("40"), item("40/review/4001")])),
+        "control: {:?}",
+        second.history
+    );
+    assert!(!second.history.contains(&item("1")), "{:?}", second.history);
+    Ok(())
+}

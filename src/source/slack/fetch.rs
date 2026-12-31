@@ -555,6 +555,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                     cursor: None,
                     error: Some(format!("{error:#}")),
                     stopped: false,
+                    history: BTreeSet::new(),
                 });
             }
         }
@@ -681,6 +682,7 @@ fn successful_channel_end(channel: &str, cursor: String, stopped: bool) -> Messa
         cursor: Some(cursor),
         error: None,
         stopped,
+        history: BTreeSet::new(),
     }
 }
 
