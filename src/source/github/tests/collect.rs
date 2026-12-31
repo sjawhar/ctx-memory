@@ -1405,3 +1405,101 @@ fn an_old_pull_request_the_feed_lists_again_names_its_older_messages_as_history(
     );
     Ok(())
 }
+
+/// An issue opened a minute before the window end and commented on after it: the first run
+/// holds its text for the next window, yet moves the cursor to the window end. The next run
+/// lists the issue from there, and its text is not history, as no window delivered it. Control:
+/// a pull request opened months before, which the second run lists first, and its review
+/// submitted months before, are history.
+#[test]
+fn an_item_held_past_the_window_end_is_no_history_in_the_next_run() -> Result<()> {
+    let base = api_base();
+    let subject = repo("example-org", "tasks");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![subject.clone()])]),
+        ..FakeGithub::default()
+    };
+    let after = "2026-10-27T00:00:20Z";
+    let issue = json!({
+        "number": 1,
+        "title": "The widget needs a gear",
+        "body": "the issue body",
+        "user": {"login": "ada", "id": 1},
+        "created_at": "2026-10-26T23:59:00Z",
+        "updated_at": after,
+        "html_url": "https://github.com/example-org/tasks/issues/1"
+    });
+    let old = json!({
+        "number": 40,
+        "title": "Add the widget gear",
+        "body": "the pull request body",
+        "pull_request": {"url": "https://api.github.com/repos/example-org/tasks/pulls/40"},
+        "user": {"login": "ada", "id": 1},
+        "created_at": "2026-08-20T10:00:00Z",
+        "updated_at": "2026-10-27T00:05:00Z",
+        "html_url": "https://github.com/example-org/tasks/pull/40"
+    });
+    fake.page(
+        &issues_url(&base, &subject, SINCE),
+        page(vec![issue.clone()]),
+    );
+    fake.page(
+        &issues_url(&base, &subject, WINDOW_END),
+        page(vec![issue, old]),
+    );
+    fake.page(
+        &issue_comments_url(&base, &subject, 1),
+        page(vec![comment(9001, after)]),
+    );
+    fake.page(&issue_comments_url(&base, &subject, 40), page(Vec::new()));
+    fake.page(
+        &pull_reviews_url(&base, &subject, 40),
+        page(vec![json!({
+            "id": 4001,
+            "body": "a review",
+            "state": "COMMENTED",
+            "user": {"login": "carol", "id": 3},
+            "submitted_at": "2026-08-21T10:00:00Z"
+        })]),
+    );
+    fake.page(
+        &pull_review_comments_url(&base, &subject, 40),
+        page(Vec::new()),
+    );
+    fake.page(&head_url(&base, &subject), page(Vec::new()));
+    let item = |part: &str| format!("github:example-org/tasks#{part}");
+
+    let first_request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+    let first = run(&fake, &first_request, &config(vec![1], 600, 2000))?;
+    assert!(first.error.is_none(), "{:?}", first.error);
+    assert!(
+        !pointers(&first).contains(&item("1")),
+        "run one holds the text: {:?}",
+        pointers(&first)
+    );
+    assert_eq!(
+        cursor_of(&first, &stream_id(&subject))?.as_deref(),
+        Some(WINDOW_END)
+    );
+
+    let second = run(
+        &fake,
+        &next_request(&first_request, &first)?,
+        &config(vec![1], 600, 2000),
+    )?;
+    assert!(second.error.is_none(), "{:?}", second.error);
+    assert!(
+        pointers(&second).contains(&item("1")),
+        "{:?}",
+        pointers(&second)
+    );
+    assert!(
+        second
+            .history
+            .is_superset(&BTreeSet::from([item("40"), item("40/review/4001")])),
+        "control: {:?}",
+        second.history
+    );
+    assert!(!second.history.contains(&item("1")), "{:?}", second.history);
+    Ok(())
+}

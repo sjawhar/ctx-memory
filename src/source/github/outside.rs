@@ -4,9 +4,11 @@
 //! The person takes part in repositories the deployment's GitHub App is not installed on. A run
 //! finds those items with two lists, and reads each item it finds alone: its own text, its
 //! comments and review comments changed since the item was last read, and its reviews, never the
-//! rest of its repository. Its text, when it was opened before then, and its reviews submitted
-//! before then are history, which the fetch keeps only where a window delivered them before or
-//! beside a new message of the item ([`SourceOutcome::history`](crate::source::SourceOutcome)).
+//! rest of its repository. Its text, when it was opened more than a day before then
+//! ([`HISTORY_MARGIN`](super::collect::HISTORY_MARGIN)), and its reviews submitted more than a
+//! day before then are history, which the fetch keeps only where a window delivered them before
+//! or beside a new message of the item
+//! ([`SourceOutcome::history`](crate::source::SourceOutcome)).
 //!
 //! - GitHub's issue search, `involves:<login>` less the owners the key leaves out, once for
 //!   issues and once for pull requests, as GitHub refuses an installation token's issue search
@@ -1123,7 +1125,7 @@ enum Read {
         /// Whether something of it changed after the window end, which a later run reads.
         held: bool,
         updated: Option<DateTime<Utc>>,
-        /// The pointers of its records written before the time it is read from.
+        /// The pointers of its history ([`Collected::history`]).
         history: BTreeSet<String>,
     },
     /// GitHub no longer shows it here, for the reason given: it was deleted, moved to another
@@ -1138,7 +1140,7 @@ enum Read {
 #[derive(Default)]
 struct Outcome {
     records: Vec<Record>,
-    /// The pointers of its records written before the time their item is read from.
+    /// The pointers of its records' history ([`Collected::history`]).
     history: BTreeSet<String>,
     warnings: Vec<Warning>,
     counts: RestCounts,
@@ -1387,9 +1389,10 @@ fn end_repositories(
 
 /// Reads one item: its own text unless search gave it, then, when it changed since the time it
 /// is read from, its comments and review comments changed since then and its reviews. Its text,
-/// when it was opened before that time, and each review submitted before then are named as
-/// history, which the fetch keeps only where a window delivered their message before, or as
-/// context beside a new message of the item.
+/// when it was opened more than [`HISTORY_MARGIN`](super::collect::HISTORY_MARGIN) before that
+/// time, and each review submitted more than that before then are named as history, which the
+/// fetch keeps only where a window delivered their message before, or as context beside a new
+/// message of the item.
 fn read_item<C: GithubApi + ?Sized>(
     repo: &Repo,
     candidate: &Candidate,

@@ -35,10 +35,10 @@ use super::{FetchRequest, GithubApi};
 /// One stream's records, warnings, and the cursor that follows them.
 pub(super) struct Collected {
     pub(super) records: Vec<Record>,
-    /// The pointers of its history: the text of an item opened before the time it is read from,
-    /// and each review submitted before then. The fetch keeps such a record only where a window
-    /// delivered its message before, or as context beside a new message of the same item
-    /// ([`crate::source::SourceOutcome::history`]).
+    /// The pointers of its history: the text of an item opened more than [`HISTORY_MARGIN`]
+    /// before the time it is read from, and each review submitted more than that before then.
+    /// The fetch keeps such a record only where a window delivered its message before, or as
+    /// context beside a new message of the same item ([`crate::source::SourceOutcome::history`]).
     pub(super) history: BTreeSet<String>,
     pub(super) warnings: Vec<Warning>,
     /// The facts the stream's reads left unread, each one a warning too.
@@ -2173,7 +2173,8 @@ pub(super) fn follow_item<C: GithubApi + ?Sized>(
 ///
 /// Comment listings use a single filtered page when possible, and otherwise the whole listing.
 /// Only comments changed at or after `stored` become records. Reviews are listed whole: one
-/// submitted before `stored` is named as history ([`Collected::history`]).
+/// submitted more than [`HISTORY_MARGIN`] before `stored` is named as history
+/// ([`Collected::history`]).
 fn follow_issue<C: GithubApi + ?Sized>(
     repo: &Repo,
     request: &FetchRequest,
@@ -2245,9 +2246,9 @@ fn follow_issue<C: GithubApi + ?Sized>(
             .filter(|item| !step.kind.stored_before(item, stored))
         {
             let built = step.kind.build(item, repo, scheme, window_end);
-            // Reviews are listed whole, so one can have been submitted before `stored`.
+            // Reviews are listed whole, so one can have been submitted long before `stored`.
             if let Built::Record(record) = &built {
-                if record.ts < stored {
+                if is_history(record.ts, stored) {
                     collected.history.insert(record.pointer.clone());
                 }
             }
@@ -2321,9 +2322,26 @@ fn read_follow_up<C: GithubApi + ?Sized>(
     }
 }
 
+/// How long before the time an item is read from a message must have been written to be
+/// history. A run that reads an item changed after the window end holds the item's text for a
+/// later window, yet moves the item's read point, or its repository's cursor, to the window end,
+/// so a text or review written shortly before that point can be one no window delivered. A day
+/// is longer than the window a run on schedule reads, and it counts from the read point, not
+/// from now, so a run after an outage keeps it.
+pub(super) const HISTORY_MARGIN: chrono::Duration = chrono::Duration::days(1);
+
+/// Whether a message written at `written`, of an item read from `since`, is history: written
+/// more than [`HISTORY_MARGIN`] before then.
+fn is_history(written: DateTime<Utc>, since: DateTime<Utc>) -> bool {
+    written
+        .checked_add_signed(HISTORY_MARGIN)
+        .is_some_and(|margin_end| margin_end < since)
+}
+
 /// Pushes `built`, the record of `item`, an issue or pull request read from `since`, and names it
-/// as history when the item was opened before then: a deleted branch or a new label moves its
-/// `updated_at` as an edit of its text does, so its text cannot be told new.
+/// as history when the item was opened more than [`HISTORY_MARGIN`] before then: a deleted
+/// branch or a new label moves its `updated_at` as an edit of its text does, so its text cannot
+/// be told new.
 pub(super) fn push_item(
     collected: &mut Collected,
     built: Built,
@@ -2331,7 +2349,7 @@ pub(super) fn push_item(
     since: DateTime<Utc>,
 ) {
     if let Built::Record(record) = &built {
-        if item_time(item, "created_at").is_some_and(|opened| opened < since) {
+        if item_time(item, "created_at").is_some_and(|opened| is_history(opened, since)) {
             collected.history.insert(record.pointer.clone());
         }
     }

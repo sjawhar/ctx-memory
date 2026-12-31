@@ -2215,10 +2215,10 @@ fn old_pull_with_its_branch_deleted(fake: &FakeGithub, comments: Vec<Value>) -> 
 }
 
 /// An item the store may never have held is read whole when it changed, so the reader names
-/// each record it sends that was written before the time the item is read from (`history`):
-/// the fetch keeps such a record only where the store holds its message. Of an old pull request
-/// whose only change is its deleted branch, that is everything: its text, opened before the
-/// run's lists begin, and each review, submitted before then.
+/// each record it sends that was written more than a day before the time the item is read from
+/// (`history`): the fetch keeps such a record only where the store holds its message. Of an old
+/// pull request whose only change is its deleted branch, that is everything: its text, opened
+/// months before the run's lists begin, and each review, submitted months before then.
 #[test]
 fn an_old_pull_request_whose_branch_was_deleted_names_all_it_sends_as_history() -> Result<()> {
     let fake = fake();
@@ -2318,6 +2318,74 @@ fn an_item_opened_since_the_last_run_is_no_history() -> Result<()> {
             upstream_pointer(40, "/review/4001"),
             upstream_pointer(40, "/review/4002"),
         ])
+    );
+    Ok(())
+}
+
+/// An issue opened a minute before the window end and commented on after it: the first run
+/// holds its text for the next window, yet reads the issue to the window end. The next run reads
+/// the text from there, and the text is not history, as no window delivered it. Control: a pull
+/// request opened months before, which the second run reads first, and its review submitted
+/// months before, are history.
+#[test]
+fn an_item_held_past_the_window_end_is_no_history_in_the_next_run() -> Result<()> {
+    let fake = fake();
+    let subject = upstream();
+    let after = "2026-10-27T00:00:20Z";
+    let item = opened_at(found(UPSTREAM, 81, after, false), "2026-10-26T23:59:00Z");
+    searched_range(&fake, false, START, WINDOW_END, Vec::new())?;
+    searched_range(&fake, true, START, WINDOW_END, Vec::new())?;
+    searched(&fake, false, START, vec![item.clone()])?;
+    searched(&fake, true, START, Vec::new())?;
+    active(&fake, Vec::new());
+    follow_ups(
+        &fake,
+        &subject,
+        81,
+        false,
+        vec![said(8101, "example-ci[bot]", after)],
+    );
+    let config = outside_config(&json!({}))?;
+    let first = request(BTreeMap::new())?;
+    let read = run(&fake, &first, &config)?;
+    assert!(read.error.is_none(), "{:?}", read.error);
+    assert!(
+        !pointers(&read).contains(&upstream_pointer(81, "")),
+        "run one holds the text: {:?}",
+        pointers(&read)
+    );
+
+    let old = opened_at(
+        found(UPSTREAM, 40, "2026-10-27T00:05:00Z", true),
+        "2026-08-20T09:00:00Z",
+    );
+    searched(&fake, false, OVERLAPPED, vec![item])?;
+    searched(&fake, true, OVERLAPPED, vec![old])?;
+    pull_follow_ups(
+        &fake,
+        40,
+        Vec::new(),
+        vec![reviewed(4001, MAINTAINER, "User", "2026-08-21T09:00:00Z")],
+    );
+    let later = run(&fake, &next_request(&first, &read)?, &config)?;
+    assert!(later.error.is_none(), "{:?}", later.error);
+    assert!(
+        pointers(&later).contains(&upstream_pointer(81, "")),
+        "{:?}",
+        pointers(&later)
+    );
+    assert!(
+        later.history.is_superset(&BTreeSet::from([
+            upstream_pointer(40, ""),
+            upstream_pointer(40, "/review/4001"),
+        ])),
+        "control: {:?}",
+        later.history
+    );
+    assert!(
+        !later.history.contains(&upstream_pointer(81, "")),
+        "{:?}",
+        later.history
     );
     Ok(())
 }

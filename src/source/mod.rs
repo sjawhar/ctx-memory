@@ -171,9 +171,9 @@ pub enum Message {
         /// without it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stopped: bool,
-        /// The pointers of the stream's records written before the time their item is read
-        /// from ([`SourceOutcome::history`]). Only a built-in source names them, so they are
-        /// never read from or written to a protocol line.
+        /// The pointers of the stream's records written more than a day before the time their
+        /// item is read from ([`SourceOutcome::history`]). Only a built-in source names them, so
+        /// they are never read from or written to a protocol line.
         #[serde(skip)]
         history: BTreeSet<String>,
     },
@@ -803,7 +803,8 @@ pub fn emit_stream_with_stop<W: Into<Warning>>(
 }
 
 /// Emits a fetch stream as [`emit_stream_with_stop`] does, and names on its successful end the
-/// pointers of its records written before the time their item is read from (`history`).
+/// pointers of its records written more than a day before the time their item is read from
+/// (`history`).
 ///
 /// # Errors
 ///
@@ -879,10 +880,10 @@ pub struct SourceOutcome {
     /// streams the session marked failed for it ([`crate::lag`]).
     #[serde(skip)]
     pub hello: bool,
-    /// The pointers of the records a built-in source sent that were written before the time
-    /// their item is read from ([`Message::StreamEnd`]'s `history`), which the fetch keeps only
-    /// where a window delivered their message before, or as context beside a new message of the
-    /// same item. Empty for every other source.
+    /// The pointers of the records a built-in source sent that were written more than a day
+    /// before the time their item is read from ([`Message::StreamEnd`]'s `history`), which the
+    /// fetch keeps only where a window delivered their message before, or as context beside a new
+    /// message of the same item. Empty for every other source.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub history: BTreeSet<String>,
 }
