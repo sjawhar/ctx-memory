@@ -18,7 +18,7 @@
 //! Each verdict also says who wrote the message ([`AuthorKind`]), and readers write it in the
 //! slot before each author (`record::render`). Every Slack, GitHub and Gmail scheme tells its
 //! author one way, whether the rule judges it or not: a Slack message by what Slack says of its
-//! sender, a GitHub record by its account and by the line that ends its text, and GitHub's
+//! sender, a GitHub record by its account and by the first and last lines of its text, and GitHub's
 //! notification mail by its sender's account.
 
 #[cfg(test)]
@@ -73,7 +73,7 @@ pub struct Eligibility {
 }
 
 /// How a configured Slack, GitHub or Gmail scheme's messages tell who wrote them, with the
-/// agent patterns its accounts are tested against, the signatures an agent ends its texts with, and
+/// agent patterns its accounts are tested against, the signatures an agent signs its texts with, and
 /// the rule that judges them, if any.
 enum Scheme {
     Slack,
@@ -111,8 +111,8 @@ enum Ruled<'s, 'r> {
 
 /// A GitHub source's eligibility settings: `person_login`, the person whose work the rule
 /// keeps, `agent_logins`, the logins that are agents, `*` standing for any run of characters,
-/// and `agent_signatures`, the last lines by which a text posted from a person's login says an
-/// agent wrote it. Every reader of the settings reads them as this, and the rule's fingerprint reads
+/// and `agent_signatures`, the first or last lines by which a text posted from a person's login says
+/// an agent wrote it. Every reader of the settings reads them as this, and the rule's fingerprint reads
 /// each field by name, so a setting that changes verdicts changes the fingerprint too, and a
 /// field added here is a compile error there until the fingerprint reads it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -158,7 +158,7 @@ impl PersonRule {
     /// # Errors
     ///
     /// Returns an error when the person or an agent pattern is empty, or when a signature is not
-    /// a line a text can end with: it is empty, starts or ends with white space, or holds a line
+    /// a line a text can start or end with: it is empty, starts or ends with white space, or holds a line
     /// break or another control character.
     pub fn people(&self) -> Result<People> {
         let mut people = People::new(&self.person_login, &self.agent_logins)?;
@@ -788,9 +788,18 @@ impl GithubAgents {
     /// Who wrote `text` on GitHub as `login`, whose account GitHub calls `user_type`: a bot when
     /// GitHub says so or the login ends in `[bot]`; with no agent pattern and no signature, which
     /// cannot tell an agent from a person, unknown; else an agent when a pattern matches the login
-    /// or the text ends with a signature, and a person otherwise.
+    /// or a signature is the text's first or last line, and a person otherwise. `ending` is the
+    /// whole text's last line, where the caller has it, since `text` may be cut short. Its lines may
+    /// also be joined into one, which hides where the first one ended: a `text` of one line is
+    /// signed when it starts with a signature.
     #[must_use]
-    pub fn kind(&self, login: &str, user_type: Option<&str>, text: &str) -> AuthorKind {
+    pub fn kind(
+        &self,
+        login: &str,
+        user_type: Option<&str>,
+        text: &str,
+        ending: Option<&str>,
+    ) -> AuthorKind {
         let account = account_kind(&self.agents, Some(login), user_type);
         if account == AuthorKind::Bot {
             return account;
@@ -798,15 +807,26 @@ impl GithubAgents {
         if self.agents.is_empty() && self.signatures.is_empty() {
             return AuthorKind::Unknown;
         }
-        text_kind(account, &self.signatures, text)
+        let first = first_line(text);
+        let joined = text.trim().lines().nth(1).is_none();
+        let starts = |line| self.signatures.iter().any(|one| starts_with(line, one));
+        if is_signature(&self.signatures, first)
+            || is_signature(&self.signatures, last_line(ending.unwrap_or(text)))
+            || (joined && first.is_some_and(starts))
+        {
+            AuthorKind::Agent
+        } else {
+            account
+        }
     }
 }
 
-/// Who wrote `text`, posted from an account of the kind `account`: an agent when the text ends
-/// with one of `signatures`, whatever login posted it, and `account` otherwise. A bot's text
-/// stays a bot's.
+/// Who wrote `text`, posted from an account of the kind `account`: an agent when the first or the
+/// last line of the text is one of `signatures`, whatever login posted it, and `account`
+/// otherwise. A bot's text stays a bot's.
 fn text_kind(account: AuthorKind, signatures: &[String], text: &str) -> AuthorKind {
-    let signed = || last_line(text).is_some_and(|line| signatures.iter().any(|one| one == line));
+    let signed =
+        || is_signature(signatures, first_line(text)) || is_signature(signatures, last_line(text));
     if account != AuthorKind::Bot && signed() {
         AuthorKind::Agent
     } else {
@@ -814,10 +834,36 @@ fn text_kind(account: AuthorKind, signatures: &[String], text: &str) -> AuthorKi
     }
 }
 
+/// Whether `line` is one of `signatures`.
+fn is_signature(signatures: &[String], line: Option<&str>) -> bool {
+    line.is_some_and(|line| signatures.iter().any(|one| one == line))
+}
+
+/// Whether `line`, which may be several lines joined into one, starts with the words of
+/// `signature`, and not with a longer word that begins as it does.
+fn starts_with(line: &str, signature: &str) -> bool {
+    line.strip_prefix(signature)
+        .is_some_and(|rest| rest.chars().next().is_none_or(char::is_whitespace))
+}
+
+/// The first line of `text` that is not blank, read as [`last_line`] reads the last.
+fn first_line(text: &str) -> Option<&str> {
+    text.lines()
+        .find(|line| !line.trim().is_empty())
+        .and_then(uncoded)
+}
+
 /// The last line of `text` that is not blank, without the white space at its ends, and none when
 /// Markdown shows that line as code, after a tab or four spaces: it is an example of a line.
 fn last_line(text: &str) -> Option<&str> {
-    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
+    text.lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .and_then(uncoded)
+}
+
+/// `line` without the white space at its ends, and none when Markdown shows it as code.
+fn uncoded(line: &str) -> Option<&str> {
     let unspaced = line.trim_start_matches(' ');
     let code = line.len() - unspaced.len() >= 4 || unspaced.starts_with('\t');
     (!code).then(|| line.trim())

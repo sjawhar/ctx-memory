@@ -219,8 +219,8 @@ fn comment(login: &str, account: &str, text: &str) -> Record {
     )
 }
 
-/// An agent that posts from a person's login says so in its text's last line: such a message is
-/// an agent's, and is dropped as one unless it names the person.
+/// An agent that posts from a person's login says so in its text's first or last line: such a
+/// message is an agent's, and is dropped as one unless it names the person.
 #[test]
 fn a_signed_message_is_an_agent_s_whatever_login_posted_it() -> Result<()> {
     let rule = signed_rule()?;
@@ -236,6 +236,11 @@ fn a_signed_message_is_an_agent_s_whatever_login_posted_it() -> Result<()> {
             Reason::Agent,
         ),
         (SIGNATURE.to_owned(), false, Reason::Agent),
+        (
+            format!("\r\n {SIGNATURE}\r\n\r\nTwo cuts, then I approve.\r\nEND"),
+            false,
+            Reason::Agent,
+        ),
         (
             format!("@example-person please look.\n{SIGNATURE}"),
             true,
@@ -258,8 +263,8 @@ fn a_signed_message_is_an_agent_s_whatever_login_posted_it() -> Result<()> {
     Ok(())
 }
 
-/// Only the whole last line signs a message: a person who quotes a signature, or writes about
-/// it, is still a person, and no line signs anything in a tree that names no signature.
+/// Only the whole first or last line signs a message: a person who quotes a signature, or writes
+/// about it, is still a person, and no line signs anything in a tree that names no signature.
 #[test]
 fn a_message_that_only_mentions_a_signature_is_a_person_s() -> Result<()> {
     let person = verdict(true, Reason::Person, AuthorKind::Person);
@@ -271,7 +276,9 @@ fn a_message_that_only_mentions_a_signature_is_a_person_s() -> Result<()> {
         format!("End each post with this line:\n\n    {SIGNATURE}\n"),
         format!("End each post with this line:\n\n \t{SIGNATURE}"),
         format!("End each post with this line:\n```\n{SIGNATURE}\n```"),
-        format!("{SIGNATURE}\nI took this over."),
+        format!("Approved.\n{SIGNATURE}\nI took this over."),
+        format!("{SIGNATURE} is what an agent posts first."),
+        format!("    {SIGNATURE}\n\nThis is the line to post first."),
         SIGNATURE.to_uppercase(),
         String::new(),
     ] {
@@ -284,6 +291,79 @@ fn a_message_that_only_mentions_a_signature_is_a_person_s() -> Result<()> {
     let unset = Eligibility::configured(&tree_config(RULED)?)?;
     let signed = comment("ada", "User", &format!("Approved.\n{SIGNATURE}"));
     assert_eq!(unset.verdict(&signed), person);
+    Ok(())
+}
+
+/// A comment that the context source's program cut short is signed by its first line, or by the
+/// whole text's last line, which the program gives apart. One whose lines it joined into one is
+/// signed by the words it starts with. Controls: a first line that goes on after the signature or
+/// is indented as code, a longer first word, a signature within the text, and a bot's text, which
+/// stays a bot's.
+#[test]
+fn a_cut_comment_is_signed_by_its_start_or_by_its_last_line() -> Result<()> {
+    let authors = signed_rule()?.github_agents();
+    for (login, text, ending, kind) in [
+        (
+            "ada",
+            format!("{SIGNATURE} Two cuts, then I appr"),
+            Some("END"),
+            AuthorKind::Agent,
+        ),
+        (
+            "ada",
+            format!("\r\n {SIGNATURE}\r\nTwo cuts, then I appr"),
+            Some("END"),
+            AuthorKind::Agent,
+        ),
+        (
+            "ada",
+            format!("{SIGNATURE} is what an agent posts first.\nTwo cuts."),
+            Some("Two cuts."),
+            AuthorKind::Person,
+        ),
+        (
+            "ada",
+            format!("    {SIGNATURE}\n\nThis is the line to post first."),
+            Some("This is the line to post first."),
+            AuthorKind::Person,
+        ),
+        (
+            "ada",
+            "Two cuts, then I appr".to_owned(),
+            Some(SIGNATURE),
+            AuthorKind::Agent,
+        ),
+        (
+            "ada",
+            format!("Two cuts.\n{SIGNATURE}"),
+            None,
+            AuthorKind::Agent,
+        ),
+        (
+            "ada",
+            format!("{SIGNATURE}s are lines that agents post."),
+            Some("END"),
+            AuthorKind::Person,
+        ),
+        (
+            "ada",
+            format!("Two cuts. {SIGNATURE} I took this over."),
+            Some("END"),
+            AuthorKind::Person,
+        ),
+        (
+            "build-bot[bot]",
+            format!("{SIGNATURE} Built."),
+            None,
+            AuthorKind::Bot,
+        ),
+    ] {
+        assert_eq!(
+            authors.kind(login, Some("User"), &text, ending),
+            kind,
+            "{login}: {text:?}"
+        );
+    }
     Ok(())
 }
 
