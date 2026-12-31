@@ -247,6 +247,7 @@ pub(super) fn collect_events<C: GithubApi + ?Sized>(
         }
     }
     let numbers: Vec<_> = numbers.into_iter().collect();
+    collected.history = projected.history();
     collected.records = projected.records().into_values().collect();
     if let Some(facts) = facts.run().filter(|facts| {
         !numbers.is_empty() || (whole_watch && facts.watch.items(&stream).next().is_some())
@@ -2332,7 +2333,7 @@ pub(super) const HISTORY_MARGIN: chrono::Duration = chrono::Duration::days(1);
 
 /// Whether a message written at `written`, of an item read from `since`, is history: written
 /// more than [`HISTORY_MARGIN`] before then.
-fn is_history(written: DateTime<Utc>, since: DateTime<Utc>) -> bool {
+pub(super) fn is_history(written: DateTime<Utc>, since: DateTime<Utc>) -> bool {
     written
         .checked_add_signed(HISTORY_MARGIN)
         .is_some_and(|margin_end| margin_end < since)
