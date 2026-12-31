@@ -13,7 +13,9 @@
 //!    status, than the newest message of the thread that the record cites and the unit leaves out,
 //!    or the newest one of another thread that it cites; a second answer loses a state without
 //!    a message or its words, or that undoes a status so ([`without_refused`]); `superseded_by` comes only with the state `replaced`, and names a record
-//!    of the unit or a new record of the answer.
+//!    of the unit or a new record of the answer. A decision is replaced only by a decision that is
+//!    `decided` once the whole answer is applied; a second answer loses a state `replaced` with no such
+//!    decision ([`without_refused`]).
 //! 5. A change to a candidate comes from a message the join rules let change it: its state,
 //!    fields, rows, the evidence quotes it would take, `superseded_by`, and a link from one of
 //!    its rows.
@@ -24,9 +26,13 @@
 //!
 //! The eighth check, that every rendered record passes its type's schema, runs on the render
 //! ([`crate::records_schema::Validators`]); a second answer loses the state and the field changes of
-//! a given record that fails it ([`without_refused`]). An answer refused for anything else as well
-//! loses nothing, and its thread is held. A new path the tree already holds is refused
-//! once the tree is read.
+//! a given record that fails it ([`without_refused`]). A new path the tree already holds is refused
+//! once the tree is read. An answer that passes all of these is then checked for whether the messages
+//! show each status it gives ([`super::status`]); a second answer loses a status they do not
+//! ([`without_refused`]). A verdict loses its state too when the record it names as its replacement
+//! loses its status. An answer refused for anything else as well loses nothing: its thread is held,
+//! unless only its statuses refused the first answer, which is then written without them, as it is when
+//! the second call or the check of its answer would hold the thread.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,7 +40,7 @@ use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
 use serde_json::{json, Value};
 
 use super::given::{cites, given, sources, written_by, Given, Source};
-use super::inventory::{self, changeable, changes_status, status_of, Shape};
+use super::inventory::{self, changeable, changes_status, status_of, unsettled, Shape};
 use super::tier::tier;
 use super::verdict::{NewRecord, Reason, RecordVerdict, Verdict};
 use crate::extract_toml::Config;
@@ -60,6 +66,21 @@ const STATE_POINTER: &str = "state-pointer";
 /// type's schema. Its `about` is the record's path.
 pub const RECORD_SCHEMA: &str = "record-schema";
 
+/// The kind of reason a status is refused for when the messages do not show it
+/// ([`super::status::refusals`]). Its `about` is the given record's id or the new record's key.
+pub const STATUS_UNSUPPORTED: &str = "status-unsupported";
+
+/// The kind of reason a decision's state `replaced` is refused for when its `superseded_by` names no
+/// decision that is `decided` once the answer is applied.
+const NOT_IN_FORCE: &str = "replacement-not-in-force";
+
+/// The type whose records are replaced only by one in force ([`replaced_by_one_in_force`]).
+const DECISION: &str = "decision";
+
+/// The kind of reason a verdict loses its state for when the record its `superseded_by` names loses
+/// its status. No check gives it: [`without_refused`] names each such loss by it.
+const REPLACEMENT_LOST: &str = "replacement-lost";
+
 /// The reasons code refuses `verdict` for `unit`; empty when it passes. `disposed` names the
 /// new messages code disposed of itself, as a filter rule's, which need nothing from the model.
 #[must_use]
@@ -81,6 +102,7 @@ pub fn check(unit: &Unit, verdict: &Verdict, disposed: &[String], config: &Confi
         ));
     }
     let replaceable = replaceable(unit, &given, &keys);
+    let decided = decided_after(&given, verdict);
     for record_verdict in &verdict.records {
         if let Some(given) = given.iter().find(|given| given.id == record_verdict.id) {
             record(
@@ -91,6 +113,7 @@ pub fn check(unit: &Unit, verdict: &Verdict, disposed: &[String], config: &Confi
                 &replaceable,
                 &mut reasons,
             );
+            replaced_by_one_in_force(given, record_verdict, &replaceable, &decided, &mut reasons);
         }
     }
     let already: BTreeSet<&str> = given.iter().flat_map(|given| cites(given.record)).collect();
@@ -102,15 +125,21 @@ pub fn check(unit: &Unit, verdict: &Verdict, disposed: &[String], config: &Confi
 }
 
 /// `answer` without what `reasons` refuse, when they are nothing but duplicates ([`new_record`]),
-/// states that undo a status ([`undone_by_an_older_message`]), states without a message or its words, and
-/// given records that fail their type's schema as the answer would write them; none otherwise. The
-/// messages a duplicate quotes are ones given records already cite, so each new one among them that
-/// the answer does not dispose of is, as `already-recorded`. A record that loses its state keeps its
-/// status ([`without_state`]). None too when another verdict's `superseded_by` names such a record:
-/// that verdict rests on the state the record loses, and without it neither of the two would be in
-/// force.
+/// states that undo a status ([`undone_by_an_older_message`]), states without a message or its words,
+/// decisions replaced by none in force ([`replaced_by_one_in_force`]), statuses the messages do not
+/// show ([`STATUS_UNSUPPORTED`]), and given records that fail their type's schema as the answer would
+/// write them; none otherwise. The messages a duplicate quotes are
+/// ones given records already cite, so each new one among them that the answer does not dispose of
+/// is, as `already-recorded`. A given record that loses its state keeps its status
+/// ([`without_state`]), and a new one whose status is refused takes its type's unsettled state
+/// ([`unsettled`]). A verdict that names any of them as its replacement loses its state too
+/// ([`without_replaced`]); the reasons beside the answer name each such verdict.
 #[must_use]
-pub fn without_refused(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Option<Value> {
+pub fn without_refused(
+    unit: &Unit,
+    answer: &Value,
+    reasons: &[Reason],
+) -> Option<(Value, Vec<Reason>)> {
     let is_refused = |kind: &str, about: &str| {
         reasons
             .iter()
@@ -118,7 +147,7 @@ pub fn without_refused(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Optio
     };
     let records = given(unit);
     let droppable = |reason: &Reason| match reason.kind {
-        DUPLICATE | UNDONE | STATE_POINTER => true,
+        DUPLICATE | UNDONE | STATE_POINTER | NOT_IN_FORCE | STATUS_UNSUPPORTED => true,
         RECORD_SCHEMA => records
             .iter()
             .any(|given| given.record.path == reason.about),
@@ -134,7 +163,7 @@ pub fn without_refused(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Optio
             let why = if is_refused(RECORD_SCHEMA, path) {
                 RECORD_SCHEMA
             } else {
-                [UNDONE, STATE_POINTER]
+                [UNDONE, STATE_POINTER, NOT_IN_FORCE, STATUS_UNSUPPORTED]
                     .into_iter()
                     .find(|kind| is_refused(kind, &given.id))?
             };
@@ -142,31 +171,47 @@ pub fn without_refused(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Optio
         })
         .collect();
     let mut answer = answer.clone();
+    // The paths of given records and the keys of new ones that do not get the status the answer gives.
+    let mut lost: BTreeSet<String> = BTreeSet::new();
     for verdict in answer.get_mut("records")?.as_array_mut()? {
         let id = said(verdict, "id")?;
-        if let Some((_, why)) = refused.get(id.as_str()) {
+        if let Some((path, why)) = refused.get(id.as_str()) {
+            if said(verdict, "state").is_some() {
+                lost.insert((*path).to_owned());
+            }
             without_state(verdict, why)?;
-        } else if said(verdict, "superseded_by")
-            .is_some_and(|by| refused.values().any(|(path, _)| *path == by))
-        {
-            return None;
         }
     }
     let new_records = answer.get_mut("new_records")?.as_array_mut()?;
     let mut pointers: Vec<Value> = Vec::new();
     new_records.retain(|new| {
-        let duplicate = said(new, "key").is_some_and(|key| is_refused(DUPLICATE, &key));
-        if duplicate {
-            let quotes = new.get("quotes").and_then(Value::as_array);
-            pointers.extend(
-                quotes
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|quote| quote.get("pointer").cloned()),
-            );
-        }
-        !duplicate
+        let duplicate = said(new, "key").filter(|key| is_refused(DUPLICATE, key));
+        let Some(key) = duplicate else {
+            return true;
+        };
+        lost.insert(key);
+        let quotes = new.get("quotes").and_then(Value::as_array);
+        pointers.extend(
+            quotes
+                .into_iter()
+                .flatten()
+                .filter_map(|quote| quote.get("pointer").cloned()),
+        );
+        false
     });
+    for new in new_records {
+        let refused = said(new, "key").filter(|key| is_refused(STATUS_UNSUPPORTED, key));
+        let Some(key) = refused else {
+            continue;
+        };
+        let (kind, state) = (said(new, "type")?, said(new, "state")?);
+        let left = unsettled(&kind, &state);
+        if left != state {
+            lost.insert(key);
+            new.as_object_mut()?.insert("state".to_owned(), json!(left));
+        }
+    }
+    let resting = without_replaced(answer.get_mut("records")?.as_array_mut()?, &records, lost)?;
     let dispositions = answer.get_mut("dispositions")?.as_array_mut()?;
     for message in unit.messages.iter().filter(|message| message.new) {
         let pointer = message.pointer.as_str();
@@ -179,7 +224,34 @@ pub fn without_refused(unit: &Unit, answer: &Value, reasons: &[Reason]) -> Optio
             dispositions.push(json!({"pointer": pointer, "reason": "already-recorded"}));
         }
     }
-    Some(answer)
+    Some((answer, resting))
+}
+
+/// Takes the state away ([`without_state`]) from each of `verdicts` whose `superseded_by` names one of
+/// `lost`, the paths of given records and the keys of new ones that do not get the status the answer
+/// gives, and then from each that names such a verdict's own record, and so on: a record is replaced
+/// only by one that is in force. The reasons name each verdict, with what it named. None when a state
+/// gives words that would be lost with it.
+fn without_replaced(
+    verdicts: &mut [Value],
+    given: &[Given<'_>],
+    mut lost: BTreeSet<String>,
+) -> Option<Vec<Reason>> {
+    let mut reasons = Vec::new();
+    while let Some(verdict) = verdicts.iter_mut().find(|verdict| {
+        said(verdict, "superseded_by").is_some_and(|replacement| lost.contains(&replacement))
+    }) {
+        let (id, replacement) = (said(verdict, "id")?, said(verdict, "superseded_by")?);
+        without_state(verdict, REPLACEMENT_LOST)?;
+        let path = &given.iter().find(|given| given.id == id)?.record.path;
+        lost.insert(path.clone());
+        reasons.push(Reason::new(
+            REPLACEMENT_LOST,
+            &id,
+            format!("{id} ({path}): {replacement}, its replacement, does not get its status"),
+        ));
+    }
+    Some(reasons)
 }
 
 /// The text of `field` in `value`; none when it is absent, null or empty, as a field that holds
@@ -266,6 +338,35 @@ fn replaceable<'u>(
                 .map(|current| current.path.as_str()),
         )
         .chain(keys.iter().copied())
+        .collect()
+}
+
+/// The decisions that are `decided` once `verdict` is applied, each as `superseded_by` names it: a
+/// given one by its path, a new one by its key.
+fn decided_after<'v>(given: &'v [Given<'_>], verdict: &'v Verdict) -> BTreeSet<&'v str> {
+    let status = |given: &'v Given<'_>| {
+        let state = verdict
+            .records
+            .iter()
+            .find(|verdict| verdict.id == given.id)
+            .and_then(|verdict| verdict.state.as_deref());
+        match state {
+            Some(state) => status_of(DECISION, state),
+            None => given.record.status.as_deref(),
+        }
+    };
+    given
+        .iter()
+        .filter(|given| given.kind() == Some(DECISION) && status(given) == Some("decided"))
+        .map(|given| given.record.path.as_str())
+        .chain(
+            verdict
+                .new_records
+                .iter()
+                .filter(|new| new.kind == DECISION)
+                .filter(|new| status_of(DECISION, &new.state) == Some("decided"))
+                .map(|new| new.key.as_str()),
+        )
         .collect()
 }
 
@@ -503,6 +604,43 @@ fn superseded_by(
             ),
         ));
     }
+}
+
+/// Check 4's rule for a decision given as `replaced`: its `superseded_by` names one of `decided`, the
+/// decisions that are so once the answer is applied. A name that [`superseded_by`] refuses gives no
+/// second reason, and a decision that is superseded already loses no force by its answer.
+fn replaced_by_one_in_force(
+    given: &Given<'_>,
+    verdict: &RecordVerdict,
+    replaceable: &BTreeSet<&str>,
+    decided: &BTreeSet<&str>,
+    reasons: &mut Vec<Reason>,
+) {
+    let kind = given.kind();
+    if kind != Some(DECISION)
+        || verdict.state.as_deref() != Some("replaced")
+        || !changes_status(kind, "replaced", given.record.status.as_deref())
+    {
+        return;
+    }
+    let (id, path) = (&given.id, given.record.path.as_str());
+    let why = match verdict.superseded_by.as_deref() {
+        None => "superseded_by names none".to_owned(),
+        Some(name) if name != path && replaceable.contains(name) && !decided.contains(name) => {
+            format!("{name} is not")
+        }
+        _ => return,
+    };
+    reasons.push(Reason::new(
+        NOT_IN_FORCE,
+        id,
+        format!(
+            "{id} ({path}): a decision is replaced only by a decision that is decided once this \
+             answer is applied, and {why}. Name one that is, or leave state, state_pointer, \
+             state_quote and superseded_by empty, so the record keeps its status, and keep the words \
+             as evidence"
+        ),
+    ));
 }
 
 /// Check 3 for one quote.

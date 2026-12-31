@@ -1,6 +1,7 @@
 //! `ctx extract`: the thread ingest, one thread at a time. For each thread it reads the unit the
 //! server builds (`ctx thread --unit`), makes one model call whose answer is the input of one
-//! tool, checks the answer, renders every byte it writes, and sends the thread's records in one
+//! tool, checks the answer, asks the model in a second call whether the messages show each status
+//! the answer gives ([`status`]), renders every byte it writes, and sends the thread's records in one
 //! change stamped with the thread, so the server writes the thread's ledger entry. A thread
 //! whose ledger entry (written, unchanged, filtered or released) names its present thread and
 //! extractor versions, whose unit covers no window, or whose every new message a filter rule
@@ -39,6 +40,7 @@ pub mod model;
 pub mod prompt;
 pub mod reads;
 pub mod render;
+pub mod status;
 pub mod tier;
 pub mod verdict;
 
@@ -57,6 +59,7 @@ use self::model::{Model, MAX_OUTPUT_TOKENS};
 use self::prompt::TOOL_DESCRIPTION;
 use self::reads::{read_page, read_unit, Rules};
 use self::render::Plan;
+use self::status::Proposal;
 use self::verdict::{Reason, Verdict, ASKED_SCHEMA, TOOL};
 use crate::cli::{ExtractArgs, ExtractCommand};
 use crate::config::UserConfig;
@@ -269,10 +272,56 @@ enum Stop {
 /// What an accepted answer writes: its plan, and the puts of its records.
 type Writes = (Plan, Vec<RecordFile>);
 
-/// An answer checked and rendered, or the reasons it is refused.
+/// An answer that passes every check code makes, with what it writes and the statuses it proposes.
+struct Passed {
+    answer: Value,
+    writes: Writes,
+    proposals: Vec<Proposal>,
+}
+
+/// An answer code has checked and rendered, or the reasons it is refused.
 enum Checked {
-    Accepted(Writes),
+    Passed(Passed),
     Refused(Vec<Reason>),
+}
+
+/// The answer in `tool`, the last call of the answer's tool, or the reason that refuses an answer
+/// that made none.
+fn answer_in(tool: Option<&Value>) -> Result<&Value, Reason> {
+    let tool =
+        tool.ok_or_else(|| Reason::new("tool", TOOL, format!("the answer made no {TOOL} call")))?;
+    Ok(tool.get("input").unwrap_or(&Value::Null))
+}
+
+/// What every answer about one unit is checked against: the unit, the run's settings, and the
+/// messages a filter rule dropped, each with its rule. Those are code's dispositions, so an answer
+/// needs none for them.
+#[derive(Clone, Copy)]
+struct Basis<'b> {
+    unit: &'b Unit,
+    config: &'b Config,
+    dropped: &'b [(&'b str, &'b str)],
+}
+
+/// What a call asks: its system text and the one tool its answer must call.
+struct Ask<'a> {
+    system: &'a str,
+    tool: &'a str,
+    description: &'a str,
+    schema: &'a str,
+}
+
+/// The call that checks the statuses an answer proposes.
+const CHECK_STATUSES: Ask<'static> = Ask {
+    system: status::INSTRUCTIONS,
+    tool: status::TOOL,
+    description: status::TOOL_DESCRIPTION,
+    schema: status::SCHEMA,
+};
+
+/// The user's message that holds `text`.
+fn user(text: &str) -> Value {
+    json!({"role": "user", "content": [{"type": "text", "text": text}]})
 }
 
 /// What one thread's extraction has spent and sent so far.
@@ -299,8 +348,12 @@ fn summaries(reasons: &[Reason]) -> String {
 }
 
 /// Prints the line that names what the answer to the thread `key` lost, as `reasons` name it: a new
-/// record refused as a duplicate, or a given record that keeps its status ([`check::without_refused`]).
+/// record refused as a duplicate or written unsettled, or a given record that keeps its status
+/// ([`check::without_refused`]); no line when it lost nothing.
 fn left_out(key: &str, reasons: &[Reason], sink: &mut Sink<'_>) {
+    if reasons.is_empty() {
+        return;
+    }
     let shown = crate::redact::flattened(key);
     let _ = writeln!(
         sink.out,
@@ -699,9 +752,12 @@ impl Extraction<'_> {
         )))
     }
 
-    /// The call, sent back once with the reasons when the answer is refused: the plan of what
-    /// the answer writes, and its record puts. A message a filter rule dropped is code's
-    /// disposition, so the answer needs none for it.
+    /// The call, sent back once with the reasons when the answer is refused by code or by the check
+    /// of its statuses: the plan of what the answer writes, and its record puts. A second answer is
+    /// written without what is refused of it, when it can be ([`Self::last_answer`]). When it cannot,
+    /// or its call or its check would hold the thread, a first answer that only the check of its
+    /// statuses refused is written without those statuses: the check supported its others, so nothing
+    /// is asked again. A record changed since the unit was read builds the unit again all the same.
     fn converse(
         &self,
         thread: &Thread<'_>,
@@ -711,121 +767,183 @@ impl Extraction<'_> {
         tally: &mut Tally,
         sink: &mut Sink<'_>,
     ) -> Result<Writes, Stop> {
-        let disposed: Vec<String> = dropped
-            .iter()
-            .map(|(pointer, _)| (*pointer).to_owned())
-            .collect();
-        let mut messages = vec![json!({
-            "role": "user",
-            "content": [{"type": "text", "text": prompt::unit_text(unit, dropped)}]
-        })];
+        let basis = Basis {
+            unit,
+            config,
+            dropped,
+        };
+        let ask = Ask {
+            system: &self.system,
+            tool: TOOL,
+            description: TOOL_DESCRIPTION,
+            schema: ASKED_SCHEMA,
+        };
+        let mut messages = vec![user(&prompt::unit_text(unit, dropped))];
         let mut texts: BTreeMap<String, String> = BTreeMap::new();
-        for attempt in 0..2 {
-            let (content, tool) = self.call(thread, &messages, tally, sink)?;
-            let reasons = match &tool {
-                None => vec![Reason::new(
-                    "tool",
-                    TOOL,
-                    format!("the answer made no {TOOL} call"),
-                )],
-                Some(tool) => {
-                    let input = tool.get("input").unwrap_or(&Value::Null);
-                    match self.checked(unit, config, input, &disposed, &mut texts)? {
-                        Checked::Accepted(writes) => return Ok(writes),
-                        Checked::Refused(reasons) if attempt == 1 => {
-                            match self
-                                .lessened(unit, config, input, reasons, &disposed, &mut texts)?
-                            {
-                                (Checked::Accepted(writes), lost) => {
-                                    left_out(thread.key, &lost, sink);
-                                    return Ok(writes);
-                                }
-                                (Checked::Refused(left), mut lost) => {
-                                    lost.extend(left);
-                                    lost
-                                }
-                            }
-                        }
-                        Checked::Refused(reasons) => reasons,
-                    }
+        let (content, tool) = self.call(thread, &ask, &messages, tally, sink)?;
+        let checked = match answer_in(tool.as_ref()) {
+            Ok(answer) => self.checked(basis, answer, &mut texts)?,
+            Err(reason) => Checked::Refused(vec![reason]),
+        };
+        let mut first = None;
+        let reasons = match checked {
+            Checked::Refused(reasons) => reasons,
+            Checked::Passed(passed) => {
+                let reasons = self.unsupported(thread, basis, &passed.proposals, tally, sink)?;
+                if reasons.is_empty() {
+                    return Ok(passed.writes);
                 }
-            };
-            if attempt == 1 {
-                return Err(Stop::Held(format!(
-                    "the answer was refused twice: {}",
-                    summaries(&reasons)
-                )));
+                first = Some((passed.answer, status::losses(&passed.proposals, &reasons)));
+                reasons
             }
-            let details: Vec<&str> = reasons
-                .iter()
-                .map(|reason| reason.detail.as_str())
-                .collect();
-            let why = format!(
-                "The answer was refused, and nothing was written. Answer again with every \
-                 reason fixed:\n- {}",
-                details.join("\n- ")
-            );
-            let refused = refused_calls(&content, &why);
-            messages.push(json!({"role": "assistant", "content": content}));
-            messages.push(json!({"role": "user", "content": refused}));
+        };
+        let details: Vec<&str> = reasons
+            .iter()
+            .map(|reason| reason.detail.as_str())
+            .collect();
+        let why = format!(
+            "The answer was refused, and nothing was written. Answer again with every \
+             reason fixed:\n- {}",
+            details.join("\n- ")
+        );
+        let refused = refused_calls(&content, &why);
+        messages.push(json!({"role": "assistant", "content": content}));
+        messages.push(json!({"role": "user", "content": refused}));
+        let second = self
+            .call(thread, &ask, &messages, tally, sink)
+            .and_then(|(_, tool)| match answer_in(tool.as_ref()) {
+                Ok(answer) => self.last_answer(thread, basis, answer, &mut texts, tally, sink),
+                Err(reason) => Ok((Checked::Refused(vec![reason]), Vec::new())),
+            });
+        let unwritten = matches!(second, Err(Stop::Held(_)) | Ok((Checked::Refused(_), _)));
+        if let Some((answer, reasons)) = first.filter(|_| unwritten) {
+            let (checked, lost) = self.lessened(basis, answer, reasons, &mut texts)?;
+            if let Checked::Passed(passed) = checked {
+                left_out(thread.key, &lost, sink);
+                return Ok(passed.writes);
+            }
         }
-        Err(Stop::Held("the answer was refused twice".to_owned()))
+        match second? {
+            (Checked::Passed(passed), lost) => {
+                left_out(thread.key, &lost, sink);
+                Ok(passed.writes)
+            }
+            (Checked::Refused(left), mut lost) => {
+                lost.extend(left);
+                Err(Stop::Held(format!(
+                    "the answer was refused twice: {}",
+                    summaries(&lost)
+                )))
+            }
+        }
     }
 
-    /// A second answer refused for `reasons`, checked again without what they refuse, and the reasons
-    /// it lost something for: a duplicate, or a given record's state ([`check::without_refused`]).
-    /// Holding the thread would lose the rest of the answer too, and a thread whose every answer is
-    /// refused for the same state would stay held. A record's schema is read only once nothing else
-    /// refuses the answer, so what is left is checked again until it passes or a reason stands for
-    /// which nothing can be left out.
+    /// A second answer checked as the first is, and again without what is refused of it, and the
+    /// reasons it lost something for. Holding the thread would lose the rest of the answer too, and a
+    /// thread whose every answer is refused for the same state would stay held. The model is asked
+    /// about the statuses once, when code passes the answer, and only about those the answer can
+    /// lose: what is left holds none it did not support.
+    fn last_answer(
+        &self,
+        thread: &Thread<'_>,
+        basis: Basis<'_>,
+        answer: &Value,
+        texts: &mut BTreeMap<String, String>,
+        tally: &mut Tally,
+        sink: &mut Sink<'_>,
+    ) -> Result<(Checked, Vec<Reason>), Stop> {
+        let (checked, mut lost) = self.lessened(basis, answer.clone(), Vec::new(), texts)?;
+        let Checked::Passed(mut passed) = checked else {
+            return Ok((checked, lost));
+        };
+        passed.proposals.retain(Proposal::can_be_lost);
+        let reasons = self.unsupported(thread, basis, &passed.proposals, tally, sink)?;
+        if reasons.is_empty() {
+            return Ok((Checked::Passed(passed), lost));
+        }
+        let (checked, more) = self.lessened(basis, passed.answer, reasons, texts)?;
+        lost.extend(more);
+        Ok((checked, lost))
+    }
+
+    /// `answer` without what `reasons` refuse, as code checks it, and the reasons it lost something
+    /// for: a duplicate, a given record's state, or a new record's status
+    /// ([`check::without_refused`]). A record's schema is read only once nothing else refuses the
+    /// answer, so what is left is checked again until it passes or a reason stands for which nothing
+    /// can be left out. With no reasons, the answer is first checked as it is.
     fn lessened(
         &self,
-        unit: &Unit,
-        config: &Config,
-        input: &Value,
+        basis: Basis<'_>,
+        mut answer: Value,
         mut reasons: Vec<Reason>,
-        disposed: &[String],
         texts: &mut BTreeMap<String, String>,
     ) -> Result<(Checked, Vec<Reason>), Stop> {
         let mut lost = Vec::new();
-        let mut answer = input.clone();
-        while let Some(rest) =
-            check::without_refused(unit, &answer, &reasons).filter(|rest| *rest != answer)
-        {
-            lost.append(&mut reasons);
-            match self.checked(unit, config, &rest, disposed, texts)? {
-                Checked::Refused(left) => reasons = left,
-                accepted @ Checked::Accepted(_) => return Ok((accepted, lost)),
+        loop {
+            if !reasons.is_empty() {
+                let rest = check::without_refused(basis.unit, &answer, &reasons)
+                    .filter(|(rest, _)| *rest != answer);
+                let Some((rest, resting)) = rest else {
+                    return Ok((Checked::Refused(reasons), lost));
+                };
+                lost.append(&mut reasons);
+                lost.extend(resting);
+                answer = rest;
             }
-            answer = rest;
+            match self.checked(basis, &answer, texts)? {
+                Checked::Refused(left) => reasons = left,
+                passed @ Checked::Passed(_) => return Ok((passed, lost)),
+            }
         }
-        Ok((Checked::Refused(reasons), lost))
     }
 
-    /// One call with `messages`, its `message_end` line printed as soon as it returns: the
-    /// answer's content and its last `submit_verdicts` call. A model may call the tool with empty
+    /// The reasons the statuses of `proposals` are refused for, as one call of the model about them
+    /// all finds them; no call when there are none. A call that fails, is refused or stops at
+    /// `max_tokens` holds the thread, unless a first answer is kept ([`Self::converse`]).
+    fn unsupported(
+        &self,
+        thread: &Thread<'_>,
+        basis: Basis<'_>,
+        proposals: &[Proposal],
+        tally: &mut Tally,
+        sink: &mut Sink<'_>,
+    ) -> Result<Vec<Reason>, Stop> {
+        if proposals.is_empty() {
+            return Ok(Vec::new());
+        }
+        let messages = [user(&status::text(basis.unit, basis.dropped, proposals))];
+        let (_, tool) = self.call(thread, &CHECK_STATUSES, &messages, tally, sink)?;
+        let input = tool.as_ref().and_then(|tool| tool.get("input"));
+        Ok(status::refusals(proposals, input))
+    }
+
+    /// One call of `ask` with `messages`, its `message_end` line printed as soon as it returns: the
+    /// answer's content and its last call of the tool. A model may call the tool with empty
     /// lists and then again with its answer, so the last call is the answer. A refusal, a stop at `max_tokens` or a
-    /// call that failed past its retries holds the thread.
+    /// call that failed past its retries holds the thread, unless a first answer is kept
+    /// ([`Self::converse`]).
     fn call(
         &self,
         thread: &Thread<'_>,
+        ask: &Ask<'_>,
         messages: &[Value],
         tally: &mut Tally,
         sink: &mut Sink<'_>,
     ) -> Result<(Value, Option<Value>), Stop> {
-        let schema: &RawValue = serde_json::from_str(ASKED_SCHEMA)
-            .map_err(|error| Stop::Held(format!("the asked schema does not read: {error}")))?;
+        let schema: &RawValue = serde_json::from_str(ask.schema).map_err(|error| {
+            Stop::Held(format!("the schema of {} does not read: {error}", ask.tool))
+        })?;
         let request = Request {
             model: &self.model.id,
             max_tokens: MAX_OUTPUT_TOKENS,
-            system: json!([{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral"}}]),
+            system: json!([{"type": "text", "text": ask.system, "cache_control": {"type": "ephemeral"}}]),
             tools: [Tool {
-                name: TOOL,
-                description: TOOL_DESCRIPTION,
+                name: ask.tool,
+                description: ask.description,
                 strict: true,
                 input_schema: schema,
             }],
-            tool_choice: json!({"type": "tool", "name": TOOL}),
+            tool_choice: json!({"type": "tool", "name": ask.tool}),
             messages,
         };
         tally.calls += 1;
@@ -852,7 +970,7 @@ impl Extraction<'_> {
         tally.cost += cost;
         let content = answer.body.get("content").cloned().unwrap_or(json!([]));
         let calls: Vec<&Value> = tool_calls(&content)
-            .filter(|block| block.get("name").and_then(Value::as_str) == Some(TOOL))
+            .filter(|block| block.get("name").and_then(Value::as_str) == Some(ask.tool))
             .collect();
         let tool = calls.last().copied().cloned();
         let stop = line::stop_reason(&answer.stop_reason);
@@ -872,24 +990,31 @@ impl Extraction<'_> {
         }
     }
 
-    /// The answer `input` checked and rendered: its plan and puts, or the reasons it is
-    /// refused. A new record at a path the tree already holds is refused, so the model can
-    /// choose another key; a record the answer edits whose text changed since the unit was
-    /// read stops the conversation.
+    /// `answer` checked and rendered: what it writes and the statuses it proposes, or the reasons it
+    /// is refused. A new record at a path the tree already holds is refused, so the model can choose
+    /// another key; a record the answer edits whose text changed since the unit was read stops the
+    /// conversation.
     fn checked(
         &self,
-        unit: &Unit,
-        config: &Config,
-        input: &Value,
-        disposed: &[String],
+        basis: Basis<'_>,
+        answer: &Value,
         texts: &mut BTreeMap<String, String>,
     ) -> Result<Checked, Stop> {
-        let mut verdict: Verdict = match verdict::parse(input) {
+        let Basis {
+            unit,
+            config,
+            dropped,
+        } = basis;
+        let disposed: Vec<String> = dropped
+            .iter()
+            .map(|(pointer, _)| (*pointer).to_owned())
+            .collect();
+        let mut verdict: Verdict = match verdict::parse(answer) {
             Ok(verdict) => verdict,
             Err(reasons) => return Ok(Checked::Refused(reasons)),
         };
         mend::mend(unit, &mut verdict);
-        let reasons = check::check(unit, &verdict, disposed, config);
+        let reasons = check::check(unit, &verdict, &disposed, config);
         if !reasons.is_empty() {
             return Ok(Checked::Refused(reasons));
         }
@@ -964,10 +1089,13 @@ impl Extraction<'_> {
                 )
             }));
         }
-        Ok(if reasons.is_empty() {
-            Checked::Accepted((plan, puts))
-        } else {
-            Checked::Refused(reasons)
-        })
+        if !reasons.is_empty() {
+            return Ok(Checked::Refused(reasons));
+        }
+        Ok(Checked::Passed(Passed {
+            answer: answer.clone(),
+            proposals: status::proposals(unit, &verdict, &plan, texts),
+            writes: (plan, puts),
+        }))
     }
 }
