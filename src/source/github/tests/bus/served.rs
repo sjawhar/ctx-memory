@@ -4,6 +4,7 @@
 //! where the store cannot serve it. GitHub's pre-pass tells a quiet repository from one the store
 //! holds nothing of, and a switch of the key either way loses nothing.
 
+use super::super::requests::{actor, asked, fact_pull, to_person};
 use super::*;
 
 const UPSTREAM: &str = "github:example-upstream/tasks";
@@ -28,14 +29,42 @@ fn upstream_repository() -> Value {
 /// A delivery of the public repository with GitHub's body: comment `id` on issue 7, which
 /// changed at `changed` and which the store wrote at `written`.
 fn upstream_comment(written: DateTime<Utc>, changed: DateTime<Utc>, id: u64) -> Value {
+    upstream_issue_comment(written, changed, 7, id)
+}
+
+/// A delivery of the public repository with GitHub's body: comment `id` on issue `issue`,
+/// which changed at `changed` and which the store wrote at `written`.
+fn upstream_issue_comment(
+    written: DateTime<Utc>,
+    changed: DateTime<Utc>,
+    issue: u64,
+    id: u64,
+) -> Value {
     delivery(
         written,
-        &format!("example-upstream.tasks.issue.7.comment.{id}"),
+        &format!("example-upstream.tasks.issue.{issue}.comment.{id}"),
         &format!("upstream-comment-{id}"),
         "issue_comment",
-        json!({"action":"created", "issue":{"number":7}, "repository":upstream_repository(),
+        json!({"action":"created", "issue":{"number":issue}, "repository":upstream_repository(),
             "installation":{"id":OTHER_INSTALLATION}, "comment":comment(id, &stamp(changed))}),
     )
+}
+
+/// Pull requests `numbers` of the public repository on the watch list as the run starts, each
+/// waiting on the person's review, as GitHub answers their facts.
+fn waiting_requests(git: &FakeGithub, request: &FetchRequest, numbers: &[u64]) -> Result<()> {
+    for &number in numbers {
+        git.items.borrow_mut().insert(
+            format!("example-upstream/tasks#{number}"),
+            fact_pull(
+                number,
+                "OPEN",
+                vec![to_person(false)],
+                vec![asked(&actor("User", "example-reviewer"))],
+            ),
+        );
+    }
+    watching(request, &json!({"version":1, "items":{UPSTREAM:numbers}}))
 }
 
 /// A delivery of the public repository that carries no body, only the listener's summary that
@@ -659,6 +688,125 @@ fn a_watch_list_past_the_fact_budget_does_not_hold_the_deliveries() -> Result<()
     Ok(())
 }
 
+/// With one fact query a run, the item a delivery names and nine watched requests share that
+/// query: every watched request is read beside the one issue each fetch's delivery names, and
+/// the delivery's cursor moves on every fetch.
+#[test]
+fn one_fact_query_reads_the_watch_list_beside_each_fetchs_delivery() -> Result<()> {
+    scenario(
+        "served::one_fact_query_reads_the_watch_list_beside_each_fetchs_delivery",
+        |now| {
+            let rows = (0..3)
+                .map(|fetch| {
+                    let written = now - TimeDelta::minutes(9 - 3 * fetch);
+                    let issue = 7 + u64::try_from(fetch).unwrap_or_default();
+                    upstream_issue_comment(written, written - TimeDelta::seconds(5), issue, issue)
+                })
+                .collect();
+            (live(now), rows)
+        },
+        |now| {
+            let (mut request, git, config) = served(now, now - TimeDelta::minutes(12), true)?;
+            let config = GithubConfig {
+                person_login: Some(PERSON_LOGIN.to_owned()),
+                facts_query_budget: 1,
+                ..config
+            };
+            let watched: Vec<u64> = (51..=59).collect();
+            waiting_requests(&git, &request, &watched)?;
+            for fetch in 0..3 {
+                let written = now - TimeDelta::minutes(9 - 3 * fetch);
+                let issue = 7 + u64::try_from(fetch)?;
+                let end = written + TimeDelta::minutes(1);
+                git.changed(&upstream(), &stamp(written - TimeDelta::seconds(5)));
+                request.window_end = end;
+                let read = run(&git, &request, &config)?;
+                assert!(!stopped_of(&read, UPSTREAM)?, "fetch {fetch} stopped");
+                assert_eq!(cursor_of(&read, UPSTREAM)?, Some(stamp(end)), "{fetch}");
+                assert!(
+                    pointers(&read).contains(&format!("{UPSTREAM}#{issue}/comment/{issue}")),
+                    "{fetch}: {:?}",
+                    pointers(&read)
+                );
+                request = next_request(&request, &read)?;
+            }
+            for number in watched {
+                assert!(item_reads(&git, "tasks", number) >= 1, "#{number}");
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// Deliveries that name more items than the fact budget covers leave one of its queries to
+/// the watch list: the watched requests are read on every fetch, and the delivery items the
+/// budget did not reach are read first on the next fetch, which reads the held window again
+/// with what the store wrote since.
+#[test]
+fn deliveries_past_the_fact_budget_leave_a_query_to_the_watch_list() -> Result<()> {
+    let written = |now: DateTime<Utc>, issue: u64| {
+        let (base, first) = if issue <= 125 {
+            (now - TimeDelta::minutes(9), 100)
+        } else {
+            (now - TimeDelta::minutes(5), 125)
+        };
+        base + TimeDelta::seconds(i64::try_from(issue - first).unwrap_or_default())
+    };
+    scenario(
+        "served::deliveries_past_the_fact_budget_leave_a_query_to_the_watch_list",
+        |now| {
+            let rows = (101..=130)
+                .map(|issue| {
+                    let at = written(now, issue);
+                    upstream_issue_comment(at, at - TimeDelta::seconds(5), issue, 1000 + issue)
+                })
+                .collect();
+            (live(now), rows)
+        },
+        |now| {
+            let (mut request, git, config) = served(now, now - TimeDelta::minutes(12), true)?;
+            let config = GithubConfig {
+                person_login: Some(PERSON_LOGIN.to_owned()),
+                facts_query_budget: 2,
+                ..config
+            };
+            let watched: Vec<u64> = (51..=53).collect();
+            waiting_requests(&git, &request, &watched)?;
+            request.window_end = now - TimeDelta::minutes(7);
+            git.changed(
+                &upstream(),
+                &stamp(written(now, 125) - TimeDelta::seconds(5)),
+            );
+            let first = run(&git, &request, &config)?;
+            assert!(
+                stopped_of(&first, UPSTREAM)?,
+                "the deliveries' facts were all read"
+            );
+            for &number in &watched {
+                assert_eq!(item_reads(&git, "tasks", number), 1, "#{number}");
+            }
+            assert_eq!(item_reads(&git, "tasks", 125), 0, "#125");
+
+            let mut next = next_request(&request, &first)?;
+            next.window_end = now - TimeDelta::minutes(3);
+            git.changed(
+                &upstream(),
+                &stamp(written(now, 130) - TimeDelta::seconds(5)),
+            );
+            run(&git, &next, &config)?;
+            for &number in &watched {
+                assert_eq!(item_reads(&git, "tasks", number), 2, "#{number}");
+            }
+            for number in 101..=130 {
+                assert!(item_reads(&git, "tasks", number) >= 1, "#{number}");
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
 /// The store is asked for a served repository's rows by the start of their subject, and the
 /// subject of a repository whose name only begins with it (`tasks.x`) starts the same way.
 /// A row that names its repository by its subject alone, as an old envelope without the
@@ -838,6 +986,10 @@ fn a_run_github_gives_no_answer_reads_the_store_and_holds_the_cursor() -> Result
                     && warning.message.starts_with("activity-unread")
             });
             assert!(warned, "{:?}", second.warnings);
+            let said = second.warnings.iter().any(|warning| {
+                warning.message.contains("did not say when 1 repositories last changed, so each is read from the GitHub event store, which serves it, and holds its cursor")
+            });
+            assert!(said, "{:?}", second.warnings);
             Ok(())
         },
     )?;

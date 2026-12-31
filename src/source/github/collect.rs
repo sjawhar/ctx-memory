@@ -195,9 +195,11 @@ pub(super) struct RepoWindow<'a> {
 /// same cursor; unlike an issue feed there is no partial REST position to publish. Under the
 /// eligibility rule the facts read are those of the watched items the deliveries concern, and
 /// a window whose items' facts are left unread holds its cursor. With `whole_watch`, as for a
-/// public repository the store serves, the run then reads the rest of the watch list too, as
-/// a REST window reads it: what the fact budget does not reach of that rest waits on the watch
-/// list for a later run, and does not hold the window.
+/// public repository the store serves, the same read goes on to the rest of the watch list,
+/// as a REST window reads it, in the queries the deliveries' items leave room in, and one kept
+/// for it when they would fill the budget ([`super::facts::ItemReads::watch_tail`]): what the
+/// fact budget does not reach of that rest waits on the watch list for a later run, and does
+/// not hold the window.
 pub(super) fn collect_events<C: GithubApi + ?Sized>(
     projection: changes::Projection<'_>,
     events: &[&Delivery],
@@ -232,7 +234,10 @@ pub(super) fn collect_events<C: GithubApi + ?Sized>(
     }
     let numbers: Vec<_> = numbers.into_iter().collect();
     collected.records = projected.records().into_values().collect();
-    if let Some(facts) = facts.run().filter(|_| !numbers.is_empty()) {
+    let stream = stream_id(projection.repo);
+    if let Some(facts) = facts.run().filter(|facts| {
+        !numbers.is_empty() || (whole_watch && facts.watch.items(&stream).next().is_some())
+    }) {
         let scheme = &projection.window.request.source.scheme;
         let followed = follow_items(
             projection.repo,
@@ -241,38 +246,13 @@ pub(super) fn collect_events<C: GithubApi + ?Sized>(
                 active: &numbers,
                 parents: &[],
                 event_only: true,
+                watch_tail: whole_watch,
             },
             facts,
             projection.window.request.window_end,
             reader,
         );
         collected.add_facts(projection.repo, scheme, followed);
-    }
-    if let Some(facts) = facts.run().filter(|_| whole_watch) {
-        let stream = stream_id(projection.repo);
-        let rest: Vec<u64> = facts
-            .watch
-            .items(&stream)
-            .filter(|number| !numbers.contains(number))
-            .collect();
-        if !rest.is_empty() {
-            let left = collected.facts_left;
-            let scheme = &projection.window.request.source.scheme;
-            let followed = follow_items(
-                projection.repo,
-                scheme,
-                super::facts::ItemReads {
-                    active: &rest,
-                    parents: &[],
-                    event_only: true,
-                },
-                facts,
-                projection.window.request.window_end,
-                reader,
-            );
-            collected.add_facts(projection.repo, scheme, followed);
-            collected.facts_left = left;
-        }
     }
     if collected.facts_left || collected.held > 0 || matches!(facts, Facts::Held) {
         collected.records.clear();
@@ -652,6 +632,7 @@ fn read_listed_facts<C: GithubApi + ?Sized>(
             active: &numbers,
             parents,
             event_only: false,
+            watch_tail: false,
         },
         facts,
         request.window_end,

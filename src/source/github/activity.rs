@@ -131,11 +131,21 @@ pub(super) fn unchanged_repositories<C: GithubApi + ?Sized>(
                     }
                 }
                 // GitHub's errors name the repositories it could not resolve, so only the job
-                // log carries them.
+                // log carries them. A repository the event store serves is read from the store
+                // all the same, and holds its cursor ([`super::bus::Selection::unconfirmed`]).
                 Err(error) => {
+                    let from_store = batch
+                        .iter()
+                        .filter(|(repo, _, _)| served.contains(&repo.id))
+                        .count();
+                    let read = match from_store {
+                        0 => "each is read through its REST listings".to_owned(),
+                        all if all == batch.len() => "each is read from the GitHub event store, which serves it, and holds its cursor until GitHub answers".to_owned(),
+                        some => format!("each is read through its REST listings, except the {some} the GitHub event store serves, which are read from the store and hold their cursors until GitHub answers"),
+                    };
                     let fallback = |why: &str| {
                         format!(
-                            "installation {installation}: GitHub's GraphQL API did not say when {} repositories last changed, so each is read through its REST listings{why}",
+                            "installation {installation}: GitHub's GraphQL API did not say when {} repositories last changed, so {read}{why}",
                             batch.len()
                         )
                     };

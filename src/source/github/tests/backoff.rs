@@ -356,6 +356,7 @@ fn facts_after_stop(stopped: bool, budget: u32) -> Result<FactObservation> {
             active: &numbers,
             parents: &[],
             event_only: false,
+            watch_tail: false,
         },
         &mut facts,
         at(WINDOW_END)?,
