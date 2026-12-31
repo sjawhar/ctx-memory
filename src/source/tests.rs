@@ -1,10 +1,11 @@
 //! Unit tests of the source protocol's validation.
 
 use anyhow::{Context as _, Result};
-use chrono::{TimeZone as _, Utc};
+use chrono::{Duration, TimeZone as _, Utc};
 
 use super::{
-    FetchRequest, Message, Op, Request, Session, SourceRef, StreamStatus, PROTOCOL_VERSION,
+    cursor_time, window_start, FetchRequest, Message, Op, Request, Session, SourceRef,
+    StreamStatus, TokenCursor, PROTOCOL_VERSION,
 };
 use crate::pointer::Schemes;
 use crate::record::Record;
@@ -250,5 +251,53 @@ fn a_hello_lists_its_streams_unless_it_says_they_are_unlisted() -> Result<()> {
         assert!(outcome.streams.is_empty());
         assert!(!outcome.has_errors(), "{:?}", outcome.error);
     }
+    Ok(())
+}
+
+/// v0.5.0 and later write a Gmail or Drive cursor as the time the stream is stored through and
+/// what the last listing saw. After a rollback, this release lists the hour before that time
+/// again, as those releases do, its first instant included.
+#[test]
+fn a_cursor_of_v0_5_lists_again_from_an_hour_before_its_time() -> Result<()> {
+    let at = |hour| {
+        Utc.with_ymd_and_hms(2026, 10, 25, hour, 0, 0)
+            .single()
+            .context("constructing a cursor's time")
+    };
+    let from = at(17)? - Duration::seconds(1);
+    for cursor in [
+        "2026-10-25T18:00:00Z;",
+        "2026-10-25T18:00:00Z;18f0a1,18f0a2",
+        "2026-10-25T18:00:00Z;1AbC@2026-10-25T17:30:00Z,1DeF@2026-10-25T17:45:00.123Z",
+    ] {
+        assert_eq!(
+            TokenCursor::parse(cursor),
+            TokenCursor::Time(from),
+            "{cursor}"
+        );
+        assert_eq!(
+            window_start(Some(cursor), Utc::now(), 24)?,
+            from,
+            "the Meet folder's stream reads {cursor}"
+        );
+        assert_eq!(
+            cursor_time(cursor),
+            Some(at(18)?),
+            "a rewind takes the stream as stored through its time: {cursor}"
+        );
+    }
+    assert_eq!(
+        window_start(Some("2026-10-25T18:00:00Z"), Utc::now(), 24)?,
+        at(18)?,
+        "a bare time is where the stream goes on"
+    );
+    assert_eq!(
+        TokenCursor::parse("a;b@2026-10-25T18:00:00Z"),
+        TokenCursor::Token {
+            token: "a;b",
+            stored_through: Some(at(18)?),
+        },
+        "a token that holds the separator is still a token"
+    );
     Ok(())
 }
