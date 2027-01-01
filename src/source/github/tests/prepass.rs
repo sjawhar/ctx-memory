@@ -439,40 +439,58 @@ fn a_name_github_cannot_resolve_leaves_its_query_to_get_and_the_pre_pass() -> Re
     Ok(())
 }
 
-/// A name GitHub cannot resolve, whose `GET /repos` GitHub does not answer either, among 51:
-/// the failed query names that name, so the pre-pass's one query would not have asked it, and
-/// the run asks the 50 repositories it reads after the hello in one query and reads none of
-/// them through its REST listings.
+/// A name the query before the hello fails on, one GitHub cannot resolve or one GitHub's answer
+/// leaves out, whose `GET /repos` GitHub does not answer either, among 50 and among 51: the
+/// failed query names that name, so the pre-pass's one query would not have asked it, and the
+/// run asks the others it reads after the hello in one query, one query more than the
+/// pre-pass's one, and reads none of them through its REST listings.
 #[test]
 fn a_name_a_failed_query_names_whose_get_fails_too_costs_no_rest_listing() -> Result<()> {
-    let subjects = numbered(51);
-    let refs: Vec<&Repo> = subjects.iter().collect();
-    let mut fake = public_github(&refs);
-    let configured = reading_public(config(vec![1], 600, 2000), &refs)?;
-    let next = settle(&fake, &configured, &refs)?;
-    identify_all(&fake, &refs);
-    fake.public
-        .insert("example-org/repo-0".to_owned(), (502, json!({})));
-    fake.unresolved
-        .borrow_mut()
-        .insert("example-org/repo-0".to_owned());
-    let outcome = run(&fake, &next, &configured)?;
-    assert!(outcome.error.is_none(), "{:?}", outcome.error);
-    let read: BTreeSet<String> = read_by_get(&fake).into_iter().collect();
-    assert_eq!(read.len(), 51);
-    assert_eq!(fake.asked(), vec![50, 50]);
-    assert!(subjects
-        .iter()
-        .skip(1)
-        .all(|subject| !listed_issues(&fake, subject)));
+    for count in [50, 51] {
+        for left_out in [false, true] {
+            let subjects = numbered(count);
+            let refs: Vec<&Repo> = subjects.iter().collect();
+            let mut fake = public_github(&refs);
+            let configured = reading_public(config(vec![1], 600, 2000), &refs)?;
+            let next = settle(&fake, &configured, &refs)?;
+            identify_all(&fake, &refs);
+            fake.public
+                .insert("example-org/repo-0".to_owned(), (502, json!({})));
+            if left_out {
+                fake.activity.borrow_mut().remove("example-org/repo-0");
+                fake.identities.borrow_mut().remove("example-org/repo-0");
+            } else {
+                fake.unresolved
+                    .borrow_mut()
+                    .insert("example-org/repo-0".to_owned());
+            }
+            let outcome = run(&fake, &next, &configured)?;
+            let case = format!("{count} names, left out {left_out}");
+            assert!(outcome.error.is_none(), "{case}: {:?}", outcome.error);
+            let read: BTreeSet<String> = read_by_get(&fake).into_iter().collect();
+            assert_eq!(read.len(), count, "{case}");
+            assert_eq!(fake.asked(), vec![50, count - 1], "{case}");
+            assert!(
+                subjects
+                    .iter()
+                    .skip(1)
+                    .all(|subject| !listed_issues(&fake, subject)),
+                "{case}"
+            );
+        }
+    }
     Ok(())
 }
 
 /// 50 settled public repositories take one query and no `GET /repos`; 51 take two queries, of
-/// 50 and of 1, and no `GET /repos`.
+/// 50 before the hello and of 1 after it, as before the change, and one `GET /repos`, for the
+/// 51st: only one query goes before the hello.
 #[test]
 fn fifty_names_take_one_query_and_fifty_one_take_two() -> Result<()> {
-    for (count, batches) in [(50, vec![50]), (51, vec![50, 1])] {
+    for (count, batches, got) in [
+        (50, vec![50], Vec::<String>::new()),
+        (51, vec![50, 1], vec!["example-org/repo-50".to_owned()]),
+    ] {
         let subjects = numbered(count);
         let refs: Vec<&Repo> = subjects.iter().collect();
         let fake = public_github(&refs);
@@ -481,7 +499,7 @@ fn fifty_names_take_one_query_and_fifty_one_take_two() -> Result<()> {
         identify_all(&fake, &refs);
         let outcome = run(&fake, &next, &configured)?;
         assert!(outcome.error.is_none(), "{:?}", outcome.error);
-        assert_eq!(read_by_get(&fake), Vec::<String>::new(), "{count}");
+        assert_eq!(read_by_get(&fake), got, "{count}");
         assert_eq!(fake.asked(), batches, "{count}");
         assert!(
             subjects
@@ -493,9 +511,9 @@ fn fifty_names_take_one_query_and_fifty_one_take_two() -> Result<()> {
     Ok(())
 }
 
-/// One name GitHub cannot resolve among 51 the run owes a query: the run sends no query before
-/// the hello after the one that fails, reads each name with `GET /repos`, and asks the 50 it
-/// reads in one query after the hello, one query more than the pre-pass's one.
+/// One name GitHub cannot resolve among 51 the run owes a query: the one query before the hello
+/// fails, the run reads each name with `GET /repos`, and asks the 50 it reads in one query
+/// after the hello, one query more than the pre-pass's one.
 #[test]
 fn a_deleted_name_among_fifty_one_costs_at_most_one_query_more() -> Result<()> {
     let subjects = numbered(51);
@@ -516,9 +534,51 @@ fn a_deleted_name_among_fifty_one_costs_at_most_one_query_more() -> Result<()> {
     Ok(())
 }
 
+/// One query alone goes before the hello: after a name with no cursor come 100 settled ones,
+/// and GitHub refuses the first name's `GET /repos` for longer than a run waits, which stops the
+/// run before the pre-pass asks anything. The run sends at most one query, of at most 50 names,
+/// one more than the none it sent before the change, and no `GET /repos` after the stop.
+#[test]
+fn a_stop_after_the_query_before_the_hello_follows_one_query_at_most() -> Result<()> {
+    let subjects = numbered(100);
+    let refs: Vec<&Repo> = subjects.iter().collect();
+    let cold = repo("example-org", "cold");
+    let mut all = refs.clone();
+    all.push(&cold);
+    let fake = public_github(&all);
+    let next = settle(
+        &fake,
+        &reading_public(config(vec![1], 600, 2000), &refs)?,
+        &refs,
+    )?;
+    identify_all(&fake, &refs);
+    let mut order = vec![&cold];
+    order.extend(refs.iter().copied());
+    let configured = reading_public(config(vec![1], 600, 2000), &order)?;
+    fake.public_throttles.borrow_mut().insert(
+        "example-org/cold".to_owned(),
+        crate::api::github::Throttled {
+            status: 403,
+            retry_after: Some(std::time::Duration::from_secs(61)),
+            remaining: Some(4000),
+            resource: None,
+        },
+    );
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let asked = fake.asked();
+    assert!(
+        asked.len() <= 1 && asked.iter().sum::<usize>() <= 50,
+        "{asked:?}"
+    );
+    assert_eq!(read_by_get(&fake), vec!["example-org/cold"]);
+    Ok(())
+}
+
 /// A query holds the names of one installation only: beside a second installation and its own
 /// repository, the 51 public repositories, which the first installation's token reads, take
-/// two queries with that token, and neither names the installed repository.
+/// two queries with that token, of the first 50 before the hello and of the 51st after it, which
+/// is read with `GET /repos`, and neither names the installed repository.
 #[test]
 fn a_query_asks_one_installations_names() -> Result<()> {
     let subjects = numbered(51);
@@ -536,7 +596,7 @@ fn a_query_asks_one_installations_names() -> Result<()> {
     identify_all(&fake, &refs);
     let outcome = run(&fake, &next, &configured)?;
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
-    assert_eq!(read_by_get(&fake), Vec::<String>::new());
+    assert_eq!(read_by_get(&fake), vec!["example-org/repo-50"]);
     assert_eq!(fake.asked(), vec![50, 1]);
     assert_eq!(*fake.graphql_by.borrow(), vec![1, 1]);
     assert!(names_asked(&fake)

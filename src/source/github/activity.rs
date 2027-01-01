@@ -396,7 +396,7 @@ impl Early {
         }
     }
 
-    /// Why GitHub's rate limit stopped the run's reads while these queries were asked, when it
+    /// Why GitHub's rate limit stopped the run's reads while this query was asked, when it
     /// did: the run sends no read after, so each public repository it has not resolved is held
     /// as the stop holds a repository's read ([`super::collect::held_after_limit`]).
     pub(super) const fn stopped(&self) -> Option<UnreadReason> {
@@ -404,15 +404,17 @@ impl Early {
     }
 }
 
-/// Sends before the run's hello, with `installation`'s token, the pre-pass queries that the run
-/// owes for `names` ([`owed`]), the public repositories it would read with `GET /repos`, each
-/// query also asking what `GET /repos` says of each; `served` names those the event store
-/// serves. A query GitHub does not answer whole says nothing of any of its repositories: each
+/// Sends before the run's hello, with `installation`'s token, one pre-pass query that the run
+/// owes ([`owed`]), for the first [`ACTIVITY_BATCH`] of `names`, the public repositories it would
+/// read with `GET /repos`, the query also asking what `GET /repos` says of each; `served` names
+/// those the event store serves. It sends one query alone, so a rate-limit stop on a later
+/// `GET /repos`, after which the pre-pass sends nothing, follows one point at most: each name
+/// after the first [`ACTIVITY_BATCH`] is read with `GET /repos` and asked about after the hello,
+/// as before. A query GitHub does not answer whole says nothing of any of its repositories: each
 /// is read with `GET /repos`, and the pre-pass after the hello judges it as a failed query's
-/// ([`unchanged_repositories`]). After such a query it sends no more, so each name it has not
-/// asked about is read with `GET /repos` and asked about after the hello, with those the failed
-/// query asked again, in as few queries as the pre-pass would send. It sends nothing when
-/// GitHub's rate limit already stopped the run's reads.
+/// ([`unchanged_repositories`]), asking again those the failed query asked, in as few queries as
+/// the pre-pass would send. It sends nothing when GitHub's rate limit already stopped the run's
+/// reads.
 pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
     names: &[&Named],
     served: &[Named],
@@ -430,40 +432,41 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
     {
         return early;
     }
-    for batch in names.chunks(ACTIVITY_BATCH) {
-        let asking: Vec<(&str, &str)> = batch
-            .iter()
-            .map(|named| (named.owner.as_str(), named.name.as_str()))
-            .collect();
-        let mut reader = Reader::new(api, installation, governor);
-        match ask(&mut reader, &asking, asked, true) {
-            Ok(answers) => {
-                for (named, answer) in batch.iter().zip(answers) {
-                    early
-                        .names
-                        .insert(named.stream().to_ascii_lowercase(), answer);
-                }
+    let batch = names.get(..ACTIVITY_BATCH).unwrap_or(names);
+    if batch.is_empty() {
+        return early;
+    }
+    let asking: Vec<(&str, &str)> = batch
+        .iter()
+        .map(|named| (named.owner.as_str(), named.name.as_str()))
+        .collect();
+    let mut reader = Reader::new(api, installation, governor);
+    match ask(&mut reader, &asking, asked, true) {
+        Ok(answers) => {
+            for (named, answer) in batch.iter().zip(answers) {
+                early
+                    .names
+                    .insert(named.stream().to_ascii_lowercase(), answer);
             }
-            Err(Failed { error, about }) => {
-                let stream = |named: &&Named| named.stream().to_ascii_lowercase();
-                early.failed.push(EarlyFailure {
-                    unanswered: Unanswered {
-                        error: format!("{error:#}"),
-                        count: batch.len(),
-                        from_store: batch.iter().filter(|named| named.among(served)).count(),
-                    },
-                    names: batch.iter().map(stream).collect(),
-                    about: about
-                        .iter()
-                        .filter_map(|index| batch.get(*index))
-                        .map(stream)
-                        .collect(),
-                    bound: BTreeSet::new(),
-                    read: BTreeSet::new(),
-                    unread: BTreeSet::new(),
-                });
-                break;
-            }
+        }
+        Err(Failed { error, about }) => {
+            let stream = |named: &&Named| named.stream().to_ascii_lowercase();
+            early.failed.push(EarlyFailure {
+                unanswered: Unanswered {
+                    error: format!("{error:#}"),
+                    count: batch.len(),
+                    from_store: batch.iter().filter(|named| named.among(served)).count(),
+                },
+                names: batch.iter().map(stream).collect(),
+                about: about
+                    .iter()
+                    .filter_map(|index| batch.get(*index))
+                    .map(stream)
+                    .collect(),
+                bound: BTreeSet::new(),
+                read: BTreeSet::new(),
+                unread: BTreeSet::new(),
+            });
         }
     }
     early.stopped = Reader::new(api, installation, governor).stop_reason();

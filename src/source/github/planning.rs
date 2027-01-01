@@ -50,7 +50,7 @@ pub(super) struct Listed {
     warnings: Vec<Warning>,
     /// The facts those listings leave unread, each one a warning too.
     unread: Vec<Unread>,
-    /// What the queries before the hello said of the public repositories.
+    /// What the query before the hello said of the public repositories.
     early: Early,
     /// Each public repository GitHub's rate limit stopped the run before it read.
     stopped: Vec<StoppedRead>,
@@ -248,8 +248,8 @@ fn list_with<C: GithubApi + ?Sized>(
 }
 
 /// Reads into `listed` each repository of `public` that no installation lists, with `first`'s
-/// token ([`public::resolve`]): for a fetch `run`, from the pre-pass queries it owes for them,
-/// sent first, where those answer ([`ask_owed`]).
+/// token ([`public::resolve`]): for a fetch `run`, from the first pre-pass query it owes for
+/// them, sent first, where it answers ([`ask_owed`]).
 fn read_public<C: GithubApi + ?Sized>(
     listed: &mut Listed,
     first: u64,
@@ -356,11 +356,11 @@ fn known_id(named: &public::Named, run: &RunListing<'_>) -> Option<u64> {
     activity::cursor_of(named, run.request).and_then(|(key, _)| run.state.ids.get(key).copied())
 }
 
-/// Sends before the run's hello, with `installation`'s token, the pre-pass queries the run
+/// Sends before the run's hello, with `installation`'s token, the first pre-pass query the run
 /// owes ([`activity::owed`]) for the names of `public` it would read with `GET /repos`: each
 /// that no listing places, whose every pointer `patterns` do not name, and whose stream an
-/// earlier listing did not give an id `excluded` names, once by its lower-case stream
-/// ([`activity::ask_before_hello`]).
+/// earlier listing did not give an id `excluded` names, once by its lower-case stream, the
+/// first 50 of them ([`activity::ask_before_hello`]).
 ///
 /// It sends none when the state knows no id for the stream of a name it would ask, since the
 /// deployment may exclude that repository, which the pre-pass after the hello would not ask.
@@ -486,7 +486,7 @@ pub(super) struct Planned {
     /// The person's items outside the listed repositories, which the run reads after them,
     /// when the configuration asks for them and every listing answered whole.
     pub(super) outside: Option<outside::Plan>,
-    /// What the queries before the hello said of the public repositories, for the pre-pass.
+    /// What the query before the hello said of the public repositories, for the pre-pass.
     pub(super) early: Early,
     /// Each public repository GitHub's rate limit stopped the run before it read, which the run
     /// holds as the stop holds a read.

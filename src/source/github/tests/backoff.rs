@@ -792,8 +792,8 @@ fn a_prepass_stop_logs_throttled_for_each_held_stream() -> Result<()> {
     Ok(())
 }
 
-/// An early stop holds only the names the early queries were to ask about. A name with no
-/// cursor, which they do not ask about, is read as the stop refuses a read, with no request
+/// An early stop holds only the names the query before the hello was to ask about. A name with
+/// no cursor, which it does not ask about, is read as the stop refuses a read, with no request
 /// sent, so the stream of one the deployment excludes by id is named nowhere, as when the stop
 /// comes after its `GET /repos`.
 #[test]
