@@ -1819,6 +1819,51 @@ fn a_silent_store_is_read_through_rest_once_github_answers() -> Result<()> {
     Ok(())
 }
 
+/// Under answers fixed by the order of the sends, a repository the event store serves, which
+/// GitHub shows as changed while the store holds nothing of it, can read its REST feed one run
+/// earlier than before the change, and no REST request more over the two runs. Three lost answers
+/// end the query before the hello and spend the run's tries; the query after the hello, sent once,
+/// gets the next answer, which shows the change, and the run reads the REST feed from the cursor.
+/// Before the change the same three lost answers ended the query after the hello: the run held
+/// its cursor and read that feed from it in the run after
+/// ([`a_silent_store_is_read_through_rest_once_github_answers`]).
+#[test]
+fn a_silent_store_can_be_read_through_rest_one_run_early_under_send_order() -> Result<()> {
+    scenario(
+        "served::a_silent_store_can_be_read_through_rest_one_run_early_under_send_order",
+        |now| (live(now), Vec::new()),
+        |now| {
+            let cursor = now - TimeDelta::minutes(20);
+            let (request, git, config) = served(now, cursor, true)?;
+            let changed = now - TimeDelta::minutes(8);
+            rest_issue(&git, &[cursor], changed, vec![comment(8, &stamp(changed))]);
+            let first = run(&git, &request, &config)?;
+            assert!(first.records.is_empty(), "{:?}", pointers(&first));
+            assert!(stopped_of(&first, UPSTREAM)?, "the run held its cursor");
+
+            git.changed(&upstream(), &stamp(changed));
+            git.prepass_script.borrow_mut().extend([Scripted::Lost; 3]);
+            let mut next = next_request(&request, &first)?;
+            next.window_end = now;
+            let second = run(&git, &next, &config)?;
+            assert!(second.error.is_none(), "{:?}", second.error);
+            assert!(git.prepass_script.borrow().is_empty());
+            assert_eq!(
+                pointers(&second),
+                BTreeSet::from([format!("{UPSTREAM}#7"), format!("{UPSTREAM}#7/comment/8")])
+            );
+            assert_eq!(
+                rest_feeds(&git)?,
+                [json!({"event":"rest-feed", "stream":UPSTREAM, "why":"store-silent"})]
+            );
+            assert!(!stopped_of(&second, UPSTREAM)?, "the second run stopped");
+            assert_eq!(cursor_of(&second, UPSTREAM)?, Some(stamp(now)));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
 /// (a) for a repository the store serves: the pre-pass query the run owes for it also asks
 /// what `GET /repos` says of it, so once a run has read the repository the next one sends one
 /// query and no `GET /repos`, and reads the quiet repository to the lane's end.

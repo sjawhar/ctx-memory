@@ -383,14 +383,14 @@ fn a_query_before_the_hello_answered_on_its_third_try_adds_only_its_own_sends() 
 }
 
 /// When GitHub's answers are fixed by the order of the sends, the pre-pass queries send at most
-/// 4 + k more than before the change, k the pre-pass queries after the hello; here k is 1, and
+/// 3k + 4 more than before the change, k the pre-pass queries after the hello; here k is 1, and
 /// the most, 5 more. Three lost answers end the query before the hello and spend the run's tries,
 /// so the cold repository's `GET /repos`, whose answers are all lost, has one try; the query
 /// after the hello then meets a refused token, reads the token secret again, waits out a rate
 /// limit and is answered: 6 sends. Before the change that `GET /repos` came first and spent the
 /// run's tries, and the query after the hello met the first lost answer with its one try: 1 send.
 #[test]
-fn answers_fixed_by_send_order_cost_at_most_four_sends_more_and_one_per_query_after_the_hello(
+fn answers_fixed_by_send_order_cost_at_most_five_sends_more_with_one_query_after_the_hello(
 ) -> Result<()> {
     use Scripted::{Limited, Lost, Refused};
     let settled = repo("example-org", "settled");
@@ -418,6 +418,39 @@ fn answers_fixed_by_send_order_cost_at_most_four_sends_more_and_one_per_query_af
         read_by_get(&fake),
         vec!["example-org/settled", "example-org/cold"]
     );
+    Ok(())
+}
+
+/// With two pre-pass queries after the hello (k = 2) the most under send order is 7 more, within
+/// 3k + 4. Among 51 names, two lost answers and a refused token end the query before the hello
+/// (3 sends) without spending the run's tries, so each query after the hello keeps its tries: the
+/// first, of 50 names, meets two lost answers, a refused token after which the token secret is
+/// read again, a rate limit the run waits out and a second refused token (5 sends); the second,
+/// of 1 name, two lost answers, a refused token and a third lost answer (4 sends): 12 sends.
+/// Before the change the first query spent the run's tries on its third lost answer (4 sends),
+/// and the second met a lost answer with its one try (1 send): 5. The script's last entry is left
+/// over: no thirteenth send.
+#[test]
+fn answers_fixed_by_send_order_cost_at_most_seven_sends_more_with_two_queries_after_the_hello(
+) -> Result<()> {
+    use Scripted::{Limited, Lost, Refused};
+    let subjects = numbered(51);
+    let refs: Vec<&Repo> = subjects.iter().collect();
+    let fake = public_github(&refs);
+    let configured = reading_public(config(vec![1], 600, 2000), &refs)?;
+    let next = settle(&fake, &configured, &refs)?;
+    identify_all(&fake, &refs);
+    fake.prepass_script.borrow_mut().extend([
+        Lost, Lost, Refused, Lost, Lost, Refused, Limited, Refused, Lost, Lost, Refused, Lost, Lost,
+    ]);
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let mut sizes = vec![50; 8];
+    sizes.extend([1; 4]);
+    assert_eq!(fake.asked(), sizes);
+    assert_eq!(*fake.graphql_by.borrow(), vec![1; 12]);
+    assert_eq!(fake.prepass_script.borrow().len(), 1);
+    assert_eq!(read_by_get(&fake).len(), 51);
     Ok(())
 }
 
