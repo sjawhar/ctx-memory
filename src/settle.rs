@@ -22,6 +22,12 @@
 //! about it again while its items keep those states. A record whose call failed is unreadable, and
 //! after [`FAILED_CALLS`] such calls in a row the pass asks no more and ends with exit code 1.
 //!
+//! A record the context source is unavailable for is unreadable. A pass with
+//! [`UNAVAILABLE_RECORDS`] such records ends with exit code 1, so the next run reads them again: the
+//! source's program may have used up what its account may ask in an hour. Fewer do not fail it,
+//! since the source may never answer for one of them. After [`UNAVAILABLE_RECORDS`] in a row the
+//! pass reads no more records.
+//!
 //! A record a read failed for is unreadable too. Before it is counted so, the pass asks the
 //! server for something else, for as long as a command waits for an answer: a server that gives
 //! none ends the pass with exit code 1, and one that does is asked for the record once more. A pass
@@ -151,6 +157,10 @@ pub fn is_judged_line(line: &str) -> bool {
 /// The calls in a row that fail past their retries before a pass asks the model no more and ends
 /// with exit code 1, so its runner tries it again.
 const FAILED_CALLS: u8 = 3;
+
+/// The records of a pass the context source is unavailable for that make it end with exit code 1, so
+/// its runner tries it again, and, in a row, make it read no more records.
+const UNAVAILABLE_RECORDS: usize = 3;
 
 /// The part of the time a command has for sending requests again that one record has: a fifteenth,
 /// one minute.
@@ -376,6 +386,17 @@ enum Verdict {
     Unreadable(String),
     /// Unreadable because a read for it failed, not for what the record says.
     Failed(String),
+    /// Unreadable because the context source was unavailable for it.
+    Unavailable(String),
+}
+
+/// How many records a pass asked for, and of these how many a read failed for and how many the
+/// context source was unavailable for.
+#[derive(Default)]
+struct Counts {
+    asked: usize,
+    failed: usize,
+    unavailable: usize,
 }
 
 fn unreadable(why: impl Into<String>) -> Verdict {
@@ -397,8 +418,8 @@ fn failed(error: &anyhow::Error) -> Verdict {
 /// cannot be read; or when the table maps a record type or sets `revisit` and a setting the model
 /// call needs is missing. A record the pass cannot judge
 /// or write is no error: the report counts it unreadable, with why, and the outcome is exit code 1
-/// when the server or the model's service stopped answering, or the reads of more than half the
-/// records failed.
+/// when the server, the context source or the model's service stopped answering, or the reads of
+/// more than half the records failed.
 pub fn run(
     client: &Client,
     session: &str,
@@ -452,26 +473,11 @@ pub fn run(
             (Some(slice), Some(rule)) => Some((rule, pass.meetings(slice)?)),
             _ => None,
         };
-        let (mut asked, mut failed) = (0_usize, 0_usize);
-        for listed in records.values() {
-            let verdict = match (&revisit, &pass.model) {
-                (Some(revisit), Some(model)) => {
-                    pass.within_reach(|| pass.revisit_record(revisit, model, listed))
-                }
-                _ => pass.within_reach(|| pass.settle_record(listed)),
-            };
-            asked += usize::from(revisit.is_some() || pass.rule(&listed.kind).is_some());
-            failed += usize::from(matches!(verdict, Verdict::Failed(_)));
-            if let Some(revisit) = &revisit {
-                if let Err(error) = revisit.keep(&verdict, pass.dry_run) {
-                    writeln!(sink.err, "settle: {}", printable(&format!("{error:#}")))?;
-                }
-            }
-            tally(&mut report, &listed.path, verdict);
-            for call in pass.calls.borrow_mut().drain(..) {
-                writeln!(sink.err, "{call}")?;
-            }
-        }
+        let Counts {
+            mut asked,
+            mut failed,
+            unavailable,
+        } = pass.read_records(revisit.as_ref(), &records, &mut report, sink)?;
         if let Some((rule, meetings)) = meetings {
             match meetings.marker_day {
                 Some(marker_day) => {
@@ -493,7 +499,11 @@ pub fn run(
                 None => {}
             }
         }
-        if pass.failed_calls.get() >= FAILED_CALLS || pass.unreached.get() || failed * 2 > asked {
+        if pass.failed_calls.get() >= FAILED_CALLS
+            || unavailable >= UNAVAILABLE_RECORDS
+            || pass.unreached.get()
+            || failed * 2 > asked
+        {
             outcome = Outcome::Code(1);
         }
     }
@@ -515,7 +525,9 @@ fn tally(report: &mut Report, path: &str, verdict: Verdict) {
             report.left += 1;
             report.kept.push(noted(why));
         }
-        Verdict::Unreadable(why) | Verdict::Failed(why) => report.unreadable.push(noted(why)),
+        Verdict::Unreadable(why) | Verdict::Failed(why) | Verdict::Unavailable(why) => {
+            report.unreadable.push(noted(why));
+        }
     }
 }
 
@@ -759,6 +771,50 @@ impl Pass<'_> {
         }
         self.client.restart_budget(RECORD_SHARE);
         decide()
+    }
+
+    /// Judges each of `records`, with the revisit judge when `revisit` is given, and tallies it in
+    /// `report`. Once the context source was unavailable for the last [`UNAVAILABLE_RECORDS`] of
+    /// them, it reads no more.
+    fn read_records(
+        &self,
+        revisit: Option<&revisit::Revisit<'_>>,
+        records: &BTreeMap<String, ListedRecord>,
+        report: &mut Report,
+        sink: &mut Sink<'_>,
+    ) -> Result<Counts> {
+        let (mut counts, mut in_a_row) = (Counts::default(), 0_usize);
+        for listed in records.values() {
+            let judged = revisit.is_some() || self.rule(&listed.kind).is_some();
+            let verdict = match (revisit, &self.model) {
+                _ if judged && in_a_row >= UNAVAILABLE_RECORDS => unreadable(format!(
+                    "the context source was unavailable for the last {in_a_row} records, so this \
+                     one was not read"
+                )),
+                (Some(revisit), Some(model)) => {
+                    self.within_reach(|| self.revisit_record(revisit, model, listed))
+                }
+                _ => self.within_reach(|| self.settle_record(listed)),
+            };
+            counts.asked += usize::from(judged);
+            counts.failed += usize::from(matches!(verdict, Verdict::Failed(_)));
+            if matches!(verdict, Verdict::Unavailable(_)) {
+                counts.unavailable += 1;
+                in_a_row += 1;
+            } else if judged && in_a_row < UNAVAILABLE_RECORDS {
+                in_a_row = 0;
+            }
+            if let Some(revisit) = revisit {
+                if let Err(error) = revisit.keep(&verdict, self.dry_run) {
+                    writeln!(sink.err, "settle: {}", printable(&format!("{error:#}")))?;
+                }
+            }
+            tally(report, &listed.path, verdict);
+            for call in self.calls.borrow_mut().drain(..) {
+                writeln!(sink.err, "{call}")?;
+            }
+        }
+        Ok(counts)
     }
 
     /// The table's rule for a record of `kind`, and the model that reads one; none when the table

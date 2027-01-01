@@ -73,7 +73,7 @@ pub(super) fn tracks_nothing(rule: &Rule<'_>, context: &WindowContext) -> bool {
 /// Leaves a record unreadable when `context` may lack one of its items.
 pub(super) fn read_whole(context: &WindowContext) -> std::result::Result<(), Verdict> {
     if let Some(why) = &context.unavailable {
-        return Err(unreadable(format!(
+        return Err(Verdict::Unavailable(format!(
             "the context source is unavailable: {why}"
         )));
     }
