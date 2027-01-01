@@ -397,6 +397,29 @@ fn fifty_names_take_one_query_and_fifty_one_take_two() -> Result<()> {
     Ok(())
 }
 
+/// One name GitHub cannot resolve among 51 the run owes a query: the run sends no query before
+/// the hello after the one that fails, reads each name with `GET /repos`, and asks the 50 it
+/// reads in one query after the hello, one query more than the pre-pass's one.
+#[test]
+fn a_deleted_name_among_fifty_one_costs_at_most_one_query_more() -> Result<()> {
+    let subjects = numbered(51);
+    let refs: Vec<&Repo> = subjects.iter().collect();
+    let mut fake = public_github(&refs);
+    let configured = reading_public(config(vec![1], 600, 2000), &refs)?;
+    let next = settle(&fake, &configured, &refs)?;
+    identify_all(&fake, &refs);
+    fake.public.remove("example-org/repo-0");
+    fake.activity.borrow_mut().remove("example-org/repo-0");
+    fake.unresolved
+        .borrow_mut()
+        .insert("example-org/repo-0".to_owned());
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(read_by_get(&fake).len(), 51);
+    assert_eq!(fake.asked(), vec![50, 50]);
+    Ok(())
+}
+
 /// A query holds the names of one installation only: beside a second installation and its own
 /// repository, the 51 public repositories, which the first installation's token reads, take
 /// two queries with that token, and neither names the installed repository.
@@ -555,6 +578,34 @@ fn a_stale_configured_name_leaves_every_name_to_get_and_one_query() -> Result<()
     );
     assert_eq!(names_asked(&fake), vec![vec!["other", "new-name"]]);
     assert!(!listed_issues(&fake, &other));
+    assert!(!listed_issues(&fake, &renamed));
+    Ok(())
+}
+
+/// A stale name configured before the name GitHub gives now, whose stream is settled under the
+/// new name: the query asks the new name before the hello, the stale name's `GET /repos`
+/// answers the same repository, and the run judges it by the early answer with no second
+/// query, as the pre-pass's one query did.
+#[test]
+fn a_stale_name_before_the_current_one_costs_no_query_more() -> Result<()> {
+    let renamed = repo("example-org", "new-name");
+    let mut fake = public_github(&[&renamed]);
+    let before = reading_public(config(vec![1], 600, 2000), &[&renamed])?;
+    let next = settle(&fake, &before, &[&renamed])?;
+    identify_all(&fake, &[&renamed]);
+    fake.public.insert(
+        "example-org/old-name".to_owned(),
+        (
+            200,
+            json!({"id": 5001, "full_name": "example-org/new-name", "private": false}),
+        ),
+    );
+    let old = repo("example-org", "old-name");
+    let configured = reading_public(config(vec![1], 600, 2000), &[&old, &renamed])?;
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(read_by_get(&fake), vec!["example-org/old-name"]);
+    assert_eq!(names_asked(&fake), vec![vec!["new-name"]]);
     assert!(!listed_issues(&fake, &renamed));
     Ok(())
 }

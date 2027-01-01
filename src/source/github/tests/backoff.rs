@@ -792,6 +792,41 @@ fn a_prepass_stop_logs_throttled_for_each_held_stream() -> Result<()> {
     Ok(())
 }
 
+/// An early stop holds only the names the early queries were to ask about. A name with no
+/// cursor, which they do not ask about, is read as the stop refuses a read, with no request
+/// sent, so the stream of one the deployment excludes by id is named nowhere, as when the stop
+/// comes after its `GET /repos`.
+#[test]
+fn an_early_stop_names_no_stream_of_a_name_it_did_not_ask() -> Result<()> {
+    let settled = repo("example-org", "settled");
+    let cold = repo("example-org", "cold");
+    let fake = public_github(&[&settled, &cold]);
+    quiet(&fake, &settled);
+    fake.changed(&settled, "2026-10-20T00:00:00Z");
+    let request = request(BTreeMap::from([(stream_id(&settled), CURSOR.to_owned())]))?;
+    let mut first = reading_public(config(vec![1], 600, 2000), &[&settled])?;
+    first.person_login = Some("example-person".into());
+    let initial = run(&fake, &request, &first)?;
+    let mut configured = reading_public(config(vec![1], 600, 2000), &[&settled, &cold])?;
+    configured.person_login = Some("example-person".into());
+    configured.exclude_repository_ids = vec![5002];
+    fake.prepass_throttles
+        .borrow_mut()
+        .extend([limited_facts(), limited_facts()]);
+    fake.logged.borrow_mut().clear();
+    let outcome = run(&fake, &next_request(&request, &initial)?, &configured)?;
+    assert!(
+        !outcome.streams.contains_key(&stream_id(&cold)),
+        "{:?}",
+        outcome.streams.keys()
+    );
+    assert_eq!(
+        stop_label(&fake, &stream_id(&settled))?,
+        Some(UnreadReason::RestThrottled.name())
+    );
+    Ok(())
+}
+
 #[test]
 fn a_held_stream_preserves_earlier_unread_reasons() -> Result<()> {
     let subject = repo("example-org", "tasks");

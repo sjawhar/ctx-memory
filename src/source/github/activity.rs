@@ -309,6 +309,8 @@ pub(super) struct Early {
     bound: BTreeMap<u64, Activity>,
     /// Each query GitHub did not answer.
     failed: Vec<EarlyFailure>,
+    /// The lower-case stream of each name the queries were to ask about, sent or not.
+    owed: BTreeSet<String>,
     /// The installation whose token asked.
     installation: u64,
     /// Why GitHub's rate limit stopped the run's reads while it asked, when it did.
@@ -334,11 +336,22 @@ impl Early {
             .take()
     }
 
-    /// Keeps the answer on `named` as the answer on repository `id`, which the run reads it as,
-    /// or notes that the run reads as `id` a name a query GitHub did not answer asked about.
+    /// Keeps the answer on `named` as the answer on repository `id`, which the run reads it as:
+    /// the answer on that name or, when a query asked another name of the same repository, as
+    /// a stale name's `GET /repos` answers the repository a query asked by its new name, the
+    /// answer that gives that id. Otherwise notes that the run reads as `id` a name a query
+    /// GitHub did not answer asked about.
     pub(super) fn bind(&mut self, named: &Named, id: u64) {
         let name = named.stream().to_ascii_lowercase();
-        if let Some(answer) = self.names.remove(&name) {
+        let key = if self.names.contains_key(&name) {
+            Some(name.clone())
+        } else {
+            self.names
+                .iter()
+                .find(|(_, answer)| answer.id == Some(id))
+                .map(|(key, _)| key.clone())
+        };
+        if let Some(answer) = key.and_then(|key| self.names.remove(&key)) {
             self.bound.insert(id, answer.activity);
         } else if let Some(failed) = self
             .failed
@@ -347,6 +360,12 @@ impl Early {
         {
             failed.bound.insert(id);
         }
+    }
+
+    /// Whether the queries before the hello were to ask about `named`: each such name is one
+    /// the run owes a query, whether a query asked about it or stopped first.
+    pub(super) fn owes(&self, named: &Named) -> bool {
+        self.owed.contains(&named.stream().to_ascii_lowercase())
     }
 
     /// Notes that GitHub did not answer the `GET /repos` of `named`, a name a query GitHub did
@@ -375,8 +394,10 @@ impl Early {
 /// query also asking what `GET /repos` says of each; `served` names those the event store
 /// serves. A query GitHub does not answer whole says nothing of any of its repositories: each
 /// is read with `GET /repos`, and the pre-pass after the hello judges it as a failed query's
-/// ([`unchanged_repositories`]). It sends nothing when GitHub's rate limit already stopped the
-/// run's reads.
+/// ([`unchanged_repositories`]). After such a query it sends no more, so each name it has not
+/// asked about is read with `GET /repos` and asked about after the hello, with those the failed
+/// query asked again, in as few queries as the pre-pass would send. It sends nothing when
+/// GitHub's rate limit already stopped the run's reads.
 pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
     names: &[&Named],
     served: &[Named],
@@ -385,6 +406,10 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
     (api, governor): (&C, &mut Governor),
 ) -> Early {
     let mut early = Early {
+        owed: names
+            .iter()
+            .map(|named| named.stream().to_ascii_lowercase())
+            .collect(),
         installation,
         ..Early::default()
     };
@@ -408,19 +433,22 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
                         .insert(named.stream().to_ascii_lowercase(), answer);
                 }
             }
-            Err(error) => early.failed.push(EarlyFailure {
-                unanswered: Unanswered {
-                    error: format!("{error:#}"),
-                    count: batch.len(),
-                    from_store: batch.iter().filter(|named| named.among(served)).count(),
-                },
-                names: batch
-                    .iter()
-                    .map(|named| named.stream().to_ascii_lowercase())
-                    .collect(),
-                bound: BTreeSet::new(),
-                unread: BTreeSet::new(),
-            }),
+            Err(error) => {
+                early.failed.push(EarlyFailure {
+                    unanswered: Unanswered {
+                        error: format!("{error:#}"),
+                        count: batch.len(),
+                        from_store: batch.iter().filter(|named| named.among(served)).count(),
+                    },
+                    names: batch
+                        .iter()
+                        .map(|named| named.stream().to_ascii_lowercase())
+                        .collect(),
+                    bound: BTreeSet::new(),
+                    unread: BTreeSet::new(),
+                });
+                break;
+            }
         }
     }
     early.stopped = Reader::new(api, installation, governor).stop_reason();
@@ -442,10 +470,11 @@ struct Activity {
     head: Option<String>,
 }
 
-/// One repository's answer: when it last changed, and what `GET /repos` would say of it, when
-/// the query asked that and the answer says all of it.
+/// One repository's answer: when it last changed and, when the query asked what `GET /repos`
+/// says of it, the id it gives and what `GET /repos` would say, when the answer says all of it.
 struct Answer {
     activity: Activity,
+    id: Option<u64>,
     read: Option<RepositoryRead>,
 }
 
@@ -502,8 +531,15 @@ fn ask<C: GithubApi + ?Sized>(
                 .with_context(|| format!("its answer says nothing of {owner}/{name}"))?;
             let activity = newest_change(node, asked)
                 .with_context(|| format!("reading its answer for {owner}/{name}"))?;
-            let read = if identify { identity(node) } else { None };
-            Ok(Answer { activity, read })
+            let (id, read) = if identify {
+                (
+                    node.get("databaseId").and_then(Value::as_u64),
+                    identity(node),
+                )
+            } else {
+                (None, None)
+            };
+            Ok(Answer { activity, id, read })
         })
         .collect()
 }

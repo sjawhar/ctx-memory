@@ -273,13 +273,16 @@ fn read_public<C: GithubApi + ?Sized>(
         let resolved = if let Some(resolved) = public::before_read(named, listed, patterns) {
             resolved
         } else {
+            // After an early stop, a name the early queries were to ask about is held as the
+            // stop holds a read; any other is read as the stop refuses a read, with no request
+            // sent.
             let read = match (early.read(named), early.stopped()) {
                 (Some(read), _) => read,
-                (None, Some(reason)) => {
+                (None, Some(reason)) if early.owes(named) => {
                     hold_stopped(listed, named, excluded, run, reason);
                     continue;
                 }
-                (None, None) => public::read(first, named, api, &mut *governor)?,
+                (None, _) => public::read(first, named, api, &mut *governor)?,
             };
             public::by_read(named, listed, excluded, patterns, read)
         };
