@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
@@ -91,9 +91,10 @@ impl Asked {
 ///
 /// A repository that a query before the hello answered (`early`, [`ask_before_hello`]) is judged
 /// by that answer and not asked again. One whose query GitHub did not answer is read through its
-/// REST listings and not asked again when each name that query asked about is read or left
-/// unread by its `GET /repos`, as a failed query's repositories are; otherwise, when a name in
-/// it did not resolve to a repository the run reads, it is asked as any other is.
+/// REST listings and not asked again when each name that query asked about is read, or left
+/// unread by its `GET /repos` while GitHub's answer named no fault of it: the pre-pass's one
+/// query would have asked those repositories and failed as well. Otherwise, when a name in it
+/// did not resolve to a repository the run reads, it is asked as any other is.
 #[allow(
     clippy::too_many_arguments,
     reason = "what the pre-pass asks, of whom, and where it warns"
@@ -121,20 +122,28 @@ pub(super) fn unchanged_repositories<C: GithubApi + ?Sized>(
         }
     }
     let mut prepass = Prepass::default();
-    // A query before the hello that GitHub did not answer is warned of as any query is when
-    // GitHub's rate limit stopped the run, which holds its repositories as the stop holds a read
-    // ([`Early::stopped`]), or when each of its names is read, or left unread by its `GET /repos`:
-    // those are read through their REST listings and not asked again, as a failed query's are.
-    // Otherwise the query asked about a name that resolved to no repository the run reads, and
-    // the others are asked again below.
+    // A query before the hello that GitHub did not answer counts as the pre-pass's failed query
+    // when each name it asked about is read, or left unread by its `GET /repos` while GitHub's
+    // answer named no fault of it ([`EarlyFailure::whole`]): it is warned of for the
+    // repositories the run reads, which are read through their REST listings and not asked
+    // again, as a failed query's are. When GitHub's rate limit stopped the run, which holds its
+    // repositories as the stop holds a read ([`Early::stopped`]), it is warned of as any query
+    // is. Otherwise the query asked about a name that resolved to no repository the run reads,
+    // and the others are asked again below.
     let mut unanswered: BTreeSet<u64> = BTreeSet::new();
     for failed in &early.failed {
-        let whole = failed.bound.len() + failed.unread.len() == failed.names.len();
-        if whole || early.stopped.is_some() {
-            warn_unanswered(sink, early.installation, &failed.unanswered)?;
-        }
-        if whole {
+        if failed.whole() {
+            let read = Unanswered {
+                error: failed.unanswered.error.clone(),
+                count: failed.bound.len(),
+                from_store: failed.bound.iter().filter(|id| served.contains(id)).count(),
+            };
+            if read.count > 0 {
+                warn_unanswered(sink, early.installation, &read)?;
+            }
             unanswered.extend(&failed.bound);
+        } else if early.stopped.is_some() {
+            warn_unanswered(sink, early.installation, &failed.unanswered)?;
         }
     }
     for (installation, listed) in candidates {
@@ -160,7 +169,7 @@ pub(super) fn unchanged_repositories<C: GithubApi + ?Sized>(
                         judge(&mut prepass, served, asked, candidate, &answer.activity);
                     }
                 }
-                Err(error) => {
+                Err(Failed { error, .. }) => {
                     let failed = Unanswered {
                         error: format!("{error:#}"),
                         count: batch.len(),
@@ -309,22 +318,35 @@ pub(super) struct Early {
     bound: BTreeMap<u64, Activity>,
     /// Each query GitHub did not answer.
     failed: Vec<EarlyFailure>,
-    /// The lower-case stream of each name the queries were to ask about, sent or not.
-    owed: BTreeSet<String>,
     /// The installation whose token asked.
     installation: u64,
     /// Why GitHub's rate limit stopped the run's reads while it asked, when it did.
     stopped: Option<UnreadReason>,
 }
 
-/// A query before the hello that GitHub did not answer: why, the lower-case streams of the
-/// names it asked about, the ids of the repositories the run reads those names as, and the
-/// names whose `GET /repos` GitHub did not answer.
+/// A query before the hello that GitHub did not answer: why; the lower-case streams of the
+/// names it asked about, and of those whose fault GitHub's answer named; the ids of the
+/// repositories the run reads those names as, and the names it reads so; and the names whose
+/// `GET /repos` GitHub did not answer.
 struct EarlyFailure {
     unanswered: Unanswered,
     names: BTreeSet<String>,
+    about: BTreeSet<String>,
     bound: BTreeSet<u64>,
+    read: BTreeSet<String>,
     unread: BTreeSet<String>,
+}
+
+impl EarlyFailure {
+    /// Whether the query counts as the pre-pass's one failed query: each name it asked about is
+    /// read, or left unread by its `GET /repos` while GitHub's answer named no fault of it, so
+    /// the pre-pass would have asked the repositories the run reads of them, and nothing in the
+    /// answer says it would have been answered.
+    fn whole(&self) -> bool {
+        self.names.iter().all(|name| {
+            self.read.contains(name) || (self.unread.contains(name) && !self.about.contains(name))
+        })
+    }
 }
 
 impl Early {
@@ -336,36 +358,29 @@ impl Early {
             .take()
     }
 
-    /// Keeps the answer on `named` as the answer on repository `id`, which the run reads it as:
-    /// the answer on that name or, when a query asked another name of the same repository, as
-    /// a stale name's `GET /repos` answers the repository a query asked by its new name, the
-    /// answer that gives that id. Otherwise notes that the run reads as `id` a name a query
-    /// GitHub did not answer asked about.
-    pub(super) fn bind(&mut self, named: &Named, id: u64) {
-        let name = named.stream().to_ascii_lowercase();
-        let key = if self.names.contains_key(&name) {
-            Some(name.clone())
-        } else {
-            self.names
-                .iter()
-                .find(|(_, answer)| answer.id == Some(id))
-                .map(|(key, _)| key.clone())
-        };
-        if let Some(answer) = key.and_then(|key| self.names.remove(&key)) {
-            self.bound.insert(id, answer.activity);
-        } else if let Some(failed) = self
-            .failed
-            .iter_mut()
-            .find(|failed| failed.names.contains(&name))
-        {
-            failed.bound.insert(id);
+    /// Keeps the answer on `named` as the answer on `repo`, which the run reads it as: the
+    /// answer on that name or on the name `repo` has now, as when a stale name's `GET /repos`
+    /// answers the repository a query asked by its new name. An answer that gives another id is
+    /// of another repository, as when GitHub gave the name to another one between the query and
+    /// the `GET /repos`: it is dropped, and the pre-pass after the hello asks about `repo`.
+    /// Otherwise notes that the run reads as `repo` a name a query GitHub did not answer asked
+    /// about.
+    pub(super) fn bind(&mut self, named: &Named, repo: &Repo) {
+        let keys = [
+            named.stream().to_ascii_lowercase(),
+            stream_id(repo).to_ascii_lowercase(),
+        ];
+        if let Some(answer) = keys.iter().find_map(|key| self.names.remove(key)) {
+            if answer.id.is_none_or(|id| id == repo.id) {
+                self.bound.insert(repo.id, answer.activity);
+            }
+        } else if let Some((failed, key)) = self.failed.iter_mut().find_map(|failed| {
+            let key = keys.iter().find(|key| failed.names.contains(*key))?.clone();
+            Some((failed, key))
+        }) {
+            failed.bound.insert(repo.id);
+            failed.read.insert(key);
         }
-    }
-
-    /// Whether the queries before the hello were to ask about `named`: each such name is one
-    /// the run owes a query, whether a query asked about it or stopped first.
-    pub(super) fn owes(&self, named: &Named) -> bool {
-        self.owed.contains(&named.stream().to_ascii_lowercase())
     }
 
     /// Notes that GitHub did not answer the `GET /repos` of `named`, a name a query GitHub did
@@ -406,10 +421,6 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
     (api, governor): (&C, &mut Governor),
 ) -> Early {
     let mut early = Early {
-        owed: names
-            .iter()
-            .map(|named| named.stream().to_ascii_lowercase())
-            .collect(),
         installation,
         ..Early::default()
     };
@@ -433,18 +444,22 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
                         .insert(named.stream().to_ascii_lowercase(), answer);
                 }
             }
-            Err(error) => {
+            Err(Failed { error, about }) => {
+                let stream = |named: &&Named| named.stream().to_ascii_lowercase();
                 early.failed.push(EarlyFailure {
                     unanswered: Unanswered {
                         error: format!("{error:#}"),
                         count: batch.len(),
                         from_store: batch.iter().filter(|named| named.among(served)).count(),
                     },
-                    names: batch
+                    names: batch.iter().map(stream).collect(),
+                    about: about
                         .iter()
-                        .map(|named| named.stream().to_ascii_lowercase())
+                        .filter_map(|index| batch.get(*index))
+                        .map(stream)
                         .collect(),
                     bound: BTreeSet::new(),
+                    read: BTreeSet::new(),
                     unread: BTreeSet::new(),
                 });
                 break;
@@ -478,6 +493,23 @@ struct Answer {
     read: Option<RepositoryRead>,
 }
 
+/// A query GitHub did not answer whole: why, and the position of each repository whose fault
+/// GitHub's answer names: an error about its alias, or an answer on it that leaves it out or
+/// lacks a field.
+struct Failed {
+    error: anyhow::Error,
+    about: BTreeSet<usize>,
+}
+
+impl From<anyhow::Error> for Failed {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            about: BTreeSet::new(),
+        }
+    }
+}
+
 /// Asks GitHub when each of `repos`, `(owner, name)`, last changed, in one query, and with
 /// `identify` what `GET /repos` says of each. Returns each one's answer, in their order, or why
 /// GitHub's answer does not say when every one last changed.
@@ -486,7 +518,7 @@ fn ask<C: GithubApi + ?Sized>(
     repos: &[(&str, &str)],
     asked: Asked,
     identify: bool,
-) -> Result<Vec<Answer>> {
+) -> Result<Vec<Answer>, Failed> {
     let fields = asked.fields(identify);
     let mut parameters = Vec::with_capacity(repos.len());
     let mut aliases = Vec::with_capacity(repos.len());
@@ -515,7 +547,18 @@ fn ask<C: GithubApi + ?Sized>(
             .chars()
             .take(300)
             .collect();
-        bail!("it answered with errors: {text}");
+        let about = errors
+            .iter()
+            .filter_map(|error| {
+                let alias = error.pointer("/path/0")?.as_str()?.strip_prefix('r')?;
+                alias.parse::<usize>().ok()
+            })
+            .filter(|index| *index < repos.len())
+            .collect();
+        return Err(Failed {
+            error: anyhow!("it answered with errors: {text}"),
+            about,
+        });
     }
     let data = answer
         .get("data")
@@ -525,23 +568,37 @@ fn ask<C: GithubApi + ?Sized>(
         .iter()
         .enumerate()
         .map(|(index, (owner, name))| {
-            let node = data
-                .get(&format!("r{index}"))
-                .filter(|node| node.is_object())
-                .with_context(|| format!("its answer says nothing of {owner}/{name}"))?;
-            let activity = newest_change(node, asked)
-                .with_context(|| format!("reading its answer for {owner}/{name}"))?;
-            let (id, read) = if identify {
-                (
-                    node.get("databaseId").and_then(Value::as_u64),
-                    identity(node),
-                )
-            } else {
-                (None, None)
-            };
-            Ok(Answer { activity, id, read })
+            let node = data.get(&format!("r{index}"));
+            answer_on(node, &format!("{owner}/{name}"), asked, identify).map_err(|error| Failed {
+                error,
+                about: BTreeSet::from([index]),
+            })
         })
         .collect()
+}
+
+/// The answer `node` gives on `repository`, in a query that asked `asked` and, with `identify`,
+/// what `GET /repos` says of it; an error when it leaves the repository out or lacks a field.
+fn answer_on(
+    node: Option<&Value>,
+    repository: &str,
+    asked: Asked,
+    identify: bool,
+) -> Result<Answer> {
+    let node = node
+        .filter(|node| node.is_object())
+        .with_context(|| format!("its answer says nothing of {repository}"))?;
+    let activity = newest_change(node, asked)
+        .with_context(|| format!("reading its answer for {repository}"))?;
+    let (id, read) = if identify {
+        (
+            node.get("databaseId").and_then(Value::as_u64),
+            identity(node),
+        )
+    } else {
+        (None, None)
+    };
+    Ok(Answer { activity, id, read })
 }
 
 /// What `GET /repos` would say of the repository `node` answers on, when `node` says all of it:

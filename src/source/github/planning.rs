@@ -273,12 +273,13 @@ fn read_public<C: GithubApi + ?Sized>(
         let resolved = if let Some(resolved) = public::before_read(named, listed, patterns) {
             resolved
         } else {
-            // After an early stop, a name the early queries were to ask about is held as the
-            // stop holds a read; any other is read as the stop refuses a read, with no request
-            // sent.
+            // After an early stop, a name whose stream has a cursor and an id an earlier listing
+            // gave is held as the stop holds a read, or withheld when the deployment excludes
+            // that id; any other is read as the stop refuses a read, with no request sent, since
+            // nothing tells whether the deployment excludes it.
             let read = match (early.read(named), early.stopped()) {
                 (Some(read), _) => read,
-                (None, Some(reason)) if early.owes(named) => {
+                (None, Some(reason)) if run.and_then(|run| known_id(named, run)).is_some() => {
                     hold_stopped(listed, named, excluded, run, reason);
                     continue;
                 }
@@ -296,7 +297,7 @@ fn read_public<C: GithubApi + ?Sized>(
                 listed.withheld.insert(stream_id(&repo));
             }
             public::Public::Read(repo) => {
-                early.bind(named, repo.id);
+                early.bind(named, &repo);
                 listed.public_ids.insert(repo.id);
                 listed.uninstalled_ids.insert(repo.id);
                 listed
@@ -349,6 +350,12 @@ fn hold_stopped(
     }
 }
 
+/// The id an earlier listing gave the stream of the cursor `run` gives `named`
+/// ([`activity::cursor_of`]), when it gave one.
+fn known_id(named: &public::Named, run: &RunListing<'_>) -> Option<u64> {
+    activity::cursor_of(named, run.request).and_then(|(key, _)| run.state.ids.get(key).copied())
+}
+
 /// Sends before the run's hello, with `installation`'s token, the pre-pass queries the run
 /// owes ([`activity::owed`]) for the names of `public` it would read with `GET /repos`: each
 /// that no listing places, whose every pointer `patterns` do not name, and whose stream an
@@ -358,11 +365,15 @@ fn hold_stopped(
 /// It sends none when the state knows no id for the stream of a name it would ask, since the
 /// deployment may exclude that repository, which the pre-pass after the hello would not ask.
 ///
-/// It sends none when a name it does not ask could resolve to a stream the pre-pass after the
-/// hello would ask: a cursor no listing places and no asked name's cursor names, of a stream
-/// that is settled, or of any stream when a name it does not ask is one the event store serves.
-/// A repository renamed since its configured name, whose stream a run already moved to the new
-/// name, is such a name; asked after the hello, it would take a query of its own.
+/// It sends none when a name it does not ask could resolve to a repository the pre-pass after
+/// the hello would ask otherwise than the early query does: a cursor no listing places and no
+/// asked name's cursor names, of a stream that is settled, or of any stream when a name it does
+/// not ask is one the event store serves; or the repository of a name the run owes a query only
+/// because the event store serves it, which the run reads from the store only when that name is
+/// the one it resolves first ([`Planned::served_ids`]). A repository renamed since its
+/// configured name, whose stream a run already moved to the new name, is such a name; asked
+/// after the hello, it would take a query of its own, and read by its stale name, it is not
+/// read from the store.
 fn ask_owed<C: GithubApi + ?Sized>(
     public: &[public::Named],
     listed: &Listed,
@@ -393,24 +404,23 @@ fn ask_owed<C: GithubApi + ?Sized>(
                 .iter()
                 .any(|withheld| withheld.eq_ignore_ascii_case(stream))
     };
+    let served_only = owed.iter().any(|named| {
+        activity::cursor_of(named, run.request)
+            .is_some_and(|(key, _)| activity::askable(run.request, run.state, key, false).is_none())
+    });
     let could_miss = !unowed.is_empty()
-        && run.request.cursors.keys().any(|stream| {
-            stream.starts_with("github:")
-                && !stream.starts_with("github:@")
-                && !keys.contains(stream)
-                && !placed(stream)
-                && activity::askable(run.request, run.state, stream, served).is_some()
-        });
+        && (served_only
+            || run.request.cursors.keys().any(|stream| {
+                stream.starts_with("github:")
+                    && !stream.starts_with("github:@")
+                    && !keys.contains(stream)
+                    && !placed(stream)
+                    && activity::askable(run.request, run.state, stream, served).is_some()
+            }));
     if could_miss {
         return Early::default();
     }
-    let ids: Option<Vec<u64>> = owed
-        .iter()
-        .map(|named| {
-            activity::cursor_of(named, run.request)
-                .and_then(|(key, _)| run.state.ids.get(key).copied())
-        })
-        .collect();
+    let ids: Option<Vec<u64>> = owed.iter().map(|named| known_id(named, run)).collect();
     let Some(ids) = ids else {
         return Early::default();
     };

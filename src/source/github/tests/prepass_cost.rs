@@ -53,22 +53,22 @@ impl Sent {
 }
 
 /// What each path sent before the change, by installation: public `GET /repos`, outside
-/// `GET /repos`, other REST, pre-pass queries, fact queries. Measured with this file on the
-/// source before the change (0a14277d), where only the check that (a) and (d) send no public
-/// `GET /repos` fails.
+/// `GET /repos`, other REST (the installation's repository listing among them), pre-pass
+/// queries, fact queries. Measured with this file on the source before the change (0a14277d),
+/// where only the check that (a) and (d) send no public `GET /repos` fails.
 const BEFORE: &[(&str, u64, [usize; 5])] = &[
-    ("a", 1, [1, 0, 0, 1, 0]),
-    ("a", 2, [0, 0, 2, 0, 0]),
-    ("b cold", 1, [1, 0, 1, 0, 0]),
-    ("b cold", 2, [0, 0, 2, 0, 0]),
-    ("b unsettled", 1, [1, 0, 2, 0, 0]),
-    ("b unsettled", 2, [0, 0, 2, 0, 0]),
-    ("c partial", 1, [1, 0, 0, 1, 0]),
-    ("c partial", 2, [0, 0, 2, 0, 0]),
-    ("c left out", 1, [1, 0, 2, 1, 0]),
-    ("c left out", 2, [0, 0, 2, 0, 0]),
-    ("d", 1, [1, 1, 6, 1, 0]),
-    ("d", 2, [0, 0, 1, 0, 0]),
+    ("a", 1, [1, 0, 1, 1, 0]),
+    ("a", 2, [0, 0, 3, 0, 0]),
+    ("b cold", 1, [1, 0, 2, 0, 0]),
+    ("b cold", 2, [0, 0, 3, 0, 0]),
+    ("b unsettled", 1, [1, 0, 3, 0, 0]),
+    ("b unsettled", 2, [0, 0, 3, 0, 0]),
+    ("c partial", 1, [1, 0, 1, 1, 0]),
+    ("c partial", 2, [0, 0, 3, 0, 0]),
+    ("c left out", 1, [1, 0, 3, 1, 0]),
+    ("c left out", 2, [0, 0, 3, 0, 0]),
+    ("d", 1, [1, 1, 7, 1, 0]),
+    ("d", 2, [0, 0, 2, 0, 0]),
 ];
 
 fn public() -> Repo {
@@ -171,6 +171,7 @@ fn found(updated: &str) -> Value {
 fn forget(fake: &FakeGithub) {
     fake.public_reads.borrow_mut().clear();
     fake.reads.borrow_mut().clear();
+    fake.installations_called.borrow_mut().clear();
     fake.get_log.borrow_mut().clear();
     fake.graphql_log.borrow_mut().clear();
     fake.graphql_by.borrow_mut().clear();
@@ -188,6 +189,9 @@ fn sent(fake: &FakeGithub) -> BTreeMap<u64, Sent> {
         }
     }
     for (installation, _) in fake.reads.borrow().iter() {
+        by.entry(*installation).or_default().rest_other += 1;
+    }
+    for installation in fake.installations_called.borrow().iter() {
         by.entry(*installation).or_default().rest_other += 1;
     }
     for (installation, request) in fake

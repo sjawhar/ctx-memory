@@ -59,6 +59,7 @@ fn the_ruled_pre_pass_asks_only_issues_and_pull_requests() -> Result<()> {
         );
         assert_eq!(query.contains("pushedAt"), !ruled, "{query}");
         assert_eq!(query.contains("committedDate"), !ruled, "{query}");
+        assert_eq!(query.contains("target"), !ruled, "{query}");
     }
     Ok(())
 }
@@ -309,9 +310,10 @@ fn a_failed_query_leaves_each_repository_to_get_and_is_not_sent_again() -> Resul
     Ok(())
 }
 
-/// A failed query with a name whose `GET /repos` GitHub does not answer either: that name says
-/// nothing of a repository the run reads, so the query still counts as the pre-pass's failed
-/// query, and the run asks nothing again, as the pre-pass's one query would have failed.
+/// A failed query with a name whose `GET /repos` GitHub does not answer either, while GitHub's
+/// answer names no fault of it: the query counts as the pre-pass's failed query, which would
+/// have asked the one repository the run reads, and the run warns of that one and asks nothing
+/// again.
 #[test]
 fn a_failed_query_whose_other_name_get_fails_too_is_not_sent_again() -> Result<()> {
     let answered = repo("example-org", "answered");
@@ -330,7 +332,7 @@ fn a_failed_query_whose_other_name_get_fails_too_is_not_sent_again() -> Result<(
     assert_eq!(fake.prepass_queries(), 1);
     assert!(listed_issues(&fake, &answered));
     assert!(
-        warned(&outcome, "did not say when 2 repositories last changed"),
+        warned(&outcome, "did not say when 1 repositories last changed"),
         "{:?}",
         outcome.warnings
     );
@@ -369,6 +371,34 @@ fn a_name_github_cannot_resolve_leaves_its_query_to_get_and_the_pre_pass() -> Re
         "{:?}",
         outcome.warnings
     );
+    Ok(())
+}
+
+/// A name GitHub cannot resolve, whose `GET /repos` GitHub does not answer either, among 51:
+/// the failed query names that name, so the pre-pass's one query would not have asked it, and
+/// the run asks the 50 repositories it reads after the hello in one query and reads none of
+/// them through its REST listings.
+#[test]
+fn a_name_a_failed_query_names_whose_get_fails_too_costs_no_rest_listing() -> Result<()> {
+    let subjects = numbered(51);
+    let refs: Vec<&Repo> = subjects.iter().collect();
+    let mut fake = public_github(&refs);
+    let configured = reading_public(config(vec![1], 600, 2000), &refs)?;
+    let next = settle(&fake, &configured, &refs)?;
+    identify_all(&fake, &refs);
+    fake.public
+        .insert("example-org/repo-0".to_owned(), (502, json!({})));
+    fake.unresolved
+        .borrow_mut()
+        .insert("example-org/repo-0".to_owned());
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let read: BTreeSet<String> = read_by_get(&fake).into_iter().collect();
+    assert_eq!(read.len(), 51);
+    assert_eq!(fake.asked(), vec![50, 50]);
+    assert!(subjects[1..]
+        .iter()
+        .all(|subject| !listed_issues(&fake, subject)));
     Ok(())
 }
 
@@ -584,29 +614,67 @@ fn a_stale_configured_name_leaves_every_name_to_get_and_one_query() -> Result<()
 
 /// A stale name configured before the name GitHub gives now, whose stream is settled under the
 /// new name: the query asks the new name before the hello, the stale name's `GET /repos`
-/// answers the same repository, and the run judges it by the early answer with no second
-/// query, as the pre-pass's one query did.
+/// answers the same repository, and the run judges it by the early answer on the name it has
+/// now, with no second query, as the pre-pass's one query did; so too when that answer lacks
+/// the repository's id.
 #[test]
 fn a_stale_name_before_the_current_one_costs_no_query_more() -> Result<()> {
-    let renamed = repo("example-org", "new-name");
-    let mut fake = public_github(&[&renamed]);
-    let before = reading_public(config(vec![1], 600, 2000), &[&renamed])?;
-    let next = settle(&fake, &before, &[&renamed])?;
-    identify_all(&fake, &[&renamed]);
-    fake.public.insert(
-        "example-org/old-name".to_owned(),
-        (
-            200,
-            json!({"id": 5001, "full_name": "example-org/new-name", "private": false}),
-        ),
+    for identified in [true, false] {
+        let renamed = repo("example-org", "new-name");
+        let mut fake = public_github(&[&renamed]);
+        let before = reading_public(config(vec![1], 600, 2000), &[&renamed])?;
+        let next = settle(&fake, &before, &[&renamed])?;
+        identify_all(&fake, &[&renamed]);
+        if !identified {
+            if let Some(fields) = fake
+                .identities
+                .borrow_mut()
+                .get_mut("example-org/new-name")
+                .and_then(Value::as_object_mut)
+            {
+                fields.remove("databaseId");
+            }
+        }
+        fake.public.insert(
+            "example-org/old-name".to_owned(),
+            (
+                200,
+                json!({"id": 5001, "full_name": "example-org/new-name", "private": false}),
+            ),
+        );
+        let old = repo("example-org", "old-name");
+        let configured = reading_public(config(vec![1], 600, 2000), &[&old, &renamed])?;
+        let outcome = run(&fake, &next, &configured)?;
+        assert!(outcome.error.is_none(), "{identified}: {:?}", outcome.error);
+        assert_eq!(
+            read_by_get(&fake),
+            vec!["example-org/old-name"],
+            "{identified}"
+        );
+        assert_eq!(names_asked(&fake), vec![vec!["new-name"]], "{identified}");
+        assert!(!listed_issues(&fake, &renamed), "{identified}");
+    }
+    Ok(())
+}
+
+/// An answer that lacks a field and gives an id other than the one `GET /repos` then gives is
+/// of another repository, as when GitHub gave the name to another one between the two: the run
+/// does not keep it, and the pre-pass after the hello asks about the repository it reads.
+#[test]
+fn a_partial_answer_with_another_id_is_not_kept_for_the_repository_read() -> Result<()> {
+    let subject = repo("example-org", "tasks");
+    let fake = public_github(&[&subject]);
+    let configured = reading_public(config(vec![1], 600, 2000), &[&subject])?;
+    let next = settle(&fake, &configured, &[&subject])?;
+    identify_all(&fake, &[&subject]);
+    fake.identities.borrow_mut().insert(
+        "example-org/tasks".to_owned(),
+        json!({"databaseId": 9999, "isPrivate": false, "nameWithOwner": "example-org/tasks"}),
     );
-    let old = repo("example-org", "old-name");
-    let configured = reading_public(config(vec![1], 600, 2000), &[&old, &renamed])?;
     let outcome = run(&fake, &next, &configured)?;
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
-    assert_eq!(read_by_get(&fake), vec!["example-org/old-name"]);
-    assert_eq!(names_asked(&fake), vec![vec!["new-name"]]);
-    assert!(!listed_issues(&fake, &renamed));
+    assert_eq!(read_by_get(&fake), vec!["example-org/tasks"]);
+    assert_eq!(names_asked(&fake), vec![vec!["tasks"], vec!["tasks"]]);
     Ok(())
 }
 

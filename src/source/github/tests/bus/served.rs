@@ -1885,3 +1885,54 @@ fn a_served_repository_whose_id_the_state_does_not_know_is_read_with_get() -> Re
     )?;
     Ok(())
 }
+
+/// A stale name of the served repository configured before its name, while its stream is not
+/// settled: the run owes the name a query only because the store serves it, and the stale name,
+/// which the run resolves first, reads the repository, not from the store, so the pre-pass asks
+/// nothing of it. The run asks nothing before the hello and reads both names as before: one
+/// `GET /repos` and no query.
+#[test]
+fn a_stale_name_before_a_served_one_asks_nothing_before_the_hello() -> Result<()> {
+    scenario(
+        "served::a_stale_name_before_a_served_one_asks_nothing_before_the_hello",
+        |now| (live(now), Vec::new()),
+        |now| {
+            let (request, mut git, from_store) = served(now, now - TimeDelta::minutes(5), true)?;
+            git.changed(&upstream(), "2026-09-01T00:00:00Z");
+            git.identify(
+                "example-upstream/tasks",
+                "example-upstream/tasks",
+                UPSTREAM_ID,
+                false,
+            );
+            let first = run(&git, &request, &from_store)?;
+            assert!(first.error.is_none(), "{:?}", first.error);
+            git.public.insert(
+                "example-upstream/old-name".to_owned(),
+                (
+                    200,
+                    json!({"id": UPSTREAM_ID, "full_name": "example-upstream/tasks", "private": false}),
+                ),
+            );
+            let old = repo("example-upstream", "old-name");
+            let stale = GithubConfig {
+                public_repositories: reading_public(config(vec![1], 600, 0), &[&old, &upstream()])?
+                    .public_repositories,
+                ..from_store
+            };
+            let mut next = next_request(&request, &first)?;
+            next.window_end = now;
+            next.cursors
+                .insert(UPSTREAM.to_owned(), stamp(now - TimeDelta::minutes(7)));
+            git.public_reads.borrow_mut().clear();
+            git.graphql_log.borrow_mut().clear();
+            git.graphql_by.borrow_mut().clear();
+            let read = run(&git, &next, &stale)?;
+            assert!(read.error.is_none(), "{:?}", read.error);
+            assert_eq!(git.public_reads.borrow().len(), 1);
+            assert_eq!(git.prepass_queries(), 0);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
