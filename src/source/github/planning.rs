@@ -223,52 +223,74 @@ fn list_with<C: GithubApi + ?Sized>(
         listed.unread.push(gap);
     }
     if let Some(&first) = installations.first() {
-        let mut early = match run {
-            Some(run) => ask_owed(public, &listed, patterns, run, first, (api, &mut *governor)),
-            None => Early::default(),
-        };
-        for named in public {
-            let resolved = public::resolve(
-                first,
-                named,
-                &listed,
-                excluded,
-                patterns,
-                (api, &mut *governor),
-                &mut early,
-            )?;
-            match resolved {
-                public::Public::Listed(_, repo) => {
-                    listed.public_ids.insert(repo.id);
-                }
-                public::Public::Withheld => {}
-                public::Public::Excluded(repo) => withhold(&mut listed, excluded, &repo),
-                public::Public::Covered(repo) => {
-                    listed.withheld.insert(stream_id(&repo));
-                }
-                public::Public::Read(repo) => {
-                    early.bind(named, repo.id);
-                    listed.public_ids.insert(repo.id);
-                    listed.uninstalled_ids.insert(repo.id);
-                    listed
-                        .read_as
-                        .insert(named.stream().to_ascii_lowercase(), repo.id);
-                    listed.repos.push((first, repo));
-                }
-                public::Public::Unreadable(gap, warning) => {
-                    listed.warnings.push(warning);
-                    listed.unread.push(gap);
-                }
-                public::Public::Unanswered(gap, warning) => {
-                    listed.any_throttled = true;
-                    listed.warnings.push(warning);
-                    listed.unread.push(gap);
-                }
-            }
-        }
-        listed.early = early;
+        read_public(
+            &mut listed,
+            first,
+            public,
+            (excluded, patterns),
+            (api, governor),
+            run,
+        )?;
     }
     Ok(listed)
+}
+
+/// Reads into `listed` each repository of `public` that no installation lists, with `first`'s
+/// token ([`public::resolve`]): for a fetch `run`, from the pre-pass queries it owes for them,
+/// sent first, where those answer ([`ask_owed`]).
+fn read_public<C: GithubApi + ?Sized>(
+    listed: &mut Listed,
+    first: u64,
+    public: &[public::Named],
+    (excluded, patterns): (&Excluded, &Patterns),
+    (api, governor): (&C, &mut Governor),
+    run: Option<&RunListing<'_>>,
+) -> Result<()> {
+    let mut early = match run {
+        Some(run) => ask_owed(public, listed, patterns, run, first, (api, &mut *governor)),
+        None => Early::default(),
+    };
+    for named in public {
+        let resolved = public::resolve(
+            first,
+            named,
+            listed,
+            excluded,
+            patterns,
+            (api, &mut *governor),
+            &mut early,
+        )?;
+        match resolved {
+            public::Public::Listed(_, repo) => {
+                listed.public_ids.insert(repo.id);
+            }
+            public::Public::Withheld => {}
+            public::Public::Excluded(repo) => withhold(listed, excluded, &repo),
+            public::Public::Covered(repo) => {
+                listed.withheld.insert(stream_id(&repo));
+            }
+            public::Public::Read(repo) => {
+                early.bind(named, repo.id);
+                listed.public_ids.insert(repo.id);
+                listed.uninstalled_ids.insert(repo.id);
+                listed
+                    .read_as
+                    .insert(named.stream().to_ascii_lowercase(), repo.id);
+                listed.repos.push((first, repo));
+            }
+            public::Public::Unreadable(gap, warning) => {
+                listed.warnings.push(warning);
+                listed.unread.push(gap);
+            }
+            public::Public::Unanswered(gap, warning) => {
+                listed.any_throttled = true;
+                listed.warnings.push(warning);
+                listed.unread.push(gap);
+            }
+        }
+    }
+    listed.early = early;
+    Ok(())
 }
 
 /// Sends before the run's hello, with `installation`'s token, the pre-pass queries the run
@@ -542,10 +564,10 @@ fn finish_plan(
         any_throttled,
         listing_unread,
         streams,
-        early,
         unreached,
         state,
         outside,
+        early,
     })
 }
 

@@ -526,7 +526,8 @@ fn facts_run<'a>(
 /// warning.
 #[allow(
     clippy::too_many_arguments,
-    reason = "one run's whole context: what it reads, where from, and where it writes"
+    clippy::too_many_lines,
+    reason = "one run's whole context: what it reads, where from, and where it writes, in the order it does"
 )]
 fn fetch_with_api<C: GithubApi + ?Sized>(
     request: &FetchRequest,
