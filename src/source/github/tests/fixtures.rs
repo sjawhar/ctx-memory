@@ -126,6 +126,9 @@ pub(super) struct FakeGithub {
     pub(super) fact_unauthorized: RefCell<u32>,
     /// Pre-pass queries refused with a token-secret 401 before the fake answers.
     pub(super) prepass_unauthorized: RefCell<u32>,
+    /// Pre-pass queries whose answer is lost in transit, as a gateway error, before the fake
+    /// answers.
+    pub(super) prepass_lost: RefCell<u32>,
     /// How many more requests for each URL get no answer before GitHub answers it.
     pub(super) no_answer: RefCell<BTreeMap<String, u32>>,
     /// How many more requests for each URL GitHub refuses with `401`, as it refuses a token from
@@ -492,6 +495,15 @@ impl GithubApi for FakeGithub {
         if !limits.is_empty() {
             return Err(anyhow::Error::new(limits.remove(0)));
         }
+        let mut lost = self.prepass_lost.borrow_mut();
+        if *lost > 0 {
+            *lost -= 1;
+            return Err(crate::api::client::gateway_error(
+                &reqwest::header::HeaderMap::new(),
+                anyhow!("GitHub answered 502 Bad Gateway"),
+            ));
+        }
+        drop(lost);
         let mut remaining = self.prepass_unauthorized.borrow_mut();
         if *remaining > 0 {
             *remaining -= 1;

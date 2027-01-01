@@ -449,6 +449,13 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
                     .insert(named.stream().to_ascii_lowercase(), answer);
             }
         }
+        Err(Failed { error, .. }) if crate::api::client::transient(&error).is_some() => {
+            // An answer lost in transit is not asked for again: each name is read with
+            // `GET /repos` and asked after the hello, as before the change, with its resends.
+            eprintln!(
+                "github: the query before the hello got no answer ({error:#}); each repository is read with GET /repos and asked after the hello"
+            );
+        }
         Err(Failed { error, about }) => {
             let stream = |named: &&Named| named.stream().to_ascii_lowercase();
             early.failed.push(EarlyFailure {
@@ -515,7 +522,8 @@ impl From<anyhow::Error> for Failed {
 
 /// Asks GitHub when each of `repos`, `(owner, name)`, last changed, in one query, and with
 /// `identify` what `GET /repos` says of each. Returns each one's answer, in their order, or why
-/// GitHub's answer does not say when every one last changed.
+/// GitHub's answer does not say when every one last changed. With `identify` it asks before the
+/// hello, and sends the query once: an answer lost in transit is not asked for again.
 fn ask<C: GithubApi + ?Sized>(
     reader: &mut Reader<'_, C>,
     repos: &[(&str, &str)],
@@ -539,7 +547,12 @@ fn ask<C: GithubApi + ?Sized>(
         parameters.join(", "),
         aliases.join(" ")
     );
-    let answer = reader.graphql(&json!({ "query": query, "variables": variables }))?;
+    let request = json!({ "query": query, "variables": variables });
+    let answer = if identify {
+        reader.graphql_once(&request)?
+    } else {
+        reader.graphql(&request)?
+    };
     if let Some(errors) = answer
         .get("errors")
         .and_then(Value::as_array)

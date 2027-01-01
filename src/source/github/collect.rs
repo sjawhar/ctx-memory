@@ -1710,7 +1710,13 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
 
     /// Sends a pre-pass query under the run's shared secondary-limit state.
     pub(super) fn graphql(&mut self, request: &Value) -> Result<Value> {
-        self.graphql_retry(request, None, false)
+        self.graphql_retry(request, None, false, true)
+    }
+
+    /// Sends a pre-pass query as [`Self::graphql`] does, but once: an answer lost in transit (no
+    /// whole answer, or a gateway error) is returned with no second send.
+    pub(super) fn graphql_once(&mut self, request: &Value) -> Result<Value> {
+        self.graphql_retry(request, None, false, false)
     }
 
     /// Charges each fact query immediately before sending it.
@@ -1719,7 +1725,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         request: &Value,
         budget: &mut FactsBudget,
     ) -> Result<Value> {
-        self.graphql_retry(request, Some(budget), false)
+        self.graphql_retry(request, Some(budget), false, true)
     }
 
     pub(super) fn graphql_items(
@@ -1727,7 +1733,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         request: &Value,
         budget: &mut FactsBudget,
     ) -> Result<Value> {
-        self.graphql_retry(request, Some(budget), true)
+        self.graphql_retry(request, Some(budget), true, true)
     }
 
     fn graphql_retry(
@@ -1735,6 +1741,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         request: &Value,
         mut budget: Option<&mut FactsBudget>,
         item_query: bool,
+        resend: bool,
     ) -> Result<Value> {
         let mut retried = false;
         let mut read_again = false;
@@ -1772,6 +1779,9 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 }
                 Err(error) => {
                     let Some(refusal) = error.downcast_ref::<Throttled>() else {
+                        if !resend && crate::api::client::transient(&error).is_some() {
+                            return Err(error);
+                        }
                         let allowed = budget.as_ref().is_none_or(|budget| budget.0 > 0);
                         if retry.again(self.api.transient_retries(), error, allowed)? {
                             continue;

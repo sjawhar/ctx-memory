@@ -447,7 +447,7 @@ fn a_name_github_cannot_resolve_leaves_its_query_to_get_and_the_pre_pass() -> Re
 #[test]
 fn a_name_a_failed_query_names_whose_get_fails_too_costs_no_rest_listing() -> Result<()> {
     for count in [50, 51] {
-        for left_out in [false, true] {
+        for left_out in [true, false] {
             let subjects = numbered(count);
             let refs: Vec<&Repo> = subjects.iter().collect();
             let mut fake = public_github(&refs);
@@ -534,44 +534,126 @@ fn a_deleted_name_among_fifty_one_costs_at_most_one_query_more() -> Result<()> {
     Ok(())
 }
 
-/// One query alone goes before the hello: after a name with no cursor come 100 settled ones,
-/// and GitHub refuses the first name's `GET /repos` for longer than a run waits, which stops the
-/// run before the pre-pass asks anything. The run sends at most one query, of at most 50 names,
-/// one more than the none it sent before the change, and no `GET /repos` after the stop.
+/// GitHub's refusal of a read for longer than a run waits, which stops the run.
+fn long_refusal() -> crate::api::github::Throttled {
+    crate::api::github::Throttled {
+        status: 403,
+        retry_after: Some(std::time::Duration::from_secs(61)),
+        remaining: Some(4000),
+        resource: None,
+    }
+}
+
+/// One query alone goes before the hello, and it is sent once: after a name with no cursor come
+/// 100 settled ones, and GitHub refuses the first name's `GET /repos` for longer than a run
+/// waits, which stops the run before the pre-pass asks anything. Whether or not the early
+/// query's answer is lost in transit, the run sends at most one query, of at most 50 names, one
+/// more than the none it sent before the change, and no `GET /repos` after the stop.
 #[test]
 fn a_stop_after_the_query_before_the_hello_follows_one_query_at_most() -> Result<()> {
-    let subjects = numbered(100);
+    for lost in [false, true] {
+        let subjects = numbered(100);
+        let refs: Vec<&Repo> = subjects.iter().collect();
+        let cold = repo("example-org", "cold");
+        let mut all = refs.clone();
+        all.push(&cold);
+        let fake = public_github(&all);
+        let next = settle(
+            &fake,
+            &reading_public(config(vec![1], 600, 2000), &refs)?,
+            &refs,
+        )?;
+        identify_all(&fake, &refs);
+        let mut order = vec![&cold];
+        order.extend(refs.iter().copied());
+        let configured = reading_public(config(vec![1], 600, 2000), &order)?;
+        fake.public_throttles
+            .borrow_mut()
+            .insert("example-org/cold".to_owned(), long_refusal());
+        *fake.prepass_lost.borrow_mut() = u32::from(lost);
+        let outcome = run(&fake, &next, &configured)?;
+        assert!(outcome.error.is_none(), "{lost}: {:?}", outcome.error);
+        let asked = fake.asked();
+        assert!(
+            asked.len() <= 1 && asked.iter().sum::<usize>() <= 50,
+            "{lost}: {asked:?}"
+        );
+        assert_eq!(read_by_get(&fake), vec!["example-org/cold"], "{lost}");
+    }
+    Ok(())
+}
+
+/// An answer to the query before the hello that is lost in transit is not asked for again: the
+/// run reads each name with `GET /repos` and asks about them after the hello, as before the
+/// change, one query more than the pre-pass's one, and reads none through its REST listings.
+#[test]
+fn a_lost_answer_before_the_hello_leaves_the_run_to_the_pre_pass() -> Result<()> {
+    let subjects = numbered(2);
     let refs: Vec<&Repo> = subjects.iter().collect();
-    let cold = repo("example-org", "cold");
-    let mut all = refs.clone();
-    all.push(&cold);
-    let fake = public_github(&all);
-    let next = settle(
-        &fake,
-        &reading_public(config(vec![1], 600, 2000), &refs)?,
-        &refs,
-    )?;
+    let fake = public_github(&refs);
+    let configured = reading_public(config(vec![1], 600, 2000), &refs)?;
+    let next = settle(&fake, &configured, &refs)?;
     identify_all(&fake, &refs);
-    let mut order = vec![&cold];
-    order.extend(refs.iter().copied());
-    let configured = reading_public(config(vec![1], 600, 2000), &order)?;
-    fake.public_throttles.borrow_mut().insert(
-        "example-org/cold".to_owned(),
-        crate::api::github::Throttled {
-            status: 403,
-            retry_after: Some(std::time::Duration::from_secs(61)),
-            remaining: Some(4000),
-            resource: None,
-        },
-    );
+    *fake.prepass_lost.borrow_mut() = 1;
     let outcome = run(&fake, &next, &configured)?;
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
-    let asked = fake.asked();
+    assert_eq!(fake.asked(), vec![2, 2]);
+    assert_eq!(read_by_get(&fake).len(), 2);
+    assert!(subjects
+        .iter()
+        .all(|subject| !listed_issues(&fake, subject)));
     assert!(
-        asked.len() <= 1 && asked.iter().sum::<usize>() <= 50,
-        "{asked:?}"
+        !warned(&outcome, "did not say when"),
+        "{:?}",
+        outcome.warnings
     );
-    assert_eq!(read_by_get(&fake), vec!["example-org/cold"]);
+    Ok(())
+}
+
+/// A refusal on a `GET /repos` the run no longer sends is not met: GitHub would refuse the first
+/// of 100 settled names' `GET /repos`, which stopped the run before the change, but the query
+/// before the hello answers that name. The run costs what it cost before the change without the
+/// refusal: queries of 50 and 50, and 50 `GET /repos` where it sent 100.
+#[test]
+fn a_refusal_on_a_get_the_run_no_longer_sends_is_not_met() -> Result<()> {
+    let subjects = numbered(100);
+    let refs: Vec<&Repo> = subjects.iter().collect();
+    let fake = public_github(&refs);
+    let configured = reading_public(config(vec![1], 600, 2000), &refs)?;
+    let next = settle(&fake, &configured, &refs)?;
+    identify_all(&fake, &refs);
+    fake.public_throttles
+        .borrow_mut()
+        .insert("example-org/repo-0".to_owned(), long_refusal());
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(fake.asked(), vec![50, 50]);
+    let read = read_by_get(&fake);
+    assert_eq!(read.len(), 50, "{read:?}");
+    assert!(!read.contains(&"example-org/repo-0".to_owned()), "{read:?}");
+    Ok(())
+}
+
+/// A query before the hello that GitHub leaves one name out of, whose `GET /repos` GitHub
+/// answers, while another name of it gets no answer to its `GET /repos`, among 51: the failed
+/// query counts as the pre-pass's failed query, and the 51st name takes a query of its own
+/// after the hello, one query more than the pre-pass's one.
+#[test]
+fn a_left_out_name_and_another_names_unanswered_get_cost_one_query_more() -> Result<()> {
+    let subjects = numbered(51);
+    let refs: Vec<&Repo> = subjects.iter().collect();
+    let mut fake = public_github(&refs);
+    let configured = reading_public(config(vec![1], 600, 2000), &refs)?;
+    let next = settle(&fake, &configured, &refs)?;
+    identify_all(&fake, &refs);
+    fake.activity.borrow_mut().remove("example-org/repo-0");
+    fake.identities.borrow_mut().remove("example-org/repo-0");
+    fake.public
+        .insert("example-org/repo-1".to_owned(), (502, json!({})));
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(read_by_get(&fake).len(), 51);
+    assert_eq!(fake.asked(), vec![50, 1]);
     Ok(())
 }
 
