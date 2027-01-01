@@ -506,6 +506,7 @@ impl Payload {
         match self.kind.as_str() {
             "repository" => Kind::Repository,
             "installation" | "installation_repositories" => Kind::Installation,
+            "ruleset" => Kind::Rules,
             "ci" | "checks" | "stream" | "workflow" | "job" => Kind::Other,
             "comment" if self.url.contains(REVIEW_COMMENT_ANCHOR) => Kind::ReviewComment,
             "comment" => Kind::Comment,
