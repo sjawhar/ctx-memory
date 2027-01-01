@@ -765,7 +765,14 @@ fn a_prepass_stop_logs_throttled_for_each_held_stream() -> Result<()> {
         .borrow_mut()
         .extend([limited_facts(), limited_facts()]);
     fake.logged.borrow_mut().clear();
-    run(&fake, &next_request(&request, &initial)?, &configured)?;
+    let outcome = run(&fake, &next_request(&request, &initial)?, &configured)?;
+    assert!(
+        outcome.warnings.iter().any(|warning| warning
+            .message
+            .contains("did not say when 2 repositories last changed")),
+        "{:?}",
+        outcome.warnings
+    );
     let unread = unread_events(&fake);
     for name in ["first", "second"] {
         let stream = format!("github:example-org/{name}");
@@ -777,7 +784,6 @@ fn a_prepass_stop_logs_throttled_for_each_held_stream() -> Result<()> {
             )),
             "{unread:?}"
         );
-        // Each stream ends as a read the stop held.
         assert_eq!(
             stop_label(&fake, &stream)?,
             Some(UnreadReason::RestThrottled.name())

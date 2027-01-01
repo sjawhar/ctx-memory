@@ -79,10 +79,9 @@ impl Asked {
 /// commits phase and the issue and pull-request times alone decide whether a repository is quiet.
 ///
 /// Only a stream that is settled — whose cursor is the one a run proposed after reading it to
-/// the end with nothing held — is asked about; any other is read through REST. A repository
-/// GitHub's answer says nothing of, or an error of which names it, is read through REST, and so
-/// is each of a batch that GitHub fails whole. Each unchanged stream comes back with the head its
-/// cursor names, which its next cursor keeps.
+/// the end with nothing held — is asked about; any other is read through REST. A batch that
+/// GitHub answers with an error, or without every repository, is read through REST. Each
+/// unchanged stream comes back with the head its cursor names, which its next cursor keeps.
 ///
 /// A public repository the event store serves (`served`) is asked about whatever its stream's
 /// state, and comes back with when GitHub says it last changed ([`Prepass::changed`]): by that
@@ -90,8 +89,9 @@ impl Asked {
 /// It never comes back unchanged: an edit of a comment changes no issue, so GitHub can show a
 /// repository quiet while the store holds a delivery its last read did not, which the run reads.
 ///
-/// A repository a query before the hello asked about (`early`, [`ask_before_hello`]) is judged
-/// by that answer, or read through REST when it gave none, and is not asked again.
+/// A repository that a query before the hello answered (`early`, [`ask_before_hello`]) is judged
+/// by that answer and not asked again; one whose query GitHub did not answer is asked as any
+/// other is.
 #[allow(
     clippy::too_many_arguments,
     reason = "what the pre-pass asks, of whom, and where it warns"
@@ -109,16 +109,8 @@ pub(super) fn unchanged_repositories<C: GithubApi + ?Sized>(
 ) -> Result<Prepass> {
     let mut candidates: BTreeMap<u64, Vec<Candidate<'_>>> = BTreeMap::new();
     for (installation, repo) in repos {
-        let stream = stream_id(repo);
-        let Some(cursor) = request.cursors.get(&stream) else {
-            continue;
-        };
-        let settled = state.settled.get(&stream) == Some(cursor);
-        if !settled && !served.contains(&repo.id) {
-            continue;
-        }
-        if let Ok(position) =
-            Position::read(Some(cursor), request.window_end, request.backfill_hours)
+        if let Some((position, settled)) =
+            askable(request, state, &stream_id(repo), served.contains(&repo.id))
         {
             candidates
                 .entry(*installation)
@@ -127,23 +119,30 @@ pub(super) fn unchanged_repositories<C: GithubApi + ?Sized>(
         }
     }
     let mut prepass = Prepass::default();
-    // Each query that left repositories unanswered, by query: its installation, GitHub's first
-    // error, how many repositories it left, and how many of those the event store serves.
-    let mut failed: BTreeMap<usize, (u64, String, usize, usize)> = BTreeMap::new();
-    let mut fail = |batch: usize, installation: u64, error: String, from_store: bool| {
-        let entry = failed
-            .entry(batch)
-            .or_insert_with(|| (installation, error, 0, 0));
-        entry.2 += 1;
-        entry.3 += usize::from(from_store);
-    };
-    let mut batches = early.batches;
+    // A query before the hello that GitHub did not answer is warned of as any query is when
+    // GitHub's rate limit stopped the run, which holds its repositories as the stop holds a read
+    // ([`Early::stopped`]), or when the run reads each of its names as a repository the pre-pass
+    // asks about: those are read through their REST listings and not asked again, as a failed
+    // query's are. Otherwise the query asked about a name the pre-pass asks nothing of, and the
+    // others are asked again below.
+    let mut unanswered: BTreeSet<u64> = BTreeSet::new();
+    for failed in &early.failed {
+        let whole = failed.bound.len() == failed.names.len();
+        if whole || early.stopped.is_some() {
+            warn_unanswered(sink, early.installation, &failed.unanswered)?;
+        }
+        if whole {
+            unanswered.extend(&failed.bound);
+        }
+    }
     for (installation, listed) in candidates {
         let mut unasked = Vec::new();
-        let mut answered = Vec::new();
         for candidate in listed {
+            if unanswered.contains(&candidate.0.id) {
+                continue;
+            }
             match early.bound.remove(&candidate.0.id) {
-                Some((batch, answer)) => answered.push((candidate, batch, answer.activity)),
+                Some(activity) => judge(&mut prepass, served, asked, &candidate, &activity),
                 None => unasked.push(candidate),
             }
         }
@@ -152,67 +151,67 @@ pub(super) fn unchanged_repositories<C: GithubApi + ?Sized>(
                 .iter()
                 .map(|(repo, _, _)| (repo.owner.as_str(), repo.name.as_str()))
                 .collect();
-            let answers = ask(
-                &mut Reader::new(api, installation, governor),
-                &asking,
-                asked,
-                false,
-            );
-            for (candidate, answer) in batch.iter().zip(answers) {
-                match answer.activity {
-                    Ok(activity) => judge(&mut prepass, served, asked, candidate, &activity),
-                    Err(error) => fail(
-                        batches,
-                        installation,
-                        error,
-                        served.contains(&candidate.0.id),
-                    ),
+            let mut reader = Reader::new(api, installation, governor);
+            match ask(&mut reader, &asking, asked, false) {
+                Ok(answers) => {
+                    for (candidate, answer) in batch.iter().zip(answers) {
+                        judge(&mut prepass, served, asked, candidate, &answer.activity);
+                    }
+                }
+                Err(error) => {
+                    let failed = Unanswered {
+                        error: format!("{error:#}"),
+                        count: batch.len(),
+                        from_store: batch
+                            .iter()
+                            .filter(|(repo, _, _)| served.contains(&repo.id))
+                            .count(),
+                    };
+                    warn_unanswered(sink, installation, &failed)?;
                 }
             }
-            batches += 1;
         }
-        for (candidate, batch, activity) in answered {
-            match activity {
-                Ok(activity) => judge(&mut prepass, served, asked, &candidate, &activity),
-                Err(error) => fail(batch, installation, error, served.contains(&candidate.0.id)),
-            }
-        }
-    }
-    // A query before the hello that GitHub's rate limit stopped left its repositories unread,
-    // each held as the stop holds a read ([`Early::stopped`]), and is warned of as any query.
-    if early.stopped.is_some() {
-        for (name, (batch, answer)) in early.names {
-            if let Err(error) = answer.activity {
-                fail(
-                    batch,
-                    early.installation,
-                    error,
-                    early.from_store.contains(&name),
-                );
-            }
-        }
-    }
-    // GitHub's errors name the repositories it could not resolve, so only the job log carries
-    // them. A repository the event store serves is read from the store all the same, and holds
-    // its cursor ([`super::bus::Selection::unconfirmed`]).
-    for (installation, error, count, from_store) in failed.into_values() {
-        let read = match from_store {
-            0 => "each is read through its REST listings".to_owned(),
-            all if all == count => "each is read from the GitHub event store, which serves it, and holds its cursor until GitHub answers".to_owned(),
-            some => format!("each is read through its REST listings, except the {some} the GitHub event store serves, which are read from the store and hold their cursors until GitHub answers"),
-        };
-        let fallback = |why: &str| {
-            format!(
-                "installation {installation}: GitHub's GraphQL API did not say when {count} repositories last changed, so {read}{why}"
-            )
-        };
-        sink(
-            Warning::new(fallback(""))
-                .with_detail(fallback(&format!(": {error}")))
-                .into_message(None),
-        )?;
     }
     Ok(prepass)
+}
+
+/// A pre-pass query GitHub did not answer: why, how many repositories it asked about, and how
+/// many of those the event store serves.
+struct Unanswered {
+    error: String,
+    count: usize,
+    from_store: usize,
+}
+
+/// Warns that `failed`, a query sent with `installation`'s token, left its repositories to their
+/// REST listings or to the event store. GitHub's errors name the repositories it could not
+/// resolve, so only the job log carries them. A repository the event store serves is read from
+/// the store all the same, and holds its cursor ([`super::bus::Selection::unconfirmed`]).
+fn warn_unanswered(
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+    installation: u64,
+    failed: &Unanswered,
+) -> Result<()> {
+    let Unanswered {
+        error,
+        count,
+        from_store,
+    } = failed;
+    let read = match *from_store {
+        0 => "each is read through its REST listings".to_owned(),
+        all if all == *count => "each is read from the GitHub event store, which serves it, and holds its cursor until GitHub answers".to_owned(),
+        some => format!("each is read through its REST listings, except the {some} the GitHub event store serves, which are read from the store and hold their cursors until GitHub answers"),
+    };
+    let fallback = |why: &str| {
+        format!(
+            "installation {installation}: GitHub's GraphQL API did not say when {count} repositories last changed, so {read}{why}"
+        )
+    };
+    sink(
+        Warning::new(fallback(""))
+            .with_detail(fallback(&format!(": {error}")))
+            .into_message(None),
+    )
 }
 
 /// A repository the pre-pass asks about, with the position its cursor names and whether its
@@ -247,21 +246,32 @@ fn judge(
     }
 }
 
+/// Whether the pre-pass asks about `stream`, and if so the position its cursor names and whether
+/// it is settled: a cursor names it, it is settled or the event store serves its repository
+/// (`served`), and its cursor is readable.
+pub(super) fn askable(
+    request: &FetchRequest,
+    state: &State,
+    stream: &str,
+    served: bool,
+) -> Option<(Position, bool)> {
+    let cursor = request.cursors.get(stream)?;
+    let settled = state.settled.get(stream) == Some(cursor);
+    if !settled && !served {
+        return None;
+    }
+    Position::read(Some(cursor), request.window_end, request.backfill_hours)
+        .ok()
+        .map(|position| (position, settled))
+}
+
 /// Whether the run's pre-pass owes a query for the public repository `named`, as
-/// [`unchanged_repositories`] decides it by the stream of the name GitHub gives: a cursor names
-/// its stream, by the name `public_repositories` gives or, when no cursor does, by the one
-/// cursor that names it in another case; that cursor is readable; and its stream is settled, or
-/// `served`, the names `public_repositories_from_events` gives, names it.
+/// [`unchanged_repositories`] decides it ([`askable`]) for the stream its cursor names
+/// ([`cursor_of`]); the event store serves it when `served`, the names
+/// `public_repositories_from_events` gives, names it.
 pub(super) fn owed(named: &Named, request: &FetchRequest, state: &State, served: &[Named]) -> bool {
-    let Some((key, cursor)) = cursor_of(named, request) else {
-        return false;
-    };
-    let stream = named.stream();
-    let from_events = served
-        .iter()
-        .any(|name| name.stream().eq_ignore_ascii_case(&stream));
-    (from_events || state.settled.get(key) == Some(cursor))
-        && Position::read(Some(cursor), request.window_end, request.backfill_hours).is_ok()
+    cursor_of(named, request)
+        .is_some_and(|(key, _)| askable(request, state, key, named.among(served)).is_some())
 }
 
 /// The stream and cursor `request` gives the public repository `named`: the cursor of its
@@ -273,13 +283,12 @@ pub(super) fn cursor_of<'r>(
 ) -> Option<(&'r String, &'r String)> {
     let stream = named.stream();
     request.cursors.get_key_value(&stream).or_else(|| {
-        let other_case: Vec<_> = request
+        let mut other_case = request
             .cursors
             .iter()
-            .filter(|(key, _)| key.eq_ignore_ascii_case(&stream))
-            .collect();
-        match other_case.as_slice() {
-            [only] => Some(*only),
+            .filter(|(key, _)| key.eq_ignore_ascii_case(&stream));
+        match (other_case.next(), other_case.next()) {
+            (Some(only), None) => Some(only),
             _ => None,
         }
     })
@@ -290,19 +299,26 @@ pub(super) fn cursor_of<'r>(
 /// ([`super::public::resolve`]) and for its pre-pass after the hello ([`unchanged_repositories`]).
 #[derive(Default)]
 pub(super) struct Early {
-    /// The answer on each name not yet bound to a repository, with the query that asked it, by
-    /// the lower-case stream of the name `public_repositories` gives.
-    names: BTreeMap<String, (usize, Answer)>,
-    /// The answer on each repository the run reads as a public one, with the query that asked
-    /// it, by the repository's id.
-    bound: BTreeMap<u64, (usize, Answer)>,
-    /// How many queries it sent, and with which installation's token.
-    batches: usize,
+    /// The answer on each name not yet bound to a repository, by the lower-case stream of the
+    /// name `public_repositories` gives. A query GitHub did not answer gives none.
+    names: BTreeMap<String, Answer>,
+    /// When GitHub says each repository the run reads as a public one last changed, by the
+    /// repository's id.
+    bound: BTreeMap<u64, Activity>,
+    /// Each query GitHub did not answer.
+    failed: Vec<EarlyFailure>,
+    /// The installation whose token asked.
     installation: u64,
-    /// The names among `names` that the event store serves, as `names` keys them.
-    from_store: BTreeSet<String>,
     /// Why GitHub's rate limit stopped the run's reads while it asked, when it did.
     stopped: Option<UnreadReason>,
+}
+
+/// A query before the hello that GitHub did not answer: why, the lower-case streams of the
+/// names it asked about, and the ids of the repositories the run reads those names as.
+struct EarlyFailure {
+    unanswered: Unanswered,
+    names: BTreeSet<String>,
+    bound: BTreeSet<u64>,
 }
 
 impl Early {
@@ -310,15 +326,22 @@ impl Early {
     pub(super) fn read(&mut self, named: &Named) -> Option<RepositoryRead> {
         self.names
             .get_mut(&named.stream().to_ascii_lowercase())?
-            .1
             .read
             .take()
     }
 
-    /// Keeps the answer on `named` as the answer on repository `id`, which the run reads it as.
+    /// Keeps the answer on `named` as the answer on repository `id`, which the run reads it as,
+    /// or notes that the run reads as `id` a name a query GitHub did not answer asked about.
     pub(super) fn bind(&mut self, named: &Named, id: u64) {
-        if let Some(answer) = self.names.remove(&named.stream().to_ascii_lowercase()) {
-            self.bound.insert(id, answer);
+        let name = named.stream().to_ascii_lowercase();
+        if let Some(answer) = self.names.remove(&name) {
+            self.bound.insert(id, answer.activity);
+        } else if let Some(failed) = self
+            .failed
+            .iter_mut()
+            .find(|failed| failed.names.contains(&name))
+        {
+            failed.bound.insert(id);
         }
     }
 
@@ -333,8 +356,10 @@ impl Early {
 /// Sends before the run's hello, with `installation`'s token, the pre-pass queries that the run
 /// owes for `names` ([`owed`]), the public repositories it would read with `GET /repos`, each
 /// query also asking what `GET /repos` says of each; `served` names those the event store
-/// serves. An error of GitHub's, for the query or for one repository, leaves that repository to
-/// `GET /repos`; the pre-pass after the hello warns of it ([`unchanged_repositories`]).
+/// serves. A query GitHub does not answer whole says nothing of any of its repositories: each
+/// is read with `GET /repos`, and the pre-pass after the hello judges it as a failed query's
+/// ([`unchanged_repositories`]). It sends nothing when GitHub's rate limit already stopped the
+/// run's reads.
 pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
     names: &[&Named],
     served: &[Named],
@@ -346,33 +371,41 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
         installation,
         ..Early::default()
     };
-    let before = Reader::new(api, installation, governor).stop_reason();
+    if Reader::new(api, installation, governor)
+        .stop_reason()
+        .is_some()
+    {
+        return early;
+    }
     for batch in names.chunks(ACTIVITY_BATCH) {
         let asking: Vec<(&str, &str)> = batch
             .iter()
             .map(|named| (named.owner.as_str(), named.name.as_str()))
             .collect();
-        let answers = ask(
-            &mut Reader::new(api, installation, governor),
-            &asking,
-            asked,
-            true,
-        );
-        for (named, answer) in batch.iter().zip(answers) {
-            let name = named.stream().to_ascii_lowercase();
-            if served
-                .iter()
-                .any(|other| other.stream().eq_ignore_ascii_case(&name))
-            {
-                early.from_store.insert(name.clone());
+        let mut reader = Reader::new(api, installation, governor);
+        match ask(&mut reader, &asking, asked, true) {
+            Ok(answers) => {
+                for (named, answer) in batch.iter().zip(answers) {
+                    early
+                        .names
+                        .insert(named.stream().to_ascii_lowercase(), answer);
+                }
             }
-            early.names.insert(name, (early.batches, answer));
+            Err(error) => early.failed.push(EarlyFailure {
+                unanswered: Unanswered {
+                    error: format!("{error:#}"),
+                    count: batch.len(),
+                    from_store: batch.iter().filter(|named| named.among(served)).count(),
+                },
+                names: batch
+                    .iter()
+                    .map(|named| named.stream().to_ascii_lowercase())
+                    .collect(),
+                bound: BTreeSet::new(),
+            }),
         }
-        early.batches += 1;
     }
-    if before.is_none() {
-        early.stopped = Reader::new(api, installation, governor).stop_reason();
-    }
+    early.stopped = Reader::new(api, installation, governor).stop_reason();
     early
 }
 
@@ -391,23 +424,22 @@ struct Activity {
     head: Option<String>,
 }
 
-/// One repository's answer: when it last changed, or why GitHub's answer does not say; and what
-/// `GET /repos` would say of it, when the query asked that and the answer says all of it.
+/// One repository's answer: when it last changed, and what `GET /repos` would say of it, when
+/// the query asked that and the answer says all of it.
 struct Answer {
-    activity: Result<Activity, String>,
+    activity: Activity,
     read: Option<RepositoryRead>,
 }
 
 /// Asks GitHub when each of `repos`, `(owner, name)`, last changed, in one query, and with
-/// `identify` what `GET /repos` says of each. Returns each one's answer, in their order. An
-/// error whose `path` starts at one repository's alias fails that repository alone; any other
-/// error, or a query GitHub does not answer, fails every one.
+/// `identify` what `GET /repos` says of each. Returns each one's answer, in their order, or why
+/// GitHub's answer does not say when every one last changed.
 fn ask<C: GithubApi + ?Sized>(
     reader: &mut Reader<'_, C>,
     repos: &[(&str, &str)],
     asked: Asked,
     identify: bool,
-) -> Vec<Answer> {
+) -> Result<Vec<Answer>> {
     let fields = asked.fields(identify);
     let mut parameters = Vec::with_capacity(repos.len());
     let mut aliases = Vec::with_capacity(repos.len());
@@ -425,70 +457,36 @@ fn ask<C: GithubApi + ?Sized>(
         parameters.join(", "),
         aliases.join(" ")
     );
-    let all_fail = |error: String| -> Vec<Answer> {
-        repos
-            .iter()
-            .map(|_| Answer {
-                activity: Err(error.clone()),
-                read: None,
-            })
-            .collect()
-    };
-    let answer = match reader.graphql(&json!({ "query": query, "variables": variables })) {
-        Ok(answer) => answer,
-        Err(error) => return all_fail(format!("{error:#}")),
-    };
-    let mut blamed = BTreeMap::new();
+    let answer = reader.graphql(&json!({ "query": query, "variables": variables }))?;
     if let Some(errors) = answer
         .get("errors")
         .and_then(Value::as_array)
         .filter(|errors| !errors.is_empty())
     {
-        for error in errors {
-            let alias = error
-                .pointer("/path/0")
-                .and_then(Value::as_str)
-                .and_then(|alias| alias.strip_prefix('r'))
-                .and_then(|index| index.parse::<usize>().ok())
-                .filter(|index| *index < repos.len());
-            let Some(index) = alias else {
-                return all_fail(format!("it answered with errors: {}", excerpt(errors)));
-            };
-            blamed
-                .entry(index)
-                .or_insert_with(|| format!("it answered with errors: {}", excerpt(error)));
-        }
+        let text: String = Value::Array(errors.clone())
+            .to_string()
+            .chars()
+            .take(300)
+            .collect();
+        bail!("it answered with errors: {text}");
     }
-    let Some(data) = answer.get("data").and_then(Value::as_object) else {
-        return all_fail("its answer carries no data".to_owned());
-    };
+    let data = answer
+        .get("data")
+        .and_then(Value::as_object)
+        .context("its answer carries no data")?;
     repos
         .iter()
         .enumerate()
         .map(|(index, (owner, name))| {
             let node = data
                 .get(&format!("r{index}"))
-                .filter(|node| node.is_object());
-            let activity = match (blamed.remove(&index), node) {
-                (Some(error), _) => Err(error),
-                (None, None) => Err(format!("its answer says nothing of {owner}/{name}")),
-                (None, Some(node)) => newest_change(node, asked)
-                    .map_err(|error| format!("reading its answer for {owner}/{name}: {error:#}")),
-            };
-            let read = node
-                .filter(|_| identify && activity.is_ok())
-                .and_then(identity);
-            Answer { activity, read }
+                .filter(|node| node.is_object())
+                .with_context(|| format!("its answer says nothing of {owner}/{name}"))?;
+            let activity = newest_change(node, asked)
+                .with_context(|| format!("reading its answer for {owner}/{name}"))?;
+            let read = if identify { identity(node) } else { None };
+            Ok(Answer { activity, read })
         })
-        .collect()
-}
-
-/// The first 300 characters of `errors`, GitHub's errors, as JSON.
-fn excerpt<T: serde::Serialize>(errors: &T) -> String {
-    serde_json::to_string(errors)
-        .unwrap_or_default()
-        .chars()
-        .take(300)
         .collect()
 }
 

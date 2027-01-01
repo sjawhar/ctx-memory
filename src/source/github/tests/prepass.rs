@@ -58,8 +58,6 @@ fn the_ruled_pre_pass_asks_only_issues_and_pull_requests() -> Result<()> {
             "{query}"
         );
         assert_eq!(query.contains("pushedAt"), !ruled, "{query}");
-        // The default branch's name, which `GET /repos` says too, is asked under the rule; its
-        // head is not.
         assert_eq!(query.contains("committedDate"), !ruled, "{query}");
     }
     Ok(())
@@ -311,26 +309,38 @@ fn a_failed_query_leaves_each_repository_to_get_and_is_not_sent_again() -> Resul
     Ok(())
 }
 
-/// One repository's error does not fail the query: GitHub's error names the repository it could
-/// not resolve, which is read with `GET /repos` and through its REST listings; the other is
-/// resolved by the query and, quiet, read through no REST listing.
+/// A name GitHub cannot resolve fails its query whole, as an error in the pre-pass does: each
+/// name it asked is read with `GET /repos`, and the pre-pass after the hello asks only the
+/// repository `GET /repos` found, as before; quiet, that one is read through no REST listing.
 #[test]
-fn one_repositorys_error_leaves_the_others_answered() -> Result<()> {
+fn a_name_github_cannot_resolve_leaves_its_query_to_get_and_the_pre_pass() -> Result<()> {
     let answered = repo("example-org", "answered");
-    let failed = repo("example-org", "failed");
-    let fake = public_github(&[&answered, &failed]);
-    let configured = reading_public(config(vec![1], 600, 2000), &[&answered, &failed])?;
-    let next = settle(&fake, &configured, &[&answered, &failed])?;
+    let gone = repo("example-org", "gone");
+    let mut fake = public_github(&[&answered, &gone]);
+    let configured = reading_public(config(vec![1], 600, 2000), &[&answered, &gone])?;
+    let next = settle(&fake, &configured, &[&answered, &gone])?;
     identify_all(&fake, &[&answered]);
-    fake.activity.borrow_mut().remove("example-org/failed");
-    *fake.graphql_errors.borrow_mut() = Some(json!([{"type": "NOT_FOUND", "path": ["r1"],
-        "message": "Could not resolve to a Repository with the name 'example-org/failed'."}]));
+    fake.public.remove("example-org/gone");
+    fake.activity.borrow_mut().remove("example-org/gone");
+    fake.unresolved
+        .borrow_mut()
+        .insert("example-org/gone".to_owned());
     let outcome = run(&fake, &next, &configured)?;
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
-    assert_eq!(read_by_get(&fake), vec!["example-org/failed"]);
-    assert_eq!(fake.prepass_queries(), 1);
+    assert_eq!(
+        read_by_get(&fake),
+        vec!["example-org/answered", "example-org/gone"]
+    );
+    assert_eq!(
+        names_asked(&fake),
+        vec![vec!["answered", "gone"], vec!["answered"]]
+    );
     assert!(!listed_issues(&fake, &answered));
-    assert!(listed_issues(&fake, &failed));
+    assert!(
+        !warned(&outcome, "did not say when"),
+        "{:?}",
+        outcome.warnings
+    );
     Ok(())
 }
 
@@ -389,8 +399,8 @@ fn a_query_asks_one_installations_names() -> Result<()> {
     Ok(())
 }
 
-/// A partial answer is no answer: a repository whose alias lacks any of the repository's fields,
-/// or whose alias the answer leaves out, is read with `GET /repos` as before; the other is not.
+/// A partial answer is no answer: a repository whose alias lacks any of the repository's fields
+/// is read with `GET /repos` as before; the other is not.
 #[test]
 fn a_repository_the_query_answers_in_part_is_read_with_get() -> Result<()> {
     for missing in [
@@ -398,7 +408,6 @@ fn a_repository_the_query_answers_in_part_is_read_with_get() -> Result<()> {
         "isPrivate",
         "nameWithOwner",
         "defaultBranchRef",
-        "the alias",
     ] {
         let whole = repo("example-org", "whole");
         let part = repo("example-org", "part");
@@ -406,26 +415,13 @@ fn a_repository_the_query_answers_in_part_is_read_with_get() -> Result<()> {
         let configured = reading_public(config(vec![1], 600, 2000), &[&whole, &part])?;
         let next = settle(&fake, &configured, &[&whole, &part])?;
         identify_all(&fake, &[&whole, &part]);
-        if missing == "the alias" {
-            fake.activity.borrow_mut().remove("example-org/part");
-            fake.identities.borrow_mut().remove("example-org/part");
-        } else if let Some(fields) = fake
+        if let Some(fields) = fake
             .identities
             .borrow_mut()
             .get_mut("example-org/part")
             .and_then(Value::as_object_mut)
         {
             fields.remove(missing);
-        }
-        if missing == "defaultBranchRef" {
-            if let Some(fields) = fake
-                .activity
-                .borrow_mut()
-                .get_mut("example-org/part")
-                .and_then(Value::as_object_mut)
-            {
-                fields.remove("defaultBranchRef");
-            }
         }
         let outcome = run(&fake, &next, &configured)?;
         assert!(outcome.error.is_none(), "{missing}: {:?}", outcome.error);
@@ -434,6 +430,36 @@ fn a_repository_the_query_answers_in_part_is_read_with_get() -> Result<()> {
         assert!(!listed_issues(&fake, &whole), "{missing}");
         assert!(outcome.streams.contains_key(&stream_id(&part)), "{missing}");
     }
+    Ok(())
+}
+
+/// A query whose answer leaves a repository out fails whole, as the pre-pass's did: each
+/// repository it asked about is read with `GET /repos` and through its REST listings, with the
+/// warning as before, and the run asks nothing again.
+#[test]
+fn a_query_that_leaves_a_repository_out_fails_whole() -> Result<()> {
+    let whole = repo("example-org", "whole");
+    let left_out = repo("example-org", "left-out");
+    let fake = public_github(&[&whole, &left_out]);
+    let configured = reading_public(config(vec![1], 600, 2000), &[&whole, &left_out])?;
+    let next = settle(&fake, &configured, &[&whole, &left_out])?;
+    identify_all(&fake, &[&whole, &left_out]);
+    fake.activity.borrow_mut().remove("example-org/left-out");
+    fake.identities.borrow_mut().remove("example-org/left-out");
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        read_by_get(&fake),
+        vec!["example-org/whole", "example-org/left-out"]
+    );
+    assert_eq!(fake.prepass_queries(), 1);
+    assert!(listed_issues(&fake, &whole));
+    assert!(listed_issues(&fake, &left_out));
+    assert!(
+        warned(&outcome, "did not say when 2 repositories last changed"),
+        "{:?}",
+        outcome.warnings
+    );
     Ok(())
 }
 
@@ -472,6 +498,39 @@ fn a_renamed_repository_is_read_under_the_name_the_query_gives() -> Result<()> {
     Ok(())
 }
 
+/// A configured name that a run already read under GitHub's new name, whose stream is settled
+/// under that name: no cursor names the configured one, so the run cannot tell that the pre-pass
+/// asks about it, and asks nothing before the hello. Each name is read with `GET /repos`, and
+/// one query asks about both, as before, rather than one before the hello and one after.
+#[test]
+fn a_stale_configured_name_leaves_every_name_to_get_and_one_query() -> Result<()> {
+    let other = repo("example-org", "other");
+    let renamed = repo("example-org", "new-name");
+    let mut fake = public_github(&[&other, &renamed]);
+    let before = reading_public(config(vec![1], 600, 2000), &[&other, &renamed])?;
+    let next = settle(&fake, &before, &[&other, &renamed])?;
+    identify_all(&fake, &[&other, &renamed]);
+    fake.public.insert(
+        "example-org/old-name".to_owned(),
+        (
+            200,
+            json!({"id": 5002, "full_name": "example-org/new-name", "private": false}),
+        ),
+    );
+    let old = repo("example-org", "old-name");
+    let configured = reading_public(config(vec![1], 600, 2000), &[&other, &old])?;
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        read_by_get(&fake),
+        vec!["example-org/other", "example-org/old-name"]
+    );
+    assert_eq!(names_asked(&fake), vec![vec!["other", "new-name"]]);
+    assert!(!listed_issues(&fake, &other));
+    assert!(!listed_issues(&fake, &renamed));
+    Ok(())
+}
+
 /// A repository made private since its stream settled: the query says so, and the run warns of
 /// it and reads none of it, as when `GET /repos` says so, with no `GET /repos`.
 #[test]
@@ -500,11 +559,12 @@ fn a_repository_the_query_answers_private_is_not_read() -> Result<()> {
     Ok(())
 }
 
-/// A repository whose id the deployment excludes since its stream settled: the query gives the
-/// id, and the run withholds the repository as a listed one is, with no `GET /repos`. One whose
-/// every pointer the deployment's patterns name is neither asked about nor read, as before.
+/// A repository whose id the deployment excludes since its stream settled, which the state
+/// knows by that id, is not asked about: it is read with `GET /repos` and withheld as before.
+/// One whose every pointer the deployment's patterns name is neither asked about nor read, as
+/// before.
 #[test]
-fn an_excluded_repository_is_withheld_without_get() -> Result<()> {
+fn an_excluded_repository_is_not_asked_about() -> Result<()> {
     let subject = repo("example-org", "tasks");
     let fake = public_github(&[&subject]);
     let configured = reading_public(config(vec![1], 600, 2000), &[&subject])?;
@@ -514,7 +574,8 @@ fn an_excluded_repository_is_withheld_without_get() -> Result<()> {
     by_id.exclude_repository_ids = vec![5001];
     let outcome = run(&fake, &next, &by_id)?;
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
-    assert_eq!(read_by_get(&fake), Vec::<String>::new());
+    assert_eq!(read_by_get(&fake), vec!["example-org/tasks"]);
+    assert_eq!(fake.prepass_queries(), 0);
     assert!(!outcome.streams.contains_key(&stream_id(&subject)));
     assert!(
         warned(
@@ -525,8 +586,7 @@ fn an_excluded_repository_is_withheld_without_get() -> Result<()> {
         outcome.warnings
     );
 
-    clear(&fake);
-    let mut patterned = next.clone();
+    let mut patterned = settle(&fake, &configured, &[&subject])?;
     patterned.exclude = vec!["github:example-org/tasks*".to_owned()];
     let outcome = run(&fake, &patterned, &configured)?;
     assert!(outcome.error.is_none(), "{:?}", outcome.error);

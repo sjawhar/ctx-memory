@@ -9,7 +9,7 @@
 use super::super::outside::{events_url, search_url};
 use super::fixtures::*;
 
-const PUBLIC: &str = "example-upstream/legion";
+const PUBLIC: &str = "example-upstream/shared";
 const OUTSIDE: &str = "example-outside/tasks";
 const OUTSIDE_ID: u64 = 7001;
 const PERSON: &str = "example-person";
@@ -72,7 +72,7 @@ const BEFORE: &[(&str, u64, [usize; 5])] = &[
 ];
 
 fn public() -> Repo {
-    repo("example-upstream", "legion")
+    repo("example-upstream", "shared")
 }
 
 fn installed() -> Repo {

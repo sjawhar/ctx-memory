@@ -255,6 +255,16 @@ impl GithubConfig {
         })
     }
 
+    /// What the pre-pass asks about each repository, as the run's rule decides it
+    /// ([`Self::rule`]), which only a person names.
+    const fn asked(&self) -> Asked {
+        if self.person_login.is_some() {
+            Asked::ItemsOnly
+        } else {
+            Asked::All
+        }
+    }
+
     /// The eligibility rule this source runs under, when `person_login` names a person.
     fn rule(&self) -> Result<Option<SourceRule>> {
         self.person_login
@@ -573,7 +583,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         stopped,
     } = planned;
     let rule = config.rule()?;
-    let asked = rule.as_ref().map_or(Asked::All, |_| Asked::ItemsOnly);
+    let asked = config.asked();
     // The lane says what changed in an installed repository; only public ones are asked, and
     // of those the store serves, when they last changed ([`bus::Run::select`]).
     let public: Vec<_> = repos
@@ -666,21 +676,22 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
 /// the cursor it was given and the stop's reason ([`collect::held_stream_after_limit`]), and
 /// the state a blocked read leaves.
 fn hold_stopped(
-    stopped: Vec<(String, UnreadReason)>,
+    stopped: Vec<planning::StoppedRead>,
     config: &GithubConfig,
     hold: &Hold<'_>,
     state: &mut State,
     out: &mut Out<'_>,
 ) -> Result<()> {
-    for (stream, reason) in stopped {
+    for planning::StoppedRead {
+        stream,
+        named,
+        reason,
+    } in stopped
+    {
         let given = hold.request.cursors.get(&stream);
         let kept = state.skip(&stream, given.map(String::as_str));
         let collected = collect::held_stream_after_limit(hold, &stream, kept, reason, None);
-        let (owner, name) = stream
-            .strip_prefix("github:")
-            .and_then(|repository| repository.split_once('/'))
-            .unwrap_or_default();
-        let mode = if config.reads_comments_of(owner, name) {
+        let mode = if config.reads_comments_of(&named.owner, &named.name) {
             collect::CommentMode::Repository { unchanged: None }
         } else {
             collect::CommentMode::Item

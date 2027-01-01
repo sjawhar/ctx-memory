@@ -110,6 +110,9 @@ pub(super) struct FakeGithub {
     pub(super) identities: RefCell<BTreeMap<String, Value>>,
     /// Errors the GraphQL API answers beside its data, when set.
     pub(super) graphql_errors: RefCell<Option<Value>>,
+    /// Repositories (`owner/name`) the GraphQL API cannot resolve: a query that asks about one
+    /// answers no data for its alias and a `NOT_FOUND` error whose path names that alias.
+    pub(super) unresolved: RefCell<BTreeSet<String>>,
     /// Every GraphQL request the source sent.
     pub(super) graphql_log: RefCell<Vec<Value>>,
     /// The installation whose token sent each GraphQL request, in order.
@@ -503,6 +506,7 @@ impl GithubApi for FakeGithub {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let mut data = serde_json::Map::new();
+        let mut errors = Vec::new();
         for index in 0..variables.len() / 2 {
             let name = |prefix: &str| {
                 variables
@@ -512,6 +516,11 @@ impl GithubApi for FakeGithub {
                     .to_owned()
             };
             let full = format!("{}/{}", name("o"), name("n"));
+            if self.unresolved.borrow().contains(&full) {
+                errors.push(json!({"type": "NOT_FOUND", "path": [format!("r{index}")],
+                    "message": format!("Could not resolve to a Repository with the name '{full}'.")}));
+                continue;
+            }
             let node = self.activity.borrow().get(&full).cloned();
             // GitHub answers only the fields a query asks for.
             let identity = self
@@ -525,9 +534,12 @@ impl GithubApi for FakeGithub {
             }
         }
         let mut answer = json!({ "data": data });
-        if let (Some(errors), Some(fields)) =
-            (self.graphql_errors.borrow().clone(), answer.as_object_mut())
-        {
+        let errors = match self.graphql_errors.borrow().clone() {
+            Some(set) => Some(set),
+            None if errors.is_empty() => None,
+            None => Some(Value::Array(errors)),
+        };
+        if let (Some(errors), Some(fields)) = (errors, answer.as_object_mut()) {
             fields.insert("errors".to_owned(), errors);
         }
         Ok(answer)

@@ -52,9 +52,17 @@ pub(super) struct Listed {
     unread: Vec<Unread>,
     /// What the queries before the hello said of the public repositories.
     early: Early,
-    /// The stream of each public repository GitHub's rate limit stopped the run before it read,
-    /// with the stop's reason ([`public::Public::Stopped`]).
-    stopped: Vec<(String, UnreadReason)>,
+    /// Each public repository GitHub's rate limit stopped the run before it read.
+    stopped: Vec<StoppedRead>,
+}
+
+/// A public repository GitHub's rate limit stopped the run before it read, held as the stop
+/// holds a read: the stream its cursor names, the name `public_repositories` gives, and the
+/// stop's reason.
+pub(super) struct StoppedRead {
+    pub(super) stream: String,
+    pub(super) named: public::Named,
+    pub(super) reason: UnreadReason,
 }
 
 /// What a fetch run brings to its listings: the catalog's listings, when the run may reuse them,
@@ -251,19 +259,30 @@ fn read_public<C: GithubApi + ?Sized>(
     run: Option<&RunListing<'_>>,
 ) -> Result<()> {
     let mut early = match run {
-        Some(run) => ask_owed(public, listed, patterns, run, first, (api, &mut *governor)),
+        Some(run) => ask_owed(
+            public,
+            listed,
+            (excluded, patterns),
+            run,
+            first,
+            (api, &mut *governor),
+        ),
         None => Early::default(),
     };
     for named in public {
-        let resolved = public::resolve(
-            first,
-            named,
-            listed,
-            excluded,
-            patterns,
-            (api, &mut *governor),
-            &mut early,
-        )?;
+        let resolved = if let Some(resolved) = public::before_read(named, listed, patterns) {
+            resolved
+        } else {
+            let read = match (early.read(named), early.stopped()) {
+                (Some(read), _) => read,
+                (None, Some(reason)) => {
+                    hold_stopped(listed, named, excluded, run, reason);
+                    continue;
+                }
+                (None, None) => public::read(first, named, api, &mut *governor)?,
+            };
+            public::by_read(named, listed, excluded, patterns, read)
+        };
         match resolved {
             public::Public::Listed(_, repo) => {
                 listed.public_ids.insert(repo.id);
@@ -291,46 +310,96 @@ fn read_public<C: GithubApi + ?Sized>(
                 listed.warnings.push(warning);
                 listed.unread.push(gap);
             }
-            // Held under the stream its cursor names, unless the id an earlier listing gave
-            // that stream is one the deployment excludes now.
-            public::Public::Stopped(reason) => {
-                let stream = run
-                    .and_then(|run| activity::cursor_of(named, run.request))
-                    .map_or_else(|| named.stream(), |(stream, _)| stream.clone());
-                let known = run.and_then(|run| run.state.ids.get(&stream));
-                if known.is_some_and(|id| excluded.ids.contains(id)) {
-                    listed.withheld.insert(stream);
-                } else if !listed.stopped.iter().any(|(held, _)| *held == stream) {
-                    listed.stopped.push((stream, reason));
-                }
-            }
         }
     }
     listed.early = early;
     Ok(())
 }
 
+/// Holds `named`, which GitHub's rate limit stopped the run before it read, under the stream
+/// its cursor names, with the stop's `reason`; or withholds it, when the id an earlier listing
+/// gave that stream is one the deployment excludes now.
+fn hold_stopped(
+    listed: &mut Listed,
+    named: &public::Named,
+    excluded: &Excluded,
+    run: Option<&RunListing<'_>>,
+    reason: UnreadReason,
+) {
+    let stream = run
+        .and_then(|run| activity::cursor_of(named, run.request))
+        .map_or_else(|| named.stream(), |(stream, _)| stream.clone());
+    let known = run.and_then(|run| run.state.ids.get(&stream));
+    if known.is_some_and(|id| excluded.ids.contains(id)) {
+        listed.withheld.insert(stream);
+    } else if !listed.stopped.iter().any(|held| held.stream == stream) {
+        listed.stopped.push(StoppedRead {
+            stream,
+            named: named.clone(),
+            reason,
+        });
+    }
+}
+
 /// Sends before the run's hello, with `installation`'s token, the pre-pass queries the run
 /// owes ([`activity::owed`]) for the names of `public` it would read with `GET /repos`: each
-/// that no listing places and whose every pointer `patterns` do not name, once by its
-/// lower-case stream ([`activity::ask_before_hello`]).
+/// that no listing places, whose every pointer `patterns` do not name, and whose stream an
+/// earlier listing did not give an id `excluded` names, once by its lower-case stream
+/// ([`activity::ask_before_hello`]).
+///
+/// It sends none when a name it does not ask could resolve to a stream the pre-pass after the
+/// hello would ask: a cursor no listing places and no asked name's cursor names, of a stream
+/// that is settled, or of any stream when a name it does not ask is one the event store serves.
+/// A repository renamed since its configured name, whose stream a run already moved to the new
+/// name, is such a name; asked after the hello, it would take a query of its own.
 fn ask_owed<C: GithubApi + ?Sized>(
     public: &[public::Named],
     listed: &Listed,
-    patterns: &Patterns,
+    (excluded, patterns): (&Excluded, &Patterns),
     run: &RunListing<'_>,
     installation: u64,
     (api, governor): (&C, &mut Governor),
 ) -> Early {
     let mut seen = BTreeSet::new();
-    let owed: Vec<&public::Named> = public
+    let (owed, unowed): (Vec<&public::Named>, Vec<&public::Named>) = public
         .iter()
         .filter(|named| seen.insert(named.stream().to_ascii_lowercase()))
+        .filter(|named| public::before_read(named, listed, patterns).is_none())
+        .partition(|named| activity::owed(named, run.request, run.state, run.served));
+    let keys: BTreeSet<&String> = owed
+        .iter()
+        .filter_map(|named| activity::cursor_of(named, run.request))
+        .map(|(key, _)| key)
+        .collect();
+    let served = unowed.iter().any(|named| named.among(run.served));
+    let placed = |stream: &str| {
+        listed
+            .repos
+            .iter()
+            .any(|(_, repo)| stream_id(repo).eq_ignore_ascii_case(stream))
+            || listed
+                .withheld
+                .iter()
+                .any(|withheld| withheld.eq_ignore_ascii_case(stream))
+    };
+    let could_miss = !unowed.is_empty()
+        && run.request.cursors.keys().any(|stream| {
+            stream.starts_with("github:")
+                && !stream.starts_with("github:@")
+                && !keys.contains(stream)
+                && !placed(stream)
+                && activity::askable(run.request, run.state, stream, served).is_some()
+        });
+    if could_miss {
+        return Early::default();
+    }
+    let owed: Vec<&public::Named> = owed
+        .into_iter()
         .filter(|named| {
-            public::placed(listed, &named.stream()).is_none()
-                && !patterns.exclude_whole(&named.to_string())
+            let key = activity::cursor_of(named, run.request).map(|(key, _)| key);
+            !key.and_then(|key| run.state.ids.get(key))
+                .is_some_and(|id| excluded.ids.contains(id))
         })
-        .filter(|named| activity::owed(named, run.request, run.state, run.served))
         .collect();
     activity::ask_before_hello(&owed, run.served, installation, run.asked, (api, governor))
 }
@@ -390,9 +459,9 @@ pub(super) struct Planned {
     pub(super) outside: Option<outside::Plan>,
     /// What the queries before the hello said of the public repositories, for the pre-pass.
     pub(super) early: Early,
-    /// The stream of each public repository GitHub's rate limit stopped the run before it read,
-    /// with the stop's reason, which the run holds as the stop holds a read.
-    pub(super) stopped: Vec<(String, UnreadReason)>,
+    /// Each public repository GitHub's rate limit stopped the run before it read, which the run
+    /// holds as the stop holds a read.
+    pub(super) stopped: Vec<StoppedRead>,
 }
 
 /// Lists the repositories, or takes the catalog's list when `discovery` may reuse it, finds the
@@ -421,12 +490,7 @@ pub(super) fn plan<C: GithubApi + ?Sized>(
         request,
         state: &state,
         served: &config.public_repositories_from_events,
-        // As the run's rule decides it ([`GithubConfig::rule`]), which only a person names.
-        asked: if config.person_login.is_some() {
-            Asked::ItemsOnly
-        } else {
-            Asked::All
-        },
+        asked: config.asked(),
     };
     let listed = list_with(
         installations,
@@ -552,11 +616,10 @@ fn finish_plan(
         .filter_map(|named| read_as.get(&named.stream().to_ascii_lowercase()))
         .copied()
         .collect();
-    // A public repository the stop held before its read is one the run reads, as its read would be.
     let streams: Vec<String> = repos
         .iter()
         .map(|(_, repo)| stream_id(repo))
-        .chain(stopped.iter().map(|(stream, _)| stream.clone()))
+        .chain(stopped.iter().map(|held| held.stream.clone()))
         .collect();
     let known = Some(&state.ids);
     let unreached = unreached_streams(
