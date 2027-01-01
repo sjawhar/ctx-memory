@@ -1,19 +1,32 @@
 name: ci
 # A pull request runs this workflow on its own; the release workflow calls it for the tagged
-# commit before it publishes anything. release-plz.yml starts it by hand (workflow_dispatch) on
-# the head of the release pull request it opens: the workflow's token opens that pull request,
-# and a pull request that token opens or pushes to starts its pull_request runs only once a
-# person approves them. GitHub counts no check from a run started by hand toward a required
-# check, so release-plz.yml waits for the run and sets its result on that commit as the commit
-# status `test`, the check main requires.
-on: { pull_request: {}, workflow_call: {}, workflow_dispatch: {} }
+# commit before it publishes anything. release-pr.yml calls it on the head of the release pull
+# request release-plz.yml opens, with that head as `ref`: the workflow's token opens that pull
+# request, and a pull request that token opens or pushes to starts its pull_request runs only once
+# a person approves them. The call's checks belong to the commit pushed to main, so release-pr.yml
+# sets the call's result on the head as the commit status `test`, the check main requires, with
+# main's 90 minutes as `timeout-minutes`.
+on:
+  pull_request: {}
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to check out and test; the commit the run is for when empty
+        type: string
+        default: ""
+      timeout-minutes:
+        description: How long the test job may run, in minutes
+        type: number
+        default: 360
+  workflow_dispatch: {}
 permissions:
   contents: read
 
 # A newer push to a pull request cancels that pull request's run, waiting or running: every
-# sjawhar repository shares one limit of 40 GitHub-hosted jobs at a time. release.yml's call for a
-# tag is a group of its own (its run id) and is never cancelled. It must not share the caller's
-# group, which would make the call wait for its own caller.
+# sjawhar repository shares one limit of 40 GitHub-hosted jobs at a time. A call, release.yml's for
+# a tag or release-pr.yml's for a release pull request's head, is a group of its own (its run id)
+# and is never cancelled. It must not share the caller's group, which would make the call wait for
+# its own caller.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -21,6 +34,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # GitHub's own limit, 360 minutes, unless a caller sets less; a pull request's run has no inputs.
+    timeout-minutes: ${{ inputs.timeout-minutes || 360 }}
     # Colored cargo output in the logs, which the toolchain action this job used to run turned on.
     env:
       CARGO_TERM_COLOR: always
@@ -29,6 +44,7 @@ jobs:
       # token from it; the download step below is the only step given the token.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # rust-toolchain.toml names the one Rust version that local runs, this workflow and the release
       # builds use, and this step fails when a workflow names another or installs Rust with an
