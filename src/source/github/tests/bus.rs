@@ -2966,6 +2966,79 @@ fn an_organization_ruleset_delivery_rereads_watched_items_of_each_repository_it_
     Ok(())
 }
 
+/// A ruleset change as a listener that sends no body of it publishes it: its own summary alone,
+/// under the repository's subject, or under `~organization` for an organization's ruleset.
+fn ruleset_note(at: DateTime<Utc>, place: &str, key: &str, summary: &Value) -> Value {
+    json!({"subject":format!("notifications.github.{place}.readiness"),
+        "written_at_text":at.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+        "body":json!({"source":"github", "source_event_id":key,
+            "dedupe_key":format!("github.{key}"), "issued_at":at.timestamp_millis(),
+            "payload":summary.to_string()}).to_string()})
+}
+
+#[test]
+fn a_ruleset_note_without_a_body_rereads_each_watched_item_of_its_repository() -> Result<()> {
+    scenario(
+        "a_ruleset_note_without_a_body_rereads_each_watched_item_of_its_repository",
+        |now| {
+            let note = ruleset_note(
+                now - TimeDelta::minutes(2),
+                "example-org.tasks",
+                "delivery-ruleset",
+                &json!({"kind":"ruleset", "action":"edited", "ruleset_id":"7",
+                    "repo":"example-org/tasks"}),
+            );
+            (live(now), vec![note])
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            watching(
+                &request,
+                &json!({"version":1, "items":{STREAM:[58, 59], QUIET:[5]}}),
+            )?;
+            run(&git, &request, &watching_config())?;
+            assert_eq!(item_reads(&git, "tasks", 58), 1);
+            assert_eq!(item_reads(&git, "tasks", 59), 1);
+            assert_eq!(item_reads(&git, "quiet", 5), 0, "another repository's rule");
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn an_organization_ruleset_note_rereads_watched_items_of_each_repository_it_owns() -> Result<()> {
+    scenario(
+        "an_organization_ruleset_note_rereads_watched_items_of_each_repository_it_owns",
+        |now| {
+            let note = |org: &str, id: &str| {
+                ruleset_note(
+                    now - TimeDelta::minutes(2),
+                    &format!("{org}.~organization"),
+                    &format!("delivery-{org}-ruleset"),
+                    &json!({"kind":"ruleset", "action":"created", "ruleset_id":id, "org":org}),
+                )
+            };
+            (
+                live(now),
+                vec![note("example-org", "9"), note("other-org", "10")],
+            )
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            watching(
+                &request,
+                &json!({"version":1, "items":{STREAM:[58], QUIET:[5]}}),
+            )?;
+            run(&git, &request, &watching_config())?;
+            assert_eq!(item_reads(&git, "tasks", 58), 1);
+            assert_eq!(item_reads(&git, "quiet", 5), 1);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
 #[test]
 fn a_check_delivery_without_a_number_rereads_the_watched_item_with_its_head() -> Result<()> {
     scenario(
