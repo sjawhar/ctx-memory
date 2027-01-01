@@ -452,9 +452,9 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
             }
         }
         Err(Failed { error, .. }) if !stopped && unanswered_once(&error) => {
-            // The query is sent once: after an answer lost in transit, a refused token or a
-            // rate limit the run waits out, each name is read with `GET /repos` and asked after
-            // the hello, as before the change, with its resends.
+            // After an answer lost in transit or a refused token the query is not sent again:
+            // each name is read with `GET /repos` and asked after the hello, as before the
+            // change, with its resends.
             eprintln!(
                 "github: the query before the hello got no answer ({error:#}); each repository is read with GET /repos and asked after the hello"
             );
@@ -484,14 +484,12 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
 }
 
 /// Whether GitHub gave the query before the hello no answer for a reason the run would send it
-/// again for: an answer lost in transit, a refused token, or a rate limit the run waits out.
+/// again for after the hello: an answer lost in transit, or a refused token. A rate limit the
+/// governor waits out is not one: the query is sent again after it, as any read is.
 fn unanswered_once(error: &anyhow::Error) -> bool {
     crate::api::client::transient(error).is_some()
         || error
             .downcast_ref::<crate::api::github::Unauthorized>()
-            .is_some()
-        || error
-            .downcast_ref::<crate::api::github::Throttled>()
             .is_some()
 }
 
@@ -538,7 +536,8 @@ impl From<anyhow::Error> for Failed {
 /// Asks GitHub when each of `repos`, `(owner, name)`, last changed, in one query, and with
 /// `identify` what `GET /repos` says of each. Returns each one's answer, in their order, or why
 /// GitHub's answer does not say when every one last changed. With `identify` it asks before the
-/// hello, and sends the query once: an answer lost in transit is not asked for again.
+/// hello, with no second send after an answer lost in transit or a refused token
+/// ([`Reader::graphql_once`]).
 fn ask<C: GithubApi + ?Sized>(
     reader: &mut Reader<'_, C>,
     repos: &[(&str, &str)],

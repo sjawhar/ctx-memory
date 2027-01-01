@@ -534,23 +534,30 @@ fn a_deleted_name_among_fifty_one_costs_at_most_one_query_more() -> Result<()> {
     Ok(())
 }
 
-/// Makes GitHub give the next pre-pass query no answer it can use, for `case`: an answer lost
-/// in transit, a refused token, or a rate limit a run waits out; "answered" changes nothing.
+/// Makes GitHub give the pre-pass queries of the next run no answer it can use, for `case`: an
+/// answer lost in transit ("lost"), a refused token ("refused token"), or rate limits a run waits
+/// out ("limit once", "limit twice", "limit then refused token"); "answered" changes nothing.
 fn unanswered(fake: &FakeGithub, case: &str) {
-    match case {
-        "lost" => *fake.prepass_lost.borrow_mut() = 1,
-        "refused token" => *fake.prepass_unauthorized.borrow_mut() = 1,
-        "waited-out limit" => {
-            fake.prepass_throttles
-                .borrow_mut()
-                .push(crate::api::github::Throttled {
-                    status: 403,
-                    retry_after: Some(std::time::Duration::ZERO),
-                    remaining: Some(4000),
-                    resource: None,
-                })
-        }
-        _ => {}
+    if case.contains("lost") {
+        *fake.prepass_lost.borrow_mut() = 1;
+    }
+    if case.contains("token") {
+        *fake.prepass_unauthorized.borrow_mut() = 1;
+    }
+    let limits = match case {
+        "limit once" | "limit then refused token" => 1,
+        "limit twice" => 2,
+        _ => 0,
+    };
+    for _ in 0..limits {
+        fake.prepass_throttles
+            .borrow_mut()
+            .push(crate::api::github::Throttled {
+                status: 403,
+                retry_after: Some(std::time::Duration::ZERO),
+                remaining: Some(4000),
+                resource: None,
+            });
     }
 }
 
@@ -564,15 +571,23 @@ fn long_refusal() -> crate::api::github::Throttled {
     }
 }
 
-/// One query alone goes before the hello, and it is sent once: after a name with no cursor come
-/// 100 settled ones, and GitHub refuses the first name's `GET /repos` for longer than a run
-/// waits, which stops the run before the pre-pass asks anything. Whether the early query is
-/// answered, or its answer is lost, its token refused or a rate limit a run waits out met, the
-/// run sends at most one query, of at most 50 names, one more than the none it sent before the
-/// change, and no `GET /repos` after the stop.
+/// One query alone goes before the hello, and it takes at most two sends: after a name with no
+/// cursor come 100 settled ones, and GitHub refuses the first name's `GET /repos` for longer than
+/// a run waits, which stops the run before the pre-pass asks anything. Answered, or after an
+/// answer lost in transit or a refused token, the query is sent once; only after GitHub refuses
+/// it with a rate limit the run waits out is it sent again, and a second refusal of any kind ends
+/// it. Each send asks at most 50 names, and no `GET /repos` but the first name's is sent. Before
+/// the change the run sent no query.
 #[test]
-fn a_stop_after_the_query_before_the_hello_follows_one_query_at_most() -> Result<()> {
-    for case in ["answered", "lost", "refused token", "waited-out limit"] {
+fn a_stop_after_the_query_before_the_hello_follows_at_most_two_sends() -> Result<()> {
+    for (case, most) in [
+        ("answered", 1),
+        ("lost", 1),
+        ("refused token", 1),
+        ("limit once", 2),
+        ("limit twice", 2),
+        ("limit then refused token", 2),
+    ] {
         let subjects = numbered(100);
         let refs: Vec<&Repo> = subjects.iter().collect();
         let cold = repo("example-org", "cold");
@@ -596,21 +611,25 @@ fn a_stop_after_the_query_before_the_hello_follows_one_query_at_most() -> Result
         assert!(outcome.error.is_none(), "{case}: {:?}", outcome.error);
         let asked = fake.asked();
         assert!(
-            asked.len() <= 1 && asked.iter().sum::<usize>() <= 50,
+            asked.len() <= most && asked.iter().all(|names| *names <= 50),
             "{case}: {asked:?}"
         );
-        assert_eq!(read_by_get(&fake), vec!["example-org/cold"], "{case}");
+        let read = read_by_get(&fake);
+        assert!(
+            read.iter().all(|name| name == "example-org/cold"),
+            "{case}: {read:?}"
+        );
     }
     Ok(())
 }
 
-/// The query before the hello is sent once: after an answer lost in transit, a refused token or
-/// a rate limit a run waits out, the run reads each name with `GET /repos` and asks about them
-/// after the hello, as before the change, one query more than the pre-pass's one, and reads none
-/// through its REST listings.
+/// After an answer to the query before the hello lost in transit, or a refused token, the query
+/// is not sent again: the run reads each name with `GET /repos` and asks about them after the
+/// hello, as before the change, one query more than the pre-pass's one, and reads none through
+/// its REST listings.
 #[test]
 fn a_lost_answer_before_the_hello_leaves_the_run_to_the_pre_pass() -> Result<()> {
-    for case in ["lost", "refused token", "waited-out limit"] {
+    for case in ["lost", "refused token"] {
         let subjects = numbered(2);
         let refs: Vec<&Repo> = subjects.iter().collect();
         let fake = public_github(&refs);
