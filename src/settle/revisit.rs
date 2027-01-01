@@ -2058,7 +2058,7 @@ impl Pass<'_> {
         };
         for (scope, answer) in [("raised", &raised), ("record", &record)] {
             if let Some(why) = &answer.unavailable {
-                return Err(unreadable(format!(
+                return Err(Verdict::Unavailable(format!(
                     "the context source is unavailable for its {scope} read: {why}"
                 )));
             }

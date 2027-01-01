@@ -555,3 +555,80 @@ fn a_server_away_late_in_a_long_pass_costs_no_record() -> Result<()> {
     assert_eq!(times(&proxy, &last)?, 2, "{}", ran(&run));
     Ok(())
 }
+
+/// The daily pass over [`five`], by the matter judge or, with `revisit`, by the revisit judge, with
+/// the third record on `ACME-2` and a context source that fails when `fails_when` holds.
+fn with_a_source_that_fails(fails_when: &str, revisit: bool) -> Result<super::Local> {
+    let mut records = five();
+    if let Some((_, text)) = records.get_mut(2) {
+        *text = commitment("Ada Lovelace", "ACME-2");
+    }
+    let table = if revisit {
+        format!("{SETTLE}revisit = {{}}\n")
+    } else {
+        SETTLE.to_owned()
+    };
+    let fixture = fixture(
+        "settle-source-fails",
+        Some(&table),
+        &records,
+        &[("ACME-1", "open"), ("ACME-2", "open")],
+        &Extras {
+            fails_when: Some(fails_when),
+            ..Extras::default()
+        },
+    )?;
+    let main_before = fixture.main()?;
+    let run = fixture.settle(&ALL)?;
+    assert_eq!(fixture.main()?, main_before, "{}", ran(&run));
+    Ok(run)
+}
+
+/// With the context source down, as when the allowance of the program's account is used up, the
+/// pass reads three records, asks for no more, names each of the rest, and exits 1, so its runner
+/// writes no stamp and tries the same records again.
+#[test]
+fn a_pass_stops_reading_when_the_context_source_gives_no_answer() -> Result<()> {
+    for revisit in [false, true] {
+        let run = with_a_source_that_fails("true", revisit)?;
+        assert_eq!(run.exit_code, 1, "{revisit}: {}", ran(&run));
+        for (why, times) in [
+            (": the context source is unavailable: ", 3),
+            (
+                ": the context source was unavailable for the last 3 records, so this one was not read\n",
+                2,
+            ),
+        ] {
+            assert_eq!(
+                run.stdout.matches(why).count(),
+                times,
+                "{revisit}: {}",
+                ran(&run)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A context source that is unavailable for some records only, as when its program leaves the rest
+/// of an allowance to others, ends no reading: an answer between them ends the row. But a pass it
+/// was unavailable for three records of exits 1, so its runner reads them again in the next run.
+/// With one such record it exits 0, since a record the source can never answer for would otherwise
+/// hold up every later slice.
+#[test]
+fn a_pass_reads_on_past_records_the_context_source_gives_no_answer_for() -> Result<()> {
+    for revisit in [false, true] {
+        for (failing, exit_code, last) in [
+            ("ACME-1", 1, "0 unconfirmed, 1 left, 4 unreadable\n"),
+            ("ACME-2", 0, "0 unconfirmed, 4 left, 1 unreadable\n"),
+        ] {
+            let fails_when = format!(r#".subjects | any(test("{failing}"))"#);
+            let run = with_a_source_that_fails(&fails_when, revisit)?;
+            let told = format!("{failing}, {revisit}: {}", ran(&run));
+            assert_eq!(run.exit_code, exit_code, "{told}");
+            assert!(run.stdout.ends_with(last), "{told}");
+            assert!(!run.stdout.contains("so this one was not read"), "{told}");
+        }
+    }
+    Ok(())
+}

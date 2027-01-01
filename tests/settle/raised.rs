@@ -445,3 +445,38 @@ fn a_name_that_is_no_item_does_not_hide_the_pull_request() -> Result<()> {
     assert_eq!(fixture.status(PATH)?, "answered", "{}", ran(&run));
     Ok(())
 }
+
+/// A record that names no item is read twice, and the first read, of what it tracks, asks the
+/// context source nothing. So when the source gives no answer, three such records in a row end the
+/// pass all the same.
+#[test]
+fn a_pass_stops_when_the_source_answers_for_no_pull_request() -> Result<()> {
+    let pointer = "github:acme/widgets#12/comment/5";
+    let paths = [1, 2, 3, 4, 5].map(|n| format!("questions/raised-{n}.md"));
+    let fixture = fixture(
+        "settle-raised-source-down",
+        Some(SETTLE),
+        &paths
+            .each_ref()
+            .map(|path| (path.as_str(), raised_on(pointer, "Ada asks for a build."))),
+        &[("acme/widgets#12", "merged")],
+        &Extras {
+            stored: vec![asking(pointer, "2026-11-18T18:30:00Z")],
+            fails_when: Some("true"),
+            ..Extras::default()
+        },
+    )?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 1, "{}", ran(&run));
+    assert_eq!(
+        run.stdout
+            .matches(": the context source was unavailable for the last 3 records, so this one was not read\n")
+            .count(),
+        2,
+        "{}",
+        ran(&run)
+    );
+    assert_eq!(fixture.program_runs()?.len(), 3, "{}", ran(&run));
+    Ok(())
+}
