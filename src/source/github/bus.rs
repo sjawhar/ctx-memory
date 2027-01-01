@@ -604,14 +604,19 @@ impl Omitted {
         }
     }
 
-    /// The object a pull request or review body names when the body leaves out what kind of
-    /// account wrote it (`user.type`) or a pull request's assignees, as a listener that keeps
-    /// only some fields can. A record made from such a body would lose them, so the object is
-    /// read alone.
-    fn untyped(kind: Kind, body: &Value) -> Option<Self> {
-        let pull = body.get("pull_request")?;
+    /// The object a body names when the body leaves out a field the run needs of it, as a
+    /// listener that keeps only some fields can. The object is then read alone. A pull request
+    /// or a review made without the kind of account that wrote it (`user.type`), or a pull
+    /// request without its assignees, would lose them. An issue or a pull request without the
+    /// time it was opened (`created_at`) would give an old text as new.
+    fn partial(kind: Kind, body: &Value) -> Option<Self> {
+        let action = body
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let item = body.get(kind.item_path(action)?)?;
         let object = match kind {
-            Kind::Pull => pull,
+            Kind::Issue | Kind::SubIssue | Kind::Pull => item,
             Kind::Review => body.get("review")?,
             _ => return None,
         };
@@ -620,7 +625,13 @@ impl Omitted {
             user.as_object()
                 .is_none_or(|user| user.contains_key("type"))
         });
-        if typed && (kind == Kind::Review || object.get("assignees").is_some()) {
+        let has = |field: &str| object.get(field).is_some();
+        let whole = match kind {
+            Kind::Review => typed,
+            Kind::Pull => typed && has("assignees") && has("created_at"),
+            _ => has("created_at"),
+        };
+        if whole {
             return None;
         }
         let object_id = match kind {
@@ -635,8 +646,8 @@ impl Omitted {
             |value: Option<&Value>| value.and_then(Value::as_str).unwrap_or_default().to_owned();
         Some(Self::object(
             &field(body.pointer("/repository/full_name")),
-            &field(body.get("action")),
-            pull.get("number")?.as_u64().filter(|number| *number != 0)?,
+            action,
+            item.get("number")?.as_u64().filter(|number| *number != 0)?,
             object_id,
         ))
     }
@@ -695,6 +706,17 @@ impl Kind {
             "repository" => Self::Repository,
             "installation" | "installation_repositories" => Self::Installation,
             _ => Self::Other,
+        }
+    }
+
+    /// The field that holds the issue or the pull request of an `action` delivery.
+    pub(super) fn item_path(self, action: &str) -> Option<&'static str> {
+        match self {
+            Self::Issue | Self::Comment => Some("issue"),
+            Self::Pull | Self::Review | Self::ReviewComment => Some("pull_request"),
+            Self::SubIssue if action.starts_with("parent_issue_") => Some("sub_issue"),
+            Self::SubIssue => Some("parent_issue"),
+            _ => None,
         }
     }
 }
@@ -806,7 +828,7 @@ impl Event {
         };
         let omitted = envelope.github_body_omitted.or_else(|| {
             body.as_ref()
-                .map_or_else(|| payload.names(kind), |body| Omitted::untyped(kind, body))
+                .map_or_else(|| payload.names(kind), |body| Omitted::partial(kind, body))
         });
         Ok(Some(Parsed::Delivery(Box::new(Self {
             key: envelope.dedupe_key,
