@@ -60,6 +60,71 @@ fn the_ruled_pre_pass_asks_only_issues_and_pull_requests() -> Result<()> {
         assert_eq!(query.contains("pushedAt"), !ruled, "{query}");
         assert_eq!(query.contains("committedDate"), !ruled, "{query}");
         assert_eq!(query.contains("target"), !ruled, "{query}");
+        if ruled {
+            // A query before the hello asks the default branch's name alone, for what
+            // `GET /repos` says of the repository, and nothing else of the branch.
+            assert_eq!(
+                query.matches("defaultBranchRef").count(),
+                query.matches("defaultBranchRef { name }").count(),
+                "{query}"
+            );
+        }
+    }
+    Ok(())
+}
+/// Under the rule, a settled name whose early answer holds its default branch's name is read
+/// from that answer with no `GET /repos`; one whose early answer lacks it gets its
+/// `GET /repos`, as before the change.
+#[test]
+fn a_ruled_name_gets_get_only_when_its_early_answer_lacks_the_branch_name() -> Result<()> {
+    for named_branch in [true, false] {
+        let subject = repo("example-org", "tasks");
+        let fake = public_github(&[&subject]);
+        quiet(&fake, &subject);
+        fake.changed(&subject, "2026-10-20T00:00:00Z");
+        let mut configured = reading_public(config(vec![1], 600, 2000), &[&subject])?;
+        configured.person_login = Some("example-person".into());
+        let first_request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+        let first = run(&fake, &first_request, &configured)?;
+        let next = next_request(&first_request, &first)?;
+        identify_all(&fake, &[&subject]);
+        if !named_branch {
+            if let Some(fields) = fake
+                .identities
+                .borrow_mut()
+                .get_mut("example-org/tasks")
+                .and_then(Value::as_object_mut)
+            {
+                fields.remove("defaultBranchRef");
+            }
+        }
+        fake.public_reads.borrow_mut().clear();
+        fake.graphql_log.borrow_mut().clear();
+        let outcome = run(&fake, &next, &configured)?;
+        assert!(
+            outcome.error.is_none(),
+            "{named_branch}: {:?}",
+            outcome.error
+        );
+        let expected: Vec<String> = if named_branch {
+            Vec::new()
+        } else {
+            vec!["example-org/tasks".to_owned()]
+        };
+        assert_eq!(read_by_get(&fake), expected, "{named_branch}");
+        assert_eq!(fake.prepass_queries(), 1, "{named_branch}");
+        let queries = fake.graphql_log.borrow();
+        let query = queries
+            .iter()
+            .filter_map(|value| value.get("query").and_then(Value::as_str))
+            .find(|query| query.contains("r0:"))
+            .context("missing early query")?;
+        assert!(query.contains("defaultBranchRef { name }"), "{query}");
+        assert_eq!(
+            query.matches("defaultBranchRef").count(),
+            query.matches("defaultBranchRef { name }").count(),
+            "{query}"
+        );
     }
     Ok(())
 }
@@ -396,8 +461,9 @@ fn a_name_a_failed_query_names_whose_get_fails_too_costs_no_rest_listing() -> Re
     let read: BTreeSet<String> = read_by_get(&fake).into_iter().collect();
     assert_eq!(read.len(), 51);
     assert_eq!(fake.asked(), vec![50, 50]);
-    assert!(subjects[1..]
+    assert!(subjects
         .iter()
+        .skip(1)
         .all(|subject| !listed_issues(&fake, subject)));
     Ok(())
 }
