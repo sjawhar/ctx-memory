@@ -441,7 +441,9 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
         .map(|named| (named.owner.as_str(), named.name.as_str()))
         .collect();
     let mut reader = Reader::new(api, installation, governor);
-    match ask(&mut reader, &asking, asked, true) {
+    let answer = ask(&mut reader, &asking, asked, true);
+    let stopped = reader.stop_reason().is_some();
+    match answer {
         Ok(answers) => {
             for (named, answer) in batch.iter().zip(answers) {
                 early
@@ -449,9 +451,10 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
                     .insert(named.stream().to_ascii_lowercase(), answer);
             }
         }
-        Err(Failed { error, .. }) if crate::api::client::transient(&error).is_some() => {
-            // An answer lost in transit is not asked for again: each name is read with
-            // `GET /repos` and asked after the hello, as before the change, with its resends.
+        Err(Failed { error, .. }) if !stopped && unanswered_once(&error) => {
+            // The query is sent once: after an answer lost in transit, a refused token or a
+            // rate limit the run waits out, each name is read with `GET /repos` and asked after
+            // the hello, as before the change, with its resends.
             eprintln!(
                 "github: the query before the hello got no answer ({error:#}); each repository is read with GET /repos and asked after the hello"
             );
@@ -478,6 +481,18 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
     }
     early.stopped = Reader::new(api, installation, governor).stop_reason();
     early
+}
+
+/// Whether GitHub gave the query before the hello no answer for a reason the run would send it
+/// again for: an answer lost in transit, a refused token, or a rate limit the run waits out.
+fn unanswered_once(error: &anyhow::Error) -> bool {
+    crate::api::client::transient(error).is_some()
+        || error
+            .downcast_ref::<crate::api::github::Unauthorized>()
+            .is_some()
+        || error
+            .downcast_ref::<crate::api::github::Throttled>()
+            .is_some()
 }
 
 /// What the pre-pass learned: the streams a REST read would list nothing in, each with the

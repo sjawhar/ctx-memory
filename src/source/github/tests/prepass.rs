@@ -534,6 +534,26 @@ fn a_deleted_name_among_fifty_one_costs_at_most_one_query_more() -> Result<()> {
     Ok(())
 }
 
+/// Makes GitHub give the next pre-pass query no answer it can use, for `case`: an answer lost
+/// in transit, a refused token, or a rate limit a run waits out; "answered" changes nothing.
+fn unanswered(fake: &FakeGithub, case: &str) {
+    match case {
+        "lost" => *fake.prepass_lost.borrow_mut() = 1,
+        "refused token" => *fake.prepass_unauthorized.borrow_mut() = 1,
+        "waited-out limit" => {
+            fake.prepass_throttles
+                .borrow_mut()
+                .push(crate::api::github::Throttled {
+                    status: 403,
+                    retry_after: Some(std::time::Duration::ZERO),
+                    remaining: Some(4000),
+                    resource: None,
+                })
+        }
+        _ => {}
+    }
+}
+
 /// GitHub's refusal of a read for longer than a run waits, which stops the run.
 fn long_refusal() -> crate::api::github::Throttled {
     crate::api::github::Throttled {
@@ -546,12 +566,13 @@ fn long_refusal() -> crate::api::github::Throttled {
 
 /// One query alone goes before the hello, and it is sent once: after a name with no cursor come
 /// 100 settled ones, and GitHub refuses the first name's `GET /repos` for longer than a run
-/// waits, which stops the run before the pre-pass asks anything. Whether or not the early
-/// query's answer is lost in transit, the run sends at most one query, of at most 50 names, one
-/// more than the none it sent before the change, and no `GET /repos` after the stop.
+/// waits, which stops the run before the pre-pass asks anything. Whether the early query is
+/// answered, or its answer is lost, its token refused or a rate limit a run waits out met, the
+/// run sends at most one query, of at most 50 names, one more than the none it sent before the
+/// change, and no `GET /repos` after the stop.
 #[test]
 fn a_stop_after_the_query_before_the_hello_follows_one_query_at_most() -> Result<()> {
-    for lost in [false, true] {
+    for case in ["answered", "lost", "refused token", "waited-out limit"] {
         let subjects = numbered(100);
         let refs: Vec<&Repo> = subjects.iter().collect();
         let cold = repo("example-org", "cold");
@@ -570,43 +591,49 @@ fn a_stop_after_the_query_before_the_hello_follows_one_query_at_most() -> Result
         fake.public_throttles
             .borrow_mut()
             .insert("example-org/cold".to_owned(), long_refusal());
-        *fake.prepass_lost.borrow_mut() = u32::from(lost);
+        unanswered(&fake, case);
         let outcome = run(&fake, &next, &configured)?;
-        assert!(outcome.error.is_none(), "{lost}: {:?}", outcome.error);
+        assert!(outcome.error.is_none(), "{case}: {:?}", outcome.error);
         let asked = fake.asked();
         assert!(
             asked.len() <= 1 && asked.iter().sum::<usize>() <= 50,
-            "{lost}: {asked:?}"
+            "{case}: {asked:?}"
         );
-        assert_eq!(read_by_get(&fake), vec!["example-org/cold"], "{lost}");
+        assert_eq!(read_by_get(&fake), vec!["example-org/cold"], "{case}");
     }
     Ok(())
 }
 
-/// An answer to the query before the hello that is lost in transit is not asked for again: the
-/// run reads each name with `GET /repos` and asks about them after the hello, as before the
-/// change, one query more than the pre-pass's one, and reads none through its REST listings.
+/// The query before the hello is sent once: after an answer lost in transit, a refused token or
+/// a rate limit a run waits out, the run reads each name with `GET /repos` and asks about them
+/// after the hello, as before the change, one query more than the pre-pass's one, and reads none
+/// through its REST listings.
 #[test]
 fn a_lost_answer_before_the_hello_leaves_the_run_to_the_pre_pass() -> Result<()> {
-    let subjects = numbered(2);
-    let refs: Vec<&Repo> = subjects.iter().collect();
-    let fake = public_github(&refs);
-    let configured = reading_public(config(vec![1], 600, 2000), &refs)?;
-    let next = settle(&fake, &configured, &refs)?;
-    identify_all(&fake, &refs);
-    *fake.prepass_lost.borrow_mut() = 1;
-    let outcome = run(&fake, &next, &configured)?;
-    assert!(outcome.error.is_none(), "{:?}", outcome.error);
-    assert_eq!(fake.asked(), vec![2, 2]);
-    assert_eq!(read_by_get(&fake).len(), 2);
-    assert!(subjects
-        .iter()
-        .all(|subject| !listed_issues(&fake, subject)));
-    assert!(
-        !warned(&outcome, "did not say when"),
-        "{:?}",
-        outcome.warnings
-    );
+    for case in ["lost", "refused token", "waited-out limit"] {
+        let subjects = numbered(2);
+        let refs: Vec<&Repo> = subjects.iter().collect();
+        let fake = public_github(&refs);
+        let configured = reading_public(config(vec![1], 600, 2000), &refs)?;
+        let next = settle(&fake, &configured, &refs)?;
+        identify_all(&fake, &refs);
+        unanswered(&fake, case);
+        let outcome = run(&fake, &next, &configured)?;
+        assert!(outcome.error.is_none(), "{case}: {:?}", outcome.error);
+        assert_eq!(fake.asked(), vec![2, 2], "{case}");
+        assert_eq!(read_by_get(&fake).len(), 2, "{case}");
+        assert!(
+            subjects
+                .iter()
+                .all(|subject| !listed_issues(&fake, subject)),
+            "{case}"
+        );
+        assert!(
+            !warned(&outcome, "did not say when"),
+            "{case}: {:?}",
+            outcome.warnings
+        );
+    }
     Ok(())
 }
 

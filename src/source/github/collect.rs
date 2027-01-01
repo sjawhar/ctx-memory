@@ -1714,7 +1714,8 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     }
 
     /// Sends a pre-pass query as [`Self::graphql`] does, but once: an answer lost in transit (no
-    /// whole answer, or a gateway error) is returned with no second send.
+    /// whole answer, or a gateway error), a refused token, or a rate limit the run would wait out
+    /// is returned with no second send; a rate limit that stops the run stops it as for any read.
     pub(super) fn graphql_once(&mut self, request: &Value) -> Result<Value> {
         self.graphql_retry(request, None, false, false)
     }
@@ -1765,6 +1766,9 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             match answer {
                 Ok(answer) => return Ok(answer),
                 Err(error) if error.downcast_ref::<Unauthorized>().is_some() => {
+                    if !resend {
+                        return Err(error);
+                    }
                     if read_again {
                         return Err(error.context("GitHub refused the newest token too, after the token secret was read again"));
                     }
@@ -1788,6 +1792,12 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                         }
                         return Err(anyhow::Error::new(FactBudgetExhausted));
                     };
+                    if !resend
+                        && refusal.remaining != Some(0)
+                        && secondary_wait(refusal.retry_after, refusal.remaining).is_some()
+                    {
+                        return Err(error);
+                    }
                     if refusal.remaining != Some(0)
                         && budget.as_ref().is_some_and(|budget| budget.0 == 0)
                     {
