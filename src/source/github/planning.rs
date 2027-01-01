@@ -52,6 +52,9 @@ pub(super) struct Listed {
     unread: Vec<Unread>,
     /// What the queries before the hello said of the public repositories.
     early: Early,
+    /// The stream of each public repository GitHub's rate limit stopped the run before it read,
+    /// with the stop's reason ([`public::Public::Stopped`]).
+    stopped: Vec<(String, UnreadReason)>,
 }
 
 /// What a fetch run brings to its listings: the catalog's listings, when the run may reuse them,
@@ -168,6 +171,7 @@ fn list_with<C: GithubApi + ?Sized>(
         warnings: Vec::new(),
         unread: Vec::new(),
         early: Early::default(),
+        stopped: Vec::new(),
     };
     let cached = run.and_then(|run| run.cached);
     let mut unidentified = Vec::new();
@@ -287,6 +291,19 @@ fn read_public<C: GithubApi + ?Sized>(
                 listed.warnings.push(warning);
                 listed.unread.push(gap);
             }
+            // Held under the stream its cursor names, unless the id an earlier listing gave
+            // that stream is one the deployment excludes now.
+            public::Public::Stopped(reason) => {
+                let stream = run
+                    .and_then(|run| activity::cursor_of(named, run.request))
+                    .map_or_else(|| named.stream(), |(stream, _)| stream.clone());
+                let known = run.and_then(|run| run.state.ids.get(&stream));
+                if known.is_some_and(|id| excluded.ids.contains(id)) {
+                    listed.withheld.insert(stream);
+                } else if !listed.stopped.iter().any(|(held, _)| *held == stream) {
+                    listed.stopped.push((stream, reason));
+                }
+            }
         }
     }
     listed.early = early;
@@ -315,7 +332,7 @@ fn ask_owed<C: GithubApi + ?Sized>(
         })
         .filter(|named| activity::owed(named, run.request, run.state, run.served))
         .collect();
-    activity::ask_before_hello(&owed, installation, run.asked, (api, governor))
+    activity::ask_before_hello(&owed, run.served, installation, run.asked, (api, governor))
 }
 
 /// Drops `repo`, which the deployment excludes by id, logged by its stream. When
@@ -363,7 +380,7 @@ pub(super) struct Planned {
     pub(super) withheld: BTreeSet<String>,
     pub(super) any_throttled: bool,
     pub(super) listing_unread: Vec<Unread>,
-    /// The streams of `repos`.
+    /// The streams of `repos`, then those of `stopped`.
     pub(super) streams: Vec<String>,
     /// The streams the run could not list ([`unreached_streams`]).
     pub(super) unreached: Vec<String>,
@@ -373,6 +390,9 @@ pub(super) struct Planned {
     pub(super) outside: Option<outside::Plan>,
     /// What the queries before the hello said of the public repositories, for the pre-pass.
     pub(super) early: Early,
+    /// The stream of each public repository GitHub's rate limit stopped the run before it read,
+    /// with the stop's reason, which the run holds as the stop holds a read.
+    pub(super) stopped: Vec<(String, UnreadReason)>,
 }
 
 /// Lists the repositories, or takes the catalog's list when `discovery` may reuse it, finds the
@@ -524,6 +544,7 @@ fn finish_plan(
         warnings: listing_warnings,
         unread: listing_unread,
         early,
+        stopped,
         ..
     } = listed;
     let served_ids = served
@@ -531,7 +552,12 @@ fn finish_plan(
         .filter_map(|named| read_as.get(&named.stream().to_ascii_lowercase()))
         .copied()
         .collect();
-    let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
+    // A public repository the stop held before its read is one the run reads, as its read would be.
+    let streams: Vec<String> = repos
+        .iter()
+        .map(|(_, repo)| stream_id(repo))
+        .chain(stopped.iter().map(|(stream, _)| stream.clone()))
+        .collect();
     let known = Some(&state.ids);
     let unreached = unreached_streams(
         request,
@@ -568,6 +594,7 @@ fn finish_plan(
         state,
         outside,
         early,
+        stopped,
     })
 }
 

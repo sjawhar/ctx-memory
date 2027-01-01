@@ -673,11 +673,21 @@ pub(super) fn held_after_limit(
     reason: UnreadReason,
     previous: Option<Collected>,
 ) -> Result<Collected> {
-    let stream = stream_id(repo);
-    let repository = format!("{}/{}", repo.owner, repo.name);
+    held_stream_after_limit(hold, &stream_id(repo), kept, reason, previous)
+}
+
+/// Holds `stream`, a repository's, as [`held_after_limit`] holds a repository's stream.
+pub(super) fn held_stream_after_limit(
+    hold: &Hold<'_>,
+    stream: &str,
+    kept: Option<u64>,
+    reason: UnreadReason,
+    previous: Option<Collected>,
+) -> Result<Collected> {
+    let repository = stream.strip_prefix("github:").unwrap_or(stream);
     let scheme = hold.request.source.scheme.as_str();
-    let given = Given::read(hold.request, &stream, kept, |number| {
-        excludes_issue(hold.exclusion, scheme, &repository, number)
+    let given = Given::read(hold.request, stream, kept, |number| {
+        excludes_issue(hold.exclusion, scheme, repository, number)
     })?;
     let mut collected = Collected::new(given.cursor);
     collected.skip = given.skip;
@@ -686,7 +696,7 @@ pub(super) fn held_after_limit(
         collected.comment_coverage = previous.comment_coverage;
     }
     if hold.ruled {
-        let unread = Unread::new(Some(&stream), reason, None);
+        let unread = Unread::new(Some(stream), reason, None);
         if !collected.unread.contains(&unread) {
             collected.unread.push(unread);
         }
@@ -694,7 +704,7 @@ pub(super) fn held_after_limit(
     collected.stop = Some(Stop::Throttled);
     collected
         .warnings
-        .push(Stop::Throttled.warning(&stream, None).into());
+        .push(Stop::Throttled.warning(stream, None).into());
     Ok(collected)
 }
 

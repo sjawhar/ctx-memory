@@ -11,6 +11,7 @@ use crate::api::github::{Repo, RepositoryRead};
 
 use super::collect::{Governor, Reader};
 use super::cursor_state::{Position, State};
+use super::events::UnreadReason;
 use super::public::Named;
 use super::records::stream_id;
 use super::{FetchRequest, GithubApi, Message, Warning};
@@ -19,7 +20,8 @@ use super::{FetchRequest, GithubApi, Message, Warning};
 const ACTIVITY_BATCH: usize = 50;
 /// What the pre-pass asks about each repository's issues and pull requests: the newest change to
 /// an issue and to a pull request.
-const ITEM_FIELDS: &str = "issues(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { updatedAt } } \
+const ITEM_FIELDS: &str =
+    "issues(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { updatedAt } } \
      pullRequests(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { updatedAt } }";
 /// What the pre-pass asks about the default branch's head.
 const HEAD_FIELDS: &str = "target { oid ... on Commit { committedDate } }";
@@ -126,8 +128,15 @@ pub(super) fn unchanged_repositories<C: GithubApi + ?Sized>(
     }
     let mut prepass = Prepass::default();
     // Each query that left repositories unanswered, by query: its installation, GitHub's first
-    // error, and those repositories.
-    let mut failed: BTreeMap<usize, (u64, String, Vec<&Repo>)> = BTreeMap::new();
+    // error, how many repositories it left, and how many of those the event store serves.
+    let mut failed: BTreeMap<usize, (u64, String, usize, usize)> = BTreeMap::new();
+    let mut fail = |batch: usize, installation: u64, error: String, from_store: bool| {
+        let entry = failed
+            .entry(batch)
+            .or_insert_with(|| (installation, error, 0, 0));
+        entry.2 += 1;
+        entry.3 += usize::from(from_store);
+    };
     let mut batches = early.batches;
     for (installation, listed) in candidates {
         let mut unasked = Vec::new();
@@ -152,11 +161,12 @@ pub(super) fn unchanged_repositories<C: GithubApi + ?Sized>(
             for (candidate, answer) in batch.iter().zip(answers) {
                 match answer.activity {
                     Ok(activity) => judge(&mut prepass, served, asked, candidate, &activity),
-                    Err(error) => failed
-                        .entry(batches)
-                        .or_insert_with(|| (installation, error, Vec::new()))
-                        .2
-                        .push(candidate.0),
+                    Err(error) => fail(
+                        batches,
+                        installation,
+                        error,
+                        served.contains(&candidate.0.id),
+                    ),
                 }
             }
             batches += 1;
@@ -164,31 +174,36 @@ pub(super) fn unchanged_repositories<C: GithubApi + ?Sized>(
         for (candidate, batch, activity) in answered {
             match activity {
                 Ok(activity) => judge(&mut prepass, served, asked, &candidate, &activity),
-                Err(error) => failed
-                    .entry(batch)
-                    .or_insert_with(|| (installation, error, Vec::new()))
-                    .2
-                    .push(candidate.0),
+                Err(error) => fail(batch, installation, error, served.contains(&candidate.0.id)),
+            }
+        }
+    }
+    // A query before the hello that GitHub's rate limit stopped left its repositories unread,
+    // each held as the stop holds a read ([`Early::stopped`]), and is warned of as any query.
+    if early.stopped.is_some() {
+        for (name, (batch, answer)) in early.names {
+            if let Err(error) = answer.activity {
+                fail(
+                    batch,
+                    early.installation,
+                    error,
+                    early.from_store.contains(&name),
+                );
             }
         }
     }
     // GitHub's errors name the repositories it could not resolve, so only the job log carries
     // them. A repository the event store serves is read from the store all the same, and holds
     // its cursor ([`super::bus::Selection::unconfirmed`]).
-    for (installation, error, unanswered) in failed.into_values() {
-        let from_store = unanswered
-            .iter()
-            .filter(|repo| served.contains(&repo.id))
-            .count();
+    for (installation, error, count, from_store) in failed.into_values() {
         let read = match from_store {
             0 => "each is read through its REST listings".to_owned(),
-            all if all == unanswered.len() => "each is read from the GitHub event store, which serves it, and holds its cursor until GitHub answers".to_owned(),
+            all if all == count => "each is read from the GitHub event store, which serves it, and holds its cursor until GitHub answers".to_owned(),
             some => format!("each is read through its REST listings, except the {some} the GitHub event store serves, which are read from the store and hold their cursors until GitHub answers"),
         };
         let fallback = |why: &str| {
             format!(
-                "installation {installation}: GitHub's GraphQL API did not say when {} repositories last changed, so {read}{why}",
-                unanswered.len()
+                "installation {installation}: GitHub's GraphQL API did not say when {count} repositories last changed, so {read}{why}"
             )
         };
         sink(
@@ -238,8 +253,26 @@ fn judge(
 /// cursor that names it in another case; that cursor is readable; and its stream is settled, or
 /// `served`, the names `public_repositories_from_events` gives, names it.
 pub(super) fn owed(named: &Named, request: &FetchRequest, state: &State, served: &[Named]) -> bool {
+    let Some((key, cursor)) = cursor_of(named, request) else {
+        return false;
+    };
     let stream = named.stream();
-    let cursor = request.cursors.get_key_value(&stream).or_else(|| {
+    let from_events = served
+        .iter()
+        .any(|name| name.stream().eq_ignore_ascii_case(&stream));
+    (from_events || state.settled.get(key) == Some(cursor))
+        && Position::read(Some(cursor), request.window_end, request.backfill_hours).is_ok()
+}
+
+/// The stream and cursor `request` gives the public repository `named`: the cursor of its
+/// stream by the name `public_repositories` gives or, when no cursor names that, the one cursor
+/// that names it in another case.
+pub(super) fn cursor_of<'r>(
+    named: &Named,
+    request: &'r FetchRequest,
+) -> Option<(&'r String, &'r String)> {
+    let stream = named.stream();
+    request.cursors.get_key_value(&stream).or_else(|| {
         let other_case: Vec<_> = request
             .cursors
             .iter()
@@ -249,15 +282,7 @@ pub(super) fn owed(named: &Named, request: &FetchRequest, state: &State, served:
             [only] => Some(*only),
             _ => None,
         }
-    });
-    let Some((key, cursor)) = cursor else {
-        return false;
-    };
-    let from_events = served
-        .iter()
-        .any(|name| name.stream().eq_ignore_ascii_case(&stream));
-    (from_events || state.settled.get(key) == Some(cursor))
-        && Position::read(Some(cursor), request.window_end, request.backfill_hours).is_ok()
+    })
 }
 
 /// What the queries before the run's hello said of the public repositories the pre-pass owes a
@@ -271,8 +296,13 @@ pub(super) struct Early {
     /// The answer on each repository the run reads as a public one, with the query that asked
     /// it, by the repository's id.
     bound: BTreeMap<u64, (usize, Answer)>,
-    /// How many queries it sent.
+    /// How many queries it sent, and with which installation's token.
     batches: usize,
+    installation: u64,
+    /// The names among `names` that the event store serves, as `names` keys them.
+    from_store: BTreeSet<String>,
+    /// Why GitHub's rate limit stopped the run's reads while it asked, when it did.
+    stopped: Option<UnreadReason>,
 }
 
 impl Early {
@@ -291,20 +321,32 @@ impl Early {
             self.bound.insert(id, answer);
         }
     }
+
+    /// Why GitHub's rate limit stopped the run's reads while these queries were asked, when it
+    /// did: the run sends no read after, so each public repository it has not resolved is held
+    /// as the stop holds a repository's read ([`super::collect::held_after_limit`]).
+    pub(super) const fn stopped(&self) -> Option<UnreadReason> {
+        self.stopped
+    }
 }
 
 /// Sends before the run's hello, with `installation`'s token, the pre-pass queries that the run
 /// owes for `names` ([`owed`]), the public repositories it would read with `GET /repos`, each
-/// query also asking what `GET /repos` says of each. An error of GitHub's, for the query or for
-/// one repository, leaves that repository to `GET /repos`; the pre-pass after the hello warns of
-/// it ([`unchanged_repositories`]).
+/// query also asking what `GET /repos` says of each; `served` names those the event store
+/// serves. An error of GitHub's, for the query or for one repository, leaves that repository to
+/// `GET /repos`; the pre-pass after the hello warns of it ([`unchanged_repositories`]).
 pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
     names: &[&Named],
+    served: &[Named],
     installation: u64,
     asked: Asked,
     (api, governor): (&C, &mut Governor),
 ) -> Early {
-    let mut early = Early::default();
+    let mut early = Early {
+        installation,
+        ..Early::default()
+    };
+    let before = Reader::new(api, installation, governor).stop_reason();
     for batch in names.chunks(ACTIVITY_BATCH) {
         let asking: Vec<(&str, &str)> = batch
             .iter()
@@ -317,12 +359,19 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
             true,
         );
         for (named, answer) in batch.iter().zip(answers) {
-            early.names.insert(
-                named.stream().to_ascii_lowercase(),
-                (early.batches, answer),
-            );
+            let name = named.stream().to_ascii_lowercase();
+            if served
+                .iter()
+                .any(|other| other.stream().eq_ignore_ascii_case(&name))
+            {
+                early.from_store.insert(name.clone());
+            }
+            early.names.insert(name, (early.batches, answer));
         }
         early.batches += 1;
+    }
+    if before.is_none() {
+        early.stopped = Reader::new(api, installation, governor).stop_reason();
     }
     early
 }

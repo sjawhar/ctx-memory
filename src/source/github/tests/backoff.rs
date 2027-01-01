@@ -777,6 +777,11 @@ fn a_prepass_stop_logs_throttled_for_each_held_stream() -> Result<()> {
             )),
             "{unread:?}"
         );
+        // Each stream ends as a read the stop held.
+        assert_eq!(
+            stop_label(&fake, &stream)?,
+            Some(UnreadReason::RestThrottled.name())
+        );
     }
     Ok(())
 }

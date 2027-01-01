@@ -190,7 +190,12 @@ fn sent(fake: &FakeGithub) -> BTreeMap<u64, Sent> {
     for (installation, _) in fake.reads.borrow().iter() {
         by.entry(*installation).or_default().rest_other += 1;
     }
-    for (installation, request) in fake.graphql_by.borrow().iter().zip(fake.graphql_log.borrow().iter()) {
+    for (installation, request) in fake
+        .graphql_by
+        .borrow()
+        .iter()
+        .zip(fake.graphql_log.borrow().iter())
+    {
         let counts = by.entry(*installation).or_default();
         if is_fact_query(request) {
             counts.facts += 1;
@@ -214,7 +219,11 @@ fn settled(fake: &FakeGithub, configured: &GithubConfig) -> Result<TestRequest> 
 }
 
 /// Runs `request` and returns what each installation sent.
-fn measure(fake: &FakeGithub, request: &TestRequest, configured: &GithubConfig) -> Result<BTreeMap<u64, Sent>> {
+fn measure(
+    fake: &FakeGithub,
+    request: &TestRequest,
+    configured: &GithubConfig,
+) -> Result<BTreeMap<u64, Sent>> {
     forget(fake);
     let outcome = run(fake, request, configured)?;
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
@@ -263,7 +272,10 @@ fn path_d() -> Result<BTreeMap<u64, Sent>> {
     let base = api_base();
     fake.page(&issue_comments_url(&base, &outside(), 12), page(Vec::new()));
     fake.page(&pull_reviews_url(&base, &outside(), 12), page(Vec::new()));
-    fake.page(&pull_review_comments_url(&base, &outside(), 12), page(Vec::new()));
+    fake.page(
+        &pull_review_comments_url(&base, &outside(), 12),
+        page(Vec::new()),
+    );
     identify(&fake, false);
     measure(&fake, &next, &configured)
 }
@@ -300,7 +312,9 @@ fn requests_per_path_and_installation_stay_within_the_source_before() -> Result<
                 .iter()
                 .find(|(named, id, _)| named == path && id == installation)
                 .map(|(_, _, before)| *before)
-                .with_context(|| format!("no count before for {path}, installation {installation}"))?;
+                .with_context(|| {
+                    format!("no count before for {path}, installation {installation}")
+                })?;
             let before = Sent {
                 public_repos,
                 outside_repos,
@@ -308,10 +322,22 @@ fn requests_per_path_and_installation_stay_within_the_source_before() -> Result<
                 prepass,
                 facts,
             };
-            assert!(counts.rest() <= before.rest(), "{path} {installation}: {counts:?} > {before:?}");
-            assert!(counts.points() <= before.points(), "{path} {installation}: {counts:?} > {before:?}");
-            assert!(counts.total() <= before.total(), "{path} {installation}: {counts:?} > {before:?}");
-            assert_eq!(counts.outside_repos, before.outside_repos, "{path} {installation}");
+            assert!(
+                counts.rest() <= before.rest(),
+                "{path} {installation}: {counts:?} > {before:?}"
+            );
+            assert!(
+                counts.points() <= before.points(),
+                "{path} {installation}: {counts:?} > {before:?}"
+            );
+            assert!(
+                counts.total() <= before.total(),
+                "{path} {installation}: {counts:?} > {before:?}"
+            );
+            assert_eq!(
+                counts.outside_repos, before.outside_repos,
+                "{path} {installation}"
+            );
         }
     }
     for saving in ["a", "d"] {

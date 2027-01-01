@@ -223,7 +223,12 @@ fn a_settled_public_repository_is_resolved_by_the_query_the_run_owes() -> Result
         assert_eq!(read_by_get(&fake), Vec::<String>::new(), "ruled {ruled}");
         assert_eq!(fake.asked(), vec![1], "ruled {ruled}");
         let query = first_query(&fake)?;
-        for field in ["databaseId", "isPrivate", "nameWithOwner", "defaultBranchRef { name"] {
+        for field in [
+            "databaseId",
+            "isPrivate",
+            "nameWithOwner",
+            "defaultBranchRef { name",
+        ] {
             assert!(query.contains(field), "ruled {ruled}: {query}");
         }
         assert!(!listed_issues(&fake, &subject), "ruled {ruled}");
@@ -345,7 +350,9 @@ fn fifty_names_take_one_query_and_fifty_one_take_two() -> Result<()> {
         assert_eq!(read_by_get(&fake), Vec::<String>::new(), "{count}");
         assert_eq!(fake.asked(), batches, "{count}");
         assert!(
-            subjects.iter().all(|subject| !listed_issues(&fake, subject)),
+            subjects
+                .iter()
+                .all(|subject| !listed_issues(&fake, subject)),
             "{count}"
         );
     }
@@ -510,7 +517,10 @@ fn an_excluded_repository_is_withheld_without_get() -> Result<()> {
     assert_eq!(read_by_get(&fake), Vec::<String>::new());
     assert!(!outcome.streams.contains_key(&stream_id(&subject)));
     assert!(
-        warned(&outcome, "repository 5001, which the deployment excludes by id"),
+        warned(
+            &outcome,
+            "repository 5001, which the deployment excludes by id"
+        ),
         "{:?}",
         outcome.warnings
     );

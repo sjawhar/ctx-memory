@@ -15,7 +15,9 @@
 //! The run's pre-pass owes a query for a repository whose stream is settled, or which the event
 //! store serves: that query goes before the run's hello and also asks what `GET /repos` says of
 //! the repository, so the run sends `GET /repos` only for a repository the pre-pass owes no
-//! query, or whose query did not say all of that ([`super::activity::ask_before_hello`]).
+//! query, or whose query did not say all of that ([`super::activity::ask_before_hello`]). When
+//! GitHub's rate limit stops the run while those queries are asked, no read follows, and each
+//! repository not yet resolved is held as the stop holds a read ([`Public::Stopped`]).
 //!
 //! A repository `public_repositories_from_events` names as well, which must be one
 //! `public_repositories` names, is read from the GitHub event store as an installed one is
@@ -136,6 +138,9 @@ pub(super) enum Public {
     Unreadable(Unread, Warning),
     /// GitHub gave no verdict on it this run: the facts so left unread, and the warning.
     Unanswered(Unread, Warning),
+    /// GitHub's rate limit stopped the run's reads, for this reason, while the pre-pass asked
+    /// before the hello, and before the run read it: its stream is held as the stop holds a read.
+    Stopped(UnreadReason),
 }
 
 /// Where the installations' listings put the repository `stream` names, by name, in any case.
@@ -183,9 +188,14 @@ pub(super) fn resolve<C: GithubApi + ?Sized>(
     }
     let read = match early.read(named) {
         Some(read) => read,
-        None => Reader::new(api, installation, governor)
-            .repository(&named.owner, &named.name)
-            .with_context(|| format!("reading {named}, which public_repositories names"))?,
+        None => {
+            if let Some(reason) = early.stopped() {
+                return Ok(Public::Stopped(reason));
+            }
+            Reader::new(api, installation, governor)
+                .repository(&named.owner, &named.name)
+                .with_context(|| format!("reading {named}, which public_repositories names"))?
+        }
     };
     Ok(match read {
         RepositoryRead::Found { repo, private } => {
@@ -337,6 +347,13 @@ pub(super) fn open_requests_with_api<C: GithubApi + ?Sized>(
                 gap,
                 warning: warning.whole().to_owned(),
             });
+        }
+        Some(Public::Stopped(reason)) => {
+            let gap = Unread::new(Some(&stream), reason, None);
+            let warning = gap.warning(
+                "; GitHub limited the request rate before the repository was read, so it is read by the next run",
+            );
+            return Ok(OpenRequests::Unread { gap, warning });
         }
         None if listed.any_throttled => {
             let gap = Unread::new(Some(&stream), UnreadReason::UnreadRepositoryListing, None);
