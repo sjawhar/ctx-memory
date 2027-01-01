@@ -1,10 +1,10 @@
-//! `scripts/release-pr-status`, which release-plz.yml's job release-pr runs to report ci.yml's
-//! result on the release pull request's head as the commit status `test`. Each test runs the
-//! script by its path, through its own shebang, as the workflow does, with its inputs in the
-//! environment, a stub `gh` and a stub `sleep` first on PATH. The stub `gh` reads its answers from
-//! files: what `run list` finds, what `run view` answers, and how many of the first calls of each
-//! kind fail; it keeps each commit status it set, in order, in `states`. The stub `sleep` returns
-//! at once and keeps each delay it was given in `sleeps`, so the tests pin the waits and limits.
+//! `scripts/release-pr-status`, which sets the commit status `test` on the release pull request's
+//! head for `.github/workflows/release-pr.yml`: `pending` before that workflow calls ci.yml on the
+//! head, then the call's result. Each test runs the script by its path, through its own shebang,
+//! as the workflow does, with its inputs in the environment, a stub `gh` and a stub `sleep` first
+//! on PATH. The stub `gh` answers only a status POST on the head, which it fails as many first
+//! times as `post-fails` says, and refuses any other call; it keeps every call in `calls` and each
+//! status it set in `states`. The stub `sleep` returns at once and keeps each delay in `sleeps`.
 
 mod support;
 
@@ -15,33 +15,18 @@ use anyhow::{Context as _, Result};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
-/// ci.yml's run by hand on this commit, 4242, alone.
-const THIS_RUN: &str =
-    r#"[{"databaseId": 4242, "headSha": "0123456789abcdef0123456789abcdef01234567"}]"#;
-
-/// The newer run of another commit of the branch, 9999, then this commit's, 4242.
-const ANOTHER_FIRST: &str = r#"[{"databaseId": 9999, "headSha": "ffffffffffffffffffffffffffffffffffffffff"}, {"databaseId": 4242, "headSha": "0123456789abcdef0123456789abcdef01234567"}]"#;
-
-/// Another commit's run alone.
-const ANOTHER_ONLY: &str =
-    r#"[{"databaseId": 9999, "headSha": "ffffffffffffffffffffffffffffffffffffffff"}]"#;
+/// The run the statuses link to: the release-plz run, by the run id the job's environment gives.
+const RUN_URL: &str = "https://github.com/example/tree/actions/runs/777";
 
 struct Rig {
     root: support::ScratchDir,
 }
 
 impl Rig {
-    /// `runs` is the JSON list of ci.yml's runs by hand on the branch, newest first, to which
-    /// `run list` applies the script's own `--jq` filter, as gh does; `view` is what `run view`
-    /// answers.
-    fn new(label: &str, runs: &str, view: &str) -> Result<Self> {
+    fn new(label: &str) -> Result<Self> {
         let root = support::scratch(label)?;
-        fs::write(root.join("runs.json"), runs)?;
-        fs::write(root.join("view"), view)?;
-        for name in ["list-fails", "view-fails", "post-fails"] {
-            fs::write(root.join(name), "0")?;
-        }
-        for name in ["post-fails-each", "states", "calls", "sleeps"] {
+        fs::write(root.join("post-fails"), "0")?;
+        for name in ["states", "calls", "sleeps"] {
             fs::write(root.join(name), "")?;
         }
         support::write_executable(
@@ -49,37 +34,14 @@ impl Rig {
             r#"#!/bin/sh
 set -eu
 echo "$*" >> "$FAKE_ROOT/calls"
-# fail <kind>: whether this call is one of the first <kind>-fails calls of its kind, counted.
-fail() {
-  n=$(cat "$FAKE_ROOT/$1-fails")
-  if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$FAKE_ROOT/$1-fails"; return 0; fi
-  return 1
-}
-case "$1 $2" in
-  'workflow run')
-    [ "$*" = 'workflow run ci.yml --repo example/tree --ref release-plz-x' ] || exit 64 ;;
-  'run list')
-    if fail list; then echo 'HTTP 502: Bad Gateway' >&2; exit 1; fi
-    filter='' prev=''
-    for a in "$@"; do [ "$prev" = --jq ] && filter=$a; prev=$a; done
-    [ -n "$filter" ] || exit 64
-    jq -r "$filter" "$FAKE_ROOT/runs.json" ;;
-  'run view')
-    [ "$3" = 4242 ] || exit 64
-    if fail view; then echo 'HTTP 502: Bad Gateway' >&2; exit 1; fi
-    cat "$FAKE_ROOT/view" ;;
-  'api --method')
-    [ "$3 $4" = 'POST repos/example/tree/statuses/0123456789abcdef0123456789abcdef01234567' ] || exit 64
-    state=''
-    for a in "$@"; do case $a in state=*) state=${a#state=} ;; esac; done
-    if fail post; then echo 'HTTP 502: Bad Gateway' >&2; exit 1; fi
-    # post-fails-each: the first POST of each state fails once.
-    if [ -s "$FAKE_ROOT/post-fails-each" ] && ! grep -qx "$state" "$FAKE_ROOT/post-fails-each.seen" 2>/dev/null; then
-      echo "$state" >> "$FAKE_ROOT/post-fails-each.seen"; echo 'HTTP 502: Bad Gateway' >&2; exit 1
-    fi
-    echo "$state" >> "$FAKE_ROOT/states" ;;
-  *) exit 64 ;;
-esac
+[ "$1 $2 $3 $4" = 'api --method POST repos/example/tree/statuses/0123456789abcdef0123456789abcdef01234567' ] || exit 64
+n=$(cat "$FAKE_ROOT/post-fails")
+if [ "$n" -gt 0 ]; then
+  echo $((n - 1)) > "$FAKE_ROOT/post-fails"
+  echo 'HTTP 502: Bad Gateway' >&2
+  exit 1
+fi
+for a in "$@"; do case $a in state=*) echo "${a#state=}" >> "$FAKE_ROOT/states" ;; esac; done
 "#,
         )?;
         support::write_executable(
@@ -89,8 +51,8 @@ esac
         Ok(Self { root })
     }
 
-    fn fails(&self, kind: &str, count: u32) -> Result<()> {
-        fs::write(self.root.join(format!("{kind}-fails")), count.to_string())?;
+    fn post_fails(&self, count: u32) -> Result<()> {
+        fs::write(self.root.join("post-fails"), count.to_string())?;
         Ok(())
     }
 
@@ -101,34 +63,38 @@ esac
             .collect())
     }
 
-    fn calls(&self, prefix: &str) -> Result<usize> {
-        Ok(self
-            .lines("calls")?
-            .iter()
-            .filter(|line| line.starts_with(prefix))
-            .count())
+    fn run(&self, args: &[&str]) -> Result<Output> {
+        self.run_with(args, SHA)
     }
 
-    fn run(&self) -> Result<Output> {
-        Command::new(concat!(
+    fn run_with(&self, args: &[&str], sha: &str) -> Result<Output> {
+        self.command(args, sha)
+            .output()
+            .context("running release-pr-status")
+    }
+
+    /// The script as the workflow runs it, with `args`, its environment and `sha` as SHA.
+    fn command(&self, args: &[&str], sha: &str) -> Command {
+        let mut command = Command::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/scripts/release-pr-status"
-        ))
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                self.root.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
-        .env("FAKE_ROOT", &*self.root)
-        .env("GITHUB_REPOSITORY", "example/tree")
-        .env("GITHUB_SERVER_URL", "https://github.com")
-        .env("BRANCH", "release-plz-x")
-        .env("SHA", SHA)
-        .output()
-        .context("running release-pr-status")
+        ));
+        command
+            .args(args)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    self.root.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("FAKE_ROOT", &*self.root)
+            .env("GITHUB_REPOSITORY", "example/tree")
+            .env("GITHUB_SERVER_URL", "https://github.com")
+            .env("GITHUB_RUN_ID", "777")
+            .env("SHA", sha);
+        command
     }
 }
 
@@ -140,109 +106,99 @@ fn text(output: &Output) -> String {
     )
 }
 
-/// `count` copies of `delay`.
-fn waits(delay: &str, count: usize) -> Vec<String> {
-    vec![delay.to_owned(); count]
+/// The one call the script makes to set `test` to `state` with `description`.
+fn post(state: &str, description: &str) -> String {
+    format!(
+        "api --method POST repos/example/tree/statuses/{SHA} -f state={state} -f context=test \
+         -f description={description} -f target_url={RUN_URL}"
+    )
 }
 
-#[test]
-fn a_passing_run_sets_pending_then_success() -> Result<()> {
-    let rig = Rig::new("release-status-pass", THIS_RUN, "completed success\n")?;
-    let output = rig.run()?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
-    assert_eq!(rig.lines("states")?, ["pending", "success"]);
+/// Runs the script with `arg` and checks the exit code, the one POST it made, and that it read
+/// nothing and waited for nothing.
+fn sets(arg: &str, code: i32, state: &str, description: &str) -> Result<()> {
+    let rig = Rig::new(&format!("release-status-{arg}"))?;
+    let output = rig.run(&[arg])?;
+    assert_eq!(output.status.code(), Some(code), "{}", text(&output));
+    assert_eq!(rig.lines("calls")?, [post(state, description)]);
+    assert_eq!(rig.lines("states")?, [state]);
     assert_eq!(rig.lines("sleeps")?, Vec::<String>::new());
-    assert!(
-        text(&output).contains("https://github.com/example/tree/actions/runs/4242"),
-        "{}",
-        text(&output)
-    );
     Ok(())
 }
 
 #[test]
-fn a_failed_run_sets_failure_and_exits_1() -> Result<()> {
-    let rig = Rig::new("release-status-fail", THIS_RUN, "completed failure\n")?;
-    let output = rig.run()?;
-    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
-    assert_eq!(rig.lines("states")?, ["pending", "failure"]);
-    Ok(())
+fn pending_sets_pending_with_one_post_and_no_read() -> Result<()> {
+    sets("pending", 0, "pending", "ci.yml is running on this commit")
 }
 
 #[test]
-fn a_run_that_never_appears_sets_error_after_30_reads_10_s_apart() -> Result<()> {
-    let rig = Rig::new("release-status-missing", "[]", "completed success\n")?;
-    let output = rig.run()?;
-    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
-    assert_eq!(rig.lines("states")?, ["error"]);
-    assert_eq!(rig.calls("run list")?, 30);
-    assert_eq!(rig.lines("sleeps")?, waits("10", 30));
-    assert!(
-        text(&output).contains("no run of ci.yml appeared"),
-        "{}",
-        text(&output)
-    );
-    Ok(())
+fn a_call_that_passed_sets_success() -> Result<()> {
+    sets("success", 0, "success", "ci.yml passed on this commit")
 }
 
 #[test]
-fn a_run_that_never_ends_sets_error_after_180_reads_30_s_apart() -> Result<()> {
-    let rig = Rig::new("release-status-timeout", THIS_RUN, "in_progress \n")?;
-    let output = rig.run()?;
-    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
-    assert_eq!(rig.lines("states")?, ["pending", "error"]);
-    assert_eq!(rig.calls("run view")?, 180);
-    assert_eq!(rig.lines("sleeps")?, waits("30", 180));
-    Ok(())
+fn a_call_that_failed_sets_failure_and_exits_1() -> Result<()> {
+    sets("failure", 1, "failure", "ci.yml failed on this commit")
 }
 
 #[test]
-fn a_failed_run_list_is_tried_again_after_10_s() -> Result<()> {
-    let rig = Rig::new("release-status-list", THIS_RUN, "completed success\n")?;
-    rig.fails("list", 1)?;
-    let output = rig.run()?;
+fn a_cancelled_or_timed_out_call_sets_error_and_exits_1() -> Result<()> {
+    sets(
+        "cancelled",
+        1,
+        "error",
+        "ci.yml was cancelled or ran past its time limit on this commit",
+    )
+}
+
+#[test]
+fn a_call_that_never_started_sets_error_and_exits_1() -> Result<()> {
+    sets("skipped", 1, "error", "ci.yml did not start on this commit")
+}
+
+/// A result GitHub does not document, or none, still ends `test`, so the pull request never stays
+/// pending.
+#[test]
+fn any_other_result_sets_error_and_exits_1() -> Result<()> {
+    sets(
+        "neutral",
+        1,
+        "error",
+        "ci.yml ended 'neutral' on this commit",
+    )?;
+    sets("", 1, "error", "ci.yml ended '' on this commit")
+}
+
+#[test]
+fn a_failed_status_post_is_tried_again_after_10_s() -> Result<()> {
+    let rig = Rig::new("release-status-post-retry")?;
+    rig.post_fails(1)?;
+    let output = rig.run(&["success"])?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
-    assert_eq!(rig.lines("states")?, ["pending", "success"]);
+    assert_eq!(
+        rig.lines("calls")?,
+        [
+            post("success", "ci.yml passed on this commit"),
+            post("success", "ci.yml passed on this commit")
+        ]
+    );
+    assert_eq!(rig.lines("states")?, ["success"]);
     assert_eq!(rig.lines("sleeps")?, ["10"]);
     Ok(())
 }
 
 #[test]
-fn a_failed_run_view_is_tried_again_after_30_s() -> Result<()> {
-    let rig = Rig::new("release-status-view", THIS_RUN, "completed success\n")?;
-    rig.fails("view", 1)?;
-    let output = rig.run()?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
-    assert_eq!(rig.lines("states")?, ["pending", "success"]);
-    assert_eq!(rig.lines("sleeps")?, ["30"]);
-    Ok(())
-}
-
-#[test]
-fn each_failed_status_post_is_tried_again_after_10_s() -> Result<()> {
-    let rig = Rig::new("release-status-post", THIS_RUN, "completed success\n")?;
-    fs::write(rig.root.join("post-fails-each"), "yes\n")?;
-    let output = rig.run()?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
-    assert_eq!(rig.lines("states")?, ["pending", "success"]);
-    assert_eq!(rig.calls("api --method POST")?, 4);
-    assert_eq!(rig.lines("sleeps")?, ["10", "10"]);
-    Ok(())
-}
-
-#[test]
 fn a_status_post_that_fails_five_times_exits_1() -> Result<()> {
-    let rig = Rig::new(
-        "release-status-post-exhausted",
-        THIS_RUN,
-        "completed success\n",
-    )?;
-    rig.fails("post", 5)?;
-    let output = rig.run()?;
+    let rig = Rig::new("release-status-post-exhausted")?;
+    rig.post_fails(5)?;
+    let output = rig.run(&["pending"])?;
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert_eq!(
+        rig.lines("calls")?,
+        vec![post("pending", "ci.yml is running on this commit"); 5]
+    );
     assert_eq!(rig.lines("states")?, Vec::<String>::new());
-    assert_eq!(rig.calls("api --method POST")?, 5);
-    assert_eq!(rig.lines("sleeps")?, waits("10", 5));
+    assert_eq!(rig.lines("sleeps")?, vec!["10".to_owned(); 5]);
     assert!(
         text(&output).contains("the commit status test could not be set to pending"),
         "{}",
@@ -252,34 +208,27 @@ fn a_status_post_that_fails_five_times_exits_1() -> Result<()> {
 }
 
 #[test]
-fn another_commits_newer_run_is_passed_over_for_this_commits() -> Result<()> {
-    let rig = Rig::new(
-        "release-status-other-first",
-        ANOTHER_FIRST,
-        "completed success\n",
-    )?;
-    let output = rig.run()?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
-    assert_eq!(rig.lines("states")?, ["pending", "success"]);
-    assert!(
-        text(&output).contains("https://github.com/example/tree/actions/runs/4242"),
-        "{}",
-        text(&output)
-    );
-    Ok(())
-}
-
-#[test]
-fn only_another_commits_run_sets_error_after_30_reads() -> Result<()> {
-    let rig = Rig::new(
-        "release-status-other-only",
-        ANOTHER_ONLY,
-        "completed success\n",
-    )?;
-    let output = rig.run()?;
-    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
-    assert_eq!(rig.lines("states")?, ["error"]);
-    assert_eq!(rig.calls("run list")?, 30);
-    assert_eq!(rig.calls("run view")?, 0);
+fn a_missing_or_malformed_input_exits_2_and_calls_nothing() -> Result<()> {
+    let rig = Rig::new("release-status-inputs")?;
+    let mut runs = Vec::new();
+    for (args, sha) in [
+        (&[][..], SHA),
+        (&["success", "failure"][..], SHA),
+        (&["success"][..], "0123456"),
+    ] {
+        runs.push(rig.run_with(args, sha)?);
+    }
+    for (name, value) in [
+        ("GITHUB_REPOSITORY", "example"),
+        ("GITHUB_SERVER_URL", "http://github.com"),
+        ("GITHUB_RUN_ID", "run-777"),
+    ] {
+        let mut command = rig.command(&["success"], SHA);
+        runs.push(command.env(name, value).output()?);
+    }
+    for output in runs {
+        assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    }
+    assert_eq!(rig.lines("calls")?, Vec::<String>::new());
     Ok(())
 }
