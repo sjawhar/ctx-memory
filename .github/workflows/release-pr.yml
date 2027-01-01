@@ -39,7 +39,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # A run whose push main has moved past (it started late or was run again) changes nothing;
-      # the newer push's run, before or after it, does the rest (scripts/release-pr-status says why).
+      # the newer push's run, before or after it, does the rest, unless that push asked GitHub to
+      # start no run (scripts/release-pr-status says why).
       - name: This run's push is main's tip
         id: tip
         run: scripts/release-pr-status tip

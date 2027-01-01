@@ -248,9 +248,10 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-/// `tip` says, from git alone, whether this run's push is still main's tip, the commit the job
-/// checked out. A run whose push main has moved past gets tip=false, which skips the rest of the
-/// job release-pr and, with it, every status the run would set; it calls nothing.
+/// `tip` says, from the local checkout alone, whether this run's push is still main's tip, the
+/// commit the job checked out. A run whose push main has moved past gets tip=false, unless main's
+/// tip asked GitHub to start no run; the repository has no remote and the stub gh takes no call,
+/// so the step sends no request.
 #[test]
 fn a_run_whose_push_main_has_moved_past_sets_nothing() -> Result<()> {
     let rig = Rig::new("release-status-tip")?;
@@ -267,9 +268,8 @@ fn a_run_whose_push_main_has_moved_past_sets_nothing() -> Result<()> {
         &["commit", "-q", "--allow-empty", "-m", "newer push"],
     )?;
     let newer = git(&repo, &["rev-parse", "HEAD"])?;
-    let mut outputs = Vec::new();
-    for (pushed, code) in [(older.as_str(), 0), (newer.as_str(), 0), ("0123456", 2)] {
-        let out = rig.root.join(format!("github-output-{}", outputs.len()));
+    let tip = |pushed: &str| -> Result<(Option<i32>, String)> {
+        let out = rig.root.join("github-output");
         fs::write(&out, "")?;
         let mut command = rig.command(&["tip"], SHA);
         let output = command
@@ -277,11 +277,85 @@ fn a_run_whose_push_main_has_moved_past_sets_nothing() -> Result<()> {
             .env("GITHUB_SHA", pushed)
             .env("GITHUB_OUTPUT", &out)
             .output()?;
-        assert_eq!(output.status.code(), Some(code), "{}", text(&output));
-        outputs.push(fs::read_to_string(&out)?);
-    }
-    assert_eq!(outputs, ["tip=false\n", "tip=true\n", ""]);
+        Ok((output.status.code(), fs::read_to_string(&out)?))
+    };
+    let mut outputs = vec![tip(&older)?, tip(&newer)?, tip("0123456")?];
+    // main's tip asks GitHub to start no run for its push, so no newer run comes.
+    git(
+        &repo,
+        &["commit", "-q", "--allow-empty", "-m", "docs only [skip ci]"],
+    )?;
+    outputs.push(tip(&older)?);
+    let expected = [
+        (0, "tip=false\n"),
+        (0, "tip=true\n"),
+        (2, ""),
+        (0, "tip=true\n"),
+    ];
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|&(code, out)| (Some(code), out.to_owned()))
+        .collect();
+    assert_eq!(outputs, expected);
     assert_eq!(rig.lines("calls")?, Vec::<String>::new());
     assert_eq!(rig.lines("states")?, Vec::<String>::new());
+    Ok(())
+}
+
+/// release-pr.yml as written: in the job release-pr, only the checkout, which keeps no credential,
+/// comes before the tip step, and every step after it runs only while the tip step said tip=true
+/// or, for the pending step, once the package step (gated on it) named the head; ci and status run
+/// only on the head the pending step wrote after `test` was set pending. So a run that started late
+/// or was run again after main moved makes no release-plz write, sets no status and calls nothing.
+#[test]
+fn release_pr_yml_writes_nothing_once_main_has_moved_past() -> Result<()> {
+    let workflow = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/.github/workflows/release-pr.yml"
+    ))?;
+    let (job, later) = workflow
+        .split_once("\n  ci:\n")
+        .context("release-pr.yml has a job ci")?;
+    let (ci, status) = later
+        .split_once("\n  status:\n")
+        .context("release-pr.yml has a job status")?;
+    let steps: Vec<&str> = job.split("\n      - ").skip(1).collect();
+    let tip = steps
+        .iter()
+        .position(|step| step.contains("run: scripts/release-pr-status tip"))
+        .context("release-pr has a tip step")?;
+    assert_eq!(tip, 1, "only the checkout comes before the tip step");
+    let checkout = steps.first().context("release-pr has steps")?;
+    assert!(
+        checkout.starts_with("uses: actions/checkout@")
+            && checkout.contains("persist-credentials: false")
+    );
+    for step in steps.iter().skip(2) {
+        let gated = step.contains("if: steps.tip.outputs.tip == 'true'")
+            || step.contains("if: steps.package.outputs.branch != ''");
+        assert!(gated, "this step runs after main moved past: {step}");
+    }
+    for id in ["release-plz", "package"] {
+        let step = steps
+            .iter()
+            .find(|step| step.contains(&format!("id: {id}\n")))
+            .with_context(|| format!("release-pr has the step {id}"))?;
+        assert!(
+            step.contains("if: steps.tip.outputs.tip == 'true'"),
+            "{step}"
+        );
+    }
+    assert!(job.contains("sha: ${{ steps.pending.outputs.sha }}"));
+    assert!(job.contains(
+        "scripts/release-pr-status pending\n          printf 'sha=%s\\n' \"$SHA\" >> \"$GITHUB_OUTPUT\""
+    ));
+    assert!(
+        ci.contains("if: needs.release-pr.outputs.sha != ''"),
+        "{ci}"
+    );
+    assert!(
+        status.contains("if: always() && needs.release-pr.outputs.sha != ''"),
+        "{status}"
+    );
     Ok(())
 }
