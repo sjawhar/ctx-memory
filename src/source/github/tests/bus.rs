@@ -3316,3 +3316,47 @@ fn a_body_without_the_opening_time_or_the_changes_still_tells_old_text_from_new(
     )?;
     Ok(())
 }
+
+/// GitHub answers `410 Gone` to a read of an issue deleted after its delivery: the issue gives
+/// no record, and the stream stores the rest of the window and moves on. Control: another
+/// refusal of the same read still fails the stream, which keeps its cursor.
+#[test]
+fn a_deleted_issue_github_answers_410_to_does_not_stop_its_stream() -> Result<()> {
+    scenario(
+        "a_deleted_issue_github_answers_410_to_does_not_stop_its_stream",
+        |now| {
+            let mut object = issue(20, &stamp(now - TimeDelta::minutes(3)));
+            if let Some(fields) = object.as_object_mut() {
+                fields.remove("created_at");
+            }
+            let labeled = row(
+                now - TimeDelta::minutes(2),
+                "issue.20",
+                "labeled-20",
+                "issues",
+                json!({"action":"labeled", "issue":object, "repository":repository()}),
+            );
+            (live(now), vec![labeled, commented(now)])
+        },
+        |now| {
+            let answered = |status: u16| -> Result<SourceOutcome> {
+                let (request, git) = fixture(now)?;
+                git.statuses
+                    .borrow_mut()
+                    .insert(object_url("issues/20"), status);
+                run(&git, &request, &config(vec![42], 60, 0))
+            };
+            let read = answered(410)?;
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([format!("{STREAM}#7/comment/8")])
+            );
+            assert!(cursor_of(&read, STREAM)?.is_some());
+            let refused = answered(422)?;
+            let stream = refused.streams.get(STREAM).context("a stream result")?;
+            assert_eq!(stream.status, StreamStatus::Error, "control");
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
