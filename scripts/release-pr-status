@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# scripts/release-pr-status <pending|success|failure|cancelled|skipped>, with GITHUB_REPOSITORY,
-# GITHUB_SERVER_URL, GITHUB_RUN_ID and SHA in its environment (GitHub sets the first three in every
-# job; GH_TOKEN is gh's).
+# scripts/release-pr-status <tip|pending|success|failure|cancelled|skipped>, with GITHUB_REPOSITORY,
+# GITHUB_SERVER_URL, GITHUB_RUN_ID and SHA in its environment, or GITHUB_SHA and GITHUB_OUTPUT for
+# `tip` (GitHub sets all but SHA in every job; GH_TOKEN is gh's).
 #
 # Sets the commit status `test`, the check main requires, on SHA, the release pull request's head,
 # linked to this run. The run release-plz.yml starts on a push to main tests that head with ci.yml,
@@ -19,7 +19,32 @@
 # when `test` is set to pending or success; 1 when ci.yml did not pass or `test` could not be set;
 # 2 when an input is missing or malformed. The retries need `set -e`'s exits around them, so the
 # script sets it.
+#
+# `tip`, the step after the job release-pr checks out main, says whether this run's push
+# (GITHUB_SHA) is still main's tip, the commit checked out (HEAD). GitHub runs the ci.yml of this
+# run's push, so a run whose push main has moved past, one that started late or was run again,
+# would test a head built on newer history with an older ci.yml and, ending last, set `test` from
+# it. Such a run changes nothing: the newer push's run, before or after it, updates the pull
+# request and sets `test`. `tip` writes tip=true or tip=false to GITHUB_OUTPUT, exits 0, and reads
+# nothing from GitHub.
 set -euo pipefail
+
+if [[ $# -eq 1 && $1 == tip ]]; then
+    pushed=${GITHUB_SHA-} out=${GITHUB_OUTPUT-}
+    if ! [[ $pushed =~ ^[0-9a-f]{40}$ && -n $out ]]; then
+        echo 'release-pr-status tip: GITHUB_SHA must name a commit and GITHUB_OUTPUT a file' >&2
+        exit 2
+    fi
+    main=$(git rev-parse HEAD)
+    if [[ $main == "$pushed" ]]; then
+        echo "this run's push, $pushed, is main's tip: this run updates the release pull request and sets test"
+        echo tip=true >>"$out"
+    else
+        echo "main is at $main, past this run's push, $pushed: that newer push's run updates the release pull request and sets test, so this run changes nothing"
+        echo tip=false >>"$out"
+    fi
+    exit 0
+fi
 
 repo=${GITHUB_REPOSITORY-} server=${GITHUB_SERVER_URL-} run=${GITHUB_RUN_ID-} sha=${SHA-}
 if ! [[ $# -eq 1 && $repo =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ && $server =~ ^https:// && $run =~ ^[0-9]+$ && $sha =~ ^[0-9a-f]{40}$ ]]; then

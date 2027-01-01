@@ -9,6 +9,7 @@
 mod support;
 
 use std::fs;
+use std::path::Path;
 use std::process::{Command, Output};
 
 use anyhow::{Context as _, Result};
@@ -230,5 +231,57 @@ fn a_missing_or_malformed_input_exits_2_and_calls_nothing() -> Result<()> {
         assert_eq!(output.status.code(), Some(2), "{}", text(&output));
     }
     assert_eq!(rig.lines("calls")?, Vec::<String>::new());
+    Ok(())
+}
+
+/// Runs git with `args` in `repo`, with no user or system configuration, and returns its output.
+fn git(repo: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git")
+        .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .context("running git")?;
+    anyhow::ensure!(output.status.success(), "git {args:?}: {}", text(&output));
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+/// `tip` says, from git alone, whether this run's push is still main's tip, the commit the job
+/// checked out. A run whose push main has moved past gets tip=false, which skips the rest of the
+/// job release-pr and, with it, every status the run would set; it calls nothing.
+#[test]
+fn a_run_whose_push_main_has_moved_past_sets_nothing() -> Result<()> {
+    let rig = Rig::new("release-status-tip")?;
+    let repo = rig.root.join("main");
+    fs::create_dir(&repo)?;
+    git(&repo, &["init", "--quiet"])?;
+    git(
+        &repo,
+        &["commit", "-q", "--allow-empty", "-m", "older push"],
+    )?;
+    let older = git(&repo, &["rev-parse", "HEAD"])?;
+    git(
+        &repo,
+        &["commit", "-q", "--allow-empty", "-m", "newer push"],
+    )?;
+    let newer = git(&repo, &["rev-parse", "HEAD"])?;
+    let mut outputs = Vec::new();
+    for (pushed, code) in [(older.as_str(), 0), (newer.as_str(), 0), ("0123456", 2)] {
+        let out = rig.root.join(format!("github-output-{}", outputs.len()));
+        fs::write(&out, "")?;
+        let mut command = rig.command(&["tip"], SHA);
+        let output = command
+            .current_dir(&repo)
+            .env("GITHUB_SHA", pushed)
+            .env("GITHUB_OUTPUT", &out)
+            .output()?;
+        assert_eq!(output.status.code(), Some(code), "{}", text(&output));
+        outputs.push(fs::read_to_string(&out)?);
+    }
+    assert_eq!(outputs, ["tip=false\n", "tip=true\n", ""]);
+    assert_eq!(rig.lines("calls")?, Vec::<String>::new());
+    assert_eq!(rig.lines("states")?, Vec::<String>::new());
     Ok(())
 }

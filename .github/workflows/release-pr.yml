@@ -18,8 +18,8 @@ on:
 permissions: {}
 
 jobs:
-  # Checks out main as it is when the job starts, not the push that started the run, so a run that
-  # starts after a newer push's never builds the release branch from older history.
+  # Checks out main as it is when the job starts, and goes on only while that is still this run's
+  # push, so the head is built on the commit whose ci.yml the job ci calls.
   release-pr:
     runs-on: ubuntu-latest
     permissions:
@@ -38,12 +38,19 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
+      # A run whose push main has moved past (it started late or was run again) changes nothing;
+      # the newer push's run, before or after it, does the rest (scripts/release-pr-status says why).
+      - name: This run's push is main's tip
+        id: tip
+        run: scripts/release-pr-status tip
       - name: Install the Rust of rust-toolchain.toml
+        if: steps.tip.outputs.tip == 'true'
         run: |
           rustup toolchain install --no-self-update
           rustup show active-toolchain
       - name: Open or update the release pull request
         id: release-plz
+        if: steps.tip.outputs.tip == 'true'
         uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release-pr
@@ -58,6 +65,7 @@ jobs:
       # environment, never in its config or on a command line, as ci.yml's download step does.
       - name: package.json names the release pull request's version
         id: package
+        if: steps.tip.outputs.tip == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ steps.release-plz.outputs.pr }}
@@ -103,8 +111,7 @@ jobs:
           printf 'sha=%s\n' "$SHA" >> "$GITHUB_OUTPUT"
 
   # ci.yml on the release pull request's head, with main's 90 minutes to finish. GitHub runs the
-  # ci.yml of the commit pushed to main, not the head's; the head holds main's tip when the job
-  # started, so a ci.yml changed in between is run by that newer push's own run, which follows.
+  # ci.yml of this run's push, which release-pr built the head on, so it is the head's ci.yml too.
   ci:
     needs: release-pr
     if: needs.release-pr.outputs.sha != ''
@@ -132,6 +139,7 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          # The commit the call checked out, passed on from release-pr and never read again.
           SHA: ${{ needs.release-pr.outputs.sha }}
           RESULT: ${{ needs.ci.result }}
         run: scripts/release-pr-status "$RESULT"
