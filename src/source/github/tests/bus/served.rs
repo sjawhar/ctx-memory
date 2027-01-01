@@ -1820,8 +1820,8 @@ fn a_silent_store_is_read_through_rest_once_github_answers() -> Result<()> {
 }
 
 /// (a) for a repository the store serves: the pre-pass query the run owes for it also asks
-/// what `GET /repos` says of it, so the run sends one query and no `GET /repos`, and reads the
-/// quiet repository to the lane's end.
+/// what `GET /repos` says of it, so once a run has read the repository the next one sends one
+/// query and no `GET /repos`, and reads the quiet repository to the lane's end.
 #[test]
 fn a_served_repository_is_resolved_by_the_query_the_run_owes() -> Result<()> {
     scenario(
@@ -1836,6 +1836,11 @@ fn a_served_repository_is_resolved_by_the_query_the_run_owes() -> Result<()> {
                 UPSTREAM_ID,
                 false,
             );
+            let first = run(&git, &request, &config)?;
+            assert!(first.error.is_none(), "{:?}", first.error);
+            git.public_reads.borrow_mut().clear();
+            git.graphql_log.borrow_mut().clear();
+            git.graphql_by.borrow_mut().clear();
             let read = run(&git, &request, &config)?;
             assert!(read.error.is_none(), "{:?}", read.error);
             assert!(
@@ -1845,6 +1850,36 @@ fn a_served_repository_is_resolved_by_the_query_the_run_owes() -> Result<()> {
             );
             assert_eq!(git.prepass_queries(), 1);
             assert_eq!(cursor_of(&read, UPSTREAM)?, Some(stamp(live(now))));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// A served repository whose id the state does not know, as on a run with a new state or for
+/// one the deployment excludes by id, whose id the state forgets: the run cannot tell whether
+/// the deployment excludes it, so it asks nothing before the hello and reads it with
+/// `GET /repos`, as before; excluded, it is not read.
+#[test]
+fn a_served_repository_whose_id_the_state_does_not_know_is_read_with_get() -> Result<()> {
+    scenario(
+        "served::a_served_repository_whose_id_the_state_does_not_know_is_read_with_get",
+        |now| (live(now), Vec::new()),
+        |now| {
+            let (request, git, mut config) = served(now, now - TimeDelta::minutes(5), true)?;
+            config.exclude_repository_ids = vec![UPSTREAM_ID];
+            git.changed(&upstream(), "2026-09-01T00:00:00Z");
+            git.identify(
+                "example-upstream/tasks",
+                "example-upstream/tasks",
+                UPSTREAM_ID,
+                false,
+            );
+            let read = run(&git, &request, &config)?;
+            assert!(read.error.is_none(), "{:?}", read.error);
+            assert_eq!(git.public_reads.borrow().len(), 1);
+            assert_eq!(git.prepass_queries(), 0);
+            assert!(!read.streams.contains_key(UPSTREAM));
             Ok(())
         },
     )?;

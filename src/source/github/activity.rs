@@ -90,8 +90,10 @@ impl Asked {
 /// repository quiet while the store holds a delivery its last read did not, which the run reads.
 ///
 /// A repository that a query before the hello answered (`early`, [`ask_before_hello`]) is judged
-/// by that answer and not asked again; one whose query GitHub did not answer is asked as any
-/// other is.
+/// by that answer and not asked again. One whose query GitHub did not answer is read through its
+/// REST listings and not asked again when each name that query asked about is read or left
+/// unread by its `GET /repos`, as a failed query's repositories are; otherwise, when a name in
+/// it did not resolve to a repository the run reads, it is asked as any other is.
 #[allow(
     clippy::too_many_arguments,
     reason = "what the pre-pass asks, of whom, and where it warns"
@@ -121,13 +123,13 @@ pub(super) fn unchanged_repositories<C: GithubApi + ?Sized>(
     let mut prepass = Prepass::default();
     // A query before the hello that GitHub did not answer is warned of as any query is when
     // GitHub's rate limit stopped the run, which holds its repositories as the stop holds a read
-    // ([`Early::stopped`]), or when the run reads each of its names as a repository the pre-pass
-    // asks about: those are read through their REST listings and not asked again, as a failed
-    // query's are. Otherwise the query asked about a name the pre-pass asks nothing of, and the
-    // others are asked again below.
+    // ([`Early::stopped`]), or when each of its names is read, or left unread by its `GET /repos`:
+    // those are read through their REST listings and not asked again, as a failed query's are.
+    // Otherwise the query asked about a name that resolved to no repository the run reads, and
+    // the others are asked again below.
     let mut unanswered: BTreeSet<u64> = BTreeSet::new();
     for failed in &early.failed {
-        let whole = failed.bound.len() == failed.names.len();
+        let whole = failed.bound.len() + failed.unread.len() == failed.names.len();
         if whole || early.stopped.is_some() {
             warn_unanswered(sink, early.installation, &failed.unanswered)?;
         }
@@ -296,7 +298,7 @@ pub(super) fn cursor_of<'r>(
 
 /// What the queries before the run's hello said of the public repositories the pre-pass owes a
 /// query ([`ask_before_hello`]), for the run's reads of those repositories
-/// ([`super::public::resolve`]) and for its pre-pass after the hello ([`unchanged_repositories`]).
+/// ([`super::public::by_read`]) and for its pre-pass after the hello ([`unchanged_repositories`]).
 #[derive(Default)]
 pub(super) struct Early {
     /// The answer on each name not yet bound to a repository, by the lower-case stream of the
@@ -314,11 +316,13 @@ pub(super) struct Early {
 }
 
 /// A query before the hello that GitHub did not answer: why, the lower-case streams of the
-/// names it asked about, and the ids of the repositories the run reads those names as.
+/// names it asked about, the ids of the repositories the run reads those names as, and the
+/// names whose `GET /repos` GitHub did not answer.
 struct EarlyFailure {
     unanswered: Unanswered,
     names: BTreeSet<String>,
     bound: BTreeSet<u64>,
+    unread: BTreeSet<String>,
 }
 
 impl Early {
@@ -342,6 +346,19 @@ impl Early {
             .find(|failed| failed.names.contains(&name))
         {
             failed.bound.insert(id);
+        }
+    }
+
+    /// Notes that GitHub did not answer the `GET /repos` of `named`, a name a query GitHub did
+    /// not answer asked about: as for a name the run reads, that query is not asked again for it.
+    pub(super) fn left_unread(&mut self, named: &Named) {
+        let name = named.stream().to_ascii_lowercase();
+        if let Some(failed) = self
+            .failed
+            .iter_mut()
+            .find(|failed| failed.names.contains(&name))
+        {
+            failed.unread.insert(name);
         }
     }
 
@@ -402,6 +419,7 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
                     .map(|named| named.stream().to_ascii_lowercase())
                     .collect(),
                 bound: BTreeSet::new(),
+                unread: BTreeSet::new(),
             }),
         }
     }

@@ -309,6 +309,34 @@ fn a_failed_query_leaves_each_repository_to_get_and_is_not_sent_again() -> Resul
     Ok(())
 }
 
+/// A failed query with a name whose `GET /repos` GitHub does not answer either: that name says
+/// nothing of a repository the run reads, so the query still counts as the pre-pass's failed
+/// query, and the run asks nothing again, as the pre-pass's one query would have failed.
+#[test]
+fn a_failed_query_whose_other_name_get_fails_too_is_not_sent_again() -> Result<()> {
+    let answered = repo("example-org", "answered");
+    let flaky = repo("example-org", "flaky");
+    let mut fake = public_github(&[&answered, &flaky]);
+    let configured = reading_public(config(vec![1], 600, 2000), &[&answered, &flaky])?;
+    let next = settle(&fake, &configured, &[&answered, &flaky])?;
+    identify_all(&fake, &[&answered, &flaky]);
+    fake.public
+        .insert("example-org/flaky".to_owned(), (502, json!({})));
+    *fake.graphql_errors.borrow_mut() = Some(json!([{"message": "Something went wrong"}]));
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(read_by_get(&fake).contains(&"example-org/answered".to_owned()));
+    assert!(read_by_get(&fake).contains(&"example-org/flaky".to_owned()));
+    assert_eq!(fake.prepass_queries(), 1);
+    assert!(listed_issues(&fake, &answered));
+    assert!(
+        warned(&outcome, "did not say when 2 repositories last changed"),
+        "{:?}",
+        outcome.warnings
+    );
+    Ok(())
+}
+
 /// A name GitHub cannot resolve fails its query whole, as an error in the pre-pass does: each
 /// name it asked is read with `GET /repos`, and the pre-pass after the hello asks only the
 /// repository `GET /repos` found, as before; quiet, that one is read through no REST listing.

@@ -306,6 +306,7 @@ fn read_public<C: GithubApi + ?Sized>(
                 listed.unread.push(gap);
             }
             public::Public::Unanswered(gap, warning) => {
+                early.left_unread(named);
                 listed.any_throttled = true;
                 listed.warnings.push(warning);
                 listed.unread.push(gap);
@@ -332,7 +333,11 @@ fn hold_stopped(
     let known = run.and_then(|run| run.state.ids.get(&stream));
     if known.is_some_and(|id| excluded.ids.contains(id)) {
         listed.withheld.insert(stream);
-    } else if !listed.stopped.iter().any(|held| held.stream == stream) {
+    } else if !listed
+        .stopped
+        .iter()
+        .any(|held| held.stream.eq_ignore_ascii_case(&stream))
+    {
         listed.stopped.push(StoppedRead {
             stream,
             named: named.clone(),
@@ -346,6 +351,9 @@ fn hold_stopped(
 /// that no listing places, whose every pointer `patterns` do not name, and whose stream an
 /// earlier listing did not give an id `excluded` names, once by its lower-case stream
 /// ([`activity::ask_before_hello`]).
+///
+/// It sends none when the state knows no id for the stream of a name it would ask, since the
+/// deployment may exclude that repository, which the pre-pass after the hello would not ask.
 ///
 /// It sends none when a name it does not ask could resolve to a stream the pre-pass after the
 /// hello would ask: a cursor no listing places and no asked name's cursor names, of a stream
@@ -393,13 +401,21 @@ fn ask_owed<C: GithubApi + ?Sized>(
     if could_miss {
         return Early::default();
     }
+    let ids: Option<Vec<u64>> = owed
+        .iter()
+        .map(|named| {
+            activity::cursor_of(named, run.request)
+                .and_then(|(key, _)| run.state.ids.get(key).copied())
+        })
+        .collect();
+    let Some(ids) = ids else {
+        return Early::default();
+    };
     let owed: Vec<&public::Named> = owed
         .into_iter()
-        .filter(|named| {
-            let key = activity::cursor_of(named, run.request).map(|(key, _)| key);
-            !key.and_then(|key| run.state.ids.get(key))
-                .is_some_and(|id| excluded.ids.contains(id))
-        })
+        .zip(ids)
+        .filter(|(_, id)| !excluded.ids.contains(id))
+        .map(|(named, _)| named)
         .collect();
     activity::ask_before_hello(&owed, run.served, installation, run.asked, (api, governor))
 }
