@@ -126,9 +126,15 @@ pub(super) struct FakeGithub {
     pub(super) fact_unauthorized: RefCell<u32>,
     /// Pre-pass queries refused with a token-secret 401 before the fake answers.
     pub(super) prepass_unauthorized: RefCell<u32>,
-    /// Pre-pass queries whose answer is lost in transit, as a gateway error, before the fake
-    /// answers.
-    pub(super) prepass_lost: RefCell<u32>,
+    /// How GitHub answers the next pre-pass query sends, in order, after the rate limits of
+    /// `prepass_throttles` and before the other knobs: each send takes the first entry left.
+    pub(super) prepass_script: RefCell<std::collections::VecDeque<Scripted>>,
+    /// When set to `n`, GitHub refuses each pre-pass query with a token-secret 401 until the
+    /// source has read the token secret more than `n` times, as it refuses a token the minter
+    /// has since replaced.
+    pub(super) prepass_refused_until_read: RefCell<Option<usize>>,
+    /// The installation whose token sent each pre-pass query GitHub answered, in order.
+    pub(super) prepass_answered_by: RefCell<Vec<u64>>,
     /// How many more requests for each URL get no answer before GitHub answers it.
     pub(super) no_answer: RefCell<BTreeMap<String, u32>>,
     /// How many more requests for each URL GitHub refuses with `401`, as it refuses a token from
@@ -495,20 +501,23 @@ impl GithubApi for FakeGithub {
         if !limits.is_empty() {
             return Err(anyhow::Error::new(limits.remove(0)));
         }
-        let mut lost = self.prepass_lost.borrow_mut();
-        if *lost > 0 {
-            *lost -= 1;
-            return Err(crate::api::client::gateway_error(
-                &reqwest::header::HeaderMap::new(),
-                anyhow!("GitHub answered 502 Bad Gateway"),
-            ));
+        if let Some(scripted) = self.prepass_script.borrow_mut().pop_front() {
+            return Err(scripted.error());
         }
-        drop(lost);
         let mut remaining = self.prepass_unauthorized.borrow_mut();
         if *remaining > 0 {
             *remaining -= 1;
             return Err(anyhow!("GitHub answered 401 Unauthorized").context(Unauthorized));
         }
+        drop(remaining);
+        if self
+            .prepass_refused_until_read
+            .borrow()
+            .is_some_and(|read| self.tokens_read_at.borrow().len() <= read)
+        {
+            return Err(Scripted::Refused.error());
+        }
+        self.prepass_answered_by.borrow_mut().push(installation);
         let variables = request
             .get("variables")
             .and_then(Value::as_object)
@@ -571,6 +580,35 @@ impl GithubApi for FakeGithub {
 
     fn readiness_limited(&self, _installation: u64) -> bool {
         self.readiness_limited
+    }
+}
+
+/// How GitHub answers one pre-pass query send without answering the query.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Scripted {
+    /// The answer is lost in transit, as a gateway error.
+    Lost,
+    /// GitHub refuses the token with a 401.
+    Refused,
+    /// GitHub refuses the send with a rate limit a run waits out.
+    Limited,
+}
+
+impl Scripted {
+    fn error(self) -> anyhow::Error {
+        match self {
+            Self::Lost => crate::api::client::gateway_error(
+                &reqwest::header::HeaderMap::new(),
+                anyhow!("GitHub answered 502 Bad Gateway"),
+            ),
+            Self::Refused => anyhow!("GitHub answered 401 Unauthorized").context(Unauthorized),
+            Self::Limited => anyhow::Error::new(crate::api::github::Throttled {
+                status: 403,
+                retry_after: Some(Duration::ZERO),
+                remaining: Some(4000),
+                resource: None,
+            }),
+        }
     }
 }
 

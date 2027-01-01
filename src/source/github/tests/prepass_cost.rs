@@ -1,10 +1,12 @@
-//! The GitHub requests one run sends, per installation, on four paths of a public repository
+//! The GitHub requests one run sends, per installation, on five paths of a public repository
 //! that `public_repositories` names: (a) one the run owes a pre-pass query, (b) one it owes
-//! none, (c) one the query answers in part or leaves out, and (d) one beside the person's item
-//! in an outside repository. Installation 1 reads the public and outside repositories, and
-//! installation 2 lists a repository of its own. Each row is printed, then checked against the
-//! counts the source sent before the pre-pass resolved public repositories ([`BEFORE`]), and on
-//! (a) and (d) against the one `GET /repos` the pre-pass saves.
+//! none, (c) one the query answers in part or leaves out, (d) one beside the person's item in an
+//! outside repository, and (e) path (a) when GitHub does not answer the pre-pass query's sends:
+//! lost answers, a refused token, rate limits. Installation 1 reads the public and outside
+//! repositories, and installation 2 lists a repository of its own. Each row is printed, then
+//! checked against the counts the source sent before the pre-pass resolved public repositories
+//! ([`BEFORE`]), with the sends [`MORE`] names, and on (a) and (d) against the one `GET /repos`
+//! the pre-pass saves.
 
 use super::super::outside::{events_url, search_url};
 use super::fixtures::*;
@@ -27,9 +29,12 @@ struct Sent {
     outside_repos: usize,
     /// Every other REST request.
     rest_other: usize,
-    /// Pre-pass queries, each charged 1 point (a query of at most 50 repositories, each asked
-    /// for the first node of two connections).
+    /// Pre-pass query sends, answered or not: GitHub charges 1 point for a query of at most 50
+    /// repositories, each asked for the first node of two connections, that it runs.
     prepass: usize,
+    /// Pre-pass query sends GitHub answered: each ran, and was charged. A refused send did not
+    /// run; one whose answer was lost may have.
+    answered: usize,
     /// Fact queries.
     facts: usize,
 }
@@ -41,34 +46,78 @@ impl Sent {
         self.public_repos + self.outside_repos + self.rest_other
     }
 
-    /// GraphQL points: 1 a pre-pass query, and 1 a fact query.
-    const fn points(&self) -> usize {
+    /// GraphQL sends, answered or not.
+    const fn graphql(&self) -> usize {
         self.prepass + self.facts
     }
 
-    /// Every request, REST and GraphQL.
+    /// GraphQL points of the queries GitHub answered: 1 a pre-pass query, and 1 a fact query.
+    const fn points(&self) -> usize {
+        self.answered + self.facts
+    }
+
+    /// Every request sent, REST and GraphQL.
     const fn total(&self) -> usize {
-        self.rest() + self.prepass + self.facts
+        self.rest() + self.graphql()
     }
 }
 
 /// What each path sent before the change, by installation: public `GET /repos`, outside
-/// `GET /repos`, other REST (the installation's repository listing among them), pre-pass
-/// queries, fact queries. Measured with this file on the source before the change (0a14277d),
-/// where only the check that (a) and (d) send no public `GET /repos` fails.
-const BEFORE: &[(&str, u64, [usize; 5])] = &[
-    ("a", 1, [1, 0, 1, 1, 0]),
-    ("a", 2, [0, 0, 3, 0, 0]),
-    ("b cold", 1, [1, 0, 2, 0, 0]),
-    ("b cold", 2, [0, 0, 3, 0, 0]),
-    ("b unsettled", 1, [1, 0, 3, 0, 0]),
-    ("b unsettled", 2, [0, 0, 3, 0, 0]),
-    ("c partial", 1, [1, 0, 1, 1, 0]),
-    ("c partial", 2, [0, 0, 3, 0, 0]),
-    ("c left out", 1, [1, 0, 3, 1, 0]),
-    ("c left out", 2, [0, 0, 3, 0, 0]),
-    ("d", 1, [1, 1, 7, 1, 0]),
-    ("d", 2, [0, 0, 2, 0, 0]),
+/// `GET /repos`, other REST (the installation's repository listing among them), pre-pass query
+/// sends, of them those GitHub answered, fact queries. Measured with this file on main before
+/// the change (0ba32c49; the rows of (a) to (d) are the same on 0a14277d), where the checks of
+/// the paths that save a request or take more sends fail.
+const BEFORE: &[(&str, u64, [usize; 6])] = &[
+    ("a", 1, [1, 0, 1, 1, 1, 0]),
+    ("a", 2, [0, 0, 3, 0, 0, 0]),
+    ("b cold", 1, [1, 0, 2, 0, 0, 0]),
+    ("b cold", 2, [0, 0, 3, 0, 0, 0]),
+    ("b unsettled", 1, [1, 0, 3, 0, 0, 0]),
+    ("b unsettled", 2, [0, 0, 3, 0, 0, 0]),
+    ("c partial", 1, [1, 0, 1, 1, 1, 0]),
+    ("c partial", 2, [0, 0, 3, 0, 0, 0]),
+    ("c left out", 1, [1, 0, 3, 1, 1, 0]),
+    ("c left out", 2, [0, 0, 3, 0, 0, 0]),
+    ("d", 1, [1, 1, 7, 1, 1, 0]),
+    ("d", 2, [0, 0, 2, 0, 0, 0]),
+    ("e lost once", 1, [1, 0, 1, 2, 1, 0]),
+    ("e lost once", 2, [0, 0, 3, 0, 0, 0]),
+    ("e lost twice", 1, [1, 0, 1, 3, 1, 0]),
+    ("e lost twice", 2, [0, 0, 3, 0, 0, 0]),
+    ("e lost three times", 1, [1, 0, 3, 3, 0, 0]),
+    ("e lost three times", 2, [0, 0, 3, 0, 0, 0]),
+    ("e lost always", 1, [1, 0, 3, 3, 0, 0]),
+    ("e lost always", 2, [0, 0, 3, 0, 0, 0]),
+    ("e refused token", 1, [1, 0, 1, 2, 1, 0]),
+    ("e refused token", 2, [0, 0, 3, 0, 0, 0]),
+    ("e refused until read", 1, [1, 0, 1, 2, 1, 0]),
+    ("e refused until read", 2, [0, 0, 3, 0, 0, 0]),
+    ("e limit once", 1, [1, 0, 1, 2, 1, 0]),
+    ("e limit once", 2, [0, 0, 3, 0, 0, 0]),
+    ("e limit twice", 1, [1, 0, 1, 2, 0, 0]),
+    ("e limit twice", 2, [0, 0, 1, 0, 0, 0]),
+    ("e limit, lost always", 1, [1, 0, 3, 4, 0, 0]),
+    ("e limit, lost always", 2, [0, 0, 3, 0, 0, 0]),
+    ("e limit, refused token", 1, [1, 0, 1, 3, 1, 0]),
+    ("e limit, refused token", 2, [0, 0, 3, 0, 0, 0]),
+    ("e most", 1, [1, 0, 3, 5, 0, 0]),
+    ("e most", 2, [0, 0, 3, 0, 0, 0]),
+];
+
+/// The GraphQL sends more than [`BEFORE`] that a path of (e) may take with the first
+/// installation's token, where the query before the hello got no answer and the run fell back
+/// to the path before the change: every answer of its three tries lost, whose query after the
+/// hello then takes one try more than before ("e lost always", "e limit, lost always"), or whose
+/// try after them GitHub answered ("e lost three times", where the run reads no REST listing);
+/// a token GitHub refuses until the token secret is read again, refused once more ("e refused
+/// until read"); and the most the query after the hello can take after two lost answers and a
+/// refused token ("e most"). Every other path and installation sends no more than before.
+const MORE: &[(&str, usize)] = &[
+    ("e lost three times", 1),
+    ("e lost always", 1),
+    ("e limit, lost always", 1),
+    ("e refused until read", 1),
+    ("e most", 3),
 ];
 
 fn public() -> Repo {
@@ -175,6 +224,7 @@ fn forget(fake: &FakeGithub) {
     fake.get_log.borrow_mut().clear();
     fake.graphql_log.borrow_mut().clear();
     fake.graphql_by.borrow_mut().clear();
+    fake.prepass_answered_by.borrow_mut().clear();
 }
 
 /// What each installation's token sent since the fake last forgot.
@@ -206,6 +256,9 @@ fn sent(fake: &FakeGithub) -> BTreeMap<u64, Sent> {
         } else {
             counts.prepass += 1;
         }
+    }
+    for installation in fake.prepass_answered_by.borrow().iter() {
+        by.entry(*installation).or_default().answered += 1;
     }
     by
 }
@@ -284,35 +337,79 @@ fn path_d() -> Result<BTreeMap<u64, Sent>> {
     measure(&fake, &next, &configured)
 }
 
+/// Path (a), GitHub answering the measured run's pre-pass query sends as `script` says before
+/// it answers them, and when `until_read`, refusing each with a 401 until the token secret is
+/// read again.
+fn path_e(script: &[Scripted], until_read: bool) -> Result<BTreeMap<u64, Sent>> {
+    let fake = github();
+    let configured = setting(false)?;
+    let next = settled(&fake, &configured)?;
+    identify(&fake, false);
+    fake.prepass_script
+        .borrow_mut()
+        .extend(script.iter().copied());
+    if until_read {
+        *fake.prepass_refused_until_read.borrow_mut() = Some(fake.tokens_read_at.borrow().len());
+    }
+    measure(&fake, &next, &configured)
+}
+
+/// Prints what each installation sent on `path` as the table's rows, as soon as it is measured,
+/// and returns it.
+fn row(path: &'static str, by: BTreeMap<u64, Sent>) -> (&'static str, BTreeMap<u64, Sent>) {
+    for (installation, counts) in &by {
+        println!(
+            "{path} | {installation} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            counts.public_repos,
+            counts.outside_repos,
+            counts.rest_other,
+            counts.prepass,
+            counts.answered,
+            counts.facts,
+            counts.rest(),
+            counts.graphql(),
+            counts.points(),
+            counts.total()
+        );
+    }
+    (path, by)
+}
+
 #[test]
 fn requests_per_path_and_installation_stay_within_the_source_before() -> Result<()> {
-    let rows = [
-        ("a", path_a()?),
-        ("b cold", path_b(false)?),
-        ("b unsettled", path_b(true)?),
-        ("c partial", path_c(false)?),
-        ("c left out", path_c(true)?),
-        ("d", path_d()?),
+    use Scripted::{Limited, Lost, Refused};
+    let always = [Lost; 9];
+    let mut limit_always = vec![Limited];
+    limit_always.extend(always);
+    let most = [
+        Lost, Lost, Refused, Limited, Refused, Lost, Lost, Lost, Lost,
     ];
-    println!("path | installation | GET /repos public | GET /repos outside | other REST | pre-pass queries | fact queries | REST charged | GraphQL points | total");
+    println!("path | installation | GET /repos public | GET /repos outside | other REST | pre-pass sends | answered | fact queries | REST charged | GraphQL sends | GraphQL points answered | total sends");
+    let rows = [
+        row("a", path_a()?),
+        row("b cold", path_b(false)?),
+        row("b unsettled", path_b(true)?),
+        row("c partial", path_c(false)?),
+        row("c left out", path_c(true)?),
+        row("d", path_d()?),
+        row("e lost once", path_e(&[Lost], false)?),
+        row("e lost twice", path_e(&[Lost, Lost], false)?),
+        row("e lost three times", path_e(&[Lost, Lost, Lost], false)?),
+        row("e lost always", path_e(&always, false)?),
+        row("e refused token", path_e(&[Refused], false)?),
+        row("e refused until read", path_e(&[], true)?),
+        row("e limit once", path_e(&[Limited], false)?),
+        row("e limit twice", path_e(&[Limited, Limited], false)?),
+        row("e limit, lost always", path_e(&limit_always, false)?),
+        row(
+            "e limit, refused token",
+            path_e(&[Limited, Refused], false)?,
+        ),
+        row("e most", path_e(&most, false)?),
+    ];
     for (path, by) in &rows {
         for (installation, counts) in by {
-            println!(
-                "{path} | {installation} | {} | {} | {} | {} | {} | {} | {} | {}",
-                counts.public_repos,
-                counts.outside_repos,
-                counts.rest_other,
-                counts.prepass,
-                counts.facts,
-                counts.rest(),
-                counts.points(),
-                counts.total()
-            );
-        }
-    }
-    for (path, by) in &rows {
-        for (installation, counts) in by {
-            let [public_repos, outside_repos, rest_other, prepass, facts] = BEFORE
+            let [public_repos, outside_repos, rest_other, prepass, answered, facts] = BEFORE
                 .iter()
                 .find(|(named, id, _)| named == path && id == installation)
                 .map(|(_, _, before)| *before)
@@ -324,27 +421,43 @@ fn requests_per_path_and_installation_stay_within_the_source_before() -> Result<
                 outside_repos,
                 rest_other,
                 prepass,
+                answered,
                 facts,
             };
+            let more = MORE
+                .iter()
+                .find(|(named, _)| named == path && *installation == 1)
+                .map_or(0, |(_, more)| *more);
             assert!(
                 counts.rest() <= before.rest(),
                 "{path} {installation}: {counts:?} > {before:?}"
             );
             assert!(
-                counts.points() <= before.points(),
-                "{path} {installation}: {counts:?} > {before:?}"
+                counts.points() <= before.points() + more,
+                "{path} {installation}: {counts:?} > {before:?} + {more}"
             );
             assert!(
-                counts.total() <= before.total(),
-                "{path} {installation}: {counts:?} > {before:?}"
+                counts.total() <= before.total() + more,
+                "{path} {installation}: {counts:?} > {before:?} + {more}"
             );
+            assert!(
+                counts.graphql() <= before.graphql() + more,
+                "{path} {installation}: {counts:?} > {before:?} + {more}"
+            );
+            if more > 0 {
+                assert_eq!(
+                    counts.graphql(),
+                    before.graphql() + more,
+                    "{path} {installation}: {counts:?}, {before:?}"
+                );
+            }
             assert_eq!(
                 counts.outside_repos, before.outside_repos,
                 "{path} {installation}"
             );
         }
     }
-    for saving in ["a", "d"] {
+    for saving in ["a", "d", "e lost once", "e lost twice", "e limit once"] {
         let (_, by) = rows
             .iter()
             .find(|(path, _)| *path == saving)

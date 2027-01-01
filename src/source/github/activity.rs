@@ -451,10 +451,10 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
                     .insert(named.stream().to_ascii_lowercase(), answer);
             }
         }
-        Err(Failed { error, .. }) if !stopped && unanswered_once(&error) => {
-            // After an answer lost in transit or a refused token the query is not sent again:
-            // each name is read with `GET /repos` and asked after the hello, as before the
-            // change, with its resends.
+        Err(Failed { error, .. }) if !stopped && falls_back(&error) => {
+            // After answers lost in each of its tries, or a refused token, the query is not sent
+            // again: each name is read with `GET /repos` and asked after the hello, as before the
+            // change.
             eprintln!(
                 "github: the query before the hello got no answer ({error:#}); each repository is read with GET /repos and asked after the hello"
             );
@@ -483,10 +483,11 @@ pub(super) fn ask_before_hello<C: GithubApi + ?Sized>(
     early
 }
 
-/// Whether GitHub gave the query before the hello no answer for a reason the run would send it
-/// again for after the hello: an answer lost in transit, or a refused token. A rate limit the
-/// governor waits out is not one: the query is sent again after it, as any read is.
-fn unanswered_once(error: &anyhow::Error) -> bool {
+/// Whether GitHub gave the query before the hello no answer for a reason the run falls back to
+/// the path before the change for: an answer lost in transit in each try the transport gives it,
+/// or a refused token. A rate limit the governor waits out is not one: the query is sent again
+/// after it, as any read is.
+fn falls_back(error: &anyhow::Error) -> bool {
     crate::api::client::transient(error).is_some()
         || error
             .downcast_ref::<crate::api::github::Unauthorized>()
@@ -536,8 +537,7 @@ impl From<anyhow::Error> for Failed {
 /// Asks GitHub when each of `repos`, `(owner, name)`, last changed, in one query, and with
 /// `identify` what `GET /repos` says of each. Returns each one's answer, in their order, or why
 /// GitHub's answer does not say when every one last changed. With `identify` it asks before the
-/// hello, with no second send after an answer lost in transit or a refused token
-/// ([`Reader::graphql_once`]).
+/// hello, with no second send after a refused token ([`Reader::graphql_before_hello`]).
 fn ask<C: GithubApi + ?Sized>(
     reader: &mut Reader<'_, C>,
     repos: &[(&str, &str)],
@@ -563,7 +563,7 @@ fn ask<C: GithubApi + ?Sized>(
     );
     let request = json!({ "query": query, "variables": variables });
     let answer = if identify {
-        reader.graphql_once(&request)?
+        reader.graphql_before_hello(&request)?
     } else {
         reader.graphql(&request)?
     };

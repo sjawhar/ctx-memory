@@ -1713,11 +1713,12 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         self.graphql_retry(request, None, false, true)
     }
 
-    /// Sends a pre-pass query as [`Self::graphql`] does, but without a second send after an
-    /// answer lost in transit (no whole answer, or a gateway error) or a refused token. After a
-    /// rate limit the governor waits out it is sent again, as any read is, so it takes at most two
-    /// sends: a second refusal returns, and a rate limit that stops the run stops it.
-    pub(super) fn graphql_once(&mut self, request: &Value) -> Result<Value> {
+    /// Sends the query before the hello as [`Self::graphql`] does, with the transport's three
+    /// tries after answers lost in transit and a second send after the rate limit the governor
+    /// waits out, as any read has, but a refused token ends it: the token secret is not read again
+    /// for it and it is not sent again. It takes at most four sends, since a second rate limit in a
+    /// run stops the run.
+    pub(super) fn graphql_before_hello(&mut self, request: &Value) -> Result<Value> {
         self.graphql_retry(request, None, false, false)
     }
 
@@ -1743,7 +1744,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         request: &Value,
         mut budget: Option<&mut FactsBudget>,
         item_query: bool,
-        resend: bool,
+        read_tokens_again: bool,
     ) -> Result<Value> {
         let mut retried = false;
         let mut read_again = false;
@@ -1767,7 +1768,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             match answer {
                 Ok(answer) => return Ok(answer),
                 Err(error) if error.downcast_ref::<Unauthorized>().is_some() => {
-                    if !resend {
+                    if !read_tokens_again {
                         return Err(error);
                     }
                     if read_again {
@@ -1784,9 +1785,6 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 }
                 Err(error) => {
                     let Some(refusal) = error.downcast_ref::<Throttled>() else {
-                        if !resend && crate::api::client::transient(&error).is_some() {
-                            return Err(error);
-                        }
                         let allowed = budget.as_ref().is_none_or(|budget| budget.0 > 0);
                         if retry.again(self.api.transient_retries(), error, allowed)? {
                             continue;
