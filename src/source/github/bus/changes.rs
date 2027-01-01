@@ -304,7 +304,7 @@ struct Item<'a> {
     id: u64,
     object: Option<&'a Value>,
     /// Whether the delivery edited its item's text: an `edited` one whose `changes` names the
-    /// body or the title, or an `edited` one whose body was left out, which shows no `changes`.
+    /// body or the title, or an `edited` one that shows no `changes`.
     edits_text: bool,
 }
 
@@ -324,23 +324,20 @@ impl<'a> Item<'a> {
                 number,
                 id: marker.object_id.parse().unwrap_or(0),
                 object: None,
-                edits_text: marker.action == "edited",
+                edits_text: edits_text(&marker.action, event.body.as_ref()),
             }));
         }
         let Some(body) = &event.body else {
             return Ok(None);
         };
-        let (path, child) = match kind {
-            Kind::Issue => ("issue", None),
-            Kind::Pull => ("pull_request", None),
-            Kind::Comment => ("issue", Some("comment")),
-            Kind::Review => ("pull_request", Some("review")),
-            Kind::ReviewComment => ("pull_request", Some("comment")),
-            Kind::SubIssue if text(body, "action").starts_with("parent_issue_") => {
-                ("sub_issue", None)
-            }
-            Kind::SubIssue => ("parent_issue", None),
-            _ => return Ok(None),
+        let action = text(body, "action");
+        let Some(path) = kind.item_path(action) else {
+            return Ok(None);
+        };
+        let child = match kind {
+            Kind::Comment | Kind::ReviewComment => Some("comment"),
+            Kind::Review => Some("review"),
+            _ => None,
         };
         let item = body
             .get(path)
@@ -355,18 +352,13 @@ impl<'a> Item<'a> {
                 .context("GitHub delivery does not name its follow-up")?,
             None => item,
         };
-        let action = text(body, "action");
-        let edits_text = action == "edited"
-            && body.get("changes").is_some_and(|changes| {
-                changes.get("body").is_some() || changes.get("title").is_some()
-            });
         Ok(Some(Self {
             action,
             kind,
             number,
             id: object.get("id").and_then(Value::as_u64).unwrap_or(0),
             object: Some(object),
-            edits_text,
+            edits_text: edits_text(action, Some(body)),
         }))
     }
 
@@ -400,6 +392,14 @@ impl<'a> Item<'a> {
             kind: LookupKind::Object,
         })
     }
+}
+
+/// Whether an `action` delivery edited its item's text ([`Item::edits_text`]).
+fn edits_text(action: &str, body: Option<&Value>) -> bool {
+    action == "edited"
+        && body
+            .and_then(|body| body.get("changes"))
+            .is_none_or(|changes| changes.get("body").is_some() || changes.get("title").is_some())
 }
 
 struct Push<'a> {

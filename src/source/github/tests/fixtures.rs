@@ -819,6 +819,7 @@ pub(super) fn issue(number: u64, updated: &str) -> Value {
         "title": format!("Issue {number}"),
         "body": "the issue body",
         "user": {"login": "ada", "id": 1},
+        "created_at": updated,
         "updated_at": updated
     })
 }

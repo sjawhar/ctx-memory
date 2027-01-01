@@ -1111,6 +1111,7 @@ fn stale(now: DateTime<Utc>) -> Result<()> {
 
 fn pull(now: DateTime<Utc>) -> Value {
     json!({"number":9, "state":"open", "title":"Example change", "body":"A small change.",
+        "created_at":stamp(now - TimeDelta::minutes(3)),
         "updated_at":stamp(now - TimeDelta::minutes(3)), "html_url":"https://github.com/example-org/tasks/pull/9",
         "user":{"login":"a-dev", "id":12, "type":"User"}, "assignees":[{"login":"a-dev"}],
         "base":{"ref":"main"}, "head":{"sha":AFTER}})
@@ -3225,6 +3226,91 @@ fn an_old_issue_a_label_carries_is_history_and_an_edit_of_its_text_is_new() -> R
             let both = reads.iter().filter(|url| **url == object_url("issues/15"));
             assert_eq!(both.count(), 1, "one read serves both deliveries");
             assert_eq!(read.history, BTreeSet::from([7, 8, 13].map(item)));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// A listener can send an issue's text without the time it was opened, and an `edited` delivery
+/// without its `changes`. The issue is then read alone: a labeled one opened 90 days before is
+/// history, and an edited one is new. So is an old pull request whose body is whole and whose
+/// edit shows no `changes`; one a close carries is history. Controls: an edit whose `changes`
+/// names only the base is history, and the window sends every text. Only the issues are read.
+#[test]
+fn a_body_without_the_opening_time_or_the_changes_still_tells_old_text_from_new() -> Result<()> {
+    scenario(
+        "a_body_without_the_opening_time_or_the_changes_still_tells_old_text_from_new",
+        |now| {
+            let written = now - TimeDelta::minutes(2);
+            let changed = stamp(now - TimeDelta::minutes(3));
+            let old = stamp(now - TimeDelta::days(90));
+            let undated = |action: &str, number: u64| {
+                let mut object = issue(number, &changed);
+                if let Some(fields) = object.as_object_mut() {
+                    fields.remove("created_at");
+                }
+                row(
+                    written,
+                    &format!("issue.{number}"),
+                    &format!("{action}-{number}"),
+                    "issues",
+                    json!({"action":action, "issue":object, "repository":repository()}),
+                )
+            };
+            let old_pull = |action: &str, number: u64, edit: Option<Value>| {
+                let object = with_field(pull(now), "number", json!(number));
+                let body = json!({"action":action, "number":number, "repository":repository(),
+                    "pull_request":with_field(object, "created_at", json!(old))});
+                row(
+                    written,
+                    &format!("pr.{number}"),
+                    &format!("{action}-{number}"),
+                    "pull_request",
+                    match edit {
+                        Some(edit) => with_field(body, "changes", edit),
+                        None => body,
+                    },
+                )
+            };
+            (
+                live(now),
+                vec![
+                    undated("labeled", 20),
+                    undated("edited", 21),
+                    old_pull("edited", 22, None),
+                    old_pull("closed", 23, None),
+                    old_pull("edited", 24, Some(json!({"base":{"ref":{"from":"next"}}}))),
+                ],
+            )
+        },
+        |now| {
+            let (request, git) = fixture(now)?;
+            let old = stamp(now - TimeDelta::days(90));
+            let changed = stamp(now - TimeDelta::minutes(3));
+            for number in [20, 21] {
+                git.page(
+                    &object_url(&format!("issues/{number}")),
+                    page(vec![with_field(
+                        issue(number, &changed),
+                        "created_at",
+                        json!(old),
+                    )]),
+                );
+            }
+            let read = run(&git, &request, &config(vec![42], 60, 0))?;
+            let item = |number: u64| format!("{STREAM}#{number}");
+            assert_eq!(
+                pointers(&read),
+                BTreeSet::from([20, 21, 22, 23, 24].map(item)),
+                "control: the window sends every text"
+            );
+            assert_eq!(read.history, BTreeSet::from([20, 23, 24].map(item)));
+            let reads: BTreeSet<String> = git.get_log.borrow().iter().cloned().collect();
+            assert_eq!(
+                reads,
+                BTreeSet::from([20, 21].map(|number| object_url(&format!("issues/{number}"))))
+            );
             Ok(())
         },
     )?;
