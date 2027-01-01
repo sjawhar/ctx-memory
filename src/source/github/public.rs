@@ -12,6 +12,11 @@
 //! gives no answer on, by no name: GitHub gave no id to check against the excluded ones, so only
 //! the job log names it ([`crate::source::Warning::detail`]).
 //!
+//! The run's pre-pass owes a query for a repository whose stream is settled, or which the event
+//! store serves: that query goes before the run's hello and also asks what `GET /repos` says of
+//! the repository, so the run sends `GET /repos` only for a repository the pre-pass owes no
+//! query, or whose query did not say all of that ([`super::activity::ask_before_hello`]).
+//!
 //! A repository `public_repositories_from_events` names as well, which must be one
 //! `public_repositories` names, is read from the GitHub event store as an installed one is
 //! ([`super::bus::Run::select`]), under the same budgets, reading order, rule, watch list and
@@ -28,6 +33,7 @@ use crate::api::github::{api_base, GithubClient, Repo, RepositoryRead};
 use crate::credentials;
 use crate::source::Warning;
 
+use super::activity::Early;
 use super::collect::{Governor, Reader, RunLimit};
 use super::events::{Unread, UnreadReason};
 use super::planning::{list_repositories, Listed, Patterns};
@@ -133,7 +139,7 @@ pub(super) enum Public {
 }
 
 /// Where the installations' listings put the repository `stream` names, by name, in any case.
-fn placed(listed: &Listed, stream: &str) -> Option<Public> {
+pub(super) fn placed(listed: &Listed, stream: &str) -> Option<Public> {
     if let Some((installation, repo)) = listed
         .repos
         .iter()
@@ -150,10 +156,11 @@ fn placed(listed: &Listed, stream: &str) -> Option<Public> {
 
 /// Resolves `named` against what the installations list: a repository they list by that name
 /// needs no read; one whose every pointer `patterns` name is not read; any other is read with
-/// `installation`'s token, the first configured one. A repository GitHub answers with an id
-/// `excluded` names is [`Public::Excluded`], and one whose every pointer `patterns` name under
-/// the name GitHub gives is [`Public::Covered`], whatever GitHub says of it, so no warning
-/// names either.
+/// `installation`'s token, the first configured one: from what the query before the run's hello
+/// said of it, when that said all of it ([`Early::read`]), or else with `GET /repos`. A
+/// repository GitHub answers with an id `excluded` names is [`Public::Excluded`], and one whose
+/// every pointer `patterns` name under the name GitHub gives is [`Public::Covered`], whatever
+/// GitHub says of it, so no warning names either.
 ///
 /// # Errors
 ///
@@ -164,8 +171,8 @@ pub(super) fn resolve<C: GithubApi + ?Sized>(
     listed: &Listed,
     excluded: &Excluded,
     patterns: &Patterns,
-    api: &C,
-    governor: &mut Governor,
+    (api, governor): (&C, &mut Governor),
+    early: &mut Early,
 ) -> Result<Public> {
     let stream = named.stream();
     if let Some(placed) = placed(listed, &stream) {
@@ -174,9 +181,12 @@ pub(super) fn resolve<C: GithubApi + ?Sized>(
     if patterns.exclude_whole(&named.to_string()) {
         return Ok(Public::Withheld);
     }
-    let read = Reader::new(api, installation, governor)
-        .repository(&named.owner, &named.name)
-        .with_context(|| format!("reading {named}, which public_repositories names"))?;
+    let read = match early.read(named) {
+        Some(read) => read,
+        None => Reader::new(api, installation, governor)
+            .repository(&named.owner, &named.name)
+            .with_context(|| format!("reading {named}, which public_repositories names"))?,
+    };
     Ok(match read {
         RepositoryRead::Found { repo, private } => {
             if let Some((installation, held)) =
@@ -304,7 +314,13 @@ pub(super) fn open_requests_with_api<C: GithubApi + ?Sized>(
         .context("the source names no installation")?;
     let placed = if named {
         Some(resolve(
-            first, &wanted, &listed, excluded, &patterns, api, governor,
+            first,
+            &wanted,
+            &listed,
+            excluded,
+            &patterns,
+            (api, &mut *governor),
+            &mut Early::default(),
         )?)
     } else {
         placed(&listed, &stream)

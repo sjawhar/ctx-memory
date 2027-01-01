@@ -3,10 +3,12 @@
 //! The installations' listings and the reads of the repositories `public_repositories` names
 //! say which repositories a run reads ([`list_repositories`]), which of them the deployment
 //! excludes, and which streams no listing reached while a listing was refused
-//! ([`unreached_streams`]). The person's items outside those repositories are found next
-//! ([`outside_plan`]). [`plan`] sends the hello that declares them, and says which of the
-//! public repositories read that no installation lists the GitHub event store serves
-//! (`public_repositories_from_events`, [`Planned::served_ids`]).
+//! ([`unreached_streams`]). A fetch run reads those public repositories from the pre-pass
+//! queries it owes for them, sent first ([`activity::ask_before_hello`]), where those answer.
+//! The person's items outside those repositories are found next ([`outside_plan`]). [`plan`]
+//! sends the hello that declares them, and says which of the public repositories read that no
+//! installation lists the GitHub event store serves (`public_repositories_from_events`,
+//! [`Planned::served_ids`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,8 +18,9 @@ use crate::api::github::Repo;
 use crate::exclude::Exclusion;
 use crate::source::{content_net, emit_stream, emit_stream_with_stop, Warning, PROTOCOL_VERSION};
 
+use super::activity::{self, Asked, Early};
 use super::collect::{self, Governor, Reader};
-use super::cursor_state::State;
+use super::cursor_state::{Catalog, State};
 use super::events::{Unread, UnreadReason};
 use super::records::stream_id;
 use super::{outside, public, Excluded, FetchRequest, GithubApi, GithubConfig, Message};
@@ -47,6 +50,19 @@ pub(super) struct Listed {
     warnings: Vec<Warning>,
     /// The facts those listings leave unread, each one a warning too.
     unread: Vec<Unread>,
+    /// What the queries before the hello said of the public repositories.
+    early: Early,
+}
+
+/// What a fetch run brings to its listings: the catalog's listings, when the run may reuse them,
+/// and what says which public repositories its pre-pass owes a query ([`activity::owed`]).
+struct RunListing<'a> {
+    cached: Option<&'a Catalog>,
+    request: &'a FetchRequest,
+    state: &'a State,
+    /// The names `public_repositories_from_events` gives.
+    served: &'a [public::Named],
+    asked: Asked,
 }
 
 /// The deployment's pointer patterns, as they fall on a repository's pointers under the source's
@@ -128,8 +144,7 @@ pub(super) fn list_repositories<C: GithubApi + ?Sized>(
         excluded,
         patterns,
         public,
-        api,
-        governor,
+        (api, governor),
         None,
     )
 }
@@ -139,9 +154,8 @@ fn list_with<C: GithubApi + ?Sized>(
     excluded: &Excluded,
     patterns: &Patterns,
     public: &[public::Named],
-    api: &C,
-    governor: &mut Governor,
-    cached: Option<&super::cursor_state::Catalog>,
+    (api, governor): (&C, &mut Governor),
+    run: Option<&RunListing<'_>>,
 ) -> Result<Listed> {
     let mut listed = Listed {
         repos: Vec::new(),
@@ -153,7 +167,9 @@ fn list_with<C: GithubApi + ?Sized>(
         any_throttled: false,
         warnings: Vec::new(),
         unread: Vec::new(),
+        early: Early::default(),
     };
+    let cached = run.and_then(|run| run.cached);
     let mut unidentified = Vec::new();
     for &installation in installations {
         let listing = match cached.and_then(|catalog| catalog.repos.get(&installation)) {
@@ -207,8 +223,21 @@ fn list_with<C: GithubApi + ?Sized>(
         listed.unread.push(gap);
     }
     if let Some(&first) = installations.first() {
+        let mut early = match run {
+            Some(run) => ask_owed(public, &listed, patterns, run, first, (api, &mut *governor)),
+            None => Early::default(),
+        };
         for named in public {
-            match public::resolve(first, named, &listed, excluded, patterns, api, governor)? {
+            let resolved = public::resolve(
+                first,
+                named,
+                &listed,
+                excluded,
+                patterns,
+                (api, &mut *governor),
+                &mut early,
+            )?;
+            match resolved {
                 public::Public::Listed(_, repo) => {
                     listed.public_ids.insert(repo.id);
                 }
@@ -218,6 +247,7 @@ fn list_with<C: GithubApi + ?Sized>(
                     listed.withheld.insert(stream_id(&repo));
                 }
                 public::Public::Read(repo) => {
+                    early.bind(named, repo.id);
                     listed.public_ids.insert(repo.id);
                     listed.uninstalled_ids.insert(repo.id);
                     listed
@@ -236,8 +266,34 @@ fn list_with<C: GithubApi + ?Sized>(
                 }
             }
         }
+        listed.early = early;
     }
     Ok(listed)
+}
+
+/// Sends before the run's hello, with `installation`'s token, the pre-pass queries the run
+/// owes ([`activity::owed`]) for the names of `public` it would read with `GET /repos`: each
+/// that no listing places and whose every pointer `patterns` do not name, once by its
+/// lower-case stream ([`activity::ask_before_hello`]).
+fn ask_owed<C: GithubApi + ?Sized>(
+    public: &[public::Named],
+    listed: &Listed,
+    patterns: &Patterns,
+    run: &RunListing<'_>,
+    installation: u64,
+    (api, governor): (&C, &mut Governor),
+) -> Early {
+    let mut seen = BTreeSet::new();
+    let owed: Vec<&public::Named> = public
+        .iter()
+        .filter(|named| seen.insert(named.stream().to_ascii_lowercase()))
+        .filter(|named| {
+            public::placed(listed, &named.stream()).is_none()
+                && !patterns.exclude_whole(&named.to_string())
+        })
+        .filter(|named| activity::owed(named, run.request, run.state, run.served))
+        .collect();
+    activity::ask_before_hello(&owed, installation, run.asked, (api, governor))
 }
 
 /// Drops `repo`, which the deployment excludes by id, logged by its stream. When
@@ -293,6 +349,8 @@ pub(super) struct Planned {
     /// The person's items outside the listed repositories, which the run reads after them,
     /// when the configuration asks for them and every listing answered whole.
     pub(super) outside: Option<outside::Plan>,
+    /// What the queries before the hello said of the public repositories, for the pre-pass.
+    pub(super) early: Early,
 }
 
 /// Lists the repositories, or takes the catalog's list when `discovery` may reuse it, finds the
@@ -316,14 +374,25 @@ pub(super) fn plan<C: GithubApi + ?Sized>(
         reuse,
     } = discovery;
     let patterns = Patterns::new(request)?;
+    let run = RunListing {
+        cached: if reuse { state.catalog.as_ref() } else { None },
+        request,
+        state: &state,
+        served: &config.public_repositories_from_events,
+        // As the run's rule decides it ([`GithubConfig::rule`]), which only a person names.
+        asked: if config.person_login.is_some() {
+            Asked::ItemsOnly
+        } else {
+            Asked::All
+        },
+    };
     let listed = list_with(
         installations,
         excluded,
         &patterns,
         &config.public_repositories,
-        api,
-        governor,
-        if reuse { state.catalog.as_ref() } else { None },
+        (api, &mut *governor),
+        Some(&run),
     )?;
     if let Some(catalog) = state.catalog.as_mut().filter(|_| reuse && listed.complete) {
         catalog.checked = catalog.checked.max(to);
@@ -432,6 +501,7 @@ fn finish_plan(
         any_throttled,
         warnings: listing_warnings,
         unread: listing_unread,
+        early,
         ..
     } = listed;
     let served_ids = served
@@ -472,6 +542,7 @@ fn finish_plan(
         any_throttled,
         listing_unread,
         streams,
+        early,
         unreached,
         state,
         outside,

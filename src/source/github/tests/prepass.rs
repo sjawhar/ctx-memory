@@ -58,7 +58,9 @@ fn the_ruled_pre_pass_asks_only_issues_and_pull_requests() -> Result<()> {
             "{query}"
         );
         assert_eq!(query.contains("pushedAt"), !ruled, "{query}");
-        assert_eq!(query.contains("defaultBranchRef"), !ruled, "{query}");
+        // The default branch's name, which `GET /repos` says too, is asked under the rule; its
+        // head is not.
+        assert_eq!(query.contains("committedDate"), !ruled, "{query}");
     }
     Ok(())
 }

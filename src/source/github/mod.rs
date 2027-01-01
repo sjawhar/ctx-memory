@@ -39,7 +39,9 @@
 //! For those REST reads the run guards the App's rate limit, which other clients of the App
 //! share, three ways. A GraphQL pre-pass asks, for 50 public repositories a query, when each
 //! last changed, so a repository with nothing new since its stream's stored time costs no REST
-//! request. Request budgets bound the REST reads for the run and for each repository. A floor
+//! request; the queries it owes for the repositories `public_repositories` names go before the
+//! hello and say what `GET /repos` would of each, which the run then does not send. Request
+//! budgets bound the REST reads for the run and for each repository. A floor
 //! under GitHub's reported remaining rate limit bounds the reads for each installation. A
 //! stopped stream keeps where its feed resumes and the time it is stored through
 //! (`<resume>@<stored>`). The next run starts where the whole-run budget stopped, not where a
@@ -561,6 +563,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         unreached,
         mut state,
         outside,
+        early,
     } = planned;
     let rule = config.rule()?;
     let asked = rule.as_ref().map_or(Asked::All, |_| Asked::ItemsOnly);
@@ -576,6 +579,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         &served_ids,
         request,
         &state,
+        early,
         api,
         out.sink,
         asked,
