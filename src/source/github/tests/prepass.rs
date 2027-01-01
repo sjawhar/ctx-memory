@@ -98,3 +98,446 @@ fn an_issue_change_with_no_push_is_read_under_the_rule() -> Result<()> {
     );
     Ok(())
 }
+
+/// Where GitHub's pre-pass says each quiet repository last changed: before every stored time
+/// the tests use.
+const QUIET_SINCE: &str = "2026-09-01T00:00:00Z";
+
+/// The public repositories `example-org/repo-0` to `repo-<count - 1>`.
+fn numbered(count: usize) -> Vec<Repo> {
+    (0..count)
+        .map(|index| repo("example-org", &format!("repo-{index}")))
+        .collect()
+}
+
+/// Forgets what the fake logged, so a test reads only the run after.
+fn clear(fake: &FakeGithub) {
+    fake.public_reads.borrow_mut().clear();
+    fake.graphql_log.borrow_mut().clear();
+    fake.graphql_by.borrow_mut().clear();
+    fake.get_log.borrow_mut().clear();
+    fake.reads.borrow_mut().clear();
+}
+
+/// Runs a fetch of `configured` whose cursors name each of `subjects` at the tests' cursor. Each
+/// is quiet, so the run reads its stream to the end and settles it. Returns the request of the
+/// next run, with the fake's logs cleared.
+fn settle(fake: &FakeGithub, configured: &GithubConfig, subjects: &[&Repo]) -> Result<TestRequest> {
+    for subject in subjects {
+        quiet(fake, subject);
+        fake.changed(subject, QUIET_SINCE);
+    }
+    let first_request = request(
+        subjects
+            .iter()
+            .map(|subject| (stream_id(subject), CURSOR.to_owned()))
+            .collect(),
+    )?;
+    let first = run(fake, &first_request, configured)?;
+    assert!(first.error.is_none(), "{:?}", first.error);
+    let next = next_request(&first_request, &first)?;
+    clear(fake);
+    Ok(next)
+}
+
+/// GitHub's GraphQL API answers each of `subjects` as `GET /repos` does, with the id
+/// [`public_github`] gives it.
+fn identify_all(fake: &FakeGithub, subjects: &[&Repo]) {
+    for (subject, id) in subjects.iter().zip(5001_u64..) {
+        let name = format!("{}/{}", subject.owner, subject.name);
+        fake.identify(&name, &name, id, false);
+    }
+}
+
+/// Each repository the run read with `GET /repos`, in order.
+fn read_by_get(fake: &FakeGithub) -> Vec<String> {
+    fake.public_reads
+        .borrow()
+        .iter()
+        .map(|(_, name)| name.clone())
+        .collect()
+}
+
+/// The text of the first GraphQL query the run sent.
+fn first_query(fake: &FakeGithub) -> Result<String> {
+    fake.graphql_log
+        .borrow()
+        .first()
+        .and_then(|request| request.get("query"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .context("the run sent no GraphQL query")
+}
+
+/// The repository names each GraphQL query asked about, by query.
+fn names_asked(fake: &FakeGithub) -> Vec<Vec<String>> {
+    fake.graphql_log
+        .borrow()
+        .iter()
+        .map(|request| {
+            (0..)
+                .map_while(|index| {
+                    request
+                        .pointer(&format!("/variables/n{index}"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Whether the run listed `subject`'s issues through REST from its stored time.
+fn listed_issues(fake: &FakeGithub, subject: &Repo) -> bool {
+    fake.get_log
+        .borrow()
+        .contains(&issues_url(&api_base(), subject, WINDOW_END))
+}
+
+fn warned(outcome: &SourceOutcome, words: &str) -> bool {
+    outcome
+        .warnings
+        .iter()
+        .any(|warning| warning.message.contains(words))
+}
+
+/// (a) A public repository whose stream is settled is asked about in the pre-pass query the
+/// run owes for it, and that query also asks what `GET /repos` says of the repository: its id,
+/// whether it is private, its name and its default branch. So the run sends no `GET /repos`,
+/// and no other query, and reads the quiet repository through no REST listing, as before.
+#[test]
+fn a_settled_public_repository_is_resolved_by_the_query_the_run_owes() -> Result<()> {
+    for ruled in [false, true] {
+        let subject = repo("example-org", "tasks");
+        let fake = public_github(&[&subject]);
+        let mut configured = reading_public(config(vec![1], 600, 2000), &[&subject])?;
+        if ruled {
+            configured.person_login = Some("example-person".into());
+        }
+        let next = settle(&fake, &configured, &[&subject])?;
+        identify_all(&fake, &[&subject]);
+        let outcome = run(&fake, &next, &configured)?;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(read_by_get(&fake), Vec::<String>::new(), "ruled {ruled}");
+        assert_eq!(fake.asked(), vec![1], "ruled {ruled}");
+        let query = first_query(&fake)?;
+        for field in ["databaseId", "isPrivate", "nameWithOwner", "defaultBranchRef { name"] {
+            assert!(query.contains(field), "ruled {ruled}: {query}");
+        }
+        assert!(!listed_issues(&fake, &subject), "ruled {ruled}");
+        assert_eq!(
+            cursor_of(&outcome, &stream_id(&subject))?.as_deref(),
+            Some(LATER_END)
+        );
+    }
+    Ok(())
+}
+
+/// (b) A public repository the run owes no query is read with `GET /repos` as before, and no
+/// query asks about it: a cold one, which no cursor names, and one whose cursor no earlier run
+/// settled.
+#[test]
+fn a_public_repository_the_run_owes_no_query_is_read_with_get() -> Result<()> {
+    let subject = repo("example-org", "tasks");
+    for cursors in [
+        BTreeMap::new(),
+        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
+    ] {
+        let fake = public_github(&[&subject]);
+        quiet(&fake, &subject);
+        fake.changed(&subject, QUIET_SINCE);
+        identify_all(&fake, &[&subject]);
+        let configured = reading_public(config(vec![1], 600, 2000), &[&subject])?;
+        let outcome = run(&fake, &request(cursors.clone())?, &configured)?;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(read_by_get(&fake), vec!["example-org/tasks"], "{cursors:?}");
+        assert_eq!(fake.prepass_queries(), 0, "{cursors:?}");
+    }
+    Ok(())
+}
+
+/// Of a settled public repository and a cold one, the query asks only about the settled one,
+/// and only the cold one is read with `GET /repos`.
+#[test]
+fn of_a_settled_and_a_cold_repository_only_the_cold_one_is_read_with_get() -> Result<()> {
+    let settled = repo("example-org", "settled");
+    let cold = repo("example-org", "cold");
+    let fake = public_github(&[&settled, &cold]);
+    let next = settle(
+        &fake,
+        &reading_public(config(vec![1], 600, 2000), &[&settled])?,
+        &[&settled],
+    )?;
+    quiet(&fake, &cold);
+    fake.changed(&cold, QUIET_SINCE);
+    identify_all(&fake, &[&settled, &cold]);
+    let both = reading_public(config(vec![1], 600, 2000), &[&settled, &cold])?;
+    let outcome = run(&fake, &next, &both)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(read_by_get(&fake), vec!["example-org/cold"]);
+    assert_eq!(names_asked(&fake), vec![vec!["settled".to_owned()]]);
+    assert!(!listed_issues(&fake, &settled));
+    Ok(())
+}
+
+/// A query GitHub answers with an error that names no repository says nothing of any: each is
+/// read with `GET /repos` and through its REST listings, with the warning as before, and the
+/// run asks nothing again.
+#[test]
+fn a_failed_query_leaves_each_repository_to_get_and_is_not_sent_again() -> Result<()> {
+    let subject = repo("example-org", "tasks");
+    let fake = public_github(&[&subject]);
+    let configured = reading_public(config(vec![1], 600, 2000), &[&subject])?;
+    let next = settle(&fake, &configured, &[&subject])?;
+    identify_all(&fake, &[&subject]);
+    *fake.graphql_errors.borrow_mut() = Some(json!([{"message": "Something went wrong"}]));
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(read_by_get(&fake), vec!["example-org/tasks"]);
+    assert_eq!(fake.prepass_queries(), 1);
+    assert!(listed_issues(&fake, &subject));
+    assert!(
+        warned(&outcome, "did not say when 1 repositories last changed"),
+        "{:?}",
+        outcome.warnings
+    );
+    Ok(())
+}
+
+/// One repository's error does not fail the query: GitHub's error names the repository it could
+/// not resolve, which is read with `GET /repos` and through its REST listings; the other is
+/// resolved by the query and, quiet, read through no REST listing.
+#[test]
+fn one_repositorys_error_leaves_the_others_answered() -> Result<()> {
+    let answered = repo("example-org", "answered");
+    let failed = repo("example-org", "failed");
+    let fake = public_github(&[&answered, &failed]);
+    let configured = reading_public(config(vec![1], 600, 2000), &[&answered, &failed])?;
+    let next = settle(&fake, &configured, &[&answered, &failed])?;
+    identify_all(&fake, &[&answered]);
+    fake.activity.borrow_mut().remove("example-org/failed");
+    *fake.graphql_errors.borrow_mut() = Some(json!([{"type": "NOT_FOUND", "path": ["r1"],
+        "message": "Could not resolve to a Repository with the name 'example-org/failed'."}]));
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(read_by_get(&fake), vec!["example-org/failed"]);
+    assert_eq!(fake.prepass_queries(), 1);
+    assert!(!listed_issues(&fake, &answered));
+    assert!(listed_issues(&fake, &failed));
+    Ok(())
+}
+
+/// 50 settled public repositories take one query and no `GET /repos`; 51 take two queries, of
+/// 50 and of 1, and no `GET /repos`.
+#[test]
+fn fifty_names_take_one_query_and_fifty_one_take_two() -> Result<()> {
+    for (count, batches) in [(50, vec![50]), (51, vec![50, 1])] {
+        let subjects = numbered(count);
+        let refs: Vec<&Repo> = subjects.iter().collect();
+        let fake = public_github(&refs);
+        let configured = reading_public(config(vec![1], 600, 2000), &refs)?;
+        let next = settle(&fake, &configured, &refs)?;
+        identify_all(&fake, &refs);
+        let outcome = run(&fake, &next, &configured)?;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(read_by_get(&fake), Vec::<String>::new(), "{count}");
+        assert_eq!(fake.asked(), batches, "{count}");
+        assert!(
+            subjects.iter().all(|subject| !listed_issues(&fake, subject)),
+            "{count}"
+        );
+    }
+    Ok(())
+}
+
+/// A query holds the names of one installation only: beside a second installation and its own
+/// repository, the 51 public repositories, which the first installation's token reads, take
+/// two queries with that token, and neither names the installed repository.
+#[test]
+fn a_query_asks_one_installations_names() -> Result<()> {
+    let subjects = numbered(51);
+    let refs: Vec<&Repo> = subjects.iter().collect();
+    let installed = Repo {
+        id: 9001,
+        ..repo("example-org", "installed")
+    };
+    let mut fake = public_github(&refs);
+    fake.repos.insert(2, vec![installed.clone()]);
+    let configured = reading_public(config(vec![1, 2], 600, 2000), &refs)?;
+    let mut all = refs.clone();
+    all.push(&installed);
+    let next = settle(&fake, &configured, &all)?;
+    identify_all(&fake, &refs);
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(read_by_get(&fake), Vec::<String>::new());
+    assert_eq!(fake.asked(), vec![50, 1]);
+    assert_eq!(*fake.graphql_by.borrow(), vec![1, 1]);
+    assert!(names_asked(&fake)
+        .iter()
+        .flatten()
+        .all(|name| name != "installed"));
+    Ok(())
+}
+
+/// A partial answer is no answer: a repository whose alias lacks any of the repository's fields,
+/// or whose alias the answer leaves out, is read with `GET /repos` as before; the other is not.
+#[test]
+fn a_repository_the_query_answers_in_part_is_read_with_get() -> Result<()> {
+    for missing in [
+        "databaseId",
+        "isPrivate",
+        "nameWithOwner",
+        "defaultBranchRef",
+        "the alias",
+    ] {
+        let whole = repo("example-org", "whole");
+        let part = repo("example-org", "part");
+        let fake = public_github(&[&whole, &part]);
+        let configured = reading_public(config(vec![1], 600, 2000), &[&whole, &part])?;
+        let next = settle(&fake, &configured, &[&whole, &part])?;
+        identify_all(&fake, &[&whole, &part]);
+        if missing == "the alias" {
+            fake.activity.borrow_mut().remove("example-org/part");
+            fake.identities.borrow_mut().remove("example-org/part");
+        } else if let Some(fields) = fake
+            .identities
+            .borrow_mut()
+            .get_mut("example-org/part")
+            .and_then(Value::as_object_mut)
+        {
+            fields.remove(missing);
+        }
+        if missing == "defaultBranchRef" {
+            if let Some(fields) = fake
+                .activity
+                .borrow_mut()
+                .get_mut("example-org/part")
+                .and_then(Value::as_object_mut)
+            {
+                fields.remove("defaultBranchRef");
+            }
+        }
+        let outcome = run(&fake, &next, &configured)?;
+        assert!(outcome.error.is_none(), "{missing}: {:?}", outcome.error);
+        assert_eq!(read_by_get(&fake), vec!["example-org/part"], "{missing}");
+        assert_eq!(fake.prepass_queries(), 1, "{missing}");
+        assert!(!listed_issues(&fake, &whole), "{missing}");
+        assert!(outcome.streams.contains_key(&stream_id(&part)), "{missing}");
+    }
+    Ok(())
+}
+
+/// A repository renamed since the run that settled its stream: the query asks it by the name
+/// the key gives, GitHub answers it under its new name, and the run reads it under that name,
+/// as the `GET /repos` it no longer sends does.
+#[test]
+fn a_renamed_repository_is_read_under_the_name_the_query_gives() -> Result<()> {
+    let old = repo("example-org", "old-name");
+    let mut fake = public_github(&[&old]);
+    let configured = reading_public(config(vec![1], 600, 2000), &[&old])?;
+    let next = settle(&fake, &configured, &[&old])?;
+    let renamed = Repo {
+        id: 5001,
+        ..repo("example-org", "new-name")
+    };
+    quiet(&fake, &renamed);
+    fake.page(
+        &issues_url(&api_base(), &renamed, "2026-10-26T00:15:00Z"),
+        page(Vec::new()),
+    );
+    fake.public.insert(
+        "example-org/old-name".to_owned(),
+        (
+            200,
+            json!({"id": 5001, "full_name": "example-org/new-name", "private": false}),
+        ),
+    );
+    fake.identify("example-org/old-name", "example-org/new-name", 5001, false);
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(read_by_get(&fake), Vec::<String>::new());
+    assert_eq!(names_asked(&fake), vec![vec!["old-name".to_owned()]]);
+    assert!(outcome.streams.contains_key(&stream_id(&renamed)));
+    assert!(!outcome.streams.contains_key(&stream_id(&old)));
+    Ok(())
+}
+
+/// A repository made private since its stream settled: the query says so, and the run warns of
+/// it and reads none of it, as when `GET /repos` says so, with no `GET /repos`.
+#[test]
+fn a_repository_the_query_answers_private_is_not_read() -> Result<()> {
+    let subject = repo("example-org", "tasks");
+    let mut fake = public_github(&[&subject]);
+    let configured = reading_public(config(vec![1], 600, 2000), &[&subject])?;
+    let next = settle(&fake, &configured, &[&subject])?;
+    fake.public.insert(
+        "example-org/tasks".to_owned(),
+        (
+            200,
+            json!({"id": 5001, "full_name": "example-org/tasks", "private": true}),
+        ),
+    );
+    fake.identify("example-org/tasks", "example-org/tasks", 5001, true);
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(read_by_get(&fake), Vec::<String>::new());
+    assert!(
+        warned(&outcome, "GitHub answers that it is private"),
+        "{:?}",
+        outcome.warnings
+    );
+    assert!(!outcome.streams.contains_key(&stream_id(&subject)));
+    Ok(())
+}
+
+/// A repository whose id the deployment excludes since its stream settled: the query gives the
+/// id, and the run withholds the repository as a listed one is, with no `GET /repos`. One whose
+/// every pointer the deployment's patterns name is neither asked about nor read, as before.
+#[test]
+fn an_excluded_repository_is_withheld_without_get() -> Result<()> {
+    let subject = repo("example-org", "tasks");
+    let fake = public_github(&[&subject]);
+    let configured = reading_public(config(vec![1], 600, 2000), &[&subject])?;
+    let next = settle(&fake, &configured, &[&subject])?;
+    identify_all(&fake, &[&subject]);
+    let mut by_id = reading_public(config(vec![1], 600, 2000), &[&subject])?;
+    by_id.exclude_repository_ids = vec![5001];
+    let outcome = run(&fake, &next, &by_id)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(read_by_get(&fake), Vec::<String>::new());
+    assert!(!outcome.streams.contains_key(&stream_id(&subject)));
+    assert!(
+        warned(&outcome, "repository 5001, which the deployment excludes by id"),
+        "{:?}",
+        outcome.warnings
+    );
+
+    clear(&fake);
+    let mut patterned = next.clone();
+    patterned.exclude = vec!["github:example-org/tasks*".to_owned()];
+    let outcome = run(&fake, &patterned, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(read_by_get(&fake), Vec::<String>::new());
+    assert_eq!(fake.prepass_queries(), 0);
+    assert!(!outcome.streams.contains_key(&stream_id(&subject)));
+    Ok(())
+}
+
+/// A fetch down more than 12 hours resolves each repository once in its first run, by the query
+/// the run owes, with no `GET /repos`.
+#[test]
+fn a_run_after_twelve_hours_down_resolves_each_repository_once() -> Result<()> {
+    let subjects = numbered(3);
+    let refs: Vec<&Repo> = subjects.iter().collect();
+    let fake = public_github(&refs);
+    let configured = reading_public(config(vec![1], 600, 2000), &refs)?;
+    let mut next = settle(&fake, &configured, &refs)?;
+    identify_all(&fake, &refs);
+    next.window_end = at(LATER_END)? + chrono::TimeDelta::hours(13);
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(read_by_get(&fake), Vec::<String>::new());
+    assert_eq!(fake.asked(), vec![3]);
+    Ok(())
+}

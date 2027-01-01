@@ -104,10 +104,16 @@ pub(super) struct FakeGithub {
     /// What the GraphQL API knows of each repository (`owner/name`), as one alias's answer.
     /// A repository with no entry is left out of the answer.
     pub(super) activity: RefCell<BTreeMap<String, Value>>,
+    /// What the GraphQL API says of each repository (`owner/name`, as a query asks it) besides
+    /// when it changed: its id, whether it is private, its name now and its default branch,
+    /// merged into that alias's answer ([`FakeGithub::identify`]).
+    pub(super) identities: RefCell<BTreeMap<String, Value>>,
     /// Errors the GraphQL API answers beside its data, when set.
     pub(super) graphql_errors: RefCell<Option<Value>>,
     /// Every GraphQL request the source sent.
     pub(super) graphql_log: RefCell<Vec<Value>>,
+    /// The installation whose token sent each GraphQL request, in order.
+    pub(super) graphql_by: RefCell<Vec<u64>>,
     /// Fact queries refused as secondary limits, in order.
     pub(super) fact_throttles: RefCell<Vec<crate::api::github::Throttled>>,
     pub(super) fact_throttle_ordinals: RefCell<BTreeMap<usize, crate::api::github::Throttled>>,
@@ -206,6 +212,26 @@ impl FakeGithub {
         {
             target.insert("oid".to_owned(), Value::String(oid.to_owned()));
         }
+    }
+
+    /// The GraphQL API answers a query that asks `asked` (`owner/name`) as GitHub answers
+    /// `GET /repos/<asked>` of a repository it names `answered` now, with `id`, private when
+    /// `private`, whose default branch is `main`.
+    pub(super) fn identify(&self, asked: &str, answered: &str, id: u64, private: bool) {
+        self.identities.borrow_mut().insert(
+            asked.to_owned(),
+            json!({"databaseId": id, "isPrivate": private, "nameWithOwner": answered,
+                "defaultBranchRef": {"name": "main"}}),
+        );
+    }
+
+    /// How many pre-pass queries the source sent, fact queries left out.
+    pub(super) fn prepass_queries(&self) -> usize {
+        self.graphql_log
+            .borrow()
+            .iter()
+            .filter(|request| !is_fact_query(request))
+            .count()
     }
 
     /// How many repositories each GraphQL request asked about.
@@ -433,8 +459,9 @@ impl GithubApi for FakeGithub {
         })
     }
 
-    fn graphql(&self, _installation: u64, request: &Value, _: Instant) -> Result<Value> {
+    fn graphql(&self, installation: u64, request: &Value, _: Instant) -> Result<Value> {
         self.graphql_log.borrow_mut().push(request.clone());
+        self.graphql_by.borrow_mut().push(installation);
         if is_fact_query(request) {
             if let Some(path) = self.unwritable_at_fact_query.borrow_mut().take() {
                 if path.is_file() {
@@ -471,6 +498,10 @@ impl GithubApi for FakeGithub {
             .get("variables")
             .and_then(Value::as_object)
             .context("the request names variables")?;
+        let query = request
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let mut data = serde_json::Map::new();
         for index in 0..variables.len() / 2 {
             let name = |prefix: &str| {
@@ -481,8 +512,16 @@ impl GithubApi for FakeGithub {
                     .to_owned()
             };
             let full = format!("{}/{}", name("o"), name("n"));
-            if let Some(node) = self.activity.borrow().get(&full) {
-                data.insert(format!("r{index}"), node.clone());
+            let node = self.activity.borrow().get(&full).cloned();
+            // GitHub answers only the fields a query asks for.
+            let identity = self
+                .identities
+                .borrow()
+                .get(&full)
+                .filter(|_| query.contains("databaseId"))
+                .cloned();
+            if let Some(node) = merged(node, identity) {
+                data.insert(format!("r{index}"), node);
             }
         }
         let mut answer = json!({ "data": data });
@@ -509,6 +548,26 @@ impl GithubApi for FakeGithub {
     fn readiness_limited(&self, _installation: u64) -> bool {
         self.readiness_limited
     }
+}
+
+/// One alias's answer: what the GraphQL API says of when a repository changed (`activity`) with
+/// what it says of the repository itself (`identity`) merged in, the default branch's fields
+/// together; `None` when it says neither.
+fn merged(activity: Option<Value>, identity: Option<Value>) -> Option<Value> {
+    let Some(Value::Object(identity)) = identity else {
+        return activity;
+    };
+    let mut node = activity.unwrap_or_else(|| json!({}));
+    let fields = node.as_object_mut()?;
+    for (key, value) in identity {
+        match (fields.get_mut(&key), value) {
+            (Some(Value::Object(held)), Value::Object(added)) => held.extend(added),
+            (_, value) => {
+                fields.insert(key, value);
+            }
+        }
+    }
+    Some(node)
 }
 
 /// A repository with no id: a test that excludes repositories by id gives each its own.

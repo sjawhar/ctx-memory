@@ -1818,3 +1818,35 @@ fn a_silent_store_is_read_through_rest_once_github_answers() -> Result<()> {
     )?;
     Ok(())
 }
+
+/// (a) for a repository the store serves: the pre-pass query the run owes for it also asks
+/// what `GET /repos` says of it, so the run sends one query and no `GET /repos`, and reads the
+/// quiet repository to the lane's end.
+#[test]
+fn a_served_repository_is_resolved_by_the_query_the_run_owes() -> Result<()> {
+    scenario(
+        "served::a_served_repository_is_resolved_by_the_query_the_run_owes",
+        |now| (live(now), Vec::new()),
+        |now| {
+            let (request, git, config) = served(now, now - TimeDelta::minutes(5), true)?;
+            git.changed(&upstream(), "2026-09-01T00:00:00Z");
+            git.identify(
+                "example-upstream/tasks",
+                "example-upstream/tasks",
+                UPSTREAM_ID,
+                false,
+            );
+            let read = run(&git, &request, &config)?;
+            assert!(read.error.is_none(), "{:?}", read.error);
+            assert!(
+                git.public_reads.borrow().is_empty(),
+                "{:?}",
+                git.public_reads.borrow()
+            );
+            assert_eq!(git.prepass_queries(), 1);
+            assert_eq!(cursor_of(&read, UPSTREAM)?, Some(stamp(live(now))));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
