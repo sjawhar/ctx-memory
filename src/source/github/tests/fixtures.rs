@@ -172,6 +172,9 @@ pub(super) struct FakeGithub {
     pub(super) public: BTreeMap<String, (u16, Value)>,
     /// Rate refusals of public-repository metadata reads.
     pub(super) public_throttles: RefCell<BTreeMap<String, crate::api::github::Throttled>>,
+    /// How many more reads of each repository by its name (`owner/name`) lose their answer in
+    /// transit, as a gateway error the client tries again.
+    pub(super) public_lost: RefCell<BTreeMap<String, u32>>,
     /// Each read of a repository by its name, with the installation whose token read it.
     pub(super) public_reads: RefCell<Vec<(u64, String)>>,
     /// Each page read, with the installation whose token read it.
@@ -444,6 +447,15 @@ impl GithubApi for FakeGithub {
             .push((installation, full_name.clone()));
         if let Some(refusal) = self.public_throttles.borrow_mut().remove(&full_name) {
             return Err(anyhow::Error::new(refusal));
+        }
+        if let Some(left) = self
+            .public_lost
+            .borrow_mut()
+            .get_mut(&full_name)
+            .filter(|left| **left > 0)
+        {
+            *left -= 1;
+            return Err(Scripted::Lost.error());
         }
         let Some((status, body)) = self.public.get(&full_name) else {
             return Ok(RepositoryRead::Refused(reqwest::StatusCode::NOT_FOUND));

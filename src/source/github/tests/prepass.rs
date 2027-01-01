@@ -351,6 +351,76 @@ fn of_a_settled_and_a_cold_repository_only_the_cold_one_is_read_with_get() -> Re
     Ok(())
 }
 
+/// The query before the hello adds only its own sends: after two answers lost in transit it is
+/// answered on its third try, before the run reads the cold repository, whose `GET /repos` loses
+/// its answer in each of its three tries. Before the change that `GET /repos` came first and
+/// spent the run's tries, so the query after the hello had one try; here the query before the
+/// hello takes its three, and the settled repository's `GET /repos` is not sent.
+#[test]
+fn a_query_before_the_hello_answered_on_its_third_try_adds_only_its_own_sends() -> Result<()> {
+    use Scripted::Lost;
+    let settled = repo("example-org", "settled");
+    let cold = repo("example-org", "cold");
+    let fake = public_github(&[&settled, &cold]);
+    let next = settle(
+        &fake,
+        &reading_public(config(vec![1], 600, 2000), &[&settled])?,
+        &[&settled],
+    )?;
+    quiet(&fake, &cold);
+    fake.changed(&cold, QUIET_SINCE);
+    identify_all(&fake, &[&settled, &cold]);
+    fake.public_lost
+        .borrow_mut()
+        .insert("example-org/cold".to_owned(), 3);
+    fake.prepass_script.borrow_mut().extend([Lost, Lost]);
+    let both = reading_public(config(vec![1], 600, 2000), &[&settled, &cold])?;
+    let outcome = run(&fake, &next, &both)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(names_asked(&fake), vec![vec!["settled".to_owned()]; 3]);
+    assert_eq!(read_by_get(&fake), vec!["example-org/cold"; 3]);
+    Ok(())
+}
+
+/// When GitHub's answers are fixed by the order of the sends, the pre-pass queries send at most
+/// 4 + k more than before the change, k the pre-pass queries after the hello; here k is 1, and
+/// the most, 5 more. Three lost answers end the query before the hello and spend the run's tries,
+/// so the cold repository's `GET /repos`, whose answers are all lost, has one try; the query
+/// after the hello then meets a refused token, reads the token secret again, waits out a rate
+/// limit and is answered: 6 sends. Before the change that `GET /repos` came first and spent the
+/// run's tries, and the query after the hello met the first lost answer with its one try: 1 send.
+#[test]
+fn answers_fixed_by_send_order_cost_at_most_four_sends_more_and_one_per_query_after_the_hello(
+) -> Result<()> {
+    use Scripted::{Limited, Lost, Refused};
+    let settled = repo("example-org", "settled");
+    let cold = repo("example-org", "cold");
+    let fake = public_github(&[&settled, &cold]);
+    let next = settle(
+        &fake,
+        &reading_public(config(vec![1], 600, 2000), &[&settled])?,
+        &[&settled],
+    )?;
+    quiet(&fake, &cold);
+    fake.changed(&cold, QUIET_SINCE);
+    identify_all(&fake, &[&settled, &cold]);
+    fake.public_lost
+        .borrow_mut()
+        .insert("example-org/cold".to_owned(), 9);
+    fake.prepass_script
+        .borrow_mut()
+        .extend([Lost, Lost, Lost, Refused, Limited]);
+    let both = reading_public(config(vec![1], 600, 2000), &[&settled, &cold])?;
+    let outcome = run(&fake, &next, &both)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(names_asked(&fake), vec![vec!["settled".to_owned()]; 6]);
+    assert_eq!(
+        read_by_get(&fake),
+        vec!["example-org/settled", "example-org/cold"]
+    );
+    Ok(())
+}
+
 /// A query GitHub answers with an error that names no repository says nothing of any: each is
 /// read with `GET /repos` and through its REST listings, with the warning as before, and the
 /// run asks nothing again.
@@ -659,14 +729,14 @@ fn a_query_before_the_hello_gets_the_tries_of_a_read_then_leaves_the_run_to_the_
     Ok(())
 }
 
-/// The most sends the pre-pass queries of the first 50 names take in a run, with the first
-/// installation's token: two answers lost in transit and a refused token end the query before the
-/// hello (3 sends), and the query after the hello then takes the most it took before the change:
-/// a rate limit the run waits out, a refused token after which the token secret is read again,
-/// and three tries (5 sends). Before the change the query took 5 sends at most, and 5 on this
-/// script. The script's ninth entry is left over: no ninth send.
+/// After the query before the hello falls back, the query after the hello takes what it takes
+/// before the change, and the query before the hello adds only its own sends, with the first
+/// installation's token: two answers lost in transit and a refused token end the query before
+/// the hello (3 sends), and the query after the hello then takes the most one query takes before
+/// the change: a rate limit the run waits out, a refused token after which the token secret is
+/// read again, and three tries (5 sends). The script's ninth entry is left over: no ninth send.
 #[test]
-fn the_first_names_pre_pass_queries_take_at_most_eight_sends() -> Result<()> {
+fn a_query_before_the_hello_that_falls_back_adds_only_its_own_sends() -> Result<()> {
     use Scripted::{Limited, Lost, Refused};
     let subjects = numbered(2);
     let refs: Vec<&Repo> = subjects.iter().collect();
