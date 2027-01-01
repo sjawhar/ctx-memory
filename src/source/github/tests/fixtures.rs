@@ -455,7 +455,7 @@ impl GithubApi for FakeGithub {
             .filter(|left| **left > 0)
         {
             *left -= 1;
-            return Err(Scripted::Lost.error());
+            return Err(lost_in_transit());
         }
         let Some((status, body)) = self.public.get(&full_name) else {
             return Ok(RepositoryRead::Refused(reqwest::StatusCode::NOT_FOUND));
@@ -513,8 +513,9 @@ impl GithubApi for FakeGithub {
         if !limits.is_empty() {
             return Err(anyhow::Error::new(limits.remove(0)));
         }
-        if let Some(scripted) = self.prepass_script.borrow_mut().pop_front() {
-            return Err(scripted.error());
+        let scripted = self.prepass_script.borrow_mut().pop_front();
+        if let Some(error) = scripted.and_then(Scripted::error) {
+            return Err(error);
         }
         let mut remaining = self.prepass_unauthorized.borrow_mut();
         if *remaining > 0 {
@@ -527,7 +528,7 @@ impl GithubApi for FakeGithub {
             .borrow()
             .is_some_and(|read| self.tokens_read_at.borrow().len() <= read)
         {
-            return Err(Scripted::Refused.error());
+            return Err(refused_token());
         }
         self.prepass_answered_by.borrow_mut().push(installation);
         let variables = request
@@ -595,7 +596,7 @@ impl GithubApi for FakeGithub {
     }
 }
 
-/// How GitHub answers one pre-pass query send without answering the query.
+/// How GitHub answers one pre-pass query send.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Scripted {
     /// The answer is lost in transit, as a gateway error.
@@ -604,24 +605,38 @@ pub(super) enum Scripted {
     Refused,
     /// GitHub refuses the send with a rate limit a run waits out.
     Limited,
+    /// GitHub answers the send as it answers a send the script does not name.
+    Answered,
 }
 
 impl Scripted {
-    fn error(self) -> anyhow::Error {
+    /// The error GitHub answers the send with, or `None` when it answers the send.
+    fn error(self) -> Option<anyhow::Error> {
         match self {
-            Self::Lost => crate::api::client::gateway_error(
-                &reqwest::header::HeaderMap::new(),
-                anyhow!("GitHub answered 502 Bad Gateway"),
-            ),
-            Self::Refused => anyhow!("GitHub answered 401 Unauthorized").context(Unauthorized),
-            Self::Limited => anyhow::Error::new(crate::api::github::Throttled {
+            Self::Lost => Some(lost_in_transit()),
+            Self::Refused => Some(refused_token()),
+            Self::Limited => Some(anyhow::Error::new(crate::api::github::Throttled {
                 status: 403,
                 retry_after: Some(Duration::ZERO),
                 remaining: Some(4000),
                 resource: None,
-            }),
+            })),
+            Self::Answered => None,
         }
     }
+}
+
+/// An answer lost in transit, as a gateway error.
+fn lost_in_transit() -> anyhow::Error {
+    crate::api::client::gateway_error(
+        &reqwest::header::HeaderMap::new(),
+        anyhow!("GitHub answered 502 Bad Gateway"),
+    )
+}
+
+/// GitHub's refusal of the token, with a 401.
+fn refused_token() -> anyhow::Error {
+    anyhow!("GitHub answered 401 Unauthorized").context(Unauthorized)
 }
 
 /// One alias's answer: what the GraphQL API says of when a repository changed (`activity`) with

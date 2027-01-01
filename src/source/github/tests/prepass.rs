@@ -454,6 +454,41 @@ fn answers_fixed_by_send_order_cost_at_most_seven_sends_more_with_two_queries_af
     Ok(())
 }
 
+/// Under send order a repository the query before the change found quiet can be read through its
+/// REST listings, as a repository whose query goes unanswered is read. Among 51 settled names,
+/// the first 50 changed and the last quiet, three lost answers end the query before the hello and
+/// spend the run's tries; the query after the hello of the first 50 is answered, and the query of
+/// the last meets a lost answer with its one try, so the last is listed too. Before the change the
+/// query of the first 50 took the three lost answers, and the query of the last was answered and
+/// found it quiet: only the first 50 were listed. The script's last entry is left over.
+#[test]
+fn under_send_order_a_repository_found_quiet_before_can_be_read_through_rest() -> Result<()> {
+    use Scripted::{Answered, Lost};
+    let subjects = numbered(51);
+    let refs: Vec<&Repo> = subjects.iter().collect();
+    let fake = public_github(&refs);
+    let configured = reading_public(config(vec![1], 600, 2000), &refs)?;
+    let next = settle(&fake, &configured, &refs)?;
+    identify_all(&fake, &refs);
+    let (last, changed) = subjects.split_last().context("51 names")?;
+    for subject in changed {
+        fake.changed(subject, "2026-10-27T00:05:00Z");
+    }
+    fake.prepass_script
+        .borrow_mut()
+        .extend([Lost, Lost, Lost, Answered, Lost, Lost]);
+    let outcome = run(&fake, &next, &configured)?;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(
+        listed_issues(&fake, last),
+        "the quiet repository was not listed"
+    );
+    assert!(changed.iter().all(|subject| listed_issues(&fake, subject)));
+    assert_eq!(fake.asked(), vec![50, 50, 50, 50, 1]);
+    assert_eq!(fake.prepass_script.borrow().len(), 1);
+    Ok(())
+}
+
 /// A query GitHub answers with an error that names no repository says nothing of any: each is
 /// read with `GET /repos` and through its REST listings, with the warning as before, and the
 /// run asks nothing again.
