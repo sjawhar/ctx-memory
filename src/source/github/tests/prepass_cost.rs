@@ -106,17 +106,18 @@ const BEFORE: &[(&str, u64, [usize; 6])] = &[
 
 /// The GraphQL sends more than [`BEFORE`] that a path of (e) takes with the first installation's
 /// token, where the query before the hello got no answer and the run fell back to the path before
-/// the change. Each is at most the query before the hello's own sends. Every answer of its three
-/// tries lost: the run sends the query after the hello once, its one try after the run's tries
-/// are spent ("e lost always", "e limit, lost always"), or GitHub answers that try ("e lost three
-/// times", where the run reads no REST listing). A token GitHub refuses until the token secret is
-/// read again: refused once more ("e refused until read"). Two lost answers and a refused token
-/// (3 sends) before the most one query after the hello takes ("e most"). Every other path and
-/// installation sends no more than before.
+/// the change. Each is at most the query before the hello's own sends, since its tries are its
+/// own. Every answer lost: its three tries more ("e lost always", and "e limit, lost always",
+/// after the rate limit it waits out, the run's one wait as before the change). Three lost
+/// answers, then the query after the hello answered: one send more, as the run before the change
+/// sent three ("e lost three times", where the run reads no REST listing). A token GitHub refuses
+/// until the token secret is read again: refused once more ("e refused until read"). Two lost
+/// answers and a refused token (3 sends) before the most one query after the hello takes ("e
+/// most"). Every other path and installation sends no more than before.
 const MORE: &[(&str, usize)] = &[
     ("e lost three times", 1),
-    ("e lost always", 1),
-    ("e limit, lost always", 1),
+    ("e lost always", 3),
+    ("e limit, lost always", 3),
     ("e refused until read", 1),
     ("e most", 3),
 ];

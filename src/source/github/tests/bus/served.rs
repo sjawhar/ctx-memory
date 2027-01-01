@@ -1822,8 +1822,9 @@ fn a_silent_store_is_read_through_rest_once_github_answers() -> Result<()> {
 /// Under answers fixed by the order of the sends, a repository the event store serves, which
 /// GitHub shows as changed while the store holds nothing of it, can read its REST feed one run
 /// earlier than before the change, and no REST request more over the two runs. Three lost answers
-/// end the query before the hello and spend the run's tries; the query after the hello, sent once,
-/// gets the next answer, which shows the change, and the run reads the REST feed from the cursor.
+/// end the query before the hello, which spends only its own tries; the query after the hello gets
+/// the next answer on its first send, which shows the change, and the run reads the REST feed
+/// from the cursor.
 /// Before the change the same three lost answers ended the query after the hello: the run held
 /// its cursor and read that feed from it in the run after
 /// ([`a_silent_store_is_read_through_rest_once_github_answers`]).

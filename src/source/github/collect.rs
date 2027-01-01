@@ -10,7 +10,7 @@ use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::api::client::{transient, Gateway};
+use crate::api::client::{transient, Gateway, RetryRun};
 use crate::api::github::{
     api_base, Listing, Page, PageKind, Repo, RepositoryRead, RetryRead, Throttled, Unauthorized,
 };
@@ -1710,16 +1710,19 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
 
     /// Sends a pre-pass query under the run's shared secondary-limit state.
     pub(super) fn graphql(&mut self, request: &Value) -> Result<Value> {
-        self.graphql_retry(request, None, false, true)
+        self.graphql_retry(request, None, false, false)
     }
 
     /// Sends the query before the hello as [`Self::graphql`] does, with the transport's three
     /// tries after answers lost in transit and a second send after the rate limit the governor
-    /// waits out, as any read has, but a refused token ends it: the token secret is not read again
-    /// for it and it is not sent again. It takes at most four sends, since a second rate limit in a
-    /// run stops the run.
+    /// waits out, as any read has, but with tries of its own: the answers it loses do not spend
+    /// the tries the run's later reads have, so each read after it has the tries it has before
+    /// the change. The rate limit it waits out is the run's one wait, as the one the pre-pass
+    /// query of the same repositories waits out before the change. A refused token ends it: the
+    /// token secret is not read again for it and it is not sent again. It takes at most four
+    /// sends, since a second rate limit in a run stops the run.
     pub(super) fn graphql_before_hello(&mut self, request: &Value) -> Result<Value> {
-        self.graphql_retry(request, None, false, false)
+        self.graphql_retry(request, None, false, true)
     }
 
     /// Charges each fact query immediately before sending it.
@@ -1728,7 +1731,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         request: &Value,
         budget: &mut FactsBudget,
     ) -> Result<Value> {
-        self.graphql_retry(request, Some(budget), false, true)
+        self.graphql_retry(request, Some(budget), false, false)
     }
 
     pub(super) fn graphql_items(
@@ -1736,22 +1739,44 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         request: &Value,
         budget: &mut FactsBudget,
     ) -> Result<Value> {
-        self.graphql_retry(request, Some(budget), true, true)
+        self.graphql_retry(request, Some(budget), true, false)
     }
 
+    /// Sends `request`, as [`Self::graphql`], [`Self::graphql_before_hello`], a fact query
+    /// (`budget`) or an item query (`item_query`) sends it. A pre-pass query GitHub refuses with
+    /// its GraphQL rate limit spent (remaining 0), or answers with the error a spent limit gives
+    /// ([`rate_limited`]), ends the pre-pass's queries with the installation's token: the run
+    /// sends no later one, since GitHub refuses each until the limit resets.
     fn graphql_retry(
         &mut self,
         request: &Value,
         mut budget: Option<&mut FactsBudget>,
         item_query: bool,
-        read_tokens_again: bool,
+        before_hello: bool,
     ) -> Result<Value> {
+        let prepass = budget.is_none() && !item_query;
+        let own = RetryRun::new();
+        if before_hello && self.api.transient_retries().exhausted() {
+            own.exhaust();
+        }
+        let api = self.api;
+        let tries = if before_hello {
+            &own
+        } else {
+            api.transient_retries()
+        };
         let mut retried = false;
         let mut read_again = false;
         let mut retry = RetryRead::default();
         loop {
             if self.globally_stopped() {
                 bail!("GitHub reads stopped after a secondary rate limit");
+            }
+            if prepass && self.governor.graphql_spent.contains(&self.installation) {
+                bail!(
+                    "GitHub's GraphQL rate limit for installation {} is spent (remaining 0); the run sends it no more pre-pass queries",
+                    self.installation
+                );
             }
             if budget.as_ref().is_some_and(|budget| budget.0 == 0) {
                 return Err(anyhow::Error::new(FactBudgetExhausted));
@@ -1766,9 +1791,14 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 self.graphql_items += u32::from(item_query);
             }
             match answer {
-                Ok(answer) => return Ok(answer),
+                Ok(answer) => {
+                    if prepass && rate_limited(&answer) {
+                        self.governor.graphql_spent.insert(self.installation);
+                    }
+                    return Ok(answer);
+                }
                 Err(error) if error.downcast_ref::<Unauthorized>().is_some() => {
-                    if !read_tokens_again {
+                    if before_hello {
                         return Err(error);
                     }
                     if read_again {
@@ -1786,11 +1816,14 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 Err(error) => {
                     let Some(refusal) = error.downcast_ref::<Throttled>() else {
                         let allowed = budget.as_ref().is_none_or(|budget| budget.0 > 0);
-                        if retry.again(self.api.transient_retries(), error, allowed)? {
+                        if retry.again(tries, error, allowed)? {
                             continue;
                         }
                         return Err(anyhow::Error::new(FactBudgetExhausted));
                     };
+                    if prepass && refusal.remaining == Some(0) {
+                        self.governor.graphql_spent.insert(self.installation);
+                    }
                     if refusal.remaining != Some(0)
                         && budget.as_ref().is_some_and(|budget| budget.0 == 0)
                     {
@@ -2561,6 +2594,22 @@ pub(super) fn secondary_wait(
     (wait <= MAX_WAIT).then_some(wait)
 }
 
+/// Whether a GraphQL answer says the installation's GraphQL rate limit is spent. GitHub answers
+/// a query past that limit with a `200` that carries an error of type `RATE_LIMITED`, beside
+/// `x-ratelimit-remaining: 0` (GitHub's "Rate limits and query limits for the GraphQL API",
+/// "Exceeding the rate limit"). The client reads such a `200` as an answer and keeps only its
+/// body; a `200` that names a secondary rate limit it reads as a refusal instead.
+fn rate_limited(answer: &Value) -> bool {
+    answer
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errors| {
+            errors
+                .iter()
+                .any(|error| error.get("type").and_then(Value::as_str) == Some("RATE_LIMITED"))
+        })
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Limited {
     #[default]
@@ -2614,6 +2663,9 @@ pub(super) struct Governor {
     floor: u32,
     remaining: BTreeMap<u64, BTreeMap<String, u32>>,
     limited: Limited,
+    /// The installations whose GraphQL rate limit a pre-pass query found spent (remaining 0):
+    /// the run sends no later pre-pass query with their tokens ([`Reader::graphql`]).
+    graphql_spent: BTreeSet<u64>,
     /// Sleeps out the run's rate-limit waits and its merge-state pause: `std::thread::sleep` in
     /// a run. A test's governor records them instead, so the test reads which were taken without
     /// a clock. This does not include pauses for transient read failures.
@@ -2636,6 +2688,7 @@ impl Governor {
             floor,
             remaining: BTreeMap::new(),
             limited: Limited::None,
+            graphql_spent: BTreeSet::new(),
             sleep: Box::new(sleep),
         }
     }

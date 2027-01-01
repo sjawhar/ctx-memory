@@ -517,6 +517,9 @@ impl GithubApi for FakeGithub {
         if let Some(error) = scripted.and_then(Scripted::error) {
             return Err(error);
         }
+        if let Some(body) = scripted.and_then(Scripted::body) {
+            return Ok(body);
+        }
         let mut remaining = self.prepass_unauthorized.borrow_mut();
         if *remaining > 0 {
             *remaining -= 1;
@@ -605,6 +608,12 @@ pub(super) enum Scripted {
     Refused,
     /// GitHub refuses the send with a rate limit a run waits out.
     Limited,
+    /// GitHub refuses the send because the installation's GraphQL rate limit is spent
+    /// (remaining 0).
+    Spent,
+    /// GitHub answers the send with a `200` whose error says the installation's GraphQL rate
+    /// limit is spent, as it answers a query past that limit.
+    RateLimited,
     /// GitHub answers the send as it answers a send the script does not name.
     Answered,
 }
@@ -621,7 +630,27 @@ impl Scripted {
                 remaining: Some(4000),
                 resource: None,
             })),
-            Self::Answered => None,
+            Self::Spent => Some(anyhow::Error::new(crate::api::github::Throttled {
+                status: 403,
+                retry_after: None,
+                remaining: Some(0),
+                resource: None,
+            })),
+            Self::RateLimited | Self::Answered => None,
+        }
+    }
+
+    /// The body GitHub answers the send with when the script names it, or `None`.
+    fn body(self) -> Option<Value> {
+        match self {
+            Self::RateLimited => Some(serde_json::json!({
+                "data": null,
+                "errors": [{
+                    "type": "RATE_LIMITED",
+                    "message": "API rate limit exceeded for installation ID 1."
+                }]
+            })),
+            _ => None,
         }
     }
 }
