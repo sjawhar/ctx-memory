@@ -1818,3 +1818,167 @@ fn a_silent_store_is_read_through_rest_once_github_answers() -> Result<()> {
     )?;
     Ok(())
 }
+
+/// Under answers fixed by the order of the sends, a repository the event store serves, which
+/// GitHub shows as changed while the store holds nothing of it, can read its REST feed one run
+/// earlier than before the change, and no REST request more over the two runs. Three lost answers
+/// end the query before the hello, which spends only its own tries; the query after the hello gets
+/// the next answer on its first send, which shows the change, and the run reads the REST feed
+/// from the cursor.
+/// Before the change the same three lost answers ended the query after the hello: the run held
+/// its cursor and read that feed from it in the run after
+/// ([`a_silent_store_is_read_through_rest_once_github_answers`]).
+#[test]
+fn a_silent_store_can_be_read_through_rest_one_run_early_under_send_order() -> Result<()> {
+    scenario(
+        "served::a_silent_store_can_be_read_through_rest_one_run_early_under_send_order",
+        |now| (live(now), Vec::new()),
+        |now| {
+            let cursor = now - TimeDelta::minutes(20);
+            let (request, git, config) = served(now, cursor, true)?;
+            let changed = now - TimeDelta::minutes(8);
+            rest_issue(&git, &[cursor], changed, vec![comment(8, &stamp(changed))]);
+            let first = run(&git, &request, &config)?;
+            assert!(first.records.is_empty(), "{:?}", pointers(&first));
+            assert!(stopped_of(&first, UPSTREAM)?, "the run held its cursor");
+
+            git.changed(&upstream(), &stamp(changed));
+            git.prepass_script.borrow_mut().extend([Scripted::Lost; 3]);
+            let mut next = next_request(&request, &first)?;
+            next.window_end = now;
+            let second = run(&git, &next, &config)?;
+            assert!(second.error.is_none(), "{:?}", second.error);
+            assert!(git.prepass_script.borrow().is_empty());
+            assert_eq!(
+                pointers(&second),
+                BTreeSet::from([format!("{UPSTREAM}#7"), format!("{UPSTREAM}#7/comment/8")])
+            );
+            assert_eq!(
+                rest_feeds(&git)?,
+                [json!({"event":"rest-feed", "stream":UPSTREAM, "why":"store-silent"})]
+            );
+            assert!(!stopped_of(&second, UPSTREAM)?, "the second run stopped");
+            assert_eq!(cursor_of(&second, UPSTREAM)?, Some(stamp(now)));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// (a) for a repository the store serves: the pre-pass query the run owes for it also asks
+/// what `GET /repos` says of it, so once a run has read the repository the next one sends one
+/// query and no `GET /repos`, and reads the quiet repository to the lane's end.
+#[test]
+fn a_served_repository_is_resolved_by_the_query_the_run_owes() -> Result<()> {
+    scenario(
+        "served::a_served_repository_is_resolved_by_the_query_the_run_owes",
+        |now| (live(now), Vec::new()),
+        |now| {
+            let (request, git, config) = served(now, now - TimeDelta::minutes(5), true)?;
+            git.changed(&upstream(), "2026-09-01T00:00:00Z");
+            git.identify(
+                "example-upstream/tasks",
+                "example-upstream/tasks",
+                UPSTREAM_ID,
+                false,
+            );
+            let first = run(&git, &request, &config)?;
+            assert!(first.error.is_none(), "{:?}", first.error);
+            git.public_reads.borrow_mut().clear();
+            git.graphql_log.borrow_mut().clear();
+            git.graphql_by.borrow_mut().clear();
+            let read = run(&git, &request, &config)?;
+            assert!(read.error.is_none(), "{:?}", read.error);
+            assert!(
+                git.public_reads.borrow().is_empty(),
+                "{:?}",
+                git.public_reads.borrow()
+            );
+            assert_eq!(git.prepass_queries(), 1);
+            assert_eq!(cursor_of(&read, UPSTREAM)?, Some(stamp(live(now))));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// A served repository whose id the state does not know, as on a run with a new state or for
+/// one the deployment excludes by id, whose id the state forgets: the run cannot tell whether
+/// the deployment excludes it, so it asks nothing before the hello and reads it with
+/// `GET /repos`, as before; excluded, it is not read.
+#[test]
+fn a_served_repository_whose_id_the_state_does_not_know_is_read_with_get() -> Result<()> {
+    scenario(
+        "served::a_served_repository_whose_id_the_state_does_not_know_is_read_with_get",
+        |now| (live(now), Vec::new()),
+        |now| {
+            let (request, git, mut config) = served(now, now - TimeDelta::minutes(5), true)?;
+            config.exclude_repository_ids = vec![UPSTREAM_ID];
+            git.changed(&upstream(), "2026-09-01T00:00:00Z");
+            git.identify(
+                "example-upstream/tasks",
+                "example-upstream/tasks",
+                UPSTREAM_ID,
+                false,
+            );
+            let read = run(&git, &request, &config)?;
+            assert!(read.error.is_none(), "{:?}", read.error);
+            assert_eq!(git.public_reads.borrow().len(), 1);
+            assert_eq!(git.prepass_queries(), 0);
+            assert!(!read.streams.contains_key(UPSTREAM));
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// A stale name of the served repository configured before its name, while its stream is not
+/// settled: the run owes the name a query only because the store serves it, and the stale name,
+/// which the run resolves first, reads the repository, not from the store, so the pre-pass asks
+/// nothing of it. The run asks nothing before the hello and reads both names as before: one
+/// `GET /repos` and no query.
+#[test]
+fn a_stale_name_before_a_served_one_asks_nothing_before_the_hello() -> Result<()> {
+    scenario(
+        "served::a_stale_name_before_a_served_one_asks_nothing_before_the_hello",
+        |now| (live(now), Vec::new()),
+        |now| {
+            let (request, mut git, from_store) = served(now, now - TimeDelta::minutes(5), true)?;
+            git.changed(&upstream(), "2026-09-01T00:00:00Z");
+            git.identify(
+                "example-upstream/tasks",
+                "example-upstream/tasks",
+                UPSTREAM_ID,
+                false,
+            );
+            let first = run(&git, &request, &from_store)?;
+            assert!(first.error.is_none(), "{:?}", first.error);
+            git.public.insert(
+                "example-upstream/old-name".to_owned(),
+                (
+                    200,
+                    json!({"id": UPSTREAM_ID, "full_name": "example-upstream/tasks", "private": false}),
+                ),
+            );
+            let old = repo("example-upstream", "old-name");
+            let stale = GithubConfig {
+                public_repositories: reading_public(config(vec![1], 600, 0), &[&old, &upstream()])?
+                    .public_repositories,
+                ..from_store
+            };
+            let mut next = next_request(&request, &first)?;
+            next.window_end = now;
+            next.cursors
+                .insert(UPSTREAM.to_owned(), stamp(now - TimeDelta::minutes(7)));
+            git.public_reads.borrow_mut().clear();
+            git.graphql_log.borrow_mut().clear();
+            git.graphql_by.borrow_mut().clear();
+            let read = run(&git, &next, &stale)?;
+            assert!(read.error.is_none(), "{:?}", read.error);
+            assert_eq!(git.public_reads.borrow().len(), 1);
+            assert_eq!(git.prepass_queries(), 0);
+            Ok(())
+        },
+    )?;
+    Ok(())
+}

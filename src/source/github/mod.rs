@@ -39,7 +39,9 @@
 //! For those REST reads the run guards the App's rate limit, which other clients of the App
 //! share, three ways. A GraphQL pre-pass asks, for 50 public repositories a query, when each
 //! last changed, so a repository with nothing new since its stream's stored time costs no REST
-//! request. Request budgets bound the REST reads for the run and for each repository. A floor
+//! request; the queries it owes for the repositories `public_repositories` names go before the
+//! hello and say what `GET /repos` would of each, which the run then does not send. Request
+//! budgets bound the REST reads for the run and for each repository. A floor
 //! under GitHub's reported remaining rate limit bounds the reads for each installation. A
 //! stopped stream keeps where its feed resumes and the time it is stored through
 //! (`<resume>@<stored>`). The next run starts where the whole-run budget stopped, not where a
@@ -241,11 +243,26 @@ pub(super) struct SourceRule {
 
 impl GithubConfig {
     fn reads_repository_comments(&self, repo: &Repo) -> bool {
+        self.reads_comments_of(&repo.owner, &repo.name)
+    }
+
+    /// Whether the run reads the comments of the repository `owner`/`name` by repository.
+    fn reads_comments_of(&self, owner: &str, name: &str) -> bool {
         self.repository_comment_reads.iter().any(|entry| {
-            entry.split_once('/').is_some_and(|(owner, name)| {
-                owner.eq_ignore_ascii_case(&repo.owner) && name.eq_ignore_ascii_case(&repo.name)
+            entry.split_once('/').is_some_and(|(listed, named)| {
+                listed.eq_ignore_ascii_case(owner) && named.eq_ignore_ascii_case(name)
             })
         })
+    }
+
+    /// What the pre-pass asks about each repository, as the run's rule decides it
+    /// ([`Self::rule`]), which only a person names.
+    const fn asked(&self) -> Asked {
+        if self.person_login.is_some() {
+            Asked::ItemsOnly
+        } else {
+            Asked::All
+        }
     }
 
     /// The eligibility rule this source runs under, when `person_login` names a person.
@@ -524,7 +541,8 @@ fn facts_run<'a>(
 /// warning.
 #[allow(
     clippy::too_many_arguments,
-    reason = "one run's whole context: what it reads, where from, and where it writes"
+    clippy::too_many_lines,
+    reason = "one run's whole context: what it reads, where from, and where it writes, in the order it does"
 )]
 fn fetch_with_api<C: GithubApi + ?Sized>(
     request: &FetchRequest,
@@ -561,9 +579,11 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         unreached,
         mut state,
         outside,
+        early,
+        stopped,
     } = planned;
     let rule = config.rule()?;
-    let asked = rule.as_ref().map_or(Asked::All, |_| Asked::ItemsOnly);
+    let asked = config.asked();
     // The lane says what changed in an installed repository; only public ones are asked, and
     // of those the store serves, when they last changed ([`bus::Run::select`]).
     let public: Vec<_> = repos
@@ -576,6 +596,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         &served_ids,
         request,
         &state,
+        early,
         api,
         out.sink,
         asked,
@@ -633,6 +654,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         &mut facts,
         out,
     )?;
+    hold_stopped(stopped, config, &hold, &mut state, out)?;
     hold_unreached(request, &exclusion, unreached, &mut state, out)?;
     // The person's items outside the listed repositories spend what the listed ones leave.
     if let Some(plan) = outside {
@@ -647,6 +669,44 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         facts,
         &request.state_dir,
     )
+}
+
+/// Holds the stream of each public repository of `stopped`, which GitHub's rate limit stopped
+/// the run before it read, as [`read_repositories`] holds a repository the stop blocked: with
+/// the cursor it was given and the stop's reason ([`collect::held_stream_after_limit`]), and
+/// the state a blocked read leaves.
+fn hold_stopped(
+    stopped: Vec<planning::StoppedRead>,
+    config: &GithubConfig,
+    hold: &Hold<'_>,
+    state: &mut State,
+    out: &mut Out<'_>,
+) -> Result<()> {
+    for planning::StoppedRead {
+        stream,
+        named,
+        reason,
+    } in stopped
+    {
+        let given = hold.request.cursors.get(&stream);
+        let kept = state.skip(&stream, given.map(String::as_str));
+        let collected = collect::held_stream_after_limit(hold, &stream, kept, reason, None);
+        let mode = if config.reads_comments_of(&named.owner, &named.name) {
+            collect::CommentMode::Repository { unchanged: None }
+        } else {
+            collect::CommentMode::Item
+        };
+        state.note_comment_coverage(&stream, mode, collected.as_ref().ok(), out.log);
+        log_request_counts(
+            out,
+            &stream,
+            (RestCounts::default(), 0),
+            request_stop(&collected, Some(reason), false),
+        );
+        mark_stream_state(state, &stream, &collected, false, &mut None);
+        emit_repository(&stream, collected, false, out)?;
+    }
+    Ok(())
 }
 
 /// What the run reads: the plan its listings make, and the lane's window. A stale lane holds

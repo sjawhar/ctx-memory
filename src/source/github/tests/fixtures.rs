@@ -104,10 +104,19 @@ pub(super) struct FakeGithub {
     /// What the GraphQL API knows of each repository (`owner/name`), as one alias's answer.
     /// A repository with no entry is left out of the answer.
     pub(super) activity: RefCell<BTreeMap<String, Value>>,
+    /// What the GraphQL API says of each repository (`owner/name`, as a query asks it) besides
+    /// when it changed: its id, whether it is private, its name now and its default branch,
+    /// merged into that alias's answer ([`FakeGithub::identify`]).
+    pub(super) identities: RefCell<BTreeMap<String, Value>>,
     /// Errors the GraphQL API answers beside its data, when set.
     pub(super) graphql_errors: RefCell<Option<Value>>,
+    /// Repositories (`owner/name`) the GraphQL API cannot resolve: a query that asks about one
+    /// answers no data for its alias and a `NOT_FOUND` error whose path names that alias.
+    pub(super) unresolved: RefCell<BTreeSet<String>>,
     /// Every GraphQL request the source sent.
     pub(super) graphql_log: RefCell<Vec<Value>>,
+    /// The installation whose token sent each GraphQL request, in order.
+    pub(super) graphql_by: RefCell<Vec<u64>>,
     /// Fact queries refused as secondary limits, in order.
     pub(super) fact_throttles: RefCell<Vec<crate::api::github::Throttled>>,
     pub(super) fact_throttle_ordinals: RefCell<BTreeMap<usize, crate::api::github::Throttled>>,
@@ -117,6 +126,15 @@ pub(super) struct FakeGithub {
     pub(super) fact_unauthorized: RefCell<u32>,
     /// Pre-pass queries refused with a token-secret 401 before the fake answers.
     pub(super) prepass_unauthorized: RefCell<u32>,
+    /// How GitHub answers the next pre-pass query sends, in order, after the rate limits of
+    /// `prepass_throttles` and before the other knobs: each send takes the first entry left.
+    pub(super) prepass_script: RefCell<std::collections::VecDeque<Scripted>>,
+    /// When set to `n`, GitHub refuses each pre-pass query with a token-secret 401 until the
+    /// source has read the token secret more than `n` times, as it refuses a token the minter
+    /// has since replaced.
+    pub(super) prepass_refused_until_read: RefCell<Option<usize>>,
+    /// The installation whose token sent each pre-pass query GitHub answered, in order.
+    pub(super) prepass_answered_by: RefCell<Vec<u64>>,
     /// How many more requests for each URL get no answer before GitHub answers it.
     pub(super) no_answer: RefCell<BTreeMap<String, u32>>,
     /// How many more requests for each URL GitHub refuses with `401`, as it refuses a token from
@@ -154,6 +172,9 @@ pub(super) struct FakeGithub {
     pub(super) public: BTreeMap<String, (u16, Value)>,
     /// Rate refusals of public-repository metadata reads.
     pub(super) public_throttles: RefCell<BTreeMap<String, crate::api::github::Throttled>>,
+    /// How many more reads of each repository by its name (`owner/name`) lose their answer in
+    /// transit, as a gateway error the client tries again.
+    pub(super) public_lost: RefCell<BTreeMap<String, u32>>,
     /// Each read of a repository by its name, with the installation whose token read it.
     pub(super) public_reads: RefCell<Vec<(u64, String)>>,
     /// Each page read, with the installation whose token read it.
@@ -206,6 +227,26 @@ impl FakeGithub {
         {
             target.insert("oid".to_owned(), Value::String(oid.to_owned()));
         }
+    }
+
+    /// The GraphQL API answers a query that asks `asked` (`owner/name`) as GitHub answers
+    /// `GET /repos/<asked>` of a repository it names `answered` now, with `id`, private when
+    /// `private`, whose default branch is `main`.
+    pub(super) fn identify(&self, asked: &str, answered: &str, id: u64, private: bool) {
+        self.identities.borrow_mut().insert(
+            asked.to_owned(),
+            json!({"databaseId": id, "isPrivate": private, "nameWithOwner": answered,
+                "defaultBranchRef": {"name": "main"}}),
+        );
+    }
+
+    /// How many pre-pass queries the source sent, fact queries left out.
+    pub(super) fn prepass_queries(&self) -> usize {
+        self.graphql_log
+            .borrow()
+            .iter()
+            .filter(|request| !is_fact_query(request))
+            .count()
     }
 
     /// How many repositories each GraphQL request asked about.
@@ -407,6 +448,15 @@ impl GithubApi for FakeGithub {
         if let Some(refusal) = self.public_throttles.borrow_mut().remove(&full_name) {
             return Err(anyhow::Error::new(refusal));
         }
+        if let Some(left) = self
+            .public_lost
+            .borrow_mut()
+            .get_mut(&full_name)
+            .filter(|left| **left > 0)
+        {
+            *left -= 1;
+            return Err(lost_in_transit());
+        }
         let Some((status, body)) = self.public.get(&full_name) else {
             return Ok(RepositoryRead::Refused(reqwest::StatusCode::NOT_FOUND));
         };
@@ -433,8 +483,9 @@ impl GithubApi for FakeGithub {
         })
     }
 
-    fn graphql(&self, _installation: u64, request: &Value, _: Instant) -> Result<Value> {
+    fn graphql(&self, installation: u64, request: &Value, _: Instant) -> Result<Value> {
         self.graphql_log.borrow_mut().push(request.clone());
+        self.graphql_by.borrow_mut().push(installation);
         if is_fact_query(request) {
             if let Some(path) = self.unwritable_at_fact_query.borrow_mut().take() {
                 if path.is_file() {
@@ -462,16 +513,37 @@ impl GithubApi for FakeGithub {
         if !limits.is_empty() {
             return Err(anyhow::Error::new(limits.remove(0)));
         }
+        let scripted = self.prepass_script.borrow_mut().pop_front();
+        if let Some(error) = scripted.and_then(Scripted::error) {
+            return Err(error);
+        }
+        if let Some(body) = scripted.and_then(Scripted::body) {
+            return Ok(body);
+        }
         let mut remaining = self.prepass_unauthorized.borrow_mut();
         if *remaining > 0 {
             *remaining -= 1;
             return Err(anyhow!("GitHub answered 401 Unauthorized").context(Unauthorized));
         }
+        drop(remaining);
+        if self
+            .prepass_refused_until_read
+            .borrow()
+            .is_some_and(|read| self.tokens_read_at.borrow().len() <= read)
+        {
+            return Err(refused_token());
+        }
+        self.prepass_answered_by.borrow_mut().push(installation);
         let variables = request
             .get("variables")
             .and_then(Value::as_object)
             .context("the request names variables")?;
+        let query = request
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let mut data = serde_json::Map::new();
+        let mut errors = Vec::new();
         for index in 0..variables.len() / 2 {
             let name = |prefix: &str| {
                 variables
@@ -481,14 +553,30 @@ impl GithubApi for FakeGithub {
                     .to_owned()
             };
             let full = format!("{}/{}", name("o"), name("n"));
-            if let Some(node) = self.activity.borrow().get(&full) {
-                data.insert(format!("r{index}"), node.clone());
+            if self.unresolved.borrow().contains(&full) {
+                errors.push(json!({"type": "NOT_FOUND", "path": [format!("r{index}")],
+                    "message": format!("Could not resolve to a Repository with the name '{full}'.")}));
+                continue;
+            }
+            let node = self.activity.borrow().get(&full).cloned();
+            // GitHub answers only the fields a query asks for.
+            let identity = self
+                .identities
+                .borrow()
+                .get(&full)
+                .filter(|_| query.contains("databaseId"))
+                .cloned();
+            if let Some(node) = merged(node, identity) {
+                data.insert(format!("r{index}"), node);
             }
         }
         let mut answer = json!({ "data": data });
-        if let (Some(errors), Some(fields)) =
-            (self.graphql_errors.borrow().clone(), answer.as_object_mut())
-        {
+        let errors = match self.graphql_errors.borrow().clone() {
+            Some(set) => Some(set),
+            None if errors.is_empty() => None,
+            None => Some(Value::Array(errors)),
+        };
+        if let (Some(errors), Some(fields)) = (errors, answer.as_object_mut()) {
             fields.insert("errors".to_owned(), errors);
         }
         Ok(answer)
@@ -509,6 +597,95 @@ impl GithubApi for FakeGithub {
     fn readiness_limited(&self, _installation: u64) -> bool {
         self.readiness_limited
     }
+}
+
+/// How GitHub answers one pre-pass query send.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Scripted {
+    /// The answer is lost in transit, as a gateway error.
+    Lost,
+    /// GitHub refuses the token with a 401.
+    Refused,
+    /// GitHub refuses the send with a rate limit a run waits out.
+    Limited,
+    /// GitHub refuses the send because the installation's GraphQL rate limit is spent
+    /// (remaining 0).
+    Spent,
+    /// GitHub answers the send with a `200` whose error says the installation's GraphQL rate
+    /// limit is spent, as it answers a query past that limit.
+    RateLimited,
+    /// GitHub answers the send as it answers a send the script does not name.
+    Answered,
+}
+
+impl Scripted {
+    /// The error GitHub answers the send with, or `None` when it answers the send.
+    fn error(self) -> Option<anyhow::Error> {
+        match self {
+            Self::Lost => Some(lost_in_transit()),
+            Self::Refused => Some(refused_token()),
+            Self::Limited => Some(anyhow::Error::new(crate::api::github::Throttled {
+                status: 403,
+                retry_after: Some(Duration::ZERO),
+                remaining: Some(4000),
+                resource: None,
+            })),
+            Self::Spent => Some(anyhow::Error::new(crate::api::github::Throttled {
+                status: 403,
+                retry_after: None,
+                remaining: Some(0),
+                resource: None,
+            })),
+            Self::RateLimited | Self::Answered => None,
+        }
+    }
+
+    /// The body GitHub answers the send with when the script names it, or `None`.
+    fn body(self) -> Option<Value> {
+        match self {
+            Self::RateLimited => Some(serde_json::json!({
+                "data": null,
+                "errors": [{
+                    "type": "RATE_LIMITED",
+                    "message": "API rate limit exceeded for installation ID 1."
+                }]
+            })),
+            _ => None,
+        }
+    }
+}
+
+/// An answer lost in transit, as a gateway error.
+fn lost_in_transit() -> anyhow::Error {
+    crate::api::client::gateway_error(
+        &reqwest::header::HeaderMap::new(),
+        anyhow!("GitHub answered 502 Bad Gateway"),
+    )
+}
+
+/// GitHub's refusal of the token, with a 401.
+fn refused_token() -> anyhow::Error {
+    anyhow!("GitHub answered 401 Unauthorized").context(Unauthorized)
+}
+
+/// One alias's answer: what the GraphQL API says of when a repository changed (`activity`) with
+/// what it says of the repository itself (`identity`) merged in, the default branch's fields
+/// together; `None` when it says neither.
+fn merged(activity: Option<Value>, identity: Option<Value>) -> Option<Value> {
+    let Some(Value::Object(identity)) = identity else {
+        return activity;
+    };
+    let mut node = activity.unwrap_or_else(|| json!({}));
+    let fields = node.as_object_mut()?;
+    for (key, value) in identity {
+        match (fields.get_mut(&key), value) {
+            (Some(Value::Object(held)), Value::Object(added)) => held.extend(added),
+            (_, value) => {
+                fields.insert(key, value);
+            }
+        }
+    }
+    Some(node)
 }
 
 /// A repository with no id: a test that excludes repositories by id gives each its own.

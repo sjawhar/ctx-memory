@@ -223,8 +223,14 @@ fn a_stream_a_limited_rate_holds_names_no_excluded_issue() -> Result<()> {
         fake.prepass_throttles
             .borrow_mut()
             .extend([limited(), limited()]);
+        fake.logged.borrow_mut().clear();
         let outcome = run(&fake, &request, &configured)?;
         assert!(stopped_of(&outcome, &held)?, "patterned {patterned}");
+        assert_eq!(
+            stop_label(&fake, &held)?,
+            Some("rest-throttled"),
+            "patterned {patterned}"
+        );
         let (cursor, kept) = if patterned {
             (HELD_CURSOR, Some((HELD_CURSOR.to_owned(), 2)))
         } else {
