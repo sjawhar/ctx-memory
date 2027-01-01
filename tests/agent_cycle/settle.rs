@@ -210,8 +210,8 @@ fn the_hourly_settle_runs_once_each_utc_hour() -> Result<()> {
 }
 
 /// With `CTX_SETTLE_DAILY=1`, the daily pass runs the slice of each UTC hour since the
-/// hour its stamp names, oldest first, at most a day of them, and the current hour's alone when
-/// there is no stamp; without the setting it runs none.
+/// hour its stamp names, oldest first, and the current hour's alone when there is no stamp;
+/// without the setting it runs none.
 #[test]
 fn the_daily_settle_runs_each_hours_slice_since_the_last() -> Result<()> {
     let root = scratch("settle-daily-stamp")?;
@@ -401,6 +401,54 @@ fn a_first_slice_that_fails_is_tried_again_in_a_later_hour() -> Result<()> {
                 ],
             "{daily:?}"
         );
+        Ok(())
+    })();
+    remove_scratch(&root)?;
+    result
+}
+
+/// A slice that fails when the daily pass is a day late is tried again by the next run, as the one
+/// of the same hour a day on, and is not left out for a later slice. However many days late the
+/// pass is, it goes on with the slice after the one its stamp names, up to the current hour's.
+#[test]
+fn a_slice_a_day_late_is_not_left_out() -> Result<()> {
+    let root = scratch("settle-daily-late")?;
+    let result = (|| -> Result<()> {
+        let stamp = root.join("data/settle/daily");
+        std::fs::create_dir_all(root.join("data/settle"))?;
+        let daily = |root: &Path| -> Result<Vec<String>> {
+            Ok(calls(root)?
+                .into_iter()
+                .filter(|call| call.contains("--daily"))
+                .collect())
+        };
+
+        std::fs::write(&stamp, format!("{}\n", hour(-24)?))?;
+        settle_records(&root, StandIn { status: 2, ..DAILY }, 1800)?;
+        std::fs::write(root.join("clock"), format!("{}\n", START + 3600))?;
+        settle_records(&root, DAILY, 1800)?;
+        ensure!(
+            daily(&root)? == ["settle --daily --slice 11", "settle --daily --slice 11"],
+            "{:?}",
+            daily(&root)?
+        );
+        ensure!(std::fs::read_to_string(&stamp)?.trim() == hour(1)?, "stamp");
+
+        std::fs::write(&stamp, format!("{}\n", hour(-74)?))?;
+        settle_records(&root, DAILY, 1800)?;
+        ensure!(
+            daily(&root)?
+                == [
+                    "settle --daily --slice 11",
+                    "settle --daily --slice 11",
+                    "settle --daily --slice 09",
+                    "settle --daily --slice 10",
+                    "settle --daily --slice 11",
+                ],
+            "{:?}",
+            daily(&root)?
+        );
+        ensure!(std::fs::read_to_string(&stamp)?.trim() == hour(1)?, "stamp");
         Ok(())
     })();
     remove_scratch(&root)?;

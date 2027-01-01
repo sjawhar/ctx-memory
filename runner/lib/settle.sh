@@ -7,21 +7,22 @@
 # job_started_at, JOB_RESERVE_SECONDS) are the entrypoint's, set before it calls these
 # functions, which a check of this file alone cannot see; so it leaves SC2154 out.
 #
-# It runs the hourly pass in the first run of each UTC hour, and, with CTX_SETTLE_DAILY=1, the
-# daily pass over the slice of each UTC hour since the last slice that ran, oldest first and at
-# most a day of them, or from the current hour's on when none ran yet. A run that crosses into the
-# next hour runs that hour's slice too, so a day of runs reads every open record once. An hour that
-# one run spans has no hourly pass of its own: the next one reads the same records. A slice that is
-# stopped reads its records from the start again, so a run starts a slice after its first only with
-# SETTLE_SLICE_SECONDS left, and leaves it to the next run otherwise. The stamps settle/hourly and
-# settle/daily name the UTC hour (YYYY-MM-DDTHH) of the last hourly pass and the last daily slice
-# that exited 0, written only then, so the next run tries a failed one again; before its first
-# slice, a daily pass with no stamp writes the hour before. Each `ctx settle` runs under timeout(1)
-# with what is left of SETTLE_SECONDS since the pass started, and of the job's timeout less
-# JOB_RESERVE_SECONDS: a pass the budget stops keeps every record it already wrote, since each
-# write lands on its own. A pass that fails or runs out of time says why on a `run-cycle: settle
-# failed:` line, and settle_records answers 1; after a slice that fails, the run starts no later
-# one.
+# It runs the hourly pass in the first run of each UTC hour, and, with CTX_SETTLE_DAILY=1, the daily
+# pass over the slice of each UTC hour since the last slice that ran, oldest first, or from the
+# current hour's on when none ran yet. A slice more than 23 hours late runs as the one of the same
+# hour a day on, and the slices after it follow at their own hours, so a pass that takes longer than
+# a day leaves out no slice. A run that crosses into the next hour runs that hour's slice too, so a
+# day of runs reads every open record once. An hour that one run spans has no hourly pass of its
+# own: the next one reads the same records. A slice that is stopped reads its records from the start
+# again, so a run starts a slice after its first only with SETTLE_SLICE_SECONDS left, and leaves it
+# to the next run otherwise. The stamps settle/hourly and settle/daily name the UTC hour
+# (YYYY-MM-DDTHH) of the last hourly pass and the last daily slice that exited 0, written only then,
+# so the next run tries a failed one again; before its first slice, a daily pass with no stamp
+# writes the hour before. Each `ctx settle` runs under timeout(1) with what is left of
+# SETTLE_SECONDS since the pass started, and of the job's timeout less JOB_RESERVE_SECONDS: a pass
+# the budget stops keeps every record it already wrote, since each write lands on its own. A pass
+# that fails or runs out of time says why on a `run-cycle: settle failed:` line, and settle_records
+# answers 1; after a slice that fails, the run starts no later one.
 
 # The seconds one run of the settle pass takes at most: the hourly pass and the longest slice seen,
 # 70 minutes.
@@ -112,7 +113,9 @@ settle_records() {
 				fi
 			fi
 			settle_next=$((settle_last + 3600))
-			[ "$settle_next" -ge $((settle_now - 82800)) ] || settle_next=$((settle_now - 82800))
+			while [ "$settle_next" -lt $((settle_now - 82800)) ]; do
+				settle_next=$((settle_next + 86400))
+			done
 			[ "$settle_next" -le "$settle_now" ] || break
 			settle_slice="$(settle_hour "$settle_next")"
 			read_settle_left
