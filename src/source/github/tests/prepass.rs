@@ -581,12 +581,12 @@ fn long_refusal() -> crate::api::github::Throttled {
 #[test]
 fn a_stop_after_the_query_before_the_hello_follows_at_most_two_sends() -> Result<()> {
     for (case, most) in [
+        ("limit then refused token", 2),
+        ("limit once", 2),
+        ("limit twice", 2),
         ("answered", 1),
         ("lost", 1),
         ("refused token", 1),
-        ("limit once", 2),
-        ("limit twice", 2),
-        ("limit then refused token", 2),
     ] {
         let subjects = numbered(100);
         let refs: Vec<&Repo> = subjects.iter().collect();
