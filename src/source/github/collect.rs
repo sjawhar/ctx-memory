@@ -12,7 +12,8 @@ use serde_json::Value;
 
 use crate::api::client::{transient, Gateway};
 use crate::api::github::{
-    api_base, Listing, Page, PageKind, Repo, RepositoryRead, RetryRead, Throttled, Unauthorized,
+    api_base, is_gone, Listing, Page, PageKind, Repo, RepositoryRead, RetryRead, Throttled,
+    Unauthorized,
 };
 use crate::exclude::Exclusion;
 use crate::record::Record;
@@ -283,9 +284,12 @@ fn recover_event<C: GithubApi + ?Sized>(
     let mut items = Vec::new();
     let mut minimum = lookup.minimum;
     while let Some(url) = next {
-        let page = match reader.page(&url, 0, true)? {
-            Ok(page) => page,
-            Err(stop) => return Ok((Vec::new(), Some(stop))),
+        let page = match reader.page(&url, 0, true) {
+            Ok(Ok(page)) => page,
+            Ok(Err(stop)) => return Ok((Vec::new(), Some(stop))),
+            // GitHub answers 410 for a deleted issue and 404 for another missing object.
+            Err(error) if lookup.kind == changes::LookupKind::Object && is_gone(&error) => break,
+            Err(error) => return Err(error),
         };
         match page.kind {
             PageKind::Missing if lookup.kind == changes::LookupKind::Object => break,
