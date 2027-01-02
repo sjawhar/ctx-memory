@@ -2073,7 +2073,7 @@ fn identity_token(origin: &str) -> Result<Option<String>> {
     else {
         return crate::member_login::identity_token(origin);
     };
-    if std::env::var_os("CTX_MEMBER_TOKEN").is_some_and(|value| !value.is_empty()) {
+    if std::env::var_os("CTX_MEMBER_TOKEN").is_some() {
         bail!(
             "CTX_SERVER_AUDIENCE asks for a service account's token and CTX_MEMBER_TOKEN for a \
              member's; unset one"

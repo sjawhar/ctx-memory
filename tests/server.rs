@@ -1090,6 +1090,39 @@ fn ingress_without_an_allow_list_does_not_start() -> Result<()> {
     Ok(())
 }
 
+/// A member token must come from an account an organization hosts and a machine token need
+/// not, and the audience is what tells them apart. So a server given one audience for both does
+/// not start, rather than refuse every machine caller that has no hosted domain.
+#[test]
+fn ingress_with_one_audience_for_machines_and_members_does_not_start() -> Result<()> {
+    let tree = fixture_tree("server-one-audience")?;
+    let keys = support::fake_http::FakeHttp::start()?;
+    keys.json("/certs", 200, support::JWKS)?;
+    let certs = keys.url("/certs");
+    let lease = lease_env(&keys)?;
+    let said = serve_refusal(
+        &tree,
+        &[
+            "--listen",
+            "127.0.0.1:0",
+            "--audience",
+            MEMBER_AUDIENCE,
+            "--member-audience",
+            MEMBER_AUDIENCE,
+            "--allow-principal",
+            PRINCIPALS,
+            "--google-keys",
+            &certs,
+        ],
+        &borrowed(&lease),
+    );
+    remove_fixture(&tree)?;
+
+    let said = said?;
+    assert!(said.contains("same as --audience"), "{said}");
+    Ok(())
+}
+
 /// A Cloud Run rollout runs the old copy and the new one at once, and the write lease is what
 /// keeps only one of them writing. A copy on Cloud Run with no lease bucket would take no lease
 /// and write beside the other, so it does not start — whether Cloud Run reaches it through the

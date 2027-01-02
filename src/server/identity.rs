@@ -296,7 +296,8 @@ impl Google {
     ///
     /// # Errors
     ///
-    /// Returns an error when the HTTP client cannot be built.
+    /// Returns an error when the member audience is the machine audience, or when the HTTP
+    /// client cannot be built.
     pub fn new(
         keys_url: String,
         audience: &str,
@@ -305,6 +306,16 @@ impl Google {
     ) -> Result<Self> {
         let mut validation = Validation::new(Algorithm::RS256);
         if let Some(member) = member_audience {
+            // A member token needs a hosted domain and a machine token does not, so the
+            // audience is what tells them apart, and one audience cannot name both.
+            if member.trim() == audience.trim() {
+                bail!(
+                    "--member-audience is the same as --audience ({audience}): a member token \
+                     must come from an account an organization hosts and a machine token need \
+                     not, so give machine callers an audience of their own, such as this \
+                     server's URL"
+                );
+            }
             validation.set_audience(&[audience, member]);
         } else {
             validation.set_audience(&[audience]);
@@ -673,7 +684,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        local, local_part, local_request, tag, tags, tailscale, Allowed, TailnetTags, Via,
+        local, local_part, local_request, tag, tags, tailscale, Allowed, Google, TailnetTags, Via,
         FORWARDED_FOR_HEADER, TAILSCALE_LOGIN_HEADER,
     };
     use anyhow::{ensure, Context as _};
@@ -1097,6 +1108,29 @@ mod tests {
         assert!(Allowed::parse(&["tag:ctx-ingest".to_owned()]).is_err());
         let ingress = Allowed::parse(&["@example.com".to_owned()])?;
         assert!(!ingress.admits("tag:ctx-ingest"));
+        Ok(())
+    }
+
+    /// The server tells a member token from a machine token by its audience, so it refuses one
+    /// audience for both rather than ask every machine caller for a hosted domain.
+    #[test]
+    fn one_audience_cannot_be_both_the_machine_and_the_member_audience() -> anyhow::Result<()> {
+        let allowed = || Allowed::parse(&["@example.com".to_owned()]);
+        let member = "1234567890-fixture.apps.googleusercontent.com";
+        let keys = "https://keys.example.invalid/certs".to_owned();
+        let Err(error) = Google::new(keys.clone(), member, Some(member), allowed()?) else {
+            anyhow::bail!("the checker took one audience for machines and members");
+        };
+        assert!(
+            error.to_string().contains("same as --audience"),
+            "{error:#}"
+        );
+        Google::new(
+            keys,
+            "https://ctx.example.invalid",
+            Some(member),
+            allowed()?,
+        )?;
         Ok(())
     }
 }

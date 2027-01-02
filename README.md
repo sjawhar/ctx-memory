@@ -245,10 +245,13 @@ A member of a server whose member audience is gcloud's client,
 remote command runs `gcloud auth print-identity-token` and sends that token, so sign in with
 `gcloud auth login` as the account the server admits. The token names gcloud's client, not the
 server, as its audience, so any other server that accepts gcloud's tokens accepts it too. `ctx`
-sends it only to the HTTPS origin in `CTX_SERVER`.
+sends it only to the HTTPS origin set in `CTX_SERVER`, never to a server saved in the user
+config, and refuses any other value of `CTX_MEMBER_TOKEN`, an empty one included.
 
 The server takes a member token only from an account an organization hosts, one whose token
-carries Google's `hd` claim, and then applies its allow list to the verified email.
+carries Google's `hd` claim, and then applies its allow list to the verified email. Machine
+tokens need no `hd`, so the member audience must differ from the machine audience: a server
+given one audience for both does not start.
 
 ### Kubernetes sessions
 

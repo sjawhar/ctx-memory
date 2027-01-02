@@ -89,7 +89,8 @@ pub struct ServeArgs {
 
     /// Also accept a member's Google identity token issued to this OAuth client: the Desktop
     /// client `ctx login` uses, or gcloud's client for members who set `CTX_MEMBER_TOKEN=gcloud`.
-    /// A member token must come from an account an organization hosts (its `hd` claim).
+    /// A member token must come from an account an organization hosts (its `hd` claim), and
+    /// this audience must differ from `--audience`.
     #[arg(
         long,
         env = "CTX_SERVER_MEMBER_AUDIENCE",

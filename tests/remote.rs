@@ -897,9 +897,11 @@ fn a_member_token_from_gcloud_goes_only_to_an_https_server() -> Result<()> {
 type GcloudCase<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str);
 
 /// `CTX_MEMBER_TOKEN` names where a member's token comes from, so a setting that names another
-/// source too, or a source other than gcloud, is refused before gcloud runs or a request is
-/// sent. A gcloud that cannot give a token ends the command with gcloud's reason and how to
-/// sign in, and nothing is sent.
+/// source too, or a source other than gcloud (an empty one included), is refused before gcloud
+/// runs or a request is sent. So is a server the member did not name in `CTX_SERVER`, such as
+/// one saved in the user config: the token opens every service that takes gcloud's tokens. A
+/// gcloud that cannot give a token ends the command with gcloud's reason and how to sign in,
+/// and nothing is sent.
 #[test]
 fn a_member_token_from_gcloud_is_refused_when_its_source_is_unclear_or_gcloud_fails() -> Result<()>
 {
@@ -918,7 +920,14 @@ fn a_member_token_from_gcloud_is_refused_when_its_source_is_unclear_or_gcloud_fa
     let ca = ca.to_str().context("CA path")?;
     let desktop = working.join("desktop-client.json");
     let desktop = desktop.to_str().context("client path")?;
-    let cases: [GcloudCase<'_>; 4] = [
+    let saved = working.join("config");
+    std::fs::create_dir_all(saved.join("ctx"))?;
+    std::fs::write(
+        saved.join("ctx/config.toml"),
+        format!("server = \"{origin}\"\n"),
+    )?;
+    let saved = saved.to_str().context("config path")?;
+    let cases: [GcloudCase<'_>; 6] = [
         (
             &[
                 ("CTX_MEMBER_TOKEN", "gcloud"),
@@ -931,6 +940,20 @@ fn a_member_token_from_gcloud_is_refused_when_its_source_is_unclear_or_gcloud_fa
             &[("CTX_MEMBER_TOKEN", "metadata")],
             &working_path,
             "takes only gcloud",
+        ),
+        (
+            &[("CTX_MEMBER_TOKEN", "")],
+            &working_path,
+            "takes only gcloud",
+        ),
+        (
+            &[
+                ("CTX_MEMBER_TOKEN", "gcloud"),
+                ("CTX_SERVER", ""),
+                ("XDG_CONFIG_HOME", saved),
+            ],
+            &working_path,
+            "set in CTX_SERVER",
         ),
         (
             &[

@@ -150,7 +150,7 @@ fn refuse_other_token_settings() -> Result<()> {
     if std::env::var_os("CTX_SERVER_AUDIENCE").is_some_and(|value| !value.is_empty()) {
         bail!("unset CTX_SERVER_AUDIENCE to sign in as a member rather than as a service account");
     }
-    if std::env::var_os(TOKEN_SOURCE).is_some_and(|value| !value.is_empty()) {
+    if std::env::var_os(TOKEN_SOURCE).is_some() {
         bail!(
             "{TOKEN_SOURCE} takes the member token from gcloud: sign in with `gcloud auth login`, \
              or unset {TOKEN_SOURCE} to sign in with a Google Desktop app"
@@ -256,7 +256,7 @@ pub(crate) fn run(
 }
 
 pub(crate) fn identity_token(origin: &str) -> Result<Option<String>> {
-    if let Some(source) = std::env::var_os(TOKEN_SOURCE).filter(|value| !value.is_empty()) {
+    if let Some(source) = std::env::var_os(TOKEN_SOURCE) {
         return gcloud_token(origin, &source).map(Some);
     }
     let Some(client_file) = std::env::var_os(CLIENT_FILE) else {
@@ -300,17 +300,21 @@ pub(crate) fn identity_token(origin: &str) -> Result<Option<String>> {
 /// The identity token of the account gcloud is signed in as, when `CTX_MEMBER_TOKEN=gcloud`.
 ///
 /// Google names gcloud's own OAuth client as the audience of that token, not this server, so
-/// every server that takes gcloud's tokens takes this one as well. It goes only over HTTPS,
-/// and only when the member sets `CTX_MEMBER_TOKEN`.
+/// every server that takes gcloud's tokens takes this one as well. It goes only to the HTTPS
+/// origin the member sets in `CTX_SERVER`, never to a server saved in the user config.
 fn gcloud_token(origin: &str, source: &OsStr) -> Result<String> {
     if source != "gcloud" {
-        bail!("{TOKEN_SOURCE} takes only gcloud");
+        bail!("{TOKEN_SOURCE} takes only gcloud; unset it to send no token from gcloud");
     }
     if std::env::var_os(CLIENT_FILE).is_some() {
         bail!("set {TOKEN_SOURCE} or {CLIENT_FILE}, not both: each names where the member token comes from");
     }
-    if !origin.starts_with("https://") {
-        bail!("a member token from gcloud is only sent to an HTTPS origin");
+    let named = std::env::var("CTX_SERVER")
+        .ok()
+        .and_then(|value| reqwest::Url::parse(value.trim()).ok())
+        .is_some_and(|url| url.scheme() == "https" && url.origin().ascii_serialization() == origin);
+    if !named {
+        bail!("a member token from gcloud is only sent to an HTTPS origin set in CTX_SERVER");
     }
     let output = Command::new("gcloud")
         .args(["auth", "print-identity-token"])
