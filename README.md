@@ -246,7 +246,7 @@ Enable this mode on the server's existing `--listen` listener. Keep its Google a
 
 | Variable | Example or purpose |
 | --- | --- |
-| `CTX_SERVER_KUBE_API` | `https://kube-api.example.com`: the Kubernetes API origin |
+| `CTX_SERVER_KUBE_SESSION_API` | `https://kube-api.example.com`: the Kubernetes API origin. ctx before the relay check read `CTX_SERVER_KUBE_API` instead, so an older ctx given this setting cannot turn the mode on without the check: it leaves the mode off, or refuses to start because the other variables below need its old name |
 | `CTX_SERVER_KUBE_ISSUER` | `https://issuer.example.com`: the exact issuer of projected tokens |
 | `CTX_SERVER_KUBE_AUDIENCE` | `https://ctx.sessions.example.com`: the exact audience requested in TokenReview |
 | `CTX_SERVER_KUBE_NAMESPACES` | `team-a,team-b`: the only namespaces the server accepts |

@@ -22,7 +22,9 @@ const REVIEWER_SCOPES: &str =
 #[derive(clap::Args, Debug)]
 pub struct Args {
     /// HTTPS origin of the Kubernetes API. Enables Kubernetes session authentication on --listen.
-    #[arg(long = "kube-api", env = "CTX_SERVER_KUBE_API", requires = "listen", requires_all = [
+    /// Its variable is not `CTX_SERVER_KUBE_API`, the name ctx used before the relay check, so a
+    /// deployment that sets it cannot turn this mode on in an older ctx that lacks the check.
+    #[arg(long = "kube-api", env = "CTX_SERVER_KUBE_SESSION_API", requires = "listen", requires_all = [
         "issuer", "kube_audience", "namespaces", "service_account", "marker_label", "marker_value",
         "owner_label", "owner_domain", "relay_principal"
     ])]

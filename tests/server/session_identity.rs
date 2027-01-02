@@ -75,7 +75,7 @@ fn start(
     let mut env = lease_env(google)?;
     env.extend(
         [
-            ("CTX_SERVER_KUBE_API", api),
+            ("CTX_SERVER_KUBE_SESSION_API", api),
             ("CTX_SERVER_KUBE_ISSUER", issuer),
             ("CTX_SERVER_KUBE_AUDIENCE", POD_AUDIENCE),
             ("CTX_SERVER_KUBE_NAMESPACES", "team-a,team-b"),
@@ -104,6 +104,51 @@ fn start(
         ],
         &borrowed(&env),
     )
+}
+
+/// `CTX_SERVER_KUBE_API`, the switch's name before the relay check, no longer turns the mode
+/// on: a Pod token is then no identity, and Kubernetes is never asked.
+#[test]
+fn session_identity_is_off_under_the_old_switch_name() -> Result<()> {
+    let tree = support::fixture_clone("session-owners")?;
+    support::fetch_window(&tree)?;
+    let google = FakeHttp::start()?;
+    let api = FakeHttp::start_tls(tls_fixture::config()?)?;
+    google.json("/certs", 200, support::JWKS)?;
+    let mut env = lease_env(&google)?;
+    env.push((
+        "CTX_SERVER_KUBE_API".to_owned(),
+        format!("https://{}", api.address()),
+    ));
+    let server = Server::start_with_env(
+        &tree,
+        &[
+            "--listen",
+            "127.0.0.1:0",
+            "--audience",
+            AUDIENCE,
+            "--allow-principal",
+            PRINCIPALS,
+            "--google-keys",
+            &google.url("/certs"),
+        ],
+        &borrowed(&env),
+    )?;
+    let pod_token = format!("Bearer {}", token(ISSUER, POD_AUDIENCE, false)?);
+    let relay = relay_bearer()?;
+    let reply = server.post(
+        server.ingress_address()?,
+        SEARCH,
+        &json!({"argv":["rules"]}),
+        &[
+            ("Authorization", pod_token.as_str()),
+            ("X-Ctx-Relay-Authorization", relay.as_str()),
+            ("X-Ctx-Session-Peer", ADDRESS_A),
+        ],
+    )?;
+    assert_eq!(reply.status, 401, "{}", reply.body);
+    assert_eq!(api.requests()?.len(), 0, "Kubernetes was asked");
+    Ok(())
 }
 
 #[test]
