@@ -353,7 +353,7 @@ fn a_star_in_a_signature_matches_the_part_of_the_line_that_varies() -> Result<()
 }
 
 /// A text whose lines were joined into one is signed when it starts with a signature, also one
-/// that holds a `*` and ends before the text does.
+/// that holds a `*` and ends before the text does, whatever white space follows it.
 #[test]
 fn a_joined_text_is_signed_by_a_pattern_it_starts_with() -> Result<()> {
     let authors = Eligibility::configured(&tree_config(&format!(
@@ -363,6 +363,10 @@ fn a_joined_text_is_signed_by_a_pattern_it_starts_with() -> Result<()> {
     for (text, kind) in [
         (
             "Posted for Ada by an agent Two cuts, then I appr",
+            AuthorKind::Agent,
+        ),
+        (
+            "Posted for Ada by an agent\u{a0} Two cuts, then I appr",
             AuthorKind::Agent,
         ),
         (

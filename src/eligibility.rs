@@ -848,9 +848,11 @@ fn is_signature(signatures: &[String], line: Option<&str>) -> bool {
 /// `signature`, in which `*` stands for any run of characters, and not with a longer word that
 /// begins as it does.
 fn starts_with(line: &str, signature: &str) -> bool {
-    line.strip_prefix(signature)
-        .is_some_and(|rest| rest.chars().next().is_none_or(char::is_whitespace))
-        || glob(format!("{signature} *").as_bytes(), line.as_bytes())
+    line.char_indices()
+        .filter_map(|(at, character)| character.is_whitespace().then_some(at))
+        .chain([line.len()])
+        .filter_map(|end| line.get(..end))
+        .any(|start| glob(signature.as_bytes(), start.as_bytes()))
 }
 
 /// The first line of `text` that is not blank, read as [`last_line`] reads the last.
