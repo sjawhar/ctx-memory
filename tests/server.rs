@@ -504,7 +504,7 @@ fn ingress_rejects_the_wrong_member_audience() -> Result<()> {
     let server = ingress_server_with_member_audience(&tree, &keys, Some(MEMBER_AUDIENCE))?;
     let request = json!({ "argv": ["rules"] });
     let post = |audience| {
-        let token = support::google_token(audience, "member@example.com")?;
+        let token = support::hosted_google_token(audience, "member@example.com", "example.com")?;
         server.post(
             server.ingress_address()?,
             "/v1/command",
@@ -524,6 +524,58 @@ fn ingress_rejects_the_wrong_member_audience() -> Result<()> {
     Ok(())
 }
 
+/// The member audience can be a client that any Google account signs in to, such as the one
+/// `gcloud` uses, and an account outside a Google-hosted domain can still carry a verified
+/// address in that domain. So a member token is taken only from an account Google hosts for a
+/// domain, which Google names in the `hd` claim. A machine token, whose service account has no
+/// hosted domain, still needs none.
+#[test]
+fn ingress_takes_a_member_token_only_from_an_account_google_hosts() -> Result<()> {
+    let tree = fixture_tree("server-member-hosted")?;
+    let keys = support::fake_http::FakeHttp::start()?;
+    let server = ingress_server_with_member_audience(&tree, &keys, Some(MEMBER_AUDIENCE))?;
+    let request = json!({ "argv": ["rules"] });
+    let post = |token: String| {
+        server.post(
+            server.ingress_address()?,
+            "/v1/command",
+            &request,
+            &[("Authorization", &format!("Bearer {token}"))],
+        )
+    };
+    let unhosted = post(support::google_token(
+        MEMBER_AUDIENCE,
+        "member@example.com",
+    )?)?;
+    let hosted = post(support::hosted_google_token(
+        MEMBER_AUDIENCE,
+        "member@example.com",
+        "example.com",
+    )?)?;
+    let empty = post(support::hosted_google_token(
+        MEMBER_AUDIENCE,
+        "member@example.com",
+        "",
+    )?)?;
+    let machine = post(support::google_token(
+        AUDIENCE,
+        "ingest@example-project.iam.gserviceaccount.com",
+    )?)?;
+    drop(server);
+    remove_fixture(&tree)?;
+
+    assert_eq!(unhosted.status, 401, "unexpected body: {}", unhosted.body);
+    assert!(
+        unhosted.text("error")?.contains("hosted domain"),
+        "unexpected body: {}",
+        unhosted.body
+    );
+    assert_eq!(empty.status, 401, "unexpected body: {}", empty.body);
+    assert_eq!(hosted.status, 200, "unexpected body: {}", hosted.body);
+    assert_eq!(machine.status, 200, "unexpected body: {}", machine.body);
+    Ok(())
+}
+
 #[test]
 fn ingress_member_login_ignores_a_forged_login_header() -> Result<()> {
     let tree = fixture_tree("server-member-forged-login")?;
@@ -533,7 +585,7 @@ fn ingress_member_login_ignores_a_forged_login_header() -> Result<()> {
     let request = json!({ "argv": ["rules"] });
     let forged = ("Tailscale-User-Login", "other-member@example.com");
     let anonymous = server.post(address, "/v1/command", &request, &[forged])?;
-    let token = support::google_token(MEMBER_AUDIENCE, "member@example.com")?;
+    let token = support::hosted_google_token(MEMBER_AUDIENCE, "member@example.com", "example.com")?;
     let member = server.post(
         address,
         "/v1/command",

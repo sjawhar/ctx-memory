@@ -2023,7 +2023,11 @@ fn same_origin_redirects(origin: String, follow_same_origin: bool) -> reqwest::r
 
 /// Projected tokens go only to the HTTPS origin configured explicitly for the session.
 fn session_origin(base: &str) -> Result<String> {
-    for variable in ["CTX_SERVER_AUDIENCE", "CTX_IMPERSONATE_SA"] {
+    for variable in [
+        "CTX_SERVER_AUDIENCE",
+        "CTX_IMPERSONATE_SA",
+        "CTX_MEMBER_TOKEN",
+    ] {
         if std::env::var_os(variable).is_some() {
             bail!("CTX_SESSION_TOKEN_FILE cannot be used with {variable}; unset {variable}");
         }
@@ -2055,8 +2059,9 @@ fn session_token(path: &std::path::Path) -> Result<String> {
 ///
 /// A Kubernetes pod runs as a Kubernetes service account Cloud Run does not accept, so it
 /// impersonates a Google service account; anything else inside Google Cloud asks the metadata
-/// server directly. A member signs in with `ctx login`; without either token configuration
-/// the server identifies the caller at its tailnet or local listener.
+/// server directly. A member signs in with `ctx login`, or sets `CTX_MEMBER_TOKEN=gcloud` to
+/// send the token of the account gcloud is signed in as; without any token configuration the
+/// server identifies the caller at its tailnet or local listener.
 ///
 /// `CTX_SERVER_AUDIENCE` asks for a token, and must name the origin the token is sent to: a
 /// token says which server it is for, and one minted for another server would let the server
@@ -2068,6 +2073,12 @@ fn identity_token(origin: &str) -> Result<Option<String>> {
     else {
         return crate::member_login::identity_token(origin);
     };
+    if std::env::var_os("CTX_MEMBER_TOKEN").is_some_and(|value| !value.is_empty()) {
+        bail!(
+            "CTX_SERVER_AUDIENCE asks for a service account's token and CTX_MEMBER_TOKEN for a \
+             member's; unset one"
+        );
+    }
     if audience.trim().trim_end_matches('/') != origin {
         bail!(
             "CTX_SERVER_AUDIENCE is {audience}, which is not the origin of CTX_SERVER \

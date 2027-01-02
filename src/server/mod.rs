@@ -87,7 +87,9 @@ pub struct ServeArgs {
     #[arg(long, env = "CTX_SERVER_AUDIENCE")]
     pub audience: Option<String>,
 
-    /// Also accept a Google identity token issued to a dedicated Desktop OAuth client.
+    /// Also accept a member's Google identity token issued to this OAuth client: the Desktop
+    /// client `ctx login` uses, or gcloud's client for members who set `CTX_MEMBER_TOKEN=gcloud`.
+    /// A member token must come from an account an organization hosts (its `hd` claim).
     #[arg(
         long,
         env = "CTX_SERVER_MEMBER_AUDIENCE",

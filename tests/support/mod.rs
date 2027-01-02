@@ -103,8 +103,30 @@ pub fn google_token(audience: &str, email: &str) -> Result<String> {
     sign_token(audience, email, GOOGLE_ISSUER, KEY_ID)
 }
 
+/// Mints an identity token shaped like Google's for an account Google hosts for
+/// `hosted_domain`, which Google names in the token's `hd` claim.
+pub fn hosted_google_token(audience: &str, email: &str, hosted_domain: &str) -> Result<String> {
+    sign_claims(
+        audience,
+        email,
+        GOOGLE_ISSUER,
+        KEY_ID,
+        &[("hd", json!(hosted_domain))],
+    )
+}
+
 /// Mints an identity token with every field a test may want to spoil.
 pub fn sign_token(audience: &str, email: &str, issuer: &str, key_id: &str) -> Result<String> {
+    sign_claims(audience, email, issuer, key_id, &[])
+}
+
+fn sign_claims(
+    audience: &str,
+    email: &str,
+    issuer: &str,
+    key_id: &str,
+    extra: &[(&str, serde_json::Value)],
+) -> Result<String> {
     let key = jsonwebtoken::EncodingKey::from_rsa_pem(SIGNING_KEY.as_bytes())
         .context("reading the fixture signing key")?;
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
@@ -113,7 +135,7 @@ pub fn sign_token(audience: &str, email: &str, issuer: &str, key_id: &str) -> Re
         .duration_since(std::time::UNIX_EPOCH)
         .context("reading the clock")?
         .as_secs();
-    let claims = json!({
+    let mut claims = json!({
         "iss": issuer,
         "aud": audience,
         "sub": "100000000000000000001",
@@ -122,6 +144,11 @@ pub fn sign_token(audience: &str, email: &str, issuer: &str, key_id: &str) -> Re
         "iat": now,
         "exp": now + 3600,
     });
+    if let Some(fields) = claims.as_object_mut() {
+        for (name, value) in extra {
+            fields.insert((*name).to_owned(), value.clone());
+        }
+    }
     jsonwebtoken::encode(&header, &claims, &key).context("signing a test identity token")
 }
 
