@@ -71,9 +71,30 @@ pub enum Via {
 /// The claims this server reads from a Google identity token.
 #[derive(Debug, Deserialize)]
 struct Claims {
+    aud: Audiences,
     email: Option<String>,
     email_verified: Option<bool>,
+    /// The domain Google hosts the account for. Google names it only for an account of a
+    /// Google Workspace or Cloud Identity organization.
+    hd: Option<String>,
     name: Option<String>,
+}
+
+/// A token's `aud`: one audience, as Google writes it, or a list.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Audiences {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Audiences {
+    fn names(&self, audience: &str) -> bool {
+        match self {
+            Self::One(one) => one == audience,
+            Self::Many(many) => many.iter().any(|one| one == audience),
+        }
+    }
 }
 
 /// Who may call the ingress listener, or read a window's context.
@@ -264,6 +285,7 @@ struct Cached {
 pub struct Google {
     keys_url: String,
     validation: Validation,
+    member_audience: Option<String>,
     allowed: Allowed,
     client: reqwest::Client,
     cached: Mutex<Option<Cached>>,
@@ -274,7 +296,8 @@ impl Google {
     ///
     /// # Errors
     ///
-    /// Returns an error when the HTTP client cannot be built.
+    /// Returns an error when the member audience is the machine audience, or when the HTTP
+    /// client cannot be built.
     pub fn new(
         keys_url: String,
         audience: &str,
@@ -283,6 +306,16 @@ impl Google {
     ) -> Result<Self> {
         let mut validation = Validation::new(Algorithm::RS256);
         if let Some(member) = member_audience {
+            // A member token needs a hosted domain and a machine token does not, so the
+            // audience is what tells them apart, and one audience cannot name both.
+            if member.trim() == audience.trim() {
+                bail!(
+                    "--member-audience is the same as --audience ({audience}): a member token \
+                     must come from an account an organization hosts and a machine token need \
+                     not, so give machine callers an audience of their own, such as this \
+                     server's URL"
+                );
+            }
             validation.set_audience(&[audience, member]);
         } else {
             validation.set_audience(&[audience]);
@@ -292,6 +325,7 @@ impl Google {
         Ok(Self {
             keys_url,
             validation,
+            member_audience: member_audience.map(str::to_owned),
             allowed,
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -306,8 +340,8 @@ impl Google {
     /// # Errors
     ///
     /// Returns an error when the token is missing, unreadable, signed by an unknown key,
-    /// meant for another audience, expired, carries no verified email, or names an account
-    /// this server does not answer.
+    /// meant for another audience, expired, carries no verified email, is a member token from
+    /// an account no organization hosts, or names an account this server does not answer.
     pub async fn caller(&self, headers: &HeaderMap) -> Result<Caller> {
         self.verify_token(bearer(headers)?).await
     }
@@ -331,6 +365,20 @@ impl Google {
         // nobody, and the allow list below is read against the name.
         if decoded.claims.email_verified != Some(true) {
             bail!("the identity token's email is not verified");
+        }
+        // The member audience can be a client any Google account signs in to, such as the one
+        // gcloud uses, and an account outside an organization can still have verified an
+        // address in the organization's domain. Google names the domain it hosts an account for
+        // in `hd`, so a member token without one names nobody the allow list can mean.
+        let member = self
+            .member_audience
+            .as_deref()
+            .is_some_and(|audience| decoded.claims.aud.names(audience));
+        if member && decoded.claims.hd.as_deref().is_none_or(str::is_empty) {
+            bail!(
+                "{email} signed in with an account no organization hosts: a member token needs \
+                 a hosted domain (hd)"
+            );
         }
         if !self.allowed.admits(&email) {
             bail!("{email} is not allowed to call this server");
@@ -636,7 +684,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        local, local_part, local_request, tag, tags, tailscale, Allowed, TailnetTags, Via,
+        local, local_part, local_request, tag, tags, tailscale, Allowed, Google, TailnetTags, Via,
         FORWARDED_FOR_HEADER, TAILSCALE_LOGIN_HEADER,
     };
     use anyhow::{ensure, Context as _};
@@ -1060,6 +1108,29 @@ mod tests {
         assert!(Allowed::parse(&["tag:ctx-ingest".to_owned()]).is_err());
         let ingress = Allowed::parse(&["@example.com".to_owned()])?;
         assert!(!ingress.admits("tag:ctx-ingest"));
+        Ok(())
+    }
+
+    /// The server tells a member token from a machine token by its audience, so it refuses one
+    /// audience for both rather than ask every machine caller for a hosted domain.
+    #[test]
+    fn one_audience_cannot_be_both_the_machine_and_the_member_audience() -> anyhow::Result<()> {
+        let allowed = || Allowed::parse(&["@example.com".to_owned()]);
+        let member = "1234567890-fixture.apps.googleusercontent.com";
+        let keys = "https://keys.example.invalid/certs".to_owned();
+        let Err(error) = Google::new(keys.clone(), member, Some(member), allowed()?) else {
+            anyhow::bail!("the checker took one audience for machines and members");
+        };
+        assert!(
+            error.to_string().contains("same as --audience"),
+            "{error:#}"
+        );
+        Google::new(
+            keys,
+            "https://ctx.example.invalid",
+            Some(member),
+            allowed()?,
+        )?;
         Ok(())
     }
 }

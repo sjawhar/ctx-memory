@@ -1,10 +1,13 @@
-//! Google Desktop sign-in for a member who calls a remote ctx server.
+//! A member's identity token for a remote ctx server: from a Google Desktop sign-in, or from
+//! the account gcloud is signed in as.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read as _;
 use std::net::TcpListener;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,6 +26,7 @@ use crate::config::{self, UserConfig};
 use crate::output::{self, Outcome, Sink};
 
 const CLIENT_FILE: &str = "CTX_GOOGLE_DESKTOP_CLIENT";
+const TOKEN_SOURCE: &str = "CTX_MEMBER_TOKEN";
 const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const CALLBACK_TIMEOUT: Duration = Duration::from_mins(5);
@@ -135,12 +139,9 @@ fn lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-pub(crate) fn run(
-    sink: &mut Sink<'_>,
-    json: bool,
-    port: Option<u16>,
-    paste: bool,
-) -> Result<Outcome> {
+/// Refuses a Desktop sign-in that remote commands would not send: another token setting
+/// decides what they send.
+fn refuse_other_token_settings() -> Result<()> {
     if std::env::var_os("CTX_SESSION_TOKEN_FILE").is_some() {
         bail!(
             "unset CTX_SESSION_TOKEN_FILE to sign in as a member: remote commands send that token"
@@ -149,6 +150,22 @@ pub(crate) fn run(
     if std::env::var_os("CTX_SERVER_AUDIENCE").is_some_and(|value| !value.is_empty()) {
         bail!("unset CTX_SERVER_AUDIENCE to sign in as a member rather than as a service account");
     }
+    if std::env::var_os(TOKEN_SOURCE).is_some() {
+        bail!(
+            "{TOKEN_SOURCE} takes the member token from gcloud: sign in with `gcloud auth login`, \
+             or unset {TOKEN_SOURCE} to sign in with a Google Desktop app"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn run(
+    sink: &mut Sink<'_>,
+    json: bool,
+    port: Option<u16>,
+    paste: bool,
+) -> Result<Outcome> {
+    refuse_other_token_settings()?;
     let client_file = std::env::var_os(CLIENT_FILE)
         .ok_or_else(|| anyhow!("set {CLIENT_FILE} to the Google Desktop app JSON file"))?;
     let client = DesktopClient::load(Path::new(&client_file))?;
@@ -239,6 +256,9 @@ pub(crate) fn run(
 }
 
 pub(crate) fn identity_token(origin: &str) -> Result<Option<String>> {
+    if let Some(source) = std::env::var_os(TOKEN_SOURCE) {
+        return gcloud_token(origin, &source).map(Some);
+    }
     let Some(client_file) = std::env::var_os(CLIENT_FILE) else {
         return Ok(None);
     };
@@ -275,6 +295,55 @@ pub(crate) fn identity_token(origin: &str) -> Result<Option<String>> {
         login.save(&path)?;
     }
     Ok(Some(login.token))
+}
+
+/// The identity token of the account gcloud is signed in as, when `CTX_MEMBER_TOKEN=gcloud`.
+///
+/// Google names gcloud's own OAuth client as the audience of that token, not this server, so
+/// every server that takes gcloud's tokens takes this one as well. It goes only to the HTTPS
+/// origin the member sets in `CTX_SERVER`, never to a server saved in the user config.
+fn gcloud_token(origin: &str, source: &OsStr) -> Result<String> {
+    if source != "gcloud" {
+        bail!("{TOKEN_SOURCE} takes only gcloud; unset it to send no token from gcloud");
+    }
+    if std::env::var_os(CLIENT_FILE).is_some() {
+        bail!("set {TOKEN_SOURCE} or {CLIENT_FILE}, not both: each names where the member token comes from");
+    }
+    let named = std::env::var("CTX_SERVER")
+        .ok()
+        .and_then(|value| reqwest::Url::parse(value.trim()).ok())
+        .is_some_and(|url| url.scheme() == "https" && url.origin().ascii_serialization() == origin);
+    if !named {
+        bail!("a member token from gcloud is only sent to an HTTPS origin set in CTX_SERVER");
+    }
+    let output = Command::new("gcloud")
+        .args(["auth", "print-identity-token"])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| {
+            format!(
+                "running gcloud auth print-identity-token; install gcloud or unset {TOKEN_SOURCE}"
+            )
+        })?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        let last = said
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("");
+        bail!(
+            "gcloud auth print-identity-token failed ({}): {}; sign in with gcloud auth login",
+            output.status,
+            crate::redact::one_line(last.trim())
+        );
+    }
+    let printed = String::from_utf8(output.stdout).unwrap_or_default();
+    let token = printed.trim();
+    if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        bail!("gcloud printed no identity token; sign in with gcloud auth login");
+    }
+    Ok(token.to_owned())
 }
 
 fn random_value() -> Result<String> {

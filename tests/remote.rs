@@ -63,6 +63,8 @@ fn run_client(args: &[&str], input: Option<&str>, environment: &[(&str, &str)]) 
         "CTX_IMPERSONATE_SA",
         "CTX_SESSION_TOKEN_FILE",
         "CTX_SESSION_CA_FILE",
+        "CTX_MEMBER_TOKEN",
+        "CTX_GOOGLE_DESKTOP_CLIENT",
         "GCE_METADATA_HOST",
         "CTX_IAM_CREDENTIALS_URL",
         "CTX_SESSION",
@@ -809,6 +811,198 @@ fn session_identity_reloads_the_projected_token_on_retry() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// A stand-in `gcloud` in a directory of its own. For any arguments it writes them to `args`
+/// beside itself, then prints `token`, or prints `refusal` on standard error and exits 1. The
+/// second value is a `PATH` that finds it first.
+fn fake_gcloud(label: &str, answer: Result<&str, &str>) -> Result<(support::ScratchDir, String)> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = support::scratch(label)?;
+    let record = "printf '%s\\n' \"$*\" > \"$(dirname \"$0\")/args\"";
+    let script = match answer {
+        Ok(token) => format!("#!/bin/sh\n{record}\nprintf '%s\\n' '{token}'\n"),
+        Err(refusal) => format!("#!/bin/sh\n{record}\nprintf '%s\\n' '{refusal}' >&2\nexit 1\n"),
+    };
+    let path = dir.join("gcloud");
+    std::fs::write(&path, script)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    let search = format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    Ok((dir, search))
+}
+
+/// With `CTX_MEMBER_TOKEN=gcloud`, a member's client sends the identity token of the account
+/// gcloud is signed in as. Google names gcloud's client, not this server, as that token's
+/// audience, so the client sends it only over HTTPS: to a plain-HTTP server, even on this
+/// machine, it runs no gcloud and sends nothing.
+#[test]
+fn a_member_token_from_gcloud_goes_only_to_an_https_server() -> Result<()> {
+    use support::tls_fixture;
+
+    let server = FakeHttp::start_tls(tls_fixture::config()?)?;
+    server.json("/v1/command", 200, &answered())?;
+    let plain = FakeHttp::start()?;
+    plain.json("/v1/command", 200, &answered())?;
+    let (gcloud, search_path) = fake_gcloud("member-gcloud", Ok("gcloud-member-token"))?;
+    let ca = gcloud.join("root.pem");
+    std::fs::write(&ca, tls_fixture::CA)?;
+    let ca = ca.to_str().context("CA path")?;
+    let client = |origin: &str| {
+        search(&[
+            ("CTX_SERVER", origin),
+            ("CTX_MEMBER_TOKEN", "gcloud"),
+            ("PATH", &search_path),
+            ("SSL_CERT_FILE", ca),
+            ("CTX_TEST_REQUEST_TIMEOUT_MS", "5000"),
+            ("CTX_TEST_RETRY_BUDGET_MS", "0"),
+        ])
+    };
+
+    let signed = client(&format!("https://{}", server.address()))?;
+    let asked = std::fs::read_to_string(gcloud.join("args"))?;
+    std::fs::remove_file(gcloud.join("args"))?;
+    let refused = client(&plain.url(""))?;
+
+    assert_eq!(signed.exit_code, 0, "{}", signed.stderr);
+    assert_eq!(signed.stdout, "answered\n");
+    assert_eq!(asked, "auth print-identity-token\n");
+    let bearers: Vec<_> = server
+        .requests()?
+        .iter()
+        .map(|request| request.headers.get("authorization").cloned())
+        .collect();
+    assert_eq!(bearers, [Some("Bearer gcloud-member-token".to_owned())]);
+
+    assert_ne!(refused.exit_code, 0);
+    assert!(refused.stderr.contains("HTTPS"), "{}", refused.stderr);
+    assert!(
+        !gcloud.join("args").exists(),
+        "gcloud ran for a plain-HTTP server"
+    );
+    assert!(
+        plain.requests()?.is_empty(),
+        "the plain-HTTP server was sent a request"
+    );
+    Ok(())
+}
+
+/// One refused member setup: its settings, the `PATH` that finds its gcloud, and what the
+/// refusal says.
+type GcloudCase<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str);
+
+/// `CTX_MEMBER_TOKEN` names where a member's token comes from, so a setting that names another
+/// source too, or a source other than gcloud (an empty one included), is refused before gcloud
+/// runs or a request is sent. So is a server the member did not name in `CTX_SERVER`, such as
+/// one saved in the user config: the token opens every service that takes gcloud's tokens. A
+/// gcloud that cannot give a token ends the command with gcloud's reason and how to sign in,
+/// and nothing is sent.
+#[test]
+fn a_member_token_from_gcloud_is_refused_when_its_source_is_unclear_or_gcloud_fails() -> Result<()>
+{
+    use support::tls_fixture;
+
+    let server = FakeHttp::start_tls(tls_fixture::config()?)?;
+    server.json("/v1/command", 200, &answered())?;
+    let origin = format!("https://{}", server.address());
+    let (working, working_path) = fake_gcloud("member-gcloud-unclear", Ok("gcloud-member-token"))?;
+    let (failing, failing_path) = fake_gcloud(
+        "member-gcloud-fails",
+        Err("ERROR: Reauthentication failed. cannot prompt during non-interactive execution."),
+    )?;
+    let ca = working.join("root.pem");
+    std::fs::write(&ca, tls_fixture::CA)?;
+    let ca = ca.to_str().context("CA path")?;
+    let desktop = working.join("desktop-client.json");
+    let desktop = desktop.to_str().context("client path")?;
+    let saved = working.join("config");
+    std::fs::create_dir_all(saved.join("ctx"))?;
+    std::fs::write(
+        saved.join("ctx/config.toml"),
+        format!("server = \"{origin}\"\n"),
+    )?;
+    let saved = saved.to_str().context("config path")?;
+    let cases: [GcloudCase<'_>; 6] = [
+        (
+            &[
+                ("CTX_MEMBER_TOKEN", "gcloud"),
+                ("CTX_GOOGLE_DESKTOP_CLIENT", desktop),
+            ],
+            &working_path,
+            "not both",
+        ),
+        (
+            &[("CTX_MEMBER_TOKEN", "metadata")],
+            &working_path,
+            "takes only gcloud",
+        ),
+        (
+            &[("CTX_MEMBER_TOKEN", "")],
+            &working_path,
+            "takes only gcloud",
+        ),
+        (
+            &[
+                ("CTX_MEMBER_TOKEN", "gcloud"),
+                ("CTX_SERVER", ""),
+                ("XDG_CONFIG_HOME", saved),
+            ],
+            &working_path,
+            "set in CTX_SERVER",
+        ),
+        (
+            &[
+                ("CTX_MEMBER_TOKEN", "gcloud"),
+                ("CTX_SERVER_AUDIENCE", &origin),
+            ],
+            &working_path,
+            "unset one",
+        ),
+        (
+            &[("CTX_MEMBER_TOKEN", "gcloud")],
+            &failing_path,
+            "Reauthentication failed",
+        ),
+    ];
+    for (setting, search_path, reason) in cases {
+        let mut environment = vec![
+            ("CTX_SERVER", origin.as_str()),
+            ("PATH", search_path),
+            ("SSL_CERT_FILE", ca),
+            ("CTX_TEST_REQUEST_TIMEOUT_MS", "5000"),
+            ("CTX_TEST_RETRY_BUDGET_MS", "0"),
+        ];
+        environment.extend_from_slice(setting);
+        let client = search(&environment)?;
+        assert_ne!(client.exit_code, 0, "{setting:?}: {}", client.stderr);
+        assert!(
+            client.stderr.contains(reason),
+            "{setting:?}: the refusal does not say {reason:?}: {}",
+            client.stderr
+        );
+        if search_path == working_path {
+            assert!(
+                !working.join("args").exists(),
+                "{setting:?}: gcloud ran although the setting is refused"
+            );
+        } else {
+            assert!(
+                client.stderr.contains("gcloud auth login"),
+                "the refusal does not say how to sign in: {}",
+                client.stderr
+            );
+        }
+    }
+    assert!(
+        server.requests()?.is_empty(),
+        "a refused client sent a request"
+    );
+    drop(failing);
     Ok(())
 }
 
