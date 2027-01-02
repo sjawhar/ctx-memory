@@ -110,9 +110,9 @@ enum Ruled<'s, 'r> {
 }
 
 /// A GitHub source's eligibility settings: `person_login`, the person whose work the rule
-/// keeps, `agent_logins`, the logins that are agents, `*` standing for any run of characters,
-/// and `agent_signatures`, the first or last lines by which a text posted from a person's login says
-/// an agent wrote it. Every reader of the settings reads them as this, and the rule's fingerprint reads
+/// keeps, `agent_logins`, the logins that are agents, and `agent_signatures`, the first or last
+/// lines by which a text posted from a person's login says an agent wrote it, `*` standing for any
+/// run of characters in both. Every reader of the settings reads them as this, and the rule's fingerprint reads
 /// each field by name, so a setting that changes verdicts changes the fingerprint too, and a
 /// field added here is a compile error there until the fingerprint reads it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -776,8 +776,8 @@ fn account_kind(agents: &[String], login: Option<&str>, user_type: Option<&str>)
     }
 }
 
-/// The agent login patterns and signatures of a tree's GitHub sources, lowercased patterns in
-/// which `*` stands for any run of characters ([`Eligibility::github_agents`]).
+/// The agent login patterns, lowercased, and the signatures of a tree's GitHub sources; in both
+/// `*` stands for any run of characters ([`Eligibility::github_agents`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GithubAgents {
     agents: Vec<String>,
@@ -834,16 +834,23 @@ fn text_kind(account: AuthorKind, signatures: &[String], text: &str) -> AuthorKi
     }
 }
 
-/// Whether `line` is one of `signatures`.
+/// Whether the whole of `line` is one of `signatures`, in which `*` stands for any run of
+/// characters.
 fn is_signature(signatures: &[String], line: Option<&str>) -> bool {
-    line.is_some_and(|line| signatures.iter().any(|one| one == line))
+    line.is_some_and(|line| {
+        signatures
+            .iter()
+            .any(|one| glob(one.as_bytes(), line.as_bytes()))
+    })
 }
 
 /// Whether `line`, which may be several lines joined into one, starts with the words of
-/// `signature`, and not with a longer word that begins as it does.
+/// `signature`, in which `*` stands for any run of characters, and not with a longer word that
+/// begins as it does.
 fn starts_with(line: &str, signature: &str) -> bool {
     line.strip_prefix(signature)
         .is_some_and(|rest| rest.chars().next().is_none_or(char::is_whitespace))
+        || glob(format!("{signature} *").as_bytes(), line.as_bytes())
 }
 
 /// The first line of `text` that is not blank, read as [`last_line`] reads the last.
