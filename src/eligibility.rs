@@ -846,13 +846,13 @@ fn is_signature(signatures: &[String], line: Option<&str>) -> bool {
 
 /// Whether `line`, which may be several lines joined into one, starts with the words of
 /// `signature`, in which `*` stands for any run of characters, and not with a longer word that
-/// begins as it does.
+/// begins as it does. Any white space character counts as a space.
 fn starts_with(line: &str, signature: &str) -> bool {
-    line.char_indices()
-        .filter_map(|(at, character)| character.is_whitespace().then_some(at))
-        .chain([line.len()])
-        .filter_map(|end| line.get(..end))
-        .any(|start| glob(signature.as_bytes(), start.as_bytes()))
+    let spaced = |text: String| text.replace(char::is_whitespace, " ");
+    glob(
+        spaced(format!("{signature} *")).as_bytes(),
+        spaced(format!("{line} ")).as_bytes(),
+    )
 }
 
 /// The first line of `text` that is not blank, read as [`last_line`] reads the last.
