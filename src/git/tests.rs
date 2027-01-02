@@ -338,7 +338,16 @@ fn a_clone_from_a_remote_that_never_answers_is_stopped() -> Result<()> {
 }
 
 /// A push the remote holds open is stopped at its bound, so a write under the lease
-/// cannot land after another copy has taken the lease over.
+/// cannot land after another copy has taken the lease over. The remote, asked after, does not
+/// hold the commit, so the same push may land when it is made again: [`Push::RemoteFailed`],
+/// which a write makes again or defers to its client, never a failure it answers `500`.
+///
+/// The bound covers the push and the fetch that asks the remote after it. On a loaded machine
+/// that fetch can outlast the bound too, and the outcome is then [`Push::Unknown`], a correct
+/// answer but not the one tested, so such a try checks nothing: the test tries again with the
+/// bound doubled, 10, 20 and then 40 s, and fails saying it checked nothing only when every try
+/// was unknown. Every try must still leave the remote without the commit and end within its
+/// bound plus 60 s, far short of the hook's 300 s.
 #[test]
 fn a_push_the_remote_holds_open_is_stopped() -> Result<()> {
     let root = scratch("push-held")?;
@@ -369,30 +378,43 @@ fn a_push_the_remote_holds_open_is_stopped() -> Result<()> {
     git(&tree, &["branch", "--quiet", "--move", "main"])?;
 
     let mut repo = Repo::open(&tree)?;
-    let timeout = Duration::from_secs(2);
-    repo.network_timeout = Some(timeout);
-    let started = Instant::now();
-    let pushed = repo.push();
-    let elapsed = started.elapsed();
-    // Deterministic, not timing: the remote never took the push. The pre-receive hook holds
-    // receive-pack open until long past the bound, so a push stopped at the bound updates no ref,
-    // while one the remote let through would have landed `main`.
-    let landed = output(&tree, &["ls-remote", "--heads", remote])?;
+    let checked = (|| -> Result<()> {
+        let mut unknown = Vec::new();
+        for seconds in [10, 20, 40] {
+            let timeout = Duration::from_secs(seconds);
+            repo.network_timeout = Some(timeout);
+            let started = Instant::now();
+            let pushed = repo.push();
+            let elapsed = started.elapsed();
+            // Deterministic, not timing: the remote never took the push. The pre-receive hook
+            // holds receive-pack open until long past the bound, so a push stopped at the bound
+            // updates no ref, while one the remote let through would have landed `main`.
+            let landed = output(&tree, &["ls-remote", "--heads", remote])?;
+            anyhow::ensure!(
+                landed.is_empty(),
+                "the push landed on the remote despite being stopped at {timeout:?}: {landed}"
+            );
+            anyhow::ensure!(
+                elapsed < timeout + held / 5,
+                "the remote held the push open past its {timeout:?} bound, to {elapsed:?}"
+            );
+            match pushed {
+                Ok(Push::RemoteFailed(why)) => {
+                    anyhow::ensure!(why.contains("timed out"), "{why}");
+                    anyhow::ensure!(why.contains("the remote does not hold the commit"), "{why}");
+                    return Ok(());
+                }
+                Ok(Push::Unknown(why)) => unknown.push(format!("{timeout:?}: {why}")),
+                other => bail!("a push the remote held open ended as {other:?}"),
+            }
+        }
+        bail!(
+            "in every try the look at the remote after the stopped push timed out too, so this \
+             test checked nothing: {unknown:?}"
+        )
+    })();
     std::fs::remove_dir_all(&root)?;
-
-    let error = pushed
-        .err()
-        .context("a push the remote held open succeeded")?;
-    assert!(format!("{error:#}").contains("timed out"), "{error:#}");
-    assert!(
-        landed.is_empty(),
-        "the push landed on the remote despite being stopped: {landed}"
-    );
-    assert!(
-        elapsed < timeout + held / 5,
-        "the remote held the push open past its {timeout:?} bound, to {elapsed:?}"
-    );
-    Ok(())
+    checked
 }
 
 /// A branch that has an upstream whose ref git cannot resolve — here the remote-tracking
@@ -603,28 +625,45 @@ fn a_branch_with_no_upstream_is_refused_a_fast_forward() -> Result<()> {
 /// A fetch stopped at the bound while git holds a ref lock is asked to stop first, and git
 /// removes its lock, so the next fetch works. Killed outright, it would leave
 /// `refs/remotes/origin/main.lock`, and every later fetch would fail.
+///
+/// The bound is 2 s from the fetch's start, and a loaded machine can spend that before git
+/// reaches the ref update. Such a try stops nothing that holds a lock, so it tests nothing: the
+/// test tries again until a try's ref update is held when the bound strikes (the hook's `held`
+/// file), for up to [`FETCH_TRIES`] tries. The hook holds only while the test arms it, so the
+/// next fetch is never held.
 #[test]
 fn a_fetch_stopped_at_the_bound_leaves_no_lock() -> Result<()> {
     let (root, tree) = behind_a_newer_main("fetch-stopped-lock")?;
     let held = root.join("held");
+    let armed = root.join("armed");
+    std::fs::write(&armed, "")?;
     executable(
         &tree.join(".git/hooks/reference-transaction"),
         &format!(
-            "#!/bin/sh\nrefs=$(cat)\n[ \"$1\" = prepared ] || exit 0\ncase \"$refs\" in *' refs/remotes/'*) ;; *) exit 0 ;; esac\n[ -e '{held}' ] && exit 0\n: > '{held}'\nsleep 300\n",
+            "#!/bin/sh\nrefs=$(cat)\n[ \"$1\" = prepared ] || exit 0\ncase \"$refs\" in *' refs/remotes/'*) ;; *) exit 0 ;; esac\n[ -e '{armed}' ] || exit 0\n[ -e '{held}' ] && exit 0\n: > '{held}'\nsleep 300\n",
+            armed = armed.display(),
             held = held.display()
         ),
     )?;
     let mut stopped = Repo::open(&tree)?;
     stopped.network_timeout = Some(Duration::from_secs(2));
-    let fetched = stopped.fetch();
+    let mut tries = 0;
+    let fetched = loop {
+        tries += 1;
+        let fetched = stopped.fetch();
+        if held.exists() || tries == FETCH_TRIES {
+            break fetched;
+        }
+    };
+    let waited = held.exists();
+    std::fs::remove_file(&armed)?;
     let locks = locks_in(&tree.join(".git"))?;
     let again = Repo::open(&tree)?.fetch();
-    let waited = held.exists();
     std::fs::remove_dir_all(&root)?;
 
     assert!(
         waited,
-        "the hook never held the ref update, so this test checks nothing"
+        "in {tries} tries the bound always stopped the fetch before git reached the ref update, so this test checks nothing"
     );
     let error = fetched
         .err()
@@ -634,6 +673,10 @@ fn a_fetch_stopped_at_the_bound_leaves_no_lock() -> Result<()> {
     assert!(again.is_ok(), "the next fetch failed: {again:?}");
     Ok(())
 }
+
+/// How many fetches [`a_fetch_stopped_at_the_bound_leaves_no_lock`] tries before it decides
+/// git never reaches the ref update within the bound.
+const FETCH_TRIES: u32 = 30;
 
 /// A clone whose checkout does not finish is still marked as `ctx`'s own, because the mark is
 /// written before the checkout: the next start then puts it back the way the remote has it,

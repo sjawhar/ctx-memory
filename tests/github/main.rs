@@ -9,6 +9,7 @@ mod echo_env;
 mod support;
 
 mod backoff;
+mod bus;
 mod client_contract;
 mod cursors_and_commits;
 mod excluded;
@@ -18,5 +19,7 @@ mod lag;
 mod no_loss;
 mod pagination;
 mod public_repositories;
+mod repository_comments;
+mod retirement;
 mod stand;
 mod transport;

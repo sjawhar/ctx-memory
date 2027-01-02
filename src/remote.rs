@@ -6,7 +6,9 @@
 //! Cloud takes an identity token from the metadata server, and a dev box reaches the server
 //! over the tailnet, where Tailscale itself says who is calling.
 
+use std::cell::Cell;
 use std::io::Write as _;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -73,7 +75,7 @@ pub fn flags_of(argv: &[String]) -> impl Iterator<Item = &String> {
 pub struct Client {
     base: String,
     http: reqwest::blocking::Client,
-    token: Option<String>,
+    token: Option<Bearer>,
     session: Option<String>,
     /// How long the client waits for each answer: its request timeout ([`request_timeout`]).
     timeout: Duration,
@@ -81,8 +83,19 @@ pub struct Client {
     retry: Retry,
 }
 
-/// How long, from when a client is built, it goes on sending again a request that is safe to
-/// send again, in a release build. A server copy that starts answers no request until its record
+enum Bearer {
+    /// An identity token minted for `origin`, kept until the server answers `401` to it: a token
+    /// lasts an hour, and a client may outlive it ([`Client::carried`]).
+    Minted {
+        origin: String,
+        token: Mutex<String>,
+    },
+    Projected(std::path::PathBuf),
+}
+
+/// How long, from when a client is built or its budget last started anew
+/// ([`Client::restart_budget`]), it goes on sending again a request that is safe to send again, in
+/// a release build. A server copy that starts answers no request until its record
 /// index is built, which took 7 to 13 minutes in production, and a restart leaves no other copy to
 /// answer meanwhile.
 const RETRY_BUDGET: Duration = Duration::from_mins(15);
@@ -125,18 +138,21 @@ const LONGEST_PAUSE: u32 = 12;
 
 /// How a client sends again a request that is safe to send again ([`Resend::Again`]): after
 /// each pause, while the send would start inside `budget` of `since`, when the client was
-/// built. One command's protocol ask and its request share that budget. A send started inside
-/// it still waits its own request timeout.
-#[derive(Clone, Copy)]
+/// built or its budget last started anew ([`Client::restart_budget`]). One command's protocol ask
+/// and its request share that budget. A send started inside it still waits its own request
+/// timeout.
 struct Retry {
-    since: Instant,
+    since: Cell<Instant>,
     budget: Duration,
+    /// The part of `budget` a send may start in: all of it, 1, unless the budget was started anew
+    /// with less.
+    share: Cell<u32>,
     first: Duration,
 }
 
 impl Retry {
     /// The pauses before each send again of one request.
-    fn pauses(self) -> Pauses {
+    fn pauses(&self) -> Pauses {
         Pauses {
             next: self.first,
             longest: self.first.saturating_mul(LONGEST_PAUSE),
@@ -239,13 +255,31 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns an error when the base is not such an address, when `CTX_SERVER_AUDIENCE` names
-    /// another server, when the HTTP client cannot be built, or when an identity token is
-    /// asked for and cannot be minted.
+    /// Returns an error when the server or its credential configuration is invalid, when the
+    /// HTTP client cannot be built, or when the configured token cannot be read or minted.
     pub fn new(base: &str, session: Option<&str>) -> Result<Self> {
         let base = base.trim_end_matches('/');
-        let origin = origin(base)?;
-        let token = identity_token(&origin)?;
+        let token_file = std::env::var_os("CTX_SESSION_TOKEN_FILE");
+        let origin = if token_file.is_some() {
+            session_origin(base)?
+        } else {
+            origin(base)?
+        };
+        let token = if let Some(path) = &token_file {
+            let path = std::path::PathBuf::from(path);
+            session_token(&path)?;
+            Some(Bearer::Projected(path))
+        } else {
+            identity_token(&origin)?.map(|token| Bearer::Minted {
+                origin: origin.clone(),
+                token: Mutex::new(token),
+            })
+        };
+        let base = if token_file.is_some() {
+            origin.as_str()
+        } else {
+            base
+        };
         let mut speaks = reqwest::header::HeaderMap::new();
         speaks.insert(
             protocol::VERSION_HEADER,
@@ -255,8 +289,17 @@ impl Client {
         let mut builder = reqwest::blocking::Client::builder()
             .timeout(timeout)
             .default_headers(speaks)
-            .redirect(same_origin_redirects(origin.clone()));
-        if origin.starts_with("http://") {
+            .redirect(same_origin_redirects(origin.clone(), token_file.is_none()));
+        if token_file.is_some() {
+            builder = builder
+                .https_only(true)
+                .no_proxy()
+                .retry(reqwest::retry::never());
+            if let Some(path) = std::env::var_os("CTX_SESSION_CA_FILE") {
+                builder =
+                    builder.tls_certs_only(credentials::ca_bundle(std::path::Path::new(&path))?);
+            }
+        } else if origin.starts_with("http://") {
             // Plain HTTP is taken only to loopback or over the tailnet, whose tunnel carries
             // it. A proxy from `HTTP_PROXY` or `ALL_PROXY` would carry the record and the
             // token outside that tunnel, unencrypted, so plain HTTP goes to the server direct.
@@ -271,7 +314,8 @@ impl Client {
                 .map(str::to_owned),
             timeout,
             retry: Retry {
-                since: Instant::now(),
+                since: Cell::new(Instant::now()),
+                share: Cell::new(1),
                 budget: retry_budget(),
                 first: first_pause(),
             },
@@ -334,7 +378,7 @@ impl Client {
         let url = format!("{}{path}", self.base);
         let mut pauses = self.retry.pauses();
         loop {
-            let (why, cause) = match self.carrying(self.http.get(url.as_str())).send() {
+            let (why, cause) = match self.carried(|| self.http.get(url.as_str()))? {
                 Ok(response) => {
                     let status = response.status();
                     let named = response
@@ -378,10 +422,55 @@ impl Client {
         }
     }
 
-    /// A `GET` of `path` on the server, carrying the caller's identity token, session and
-    /// deadline ([`Client::carrying`]).
-    fn get(&self, path: &str) -> reqwest::blocking::RequestBuilder {
-        self.carrying(self.http.get(format!("{}{path}", self.base)))
+    /// Starts the time this client has for sending requests again anew, as one `share`th of
+    /// [`RETRY_BUDGET`], for a command that makes many requests: each of its pieces of work then
+    /// has time of its own.
+    pub fn restart_budget(&self, share: u32) {
+        self.retry.since.set(Instant::now());
+        self.retry.share.set(share.max(1));
+    }
+
+    /// Sends the request `build` makes with what every request carries ([`Client::carrying`]).
+    ///
+    /// The server carries out no request it answers `401`, a write included. So when it answers so
+    /// to a token this client minted, as it does once the token's hour is over, the client mints
+    /// one again and sends the request once more with it. When the new token is the same one, the
+    /// `401` stands: it is not the token's age that the server refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a token cannot be read or minted.
+    fn carried(
+        &self,
+        build: impl Fn() -> reqwest::blocking::RequestBuilder,
+    ) -> Result<reqwest::Result<reqwest::blocking::Response>> {
+        let answer = self.carrying(build())?.send();
+        let refused = answer
+            .as_ref()
+            .is_ok_and(|response| response.status() == reqwest::StatusCode::UNAUTHORIZED);
+        if refused && self.minted_again()? {
+            return Ok(self.carrying(build())?.send());
+        }
+        Ok(answer)
+    }
+
+    /// Mints this client's identity token again, and says whether that gave another one. A client
+    /// that mints none has none to renew.
+    fn minted_again(&self) -> Result<bool> {
+        let Some(Bearer::Minted { origin, token }) = &self.token else {
+            return Ok(false);
+        };
+        let fresh = identity_token(origin).context(
+            "the server answered 401 to this client's identity token, and minting another failed",
+        )?;
+        let mut held = token.lock().unwrap_or_else(PoisonError::into_inner);
+        match fresh {
+            Some(fresh) if fresh != *held => {
+                *held = fresh;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// `request` with the caller's identity token and session, and its deadline in
@@ -392,17 +481,22 @@ impl Client {
     fn carrying(
         &self,
         mut request: reqwest::blocking::RequestBuilder,
-    ) -> reqwest::blocking::RequestBuilder {
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
+    ) -> Result<reqwest::blocking::RequestBuilder> {
+        match &self.token {
+            Some(Bearer::Minted { token, .. }) => {
+                let token = token.lock().unwrap_or_else(PoisonError::into_inner);
+                request = request.bearer_auth(&*token);
+            }
+            Some(Bearer::Projected(path)) => request = request.bearer_auth(session_token(path)?),
+            None => {}
         }
         if let Some(session) = &self.session {
             request = request.header(session_id::HEADER, session);
         }
-        request.header(
+        Ok(request.header(
             protocol::DEADLINE_HEADER,
             self.timeout.as_millis().to_string(),
-        )
+        ))
     }
 
     /// Runs one command on the server and returns what it printed. `drafts` are the files on
@@ -697,37 +791,96 @@ impl Client {
         scope: crate::context_source::Scope<&str>,
         limits: crate::context_source::Limits,
     ) -> Result<crate::context_source::WindowContext> {
-        use crate::context_source::Scope;
-        let (path, named) = match scope {
-            Scope::Window(window) => (protocol::context_path(window), None),
+        self.context_asking(scope, limits, crate::context_source::Asks::default())
+    }
+
+    /// [`Client::context`], asking the context source too for what `asks` names: each item's
+    /// activity after a time, and a merged change's later changes. Only a record, tracked or
+    /// raised read carries them, and only a server of [`protocol::REVISIT_SINCE`] reads them;
+    /// the caller checks the server's protocol first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::context`].
+    pub fn context_asking(
+        &self,
+        scope: crate::context_source::Scope<&str>,
+        limits: crate::context_source::Limits,
+        asks: crate::context_source::Asks,
+    ) -> Result<crate::context_source::WindowContext> {
+        use crate::context_source::{Asks, Scope};
+        let scoped = protocol::SCOPED_CONTEXT_ROUTE;
+        let (path, named, asks) = match scope {
+            Scope::Window(window) => (protocol::context_path(window), None, Asks::default()),
             Scope::Thread(pointer) => (
-                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
+                scoped.to_owned(),
                 Some(("thread", pointer)),
+                Asks::default(),
             ),
-            Scope::Record(record) => (
-                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
-                Some(("record", record)),
-            ),
-            Scope::Tracked(record) => (
-                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
-                Some(("tracked", record)),
-            ),
+            Scope::Record(record) => (scoped.to_owned(), Some(("record", record)), asks),
+            Scope::Tracked(record) => (scoped.to_owned(), Some(("tracked", record)), asks),
+            Scope::Raised(record) => (scoped.to_owned(), Some(("raised", record)), asks),
         };
-        let mut request = self.get(&path).query(&[
+        self.ask_context(&path, named, limits, asks)
+    }
+
+    /// Reads the tracked, record and raised scopes of the record at `path` in one read, which
+    /// runs the context source once: each is what [`Client::context_asking`] gives of it, or
+    /// `None` where one run cannot show it, all three when that run gives no context, and the
+    /// caller reads that scope by itself. Only the record scope answers `asks.later`. Only a
+    /// server of [`protocol::SCOPES_SINCE`] has the read; the caller checks the server's protocol
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::context`].
+    pub fn record_context(
+        &self,
+        path: &str,
+        limits: crate::context_source::Limits,
+        asks: crate::context_source::Asks,
+    ) -> Result<crate::context_source::record::RecordContext> {
+        self.ask_context(
+            protocol::SCOPED_CONTEXT_ROUTE,
+            Some(("scopes", path)),
+            limits,
+            asks,
+        )
+    }
+
+    /// Asks the context route `path` about what `named` names.
+    fn ask_context<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        named: Option<(&str, &str)>,
+        limits: crate::context_source::Limits,
+        asks: crate::context_source::Asks,
+    ) -> Result<T> {
+        let mut asked: Vec<(&str, String)> = vec![
             ("max_subjects", limits.max_subjects.to_string()),
             ("seconds", limits.seconds.to_string()),
-        ]);
-        if let Some(named) = named {
-            request = request.query(&[named]);
+        ];
+        if let Some(since) = asks.since {
+            asked.push((
+                "since",
+                since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ));
         }
-        let response = request
-            .send()
-            .with_context(|| format!("asking {}{path}", self.base))?;
+        if asks.later {
+            asked.push(("later", "true".to_owned()));
+        }
+        if let Some((name, value)) = named {
+            asked.push((name, value.to_owned()));
+        }
+        let url = format!("{}{path}", self.base);
+        let response = self
+            .carried(|| self.http.get(url.as_str()).query(&asked))?
+            .with_context(|| format!("asking {url}"))?;
         let status = response.status();
         let text = response
             .text()
             .with_context(|| format!("reading the answer to {path} ({status})"))?;
-        let value = answer_body(&path, status, &text)?;
+        let value = answer_body(path, status, &text)?;
         if !status.is_success() {
             return Err(Failure::answered(status, error_text(status, &value)));
         }
@@ -780,13 +933,13 @@ impl Client {
     ///
     /// A server copy that a rollout just started answers a write `503` with `Retry-After` until
     /// it takes the write lease over from the copy it replaces, and any copy answers so when the
-    /// remote kept failing the write's push on its own side. It sends that header only for a
-    /// write that published nothing: from the lease check it makes before the write has changed
-    /// anything, or once it has put its clone back and seen that the remote does not hold the
-    /// commit. So the write is sent again after that pause and is applied once at most. The
-    /// pauses add up to at most [`DEFERRAL_BOUND`]: a pause that would take it past that is not
-    /// waited, and the write fails, saying why. Each try still has the client's own request
-    /// timeout.
+    /// remote kept failing the write's push on its own side or did not take it within its time
+    /// limit. It sends that header only for a write that published nothing: from the lease check
+    /// it makes before the write has changed anything, or once it has put its clone back and
+    /// seen that the remote does not hold the commit. So the write is sent again after that pause
+    /// and is applied once at most. The pauses add up to at most [`DEFERRAL_BOUND`]: a pause that
+    /// would take it past that is not waited, and the write fails, saying why. Each try still has
+    /// the client's own request timeout.
     fn answer_write(
         &self,
         path: &str,
@@ -843,7 +996,7 @@ impl Client {
         let mut pauses = self.retry.pauses();
         let mut resent = false;
         loop {
-            let (why, pause, deferred, cause) = match self.send(&url, body) {
+            let (why, pause, deferred, cause) = match self.send(&url, body)? {
                 Sent::Answer {
                     status,
                     pause: Some(pause),
@@ -895,8 +1048,8 @@ impl Client {
         deferred: bool,
         (cause, status): (Cause, Option<Status>),
     ) -> Result<()> {
-        let spent = self.retry.since.elapsed();
-        let budget = self.retry.budget;
+        let spent = self.retry.since.get().elapsed();
+        let budget = self.retry.budget / self.retry.share.get();
         if spent.saturating_add(pause) > budget {
             return Err(Failure::error(
                 cause,
@@ -939,7 +1092,7 @@ impl Client {
         read_with: &str,
     ) -> Result<(reqwest::StatusCode, Option<Duration>, Value)> {
         let url = format!("{}{path}", self.base);
-        let (what, detail, (cause, status)) = match self.send(&url, body) {
+        let (what, detail, (cause, status)) = match self.send(&url, body)? {
             Sent::Answer {
                 status,
                 pause: None,
@@ -986,8 +1139,8 @@ impl Client {
     }
 
     /// Sends one `POST` of `body` to `url` and reads what came of it.
-    fn send(&self, url: &str, body: &impl Serialize) -> Sent {
-        match self.carrying(self.http.post(url).json(body)).send() {
+    fn send(&self, url: &str, body: &impl Serialize) -> Result<Sent> {
+        Ok(match self.carried(|| self.http.post(url).json(body))? {
             Ok(response) => {
                 let status = response.status();
                 let pause = deferral_pause(&response);
@@ -1004,7 +1157,7 @@ impl Client {
             }
             Err(failure) if unanswered(&failure) => Sent::Lost(failure),
             Err(failure) => Sent::Failed(failure),
-        }
+        })
     }
 }
 
@@ -1096,8 +1249,8 @@ fn reads_of<'a>(paths: impl Iterator<Item = &'a str>) -> String {
 /// The longest a write that is not safe to send again ([`Resend::Never`]) waits in all for a
 /// server copy that defers it while it takes the write lease over: more than the 120 seconds a
 /// takeover can take, with room for the old copy to stop. A write safe to send again waits
-/// within its budget instead ([`Retry`]).
-const DEFERRAL_BOUND: Duration = Duration::from_secs(180);
+/// within its budget instead ([`Retry`]). The server's deadline tests follow the same rule.
+pub(crate) const DEFERRAL_BOUND: Duration = Duration::from_secs(180);
 
 /// What a stale-record refusal adds to its reason when its write was sent again after no answer
 /// or a gateway's answer: an earlier send may have been carried out, and be the change the
@@ -1110,7 +1263,7 @@ const EARLIER_SEND: &str = "; an earlier send of this write got no answer or a g
 /// seconds, at least 1 so the client never sends again at once. Any other answer is not a
 /// deferral, a `503` with no `Retry-After` among them: that one may be an outcome the server
 /// cannot tell, which a second send of a write not safe to send again could write twice.
-fn deferral_pause(response: &reqwest::blocking::Response) -> Option<Duration> {
+pub(crate) fn deferral_pause(response: &reqwest::blocking::Response) -> Option<Duration> {
     if response.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE {
         return None;
     }
@@ -1267,6 +1420,9 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
     let route = cli.command.remote();
     let user = UserConfig::load()?;
     let Some(base) = server_url(&user) else {
+        if route != Remote::Local && std::env::var_os("CTX_SESSION_TOKEN_FILE").is_some() {
+            bail!("CTX_SESSION_TOKEN_FILE requires an explicit HTTPS origin in CTX_SERVER");
+        }
         // Only a record write has no local meaning at all: a tree on one machine still moves
         // its own marker and shows its own records, and routes both to the server when one is
         // configured.
@@ -1377,6 +1533,10 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
 fn later_flag(command: &Command) -> Option<(&'static str, &'static str, u32)> {
     match command {
         Command::Dossier { named: true, .. } => Some(("dossier", "--named", protocol::NAMED_SINCE)),
+        Command::Open {
+            kind: Some(crate::open::OpenKind::Standing),
+            ..
+        } => Some(("open", "--kind standing", protocol::REVISIT_SINCE)),
         Command::Open { kind: Some(_), .. } => Some(("open", "--kind", protocol::OPEN_KIND_SINCE)),
         Command::Thread { unit: Some(_), .. } => Some(("thread", "--unit", protocol::LEDGER_SINCE)),
         _ => None,
@@ -1841,7 +2001,7 @@ fn origin(base: &str) -> Result<String> {
 /// The token and the record a request carries are meant for that server alone. An answer that
 /// redirects elsewhere — another host, another port, or HTTP for HTTPS — is refused, so the
 /// request is not sent there at all, with its token or without it.
-fn same_origin_redirects(origin: String) -> reqwest::redirect::Policy {
+fn same_origin_redirects(origin: String, follow_same_origin: bool) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
         let next = attempt.url().origin().ascii_serialization();
         if next != origin {
@@ -1851,11 +2011,44 @@ fn same_origin_redirects(origin: String) -> reqwest::redirect::Policy {
             );
             return attempt.error(why);
         }
+        if !follow_same_origin {
+            return attempt.error("a Kubernetes session request does not follow redirects");
+        }
         if attempt.previous().len() >= 10 {
             return attempt.error("the server redirected more than 10 times");
         }
         attempt.follow()
     })
+}
+
+/// Projected tokens go only to the HTTPS origin configured explicitly for the session.
+fn session_origin(base: &str) -> Result<String> {
+    for variable in ["CTX_SERVER_AUDIENCE", "CTX_IMPERSONATE_SA"] {
+        if std::env::var_os(variable).is_some() {
+            bail!("CTX_SESSION_TOKEN_FILE cannot be used with {variable}; unset {variable}");
+        }
+    }
+    if !std::env::var("CTX_SERVER").is_ok_and(|value| value.trim_end_matches('/') == base) {
+        bail!("CTX_SESSION_TOKEN_FILE requires an explicit HTTPS origin in CTX_SERVER");
+    }
+    let url = reqwest::Url::parse(base).context("CTX_SERVER is not a URL")?;
+    if !credentials::is_https_origin(&url) {
+        bail!("CTX_SESSION_TOKEN_FILE requires CTX_SERVER to be an HTTPS origin without credentials, a path, a query or a fragment");
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+fn session_token(path: &std::path::Path) -> Result<String> {
+    let mut token = std::fs::read_to_string(path).context("reading CTX_SESSION_TOKEN_FILE")?;
+    let trimmed = token.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_graphic()) {
+        bail!("CTX_SESSION_TOKEN_FILE must contain one nonempty bearer token");
+    }
+    // Projected files normally have no surrounding whitespace.
+    if trimmed.len() != token.len() {
+        token = trimmed.to_owned();
+    }
+    Ok(token)
 }
 
 /// The token this caller presents to the server at `origin`, in the order the deployment needs.
@@ -1956,8 +2149,9 @@ mod tests {
         assert_eq!(FIRST_PAUSE, Duration::from_secs(5));
         assert_eq!(RETRY_BUDGET, Duration::from_mins(15));
         let retry = Retry {
-            since: Instant::now(),
+            since: std::cell::Cell::new(Instant::now()),
             budget: RETRY_BUDGET,
+            share: std::cell::Cell::new(1),
             first: FIRST_PAUSE,
         };
         let mut pauses = retry.pauses();

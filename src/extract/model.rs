@@ -1,13 +1,15 @@
-//! The one model call of a thread: a request to the Messages API at the address and with the
-//! key the runner uses, as the job's own user, outside any agent session.
+//! A model call made at the runner's model origin outside any agent session: a thread's
+//! ([`crate::extract`]) or a record's that the settle pass asks about ([`crate::settle`]).
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context as _, Result};
+use serde::Serialize;
 use serde_json::Value;
 
 use super::line::{Prices, Usage};
+use crate::model_identity::Tokens;
 
 /// Where the runner writes the model key, readable only by the job's user.
 pub const KEY_FILE: &str = "/run/ctx-agent/model-key";
@@ -30,11 +32,19 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 /// The model, as the runner configures it.
 pub struct Model {
     url: String,
-    key: String,
+    auth: Authentication,
     /// The id a request sends: `CTX_MODEL` less its provider.
     pub id: String,
     pub prices: Prices,
     http: reqwest::blocking::Client,
+}
+
+enum Authentication {
+    Key(String),
+    Metadata {
+        runtime: tokio::runtime::Runtime,
+        tokens: Tokens,
+    },
 }
 
 /// One answered call.
@@ -68,7 +78,7 @@ fn setting(name: &str) -> Result<String> {
     std::env::var(name)
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| anyhow!("{name} is not set; ctx extract needs it to call the model"))
+        .ok_or_else(|| anyhow!("{name} is not set; ctx needs it to call the model"))
 }
 
 /// The model `CTX_MODEL` names (`<provider>/<model id>`): its id, which a request sends and the
@@ -86,8 +96,9 @@ pub fn id_from_env() -> Result<String> {
 }
 
 impl Model {
-    /// The model `CTX_MODEL` names, at `CTX_MODEL_BASE_URL`, with the key in
-    /// `CTX_MODEL_KEY_FILE` (by default [`KEY_FILE`]) and the prices `CTX_MODELS_FILE` gives it.
+    /// The model `CTX_MODEL` names, at `CTX_MODEL_BASE_URL`, and the prices `CTX_MODELS_FILE`
+    /// gives it. Use metadata identity when requested, or take the key from
+    /// `CTX_MODEL_KEY_FILE` (by default [`KEY_FILE`]).
     ///
     /// # Errors
     ///
@@ -98,17 +109,28 @@ impl Model {
             &setting("CTX_MODEL")?,
         )?;
         let base = setting("CTX_MODEL_BASE_URL")?;
-        let key_file = key_file(std::env::var("CTX_MODEL_KEY_FILE").ok());
-        let key = std::fs::read_to_string(&key_file)
-            .with_context(|| format!("reading the model key {key_file}"))?
-            .trim()
-            .to_owned();
-        if key.is_empty() {
-            bail!("the model key {key_file} is empty");
-        }
+        let metadata = std::env::var_os("ANTHROPIC_API_KEY").is_none_or(|key| key.is_empty())
+            && std::env::var("CTX_MODEL_TOKEN").as_deref() == Ok("metadata");
+        let auth = if metadata {
+            Authentication::Metadata {
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("building the model identity runtime")?,
+                tokens: Tokens::new()?,
+            }
+        } else {
+            let key_file = key_file(std::env::var("CTX_MODEL_KEY_FILE").ok());
+            let key = std::fs::read_to_string(&key_file)
+                .with_context(|| format!("reading the model key {key_file}"))?;
+            if key.trim().is_empty() {
+                bail!("the model key {key_file} is empty");
+            }
+            Authentication::Key(key.trim().to_owned())
+        };
         Ok(Self {
             url: format!("{}/v1/messages", base.trim_end_matches('/')),
-            key,
+            auth,
             id: id_from_env()?,
             prices,
             http: reqwest::blocking::Client::builder()
@@ -126,20 +148,50 @@ impl Model {
     ///
     /// Returns why, and the last status, when no answer came past the retries, the service
     /// refused the request, or the answer is not JSON.
-    pub fn call(&self, request: &Value) -> Result<Answer, Failed> {
+    pub fn call(&self, request: &impl Serialize) -> Result<Answer, Failed> {
         let started = Instant::now();
         let mut tried = 0;
+        let mut refused = None;
+        let mut refreshed = false;
         loop {
+            let identity;
+            let (bearer, used_token) = match &self.auth {
+                Authentication::Key(key) => (key.as_str(), None),
+                Authentication::Metadata { runtime, tokens } => {
+                    identity = runtime
+                        .block_on(tokens.get(refused.as_ref()))
+                        .map_err(|_| Failed {
+                            cause: "model-identity-unavailable",
+                            status: refused.as_ref().map(|_| 401),
+                            duration: started.elapsed(),
+                        })?;
+                    (identity.as_ref(), Some(&identity))
+                }
+            };
+            refused = None;
             let sent = self
                 .http
                 .post(&self.url)
-                .bearer_auth(&self.key)
+                .bearer_auth(bearer)
                 .header("anthropic-version", API_VERSION)
                 .json(request)
                 .send();
             let (status, pause, cause) = match sent {
                 Ok(response) => {
                     let status = response.status();
+                    if let (
+                        reqwest::StatusCode::UNAUTHORIZED,
+                        Some(token),
+                        Authentication::Metadata { runtime, tokens },
+                    ) = (status, used_token, &self.auth)
+                    {
+                        if !refreshed {
+                            refreshed = true;
+                            refused = Some(std::sync::Arc::clone(token));
+                            continue;
+                        }
+                        runtime.block_on(tokens.forget(token));
+                    }
                     let pause = response
                         .headers()
                         .get("retry-after")

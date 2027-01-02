@@ -94,10 +94,17 @@ pub(super) enum Hit {
     Address,
     /// Who holds a permission on it could not be read, so no address could be checked.
     PermissionsUnread,
-    /// It came from a mailing list the deployment excludes.
-    ListId,
+    /// Its headers could not be read, so an address was checked in its sender and recipients
+    /// alone: Gmail `refused` them, or gave a raw text that does not read as a message.
+    HeadersUnread { refused: bool },
+    /// The messages of its thread, or their dates, could not be read, so nothing says whether the
+    /// thread holds mail of an excluded mailing list.
+    ThreadUnread,
     /// It is a repository the deployment excludes by id.
     RepositoryId,
+    /// It is in a thread that holds mail of a mailing list the deployment excludes by its
+    /// List-ID, which the log does not name, since a List-ID may name a private repository.
+    ListId,
 }
 
 /// Logs to standard error that the item at `pointer` was withheld, and why: one JSON line that
@@ -109,8 +116,10 @@ pub(super) fn withheld(hit: &Hit, pointer: &str) {
         Hit::Term => ("private-term", None),
         Hit::Address => ("private-address", None),
         Hit::PermissionsUnread => ("permissions-unread", None),
-        Hit::ListId => ("private-list-id", None),
+        Hit::HeadersUnread { .. } => ("headers-unread", None),
+        Hit::ThreadUnread => ("thread-unread", None),
         Hit::RepositoryId => ("private-repository-id", None),
+        Hit::ListId => ("private-list-id", None),
     };
     let key = key.map_or_else(String::new, |key| format!(r#","key":{}"#, Value::from(key)));
     let line = format!(
@@ -182,15 +191,20 @@ impl NetSetting {
 impl std::fmt::Display for NetSetting {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::Keys => "reading the excluded keys",
-            Self::Terms => "reading the excluded terms",
-            Self::Repositories => "reading the excluded repositories",
-            Self::Addresses => "reading the excluded addresses",
+            Self::Keys => "reading exclude_keys",
+            Self::Terms => "reading exclude_terms",
+            Self::Repositories => "reading exclude_repositories",
+            Self::Addresses => "reading exclude_emails",
         })
     }
 }
 
 impl ContentNet {
+    /// Checks the lists from the file without deployment additions or the fetch switch.
+    pub(super) fn validate_settings(lists: &NetLists<'_>) -> Result<()> {
+        Self::build(lists, &|_| Ok(None)).map(drop)
+    }
+
     /// The net `lists` make with what [`EXCLUDE_KEYS_ENV`], [`EXCLUDE_TERMS_ENV`],
     /// [`EXCLUDE_REPOSITORIES_ENV`] and [`EXCLUDE_EMAILS_ENV`] add, in the environment of the
     /// process that runs the source, never a caller's.
@@ -467,6 +481,14 @@ impl ContentNet {
         self.addresses
             .iter()
             .any(|excluded| excluded.eq_ignore_ascii_case(address))
+    }
+
+    /// Whether `id`, a mailing list's identifier (RFC 2919), is that of a list whose address is
+    /// an excluded one, in any case: `synth.lists.example` is `synth@lists.example`'s.
+    pub(super) fn names_list(&self, id: &str) -> bool {
+        self.addresses
+            .iter()
+            .any(|excluded| excluded.replacen('@', ".", 1).eq_ignore_ascii_case(id))
     }
 }
 

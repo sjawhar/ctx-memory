@@ -7,14 +7,15 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Context as _, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
-use crate::api::github;
+use crate::api::{github, google};
 use crate::context::Context;
 use crate::context_source::Scope;
 use crate::cursor::{self, AdvanceOutcome, Cursors};
+use crate::db;
 use crate::delta::{self, Served};
 use crate::eligibility::check::{
     self as eligible_check, read_list, read_requests, Expectations, Outcome as CheckOutcome,
@@ -94,7 +95,7 @@ impl From<&Cli> for GlobalArgs {
 pub enum Command {
     /// Print the tree rules page.
     Rules,
-    /// Report missing links, stale items, and missing provenance.
+    /// Check built-in source settings and report missing links, stale items, and missing provenance.
     Sweep,
     /// Search the tree, ranking direct sources ahead of summaries.
     Search {
@@ -114,7 +115,7 @@ pub enum Command {
         named: bool,
     },
     /// List open decisions, commitments, and questions, or with --kind meeting the meetings
-    /// still open or scheduled.
+    /// still open or scheduled, or with --kind standing the decided decisions and live metrics.
     Open {
         /// List this kind of record in place of the open items: `meeting` lists the meetings
         /// whose status is `open` or `scheduled`, whatever their date, by date, each with its
@@ -123,7 +124,10 @@ pub enum Command {
         /// `sources` list and the `source` of each of its `quotes`. `--threads` is the list of
         /// the threads it cites. The other filters apply to them as to any item: `--overdue`
         /// still keeps the items past their `revisit_by` or `due`, not the meetings whose date
-        /// passed.
+        /// passed. `standing` lists the records that stand until something newer changes them:
+        /// the decisions whose status is `decided` and the metrics whose status is `current`,
+        /// `active` or `open`, each with its days past `revisit_by` or `due`; it needs a server
+        /// of protocol 7 or later.
         #[arg(long, value_enum)]
         kind: Option<OpenKind>,
         #[arg(
@@ -202,7 +206,7 @@ pub enum Command {
     /// List or count what the eligibility rule keeps and drops in stored windows.
     Eligible(EligibleArgs),
     /// Print context for exactly one window, thread or record.
-    #[command(group(clap::ArgGroup::new("scope").required(true).args(["window", "thread", "record", "tracked"])))]
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["window", "thread", "record", "tracked", "raised"])))]
     Context {
         window: Option<String>,
         #[arg(long)]
@@ -214,6 +218,10 @@ pub enum Command {
         /// read, as `ctx settle` judges it.
         #[arg(long, value_name = "PATH")]
         tracked: Option<String>,
+        /// A record read for where it was raised: only the GitHub items its provenance cites, as
+        /// `ctx settle` reads one that tracks nothing.
+        #[arg(long, value_name = "PATH")]
+        raised: Option<String>,
         /// Send at most this many subjects (at most 30).
         #[arg(long, value_name = "N")]
         max_subjects: Option<usize>,
@@ -267,13 +275,26 @@ pub enum Command {
         #[command(subcommand)]
         command: LeaseCommand,
     },
+    /// Migrate or inspect the Postgres database `CTX_DATABASE_URL` names.
+    Db {
+        #[command(subcommand)]
+        command: DbCommand,
+    },
     /// Close the open commitments and questions whose items are settled, and mark the meetings
     /// whose date passed with no notes stored, by the tree's `[settle]` table: through the
     /// server, with no model call.
     Settle(crate::settle::SettleArgs),
     /// Extract threads through the server: build each thread's unit, make one model call,
-    /// check the answer and write the thread's records in one stamped change.
+    /// check the answer, check the statuses it gives in a second call, and write the thread's
+    /// records in one stamped change.
     Extract(ExtractArgs),
+    /// Forward requests on loopback to a model gateway using the job's identity.
+    ModelProxy {
+        #[arg(long)]
+        listen: std::net::SocketAddr,
+        #[arg(long)]
+        upstream: reqwest::Url,
+    },
     /// Serve read commands and record writes over HTTP.
     Serve(server::ServeArgs),
     /// Sign in to a remote ctx server with a Google Desktop app.
@@ -288,6 +309,14 @@ pub enum Command {
     /// Print the protocol version this ctx speaks to a server and, when a server is configured,
     /// the one that server speaks (0 for a server older than the version header).
     Protocol,
+    /// Print the Google MCP requests each credential made on a Pacific date, the sources that
+    /// made them, and any daily limit Google answered, from the usage files of the data
+    /// directory and the state base.
+    Status {
+        /// The Pacific date (`America/Los_Angeles`); today's when omitted.
+        #[arg(long, value_name = "YYYY-MM-DD", value_parser = parse_date)]
+        date: Option<NaiveDate>,
+    },
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
@@ -449,6 +478,27 @@ pub enum LeaseCommand {
         #[arg(last = true, required = true, value_name = "PROGRAM")]
         program: Vec<OsString>,
     },
+}
+
+/// The Postgres database: `CTX_DATABASE_URL` names it, `CTX_DATABASE_PASSWORD` set to
+/// `google-metadata` signs in with the metadata server's access token, and `CTX_DATABASE_CA`
+/// holds the PEM text of the certificate authority its certificate must chain to.
+#[derive(Subcommand)]
+pub enum DbCommand {
+    /// Apply the migrations this ctx holds that the database lacks, then grant and revoke
+    /// memberships of the group roles. A migration applied with other text is refused.
+    Migrate {
+        /// Make USER a member of ROLE, one of `ctx_writer`, `ctx_fetcher`, `ctx_syncer`,
+        /// `ctx_reader`, `ctx_replayer` and `ctx_restorer`.
+        #[arg(long = "grant", value_name = "ROLE=USER", value_parser = db::migrate::parse_membership)]
+        grants: Vec<(String, String)>,
+        /// Take ROLE from USER; a user that is no member is no error.
+        #[arg(long = "revoke", value_name = "ROLE=USER", value_parser = db::migrate::parse_membership)]
+        revokes: Vec<(String, String)>,
+    },
+    /// Print the schema version, the graph's revision, the record counts, the fence, and the
+    /// group roles each user holds.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -625,6 +675,12 @@ impl Command {
             Self::Lease {
                 command: LeaseCommand::Run { .. },
             } => "lease run".to_owned(),
+            Self::Db {
+                command: DbCommand::Migrate { .. },
+            } => "db migrate".to_owned(),
+            Self::Db {
+                command: DbCommand::Status,
+            } => "db status".to_owned(),
             Self::Extract(ExtractArgs {
                 command: Some(ExtractCommand::Release { .. }),
                 ..
@@ -634,10 +690,12 @@ impl Command {
                 ..
             }) => "extract filter".to_owned(),
             Self::Extract(_) => "extract".to_owned(),
+            Self::ModelProxy { .. } => "model-proxy".to_owned(),
             Self::Serve(_) => "serve".to_owned(),
             Self::Settle(_) => "settle".to_owned(),
             Self::Login { .. } => "login".to_owned(),
             Self::Protocol => "protocol".to_owned(),
+            Self::Status { .. } => "status".to_owned(),
             Self::External(arguments) => arguments
                 .first()
                 .and_then(|argument| argument.to_str())
@@ -744,11 +802,16 @@ impl Command {
             | Self::Source { .. }
             | Self::Cursor { .. }
             | Self::State { .. }
+            // The usage files it reads are this machine's data directory and state base.
+            | Self::Status { .. }
             | Self::Slack { .. }
             | Self::Login { .. }
             // `lease run` takes a lease and runs a program on this machine.
             | Self::Lease { .. }
+            // The database is this machine's own connection, never a server's.
+            | Self::Db { .. }
             | Self::Extract(_)
+            | Self::ModelProxy { .. }
             | Self::Serve(_)
             // Its check flags name files on the caller's machine, which a server must never
             // read as its own.
@@ -758,7 +821,7 @@ impl Command {
         }
     }
 
-    /// The scope `ctx context` names: its window, thread, record or tracked record, the first
+    /// The scope `ctx context` names: its window, thread, record, tracked or raised record, the first
     /// given; `None` for any other command or a context command that names none.
     fn context_scope(&self) -> Option<Scope<&str>> {
         let Self::Context {
@@ -766,6 +829,7 @@ impl Command {
             thread,
             record,
             tracked,
+            raised,
             ..
         } = self
         else {
@@ -777,6 +841,7 @@ impl Command {
             .or_else(|| thread.as_deref().map(Scope::Thread))
             .or_else(|| record.as_deref().map(Scope::Record))
             .or_else(|| tracked.as_deref().map(Scope::Tracked))
+            .or_else(|| raised.as_deref().map(Scope::Raised))
     }
 }
 
@@ -1041,8 +1106,17 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
         return lease::run(role, *held_status, program).map(Outcome::Code);
     }
 
+    // `db migrate` and `db status` reach the database `CTX_DATABASE_URL` names; they load no
+    // tree and reach no server.
+    if let Command::Db { command } = &cli.command {
+        return run_db(command, cli.json, sink);
+    }
+
     if let Command::Extract(arguments) = &cli.command {
         return crate::extract::run(arguments, sink);
+    }
+    if let Command::ModelProxy { listen, upstream } = &cli.command {
+        return crate::model_proxy::run(*listen, upstream, sink.out);
     }
 
     if let Some(outcome) = remote::run(cli, sink)? {
@@ -1182,6 +1256,10 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
     match command {
         Command::Rules => run_rules(run),
         Command::Sweep => {
+            for spec in &run.context.config.sources {
+                source::validate_settings(spec)?;
+            }
+            Eligibility::configured(&run.context.config)?;
             let findings = sweep::run(&run.context.tree)?;
             run.emit("sweep", &findings, sweep::print)?;
             Ok(if findings.structural_clean() {
@@ -1268,6 +1346,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         Command::State {
             command: StateCommand::Path,
         } => run_state_path(run),
+        Command::Status { date } => run_status(run, *date),
         Command::Record {
             command: RecordCommand::Show { path },
         } => run_record_show(run, path),
@@ -1279,7 +1358,13 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
             "slack commands are dispatched before the tree commands"
         )),
         Command::Lease { .. } => Err(anyhow!("lease run is dispatched before the tree commands")),
+        Command::Db { .. } => Err(anyhow!(
+            "db commands are dispatched before the tree commands"
+        )),
         Command::Extract(_) => Err(anyhow!("extract is dispatched before the tree commands")),
+        Command::ModelProxy { .. } => Err(anyhow!(
+            "model-proxy is dispatched before the tree commands"
+        )),
         Command::Serve(_) => Err(anyhow!("serve is dispatched before the tree commands")),
         Command::Login { .. } => Err(anyhow!("login is dispatched before the tree commands")),
         Command::Protocol => Err(anyhow!("protocol is dispatched before the tree commands")),
@@ -1344,11 +1429,14 @@ where
                 report_error(sink, &cli.command.name(), FETCH_FAILED.to_owned());
             } else if cli.json {
                 report_error(sink, &cli.command.name(), message);
-            } else if matches!(cli.command, Command::Serve(_) | Command::Fetch(_)) {
-                // The server and the fetch job run on Cloud Run, where each line of standard
-                // error is its own log entry, and every other line they write there is one
-                // line: so is the error that stops them, though it carries git's words or a
-                // list of a tree's files.
+            } else if matches!(
+                cli.command,
+                Command::Serve(_) | Command::Fetch(_) | Command::Db { .. }
+            ) {
+                // The server, the fetch job and the migration job run on Cloud Run, where each
+                // line of standard error is its own log entry, and every other line they write
+                // there is one line: so is the error that stops them, though it carries git's
+                // words, a list of a tree's files or Postgres's detail lines.
                 let _ = writeln!(sink.err, "{}", redact::flattened(&message));
             } else {
                 // An error can carry a server's or a source's own words.
@@ -1377,6 +1465,14 @@ fn run_source(run: &mut Run<'_, '_>, id: &str, op: SourceOperation) -> Result<Ou
         .iter()
         .find(|source| source.id == id)
         .ok_or_else(|| anyhow!("source {id} is not configured"))?;
+    if matches!(op, SourceOperation::Fetch) && spec.kind == "github" {
+        let capture = source::github::capture::FILE_ENV;
+        if std::env::var_os(capture).is_some() {
+            return Err(anyhow!(
+                "{capture} is only supported by ctx fetch, not ctx source run"
+            ));
+        }
+    }
     if matches!(op, SourceOperation::Fetch) && spec.kind == "slack" {
         return Err(anyhow!(
             concat!(
@@ -1634,6 +1730,31 @@ fn give_back(lease: Option<Lease>, err: &mut dyn Write) {
             );
         }
     }
+}
+
+/// `ctx db migrate` and `ctx db status`, against the database `CTX_DATABASE_URL` names.
+fn run_db(command: &DbCommand, json: bool, sink: &mut Sink<'_>) -> Result<Outcome> {
+    match command {
+        DbCommand::Migrate { grants, revokes } => {
+            let schema = db::migrate::migrate(&db::Db::from_env()?, grants, revokes)?;
+            output::emit(
+                sink,
+                json,
+                "db migrate",
+                &db::migrate::Migrated {
+                    schema,
+                    granted: grants,
+                    revoked: revokes,
+                },
+                db::migrate::print_migrated,
+            )?;
+        }
+        DbCommand::Status => {
+            let status = db::status(&db::Db::from_env()?)?;
+            output::emit(sink, json, "db status", &status, db::print_status)?;
+        }
+    }
+    Ok(Outcome::Pass)
 }
 
 fn run_cursor(run: &mut Run<'_, '_>, command: &CursorCommand) -> Result<Outcome> {
@@ -2070,6 +2191,23 @@ fn run_state_path(run: &mut Run<'_, '_>) -> Result<Outcome> {
         writeln!(out, "{}", payload.data_dir)
     })?;
     Ok(Outcome::Pass)
+}
+
+/// `ctx status`: the Google MCP requests of the Pacific date `date`, today's when it is `None`,
+/// as the usage files of the data directory and the state base count them.
+fn run_status(run: &mut Run<'_, '_>, date: Option<NaiveDate>) -> Result<Outcome> {
+    let date = date.unwrap_or_else(|| google::pacific_date(Utc::now()));
+    let data_dir = run.context.data()?.root().to_path_buf();
+    let state_dir = run.context.state()?.root().to_path_buf();
+    let status = google::usage::status(&[&data_dir, &state_dir], date)?;
+    run.emit("status", &status, google::usage::print)?;
+    Ok(Outcome::Pass)
+}
+
+/// `--date`: a date written `YYYY-MM-DD`.
+fn parse_date(value: &str) -> std::result::Result<NaiveDate, String> {
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|error| format!("a date is written YYYY-MM-DD: {error}"))
 }
 
 fn parse_window_end(value: &str) -> std::result::Result<DateTime<Utc>, String> {

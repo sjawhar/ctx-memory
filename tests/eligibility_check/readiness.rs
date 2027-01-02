@@ -36,7 +36,7 @@ fn check_run(name: &str, required: bool, at: &str) -> Value {
 }
 
 fn head(at: &str) -> Value {
-    json!({"headRefOid": HEAD,
+    json!({"headRefOid": HEAD, "mergeStateStatus": "BLOCKED",
         "latestOpinionatedReviews": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
             "state": "APPROVED", "submittedAt": at,
             "author": {"__typename": "Bot", "login": "example-reviewer"}, "commit": {"oid": HEAD}}]},
@@ -110,6 +110,7 @@ fn readiness_fill(case: Readiness) -> Result<(Fixture, Output, support::fake_htt
             None,
         )
         .env("CTX_GITHUB_API", api.url(""))
+        .env("CTX_GITHUB_EVENTS_URL", support::fake_lane::url()?)
         .env(
             "CTX_CREDENTIAL_GITHUB_APP",
             support::fake_github::FakeGithub::app_credential(),

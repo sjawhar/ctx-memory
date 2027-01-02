@@ -295,9 +295,8 @@ jobs:
             --title "ctx $VERSION" --generate-notes \
             release/ctx-*.tar.gz release/SHA256SUMS
 
-  # The server and agent images of the release, built from the archives just published
-  # (images.yml). A release whose images failed can have them published again by hand: run
-  # images.yml on main with the tag.
+  # Build the server and agent images from the published release archives (images.yml).
+  # If an image push fails, rerun the failed jobs of this release to keep the tag's provenance.
   images:
     needs: release
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'

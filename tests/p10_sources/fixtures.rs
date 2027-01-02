@@ -43,6 +43,9 @@ pub(super) fn timestamp(value: &str) -> Result<DateTime<Utc>> {
     Ok(DateTime::parse_from_rfc3339(value)?.with_timezone(&Utc))
 }
 
+/// A fetch of one source of `kind`, whose id is its kind, at the window that ends
+/// 2026-10-25T18:00:00Z with 24 hours of backfill. Its state directory is where a fetch's is
+/// (`<data_dir>/sources/<id>`), so a Google source counts its requests in `<root>/data`.
 pub(super) fn fetch_request(
     root: &Path,
     kind: &str,
@@ -61,7 +64,7 @@ pub(super) fn fetch_request(
         backfill_hours: 24,
         cursors: BTreeMap::new(),
         discovered: Vec::new(),
-        state_dir: root.join("state"),
+        state_dir: root.join("data").join("sources").join(kind),
         exclude: Vec::new(),
     }))
 }

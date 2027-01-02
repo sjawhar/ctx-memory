@@ -6,8 +6,8 @@
 # The ingest cycle image: the `ctx` binary, the ingest runner and the two skills of one ctx-memory
 # release, and the Oh My Pi (omp) release that runner/omp.lock pins. Its entrypoint is the
 # release's runner/run-cycle.sh, which turns pending windows or threads into records through the
-# ctx server. It also carries the copied-tree trial tools. The image meets the contract of
-# docs/deployment.md, "The ingest cycle".
+# ctx server, and runner/thread-report.sh, which reports a thread run's cost per thread. The image
+# meets the contract of docs/deployment.md, "The ingest cycle".
 #
 # It carries no model provider. The deployment mounts its own provider file and names it, and the
 # model, in CTX_MODELS_FILE and CTX_MODEL; run-cycle.sh refuses to start a session without them
@@ -79,7 +79,7 @@ EOF
 # opt/ to /opt/ctx-memory. Each archive's digest is checked before anything in it is extracted; the
 # `ctx` archive holds that one file. Of the share archive only the files the image contract names
 # are installed: the two skills, the cycle script, policy.yml and ctx-record.ts, and, from a release
-# whose runner has a library, the trial scripts and that library (each file run-cycle.sh's
+# whose runner has a library, thread-report.sh and that library (each file run-cycle.sh's
 # RUNNER_LIBRARY names, from runner/lib to the directory lib beside run-cycle.sh, where it sources
 # them). A runner has a library when that line names files, when the archive holds runner/lib, or
 # when run-cycle.sh mentions RUNNER_LIBRARY at all; then a line the parse cannot read, and a file
@@ -104,11 +104,12 @@ RUN --mount=type=secret,id=github_token set -eu; \
     rm /tmp/ctx.tar.gz /tmp/share.tar.gz; \
     chmod 0755 /out/bin/ctx; \
     install -m 0755 /tmp/share/runner/run-cycle.sh /out/bin/; \
+    if /out/bin/ctx model-proxy --help >/dev/null 2>&1; then install -m 0755 /tmp/share/runner/ctx-gateway-token /out/bin/; fi; \
     library="$(sed -n 's/^RUNNER_LIBRARY="\(.*\)"$/\1/p' /tmp/share/runner/run-cycle.sh)"; \
     if [ -n "$library" ] || [ -e /tmp/share/runner/lib ] || grep -q RUNNER_LIBRARY /tmp/share/runner/run-cycle.sh; then \
         test -n "$library" || { echo "run-cycle.sh has a library, but no line RUNNER_LIBRARY=\"<files>\" names it" >&2; exit 1; }; \
         install -d -m 0755 /out/bin/lib; \
-        install -m 0755 /tmp/share/runner/thread-report.sh /tmp/share/runner/thread-trial.sh /out/bin/; \
+        install -m 0755 /tmp/share/runner/thread-report.sh /out/bin/; \
         for file in $library; do install -m 0644 "/tmp/share/runner/lib/$file" /out/bin/lib/; done; \
     fi; \
     install -m 0644 /tmp/share/runner/policy.yml /tmp/share/runner/ctx-record.ts /out/opt/; \
@@ -146,7 +147,7 @@ LABEL org.opencontainers.image.source=https://github.com/sjawhar/ctx-memory \
 # is util-linux's, and timeout and tail are coreutils'; all three are in the base image already.
 # ctx-agent has a fixed uid and gid, 10001, so a deployment can grant it read access to the share.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git jq \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 ctx-agent \
     && useradd --system --uid 10001 --gid 10001 --create-home --home-dir /home/ctx-agent \

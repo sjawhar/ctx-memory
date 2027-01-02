@@ -119,7 +119,7 @@ impl ContextAccess {
 pub struct Unit {
     pub thread_key: String,
     /// The SHA-256 of the thread's eligible messages as the store holds them, each as its
-    /// pointer, the window that last delivered it as a new message and the SHA-256 of its text,
+    /// pointer, the window that last delivered it as a new message and the SHA-256 of its words,
     /// sorted.
     pub thread_version: String,
     /// The thread's stored messages the eligibility rule keeps.
@@ -150,6 +150,10 @@ pub struct Unit {
     pub context: Option<WindowContext>,
     /// Whether the answer was left out because the caller may not read it.
     pub context_withheld: bool,
+    /// The Calendar event of each new message that is a meeting's notes, transcript or event, by the
+    /// message's pointer; none for a message that more than one event fits.
+    #[serde(default)]
+    pub events: BTreeMap<String, joins::Matched>,
     /// The Gemini notes that matched no event, and why.
     pub zone_misses: Vec<joins::ZoneMiss>,
     /// The thread's ledger entry, if it has one.
@@ -239,6 +243,15 @@ pub struct RecordView {
     pub quotes: Vec<Quote>,
     /// The pointers of its other quotes.
     pub other_quotes: Vec<String>,
+    /// For a commitment, question or decision that is not open: the time of the newest message of
+    /// the thread it cites that the eligibility rule leaves out of the unit's messages
+    /// ([`newest_unseen`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_unseen: Option<DateTime<Utc>>,
+    /// For the same record: the time of the newest message of another thread it cites
+    /// ([`newest_elsewhere`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_elsewhere: Option<DateTime<Utc>>,
     /// A meeting record's decision and action rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<meeting::Row>>,
@@ -513,6 +526,7 @@ pub fn build(
         series: series(&sources, &eligible)?,
         context: context_answer,
         context_withheld,
+        events: joined.events,
         zone_misses: joined.zone_misses,
         ledger: entry,
     };
@@ -546,7 +560,7 @@ fn message(
         author_id: record.author_id.clone(),
         author_kind: eligibility.author_kind(record),
         title: record.title.clone(),
-        text: record.text.clone(),
+        text: record.words().to_owned(),
         new,
         cited,
     }
@@ -602,7 +616,7 @@ fn citing_records(
 }
 
 /// The SHA-256 of `eligible` as the store holds it: one line a message, its pointer, the window
-/// that last delivered it as a new message and the SHA-256 of its text, the lines sorted.
+/// that last delivered it as a new message and the SHA-256 of its words, the lines sorted.
 fn thread_version(eligible: &[&Stored]) -> String {
     let mut lines: Vec<String> = eligible
         .iter()
@@ -611,7 +625,7 @@ fn thread_version(eligible: &[&Stored]) -> String {
                 "{}\t{}\t{}\n",
                 stored.record.pointer,
                 stored.window.as_deref().unwrap_or_default(),
-                sha256_hex(stored.record.text.as_bytes())
+                sha256_hex(stored.record.words().as_bytes())
             )
         })
         .collect();
@@ -704,6 +718,8 @@ pub(crate) fn view(sources: &Sources<'_>, doc: &Doc, key: &str) -> Result<Record
         first_source,
         quotes: here,
         other_quotes: other,
+        newest_unseen: newest_unseen(sources, doc, key)?,
+        newest_elsewhere: newest_elsewhere(sources, doc, key)?,
         rows: front
             .is_meeting()
             .then(|| meeting::rows(doc, sources.tree))
@@ -713,6 +729,69 @@ pub(crate) fn view(sources: &Sources<'_>, doc: &Doc, key: &str) -> Result<Record
             .then(|| notes_stored(sources, doc))
             .transpose()?,
     })
+}
+
+/// Whether `doc` is a commitment, question or decision that is not open.
+fn item_not_open(doc: &Doc) -> bool {
+    let front = &doc.front;
+    matches!(
+        front.kind.as_deref(),
+        Some("commitment" | "question" | "decision")
+    ) && front
+        .status
+        .as_deref()
+        .is_some_and(|status| status != "open")
+}
+
+/// For a commitment, question or decision that is not open, the time of the newest message it cites
+/// of a thread other than `key`: what set its status may be that message. A GitHub issue or pull
+/// request bears the time of its last change and a Calendar event that of its start, neither of
+/// which says when its words were written, so they do not count.
+fn newest_elsewhere(sources: &Sources<'_>, doc: &Doc, key: &str) -> Result<Option<DateTime<Utc>>> {
+    let mut newest = None;
+    if !item_not_open(doc) {
+        return Ok(newest);
+    }
+    for pointer in sources.citing.pointers_of(&doc.rel.to_string_lossy()) {
+        let thread = sources.key_of(pointer)?;
+        if thread == key {
+            continue;
+        }
+        let Some(message) = sources.store.authorship(pointer)? else {
+            continue;
+        };
+        let dated = match sources.kind(&message.source) {
+            Some("calendar") => false,
+            Some("github") => pointer != thread,
+            _ => true,
+        };
+        if dated {
+            newest = newest.max(Some(message.ts));
+        }
+    }
+    Ok(newest)
+}
+
+/// For a commitment, question or decision that is not open, the time of the newest message of the
+/// thread `key` that it cites and the eligibility rule drops, such as the agent's comment that
+/// settled it. The message that heads the thread is older than every other one, whatever time it
+/// bears (an issue has that of its last change), so it does not count.
+fn newest_unseen(sources: &Sources<'_>, doc: &Doc, key: &str) -> Result<Option<DateTime<Utc>>> {
+    let mut newest = None;
+    if !item_not_open(doc) {
+        return Ok(newest);
+    }
+    for pointer in sources.citing.pointers_of(&doc.rel.to_string_lossy()) {
+        if pointer == key || sources.key_of(pointer)? != key {
+            continue;
+        }
+        if let Some(stored) = sources.store.stored(pointer)? {
+            if !sources.eligibility.admits(&stored.record) {
+                newest = newest.max(Some(stored.record.ts));
+            }
+        }
+    }
+    Ok(newest)
 }
 
 /// Whether the store holds the meeting record `doc`'s own notes or transcript, by the test
@@ -801,13 +880,14 @@ fn cited_excerpts<'p>(
             kept
         };
         let record = stored.record;
+        let excerpt = excerpt(record.words(), quote.as_deref());
         let verdict = eligibility.verdict(&record);
         let kind = sources.kind(&stored.source);
         let (author, gmail_relay) = source_author(kind, &record.raw, record.author);
         found.push((
             own_unit,
             Cited {
-                excerpt: excerpt(&record.text, quote.as_deref()),
+                excerpt,
                 eligible: verdict.kept(),
                 author_kind: verdict.author_kind,
                 gmail_relay,

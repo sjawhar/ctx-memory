@@ -44,9 +44,9 @@
 # file.
 #
 # `run-cycle.sh settle` runs the settle pass instead of a cycle (settle.sh): `ctx settle`, which
-# closes the open records whose items are settled and marks the meetings whose date passed with no
-# notes, by the tree's [settle] table, with no model call and no session, so it needs none of the
-# model settings. It handles no window and moves no marker, so it runs whether or not a window is
+# closes the open records whose items are settled once the model reads that they settle them, and
+# marks the meetings whose date passed with no notes, by the tree's [settle] table, with no
+# session. It handles no window and moves no marker, so it runs whether or not a window is
 # pending, under a lease of its own, and is meant to start every few minutes as a job of its own:
 # its stamps on the share say which of its hourly and daily passes are due (settle_records).
 #
@@ -87,8 +87,8 @@
 #                        elsewhere
 #   CTX_MODELS_FILE      the model provider file, by absolute path: an omp models.yml naming the
 #                        one provider the session may call, whose one baseUrl is the placeholder
-#                        "@CTX_MODEL_BASE_URL@" and whose one apiKey reads the key file this
-#                        script writes (runner/models.example.yml shows both lines). Neither the
+#                        "@CTX_MODEL_BASE_URL@" and whose one apiKey reads the key file or runs
+#                        ctx-gateway-token (runner/models.example.yml). Neither the
 #                        file nor a directory above it may be ctx-agent's or writable by group or
 #                        others, or no session runs.
 #   CTX_MODEL            the model the session selects, <provider>/<model id> of that file, as
@@ -112,8 +112,12 @@
 #                        reserve. Unset, each gets a session's limit less the time the cycle's
 #                        context reads took past one read's CONTEXT_SECONDS + 5. Set, the ctx
 #                        calls around the sessions end 30 seconds before it (job_ctx)
+#   CTX_SETTLE_DAILY     optional: 1 to run the settle pass's daily slices beside its hourly pass
+#                        (settle_records); 0, the default, runs the hourly pass alone
 #   ANTHROPIC_API_KEY    the key the session's model calls carry, as a secret environment
 #                        variable of the job; this script moves it to a file and unsets it
+#   CTX_MODEL_TOKEN      metadata, to use the job's Google identity without a key file;
+#                        ANTHROPIC_API_KEY takes precedence when set
 #   CTX_EXECUTION        a name unique to this execution, which names the session directory and,
 #                        as CTX_SESSION, every commit the session makes and every request this
 #                        execution sends the server: letters, digits, '_' and '-', starting with a
@@ -209,6 +213,10 @@ esac
 case "${CTX_JOB_TIMEOUT_SECONDS-}" in
 "") ;;
 *[!0-9]* | 0*) refuse "CTX_JOB_TIMEOUT_SECONDS, when it is set, must be a positive whole number of seconds with no leading zero: '$CTX_JOB_TIMEOUT_SECONDS'" ;;
+esac
+case "${CTX_SETTLE_DAILY:-0}" in
+0 | 1) ;;
+*) refuse "CTX_SETTLE_DAILY must be 0 or 1: '$CTX_SETTLE_DAILY'" ;;
 esac
 CTX_INGEST_MODE="${CTX_INGEST_MODE:-windows}"
 CTX_INGEST_WORKERS="${CTX_INGEST_WORKERS:-4}"
@@ -332,13 +340,20 @@ refuse_unless_closed() {
 # and named nowhere else, so neither a key written into this file, which the session could read,
 # nor a second provider or header carrying KEY_FILE's key elsewhere. A line counts when it holds
 # the key, quoted or not, before a colon, so a flow mapping counts as well as a block; `auth:
-# apiKey`, a value, does not. The settle pass starts no session and calls no model, so it needs
-# none of them and checks none.
+# apiKey`, a value, does not. The settle pass starts no session, but calls the model itself, so it
+# needs them as well.
 check_model_settings() {
 	[ -n "${CTX_MODEL_BASE_URL:-}" ] || refuse "CTX_MODEL_BASE_URL must name the model API the session calls"
 	[ -n "${CTX_MODELS_FILE:-}" ] || refuse "CTX_MODELS_FILE must name the model provider file the session reads"
 	[ -n "${CTX_MODEL:-}" ] || refuse "CTX_MODEL must name the model the session selects, <provider>/<model id>"
-	[ -n "${ANTHROPIC_API_KEY:-}" ] || refuse "ANTHROPIC_API_KEY must hold the key the model calls carry"
+	if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+		unset CTX_MODEL_TOKEN
+		api_key_command="!cat $KEY_FILE"
+	elif [ "${CTX_MODEL_TOKEN:-}" = metadata ]; then
+		api_key_command="!ctx-gateway-token"
+	else
+		refuse "ANTHROPIC_API_KEY or CTX_MODEL_TOKEN=metadata must supply the model credential"
+	fi
 	case "$CTX_MODEL_BASE_URL" in
 	http://*) model_host="${CTX_MODEL_BASE_URL#http://}" ;;
 	https://*) model_host="${CTX_MODEL_BASE_URL#https://}" ;;
@@ -362,16 +377,16 @@ check_model_settings() {
 		! printf '%s\n' "$models_text" | grep -qxF '    baseUrl: "@CTX_MODEL_BASE_URL@"'; then
 		refuse "CTX_MODELS_FILE must hold one address, the line '    baseUrl: \"@CTX_MODEL_BASE_URL@\"', and no other baseUrl: $CTX_MODELS_FILE"
 	fi
-	if [ "$(printf '%s\n' "$models_text" | grep -c -e "apiKey[\"']*[[:space:]]*:" -e "$KEY_FILE")" -ne 1 ] ||
-		! printf '%s\n' "$models_text" | grep -qxF "    apiKey: \"!cat $KEY_FILE\""; then
-		refuse "CTX_MODELS_FILE must take its one apiKey from the key file this script writes, as runner/models.example.yml does, and name that file nowhere else: $CTX_MODELS_FILE"
+	if [ "$(printf '%s\n' "$models_text" | grep -c -e "apiKey[\"']*[[:space:]]*:" -e "$KEY_FILE" -e "ctx-gateway-token")" -ne 1 ] ||
+		! printf '%s\n' "$models_text" | grep -qxF "    apiKey: \"$api_key_command\""; then
+		refuse "CTX_MODELS_FILE must take its one apiKey from the configured credential command shown in runner/models.example.yml: $CTX_MODELS_FILE"
 	fi
 }
-[ "$settle_only" = true ] || check_model_settings
+check_model_settings
 
-# The model key is passed in a file: a windows session reads it through models.yml, and ctx
-# extract through CTX_MODEL_KEY_FILE.
+# Only a keyed job writes a file for the model credential.
 prepare_model_key() {
+	[ "${CTX_MODEL_TOKEN:-}" != metadata ] || return 0
 	mkdir -p "$(dirname "$KEY_FILE")"
 	# Replaced, not truncated: the file this writes is read-only, and a second run in one container
 	# would otherwise write into a file it no longer owns.
@@ -380,6 +395,19 @@ prepare_model_key() {
 	chown "$AGENT_USER" "$KEY_FILE"
 	chmod 0400 "$KEY_FILE"
 	unset ANTHROPIC_API_KEY
+}
+
+# Gives the ctx commands this run starts itself, with no session, the model credential: thread
+# mode's `ctx extract` and the settle pass's `ctx settle`.
+give_ctx_the_model_credential() {
+	prepare_model_key
+	if [ "${CTX_MODEL_TOKEN:-}" = metadata ]; then
+		unset CTX_MODEL_KEY_FILE
+		export CTX_MODEL_TOKEN
+	else
+		CTX_MODEL_KEY_FILE="$KEY_FILE"
+		export CTX_MODEL_KEY_FILE
+	fi
 }
 
 # The session's policy and record tools, which omp loads before the session's first turn, come
@@ -541,6 +569,7 @@ check_protocol
 # The settle pass (`run-cycle.sh settle`, settle.sh) runs alone, after the server answers and speaks
 # this runner's protocol, and ends the run with what its passes came to.
 if [ "$settle_only" = true ]; then
+	give_ctx_the_model_credential
 	settle_records || exit 1
 	exit 0
 fi
@@ -606,12 +635,9 @@ if [ -z "$pass" ] && [ -z "$replay_file" ]; then
 fi
 
 # Thread mode makes no agent sessions. Its workers read and write through ctx; only the runner
-# moves the marker, after checking the server's ledger entries. ctx extract reads the model key
-# from the file CTX_MODEL_KEY_FILE names, the one prepare_model_key writes.
+# moves the marker, after checking the server's ledger entries.
 if [ "$CTX_INGEST_MODE" = threads ] && [ -z "$pass" ]; then
-	prepare_model_key
-	CTX_MODEL_KEY_FILE="$KEY_FILE"
-	export CTX_MODEL_KEY_FILE
+	give_ctx_the_model_credential
 	[ -z "$replay_file" ] || read_replay_threads "$replay_file"
 	run_threads
 	exit $?
@@ -975,10 +1001,8 @@ if as_agent_user /usr/bin/test -w "$MODELS_FILE"; then
 	refuse "$AGENT_USER can rewrite $MODELS_FILE"
 fi
 
-# The model key leaves the environment: omp reads it from this file when a request needs it (the
-# apiKey line of CTX_MODELS_FILE), so no process the session starts inherits it and it is not in
-# the session's own /proc/<pid>/environ. The file is readable only by the user the session runs
-# as.
+# A keyed job moves the key out of the environment before the session. A metadata job writes
+# nothing here: omp resolves its apiKey command when it needs to authenticate.
 prepare_model_key
 
 # The session wraps the window text it repeats in a tag whose name carries this nonce. It is

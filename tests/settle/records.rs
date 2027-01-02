@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use super::{
     commitment, decision, fixture, meeting, meeting_store, ran, stored_saying, today, Extras,
-    Proxy, ALL, SETTLE, TRACKER,
+    Proxy, ALL, OLD_TRACKER, SETTLE, TRACKER,
 };
 
 /// A commitment whose item merged becomes `completed`, with the line that says which item and
@@ -37,8 +37,9 @@ fn a_commitment_whose_item_merged_becomes_completed_with_its_line() -> Result<()
 
     assert_eq!(run.exit_code, 0, "{}", ran(&run));
     assert!(
-        run.stdout
-            .contains("settle: closed commitments/merged.md: ACME-1 merged\n"),
+        run.stdout.contains(
+            "settle: closed commitments/merged.md: ACME-1 merged: The widget shipped with it.\n"
+        ),
         "{}",
         ran(&run)
     );
@@ -208,7 +209,7 @@ fn a_record_whose_items_are_all_settled_closes_with_a_line_for_each() -> Result<
     assert_eq!(run.exit_code, 0, "{}", ran(&run));
     assert!(
         run.stdout
-            .contains("settle: closed commitments/both.md: ACME-3 merged, ACME-4 done\n"),
+            .contains("settle: closed commitments/both.md: ACME-3 merged, ACME-4 done: The widget shipped with it.\n"),
         "{}",
         ran(&run)
     );
@@ -264,7 +265,7 @@ fn closed_gives_way_to_another_status_and_any_other_mix_is_unreadable() -> Resul
     );
     assert!(
         run.stdout.contains(
-            "settle: closed commitments/merged-and-closed.md: ACME-10 merged, ACME-11 closed\n"
+            "settle: closed commitments/merged-and-closed.md: ACME-10 merged, ACME-11 closed: The widget shipped with it.\n"
         ),
         "{}",
         ran(&run)
@@ -502,8 +503,8 @@ fn an_item_only_a_cited_thread_names_settles_nothing() -> Result<()> {
     Ok(())
 }
 
-/// A subject the record names that comes back with no item, as a key the source cannot find,
-/// leaves the record open and unreadable, with the subject named, though its other item settled.
+/// A record none of whose subjects comes back with an item, as a key the source cannot find,
+/// stays open and is unreadable, with the subject named, and the model is not asked.
 #[test]
 fn a_subject_with_no_item_leaves_the_record_unreadable() -> Result<()> {
     let fixture = fixture(
@@ -511,7 +512,7 @@ fn a_subject_with_no_item_leaves_the_record_unreadable() -> Result<()> {
         Some(SETTLE),
         &[(
             "commitments/partial.md",
-            commitment("Ada Lovelace", "ACME-1 and ACME-2"),
+            commitment("Ada Lovelace", "ACME-2"),
         )],
         &[("ACME-1", "merged")],
         &Extras::default(),
@@ -527,6 +528,7 @@ fn a_subject_with_no_item_leaves_the_record_unreadable() -> Result<()> {
         "{}",
         ran(&run)
     );
+    assert_eq!(fixture.model.asked()?, Vec::<String>::new());
     Ok(())
 }
 
@@ -569,6 +571,45 @@ fn a_records_own_source_settles_nothing() -> Result<()> {
     assert!(
         run.stdout
             .ends_with("settle: 1 closed, 0 unconfirmed, 1 left, 0 unreadable\n"),
+        "{}",
+        ran(&run)
+    );
+    Ok(())
+}
+
+/// The program answers an item with its address on one of the tracker's hosts: a record that names
+/// the item by its address on the other one closes, as one that names it by the first does.
+#[test]
+fn an_items_address_on_the_trackers_other_host_settles_a_record() -> Result<()> {
+    let question = |address: &str| {
+        format!(
+            "---\ntype: question\nstatus: open\nowner: Ada Lovelace\nquestion: Is the fix in?\n\
+             tracked_by:\n  - {address}\nquote: \"I'll fix this in a follow-up.\"\n\
+             source: \"the review, 2026-11-02\"\ntier: 3\n---\nRaised in review.\n"
+        )
+    };
+    let fixture = fixture(
+        "settle-other-host",
+        Some(SETTLE),
+        &[
+            ("questions/first.md", question(&format!("{TRACKER}ACME-3"))),
+            (
+                "questions/other.md",
+                question(&format!("{OLD_TRACKER}ACME-3")),
+            ),
+        ],
+        &[("ACME-3", "merged")],
+        &Extras::default(),
+    )?;
+    let run = fixture.settle(&ALL)?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    for path in ["questions/first.md", "questions/other.md"] {
+        assert_eq!(fixture.status(path)?, "answered", "{path}: {}", ran(&run));
+    }
+    assert!(
+        run.stdout
+            .ends_with("settle: 2 closed, 0 unconfirmed, 0 left, 0 unreadable\n"),
         "{}",
         ran(&run)
     );

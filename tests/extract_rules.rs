@@ -1,6 +1,6 @@
 //! The rules `ctx extract` applies without the model, tested on units and answers built here:
-//! the checks of an answer, the renderer, quote tiers, the record-type inventory, and the cost
-//! of a call.
+//! the checks of an answer, the statuses it proposes and what a check of them refuses, the renderer,
+//! quote tiers, the record-type inventory, and the cost of a call.
 
 #[path = "extract_rules/checks.rs"]
 mod checks;
@@ -8,6 +8,8 @@ mod checks;
 mod golden;
 #[path = "extract_rules/render.rs"]
 mod render;
+#[path = "extract_rules/status.rs"]
+mod status;
 #[path = "extract_rules/tiers.rs"]
 mod tiers;
 

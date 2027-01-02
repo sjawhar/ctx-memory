@@ -159,6 +159,19 @@ pub fn status_of(kind: &str, state: &str) -> Option<&'static str> {
         .map(|(_, status)| *status)
 }
 
+/// The state a new record of `kind` is written in when nothing shows `state`, which may be a status
+/// too: an item is `open`, a meeting said to be held is `unconfirmed`, one said to be cancelled is
+/// `scheduled`, and any other keeps `state`.
+#[must_use]
+pub fn unsettled<'s>(kind: &str, state: &'s str) -> &'s str {
+    match shape(Some(kind)) {
+        Some(Shape::Item { .. }) => "open",
+        Some(Shape::Meeting) if state == "held" => "unconfirmed",
+        Some(Shape::Meeting) if state == "cancelled" => "scheduled",
+        _ => state,
+    }
+}
+
 /// Where a new record of `kind` with `key` goes: its type's folder and the key, or `None` when
 /// the model may not mint a record of that type.
 #[must_use]

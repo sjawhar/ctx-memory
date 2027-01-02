@@ -1,6 +1,7 @@
 //! The answer the model gives for one unit: a verdict for each given record, the new records
 //! no given record holds, and a disposition for each new message nothing else cites. The model
-//! gives it as the input of one tool, `submit_verdicts`, whose input schema is [`schema`].
+//! gives it as the input of one tool, `submit_verdicts`. The tool is strict, so the service holds
+//! the input to the schema it is sent, [`ASKED_SCHEMA`]; code then checks it against [`schema`].
 
 use std::sync::LazyLock;
 
@@ -11,6 +12,14 @@ use super::inventory;
 
 /// The tool the model must call, whose input is the answer.
 pub const TOOL: &str = "submit_verdicts";
+
+/// The input schema the tool is sent with. The service compiles a strict tool's schema, and
+/// refuses [`schema`] itself as too large: each field that may be left out or null multiplies what
+/// it compiles. So this one requires every field and takes an empty one for none, which [`parse`]
+/// drops, and it holds no pattern or length, which [`schema`] checks and a description tells. The model writes the fields
+/// in the order they stand here, so a verdict's evidence and what remains come before its state, and
+/// the dispositions come last.
+pub const ASKED_SCHEMA: &str = include_str!("asked-schema.json");
 
 /// What an evidence entry says its message does to the item.
 pub const BEARS: &[&str] = &[
@@ -24,6 +33,9 @@ pub const BEARS: &[&str] = &[
 ];
 
 pub const REASONS: &[&str] = &["nothing-new", "not-a-record", "already-recorded"];
+
+/// What the model reads of a new meeting's `event`.
+const EVENT: &str = "A meeting's Calendar event, by its pointer. For the one meeting that a message of the unit holds the notes or the transcript of, that message's pointer: code puts the event in its place. Empty for every other meeting, such as one that the notes only speak of.";
 
 /// The most characters a new record's title holds.
 pub const TITLE_CHARS: usize = 120;
@@ -43,6 +55,12 @@ pub struct Verdict {
 pub struct RecordVerdict {
     pub id: String,
     pub evidence: Vec<Evidence>,
+    /// What the item promises or asks that no message shows yet. Nothing is written from it: the
+    /// model gives it between the evidence and the state so that it compares the two before it
+    /// says whether the item is settled, which it otherwise calls `progress` when a message shows
+    /// the result of a promise without naming the promise.
+    #[serde(default)]
+    pub remains: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
@@ -68,7 +86,7 @@ impl RecordVerdict {
             .zip(self.state_quote.as_deref())
     }
 
-    /// Whether the verdict holds evidence and nothing else.
+    /// Whether the verdict holds evidence and nothing else that would be written.
     #[must_use]
     pub fn evidence_only(&self) -> bool {
         self.state.is_none()
@@ -99,7 +117,9 @@ pub struct FieldChange {
     pub quote: String,
 }
 
-/// The outcome a message gives a meeting record's row.
+/// The outcome a message gives a meeting record's row. The model answers every open row, the words
+/// before the outcome, and gives an empty outcome when they show none; [`parse`] drops such a row.
+/// Asked only for the rows that have an outcome, it passes over a message that does not name them.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RowOutcome {
@@ -176,7 +196,7 @@ pub struct Disposition {
     pub reason: String,
 }
 
-/// The tool's input schema.
+/// The schema an answer is checked against, its empty optional fields dropped.
 #[must_use]
 pub fn schema() -> &'static Value {
     &SCHEMA
@@ -199,14 +219,16 @@ static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
     let pointer = json!({"type": "string", "minLength": 1, "description": "A pointer the unit gives: a message of the thread or a cited excerpt."});
     let quote = json!({"type": "string", "minLength": 1, "description": "Words copied verbatim from the pointer's text, at most 30."});
     let nullable = json!({"type": ["string", "null"]});
-    let day = json!({"type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"});
+    let day = json!({"type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "description": "YYYY-MM-DD."});
     let new_record = json!({
         "type": "object", "additionalProperties": false,
         "required": ["key", "type", "title", "item", "quotes", "state"],
         "properties": {
-            "key": {"type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 80},
+            "key": {"type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 80,
+                    "description": "Lower-case words and digits joined by hyphens, at most 80 characters."},
             "type": {"enum": mintable},
-            "title": {"type": "string", "minLength": 1, "maxLength": TITLE_CHARS},
+            "title": {"type": "string", "minLength": 1, "maxLength": TITLE_CHARS,
+                      "description": format!("At most {TITLE_CHARS} characters.")},
             "item": text,
             "owner": nullable,
             "owner_note": nullable,
@@ -221,12 +243,13 @@ static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
             "state": {"enum": states},
             "name": nullable,
             "value": {"type": ["number", "string", "null"]},
-            "unit": nullable,
+            "unit": {"type": ["string", "null"], "description": "What the value counts or measures. A metric always has one."},
             "as_of": day,
             "attendees": {"type": "array", "items": text},
-            "event": nullable,
+            "event": {"type": ["string", "null"], "description": EVENT},
             "from_row": {
                 "type": ["object", "null"], "additionalProperties": false,
+                "description": "The action row of a given meeting record that the commitment comes from: the record's id and the row's, or both empty when it comes from none. A meeting that is a new record of the answer has no rows.",
                 "required": ["id", "row"],
                 "properties": {"id": {"type": "string", "pattern": "^r[0-9]+$"},
                                "row": {"type": "string", "pattern": "^a[0-9]+$"}}
@@ -255,8 +278,9 @@ static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                 "properties": {
                     "id": {"type": "string", "pattern": "^r[0-9]+$"},
                     "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+                    "remains": {"type": ["string", "null"], "description": "What the item promises or asks that no message shows yet; empty when nothing remains."},
                     "state": {"enum": states},
-                    "state_pointer": nullable,
+                    "state_pointer": {"type": ["string", "null"], "description": "Given together with state_quote, or both empty."},
                     "state_quote": nullable,
                     "changes": {"type": "array", "items": {"$ref": "#/$defs/change"}},
                     "rows": {"type": "array", "items": {"$ref": "#/$defs/row"}},
@@ -277,7 +301,7 @@ static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                 "required": ["row", "outcome", "pointer", "quote"],
                 "properties": {
                     "row": {"type": "string", "pattern": "^[da][0-9]+$"},
-                    "outcome": {"type": "string", "minLength": 1, "maxLength": 300},
+                    "outcome": {"type": "string", "minLength": 1, "maxLength": 300, "description": "At most 300 characters."},
                     "pointer": pointer, "quote": quote
                 }
             },
@@ -327,8 +351,93 @@ impl Reason {
     }
 }
 
-/// The answer in a tool's input, checked against [`schema`] first: the reasons it does not
-/// match, one per error, when it does not.
+/// `input` as `shape`, a part of [`schema`], describes it, without the optional fields it gives
+/// empty: [`ASKED_SCHEMA`] has the model give every field.
+fn without_empty(input: &Value, shape: &Value) -> Value {
+    let named = shape
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|name| schema().pointer(name.trim_start_matches('#')));
+    let shape = named.unwrap_or(shape);
+    let part = |at: &str| shape.get(at).unwrap_or(&Value::Null);
+    match input {
+        Value::Array(items) => items
+            .iter()
+            .map(|item| without_empty(item, part("items")))
+            .collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(name, value)| {
+                let required = part("required").as_array();
+                required.is_some_and(|names| names.iter().any(|known| known == *name))
+                    || part("properties").get(name).is_none()
+                    || !is_empty(value)
+            })
+            .map(|(name, value)| {
+                let shape = part("properties").get(name).unwrap_or(&Value::Null);
+                (name.clone(), without_empty(value, shape))
+            })
+            .collect(),
+        _ => input.clone(),
+    }
+}
+
+/// `answer` without the rows its verdicts give an empty outcome: no message shows what came of them,
+/// so nothing is written to them, whatever words the model found near them.
+fn without_open_rows(mut answer: Value) -> Value {
+    let verdicts = answer.get_mut("records").and_then(Value::as_array_mut);
+    for verdict in verdicts.into_iter().flatten() {
+        if let Some(rows) = verdict.get_mut("rows").and_then(Value::as_array_mut) {
+            rows.retain(|row| row.get("outcome").is_none_or(|outcome| !is_empty(outcome)));
+        }
+    }
+    answer
+}
+
+/// `answer` without each `from_row` that names a new record of the answer: a meeting it mints has no
+/// action rows yet, so no commitment comes from one. One that names anything else is checked as it is,
+/// and so is one with the form of a given record's id, which a new record's key may have too.
+#[must_use]
+pub fn without_unwritten_rows(mut answer: Value) -> Value {
+    let given = |id: &Value| {
+        id.as_str()
+            .and_then(|id| id.strip_prefix('r'))
+            .is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit())
+            })
+    };
+    let new_records = answer.get_mut("new_records").and_then(Value::as_array_mut);
+    if let Some(new_records) = new_records {
+        let keys: Vec<Value> = new_records
+            .iter()
+            .filter_map(|new| new.get("key").cloned())
+            .collect();
+        for new in new_records.iter_mut().filter_map(Value::as_object_mut) {
+            if new
+                .get("from_row")
+                .and_then(|from| from.get("id"))
+                .is_some_and(|id| keys.contains(id) && !given(id))
+            {
+                new.remove("from_row");
+            }
+        }
+    }
+    answer
+}
+
+/// Whether `value` stands for no value: an empty text or list, or an object of nothing else.
+fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.values().all(is_empty),
+        _ => false,
+    }
+}
+
+/// The answer in a tool's input, its empty optional fields, its rows with no outcome and each
+/// `from_row` onto a meeting it mints dropped, checked against [`schema`]
+/// first: the reasons it does not match, one per error, when it does not.
 ///
 /// # Errors
 ///
@@ -337,6 +446,7 @@ pub fn parse(input: &Value) -> Result<Verdict, Vec<Reason>> {
     let validator = VALIDATOR
         .as_ref()
         .map_err(|why| vec![Reason::new("schema", "/", why.clone())])?;
+    let input = &without_unwritten_rows(without_open_rows(without_empty(input, schema())));
     let errors: Vec<Reason> = validator
         .iter_errors(input)
         .map(|error| {

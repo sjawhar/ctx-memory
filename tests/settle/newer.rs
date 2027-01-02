@@ -74,6 +74,51 @@ fn a_record_reopened_after_a_pass_closed_it_stays_open() -> Result<()> {
     Ok(())
 }
 
+/// A record that holds the revisit judge's `Revisited and closed:` line was closed by that judge
+/// and reopened since: the hourly pass leaves it open though its item is settled. Control: the
+/// same commitment without the line closes.
+#[test]
+fn a_record_reopened_after_the_revisit_judge_closed_it_stays_open() -> Result<()> {
+    let closed_line =
+        "Revisited and closed: A newer change replaced it. (read 2026-12-05; cites ACME-1)";
+    let fixture = fixture(
+        "settle-revisit-reopened",
+        Some(SETTLE),
+        &[
+            (
+                "commitments/reopened.md",
+                format!("{}\n{closed_line}\n", commitment("Ada Lovelace", "ACME-1")),
+            ),
+            (
+                "commitments/never-closed.md",
+                commitment("Ada Lovelace", "ACME-2"),
+            ),
+        ],
+        &[("ACME-1", "merged"), ("ACME-2", "merged")],
+        &Extras::default(),
+    )?;
+    let reopened = fixture.text("commitments/reopened.md")?;
+    let run = fixture.settle(&["--hourly"])?;
+
+    assert_eq!(run.exit_code, 0, "{}", ran(&run));
+    assert_eq!(fixture.text("commitments/reopened.md")?, reopened);
+    assert!(
+        run.stdout.contains(
+            "settle: left commitments/reopened.md: it already holds a `Revisited and closed:` \
+             line, so it was reopened after the revisit judge closed it\n"
+        ),
+        "{}",
+        ran(&run)
+    );
+    assert_eq!(
+        fixture.status("commitments/never-closed.md")?,
+        "completed",
+        "{}",
+        ran(&run)
+    );
+    Ok(())
+}
+
 /// A commit that changes a record but leaves its status alone, as a bulk edit of every record's
 /// tiers does, after its item last changed, does not stop the record closing: it cites no message
 /// newer than the item.
@@ -172,7 +217,7 @@ fn a_record_citing_a_message_newer_than_its_item_stays_open() -> Result<()> {
     assert!(
         run.stdout.contains(
             "settle: left commitments/newer.md: it cites echo:NEW/1, written at \
-             2026-11-18T18:30:00Z, after ACME-5 last changed at 2026-11-01T00:00:00Z\n"
+             2026-11-18T18:30:00Z, after 2026-11-01T00:00:00Z, the time ACME-5 is read as of\n"
         ),
         "{}",
         ran(&run)

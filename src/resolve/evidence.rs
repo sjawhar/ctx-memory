@@ -190,11 +190,11 @@ impl QuoteSource {
     }
 }
 
-/// What tells one stored version of a record from another for a quote: a digest of its text
+/// What tells one stored version of a record from another for a quote: a digest of its words
 /// and of the source's own text, so a long document is not copied to tell.
 fn version_key(record: &Record) -> [u8; 32] {
     let mut digest = Sha256::new();
-    digest.update(record.text.as_bytes());
+    digest.update(record.words().as_bytes());
     if let Some(own) = source_text(record) {
         digest.update([0]);
         digest.update(own.as_bytes());
@@ -250,15 +250,15 @@ fn record_parts<'r>(record: &'r Record, mentions: &Mentions<'_>) -> Result<Recor
     })
 }
 
-/// `record` as its stored text, with the source's own text as another reading where it is
-/// not the same text.
+/// `record` as its stored text ([`Record::words`]), with the source's own text as another
+/// reading where it is not the same text.
 fn literal_parts(record: &Record) -> (Vec<Part<'_>>, Vec<Vec<Part<'_>>>) {
     let others = source_text(record)
         .filter(|own| *own != record.text)
         .map(|own| vec![Part::Text(Cow::Borrowed(own))])
         .into_iter()
         .collect();
-    (vec![Part::Text(Cow::Borrowed(&record.text))], others)
+    (vec![Part::Text(Cow::Borrowed(record.words()))], others)
 }
 
 /// The source's own text of a record, as its `raw` keeps it: for Slack, the message as Slack
@@ -872,6 +872,27 @@ pub(crate) fn quote_holds(text: &str, quote: &str) -> bool {
     !fragments.is_empty() && Reading::Plain(normalise_piece(text)).holds(&fragments)
 }
 
+/// `text` as a quote and its source are compared ([`normalise_piece`]).
+pub(crate) fn plain(text: &str) -> String {
+    normalise_piece(text)
+}
+
+/// The longest start of `quote` that `text` holds, when it does not hold the whole: the words of its
+/// first part that is not there, as [`quote_holds`] normalises both. None when the text does not
+/// hold that part's first [`FRAGMENT_WORDS`] words in order.
+pub(crate) fn quote_starts(text: &str, quote: &str) -> Option<String> {
+    let quote = normalise_quote_text(quote);
+    let text = normalise_piece(text);
+    let words: Vec<&str> = fragments(&quote)
+        .find(|part| !text.contains(part))?
+        .split(' ')
+        .collect();
+    (FRAGMENT_WORDS..words.len())
+        .rev()
+        .filter_map(|held| Some(words.get(..held)?.join(" ")))
+        .find(|start| text.contains(start.as_str()))
+}
+
 /// `text` as a quote is compared: trimmed, and read as [`normalise_piece`] reads it.
 fn normalise_quote_text(text: &str) -> String {
     normalise_piece(text).trim().to_owned()
@@ -1099,5 +1120,36 @@ mod tests {
         assert!(holds(reading, "the vendor signed the renewal"));
         assert!(!holds(reading, "the vendor never signed"));
         Ok(())
+    }
+
+    /// An approval submitted with no text and its later dismissal are two versions, each with its
+    /// own words, so a quote of the approval still finds the version that gave it.
+    #[test]
+    fn a_dismissed_approval_with_no_text_keeps_both_versions() {
+        let review = |state: &str| Record {
+            pointer: "github:example-org/widgets#9/review/9001".to_owned(),
+            stream: "github:example-org/widgets".to_owned(),
+            ts: DateTime::UNIX_EPOCH,
+            label: Some(state.to_owned()),
+            author: Some("ada".to_owned()),
+            author_id: None,
+            thread: None,
+            title: None,
+            url: None,
+            text: String::new(),
+            aliases: Vec::new(),
+            context: false,
+            raw: json!({ "author_type": "User" }),
+        };
+        let (approved, dismissed) = (review("APPROVED"), review("DISMISSED"));
+
+        assert_ne!(
+            super::version_key(&approved),
+            super::version_key(&dismissed)
+        );
+        for (record, holds_approval) in [(&approved, true), (&dismissed, false)] {
+            let reading = Reading::new(literal_parts(record).0, false);
+            assert_eq!(holds(&reading, "approved these changes"), holds_approval);
+        }
     }
 }

@@ -128,7 +128,8 @@ impl Store {
     }
 
     /// Stores a window under its retention policy. Existing noted versions are read back before
-    /// a message is held whole. A context copy does not change its last delivering window. The
+    /// a message is held whole. A context copy is not a delivery, so it gives its version no
+    /// window; a delivery of a version stored before keeps the newer of its two windows. The
     /// count is the versions added.
     fn put(
         &self,
@@ -209,8 +210,9 @@ impl Store {
                 .context("preparing record insertion")?;
             let mut touch = transaction
                 .prepare(
-                    "UPDATE record SET last_seen = ?3, window = COALESCE(?4, window)
-                     WHERE pointer = ?1 AND version = ?2 AND last_seen < ?3",
+                    "UPDATE record SET last_seen = MAX(last_seen, ?3),
+                         window = COALESCE(MAX(window, ?4), window, ?4)
+                     WHERE pointer = ?1 AND version = ?2",
                 )
                 .context("preparing record refresh")?;
             let mut inserted = 0;
@@ -253,6 +255,10 @@ impl Store {
                 }
                 let json = serde_json::to_string(record)
                     .with_context(|| format!("serializing record {}", record.pointer))?;
+                // A window that holds a message only as context did not deliver it, so it gives
+                // the version no window: a read gives the message the newest window that
+                // delivered any of its versions ([`super::Stored::window`]).
+                let delivered_in = (!record.context).then_some(window).flatten();
                 let added = insert
                     .execute(params![
                         record.pointer,
@@ -264,18 +270,13 @@ impl Store {
                         record.thread_key(),
                         record.ts.to_rfc3339(),
                         fetched,
-                        window,
+                        delivered_in,
                         json,
                     ])
                     .with_context(|| format!("storing record {}", record.pointer))?;
                 if added == 0 {
                     touch
-                        .execute(params![
-                            record.pointer,
-                            version,
-                            fetched,
-                            (!record.context).then_some(window).flatten()
-                        ])
+                        .execute(params![record.pointer, version, fetched, delivered_in])
                         .with_context(|| {
                             format!("recording this fetch of record {}", record.pointer)
                         })?;

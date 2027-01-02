@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::atomic::write_private;
 
 use super::super::{token_cursor, window_start, TokenCursor, Warning};
+use super::marks::Marks;
 
 /// What one run leaves the next: where to start, and which streams the pre-pass may skip.
 pub(super) const STATE_FILE: &str = "state.json";
@@ -44,6 +45,66 @@ pub(super) struct State {
     /// ([`Skip`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) skips: BTreeMap<String, Skip>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) comment_holds: BTreeMap<String, CommentHold>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) comment_parents: BTreeMap<String, CommentParents>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) catalog: Option<Catalog>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) events: BTreeMap<String, EventCursor>,
+    /// Each stream's marked items ([`Marks`]): those whose facts a read left unread, to a spent
+    /// budget, a query GitHub did not answer, a page GitHub cut short or a field it left null,
+    /// while the read's records were stored, so an event window could move its cursor past the
+    /// delivery that named the item; and those a run read in full, until a later run knows that
+    /// the read's window was stored. An earlier build ignores the field and drops it when it
+    /// saves the file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) unread_items: BTreeMap<String, Marks>,
+    /// Where the fact budget stopped in each repository stream: the item it did not reach that
+    /// waited longest, which the stream's next read asks for first. It only orders the reads.
+    /// The watch list's `resume` pair says where the next run starts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) fact_resume: BTreeMap<String, u64>,
+}
+
+/// The installation allowlist, never populated from an event alone.
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct Catalog {
+    pub(super) scope: String,
+    pub(super) checked: DateTime<Utc>,
+    pub(super) repos: BTreeMap<u64, Vec<crate::api::github::Repo>>,
+}
+
+/// Overlap keys are useful only after the fetch published the associated stream cursor.
+#[derive(Deserialize, Serialize)]
+pub(super) struct EventCursor {
+    pub(super) cursor: String,
+    pub(super) to: DateTime<Utc>,
+    pub(super) seen: BTreeMap<String, DateTime<Utc>>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct CommentHold {
+    second: DateTime<Utc>,
+    runs: u32,
+}
+
+/// Confirmed parents for the current stored-through time. This is only metadata:
+/// every run rereads the comments, even if the previous publication failed.
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct CommentParents {
+    stored: Option<DateTime<Utc>>,
+    pub(super) checked: BTreeSet<u64>,
+}
+
+impl CommentParents {
+    pub(super) fn start(&mut self, stored: DateTime<Utc>) {
+        if self.stored != Some(stored) {
+            self.checked.clear();
+            self.stored = Some(stored);
+        }
+    }
 }
 
 /// Where in its cursor's second a stream resumes, past what the cursor says: after `after`, the
@@ -105,12 +166,87 @@ impl State {
         self.settled.remove(stream);
     }
 
+    pub(super) fn forget(&mut self, stream: &str) {
+        self.unsettle(stream);
+        self.ids.remove(stream);
+        self.skips.remove(stream);
+        self.comment_holds.remove(stream);
+        self.comment_parents.remove(stream);
+        self.events.remove(stream);
+        self.unread_items.remove(stream);
+        self.fact_resume.remove(stream);
+    }
+
     /// Forgets every stream this run did not plan, such as a repository the app has left.
     pub(super) fn retain(&mut self, streams: &[String]) {
         let planned: BTreeSet<&str> = streams.iter().map(String::as_str).collect();
         self.settled.retain(|stream, _| planned.contains(&**stream));
         self.ids.retain(|stream, _| planned.contains(&**stream));
         self.skips.retain(|stream, _| planned.contains(&**stream));
+        self.comment_holds
+            .retain(|stream, _| planned.contains(&**stream));
+        self.comment_parents
+            .retain(|stream, _| planned.contains(&**stream));
+        self.events.retain(|stream, _| planned.contains(&**stream));
+        self.unread_items
+            .retain(|stream, _| planned.contains(&**stream));
+        self.fact_resume
+            .retain(|stream, _| planned.contains(&**stream));
+    }
+
+    pub(super) fn note_comment_coverage(
+        &mut self,
+        stream: &str,
+        mode: super::collect::CommentMode<'_>,
+        collected: Option<&super::collect::Collected>,
+        log: &mut dyn FnMut(super::Event),
+    ) {
+        use super::collect::{CommentCoverage, CommentMode};
+        let coverage = collected.map(|result| result.comment_coverage);
+        if mode == CommentMode::Item {
+            self.comment_parents.remove(stream);
+        }
+        if mode == CommentMode::Item || matches!(coverage, Some(CommentCoverage::Complete)) {
+            self.comment_holds.remove(stream);
+            return;
+        }
+        let fallback = match coverage {
+            Some(CommentCoverage::Held(held)) => {
+                let state = self
+                    .comment_holds
+                    .entry(stream.to_owned())
+                    .or_insert(CommentHold {
+                        second: held.second,
+                        runs: 0,
+                    });
+                if state.second != held.second {
+                    *state = CommentHold {
+                        second: held.second,
+                        runs: 0,
+                    };
+                }
+                held.fallback_count
+            }
+            _ => None,
+        };
+        if let Some(held) = self.comment_holds.get_mut(stream) {
+            held.runs = held.runs.saturating_add(1);
+            if let Some(count_at_least) = fallback {
+                log(super::Event::RepositoryCommentFallback {
+                    stream: stream.to_owned(),
+                    second: rfc3339(held.second),
+                    count_at_least,
+                    runs_held: held.runs,
+                });
+            }
+            if held.runs > 3 {
+                log(super::Event::RepositoryCommentSecondHeld {
+                    stream: stream.to_owned(),
+                    second: rfc3339(held.second),
+                    runs_held: held.runs,
+                });
+            }
+        }
     }
 
     /// The issue a run given `cursor` for `stream` resumes after, when this state keeps one
@@ -150,6 +286,15 @@ impl State {
         let path = dir.join(STATE_FILE);
         let bytes = serde_json::to_vec_pretty(self).context("serializing the GitHub state")?;
         write_private(&path, &bytes)
+    }
+
+    /// Writes `marks` into the state file as the file stands, every other field as the last
+    /// save left it. A run saves its marks so before it ends a stream whose cursor moves past an
+    /// item it marked ([`super::marks::RunMarks::unsaved`]), and the rest of its state at its end.
+    pub(super) fn save_marks(dir: &Path, marks: &BTreeMap<String, Marks>) -> Result<()> {
+        let (mut state, _) = Self::load(dir)?;
+        state.unread_items.clone_from(marks);
+        state.save(dir)
     }
 }
 
@@ -407,8 +552,13 @@ impl Position {
 /// since `from`, and then the commits that head has which the head the stream held lacks
 /// ([`Position::rewound`]), so a commit of a branch merged since the last fetch and dated before
 /// `from` is read too. A stream that held no head, or whose cursor this build cannot read, is
-/// handed the bare time.
+/// handed the bare time. The lists stream of the person's items outside the listed repositories
+/// keeps the items its cursor names, each read from `from` at the latest, and searches from
+/// `from` ([`super::outside::Cursor::rewound`]).
 pub(crate) fn rewind_cursor(stored: Option<&str>, from: DateTime<Utc>) -> String {
+    if let Some(Ok(lists)) = stored.and_then(super::outside::Cursor::parse) {
+        return lists.rewound(from).to_string();
+    }
     let head = stored
         .and_then(|cursor| Position::read(Some(cursor), from, 0).ok())
         .and_then(|position| position.head);

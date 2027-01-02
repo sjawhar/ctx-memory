@@ -32,8 +32,8 @@ use crate::protocol::{
 use crate::redact::credentials_in;
 
 use self::response::{
-    bad_request, deferred, failed, log_failure, not_written, remote_failed, stale, too_old,
-    unauthorized, unheld,
+    bad_request, deferred, failed, fetch_stopped, log_failure, not_written, remote_failed, stale,
+    too_old, unauthorized, unheld,
 };
 use self::stamp::{Checked, Contradicted, Covers, Stamped};
 use self::transaction::{apply, ApplyError};
@@ -548,7 +548,7 @@ fn deadline_of(
     Deadline::of(headers, arrived).map_err(|why| Box::new(bad_request(shared, route, &why)))
 }
 
-/// The caller of one write, or its `401`. The caller goes in `note` for the request log.
+/// Identifies a writer and checks its optional actor claim before any part of the write starts.
 async fn identify(
     listener: &Listener,
     route: &str,
@@ -560,6 +560,17 @@ async fn identify(
         .await
         .map_err(|error| Box::new(unauthorized(&listener.shared, route, &error)))?;
     note.caller(&caller);
+    let mut claims = headers.get_all(crate::protocol::ACTOR_HEADER).iter();
+    if let Some(claim) = claims.next() {
+        if claim.as_bytes() != caller.email.as_bytes() || claims.next().is_some() {
+            return Err(Box::new(not_written(
+                &listener.shared,
+                route,
+                StatusCode::FORBIDDEN,
+                "Ctx-Actor must be a single email matching the authenticated caller",
+            )));
+        }
+    }
     Ok(caller)
 }
 
@@ -792,6 +803,7 @@ fn answer_write(
             ),
         ),
         Err(ApplyError::RemoteFailed(why)) => remote_failed(shared, route, &why),
+        Err(ApplyError::FetchStopped(why)) => fetch_stopped(shared, route, &why),
     }
 }
 

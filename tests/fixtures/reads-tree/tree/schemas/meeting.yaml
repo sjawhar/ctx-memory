@@ -8,6 +8,7 @@ required:
 anyOf:
   - required: [quote, source, tier]
   - required: [quotes]
+  - required: [sources]
 properties:
   type:
     const: meeting
@@ -33,6 +34,8 @@ properties:
     $ref: "#/$defs/tier"
   quotes:
     $ref: "#/$defs/quotes"
+  sources:
+    $ref: "#/$defs/sources"
 additionalProperties: true
 $defs:
   tier:
@@ -52,6 +55,19 @@ $defs:
           type: string
           minLength: 1
         source:
+          type: string
+          minLength: 1
+        tier:
+          $ref: "#/$defs/tier"
+      additionalProperties: true
+  sources:
+    type: array
+    minItems: 1
+    items:
+      type: object
+      required: [pointer, tier]
+      properties:
+        pointer:
           type: string
           minLength: 1
         tier:

@@ -3,7 +3,12 @@
 //! The installations' listings and the reads of the repositories `public_repositories` names
 //! say which repositories a run reads ([`list_repositories`]), which of them the deployment
 //! excludes, and which streams no listing reached while a listing was refused
-//! ([`unreached_streams`]). [`plan`] sends the hello that declares them.
+//! ([`unreached_streams`]). A fetch run reads those public repositories from the pre-pass
+//! queries it owes for them, sent first ([`activity::ask_before_hello`]), where those answer.
+//! The person's items outside those repositories are found next ([`outside_plan`]). [`plan`]
+//! sends the hello that declares them, and says which of the public repositories read that no
+//! installation lists the GitHub event store serves (`public_repositories_from_events`,
+//! [`Planned::served_ids`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,11 +18,12 @@ use crate::api::github::Repo;
 use crate::exclude::Exclusion;
 use crate::source::{content_net, emit_stream, emit_stream_with_stop, Warning, PROTOCOL_VERSION};
 
+use super::activity::{self, Asked, Early};
 use super::collect::{self, Governor, Reader};
-use super::cursor_state::State;
+use super::cursor_state::{Catalog, State};
 use super::events::{Unread, UnreadReason};
 use super::records::stream_id;
-use super::{public, Excluded, FetchRequest, GithubApi, GithubConfig, Message};
+use super::{outside, public, Excluded, FetchRequest, GithubApi, GithubConfig, Message};
 
 /// What every installation's listing names, and the reads of the repositories
 /// `public_repositories` names, as one run reads them.
@@ -25,6 +31,13 @@ pub(super) struct Listed {
     /// The repositories to read, each with the installation whose token reads it, in listing
     /// order, the public repositories last.
     pub(super) repos: Vec<(u64, Repo)>,
+    /// IDs explicitly configured as public, even if an installation also lists them.
+    public_ids: BTreeSet<u64>,
+    uninstalled_ids: BTreeSet<u64>,
+    /// The id of each public repository read that no installation lists, by the lower-case
+    /// stream of the name `public_repositories` gives it, which GitHub may now spell otherwise.
+    read_as: BTreeMap<String, u64>,
+    complete: bool,
     /// The streams of the repositories the deployment excludes, by id or by a pointer pattern
     /// that names each of their pointers ([`Patterns::exclude_whole`]), as GitHub names them
     /// now.
@@ -37,6 +50,30 @@ pub(super) struct Listed {
     warnings: Vec<Warning>,
     /// The facts those listings leave unread, each one a warning too.
     unread: Vec<Unread>,
+    /// What the query before the hello said of the public repositories.
+    early: Early,
+    /// Each public repository GitHub's rate limit stopped the run before it read.
+    stopped: Vec<StoppedRead>,
+}
+
+/// A public repository GitHub's rate limit stopped the run before it read, held as the stop
+/// holds a read: the stream its cursor names, the name `public_repositories` gives, and the
+/// stop's reason.
+pub(super) struct StoppedRead {
+    pub(super) stream: String,
+    pub(super) named: public::Named,
+    pub(super) reason: UnreadReason,
+}
+
+/// What a fetch run brings to its listings: the catalog's listings, when the run may reuse them,
+/// and what says which public repositories its pre-pass owes a query ([`activity::owed`]).
+struct RunListing<'a> {
+    cached: Option<&'a Catalog>,
+    request: &'a FetchRequest,
+    state: &'a State,
+    /// The names `public_repositories_from_events` gives.
+    served: &'a [public::Named],
+    asked: Asked,
 }
 
 /// The deployment's pointer patterns, as they fall on a repository's pointers under the source's
@@ -75,6 +112,12 @@ impl Patterns {
                 .covers(&format!("{}:{repository}{mark}", self.scheme))
         })
     }
+
+    /// Whether the patterns name issue or pull request `number` of `repository`, `owner/name`,
+    /// as [`collect::excludes_issue`] asks it of a stream's issues.
+    pub(super) fn excludes_item(&self, repository: &str, number: u64) -> bool {
+        collect::excludes_issue(&self.exclusion, &self.scheme, repository, number)
+    }
 }
 
 /// The List-IDs `environment`, the value of `CTX_GMAIL_EXCLUDE_LIST_IDS`, names, lowercased.
@@ -107,22 +150,55 @@ pub(super) fn list_repositories<C: GithubApi + ?Sized>(
     api: &C,
     governor: &mut Governor,
 ) -> Result<Listed> {
+    list_with(
+        installations,
+        excluded,
+        patterns,
+        public,
+        (api, governor),
+        None,
+    )
+}
+
+fn list_with<C: GithubApi + ?Sized>(
+    installations: &[u64],
+    excluded: &Excluded,
+    patterns: &Patterns,
+    public: &[public::Named],
+    (api, governor): (&C, &mut Governor),
+    run: Option<&RunListing<'_>>,
+) -> Result<Listed> {
     let mut listed = Listed {
         repos: Vec::new(),
+        public_ids: BTreeSet::new(),
+        uninstalled_ids: BTreeSet::new(),
+        read_as: BTreeMap::new(),
+        complete: true,
         withheld: BTreeSet::new(),
         any_throttled: false,
         warnings: Vec::new(),
         unread: Vec::new(),
+        early: Early::default(),
+        stopped: Vec::new(),
     };
+    let cached = run.and_then(|run| run.cached);
     let mut unidentified = Vec::new();
     for &installation in installations {
-        let listing = Reader::new(api, installation, governor)
-            .repositories()
-            .with_context(|| format!("listing repositories for installation {installation}"))?;
+        let listing = match cached.and_then(|catalog| catalog.repos.get(&installation)) {
+            Some(repos) => Some(crate::api::github::Listing {
+                repos: repos.clone(),
+                without_id: 0,
+                complete: true,
+            }),
+            None => Reader::new(api, installation, governor)
+                .repositories()
+                .with_context(|| format!("listing repositories for installation {installation}"))?,
+        };
         // GitHub refused to say what this installation covers, so none of its streams are known
         // this run. Their stored cursors stand untouched and the next fetch asks again.
         let Some(listing) = listing else {
             listed.any_throttled = true;
+            listed.complete = false;
             let gap = Unread::new(None, UnreadReason::UnreadRepositoryListing, None);
             listed.warnings.push(Warning::new(gap.warning(&format!(
                 concat!(
@@ -134,6 +210,7 @@ pub(super) fn list_repositories<C: GithubApi + ?Sized>(
             listed.unread.push(gap);
             continue;
         };
+        listed.complete &= listing.complete;
         if listing.without_id > 0 {
             unidentified.push((installation, listing.without_id));
         }
@@ -158,27 +235,202 @@ pub(super) fn list_repositories<C: GithubApi + ?Sized>(
         listed.unread.push(gap);
     }
     if let Some(&first) = installations.first() {
-        for named in public {
-            match public::resolve(first, named, &listed, excluded, patterns, api, governor)? {
-                public::Public::Listed(..) | public::Public::Withheld => {}
-                public::Public::Excluded(repo) => withhold(&mut listed, excluded, &repo),
-                public::Public::Covered(repo) => {
-                    listed.withheld.insert(stream_id(&repo));
+        read_public(
+            &mut listed,
+            first,
+            public,
+            (excluded, patterns),
+            (api, governor),
+            run,
+        )?;
+    }
+    Ok(listed)
+}
+
+/// Reads into `listed` each repository of `public` that no installation lists, with `first`'s
+/// token ([`public::resolve`]): for a fetch `run`, from the first pre-pass query it owes for
+/// them, sent first, where it answers ([`ask_owed`]).
+fn read_public<C: GithubApi + ?Sized>(
+    listed: &mut Listed,
+    first: u64,
+    public: &[public::Named],
+    (excluded, patterns): (&Excluded, &Patterns),
+    (api, governor): (&C, &mut Governor),
+    run: Option<&RunListing<'_>>,
+) -> Result<()> {
+    let mut early = match run {
+        Some(run) => ask_owed(
+            public,
+            listed,
+            (excluded, patterns),
+            run,
+            first,
+            (api, &mut *governor),
+        ),
+        None => Early::default(),
+    };
+    for named in public {
+        let resolved = if let Some(resolved) = public::before_read(named, listed, patterns) {
+            resolved
+        } else {
+            // After an early stop, a name whose stream has a cursor and an id an earlier listing
+            // gave is held as the stop holds a read, or withheld when the deployment excludes
+            // that id; any other is read as the stop refuses a read, with no request sent, since
+            // nothing tells whether the deployment excludes it.
+            let read = match (early.read(named), early.stopped()) {
+                (Some(read), _) => read,
+                (None, Some(reason)) if run.and_then(|run| known_id(named, run)).is_some() => {
+                    hold_stopped(listed, named, excluded, run, reason);
+                    continue;
                 }
-                public::Public::Read(repo) => listed.repos.push((first, repo)),
-                public::Public::Unreadable(gap, warning) => {
-                    listed.warnings.push(warning);
-                    listed.unread.push(gap);
-                }
-                public::Public::Unanswered(gap, warning) => {
-                    listed.any_throttled = true;
-                    listed.warnings.push(warning);
-                    listed.unread.push(gap);
-                }
+                (None, _) => public::read(first, named, api, &mut *governor)?,
+            };
+            public::by_read(named, listed, excluded, patterns, read)
+        };
+        match resolved {
+            public::Public::Listed(_, repo) => {
+                listed.public_ids.insert(repo.id);
+            }
+            public::Public::Withheld => {}
+            public::Public::Excluded(repo) => withhold(listed, excluded, &repo),
+            public::Public::Covered(repo) => {
+                listed.withheld.insert(stream_id(&repo));
+            }
+            public::Public::Read(repo) => {
+                early.bind(named, &repo);
+                listed.public_ids.insert(repo.id);
+                listed.uninstalled_ids.insert(repo.id);
+                listed
+                    .read_as
+                    .insert(named.stream().to_ascii_lowercase(), repo.id);
+                listed.repos.push((first, repo));
+            }
+            public::Public::Unreadable(gap, warning) => {
+                listed.warnings.push(warning);
+                listed.unread.push(gap);
+            }
+            public::Public::Unanswered(gap, warning) => {
+                early.left_unread(named);
+                listed.any_throttled = true;
+                listed.warnings.push(warning);
+                listed.unread.push(gap);
             }
         }
     }
-    Ok(listed)
+    listed.early = early;
+    Ok(())
+}
+
+/// Holds `named`, which GitHub's rate limit stopped the run before it read, under the stream
+/// its cursor names, with the stop's `reason`; or withholds it, when the id an earlier listing
+/// gave that stream is one the deployment excludes now.
+fn hold_stopped(
+    listed: &mut Listed,
+    named: &public::Named,
+    excluded: &Excluded,
+    run: Option<&RunListing<'_>>,
+    reason: UnreadReason,
+) {
+    let stream = run
+        .and_then(|run| activity::cursor_of(named, run.request))
+        .map_or_else(|| named.stream(), |(stream, _)| stream.clone());
+    let known = run.and_then(|run| run.state.ids.get(&stream));
+    if known.is_some_and(|id| excluded.ids.contains(id)) {
+        listed.withheld.insert(stream);
+    } else if !listed
+        .stopped
+        .iter()
+        .any(|held| held.stream.eq_ignore_ascii_case(&stream))
+    {
+        listed.stopped.push(StoppedRead {
+            stream,
+            named: named.clone(),
+            reason,
+        });
+    }
+}
+
+/// The id an earlier listing gave the stream of the cursor `run` gives `named`
+/// ([`activity::cursor_of`]), when it gave one.
+fn known_id(named: &public::Named, run: &RunListing<'_>) -> Option<u64> {
+    activity::cursor_of(named, run.request).and_then(|(key, _)| run.state.ids.get(key).copied())
+}
+
+/// Sends before the run's hello, with `installation`'s token, the first pre-pass query the run
+/// owes ([`activity::owed`]) for the names of `public` it would read with `GET /repos`: each
+/// that no listing places, whose every pointer `patterns` do not name, and whose stream an
+/// earlier listing did not give an id `excluded` names, once by its lower-case stream, the
+/// first 50 of them ([`activity::ask_before_hello`]).
+///
+/// It sends none when the state knows no id for the stream of a name it would ask, since the
+/// deployment may exclude that repository, which the pre-pass after the hello would not ask.
+///
+/// It sends none when a name it does not ask could resolve to a repository the pre-pass after
+/// the hello would ask otherwise than the early query does: a cursor no listing places and no
+/// asked name's cursor names, of a stream that is settled, or of any stream when a name it does
+/// not ask is one the event store serves; or the repository of a name the run owes a query only
+/// because the event store serves it, which the run reads from the store only when that name is
+/// the one it resolves first ([`Planned::served_ids`]). A repository renamed since its
+/// configured name, whose stream a run already moved to the new name, is such a name; asked
+/// after the hello, it would take a query of its own, and read by its stale name, it is not
+/// read from the store.
+fn ask_owed<C: GithubApi + ?Sized>(
+    public: &[public::Named],
+    listed: &Listed,
+    (excluded, patterns): (&Excluded, &Patterns),
+    run: &RunListing<'_>,
+    installation: u64,
+    (api, governor): (&C, &mut Governor),
+) -> Early {
+    let mut seen = BTreeSet::new();
+    let (owed, unowed): (Vec<&public::Named>, Vec<&public::Named>) = public
+        .iter()
+        .filter(|named| seen.insert(named.stream().to_ascii_lowercase()))
+        .filter(|named| public::before_read(named, listed, patterns).is_none())
+        .partition(|named| activity::owed(named, run.request, run.state, run.served));
+    let keys: BTreeSet<&String> = owed
+        .iter()
+        .filter_map(|named| activity::cursor_of(named, run.request))
+        .map(|(key, _)| key)
+        .collect();
+    let served = unowed.iter().any(|named| named.among(run.served));
+    let placed = |stream: &str| {
+        listed
+            .repos
+            .iter()
+            .any(|(_, repo)| stream_id(repo).eq_ignore_ascii_case(stream))
+            || listed
+                .withheld
+                .iter()
+                .any(|withheld| withheld.eq_ignore_ascii_case(stream))
+    };
+    let served_only = owed.iter().any(|named| {
+        activity::cursor_of(named, run.request)
+            .is_some_and(|(key, _)| activity::askable(run.request, run.state, key, false).is_none())
+    });
+    let could_miss = !unowed.is_empty()
+        && (served_only
+            || run.request.cursors.keys().any(|stream| {
+                stream.starts_with("github:")
+                    && !stream.starts_with("github:@")
+                    && !keys.contains(stream)
+                    && !placed(stream)
+                    && activity::askable(run.request, run.state, stream, served).is_some()
+            }));
+    if could_miss {
+        return Early::default();
+    }
+    let ids: Option<Vec<u64>> = owed.iter().map(|named| known_id(named, run)).collect();
+    let Some(ids) = ids else {
+        return Early::default();
+    };
+    let owed: Vec<&public::Named> = owed
+        .into_iter()
+        .zip(ids)
+        .filter(|(_, id)| !excluded.ids.contains(id))
+        .map(|(named, _)| named)
+        .collect();
+    activity::ask_before_hello(&owed, run.served, installation, run.asked, (api, governor))
 }
 
 /// Drops `repo`, which the deployment excludes by id, logged by its stream. When
@@ -218,19 +470,32 @@ fn warn(sink: &mut dyn FnMut(Message) -> Result<()>, warnings: Vec<Warning>) -> 
 /// hello that plans it and the warnings of the listings and of the state are sent.
 pub(super) struct Planned {
     pub(super) repos: Vec<(u64, Repo)>,
+    pub(super) public_ids: BTreeSet<u64>,
+    pub(super) uninstalled_ids: BTreeSet<u64>,
+    /// The ids among `uninstalled_ids` of the repositories `public_repositories_from_events`
+    /// names, which the run reads from the GitHub event store as it reads an installed one.
+    pub(super) served_ids: BTreeSet<u64>,
     pub(super) withheld: BTreeSet<String>,
     pub(super) any_throttled: bool,
     pub(super) listing_unread: Vec<Unread>,
-    /// The streams of `repos`.
+    /// The streams of `repos`, then those of `stopped`.
     pub(super) streams: Vec<String>,
     /// The streams the run could not list ([`unreached_streams`]).
     pub(super) unreached: Vec<String>,
     pub(super) state: State,
+    /// The person's items outside the listed repositories, which the run reads after them,
+    /// when the configuration asks for them and every listing answered whole.
+    pub(super) outside: Option<outside::Plan>,
+    /// What the query before the hello said of the public repositories, for the pre-pass.
+    pub(super) early: Early,
+    /// Each public repository GitHub's rate limit stopped the run before it read, which the run
+    /// holds as the stop holds a read.
+    pub(super) stopped: Vec<StoppedRead>,
 }
 
-/// Lists the repositories ([`list_repositories`]), sends the hello that plans their streams
-/// and those the run could not list, then the listings' warnings, and reads the state, whose
-/// warnings it sends too.
+/// Lists the repositories, or takes the catalog's list when `discovery` may reuse it, finds the
+/// person's items outside them ([`outside_plan`]), sends the hello that plans their streams and
+/// those the run could not list, then the listings' warnings and the state's.
 pub(super) fn plan<C: GithubApi + ?Sized>(
     request: &FetchRequest,
     config: &GithubConfig,
@@ -238,47 +503,190 @@ pub(super) fn plan<C: GithubApi + ?Sized>(
     excluded: &Excluded,
     api: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
-    governor: &mut Governor,
+    discovery: super::bus::Discovery<'_>,
 ) -> Result<Planned> {
+    let super::bus::Discovery {
+        governor,
+        mut state,
+        warnings,
+        scope,
+        to,
+        reuse,
+    } = discovery;
     let patterns = Patterns::new(request)?;
-    let Listed {
-        repos,
-        withheld,
-        any_throttled,
-        warnings: listing_warnings,
-        unread: listing_unread,
-    } = list_repositories(
+    let run = RunListing {
+        cached: if reuse { state.catalog.as_ref() } else { None },
+        request,
+        state: &state,
+        served: &config.public_repositories_from_events,
+        asked: config.asked(),
+    };
+    let listed = list_with(
         installations,
         excluded,
         &patterns,
         &config.public_repositories,
+        (api, &mut *governor),
+        Some(&run),
+    )?;
+    if let Some(catalog) = state.catalog.as_mut().filter(|_| reuse && listed.complete) {
+        catalog.checked = catalog.checked.max(to);
+    } else if listed.complete {
+        let mut repos: BTreeMap<_, Vec<_>> =
+            installations.iter().map(|&id| (id, Vec::new())).collect();
+        for (installation, repo) in &listed.repos {
+            if !listed.uninstalled_ids.contains(&repo.id) {
+                repos.entry(*installation).or_default().push(repo.clone());
+            }
+        }
+        state.catalog = Some(super::cursor_state::Catalog {
+            scope,
+            checked: to,
+            repos,
+        });
+    } else {
+        state.catalog = None;
+    }
+    let outside = outside_plan(
+        request,
+        config,
+        installations,
+        excluded,
+        &patterns,
+        &listed,
+        (api, governor),
+    );
+    finish_plan(
+        request,
+        excluded,
+        sink,
+        &patterns,
+        (listed, &config.public_repositories_from_events),
+        (state, warnings),
+        outside,
+    )
+}
+
+/// Finds the person's items outside the repositories the run lists, when the configuration
+/// asks for them ([`outside`]). The items of a repository `listed` names, or withholds, or
+/// `public_repositories` names, or whose id `excluded` names, stay with that reader or
+/// unread. A run whose listings did not answer whole cannot tell those, so it finds nothing,
+/// plans no lists stream, and leaves its cursor to the next run.
+fn outside_plan<C: GithubApi + ?Sized>(
+    request: &FetchRequest,
+    config: &GithubConfig,
+    installations: &[u64],
+    excluded: &Excluded,
+    patterns: &Patterns,
+    listed: &Listed,
+    (api, governor): (&C, &mut Governor),
+) -> Option<outside::Plan> {
+    let settings = config.outside_items.as_ref()?;
+    let login = config.person_login.as_deref()?;
+    let &installation = installations.first()?;
+    if listed.any_throttled || !listed.complete {
+        eprintln!(
+            "ctx fetch: source github: a repository listing did not answer whole, so the person's items outside the listed repositories wait for the next fetch"
+        );
+        return None;
+    }
+    let mut taken = outside::Taken::default();
+    for (_, repo) in &listed.repos {
+        taken.name(&format!("{}/{}", repo.owner, repo.name));
+        taken.id(repo.id);
+    }
+    for stream in &listed.withheld {
+        taken.name(stream.strip_prefix("github:").unwrap_or(stream));
+    }
+    for named in &config.public_repositories {
+        taken.name(&named.to_string());
+    }
+    for &id in &excluded.ids {
+        taken.id(id);
+    }
+    Some(outside::discover(
+        &outside::Ask {
+            request,
+            settings,
+            login,
+            taken: &taken,
+            patterns,
+            installation,
+        },
         api,
         governor,
-    )?;
-    let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
-    let loaded = State::load(&request.state_dir);
-    let known = loaded.as_ref().ok().map(|(state, _)| &state.ids);
+    ))
+}
+
+fn finish_plan(
+    request: &FetchRequest,
+    excluded: &Excluded,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+    patterns: &Patterns,
+    (listed, served): (Listed, &[public::Named]),
+    (mut state, warnings): (State, Vec<Warning>),
+    outside: Option<outside::Plan>,
+) -> Result<Planned> {
+    let Listed {
+        repos,
+        public_ids,
+        uninstalled_ids,
+        read_as,
+        withheld,
+        any_throttled,
+        warnings: listing_warnings,
+        unread: listing_unread,
+        early,
+        stopped,
+        ..
+    } = listed;
+    let served_ids = served
+        .iter()
+        .filter_map(|named| read_as.get(&named.stream().to_ascii_lowercase()))
+        .copied()
+        .collect();
+    let streams: Vec<String> = repos
+        .iter()
+        .map(|(_, repo)| stream_id(repo))
+        .chain(stopped.iter().map(|held| held.stream.clone()))
+        .collect();
+    let known = Some(&state.ids);
     let unreached = unreached_streams(
         request,
         any_throttled,
         &streams,
         known,
         &excluded.ids,
-        &patterns,
+        patterns,
     );
-    hello_declaring(request, &streams, &unreached, any_throttled, sink)?;
+    let outside_streams = outside.as_ref().map(outside::Plan::streams);
+    hello_declaring(
+        request,
+        (
+            &streams,
+            &unreached,
+            outside_streams.as_deref().unwrap_or_default(),
+        ),
+        any_throttled,
+        sink,
+    )?;
     warn(sink, listing_warnings)?;
-    let (mut state, warnings) = loaded?;
-    note_ids(&mut state, &repos, &excluded.ids, &patterns);
+    note_ids(&mut state, &repos, &excluded.ids, patterns);
     warn(sink, warnings)?;
     Ok(Planned {
         repos,
+        public_ids,
+        uninstalled_ids,
+        served_ids,
         withheld,
         any_throttled,
         listing_unread,
         streams,
         unreached,
         state,
+        outside,
+        early,
+        stopped,
     })
 }
 
@@ -293,7 +701,7 @@ pub(super) fn hold_unreached(
     exclusion: &Exclusion,
     unreached: Vec<String>,
     state: &mut State,
-    sink: &mut dyn FnMut(Message) -> Result<()>,
+    out: &mut super::Out<'_>,
 ) -> Result<()> {
     let scheme = request.source.scheme.as_str();
     for stream in unreached {
@@ -302,16 +710,27 @@ pub(super) fn hold_unreached(
         let given = collect::Given::read(request, &stream, kept, |number| {
             collect::excludes_issue(exclusion, scheme, &repository, number)
         });
+        let stopped = if given.is_ok() {
+            "repository-unreached"
+        } else {
+            "repository-error"
+        };
+        super::log_request_counts(
+            out,
+            &stream,
+            (super::RestCounts::default(), 0),
+            Some(stopped),
+        );
         let given = match given {
             Ok(given) => given,
             Err(error) => {
-                emit_stream::<Warning>(&stream, Err(error), sink)?;
+                emit_stream::<Warning>(&stream, Err(error), out.sink)?;
                 continue;
             }
         };
         state.note_skip(&stream, &given.cursor, given.skip);
         let held = Ok((Vec::<Warning>::new(), Vec::new(), given.cursor));
-        emit_stream_with_stop(&stream, held, true, sink)?;
+        emit_stream_with_stop(&stream, held, true, out.sink)?;
     }
     Ok(())
 }
@@ -337,17 +756,22 @@ fn note_ids(
 }
 
 /// The fetch's hello: the streams of the repositories the listings reached, then those of
-/// `unreached` ([`unreached_streams`]). When a listing was refused (`any_throttled`) and the run
-/// can name no stream, the hello says the streams are unlisted: the run could not tell which
-/// they are, so the fetch keeps counting their lag rather than forget them, and names none.
+/// `unreached` ([`unreached_streams`]), then those of the person's items outside them
+/// ([`outside::Plan::streams`]). When a listing was refused (`any_throttled`) and the run can
+/// name no stream, the hello says the streams are unlisted: the run could not tell which they
+/// are, so the fetch keeps counting their lag rather than forget them, and names none.
 fn hello_declaring(
     request: &FetchRequest,
-    streams: &[String],
-    unreached: &[String],
+    (streams, unreached, outside): (&[String], &[String], &[String]),
     any_throttled: bool,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
-    let declared: Vec<String> = streams.iter().chain(unreached).cloned().collect();
+    let declared: Vec<String> = streams
+        .iter()
+        .chain(unreached)
+        .chain(outside)
+        .cloned()
+        .collect();
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),

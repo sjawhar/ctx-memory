@@ -24,6 +24,17 @@ pub struct Hit {
     /// This document was found because its meaning is close, not because it holds a query word.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_meaning: bool,
+    /// A dossier hit's record type, status and date (its `date`, else its `opened`), where its
+    /// frontmatter names them; a search hit names none.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date: Option<chrono::NaiveDate>,
+    /// A dossier hit that links the entity's page by a wikilink, not only names it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linked: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -160,6 +171,10 @@ pub fn run(
             matched_terms,
             total_terms: terms.len(),
             by_meaning: found.by_meaning,
+            kind: None,
+            status: None,
+            date: None,
+            linked: false,
         });
     }
 
@@ -343,6 +358,10 @@ pub fn dossier(tree: &Tree, entity: &str, config: &TreeConfig) -> Result<Dossier
                     matched_terms: 1,
                     total_terms: 1,
                     by_meaning: false,
+                    kind: document.front.kind.clone(),
+                    status: document.front.status.clone(),
+                    date: document.front.date.or(document.front.opened),
+                    linked,
                 },
             ))
         })

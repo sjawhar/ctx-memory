@@ -228,6 +228,20 @@ impl FetchIndex {
             .collect()
     }
 
+    /// Whether a window delivered some version of the message at `pointer` as new. A message a
+    /// window held only as context was not delivered.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when SQLite cannot answer.
+    pub fn delivered(&self, pointer: &str) -> Result<bool> {
+        self.conn
+            .prepare_cached("SELECT 1 FROM delivered WHERE pointer = ?1")
+            .context("preparing the delivered message lookup")?
+            .exists(params![pointer])
+            .with_context(|| format!("looking up whether {pointer} was delivered"))
+    }
+
     /// Notes, in one transaction, the version `window` delivered of each message it delivered
     /// as new, unless a newer window delivered that message, and that the index read it. A
     /// context record is not new, so it leaves the delivered version as it was.

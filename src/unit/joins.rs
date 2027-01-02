@@ -5,7 +5,8 @@
 //!    channel, GitHub repository or Gmail thread that an open record cites, and the message is
 //!    on or after a day the record names (`due`, `revisit_by` or `date`), comparing UTC days.
 //! 2. Reference: the message names an item an open record or a meeting cites: a pointer,
-//!    `owner/repo#N`, a GitHub, Slack or Drive link, or a key the record's `tracked_by` names.
+//!    `owner/repo#N`, a GitHub, Slack or Drive link, or a key the record's `tracked_by` names. In
+//!    a GitHub message `#N` alone is an item of the message's own repository.
 //! 3. Meeting series: the message is a meeting's Gemini notes (by the stored `title` field), a
 //!    transcript of a stream `extract.toml` names (by the recording start its text names, else
 //!    its stored time), or a Calendar event. Notes and transcripts join the event their time is
@@ -80,10 +81,19 @@ pub struct ZoneMiss {
     pub miss: Miss,
 }
 
+/// The Calendar event a meeting's notes, transcript or event is matched to, and when it starts.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Matched {
+    pub event: String,
+    pub start: DateTime<Utc>,
+}
+
 /// What the joins found: the candidates' paths in the order the unit gives them, each with how
-/// it was found, and the notes that matched no event.
+/// it was found, the Calendar event of each new message that is a meeting's notes, transcript or
+/// event, by the message's pointer, and the notes that matched no event.
 pub(crate) struct Joined {
     pub(crate) candidates: Vec<(String, Vec<FoundBy>)>,
+    pub(crate) events: BTreeMap<String, Matched>,
     pub(crate) zone_misses: Vec<ZoneMiss>,
 }
 
@@ -91,6 +101,10 @@ pub(crate) struct Joined {
 static ITEM_SHORTHAND: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(r"(?:^|[^A-Za-z0-9_./:-])([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+)#([0-9]+)\b")
 });
+
+/// `#N` written as text: in a GitHub message, item N of the message's own repository.
+static OWN_ITEM: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"(?:^|[^A-Za-z0-9_/&#.-])#([0-9]+)\b"));
 
 /// A GitHub issue or pull request link.
 static GITHUB_LINK: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
@@ -130,7 +144,8 @@ pub(crate) fn find(
     citing: &BTreeSet<&str>,
 ) -> Result<Joined> {
     let mut zone_misses = Vec::new();
-    let series = meeting_series(sources, new, citing, &mut zone_misses)?;
+    let mut events = BTreeMap::new();
+    let series = meeting_series(sources, new, citing, &mut events, &mut zone_misses)?;
     let mut others = BTreeMap::<String, Vec<FoundBy>>::new();
     for (path, found) in same_author(sources, new, citing)?
         .into_iter()
@@ -159,6 +174,7 @@ pub(crate) fn find(
     candidates.truncate(MAX_CANDIDATES);
     Ok(Joined {
         candidates,
+        events,
         zone_misses,
     })
 }
@@ -258,7 +274,12 @@ fn same_author(
 }
 
 /// The thread keys of the items `text` names, by every form join 2 reads but tracker keys.
-fn named_items(sources: &Sources<'_>, text: &str) -> Result<BTreeSet<String>> {
+/// `repository` is the one a GitHub message is in, whose items it may name by number alone.
+fn named_items(
+    sources: &Sources<'_>,
+    repository: Option<&str>,
+    text: &str,
+) -> Result<BTreeSet<String>> {
     let mut pointers: Vec<String> = cited_pointers(text, sources.schemes).into_iter().collect();
     let schemes = |kind: &str| {
         sources
@@ -281,6 +302,20 @@ fn named_items(sources: &Sources<'_>, text: &str) -> Result<BTreeSet<String>> {
                         number.as_str()
                     ));
                 }
+            }
+        }
+    }
+    if let Some(repository) = repository {
+        for captures in pattern(&OWN_ITEM, "the own item pattern")?.captures_iter(text) {
+            // The label of a Markdown link: the link names the item.
+            let Some(number) = captures
+                .get(1)
+                .filter(|number| !text[number.end()..].starts_with("]("))
+            else {
+                continue;
+            };
+            for scheme in &github {
+                pointers.push(format!("{scheme}:{repository}#{}", number.as_str()));
             }
         }
     }
@@ -316,7 +351,11 @@ fn references(
             Some(title) => format!("{title}\n{}", record.text),
             None => record.text.clone(),
         };
-        for item in named_items(sources, &text)? {
+        let repository = match sources.kind(&message.source) {
+            Some("github") => record.stream.strip_prefix("github:"),
+            _ => None,
+        };
+        for item in named_items(sources, repository, &text)? {
             if item != key {
                 items.entry(item).or_default().push(pointer);
             }
@@ -369,18 +408,29 @@ fn references(
 }
 
 /// Join 3: for each new message that is a meeting's notes, transcript or event, the records of
-/// its event's series.
+/// its event's series. An event that is the only one to fit goes in `events`, whether or not it has
+/// such a record.
 fn meeting_series(
     sources: &Sources<'_>,
     new: &[&Stored],
     citing: &BTreeSet<&str>,
+    events: &mut BTreeMap<String, Matched>,
     misses: &mut Vec<ZoneMiss>,
 ) -> Result<Vec<(String, FoundBy)>> {
     let mut found: Vec<(String, FoundBy, Option<NaiveDate>)> = Vec::new();
     for message in new {
-        let Some(event) = event_of(sources, message, misses)? else {
+        let Some(EventMatch { event, alone }) = event_of(sources, message, misses)? else {
             continue;
         };
+        if alone {
+            events.insert(
+                message.record.pointer.clone(),
+                Matched {
+                    event: event.record.pointer.clone(),
+                    start: event.record.ts,
+                },
+            );
+        }
         for (path, meeting, date) in series_records(sources, &event, citing)? {
             if found.iter().any(|(known, ..)| *known == path) {
                 continue;
@@ -434,6 +484,14 @@ fn events_between(
 /// meeting may run for hours, and a transcript's file is written when its recording ends.
 const EVENT_LOOKBACK: Duration = Duration::days(1);
 
+/// The event join 3 matches a message to, and whether it is the only one that fits, however many
+/// calendars hold it. The nearest of several is a guess: good enough to find a series' records by, not
+/// to write in one.
+struct EventMatch {
+    event: Stored,
+    alone: bool,
+}
+
 /// The stored Calendar event a meeting's notes or transcript made at `at` joins: one their time
 /// is at ([`at_event`]: inside its span, or within [`MEETING_SLACK`] of its start), whose title
 /// is `title` once normalized when one is given, the one starting nearest `at` when several
@@ -442,21 +500,28 @@ fn event_at(
     sources: &Sources<'_>,
     at: DateTime<Utc>,
     title: Option<&str>,
-) -> Result<Option<Stored>> {
-    Ok(
-        events_between(sources, at - EVENT_LOOKBACK, at + MEETING_SLACK)?
-            .into_iter()
-            .filter(|event| {
-                title.is_none_or(|title| {
-                    event
-                        .record
-                        .title
-                        .as_deref()
-                        .is_some_and(|stored| same_title(stored, title))
-                }) && at_event(event.record.ts, event_end(&event.record), at)
-            })
-            .min_by_key(|event| (event.record.ts - at).abs()),
-    )
+) -> Result<Option<EventMatch>> {
+    let events: Vec<Stored> = events_between(sources, at - EVENT_LOOKBACK, at + MEETING_SLACK)?
+        .into_iter()
+        .filter(|event| {
+            title.is_none_or(|title| {
+                event
+                    .record
+                    .title
+                    .as_deref()
+                    .is_some_and(|stored| same_title(stored, title))
+            }) && at_event(event.record.ts, event_end(&event.record), at)
+        })
+        .collect();
+    let ids: BTreeSet<&str> = events
+        .iter()
+        .map(|event| event_id(event).unwrap_or(&event.record.pointer))
+        .collect();
+    let alone = ids.len() == 1;
+    Ok(events
+        .into_iter()
+        .min_by_key(|event| (event.record.ts - at).abs())
+        .map(|event| EventMatch { event, alone }))
 }
 
 /// The event join 3 matches `message` to: the event its Gemini notes title names, the event a
@@ -466,10 +531,13 @@ fn event_of(
     sources: &Sources<'_>,
     message: &Stored,
     misses: &mut Vec<ZoneMiss>,
-) -> Result<Option<Stored>> {
+) -> Result<Option<EventMatch>> {
     let record = &message.record;
     match sources.kind(&message.source) {
-        Some("calendar") => Ok(Some(message.clone())),
+        Some("calendar") => Ok(Some(EventMatch {
+            event: message.clone(),
+            alone: true,
+        })),
         Some("drive") => {
             let notes = record
                 .title

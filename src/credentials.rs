@@ -394,6 +394,31 @@ pub fn metadata_base() -> String {
     with_scheme(std::env::var("GCE_METADATA_HOST").unwrap_or_else(|_| METADATA_HOST.to_owned()))
 }
 
+/// Parses a trust bundle for a client that uses only the operator's private roots.
+pub(crate) fn ca_bundle(path: &std::path::Path) -> Result<Vec<reqwest::Certificate>> {
+    let pem =
+        std::fs::read(path).with_context(|| format!("reading CA bundle {}", path.display()))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem)
+        .with_context(|| format!("reading certificates in {}", path.display()))?;
+    anyhow::ensure!(
+        !certs.is_empty(),
+        "no certificates in CA bundle {}",
+        path.display()
+    );
+    Ok(certs)
+}
+
+/// A credential destination without embedded user information, path, query or fragment.
+pub(crate) fn is_https_origin(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
 fn secret_manager_base() -> String {
     with_scheme(
         std::env::var("CTX_SECRET_MANAGER_URL").unwrap_or_else(|_| SECRET_MANAGER.to_owned()),

@@ -145,6 +145,11 @@ pub(super) struct ItemFacts {
 pub(super) enum Completeness {
     Complete,
     Incomplete(Wait),
+    /// The facts are read but for a list longer than the one page its read asks for, `Wait`
+    /// saying which read: the item query's timeline, assignees or review requests
+    /// ([`Wait::IncompleteFacts`]), or the branch's rules ([`Wait::BranchRules`]). Every later
+    /// read asks for the same page, so no read of the item reads more of it.
+    Cut(Wait),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,14 +199,21 @@ pub(super) struct HeadFacts {
     pub(super) reviews: Vec<HeadReview>,
     pub(super) required: Vec<RequiredCheck>,
     pub(super) complete: bool,
-    /// GitHub's `mergeStateStatus`. Computing it costs GitHub a trial merge, so only the head
-    /// read of a request GitHub gives no review decision asks for it ([`heads_query`]).
+    /// GitHub's `mergeStateStatus`. Computing it costs GitHub a trial merge, so only head
+    /// reads for requests that could be ready ask for it ([`heads_query`]).
     pub(super) merge_state: Option<MergeState>,
     /// GitHub reports no check and no status on the head (`statusCheckRollup` null or with no
     /// context), and every other fact of the head is read: the head has no required check
     /// when the branch's rules, read in full, name none.
     pub(super) no_checks: bool,
+    /// The list of latest reviews is longer than the one page the head query asks for, which
+    /// every later head read asks for again, and is the head's one gap: its checks are read in
+    /// full and its merge state is one the source judges. A head with no check is not cut.
+    pub(super) cut: bool,
     pub(super) unread: Option<Wait>,
+    /// How many later pages of the head's check contexts the read got; the first page comes
+    /// with the head.
+    pub(super) context_pages: usize,
 }
 
 /// Why a pending review request does not need the person yet; a log line names it as
@@ -238,6 +250,8 @@ pub enum Wait {
     #[serde(rename = "no-code-owner-rule")]
     CodeOwnerNotRequired,
     IncompleteFacts,
+    CommentCoverage,
+    CommentScanLimit,
     #[serde(rename = "unread-required-statuses")]
     RequiredStatuses,
     GraphqlBudget,
@@ -267,6 +281,8 @@ impl Wait {
             Self::BranchRules => "unread-branch-rules",
             Self::CodeOwnerNotRequired => "no-code-owner-rule",
             Self::IncompleteFacts => "incomplete-facts",
+            Self::CommentCoverage => "comment-coverage",
+            Self::CommentScanLimit => "comment-scan-limit",
             Self::RequiredStatuses => "unread-required-statuses",
             Self::GraphqlBudget => "graphql-budget",
             Self::RestBudget => "rest-budget",
@@ -280,6 +296,8 @@ impl Wait {
     pub(super) const fn unread(self) -> Option<UnreadReason> {
         match self {
             Self::IncompleteFacts => Some(UnreadReason::IncompleteFacts),
+            Self::CommentCoverage => Some(UnreadReason::CommentCoverage),
+            Self::CommentScanLimit => Some(UnreadReason::CommentScanLimit),
             Self::BranchRules => Some(UnreadReason::UnreadBranchRules),
             Self::RequiredStatuses => Some(UnreadReason::UnreadRequiredStatuses),
             Self::NoHeadFacts => Some(UnreadReason::NoHeadFacts),
@@ -340,22 +358,13 @@ pub(super) fn items_query(repo: &Repo, numbers: &[u64]) -> Value {
     })
 }
 
-/// The query for the heads of the pull requests `numbers` in `repo`: their reviewers' latest
-/// opinions and the head commit's check runs, each with whether it is required. For those in
-/// `asks_merge` alone it asks too whether GitHub would merge the change now
-/// (`mergeStateStatus`), which GitHub works out a merge to answer.
-pub(super) fn heads_query(repo: &Repo, numbers: &[u64], asks_merge: &BTreeSet<u64>) -> Value {
+/// The heads of pull requests whose readiness needs a head read: the merge state, reviewers'
+/// latest opinions, and the head commit's check runs with whether each is required. GitHub
+/// works out a merge to answer `mergeStateStatus`, so the item query does not ask for it.
+pub(super) fn heads_query(repo: &Repo, numbers: &[u64]) -> Value {
     aliased_query(repo, numbers, |index| {
-        let merge = if numbers
-            .get(index)
-            .is_some_and(|number| asks_merge.contains(number))
-        {
-            " mergeStateStatus"
-        } else {
-            ""
-        };
         format!(
-            "i{index}: pullRequest(number: $i{index}) {{ headRefOid{merge} \
+            "i{index}: pullRequest(number: $i{index}) {{ headRefOid mergeStateStatus \
              latestOpinionatedReviews(first: 100) {{ pageInfo {{ hasNextPage hasPreviousPage }} nodes {{ state submittedAt author {{ __typename login }} commit {{ oid }} }} }} \
              commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ {} }} }} }} }} }} }}",
             CHECK_FIELDS.replace("$i0", &format!("$i{index}"))
@@ -596,17 +605,7 @@ fn item_facts(node: &Value) -> Result<ItemFacts> {
         base: optional_text(node, "baseRefName"),
         rules,
         classic_protection,
-        completeness: if complete(node, "timelineItems")
-            && complete(node, "assignees")
-            && (!is_pull
-                || (complete(node, "reviewRequests")
-                    && node.get("reviewDecision").is_some()
-                    && node.get("baseRefName").is_some_and(Value::is_string)))
-        {
-            Completeness::Complete
-        } else {
-            Completeness::Incomplete(Wait::IncompleteFacts)
-        },
+        completeness: completeness(node, is_pull),
         read_head: None,
         review_decision: optional_text(node, "reviewDecision")
             .map(|decision| ReviewDecision::parse(&decision)),
@@ -695,7 +694,8 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         .filter(|context| context.get("isRequired").and_then(Value::as_bool) == Some(true))
         .filter_map(|context| required_check(context))
         .collect();
-    let reviews_read = complete(node, "latestOpinionatedReviews")
+    let reviews_page = page(node, "latestOpinionatedReviews");
+    let reviews_read = reviews_page.is_some()
         && reviews.len() == nodes(node, "latestOpinionatedReviews").count()
         && reviews.iter().all(|review| review.at.is_some());
     let on_head = commit.and_then(|commit| commit.get("oid")) == node.get("headRefOid");
@@ -721,14 +721,24 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
                 Some("CheckRun" | "StatusContext")
             ) && context.get("isRequired").is_some_and(Value::is_boolean)
         });
+    let merge_state =
+        optional_text(node, "mergeStateStatus").map(|state| MergeState::parse(&state));
+    let whole = reviews_page == Some(true);
     Ok(HeadFacts {
         head: text(node, "headRefOid")?.to_owned(),
         reviews,
         required,
-        complete,
-        merge_state: optional_text(node, "mergeStateStatus").map(|state| MergeState::parse(&state)),
-        no_checks,
+        complete: complete && whole,
+        cut: !whole
+            && complete
+            && !matches!(
+                merge_state,
+                None | Some(MergeState::NotComputed | MergeState::Other)
+            ),
+        merge_state,
+        no_checks: no_checks && whole,
         unread: None,
+        context_pages: 0,
     })
 }
 
@@ -782,21 +792,52 @@ fn nodes<'a>(node: &'a Value, connection: &str) -> impl Iterator<Item = &'a Valu
         .filter(|found| !found.is_null())
 }
 
-fn complete(node: &Value, connection: &str) -> bool {
-    node.get(connection).is_some_and(|connection| {
+/// Whether the item query read every field of `node`'s item ([`Completeness`]): a list that is
+/// one page of a longer one cuts it, and a list or field GitHub left out or null leaves it
+/// incomplete.
+fn completeness(node: &Value, is_pull: bool) -> Completeness {
+    let lists: &[&str] = if is_pull {
+        &["timelineItems", "assignees", "reviewRequests"]
+    } else {
+        &["timelineItems", "assignees"]
+    };
+    let read = lists.iter().all(|list| page(node, list).is_some())
+        && (!is_pull
+            || (node.get("reviewDecision").is_some()
+                && node.get("baseRefName").is_some_and(Value::is_string)));
+    if !read {
+        Completeness::Incomplete(Wait::IncompleteFacts)
+    } else if lists.iter().all(|list| page(node, list) == Some(true)) {
+        Completeness::Complete
+    } else {
+        Completeness::Cut(Wait::IncompleteFacts)
+    }
+}
+
+/// Whether `connection` of `node` is one page that holds the whole list (`Some(true)`) or one
+/// page of a longer list (`Some(false)`); `None` when GitHub answered it null, without it, or
+/// with a node or a page field missing.
+fn page(node: &Value, connection: &str) -> Option<bool> {
+    let connection = node.get(connection)?;
+    if !connection
+        .get("nodes")?
+        .as_array()?
+        .iter()
+        .all(Value::is_object)
+    {
+        return None;
+    }
+    let more = |field: &str| {
         connection
-            .get("nodes")
-            .and_then(Value::as_array)
-            .is_some_and(|nodes| nodes.iter().all(Value::is_object))
-            && connection
-                .pointer("/pageInfo/hasNextPage")
-                .and_then(Value::as_bool)
-                == Some(false)
-            && connection
-                .pointer("/pageInfo/hasPreviousPage")
-                .and_then(Value::as_bool)
-                == Some(false)
-    })
+            .pointer(&format!("/pageInfo/{field}"))
+            .and_then(Value::as_bool)
+    };
+    let (next, previous) = (more("hasNextPage")?, more("hasPreviousPage")?);
+    Some(!next && !previous)
+}
+
+fn complete(node: &Value, connection: &str) -> bool {
+    page(node, connection) == Some(true)
 }
 
 fn text<'a>(node: &'a Value, field: &str) -> Result<&'a str> {
@@ -861,6 +902,10 @@ enum Review {
 /// Until the head is read the state is `REVIEW_REQUIRED`, so [`needs_head`] picks the item
 /// and the run reads its head, which costs GitHub the trial merge for that item alone.
 fn review_state(item: &ItemFacts, head: Option<&HeadFacts>, person: &str) -> Review {
+    let head = head.filter(|head| item.head.as_deref() == Some(head.head.as_str()));
+    if head.is_some_and(|head| head.merge_state == Some(MergeState::Conflicting)) {
+        return Review::Waiting(Wait::MergeConflict);
+    }
     if let Some(decision) = &item.review_decision {
         return Review::State(decision.clone());
     }
@@ -878,15 +923,15 @@ fn review_state(item: &ItemFacts, head: Option<&HeadFacts>, person: &str) -> Rev
     {
         return Review::Unknown;
     }
-    let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
+    let Some(head) = head else {
         return Review::State(ReviewDecision::ReviewRequired);
     };
     match head.merge_state {
         Some(MergeState::Mergeable) => return Review::State(ReviewDecision::Approved),
-        Some(MergeState::Conflicting) => return Review::Waiting(Wait::MergeConflict),
         Some(MergeState::Behind) => return Review::Waiting(Wait::BehindBase),
         Some(MergeState::Blocked) => {}
-        Some(MergeState::NotComputed | MergeState::Other) | None => return Review::Unknown,
+        Some(MergeState::Conflicting) => return Review::Waiting(Wait::MergeConflict),
+        None | Some(MergeState::NotComputed | MergeState::Other) => return Review::Unknown,
     }
     let changes_requested = head.reviews.iter().any(|review| {
         review.state == ReviewState::ChangesRequested
@@ -1002,6 +1047,13 @@ fn code_owner_kind(
     let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
         return waiting(Wait::NoHeadFacts);
     };
+    match head.merge_state {
+        Some(MergeState::Mergeable | MergeState::Behind | MergeState::Blocked) => {}
+        Some(MergeState::Conflicting) => return waiting(Wait::MergeConflict),
+        None | Some(MergeState::NotComputed | MergeState::Other) => {
+            return waiting(Wait::IncompleteFacts);
+        }
+    }
     // A head GitHub reports no check on is complete when the branch's rules, all of them read,
     // require none: classic protection GitHub would not show could require one still missing.
     let rules_read = item.classic_protection != ClassicProtection::Unreadable;

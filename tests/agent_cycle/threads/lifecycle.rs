@@ -1,4 +1,4 @@
-//! Session names and session starts, shared with maintenance and trial reporting.
+//! Session names and session starts, shared with maintenance and the per-thread cost report.
 
 use std::process::Command;
 

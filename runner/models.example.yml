@@ -24,14 +24,12 @@
 # as `X-Api-Key: <key>`. Its Messages request then carries `Authorization: Bearer <key>` and no
 # X-Api-Key (providers/anthropic-headers.ts:246-258, providers/anthropic.ts:4276-4288).
 #
-# apiKey must be the command below: run-cycle.sh writes the key from ANTHROPIC_API_KEY into that
-# file, readable only by the session's user, and removes ANTHROPIC_API_KEY from the environment
-# before it starts the session, so the key is not inherited by `ctx` or any other process the
-# session starts and is not in the session's own /proc/<pid>/environ. omp runs the command when
-# discovery or a message request needs the credential, not while it merely loads the provider
-# file. run-cycle.sh refuses a file whose apiKey is anything else, because a key written into the
-# file itself would be readable by the session, and one that names the key file on any other line,
-# such as a second provider's key or a header.
+# When ANTHROPIC_API_KEY is set, use the apiKey below. The runner moves the key to a file
+# readable only by the session's user, then unsets ANTHROPIC_API_KEY.
+# For a job with no ANTHROPIC_API_KEY and with CTX_MODEL_TOKEN=metadata, replace that line with
+#     apiKey: "!ctx-gateway-token"
+# Oh My Pi runs the command when it needs the credential and again after a 401. The helper
+# asks the Google metadata server for the job's identity token and writes no credential file.
 providers:
   anthropic:
     baseUrl: "@CTX_MODEL_BASE_URL@"

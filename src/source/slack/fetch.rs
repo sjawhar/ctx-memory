@@ -17,8 +17,8 @@ use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::content_net;
 use crate::source::{
-    slice_end, window_start, FetchRequest, Message, ResolveRequest, StreamStatus, Warning,
-    MAX_SLICE_DAYS, PROTOCOL_VERSION,
+    slice_end, window_start, FetchRequest, Message, ResolveRequest, SourceRef, StreamStatus,
+    Warning, MAX_SLICE_DAYS, PROTOCOL_VERSION,
 };
 
 use super::auth::SlackAuth;
@@ -184,6 +184,10 @@ pub(super) fn run_fetch(
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     let token = auth.access_token()?;
+    #[cfg(test)]
+    let test_api = std::env::var("CTX_TEST_SLACK_API").ok();
+    #[cfg(test)]
+    let api = api.or(test_api.as_deref());
     let client = match api {
         Some(api) => SlackClient::with_api(&token, api),
         None => SlackClient::new(&token),
@@ -551,6 +555,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                     cursor: None,
                     error: Some(format!("{error:#}")),
                     stopped: false,
+                    history: BTreeSet::new(),
                 });
             }
         }
@@ -606,7 +611,7 @@ fn read_stream<C: SlackApi + ?Sized>(
         channel,
         span,
         config,
-        &request.source.scheme,
+        &request.source,
         thread_index,
         names,
     )?;
@@ -677,6 +682,7 @@ fn successful_channel_end(channel: &str, cursor: String, stopped: bool) -> Messa
         cursor: Some(cursor),
         error: None,
         stopped,
+        history: BTreeSet::new(),
     }
 }
 
@@ -804,7 +810,7 @@ fn fetch_channel<C: SlackApi + ?Sized>(
     channel: &str,
     span: Span,
     config: &SlackConfig,
-    scheme: &str,
+    source: &SourceRef,
     thread_index: &mut ThreadIndex,
     names: &mut Names<'_>,
 ) -> Result<ChannelRead> {
@@ -865,9 +871,7 @@ fn fetch_channel<C: SlackApi + ?Sized>(
     let mut contexts = Vec::new();
     let mut behind = 0_usize;
     for parent in reply_parents {
-        let found = api
-            .thread_messages(channel, &parent)
-            .with_context(|| format!("reading Slack replies for {channel}/{parent}"))?;
+        let found = fetch_thread_replies(api, &source.id, channel, &parent)?;
         let mut parent_message = None;
         let mut emitted_reply = false;
         let mut newest = None;
@@ -913,13 +917,13 @@ fn fetch_channel<C: SlackApi + ?Sized>(
         let mut record =
             record_from_message(&message, channel, &label, names.named(), &config.workspace)?;
         record.context = true;
-        apply_scheme(&mut record, scheme);
+        apply_scheme(&mut record, &source.scheme);
         records.push(record);
     }
     for message in messages.into_iter().chain(replies) {
         let mut record =
             record_from_message(&message, channel, &label, names.named(), &config.workspace)?;
-        apply_scheme(&mut record, scheme);
+        apply_scheme(&mut record, &source.scheme);
         records.push(record);
     }
     Ok(ChannelRead {
@@ -928,6 +932,35 @@ fn fetch_channel<C: SlackApi + ?Sized>(
         behind,
         archive_event: ArchiveEvent::read(archive_change, end, read_from),
     })
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "kebab-case")]
+enum Event<'a> {
+    SlackThreadGone {
+        source: &'a str,
+        channel: &'a str,
+        ts: &'a str,
+    },
+}
+
+fn fetch_thread_replies<C: SlackApi + ?Sized>(
+    api: &C,
+    source: &str,
+    channel: &str,
+    parent: &str,
+) -> Result<Vec<Value>> {
+    match api.thread_messages(channel, parent) {
+        Err(error) if slack_failure(&error).is_some_and(SlackFailure::is_thread_not_found) => {
+            log(&serde_json::to_string(&Event::SlackThreadGone {
+                source,
+                channel,
+                ts: parent,
+            })?);
+            Ok(Vec::new())
+        }
+        result => result.with_context(|| format!("reading Slack replies for {channel}/{parent}")),
+    }
 }
 
 fn is_thread_parent(message: &Value) -> bool {

@@ -12,7 +12,21 @@ use super::super::{RequestTo, RequestVerdict, Wait, Why};
 fn each_stop_waits_and_leaves_facts_unread_under_the_same_name() {
     for (stop, wait, reason) in [
         (Stop::Budget, Wait::RestBudget, UnreadReason::RestBudget),
-        (Stop::Truncated, Wait::RestBudget, UnreadReason::RestBudget),
+        (
+            Stop::RepositoryBudget,
+            Wait::RestBudget,
+            UnreadReason::RestBudget,
+        ),
+        (
+            Stop::Truncated { repository: false },
+            Wait::RestBudget,
+            UnreadReason::RestBudget,
+        ),
+        (
+            Stop::Truncated { repository: true },
+            Wait::RestBudget,
+            UnreadReason::RestBudget,
+        ),
         (
             Stop::RateLimit,
             Wait::RestRateLimit,
@@ -303,7 +317,14 @@ fn unread_lines(fake: &FakeGithub) -> Vec<Unread> {
         .iter()
         .filter_map(|event| match event {
             Event::FactsUnread(unread) => Some(unread.clone()),
-            Event::ReviewRequest(_) => None,
+            Event::ReviewRequest(_)
+            | Event::RepositoryRetired { .. }
+            | Event::RepositoryCommentFallback { .. }
+            | Event::RepositoryCommentSecondHeld { .. }
+            | Event::CommentScanLimit { .. }
+            | Event::RequestCounts { .. }
+            | Event::RestFeed { .. }
+            | Event::CursorHeld { .. } => None,
         })
         .collect()
 }
@@ -357,6 +378,129 @@ fn a_facts_unread_line_names_its_stream_reason_count_and_retry() {
         Event::FactsUnread(uncounted).line(),
         r#"{"event":"facts-unread","stream":null,"reason":"unread-watch-list","count":null,"retryable":false}"#
     );
+}
+
+fn request_counts(fake: &FakeGithub) -> Result<Vec<Value>> {
+    let events = fake
+        .logged
+        .borrow()
+        .iter()
+        .map(|event| serde_json::from_str::<Value>(&event.line()))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(events
+        .into_iter()
+        .filter(|event| event["event"] == "request-counts")
+        .collect())
+}
+
+#[test]
+fn request_counts_include_retries_and_exclude_unsent_pages() -> Result<()> {
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![tasks(), repo("example-org", "z-second")])]),
+        ..fake()
+    };
+    feed(&fake, vec![rest_pull(58)]);
+    knows(&fake, 58, owner_pull(58), None);
+    fake.unauthorized
+        .borrow_mut()
+        .insert(issues_url(&api_base(), &tasks(), SINCE), 1);
+    fake.fact_unauthorized.replace(1);
+    let mut config = ruled(60);
+    config.request_budget = 5;
+    let outcome = run(&fake, &first_request()?, &config)?;
+    assert!(stopped_of(&outcome, "github:example-org/tasks")?);
+    assert!(stopped_of(&outcome, "github:example-org/z-second")?);
+
+    assert_eq!(
+        request_counts(&fake)?,
+        vec![
+            json!({
+                "event": "request-counts", "stream": "github:example-org/tasks",
+                "rest": {"issue-feed": 2, "issue-comments": 1, "reviews": 1, "review-comments": 1},
+                "graphql-items": 2, "stopped": "facts-unread"
+            }),
+            json!({
+                "event": "request-counts", "stream": "github:example-org/z-second",
+                "rest": {}, "graphql-items": 0, "stopped": "run-budget"
+            }),
+        ]
+    );
+    assert_eq!(fake.get_log.borrow().len(), 5);
+    Ok(())
+}
+
+#[test]
+fn counts_follow_prefixed_and_numeric_repository_urls() -> Result<()> {
+    let mut rest = super::super::RestCounts::default();
+    for url in [
+        "https://example.invalid/api/v3/repos/example-org/tasks/issues?per_page=100",
+        "https://example.invalid/api/v3/repositories/41/issues?after=abc",
+        "https://example.invalid/api/v3/repositories/41/issues/7/comments?page=2",
+        "https://example.invalid/api/v3/repositories/41/other",
+    ] {
+        rest.charge(url);
+    }
+    assert_eq!(
+        serde_json::to_value(rest)?,
+        json!({"issue-feed":2,"issue-comments":1,"other":1})
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_stream_still_logs_the_requests_it_spent() -> Result<()> {
+    let fake = fake();
+    let url = issues_url(&api_base(), &tasks(), SINCE);
+    fake.failures
+        .borrow_mut()
+        .insert(url, "503 Service Unavailable".to_owned());
+    let outcome = run(&fake, &first_request()?, &ruled(60))?;
+    assert_eq!(
+        outcome
+            .streams
+            .get("github:example-org/tasks")
+            .context("repository result")?
+            .status,
+        StreamStatus::Error
+    );
+    assert_eq!(
+        request_counts(&fake)?,
+        vec![json!({
+            "event": "request-counts", "stream": "github:example-org/tasks",
+            "rest": {"issue-feed": 1}, "graphql-items": 0, "stopped": "repository-error"
+        })]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_read_that_expires_before_sending_is_not_counted() -> Result<()> {
+    let url = issues_url(&api_base(), &tasks(), SINCE);
+    let fake = FakeGithub {
+        expired_before_send: [url].into_iter().collect(),
+        ..fake()
+    };
+    let mut config = ruled(60);
+    config.request_budget = 1;
+    let outcome = run(&fake, &first_request()?, &config)?;
+    let stream = outcome
+        .streams
+        .get("github:example-org/tasks")
+        .context("repository result")?;
+    assert_eq!(stream.status, StreamStatus::Error);
+    assert!(stream
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("deadline expired")));
+    assert!(fake.get_log.borrow().is_empty());
+    assert_eq!(
+        request_counts(&fake)?,
+        vec![json!({
+            "event": "request-counts", "stream": "github:example-org/tasks",
+            "rest": {}, "graphql-items": 0, "stopped": "repository-error"
+        })]
+    );
+    Ok(())
 }
 
 #[test]

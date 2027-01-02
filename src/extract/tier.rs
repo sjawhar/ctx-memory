@@ -111,9 +111,11 @@ fn colleague(facts: &Facts<'_>, config: &Config) -> bool {
                 })
             };
             // Invariant: a message's tier is never higher than the one its `From` alone gives.
-            // Every header beyond `From` (X-Original-From, Reply-To, List-Post) is written by the
-            // sender, so a relay's original sender can only take tier 2 away: `From` must be a
-            // colleague's, and so must the original of a relay.
+            // Every header beyond `From` (X-Original-From, Reply-To, List-Post), and the
+            // `'<Name>' via <Group>` name a group relay read through Gmail's MCP tools gives its
+            // sender, is written by the sender, so a relay's original sender can only take tier 2
+            // away: `From` must be a colleague's, and so must the original of a relay, which a
+            // group relay of MCP mail never names.
             facts
                 .author
                 .and_then(crate::source::gmail::single_mailbox)

@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -19,7 +19,7 @@ use reqwest::StatusCode;
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::api::client::{self, CutShort, JsonReply, NoAnswer};
+use crate::api::client::{self, CutShort, Gateway, JsonReply, ReadRetry, RetryRun};
 use crate::credentials::{self, Secret};
 use crate::redact::one_line;
 
@@ -169,15 +169,6 @@ impl InstallationTokens {
 
 /// How long the app JWT is valid. GitHub refuses more than ten minutes.
 const JWT_LIFETIME: u64 = 540;
-
-/// How many times a read that gets no answer is sent in all: once, and twice more.
-const READ_ATTEMPTS: u32 = 3;
-
-/// The pause before a read that got no answer is sent again. The network that dropped it, or a
-/// connection GitHub closed, is replaced by a fresh connection at the next try; the pause only
-/// keeps the tries out of the same moment of trouble, and two of them cost a run of a few
-/// minutes nothing.
-const READ_RETRY_PAUSE: Duration = Duration::from_secs(2);
 
 /// The shape of the `github_app` credential. `app_id` is a number or a string of digits, and
 /// other fields, such as the `client_id` GitHub shows beside the id, are ignored.
@@ -374,6 +365,28 @@ impl std::fmt::Display for Unauthorized {
 
 impl std::error::Error for Unauthorized {}
 
+/// GitHub's `410 Gone`, which it answers for an issue deleted after the token could see it.
+/// Every caller reads it as the failure it is; one that reads a single item can tell from it
+/// that the item is gone ([`is_gone`]).
+#[derive(Debug)]
+pub struct Gone(String);
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Gone {}
+
+/// Whether `error` is GitHub's `410 Gone` ([`Gone`]), whatever context it carries.
+#[must_use]
+pub fn is_gone(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(<dyn std::error::Error + 'static>::is::<Gone>)
+}
+
 #[derive(Debug)]
 struct OptionalPermissionsRefused;
 
@@ -561,7 +574,7 @@ impl App {
 }
 
 /// One repository the app may read, with the branch its commits follow.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct Repo {
     /// GitHub's numeric id of the repository, which a rename or a transfer does not change.
     pub id: u64,
@@ -578,6 +591,30 @@ pub struct Listing {
     /// How many entries the listing gives with no id: they are not read, since no exclusion by
     /// id could be checked against them.
     pub without_id: usize,
+    /// Every page named the same total and all its entries could be read.
+    pub(crate) complete: bool,
+}
+
+impl Listing {
+    /// Yields a proof of absence only for complete listings with no repeated IDs. Consumes
+    /// the second listing so sorting does not change the source's usual reading order.
+    pub(crate) fn absence_check(mut self) -> Result<impl Fn(u64) -> bool> {
+        if !self.complete {
+            bail!("the repository list was incomplete");
+        }
+        self.repos.sort_unstable_by_key(|repo| repo.id);
+        if !self
+            .repos
+            .is_sorted_by(|first, second| first.id < second.id)
+        {
+            bail!("the repository list repeats a repository ID");
+        }
+        Ok(move |id| {
+            self.repos
+                .binary_search_by_key(&id, |repo| repo.id)
+                .is_err()
+        })
+    }
 }
 
 /// What GitHub answered to a read of one repository by its owner and name
@@ -586,7 +623,8 @@ pub struct Listing {
 pub enum RepositoryRead {
     /// GitHub answered with the repository, as it names it now, and whether it is private.
     Found { repo: Repo, private: bool },
-    /// GitHub refused the read with `403` or `404`: the token cannot see the repository.
+    /// GitHub refused the read for good ([`refuses`]): the token cannot see the repository, or
+    /// the law blocks it.
     Refused(StatusCode),
     /// GitHub gave no verdict on the repository, as this says: it refused the read to protect a
     /// rate limit, or failed it. A later read may get one.
@@ -626,6 +664,9 @@ pub struct Page {
     pub next: Option<String>,
     /// The `rel="last"` URL from the `Link` header, which a listing paged by page number names.
     pub last: Option<String>,
+    /// This reply was not a complete listing, even if it named no next page: an answer that is
+    /// not an array, other than a search, or a search GitHub says is incomplete.
+    pub incomplete_listing: bool,
     /// How many entries a comparison or combined-status response holds.
     pub total: Option<u64>,
     /// What GitHub answered: the page, or a refusal.
@@ -638,6 +679,7 @@ pub struct Page {
 /// repositories that installation covers.
 pub struct GithubClient {
     tokens: Tokens,
+    pub(crate) transient_retries: RetryRun,
 }
 
 /// Where a [`GithubClient`] gets each installation's token.
@@ -715,6 +757,7 @@ impl GithubClient {
         if reads_a_token_secret()? {
             return Ok(Self {
                 tokens: Tokens::Secret(RefCell::new(None)),
+                transient_retries: RetryRun::new(),
             });
         }
         Ok(Self::from_app(App::load(config)?))
@@ -728,6 +771,7 @@ impl GithubClient {
                 app,
                 held: RefCell::new(BTreeMap::new()),
             },
+            transient_retries: RetryRun::new(),
         }
     }
 
@@ -837,9 +881,9 @@ impl GithubClient {
         &self,
         installation: u64,
         token: &mut String,
-        send: impl Fn(&str) -> Result<JsonReply>,
+        mut send: impl FnMut(&str, bool) -> Result<JsonReply>,
     ) -> Result<JsonReply> {
-        let reply = send(token);
+        let reply = send(token, false);
         if !self.refused_a_secret_token(&reply) {
             return reply;
         }
@@ -849,7 +893,7 @@ impl GithubClient {
             .with_context(|| {
                 format!("GitHub refused the token of installation {installation} with 401")
             })?;
-        send(token)
+        send(token, true)
     }
 
     /// The repositories one installation covers, after getting its read-only token. With a token
@@ -872,26 +916,32 @@ impl GithubClient {
         self.read_tokens_again()?;
         let mut token = self.token(installation)?;
         let mut listing = Listing::default();
+        let mut total = None;
+        let mut complete = true;
         let mut url = Some(format!("{}/installation/repositories?per_page=100", base()));
+        let headers = api_headers();
         while let Some(current) = url {
             // The caller names the installation, so the error says it once.
             let mut retried = false;
+            let mut retry = RetryRead::default();
             let (status, headers, body) = loop {
-                let mut attempt = 1;
                 let reply = loop {
-                    let listed = self.send_with_token(installation, &mut token, |token| {
-                        client::get_json_with_headers(&current, token, &[], &api_headers())
-                    });
+                    let listed =
+                        self.send_with_token(installation, &mut token, |token, refreshed| {
+                            if refreshed {
+                                retry.restart_deadline();
+                            }
+                            read_json(&current, token, &headers, retry.deadline())
+                        });
                     match listed {
                         Ok(reply) => break Ok(reply),
                         Err(error) => {
                             if let Some((status, headers)) = cut_short_throttle(&error) {
                                 break Err(throttle_details(status, &headers));
                             }
-                            retry_after(error, attempt)?;
+                            retry.again(&self.transient_retries, error, true)?;
                         }
                     }
-                    attempt += 1;
                 };
                 let refusal = match reply {
                     Err(refusal) => refusal,
@@ -907,6 +957,7 @@ impl GithubClient {
                     return Ok(None);
                 }
                 retried = true;
+                retry.restart_deadline();
             };
             if !status.is_success() {
                 bail!(
@@ -914,19 +965,26 @@ impl GithubClient {
                     excerpt(&body)
                 );
             }
+            let count = body.get("total_count").and_then(Value::as_u64);
+            complete &= count.is_some() && total.is_none_or(|total| Some(total) == count);
+            total = count;
             if let Some(items) = body.get("repositories").and_then(Value::as_array) {
                 for item in items {
                     match parse_repo(item) {
                         Some(repository) => listing.repos.push(repository),
                         None if item.get("id").and_then(Value::as_u64).is_none() => {
                             listing.without_id += 1;
+                            complete = false;
                         }
-                        None => {}
+                        None => complete = false,
                     }
                 }
+            } else {
+                complete = false;
             }
             url = link(&headers, "next");
         }
+        listing.complete = complete && total == Some(listing.repos.len() as u64);
         Ok(Some(listing))
     }
 
@@ -934,39 +992,54 @@ impl GithubClient {
     /// repository the installation does not cover as any client reads public data.
     ///
     /// `403` and `404` are a refusal ([`RepositoryRead::Refused`]). A rate refusal returns
-    /// [`Throttled`]; other unsuccessful statuses give [`RepositoryRead::Unanswered`].
+    /// [`Throttled`]. The caller owns transient retries, including across a rate-limit resend.
     ///
     /// # Errors
     ///
-    /// Returns an error when the token cannot be minted or read, the read gets no answer in its
-    /// tries, or GitHub answers the repository without its id, name or `private`.
+    /// Returns an error when the token cannot be minted or read, the read fails, or GitHub
+    /// answers the repository without its id, name or `private`.
     pub fn repository(&self, installation: u64, owner: &str, name: &str) -> Result<RepositoryRead> {
+        self.repository_until(
+            installation,
+            owner,
+            name,
+            Instant::now() + client::READ_DEADLINE,
+        )
+    }
+
+    pub(crate) fn repository_until(
+        &self,
+        installation: u64,
+        owner: &str,
+        name: &str,
+        deadline: Instant,
+    ) -> Result<RepositoryRead> {
         let mut token = self.token(installation)?;
         let url = format!("{}/repos/{owner}/{name}", base());
-        let mut attempt = 1;
-        let (status, headers, body) = loop {
-            let read = self.send_with_token(installation, &mut token, |token| {
-                client::get_json_with_headers(&url, token, &[], &api_headers())
-            });
-            match read {
-                Ok(reply) => break reply,
-                Err(error) => {
-                    if let Some((status, headers)) = cut_short_throttle(&error) {
-                        let refusal = throttle_details(status, &headers);
-                        return Err(anyhow::Error::new(refusal));
-                    }
-                    retry_after(error, attempt)?;
+        let headers = api_headers();
+        let (status, headers, body) = self
+            .send_with_token(installation, &mut token, |token, refreshed| {
+                let deadline = if refreshed {
+                    Instant::now() + client::READ_DEADLINE
+                } else {
+                    deadline
+                };
+                read_json(&url, token, &headers, deadline)
+            })
+            .map_err(|error| {
+                if let Some((status, headers)) = cut_short_throttle(&error) {
+                    throttle_details(status, &headers).into()
+                } else {
+                    error
                 }
-            }
-            attempt += 1;
-        };
+            })?;
         if throttled(status, &headers)
             || (status == StatusCode::FORBIDDEN && secondary_message(&body))
         {
             let refusal = throttle_details(status, &headers);
             return Err(anyhow::Error::new(refusal));
         }
-        if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
+        if refuses(status) {
             return Ok(RepositoryRead::Refused(status));
         }
         if !status.is_success() {
@@ -997,18 +1070,25 @@ impl GithubClient {
     /// both. A successful body must be an array, a comparison's `commits` object, or a combined
     /// commit status's `statuses`, `total_count` and `state` object. Other shapes are errors.
     ///
-    /// It sends the request once: a caller that may send it again after it got no answer
-    /// ([`retry_after`]) counts each request it sends. With a token secret, a `401` is an error
-    /// carrying [`Unauthorized`], after which the caller may read the secret again
-    /// ([`GithubClient::read_tokens_again`]) and send the request once more.
+    /// Sends one read. The caller classifies retries and charges each attempt. With a token
+    /// secret, a `401` carries [`Unauthorized`] so the caller can read the secret again.
     ///
     /// # Errors
     ///
     /// Returns an error when the token cannot be minted or read, the request fails, or GitHub
     /// refuses it with a status that is none of those.
     pub fn get_page(&self, installation: u64, url: &str) -> Result<Page> {
+        self.get_page_until(installation, url, Instant::now() + client::READ_DEADLINE)
+    }
+
+    pub(crate) fn get_page_until(
+        &self,
+        installation: u64,
+        url: &str,
+        deadline: Instant,
+    ) -> Result<Page> {
         let token = self.token(installation)?;
-        let reply = client::get_json_with_headers(url, &token, &[], &api_headers());
+        let reply = read_json(url, &token, &api_headers(), deadline);
         if self.refused_a_secret_token(&reply) {
             let refusal = match reply {
                 Ok((status, _, body)) => {
@@ -1039,7 +1119,10 @@ impl GithubClient {
         if status == StatusCode::CONFLICT {
             // "Git Repository is empty." — the repository holds no commits yet, so the listing
             // is empty and the stream stays healthy.
-            return Ok(rated());
+            return Ok(Page {
+                incomplete_listing: true,
+                ..rated()
+            });
         }
         if throttled(status, &headers)
             || (status == StatusCode::FORBIDDEN && secondary_message(&body))
@@ -1065,17 +1148,23 @@ impl GithubClient {
             });
         }
         if !status.is_success() {
-            bail!("GitHub answered {status} {}, to GET {url}", excerpt(&body));
+            return Err(refusal(status, &body, url));
         }
         let Payload {
             items,
             total,
             combined_status,
+            search_incomplete,
         } = page_payload(&body, url)?;
+        let next = link(&headers, "next");
+        // A search answer is an object, which is complete when GitHub says its search was.
+        let incomplete_listing =
+            search_incomplete.unwrap_or(!body.is_array()) || invalid_listing_links(&headers);
         Ok(Page {
             items,
-            next: link(&headers, "next"),
+            next,
             last: link(&headers, "last"),
+            incomplete_listing,
             total,
             combined_status,
             kind: PageKind::Items,
@@ -1091,9 +1180,22 @@ impl GithubClient {
     /// Returns an error when the token cannot be minted or read, the request fails, or GitHub
     /// answers with a status other than `200`.
     pub fn graphql(&self, installation: u64, request: &Value) -> Result<Value> {
+        self.graphql_until(
+            installation,
+            request,
+            Instant::now() + client::READ_DEADLINE,
+        )
+    }
+
+    pub(crate) fn graphql_until(
+        &self,
+        installation: u64,
+        request: &Value,
+        deadline: Instant,
+    ) -> Result<Value> {
         let token = self.token(installation)?;
         let url = format!("{}/graphql", base());
-        let reply = client::post_json(&url, &token, request);
+        let reply = client::post_read_json(&url, &token, request, deadline);
         if self.refused_a_secret_token(&reply) {
             let refusal = match reply {
                 Ok((status, _, body)) => {
@@ -1130,7 +1232,12 @@ fn graphql_answer(status: StatusCode, headers: &HeaderMap, body: Value) -> Resul
         return Err(anyhow::Error::new(throttle_details(status, headers)));
     }
     if !status.is_success() {
-        bail!("GitHub answered {status} {}", excerpt(&body));
+        let error = anyhow!("GitHub answered {status} {}", excerpt(&body));
+        return Err(if client::is_gateway(status) {
+            client::gateway_error(headers, error)
+        } else {
+            error
+        });
     }
     Ok(body)
 }
@@ -1170,6 +1277,8 @@ struct Payload {
     items: Vec<Value>,
     total: Option<u64>,
     combined_status: bool,
+    /// For a search answer, whether GitHub says its results are incomplete.
+    search_incomplete: Option<bool>,
 }
 
 fn page_payload(body: &Value, url: &str) -> Result<Payload> {
@@ -1178,6 +1287,7 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
             items: items.clone(),
             total: None,
             combined_status: false,
+            search_incomplete: None,
         });
     }
     if let (Some(items), Some(total)) = (
@@ -1188,6 +1298,7 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
             items: items.clone(),
             total: Some(total),
             combined_status: false,
+            search_incomplete: None,
         });
     }
     if let (Some(items), Some(total), Some("pending" | "success" | "failure" | "error")) = (
@@ -1199,43 +1310,146 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
             items: items.clone(),
             total: Some(total),
             combined_status: true,
+            search_incomplete: None,
+        });
+    }
+    // `GET /search/issues` answers its page's items beside how many it found, and whether its
+    // search ran out of time before it looked at everything it holds.
+    if url
+        .split('?')
+        .next()
+        .is_some_and(|path| path.ends_with("/search/issues"))
+    {
+        if let (Some(items), Some(total), Some(incomplete)) = (
+            body.get("items").and_then(Value::as_array),
+            body.get("total_count").and_then(Value::as_u64),
+            body.get("incomplete_results").and_then(Value::as_bool),
+        ) {
+            return Ok(Payload {
+                items: items.clone(),
+                total: Some(total),
+                combined_status: false,
+                search_incomplete: Some(incomplete),
+            });
+        }
+    }
+    // `GET /issues/{number}` provides the same fields as an entry in the issues listing.
+    if url.rsplit_once('/').is_some_and(|(path, number)| {
+        path.ends_with("/issues")
+            && number
+                .parse::<u64>()
+                .is_ok_and(|number| body.get("number").and_then(Value::as_u64) == Some(number))
+    }) || named_followup(body, url)
+    {
+        return Ok(Payload {
+            items: vec![body.clone()],
+            total: None,
+            combined_status: false,
+            search_incomplete: None,
         });
     }
     bail!("GitHub answered an unrecognized page body, to GET {url}")
 }
 
-/// What to do after try `attempt` of a GitHub `GET` failed with `error`. A read that got no
-/// answer at all — it could not connect, it timed out, the connection closed or reset before a
-/// status — and has tries left is sent again: this logs the retry on one line of standard
-/// error, pauses [`READ_RETRY_PAUSE`], and returns `Ok`. A `GET` is safe to repeat. Any other
-/// error, an HTTP status among them, and a read out of its [`READ_ATTEMPTS`] tries, comes back
-/// as the error to fail with.
-///
-/// # Errors
-///
-/// Returns the error to fail with when the read is not to be sent again.
-pub fn retry_after(error: anyhow::Error, attempt: u32) -> Result<()> {
-    if error.downcast_ref::<NoAnswer>().is_none() {
-        return Err(error);
+fn named_followup(body: &Value, url: &str) -> bool {
+    let Some((path, id)) = url.rsplit_once('/') else {
+        return false;
+    };
+    let matched = path.ends_with("/issues/comments")
+        || path.ends_with("/pulls/comments")
+        || path
+            .strip_suffix("/reviews")
+            .and_then(|path| path.rsplit_once('/'))
+            .is_some_and(|(parent, number)| {
+                parent.ends_with("/pulls") && number.parse::<u64>().is_ok()
+            });
+    matched
+        && id
+            .parse::<u64>()
+            .is_ok_and(|id| body.get("id").and_then(Value::as_u64) == Some(id))
+}
+
+/// Reads a REST response once. Gateways can send JSON, plain text, or no complete body.
+fn read_json(
+    url: &str,
+    token: &str,
+    headers: &[(&str, String)],
+    deadline: Instant,
+) -> Result<JsonReply> {
+    let reply = client::finish_read_json(client::get_read_json_answer(
+        url,
+        token,
+        &[],
+        headers,
+        deadline,
+    )?)?;
+    let (status, headers, body) = &reply;
+    if client::is_gateway(*status) {
+        return Err(client::gateway_error(
+            headers,
+            anyhow!("GitHub answered {status} {}, to GET {url}", excerpt(body)),
+        ));
     }
-    if attempt >= READ_ATTEMPTS {
-        return Err(error.context(format!("GitHub gave no answer in {attempt} tries")));
+    Ok(reply)
+}
+
+/// Retry state for one GitHub read. The caller sends and charges each attempt.
+#[derive(Default)]
+pub(crate) struct RetryRead {
+    policy: ReadRetry<anyhow::Error>,
+    saw_gateway: bool,
+}
+
+impl RetryRead {
+    pub(crate) const fn deadline(&self) -> Instant {
+        self.policy.deadline()
     }
-    eprintln!(
-        "{}",
-        one_line(&format!(
-            concat!(
-                "github: try {attempt} of {attempts} got no answer, trying again in {pause} s: ",
-                "{error:#}"
-            ),
-            attempt = attempt,
-            attempts = READ_ATTEMPTS,
-            pause = READ_RETRY_PAUSE.as_secs(),
-            error = error,
-        ))
-    );
-    std::thread::sleep(READ_RETRY_PAUSE);
-    Ok(())
+
+    pub(crate) fn restart_deadline(&mut self) {
+        self.policy.restart_deadline();
+    }
+
+    pub(crate) fn again(
+        &mut self,
+        run: &RetryRun,
+        error: anyhow::Error,
+        allowed: bool,
+    ) -> Result<bool> {
+        let Some(retry_after) = client::transient(&error) else {
+            return Err(error);
+        };
+        self.saw_gateway |= error.is::<Gateway>();
+        let attempt = self.policy.attempt();
+        let result =
+            self.policy
+                .after_failure(run, error, retry_after, allowed, |attempt, wait, error| {
+                    eprintln!(
+                        "{}",
+                        one_line(&format!(
+                            "github: try {attempt} of {} failed, trying again in {} ms: {error:#}",
+                            ReadRetry::<anyhow::Error>::ATTEMPTS,
+                            wait.as_millis()
+                        ))
+                    );
+                    std::thread::sleep(wait);
+                });
+        match result {
+            Ok(()) => Ok(true),
+            Err(client::StopRetry::Blocked(error)) => {
+                eprintln!(
+                    "github: retry blocked by the request budget: {}",
+                    one_line(&format!("{error:#}"))
+                );
+                Ok(false)
+            }
+            Err(client::StopRetry::Limit(error))
+                if !self.saw_gateway && attempt == ReadRetry::<anyhow::Error>::ATTEMPTS =>
+            {
+                Err(error.context(format!("GitHub gave no answer in {attempt} tries")))
+            }
+            Err(client::StopRetry::Limit(error)) => Err(error),
+        }
+    }
 }
 
 /// The headers of a refusal whose body GitHub cut short, when it refused to protect a rate
@@ -1299,6 +1513,36 @@ fn diff_unavailable(body: &Value) -> bool {
         })
 }
 
+fn invalid_listing_links(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all("link").iter();
+    let Some(header) = values.next() else {
+        return false;
+    };
+    let Ok(links) = header.to_str() else {
+        return true;
+    };
+    let mut relations = std::collections::BTreeSet::new();
+    values.next().is_some()
+        || links.split(',').any(|entry| {
+            let Some((target, parameters)) = entry.trim().split_once('>') else {
+                return true;
+            };
+            let Some(target) = target.strip_prefix('<') else {
+                return true;
+            };
+            let Some(relation) = parameters
+                .split(';')
+                .map(str::trim)
+                .find_map(|parameter| parameter.strip_prefix("rel=\"")?.strip_suffix('"'))
+            else {
+                return true;
+            };
+            !matches!(relation, "first" | "prev" | "next" | "last")
+                || reqwest::Url::parse(target).is_err()
+                || !relations.insert(relation)
+        })
+}
+
 /// The URL a `Link` header names for `rel` (`next`, `last`), when it names one.
 fn link(headers: &HeaderMap, rel: &str) -> Option<String> {
     let link = header_value(headers, "link")?;
@@ -1331,6 +1575,27 @@ fn parse_repo(item: &Value) -> Option<Repo> {
         name: name.to_owned(),
         default_branch: default_branch.to_owned(),
     })
+}
+
+/// Whether GitHub's answer `status` to a repository read refuses it for good: `403` or `404`
+/// when the token cannot see the repository, and `451` when the law blocks it. A later read may
+/// answer any other status differently.
+pub(crate) fn refuses(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+    )
+}
+
+/// The error for GitHub's answer `status`, which is no success, with an excerpt of its `body`,
+/// to GET `url`: [`Gone`] for `410 Gone`, which a caller reading one item can tell apart.
+pub(crate) fn refusal(status: StatusCode, body: &Value, url: &str) -> anyhow::Error {
+    let words = format!("GitHub answered {status} {}, to GET {url}", excerpt(body));
+    if status == StatusCode::GONE {
+        anyhow::Error::new(Gone(words))
+    } else {
+        anyhow::Error::msg(words)
+    }
 }
 
 fn excerpt(body: &Value) -> String {
@@ -1405,6 +1670,55 @@ mod tests {
         map
     }
     #[test]
+    fn named_issue_comment_is_read_as_one_item() -> anyhow::Result<()> {
+        named_object("issues/comments/8")
+    }
+
+    #[test]
+    fn named_pull_request_review_is_read_as_one_item() -> anyhow::Result<()> {
+        named_object("pulls/7/reviews/8")
+    }
+
+    #[test]
+    fn named_review_comment_is_read_as_one_item() -> anyhow::Result<()> {
+        named_object("pulls/comments/8")
+    }
+
+    fn named_object(path: &str) -> anyhow::Result<()> {
+        let url = format!("https://api.github.com/repos/example-org/tasks/{path}");
+        let item = serde_json::json!({"id": 8, "body": "an example"});
+        assert!(super::page_payload(&serde_json::json!({"id": 9}), &url).is_err());
+        assert_eq!(super::page_payload(&item, &url)?.items, vec![item]);
+        Ok(())
+    }
+
+    /// A search answer is an object whose `items` are the page's items and whose
+    /// `incomplete_results` says whether GitHub searched everything it holds.
+    #[test]
+    fn a_search_answer_is_read_as_its_items_and_says_whether_it_is_complete() -> anyhow::Result<()>
+    {
+        let url = "https://api.github.com/search/issues?q=involves%3Aexample-person&per_page=100";
+        let item = serde_json::json!({"id": 8, "number": 3});
+        for incomplete in [false, true] {
+            let body = serde_json::json!({
+                "total_count": 41, "incomplete_results": incomplete, "items": [item]
+            });
+            let payload = super::page_payload(&body, url)?;
+            assert_eq!(payload.items, vec![item.clone()]);
+            assert_eq!(payload.total, Some(41));
+            assert_eq!(payload.search_incomplete, Some(incomplete));
+        }
+        // Control: an object of that shape from another listing is not taken for a search.
+        let body = serde_json::json!({"total_count": 1, "incomplete_results": false, "items": []});
+        assert!(super::page_payload(
+            &body,
+            "https://api.github.com/repos/example-org/tasks/issues"
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
     fn a_graphql_200_secondary_limit_is_throttled() {
         let body =
             serde_json::json!({"errors":[{"message":"You have exceeded a secondary rate limit."}]});
@@ -1418,6 +1732,41 @@ mod tests {
             .is_some_and(
                 |throttle| throttle.retry_after.is_none() && throttle.remaining.is_none()
             )));
+    }
+
+    /// GitHub's `410 Gone` reads as gone, in the words any refusal has, under any context;
+    /// another refusal does not.
+    /// A repository read GitHub answers `403`, `404` or `451` is refused for good; any other
+    /// status may be answered differently later.
+    #[test]
+    fn a_repository_read_is_refused_by_403_404_and_451_alone() -> anyhow::Result<()> {
+        for (status, refused) in [
+            (403, true),
+            (404, true),
+            (451, true),
+            (429, false),
+            (500, false),
+            (502, false),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status)?;
+            assert_eq!(super::refuses(status), refused, "{status}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_410_reads_as_gone_and_another_refusal_does_not() {
+        let body = serde_json::json!({"message": "Gone"});
+        let url = "https://api.github.com/repos/example-org/tasks/issues/5";
+        let gone = super::refusal(StatusCode::GONE, &body, url);
+        assert!(
+            gone.to_string().starts_with("GitHub answered 410 Gone"),
+            "{gone}"
+        );
+        assert!(super::is_gone(&gone), "{gone}");
+        assert!(super::is_gone(&gone.context("reading an item")));
+        let failed = super::refusal(StatusCode::INTERNAL_SERVER_ERROR, &body, url);
+        assert!(!super::is_gone(&failed), "{failed}");
     }
 
     #[test]

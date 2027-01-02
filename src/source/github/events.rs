@@ -1,14 +1,17 @@
 //! What the GitHub source reports beside its warnings, one JSON object a line on standard
-//! error: each pending review request with its verdict (`{"event":"review-request", …}`), and
-//! under the eligibility rule each set of facts a run left unread
-//! (`{"event":"facts-unread", …}`). A reader such as `scripts/eligibility-check` decides by
-//! these lines alone, never by a warning's words.
+//! error: each pending review request with its verdict (`{"event":"review-request", …}`), each
+//! set of facts a run left unread under the eligibility rule (`{"event":"facts-unread", …}`),
+//! each stream retired after a complete installation listing no longer contains it
+//! (`{"event":"repository-retired", …}`), and the requests charged to each repository
+//! (`{"event":"request-counts", …}`).
+//! `scripts/eligibility-check` reads the structured eligibility lines, not warning text.
 
 use std::borrow::Cow;
 
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 use super::pulls::Wait;
+use super::{Collected, Out, Stop};
 
 /// Why facts the eligibility rule needs were left unread, as a `facts-unread` line and the
 /// warning beside it name it. The variants run in the order of their names, so a run warns of
@@ -21,6 +24,10 @@ pub enum UnreadReason {
     /// A list the facts hold was cut short, or GitHub answered without a field the query
     /// asked for.
     IncompleteFacts,
+    /// A repository comment scan lacked coverage and must be retried.
+    CommentCoverage,
+    /// The repository comment scan spent the available REST budget.
+    CommentScanLimit,
     /// GitHub listed repositories without an id, which the run does not read.
     MissingRepositoryId,
     /// The head the run read is not the pull request's head.
@@ -57,6 +64,8 @@ impl UnreadReason {
     pub const fn name(self) -> &'static str {
         match self {
             Self::IncompleteFacts => "incomplete-facts",
+            Self::CommentCoverage => "comment-coverage",
+            Self::CommentScanLimit => "comment-scan-limit",
             Self::UnreadBranchRules => "unread-branch-rules",
             Self::UnreadGate => "unread-gate",
             Self::UnreadRequiredStatuses => "unread-required-statuses",
@@ -80,7 +89,10 @@ impl UnreadReason {
     /// on the next run.
     #[must_use]
     pub const fn retryable(self) -> bool {
-        matches!(self, Self::GraphqlBudget | Self::RestBudget)
+        matches!(
+            self,
+            Self::GraphqlBudget | Self::RestBudget | Self::CommentCoverage | Self::CommentScanLimit
+        )
     }
 }
 
@@ -264,6 +276,180 @@ pub struct RequestLine {
     pub checks: Vec<String>,
 }
 
+/// Paid REST requests for one stream, partitioned by endpoint. Zero counts are omitted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RestCounts {
+    #[serde(skip_serializing_if = "zero")]
+    issue_feed: u32,
+    #[serde(skip_serializing_if = "zero")]
+    issue_comments: u32,
+    #[serde(skip_serializing_if = "zero")]
+    reviews: u32,
+    #[serde(skip_serializing_if = "zero")]
+    review_comments: u32,
+    #[serde(skip_serializing_if = "zero")]
+    repository_issue_comments: u32,
+    #[serde(skip_serializing_if = "zero")]
+    repository_review_comments: u32,
+    #[serde(skip_serializing_if = "zero")]
+    comment_parent: u32,
+    #[serde(skip_serializing_if = "zero")]
+    branch_rules: u32,
+    #[serde(skip_serializing_if = "zero")]
+    commit_status: u32,
+    #[serde(skip_serializing_if = "zero")]
+    commits: u32,
+    #[serde(skip_serializing_if = "zero")]
+    compare: u32,
+    #[serde(skip_serializing_if = "zero")]
+    other: u32,
+    /// Issue searches, which find the configured person's items outside the repositories the
+    /// source lists ([`super::outside`]).
+    #[serde(skip_serializing_if = "zero")]
+    search: u32,
+    /// Pages of the configured person's public activity list ([`super::outside`]).
+    #[serde(skip_serializing_if = "zero")]
+    user_events: u32,
+    /// Reads of a repository the person's items are in, which say whether it is public
+    /// ([`super::outside`]). They are counted here, not by URL, since the client reads a
+    /// repository with a call of its own, not a page.
+    #[serde(skip_serializing_if = "zero")]
+    repository: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes the field by reference.
+fn zero(count: &u32) -> bool {
+    *count == 0
+}
+
+impl RestCounts {
+    pub(super) fn total(self) -> u32 {
+        [
+            self.issue_feed,
+            self.issue_comments,
+            self.reviews,
+            self.review_comments,
+            self.repository_issue_comments,
+            self.repository_review_comments,
+            self.comment_parent,
+            self.branch_rules,
+            self.commit_status,
+            self.commits,
+            self.compare,
+            self.other,
+            self.search,
+            self.user_events,
+            self.repository,
+        ]
+        .into_iter()
+        .sum()
+    }
+
+    /// Counts one read of a repository the person's items are in.
+    pub(super) fn count_repository(&mut self) {
+        self.repository += 1;
+    }
+
+    /// Pagination links can name the same repository by numeric ID rather than owner and name,
+    /// and the person's activity list by the person's numeric ID (`user/<id>/events/public`).
+    pub(super) fn charge(&mut self, url: &str) {
+        let path = url
+            .split_once("://")
+            .and_then(|(_, authority)| authority.split_once('/'))
+            .map_or("", |(_, path)| path);
+        let route = path.split('?').next().unwrap_or_default();
+        let mut segments = route.split('/');
+        while let Some(segment) = segments.next() {
+            let rest: Vec<&str> = segments.clone().collect();
+            match (segment, rest.as_slice()) {
+                ("search", ["issues"]) => {
+                    self.search += 1;
+                    return;
+                }
+                ("users" | "user", [_, "events", "public"]) => {
+                    self.user_events += 1;
+                    return;
+                }
+                ("repos" | "repositories", _) => break,
+                _ => {}
+            }
+        }
+        let mut parts = route.split('/');
+        let count = loop {
+            let skip = match parts.next() {
+                Some("repos") => 2,
+                Some("repositories") => 1,
+                Some(_) => continue,
+                None => break &mut self.other,
+            };
+            let mut route = parts.clone().skip(skip);
+            let endpoint = (route.next(), route.next(), route.next());
+            if route.next().is_some() {
+                continue;
+            }
+            match endpoint {
+                (Some("issues"), None, None) => break &mut self.issue_feed,
+                (Some("issues"), Some(_), Some("comments")) => break &mut self.issue_comments,
+                (Some("pulls"), Some(_), Some("reviews")) => break &mut self.reviews,
+                (Some("pulls"), Some(_), Some("comments")) => break &mut self.review_comments,
+                (Some("issues"), Some("comments"), None) => {
+                    break &mut self.repository_issue_comments
+                }
+                (Some("pulls"), Some("comments"), None) => {
+                    break &mut self.repository_review_comments
+                }
+                (Some("issues"), Some(number), None) if number.parse::<u64>().is_ok() => {
+                    break &mut self.comment_parent;
+                }
+                (Some("rules"), Some("branches"), Some(_)) => break &mut self.branch_rules,
+                (Some("commits"), Some(_), Some("status")) => break &mut self.commit_status,
+                (Some("commits"), _, _) => break &mut self.commits,
+                (Some("compare"), _, _) => break &mut self.compare,
+                _ => {}
+            }
+        };
+        *count += 1;
+    }
+}
+
+impl std::ops::AddAssign for RestCounts {
+    fn add_assign(&mut self, other: Self) {
+        let Self {
+            issue_feed,
+            issue_comments,
+            reviews,
+            review_comments,
+            repository_issue_comments,
+            repository_review_comments,
+            comment_parent,
+            branch_rules,
+            commit_status,
+            commits,
+            compare,
+            other: others,
+            search,
+            user_events,
+            repository,
+        } = other;
+        self.issue_feed += issue_feed;
+        self.issue_comments += issue_comments;
+        self.reviews += reviews;
+        self.review_comments += review_comments;
+        self.repository_issue_comments += repository_issue_comments;
+        self.repository_review_comments += repository_review_comments;
+        self.comment_parent += comment_parent;
+        self.branch_rules += branch_rules;
+        self.commit_status += commit_status;
+        self.commits += commits;
+        self.compare += compare;
+        self.other += others;
+        self.search += search;
+        self.user_events += user_events;
+        self.repository += repository;
+    }
+}
+
 /// One line the source logs to standard error.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
@@ -272,6 +458,53 @@ pub enum Event {
     /// The record of a pending review request, which the source stores only when the request
     /// needs the person.
     ReviewRequest(RequestLine),
+    /// A complete installation listing no longer includes the repository.
+    RepositoryRetired {
+        stream: String,
+    },
+    /// Attempts charged to the REST and GraphQL fact budgets for a repository.
+    RequestCounts {
+        stream: String,
+        rest: RestCounts,
+        #[serde(rename = "graphql-items")]
+        graphql_items: u32,
+        stopped: Option<&'static str>,
+    },
+    /// The run reads an installed repository, or a public one the event store serves, through
+    /// the REST feed, and why the lane cannot serve it.
+    RestFeed {
+        stream: String,
+        why: &'static str,
+    },
+    /// The run reads a public repository the event store serves from the store, and holds the
+    /// cursor its stream was given, and why: the run cannot tell that the store still receives
+    /// the repository. No REST feed is read, so this is no `rest-feed`.
+    CursorHeld {
+        stream: String,
+        why: &'static str,
+    },
+    /// The comment scan hit a paid REST limit before certifying the window.
+    CommentScanLimit {
+        stream: String,
+        requests: u32,
+        scope: &'static str,
+        #[serde(rename = "single-second")]
+        single_second: bool,
+        retryable: bool,
+    },
+    /// The same second could not be certified after more than three fetches.
+    RepositoryCommentSecondHeld {
+        stream: String,
+        second: String,
+        runs_held: u32,
+    },
+    /// Item reads could not certify coverage of an overloaded comment second.
+    RepositoryCommentFallback {
+        stream: String,
+        second: String,
+        count_at_least: usize,
+        runs_held: u32,
+    },
 }
 
 impl Event {
@@ -286,6 +519,63 @@ impl Event {
         match self {
             Self::FactsUnread(_) => "facts-unread",
             Self::ReviewRequest(_) => "review-request",
+            Self::RepositoryRetired { .. } => "repository-retired",
+            Self::RequestCounts { .. } => "request-counts",
+            Self::RestFeed { .. } => "rest-feed",
+            Self::CursorHeld { .. } => "cursor-held",
+            Self::RepositoryCommentFallback { .. } => "repository-comment-fallback",
+            Self::RepositoryCommentSecondHeld { .. } => "repository-comment-second-held",
+            Self::CommentScanLimit { .. } => "comment-scan-limit",
         }
     }
+}
+
+pub(super) fn log_comment_scan_limit(
+    out: &mut Out<'_>,
+    stream: &str,
+    result: &anyhow::Result<Collected>,
+) {
+    if let Some(Stop::CommentScanLimit {
+        repository,
+        requests,
+        single_second,
+    }) = result.as_ref().ok().and_then(|read| read.stop)
+    {
+        (out.log)(Event::CommentScanLimit {
+            stream: stream.to_owned(),
+            requests,
+            scope: if repository { "repository" } else { "run" },
+            single_second,
+            retryable: true,
+        });
+    }
+}
+
+pub(super) fn request_stop(
+    result: &anyhow::Result<Collected>,
+    blocked: Option<UnreadReason>,
+    facts_held: bool,
+) -> Option<&'static str> {
+    let Ok(read) = result else {
+        return Some("repository-error");
+    };
+    blocked.map(UnreadReason::name).or_else(|| {
+        read.stop
+            .map(Stop::count_reason)
+            .or_else(|| (read.facts_left || facts_held).then_some("facts-unread"))
+    })
+}
+
+pub(super) fn log_request_counts(
+    out: &mut Out<'_>,
+    stream: &str,
+    (rest, graphql_items): (RestCounts, u32),
+    stopped: Option<&'static str>,
+) {
+    (out.log)(Event::RequestCounts {
+        stream: stream.to_owned(),
+        rest,
+        graphql_items,
+        stopped,
+    });
 }

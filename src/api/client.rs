@@ -5,9 +5,8 @@
 //! limit or a `Link` header without a second request.
 
 use std::fmt::Write as _;
-use std::io::Read as _;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
@@ -15,8 +14,64 @@ use reqwest::header::HeaderMap;
 use reqwest::StatusCode;
 use serde_json::Value;
 
-/// One HTTP round trip may take this long before the client gives up.
-const TIMEOUT: Duration = Duration::from_secs(90);
+mod retry;
+pub(crate) use retry::{ReadRetry, RetryRun, StopRetry, READ_DEADLINE};
+
+const JSON_READ_LIMIT: Duration = Duration::from_secs(30);
+
+pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(
+        date.signed_duration_since(chrono::Utc::now())
+            .to_std()
+            .unwrap_or_default(),
+    )
+}
+
+pub(crate) const fn is_gateway(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 502..=504)
+}
+
+/// A gateway failure retains the provider's original error text, even when its body
+/// isn't JSON or ended early.
+#[derive(Debug)]
+pub(crate) struct Gateway {
+    pub(crate) retry_after: Option<Duration>,
+    error: anyhow::Error,
+}
+
+impl std::fmt::Display for Gateway {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:#}", self.error)
+    }
+}
+
+impl std::error::Error for Gateway {}
+
+pub(crate) fn gateway_error(headers: &HeaderMap, error: anyhow::Error) -> anyhow::Error {
+    Gateway {
+        retry_after: retry_after(headers),
+        error,
+    }
+    .into()
+}
+
+/// The minimum wait for a transient error, or `None` for an error that is not transient.
+pub(crate) fn transient(error: &anyhow::Error) -> Option<Duration> {
+    if let Some(gateway) = error.downcast_ref::<Gateway>() {
+        Some(gateway.retry_after.unwrap_or_default())
+    } else {
+        error.is::<NoAnswer>().then_some(Duration::ZERO)
+    }
+}
 
 /// A status, response headers, and a parsed JSON body.
 pub type JsonReply = (StatusCode, HeaderMap, Value);
@@ -100,42 +155,33 @@ pub fn get_json_answer(url: &str, bearer: &str, query: &[(&str, String)]) -> Res
     json_answer(send(request, "GET", url)?, "GET", Answer::Data)
 }
 
-/// `GET url` returning at most `limit` bytes of a success and `error_limit` bytes of any other
-/// answer, and whether the body was longer than that.
-///
-/// # Errors
-///
-/// Returns an error when the request cannot be sent or the body cannot be read.
-pub fn get_bytes(
+pub(crate) fn get_read_json_answer(
     url: &str,
     bearer: &str,
     query: &[(&str, String)],
-    limit: usize,
-    error_limit: usize,
-) -> Result<(StatusCode, HeaderMap, Vec<u8>, bool)> {
-    let request = authorized(client()?.get(url), bearer).query(query);
-    let response = send(request, "GET", url)?;
-    let status = response.status();
-    let headers = response.headers().clone();
-    let limit = if status.is_success() {
-        limit
-    } else {
-        error_limit
-    };
-    let ceiling = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    let mut bytes = Vec::new();
-    response
-        .take(ceiling)
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            no_answer(
-                &error,
-                &format!("reading the body of GET {}", without_query(url)),
-            )
-        })?;
-    let truncated = bytes.len() > limit;
-    bytes.truncate(limit);
-    Ok((status, headers, bytes, truncated))
+    headers: &[(&str, String)],
+    deadline: Instant,
+) -> Result<JsonAnswer> {
+    let mut request = authorized(read_client()?.get(url), bearer).query(query);
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    json_answer(
+        send_read(request, "GET", url, deadline, JSON_READ_LIMIT)?,
+        "GET",
+        Answer::Data,
+    )
+}
+
+pub(crate) fn finish_read_json((status, headers, body): JsonAnswer) -> Result<JsonReply> {
+    let body = body.map_err(|error| {
+        if is_gateway(status) {
+            gateway_error(&headers, error)
+        } else {
+            error
+        }
+    })?;
+    Ok((status, headers, body))
 }
 
 /// `POST url` with a form-encoded body and no credential, parsed as JSON.
@@ -184,6 +230,46 @@ pub fn post_json(url: &str, bearer: &str, body: &Value) -> Result<JsonReply> {
     json_reply(send(request, "POST", url)?, "POST", Answer::Data)
 }
 
+/// Sends one JSON POST that the caller knows is read-only, such as a GraphQL query.
+pub(crate) fn post_read_json(
+    url: &str,
+    bearer: &str,
+    body: &Value,
+    deadline: Instant,
+) -> Result<JsonReply> {
+    let request = authorized(read_client()?.post(url), bearer).json(body);
+    finish_read_json(json_answer(
+        send_read(request, "POST", url, deadline, JSON_READ_LIMIT)?,
+        "POST",
+        Answer::Data,
+    )?)
+}
+
+/// Sends one JSON POST that the caller knows is read-only, with `headers` beside the bearer, and
+/// answers as [`get_read_json_answer`] does. An answer of Server-Sent Events
+/// (`text/event-stream`), which a Model Context Protocol server may send in place of JSON, is the
+/// array of the JSON values its events carry ([`event_data`]), in the order they came. One
+/// attempt may take as long as the whole read deadline, since a tool such as a document's text
+/// can export the document before it answers.
+pub(crate) fn post_read_json_answer(
+    url: &str,
+    bearer: &str,
+    body: &Value,
+    headers: &[(&str, String)],
+    deadline: Instant,
+) -> Result<JsonAnswer> {
+    let mut request = authorized(read_client()?.post(url), bearer).json(body);
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    body_answer(
+        send_read(request, "POST", url, deadline, READ_DEADLINE)?,
+        "POST",
+        Answer::Data,
+        true,
+    )
+}
+
 /// Percent-encodes `value` for a URL path segment or query value, so every byte outside
 /// RFC 3986's unreserved set arrives as data. A raw `+`, `&`, `#`, `/`, `@`, or space would
 /// otherwise change the shape of the URL — GitHub answers `404` for a branch such as
@@ -227,6 +313,42 @@ fn send(request: RequestBuilder, method: &str, url: &str) -> Result<Response> {
     })
 }
 
+#[derive(Debug)]
+struct DeadlineExpired(String);
+
+impl std::fmt::Display for DeadlineExpired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DeadlineExpired {}
+
+pub(crate) fn expired_before_send<T>(reply: &Result<T>) -> bool {
+    reply
+        .as_ref()
+        .is_err_and(anyhow::Error::is::<DeadlineExpired>)
+}
+
+fn send_read(
+    request: RequestBuilder,
+    method: &str,
+    url: &str,
+    deadline: Instant,
+    attempt_limit: Duration,
+) -> Result<Response> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(DeadlineExpired(format!(
+            "HTTP read deadline expired, on {method} {}",
+            without_query(url)
+        ))
+        .into());
+    }
+    // Reqwest's per-request timeout covers headers and body together.
+    send(request.timeout(remaining.min(attempt_limit)), method, url)
+}
+
 /// A [`NoAnswer`] for `error`, which happened while doing `what`.
 fn no_answer(error: &(dyn std::error::Error + 'static), what: &str) -> anyhow::Error {
     anyhow::Error::new(NoAnswer(format!("{}, {what}", root_cause(error))))
@@ -253,11 +375,27 @@ fn without_query(url: &str) -> &str {
 /// One client, so connections and the TLS session cache are shared by every call.
 static CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
     Client::builder()
-        .timeout(TIMEOUT)
+        .timeout(READ_DEADLINE)
         .user_agent(concat!("ctx-memory/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| error.to_string())
 });
+
+static READ_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        // A retry must pass through the caller's request budget, not happen inside reqwest.
+        .retry(reqwest::retry::never())
+        .user_agent(concat!("ctx-memory/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| error.to_string())
+});
+
+fn read_client() -> Result<&'static Client> {
+    READ_CLIENT
+        .as_ref()
+        .map_err(|error| anyhow!("building the HTTP read client: {error}"))
+}
 
 fn client() -> Result<&'static Client> {
     CLIENT
@@ -289,6 +427,17 @@ fn json_reply(response: Response, method: &str, answer: Answer) -> Result<JsonRe
 /// What [`json_reply`] answers, with the body's own failure kept beside the status and headers:
 /// only a success whose body ended early, a [`NoAnswer`], is the error.
 fn json_answer(response: Response, method: &str, answer: Answer) -> Result<JsonAnswer> {
+    body_answer(response, method, answer, false)
+}
+
+/// What [`json_answer`] answers; with `events`, an answer whose content type is
+/// `text/event-stream` is read as [`event_data`] reads it, and any other as JSON.
+fn body_answer(
+    response: Response,
+    method: &str,
+    answer: Answer,
+    events: bool,
+) -> Result<JsonAnswer> {
     let status = response.status();
     let headers = response.headers().clone();
     let url = response.url().clone();
@@ -318,8 +467,59 @@ fn json_answer(response: Response, method: &str, answer: Answer) -> Result<JsonA
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("no content type");
-    let value = parse_json(&body, status, &request, answer, content_type);
+    let value = if events && is_event_stream(content_type) {
+        event_data(&body, status, &request)
+    } else {
+        parse_json(&body, status, &request, answer, content_type)
+    };
     Ok((status, headers, value))
+}
+
+/// Whether `content_type` names Server-Sent Events, whatever parameters follow it.
+fn is_event_stream(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+/// The JSON values the events of the event stream `body` carry, as an array in the order they
+/// came. An event is the lines before a blank line, and its data the values of its `data:` lines
+/// joined by newlines, each without the one space after the colon, as the Server-Sent Events
+/// format defines them; a comment line (`:`) and the other fields (`event:`, `id:`, `retry:`)
+/// carry nothing read here, and an event whose data is blank is none. The last event counts even
+/// when no blank line ends it. An event whose data is not JSON fails the answer as a body that is
+/// not JSON does ([`parse_json`]).
+fn event_data(body: &str, status: StatusCode, request: &str) -> Result<Value> {
+    let mut values = Vec::new();
+    let mut data: Option<String> = None;
+    for line in body.lines().chain(std::iter::once("")) {
+        if line.is_empty() {
+            if let Some(event) = data.take().filter(|event| !event.trim().is_empty()) {
+                values.push(parse_json(
+                    &event,
+                    status,
+                    request,
+                    Answer::Data,
+                    "text/event-stream",
+                )?);
+            }
+            continue;
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        if field != "data" {
+            continue;
+        }
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match &mut data {
+            Some(event) => {
+                event.push('\n');
+                event.push_str(value);
+            }
+            None => data = Some(value.to_owned()),
+        }
+    }
+    Ok(Value::Array(values))
 }
 
 /// `body` as JSON; an empty body is `null`. A body that is not JSON says so first, then which
@@ -355,7 +555,7 @@ fn parse_json(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
     use std::net::{TcpListener, TcpStream};
     use std::thread::JoinHandle;
 
@@ -540,47 +740,6 @@ mod tests {
             &received.head,
             "If-None-Match: \"etag-example\""
         ));
-        Ok(())
-    }
-
-    #[test]
-    fn get_bytes_stops_at_the_limit_and_reports_truncation() -> Result<()> {
-        let server = FakeServer::start("200 OK", vec![b'x'; 4096])?;
-        let (status, _headers, bytes, truncated) =
-            get_bytes(&server.url, "token-example", &[], 128, 128)?;
-        server.received()?;
-
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(bytes.len(), 128);
-        assert!(truncated);
-        Ok(())
-    }
-
-    #[test]
-    fn get_bytes_reports_a_complete_body() -> Result<()> {
-        let server = FakeServer::start("200 OK", b"short".to_vec())?;
-        let (_status, _headers, bytes, truncated) =
-            get_bytes(&server.url, "token-example", &[], 128, 128)?;
-        server.received()?;
-
-        assert_eq!(bytes, b"short");
-        assert!(!truncated);
-        Ok(())
-    }
-
-    /// An error reply is read to its own limit, whatever a success may hold: a body of 4 KiB
-    /// answered `403` under a success limit of 1 MiB is read to 128 bytes. Control: a success
-    /// is read to its limit, above.
-    #[test]
-    fn get_bytes_reads_an_error_body_to_its_own_limit() -> Result<()> {
-        let server = FakeServer::start("403 Forbidden", vec![b'x'; 4096])?;
-        let (status, _headers, bytes, truncated) =
-            get_bytes(&server.url, "token-example", &[], 1 << 20, 128)?;
-        server.received()?;
-
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(bytes.len(), 128);
-        assert!(truncated);
         Ok(())
     }
 

@@ -171,7 +171,14 @@ pub enum Message {
         /// without it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stopped: bool,
+        /// The pointers of the stream's records written more than a day before the time their
+        /// item is read from ([`SourceOutcome::history`]). Only a built-in source names them, so
+        /// they are never read from or written to a protocol line.
+        #[serde(skip)]
+        history: BTreeSet<String>,
     },
+    /// Ends a planned stream that the source no longer covers, without moving its cursor.
+    StreamRetired { stream: String },
 }
 
 /// A source operation advertised in its hello message.
@@ -200,13 +207,28 @@ pub trait Source {
     fn run(&self, request: &Request, sink: &mut dyn FnMut(Message) -> Result<()>) -> Result<()>;
 }
 
-/// State owned by one fetch and moved to its GitHub source lane after seeding.
+/// State owned by one fetch and borrowed by its GitHub source lane after seeding.
 #[derive(Default)]
 pub(crate) struct FetchRun {
     github: github::RunLimit,
+    github_capture: Option<github::capture::Capture>,
 }
 
 impl FetchRun {
+    pub(crate) fn with_github_capture(github_capture: Option<github::capture::Capture>) -> Self {
+        Self {
+            github_capture,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn publish_github_capture(self) -> Result<()> {
+        if let Some(capture) = self.github_capture {
+            capture.publish()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn owns(kind: &str) -> bool {
         kind == "github"
     }
@@ -228,8 +250,66 @@ impl FetchRun {
         request: &Request,
         sink: &mut dyn FnMut(Message) -> Result<()>,
     ) -> Result<()> {
-        github::run_with_limit(request, sink, &mut self.github)
+        github::run_with_limit(
+            request,
+            sink,
+            &mut self.github,
+            self.github_capture.as_mut(),
+        )
     }
+}
+
+struct Builtin {
+    open: fn() -> Box<dyn Source>,
+    validate: fn(&serde_json::Value, &str) -> Result<()>,
+    scheme: &'static str,
+    ops: &'static [Op],
+}
+
+fn builtin(kind: &str) -> Option<Builtin> {
+    Some(match kind {
+        "calendar" => Builtin {
+            open: || Box::new(CalendarSource::new()),
+            validate: |value, _| calendar::validate_config(value),
+            scheme: "gcal",
+            ops: calendar::OPS,
+        },
+        "drive" => Builtin {
+            open: || Box::new(DriveSource::new()),
+            validate: |value, _| drive::validate_config(value),
+            scheme: "drive",
+            ops: drive::OPS,
+        },
+        "github" => Builtin {
+            open: || Box::new(GithubSource::new()),
+            validate: |value, _| github::parse_config(value).map(drop),
+            scheme: "github",
+            ops: github::OPS,
+        },
+        "gmail" => Builtin {
+            open: || Box::new(GmailSource::new()),
+            validate: |value, _| gmail::validate_config(value),
+            scheme: "gmail",
+            ops: gmail::OPS,
+        },
+        "matrix" => Builtin {
+            open: || Box::new(MatrixSource::new()),
+            validate: matrix::validate_config,
+            scheme: matrix::SCHEME,
+            ops: matrix::OPS,
+        },
+        "slack" => Builtin {
+            open: || Box::new(SlackSource::new()),
+            validate: |value, _| slack::validate_config(value),
+            scheme: "slack",
+            ops: slack::OPS,
+        },
+        _ => return None,
+    })
+}
+
+pub(crate) fn builtin_scheme(kind: &str) -> Option<&'static str> {
+    builtin(kind).map(|source| source.scheme)
 }
 
 /// Opens the source implementation configured by `spec`.
@@ -238,34 +318,32 @@ impl FetchRun {
 ///
 /// Returns an error when an external executable is not available on `PATH`.
 pub fn open(spec: &SourceConfig, scheme: &str) -> Result<Box<dyn Source>> {
-    match spec.kind.as_str() {
-        "slack" => Ok::<Box<dyn Source>, anyhow::Error>(Box::new(SlackSource::new())),
-        "gmail" => Ok::<Box<dyn Source>, anyhow::Error>(Box::new(GmailSource::new())),
-        "drive" => Ok::<Box<dyn Source>, anyhow::Error>(Box::new(DriveSource::new())),
-        "calendar" => Ok::<Box<dyn Source>, anyhow::Error>(Box::new(CalendarSource::new())),
-        "github" => Ok::<Box<dyn Source>, anyhow::Error>(Box::new(GithubSource::new())),
-        "matrix" => Ok::<Box<dyn Source>, anyhow::Error>(Box::new(MatrixSource::new())),
-        _ => {
-            let external = External::find(&spec.kind)?.with_timeout_secs(spec.timeout_secs);
-            Ok::<Box<dyn Source>, anyhow::Error>(Box::new(external))
-        }
+    if let Some(source) = builtin(&spec.kind) {
+        return Ok((source.open)());
     }
-    .with_context(|| format!("opening source {} for scheme {scheme}", spec.id))
+    let external = External::find(&spec.kind)
+        .with_context(|| format!("opening source {} for scheme {scheme}", spec.id))?;
+    Ok(Box::new(external.with_timeout_secs(spec.timeout_secs)))
 }
 
 /// The operations a built-in source declares in its hello, by kind: the same declaration its
 /// fetch and its resolve send. `None` for any other kind, whose source declares its own.
 #[must_use]
 pub(crate) fn builtin_ops(kind: &str) -> Option<&'static [Op]> {
-    match kind {
-        "slack" => Some(slack::OPS),
-        "gmail" => Some(gmail::OPS),
-        "drive" => Some(drive::OPS),
-        "calendar" => Some(calendar::OPS),
-        "github" => Some(github::OPS),
-        "matrix" => Some(matrix::OPS),
-        _ => None,
-    }
+    builtin(kind).map(|source| source.ops)
+}
+
+/// What a built-in source of `kind` is taken to store when no hello has declared it, which
+/// [`crate::resolve`] reads: Slack, Gmail, Drive, GitHub and Matrix keep the text their API
+/// returned, and the Calendar source renders an event. A kind no built-in source has is not
+/// one of these: what such a source keeps is known only from the verbatim declaration its
+/// fetch writes, so this is no answer about it.
+///
+/// The five kinds are also the five schemes, so the same answer holds for a scheme with no
+/// configured source.
+#[must_use]
+pub(crate) fn stores_verbatim(kind: &str) -> bool {
+    matches!(kind, "slack" | "gmail" | "drive" | "github" | "matrix")
 }
 
 /// Resolves the pointer scheme assigned to a configured source.
@@ -316,7 +394,22 @@ pub fn github_schemes(sources: &[SourceConfig]) -> Result<Vec<String>> {
 /// Returns an error when the settings table cannot be represented as JSON.
 pub fn config_json(spec: &SourceConfig) -> Result<serde_json::Value> {
     serde_json::to_value(&spec.settings)
-        .with_context(|| format!("serializing source {} configuration", spec.id))
+        .with_context(|| format!("serializing {} source {} configuration", spec.kind, spec.id))
+}
+
+/// Checks settings with the built-in fetch parser, without opening the source. Only the
+/// external source program knows the schema for its own settings.
+pub(crate) fn validate_settings(spec: &SourceConfig) -> Result<()> {
+    let Some(source) = builtin(&spec.kind) else {
+        return Ok(());
+    };
+    let scheme = spec.scheme.as_deref().unwrap_or(source.scheme);
+    (source.validate)(&config_json(spec)?, scheme).with_context(|| {
+        format!(
+            "invalid settings in ctx.toml for {} source {}",
+            spec.kind, spec.id
+        )
+    })
 }
 
 /// Why a Matrix source's streams cannot be rewound ([`check_rewind_stream`]).
@@ -324,11 +417,11 @@ const MATRIX_REWIND_REFUSED: &str = "a Matrix room's timeline order and its mess
 
 /// Checks that `stream` is a stream a source of `spec`'s kind can have and whose cursor a bare
 /// RFC 3339 time can name, so that `[[ingest.rewind]]` may hand it one ([`crate::rewind`]): a
-/// Drive, Gmail or Calendar stream as [`TokenCursor::Time`] or, with the token it keeps,
-/// [`SliceCursor`], a GitHub stream with the head it keeps, and a Slack channel and the Drive
-/// Meet folder as [`window_start`] reads every cursor. This checks the stream's shape alone:
-/// whether the source's configuration reads it is [`check_rewind_stream_read`]'s, which the
-/// fetch asks, so an edit that takes a stream out of a source never stops the tree from loading.
+/// Gmail, Drive or Calendar stream, which lists from the time a cursor names ([`cursor_time`]), a
+/// GitHub stream with the head it keeps, and a Slack channel as [`window_start`] reads every
+/// cursor. This checks the stream's shape alone: whether the source's configuration reads it is
+/// [`check_rewind_stream_read`]'s, which the fetch asks, so an edit that takes a stream out of a
+/// source never stops the tree from loading.
 ///
 /// # Errors
 ///
@@ -351,7 +444,7 @@ pub fn check_rewind_stream(spec: &SourceConfig, stream: &str) -> Result<()> {
 }
 
 /// Checks that the configured source `spec` reads `stream`, where its configuration names the
-/// streams it reads: a Drive source's changes feed, Meet folder and shared drives, and a
+/// streams it reads: a Drive source's `drive` stream, Meet folder and shared drives, and a
 /// Calendar source's calendars. A source that finds its streams as it fetches passes. A Matrix
 /// source is refused here too, as loading the tree refuses it, so a fetch never rewinds one.
 ///
@@ -374,49 +467,27 @@ pub fn check_rewind_stream_read(spec: &SourceConfig, stream: &str) -> Result<()>
 /// The cursor a rewind ([`crate::rewind`]) hands a stream of a source of `kind`, whose stored
 /// cursor is `stored`, so it reads from `from`.
 ///
-/// A Drive, Gmail or Calendar stream keeps the token its stored cursor carries, written as a
-/// [`SliceCursor`] that reaches `from` and began at `from`, or at the start of the catch-up the
-/// stream was in when that is earlier. The source lists by time from `from` under that token and
-/// follows it once its listing reaches the window end, so what changed since the last fetch that
-/// no listing by time names — a file shared with an old modified time, mail imported with an old
-/// date, an event moved out of the span — is read too; a token that expires lists again from
-/// where the slices began. A GitHub stream keeps the head it held and compares from it once its
-/// history since `from` is read ([`github::rewind_cursor`]). Any other stream — a Slack channel
-/// or the Drive Meet folder, whose cursor is a time — and one whose cursor carries no token, is
-/// handed the bare time.
+/// A GitHub stream keeps the head it held and compares from it once its history since `from` is
+/// read ([`github::rewind_cursor`]). Every other stream is handed the bare time: a Gmail, Drive or
+/// Calendar stream lists by time through Google's MCP tools, which keep no token a rewind could
+/// carry, and a Slack channel's cursor is a time.
 #[must_use]
 pub fn rewind_cursor(kind: &str, stored: Option<&str>, from: DateTime<Utc>) -> String {
     if kind == "github" {
         return github::rewind_cursor(stored, from);
     }
-    let kept = stored.filter(|_| matches!(kind, "drive" | "gmail" | "calendar"));
-    let Some(token) = kept.and_then(cursor_token) else {
-        return from.to_rfc3339_opts(SecondsFormat::AutoSi, true);
-    };
-    let began = kept
-        .and_then(SliceCursor::parse)
-        .and_then(|slice| slice.began)
-        .map_or(from, |began| began.min(from));
-    slice_cursor(Some(began), from, token)
+    from.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
-/// The token a stored cursor carries, when it carries one.
-fn cursor_token(cursor: &str) -> Option<&str> {
-    if let Some(slice) = SliceCursor::parse(cursor) {
-        return Some(slice.token);
-    }
-    match TokenCursor::parse(cursor) {
-        TokenCursor::Token { token, .. } => Some(token),
-        TokenCursor::Time(_) => None,
-    }
-}
-
-/// The time a stored cursor says its stream is read through, when it names one: where a sliced
-/// listing's slices reach, a bare time, or the time beside a token.
+/// The time a stored cursor says its stream is read through, when it names one: the time of a
+/// [`SeenCursor`], where a sliced listing's slices reach, a bare time, or the time beside a token.
 #[must_use]
 pub fn cursor_time(cursor: &str) -> Option<DateTime<Utc>> {
-    if let Some(slice) = SliceCursor::parse(cursor) {
-        return Some(slice.through);
+    if let Some(seen) = SeenCursor::parse(cursor) {
+        return Some(seen.through);
+    }
+    if let Some(through) = slice_through(cursor) {
+        return Some(through);
     }
     match TokenCursor::parse(cursor) {
         TokenCursor::Time(time) => Some(time),
@@ -510,8 +581,8 @@ pub fn window_start(
 /// A stream whose position is far behind its window end — after an outage, or on a first fetch
 /// with a long backfill — reads the gap a slice at a time, oldest first, and names the slice's
 /// end as its cursor, so one run's requests stay bounded and every run moves the stream on.
-/// Seven days is about what the Gmail history path reads in one run, since Gmail keeps a
-/// mailbox's history for about a week.
+/// Seven days bounds the listing pages and item reads one run asks of a stream that far behind,
+/// while a stream a month behind still catches up in five runs.
 pub const MAX_SLICE_DAYS: i64 = 7;
 
 /// Where the slice a run lists from `start` ends: `MAX_SLICE_DAYS` after `start`, or the window
@@ -544,11 +615,12 @@ pub fn latest_believable(window_end: DateTime<Utc>) -> DateTime<Utc> {
 /// What separates a token from the time beside it in a cursor.
 const STORED_THROUGH: char = '@';
 
-/// What a cursor names when a stream's position is a token its API issued.
+/// What a cursor names when a stream's position is a token its service issued.
 ///
-/// A token — a Gmail history ID, a Calendar sync token — says nothing about time, so a run
-/// whose token the API no longer holds cannot tell what the stream already stored, and listing
-/// the backfill window instead would step over everything older than it. Writing the time
+/// A token — a Matrix event ID, or the Gmail history ID, Drive changes token or Calendar sync
+/// token an earlier build wrote — says nothing about time, so a run whose token the service no
+/// longer holds, or that no longer follows it, cannot tell what the stream already stored, and
+/// listing the backfill window instead would step over everything older than it. Writing the time
 /// beside the token, as `<token>@<rfc3339>`, lets that run list from what is stored.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TokenCursor<'a> {
@@ -598,64 +670,98 @@ const TAKEN_FIRST: char = '#';
 /// interval does.
 const BEGAN: char = '/';
 
-/// Where a stream that lists a long gap a slice at a time stands, once the token that follows
-/// the listing has been taken: the time its slices reach, that token, and, for a stream whose
-/// token can expire, the time the catch-up began.
+/// The time the slices of a stream that listed a long gap a slice at a time reach, as the Gmail
+/// and Drive sources of earlier builds and their rewinds wrote its cursor, or `None` for any
+/// other cursor.
 ///
-/// The token is taken before the first slice and adopted after the last. A token taken only
-/// when the last slice is listed opens a feed that never names what changed during the
-/// catch-up with a time behind the slices — a file uploaded with an old modified time, mail
-/// imported with an old date — and no later slice lists it either. A stream whose token expires
-/// before the last slice lists again from where the catch-up began, under a new token.
-///
-/// Written `<rfc3339>#<token>`, or `<began>/<rfc3339>#<token>` when it carries the start. A
-/// bare time, which an earlier build wrote, names no token, and the run that reads it takes one
-/// before it lists.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SliceCursor<'a> {
-    /// The time the catch-up began, when the stream keeps it.
-    pub began: Option<DateTime<Utc>>,
-    /// The time the slices listed so far reach.
-    pub through: DateTime<Utc>,
-    /// The token taken before the first slice.
-    pub token: &'a str,
+/// Written `<rfc3339>#<token>`, the time the slices listed so far reach and the token taken
+/// before the first slice, or `<began>/<rfc3339>#<token>` for a stream whose token could expire,
+/// with the time its catch-up began. No source writes it now: a Gmail, Drive or Calendar stream
+/// lists from the time it names ([`cursor_time`]).
+fn slice_through(cursor: &str) -> Option<DateTime<Utc>> {
+    let (times, token) = cursor.split_once(TAKEN_FIRST)?;
+    if token.is_empty() {
+        return None;
+    }
+    match times.split_once(BEGAN) {
+        Some((began, through)) => {
+            timestamp(began)?;
+            timestamp(through)
+        }
+        None => timestamp(times),
+    }
 }
 
-impl<'a> SliceCursor<'a> {
-    /// Reads a cursor written by [`slice_cursor`], or `None` for any other cursor.
+/// What separates the time a listing reaches from the items it saw last, in a [`SeenCursor`].
+const SEEN: char = ';';
+/// What separates one seen item from the next in a [`SeenCursor`].
+const SEEN_ITEM: char = ',';
+
+/// How long before the time a [`SeenCursor`] names a listing asks from. Google's search can name
+/// an item some minutes after its own date, a message's arrival or a file's modified time, so a
+/// listing that asked from that time alone could step over it; the cursor names the items the
+/// listing saw in this overlap, and the next listing skips them, so none is read twice.
+pub const OVERLAP: Duration = Duration::hours(1);
+
+/// Where a stream that lists by time with an overlap stands: the time it is stored through, and
+/// the items its last listing saw at or after that time less the overlap.
+///
+/// Google's MCP tools give no change feed and no history, so a Gmail or Drive stream finds what
+/// is new by listing what changed after a time. A listing asks from a little before the time its
+/// cursor names, since Google's search can name an item some minutes after its own date, and
+/// skips the items the cursor names, which an earlier fetch read. Written
+/// `<rfc3339>;<item>,<item>,…`, with nothing after the `;` when no item was seen; no build before
+/// these sources wrote a `;` in a cursor, so every older form reads as before ([`cursor_time`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SeenCursor<'a> {
+    /// The time the stream is stored through.
+    pub through: DateTime<Utc>,
+    /// The items the last listing saw in its overlap.
+    pub seen: BTreeSet<&'a str>,
+}
+
+impl<'a> SeenCursor<'a> {
+    /// Reads a cursor written by [`seen_cursor`], or `None` for any other cursor.
     #[must_use]
     pub fn parse(cursor: &'a str) -> Option<Self> {
-        let (times, token) = cursor.split_once(TAKEN_FIRST)?;
-        if token.is_empty() {
-            return None;
-        }
-        let (began, through) = match times.split_once(BEGAN) {
-            Some((began, through)) => (Some(timestamp(began)?), timestamp(through)?),
-            None => (None, timestamp(times)?),
-        };
+        let (time, seen) = cursor.split_once(SEEN)?;
         Some(Self {
-            began,
-            through,
-            token,
+            through: timestamp(time)?,
+            seen: seen
+                .split(SEEN_ITEM)
+                .filter(|item| !item.is_empty())
+                .collect(),
+        })
+    }
+
+    /// Reads any stored cursor as a listing cursor: one written by [`seen_cursor`] as itself, and
+    /// each older form that names a time ([`cursor_time`]) as that time with no item seen; `None`
+    /// for a cursor that names no time, as a bare token an earlier build wrote does.
+    #[must_use]
+    pub fn read(cursor: &'a str) -> Option<Self> {
+        Self::parse(cursor).or_else(|| {
+            cursor_time(cursor).map(|through| Self {
+                through,
+                seen: BTreeSet::new(),
+            })
         })
     }
 }
 
-/// Writes the cursor of a listing whose slices reach `through`, holding `token` for the run
-/// whose slice reaches the window end, and the time the catch-up `began` when the stream keeps
-/// it.
+/// Writes the cursor of a stream stored through `through` whose last listing saw `seen` in its
+/// overlap. An item holds neither `;` nor `,`: a Gmail message id, or a Drive file id and its
+/// modified time.
 #[must_use]
-pub fn slice_cursor(began: Option<DateTime<Utc>>, through: DateTime<Utc>, token: &str) -> String {
-    let through = through.to_rfc3339_opts(SecondsFormat::Secs, true);
-    began.map_or_else(
-        || format!("{through}{TAKEN_FIRST}{token}"),
-        |began| {
-            format!(
-                "{}{BEGAN}{through}{TAKEN_FIRST}{token}",
-                began.to_rfc3339_opts(SecondsFormat::Secs, true)
-            )
-        },
-    )
+pub fn seen_cursor<'s>(through: DateTime<Utc>, seen: impl IntoIterator<Item = &'s str>) -> String {
+    let mut cursor = through.to_rfc3339_opts(SecondsFormat::Secs, true);
+    cursor.push(SEEN);
+    for (index, item) in seen.into_iter().enumerate() {
+        if index > 0 {
+            cursor.push(SEEN_ITEM);
+        }
+        cursor.push_str(item);
+    }
+    cursor
 }
 
 fn timestamp(value: &str) -> Option<DateTime<Utc>> {
@@ -693,6 +799,23 @@ pub fn emit_stream_with_stop<W: Into<Warning>>(
     stopped: bool,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
+    emit_stream_with_history(stream, collected, stopped, BTreeSet::new(), sink)
+}
+
+/// Emits a fetch stream as [`emit_stream_with_stop`] does, and names on its successful end the
+/// pointers of its records written more than a day before the time their item is read from
+/// (`history`).
+///
+/// # Errors
+///
+/// Returns an error when the sink cannot accept a message.
+pub fn emit_stream_with_history<W: Into<Warning>>(
+    stream: &str,
+    collected: Result<(Vec<W>, Vec<Record>, String)>,
+    stopped: bool,
+    history: BTreeSet<String>,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+) -> Result<()> {
     match collected {
         Ok((warnings, records, cursor)) => {
             for warning in warnings {
@@ -707,6 +830,7 @@ pub fn emit_stream_with_stop<W: Into<Warning>>(
                 cursor: Some(cursor),
                 error: None,
                 stopped,
+                history,
             })
         }
         Err(error) => sink(Message::StreamEnd {
@@ -715,6 +839,7 @@ pub fn emit_stream_with_stop<W: Into<Warning>>(
             cursor: None,
             error: Some(format!("{error:#}")),
             stopped: false,
+            history: BTreeSet::new(),
         }),
     }
 }
@@ -755,6 +880,12 @@ pub struct SourceOutcome {
     /// streams the session marked failed for it ([`crate::lag`]).
     #[serde(skip)]
     pub hello: bool,
+    /// The pointers of the records a built-in source sent that were written more than a day
+    /// before the time their item is read from ([`Message::StreamEnd`]'s `history`), which the
+    /// fetch keeps only where a window delivered their message before, or as context beside a new
+    /// message of the same item. Empty for every other source.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub history: BTreeSet<String>,
 }
 
 impl SourceOutcome {
@@ -781,6 +912,7 @@ pub struct Session<'a> {
     records: Vec<Record>,
     streams: BTreeMap<String, StreamResult>,
     warnings: Vec<SourceWarning>,
+    history: BTreeSet<String>,
 }
 
 impl<'a> Session<'a> {
@@ -798,6 +930,7 @@ impl<'a> Session<'a> {
             records: Vec::new(),
             streams: BTreeMap::new(),
             warnings: Vec::new(),
+            history: BTreeSet::new(),
         }
     }
 
@@ -835,7 +968,21 @@ impl<'a> Session<'a> {
                 cursor,
                 error,
                 stopped,
-            } => self.accept_stream_end(stream, status, cursor, error, stopped),
+                history,
+            } => {
+                let accepted = self.accept_stream_end(
+                    stream,
+                    Some(StreamResult {
+                        status,
+                        cursor,
+                        error,
+                        stopped: stopped && status == StreamStatus::Ok,
+                    }),
+                )?;
+                self.history.extend(history);
+                Ok(accepted)
+            }
+            Message::StreamRetired { stream } => self.accept_stream_end(stream, None),
         }
     }
 
@@ -854,12 +1001,13 @@ impl<'a> Session<'a> {
                 error: Some(error),
                 unlisted: false,
                 hello: false,
+                history: BTreeSet::new(),
             };
         }
         if let Some(error) = run_error.as_deref() {
             self.mark_unfinished(error);
         } else {
-            self.mark_unfinished("source ended without stream_end");
+            self.mark_unfinished("source ended without a terminal message");
         }
         SourceOutcome {
             records: self.records,
@@ -869,6 +1017,7 @@ impl<'a> Session<'a> {
             error: run_error,
             unlisted: self.unlisted,
             hello: true,
+            history: self.history,
         }
     }
 
@@ -937,12 +1086,12 @@ impl<'a> Session<'a> {
                     StreamResult {
                         status: StreamStatus::Error,
                         cursor: None,
-                        error: Some("record emitted after stream_end".to_owned()),
+                        error: Some("record emitted after a terminal message".to_owned()),
                         stopped: false,
                     },
                 );
                 bail!(
-                    "record stream {} was emitted after stream_end",
+                    "record stream {} was emitted after a terminal message",
                     record.stream
                 );
             }
@@ -961,19 +1110,16 @@ impl<'a> Session<'a> {
     fn accept_stream_end(
         &mut self,
         stream: String,
-        status: StreamStatus,
-        cursor: Option<String>,
-        error: Option<String>,
-        stopped: bool,
+        result: Option<StreamResult>,
     ) -> Result<Accepted> {
         if !matches!(self.request, Request::Fetch(_)) {
-            bail!("resolve sources must not emit stream_end");
+            bail!("resolve sources must not emit a fetch terminal message");
         }
         if !self.planned.contains(&stream) {
-            bail!("stream_end for unplanned stream {stream}");
+            bail!("terminal message for unplanned stream {stream}");
         }
         if self.seen_end.contains(&stream) {
-            let error = format!("stream {stream} emitted stream_end more than once");
+            let error = format!("stream {stream} ended more than once");
             self.streams.insert(
                 stream,
                 StreamResult {
@@ -985,22 +1131,18 @@ impl<'a> Session<'a> {
             );
             bail!("{error}");
         }
-        if status == StreamStatus::Ok && cursor.is_none() {
-            bail!("successful stream {stream} did not provide a cursor");
+        if let Some(result) = result {
+            if result.status == StreamStatus::Ok && result.cursor.is_none() {
+                bail!("successful stream {stream} did not provide a cursor");
+            }
+            if result.status == StreamStatus::Error && result.cursor.is_some() {
+                bail!("errored stream {stream} must not provide a cursor");
+            }
+            self.streams.insert(stream.clone(), result);
+        } else if self.records.iter().any(|record| record.stream == stream) {
+            bail!("retired stream {stream} emitted records");
         }
-        if status == StreamStatus::Error && cursor.is_some() {
-            bail!("errored stream {stream} must not provide a cursor");
-        }
-        self.seen_end.insert(stream.clone());
-        self.streams.insert(
-            stream,
-            StreamResult {
-                status,
-                cursor,
-                error,
-                stopped: stopped && status == StreamStatus::Ok,
-            },
-        );
+        self.seen_end.insert(stream);
         Ok(Accepted::StreamEnd)
     }
 

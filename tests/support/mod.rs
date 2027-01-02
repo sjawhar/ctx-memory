@@ -7,6 +7,7 @@ pub mod fake_gcs;
 pub mod fake_github;
 pub mod fake_google;
 pub mod fake_http;
+pub mod fake_lane;
 pub mod fake_matrix;
 pub mod fake_tailscaled;
 #[cfg(target_os = "linux")]
@@ -16,6 +17,7 @@ pub mod supervisor;
 pub mod supervisor;
 pub use self::supervisor::ServerChild;
 pub mod test_environment;
+pub mod tls_fixture;
 pub mod windows;
 
 use std::io::{BufRead as _, BufReader, Read};

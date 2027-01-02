@@ -193,6 +193,36 @@ fn a_secondary_limit_with_no_rest_budget_stops_a_later_fact_limit() -> Result<()
 }
 
 #[test]
+fn a_secondary_limit_on_the_last_repository_request_pauses_before_the_next_repository() -> Result<()>
+{
+    let fake = FakeGithub::default();
+    fake.page(
+        "limited",
+        Page {
+            kind: PageKind::Throttled(Throttled {
+                status: 403,
+                retry_after: Some(Duration::from_secs(30)),
+                remaining: Some(4000),
+                resource: None,
+            }),
+            ..Page::default()
+        },
+    );
+    fake.page("next", page(Vec::new()));
+    let mut governor = fake.governor(10, 2000);
+    let mut reader = Reader::for_repository(&fake, 1, &mut governor, 1);
+    assert!(matches!(
+        reader.page("limited", 0, false)?,
+        Err(Stop::RepositoryBudget)
+    ));
+    assert_eq!(*fake.slept.borrow(), [Duration::from_secs(30)]);
+    let mut next = Reader::for_repository(&fake, 1, &mut governor, 1);
+    assert!(next.page("next", 0, false)?.is_ok());
+    assert_eq!(*fake.get_log.borrow(), ["limited", "next"]);
+    Ok(())
+}
+
+#[test]
 fn a_floor_blocked_refusal_still_stops_the_next_limit() -> Result<()> {
     let fake = FakeGithub::default();
     fake.page(
@@ -304,8 +334,11 @@ fn facts_after_stop(stopped: bool, budget: u32) -> Result<FactObservation> {
         rule: &rule,
         budget: FactsBudget(budget),
         watch: Watch::load(&request.state_dir)?,
-        first_unread: None,
+        points: BTreeMap::new(),
+        reached: Vec::new(),
+        start: None,
         rules: BTreeMap::new(),
+        marks: super::super::marks::RunMarks::default(),
     };
     let mut governor = fake.governor(600, 0);
     let mut reader = Reader::new(&fake, 1, &mut governor);
@@ -322,7 +355,12 @@ fn facts_after_stop(stopped: bool, budget: u32) -> Result<FactObservation> {
     let followed = follow_items(
         &subject,
         "github",
-        &numbers,
+        super::super::facts::ItemReads {
+            active: &numbers,
+            parents: &[],
+            event_only: false,
+            watch_tail: false,
+        },
         &mut facts,
         at(WINDOW_END)?,
         &mut reader,
@@ -331,7 +369,7 @@ fn facts_after_stop(stopped: bool, budget: u32) -> Result<FactObservation> {
     Ok(FactObservation {
         unread: followed.unread,
         budget: facts.budget.0,
-        resume: facts.first_unread,
+        resume: facts.next_start(),
         watched,
         queries: fake.fact_queries(),
     })
@@ -444,14 +482,11 @@ fn a_fact_retry_after_a_401_is_charged_before_sending() -> Result<()> {
 #[test]
 fn a_prepass_401_retries_without_spending_the_fact_budget() -> Result<()> {
     let subject = repo("example-org", "tasks");
-    let fake = FakeGithub {
-        repos: BTreeMap::from([(1, vec![subject.clone()])]),
-        ..FakeGithub::default()
-    };
+    let fake = public_github(&[&subject]);
     quiet(&fake, &subject);
     fake.changed(&subject, "2026-10-20T00:00:00Z");
     let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
-    let mut configured = config(vec![1], 600, 2000);
+    let mut configured = reading_public(config(vec![1], 600, 2000), &[&subject])?;
     configured.person_login = Some("example-person".into());
     configured.facts_query_budget = 0;
     let first = run(&fake, &request, &configured)?;
@@ -566,7 +601,14 @@ fn unread_events(fake: &FakeGithub) -> Vec<Unread> {
         .iter()
         .filter_map(|event| match event {
             Event::FactsUnread(unread) => Some(unread.clone()),
-            Event::ReviewRequest(_) => None,
+            Event::ReviewRequest(_)
+            | Event::RepositoryRetired { .. }
+            | Event::RepositoryCommentFallback { .. }
+            | Event::RepositoryCommentSecondHeld { .. }
+            | Event::CommentScanLimit { .. }
+            | Event::RequestCounts { .. }
+            | Event::RestFeed { .. }
+            | Event::CursorHeld { .. } => None,
         })
         .collect()
 }
@@ -707,10 +749,7 @@ fn a_fact_query_stop_logs_throttled_for_each_held_stream() -> Result<()> {
 fn a_prepass_stop_logs_throttled_for_each_held_stream() -> Result<()> {
     let first = repo("example-org", "first");
     let second = repo("example-org", "second");
-    let fake = FakeGithub {
-        repos: BTreeMap::from([(1, vec![first.clone(), second.clone()])]),
-        ..FakeGithub::default()
-    };
+    let fake = public_github(&[&first, &second]);
     for subject in [&first, &second] {
         quiet(&fake, subject);
         fake.changed(subject, "2026-10-20T00:00:00Z");
@@ -719,14 +758,21 @@ fn a_prepass_stop_logs_throttled_for_each_held_stream() -> Result<()> {
         (stream_id(&first), CURSOR.to_owned()),
         (stream_id(&second), CURSOR.to_owned()),
     ]))?;
-    let mut configured = config(vec![1], 600, 2000);
+    let mut configured = reading_public(config(vec![1], 600, 2000), &[&first, &second])?;
     configured.person_login = Some("example-person".into());
     let initial = run(&fake, &request, &configured)?;
     fake.prepass_throttles
         .borrow_mut()
         .extend([limited_facts(), limited_facts()]);
     fake.logged.borrow_mut().clear();
-    run(&fake, &next_request(&request, &initial)?, &configured)?;
+    let outcome = run(&fake, &next_request(&request, &initial)?, &configured)?;
+    assert!(
+        outcome.warnings.iter().any(|warning| warning
+            .message
+            .contains("did not say when 2 repositories last changed")),
+        "{:?}",
+        outcome.warnings
+    );
     let unread = unread_events(&fake);
     for name in ["first", "second"] {
         let stream = format!("github:example-org/{name}");
@@ -738,7 +784,46 @@ fn a_prepass_stop_logs_throttled_for_each_held_stream() -> Result<()> {
             )),
             "{unread:?}"
         );
+        assert_eq!(
+            stop_label(&fake, &stream)?,
+            Some(UnreadReason::RestThrottled.name())
+        );
     }
+    Ok(())
+}
+
+/// An early stop holds only the names the query before the hello was to ask about. A name with
+/// no cursor, which it does not ask about, is read as the stop refuses a read, with no request
+/// sent, so the stream of one the deployment excludes by id is named nowhere, as when the stop
+/// comes after its `GET /repos`.
+#[test]
+fn an_early_stop_names_no_stream_of_a_name_it_did_not_ask() -> Result<()> {
+    let settled = repo("example-org", "settled");
+    let cold = repo("example-org", "cold");
+    let fake = public_github(&[&settled, &cold]);
+    quiet(&fake, &settled);
+    fake.changed(&settled, "2026-10-20T00:00:00Z");
+    let request = request(BTreeMap::from([(stream_id(&settled), CURSOR.to_owned())]))?;
+    let mut first = reading_public(config(vec![1], 600, 2000), &[&settled])?;
+    first.person_login = Some("example-person".into());
+    let initial = run(&fake, &request, &first)?;
+    let mut configured = reading_public(config(vec![1], 600, 2000), &[&settled, &cold])?;
+    configured.person_login = Some("example-person".into());
+    configured.exclude_repository_ids = vec![5002];
+    fake.prepass_throttles
+        .borrow_mut()
+        .extend([limited_facts(), limited_facts()]);
+    fake.logged.borrow_mut().clear();
+    let outcome = run(&fake, &next_request(&request, &initial)?, &configured)?;
+    assert!(
+        !outcome.streams.contains_key(&stream_id(&cold)),
+        "{:?}",
+        outcome.streams.keys()
+    );
+    assert_eq!(
+        stop_label(&fake, &stream_id(&settled))?,
+        Some(UnreadReason::RestThrottled.name())
+    );
     Ok(())
 }
 

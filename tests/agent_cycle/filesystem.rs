@@ -296,7 +296,14 @@ impl CycleRig {
             .context("running run-cycle.sh")
     }
 
-    fn stand_ins_command(&self, ctx: &str, omp: &str, env: &[(&str, &str)]) -> Result<Command> {
+    /// The command [`Self::run_with_stand_ins_and`] runs, for a test that adds the runner's
+    /// arguments.
+    pub(crate) fn stand_ins_command(
+        &self,
+        ctx: &str,
+        omp: &str,
+        env: &[(&str, &str)],
+    ) -> Result<Command> {
         write_ctx(&self.bin, ctx)?;
         write_executable(&self.bin.join("omp"), omp)?;
         let key_file = self.root.join("run/model-key");
@@ -666,6 +673,27 @@ fn the_cycle_refuses_a_model_provider_file_that_routes_a_call_or_a_key_elsewhere
     }
     rig.remove()?;
     result
+}
+
+#[test]
+fn the_cycle_reaches_the_server_with_metadata_and_refuses_without_a_credential() -> Result<()> {
+    let rig = CycleRig::new("model-identity")?;
+    rig.pretend_root()?;
+    let example = runner("models.example.yml")?;
+    rig.replace_models(&example.replace("!cat /run/ctx-agent/model-key", "!ctx-gateway-token"))?;
+    let output = rig
+        .command()?
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("CTX_MODEL_TOKEN")
+        .output()?;
+    assert_refused(&rig, &output, "ANTHROPIC_API_KEY")?;
+    let output = rig
+        .command()?
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("CTX_MODEL_TOKEN", "metadata")
+        .output()?;
+    assert_refused(&rig, &output, "can write")?;
+    Ok(())
 }
 
 /// The address is written into the models.yml the session reads, so only an http or https origin
@@ -4414,39 +4442,45 @@ fn an_idle_thread_mode_cycle_ends_without_a_session() -> Result<()> {
     Ok(())
 }
 
-/// `run-cycle.sh settle` starts no session and calls no model, so it runs with none of the model
-/// settings and settles; a cycle with none of them still refuses to start, naming the first.
+/// The settle pass calls the model itself, so it refuses a job with no model settings, as a cycle
+/// does, before it runs `ctx settle`. Control: with them, it runs the pass, whose `ctx` finds the
+/// model key in the file `CTX_MODEL_KEY_FILE` names and no key in its environment.
 #[test]
-fn the_settle_pass_needs_no_model_settings() -> Result<()> {
-    let rig = CycleRig::new("settle-no-model")?;
+fn the_settle_pass_needs_the_model_settings() -> Result<()> {
+    let rig = CycleRig::new("settle-model")?;
     rig.pretend_root()?;
     let calls = rig.root.join("settle-ctx-calls");
     let ctx = format!(
         r#"#!/bin/sh
-printf '%s\n' "$*" >> '{}'
+printf '%s\n' "$*" >> '{calls}'
 case "$*" in
   *'marker show'*) printf '%s\n' '{{"data":{{"marker":null}}}}' ;;
-  settle*) echo 'settle: 0 closed, 0 unconfirmed, 0 left, 0 unreadable' ;;
+  settle*)
+    [ -z "${{ANTHROPIC_API_KEY-}}" ] && [ -s "$CTX_MODEL_KEY_FILE" ] && echo 'credential given' >> '{calls}'
+    echo 'settle: 0 closed, 0 unconfirmed, 0 left, 0 unreadable' ;;
 esac
 "#,
-        calls.display()
+        calls = calls.display()
     );
     let omp = "#!/bin/sh\nexit 1\n";
-    let model_settings = [
+    let mut bare = rig.session_command(&ctx, omp, &[])?;
+    for name in [
         "CTX_MODEL_BASE_URL",
         "CTX_MODELS_FILE",
         "CTX_MODEL",
         "ANTHROPIC_API_KEY",
-    ];
-    let mut settle = rig.session_command(&ctx, omp, &[])?;
-    let mut cycle = rig.session_command(&ctx, omp, &[])?;
-    for name in model_settings {
-        settle.env_remove(name);
-        cycle.env_remove(name);
+    ] {
+        bare.env_remove(name);
     }
-    let settled = settle.arg("settle").output()?;
-    let refused = cycle.output()?;
+    let refused = bare.arg("settle").output()?;
+    let called_bare = std::fs::read_to_string(&calls).unwrap_or_default();
+    let settled = rig
+        .session_command(&ctx, omp, &[])?
+        .arg("settle")
+        .output()?;
     let result = (|| -> Result<()> {
+        assert_refused(&rig, &refused, "CTX_MODEL_BASE_URL must")?;
+        ensure!(!called_bare.contains("settle"), "{called_bare}");
         ensure!(
             settled.status.success(),
             "{}\n{}",
@@ -4455,10 +4489,10 @@ esac
         );
         let calls = std::fs::read_to_string(&calls)?;
         ensure!(
-            calls.lines().any(|line| line == "settle --hourly"),
+            calls.contains("settle --hourly\ncredential given\n"),
             "{calls}"
         );
-        assert_refused(&rig, &refused, "CTX_MODEL_BASE_URL must")
+        Ok(())
     })();
     rig.remove()?;
     result

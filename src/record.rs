@@ -40,6 +40,24 @@ impl Record {
     pub fn thread_key(&self) -> String {
         crate::thread::record_key(self)
     }
+
+    /// What the record says: its text, or, for a GitHub review submitted with no text, what the
+    /// review did, as GitHub's own page words it for an approval. Every reader that shows the
+    /// record, and every check of a quote of it, reads these words, so an approval with no comment
+    /// can be read and quoted. The window keeps the text GitHub gave. A review that only comments
+    /// says nothing without a text: what it says is in its review comments.
+    #[must_use]
+    pub fn words(&self) -> &str {
+        if !self.text.trim().is_empty() || !self.pointer.contains("/review/") {
+            return &self.text;
+        }
+        match self.label.as_deref() {
+            Some("APPROVED") => "approved these changes",
+            Some("CHANGES_REQUESTED") => "requested changes to this pull request",
+            Some("DISMISSED") => "this review was dismissed",
+            _ => &self.text,
+        }
+    }
 }
 
 /// Renders one record for `ctx resolve` output and a window's `rendered.md`, its author line
@@ -66,7 +84,7 @@ pub fn render(record: &Record, author_kind: AuthorKind) -> String {
         rendered.push_str(title);
     }
     rendered.push('\n');
-    rendered.push_str(&record.text);
+    rendered.push_str(record.words());
     rendered
 }
 
@@ -95,5 +113,62 @@ pub fn flatten(text: &str) -> Cow<'_, str> {
         Cow::Owned(text.replace(breaks, " "))
     } else {
         Cow::Borrowed(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::DateTime;
+
+    use super::{render, Record};
+    use crate::eligibility::AuthorKind;
+
+    /// A GitHub message at `pointer` with `label` and `text`.
+    fn message(pointer: &str, label: &str, text: &str) -> Record {
+        Record {
+            pointer: pointer.to_owned(),
+            stream: "github:example-org/widgets".to_owned(),
+            ts: DateTime::UNIX_EPOCH,
+            label: Some(label.to_owned()),
+            author: Some("ada".to_owned()),
+            author_id: None,
+            thread: None,
+            title: None,
+            url: None,
+            text: text.to_owned(),
+            aliases: Vec::new(),
+            context: false,
+            raw: serde_json::Value::Null,
+        }
+    }
+
+    /// A review submitted with no text says what it did, and its rendered message shows it. A
+    /// review that only comments, one with a text of its own, and a message that is no review read
+    /// as they are stored.
+    #[test]
+    fn a_review_with_no_text_says_what_it_did() {
+        const REVIEW: &str = "github:example-org/widgets#9/review/9001";
+        for (pointer, label, text, words) in [
+            (REVIEW, "APPROVED", "", "approved these changes"),
+            (REVIEW, "APPROVED", " \r\n", "approved these changes"),
+            (
+                REVIEW,
+                "CHANGES_REQUESTED",
+                "",
+                "requested changes to this pull request",
+            ),
+            (REVIEW, "DISMISSED", "", "this review was dismissed"),
+            (REVIEW, "COMMENTED", "", ""),
+            (REVIEW, "APPROVED", "Ship it.", "Ship it."),
+            ("github:example-org/widgets#9/comment/1", "APPROVED", "", ""),
+        ] {
+            let record = message(pointer, label, text);
+            assert_eq!(record.words(), words, "{label} {text:?} at {pointer}");
+            assert_eq!(record.text, text, "the stored text stays as it was");
+            assert!(
+                render(&record, AuthorKind::Person).ends_with(&format!("{pointer}\n{words}")),
+                "{label} {text:?} at {pointer}"
+            );
+        }
     }
 }

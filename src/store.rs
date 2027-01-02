@@ -53,6 +53,17 @@ macro_rules! newest_version {
     };
 }
 
+/// The window a read gives the message of `newest`, a row of `record`: the newest window that
+/// delivered any of its versions as new. A version a window held only as context has no window,
+/// so it neither hides the message's delivery nor stands for one, whatever order the windows
+/// were read in. A message is held whole with every version or noted with every version, so
+/// its versions are all rows of `record` here.
+macro_rules! delivering_window {
+    () => {
+        "(SELECT MAX(window) FROM record WHERE pointer = newest.pointer)"
+    };
+}
+
 /// Numbers the staging files of rebuilds that run at the same time in one process.
 static NEXT_REBUILD: AtomicUsize = AtomicUsize::new(0);
 
@@ -82,11 +93,17 @@ const REPLAY_READERS: usize = 4;
 /// stores it, so this bounds what the replay holds however many windows the share has.
 const REPLAY_AHEAD: usize = 8;
 
-/// How long a writer waits for another connection's write lock before it fails: SQLite's own
-/// default, five seconds. It is short on purpose. In `ctx serve` a command that loads the index
-/// holds the server's tree lock while it waits, and every other request waits behind that lock;
-/// failing after five seconds gives the tree lock back, where a longer wait would hold up every
-/// request for as long as another writer kept the index locked.
+/// How long a writer waits for another connection's write lock before it fails: a busy timeout
+/// of 5,000 ms of planned sleeps between tries, which `Store::open` sets on the store's
+/// connection; the store's other connections (`usable`, `publish`) get the same 5,000 ms from
+/// rusqlite's default on open (SQLite's own is no wait). SQLite counts the sleeps
+/// it plans, not the time that passes, so on a starved machine, where each sleep overruns, the
+/// wait can take longer in wall time. It ends when the other writer lets go or when the sleeps
+/// run out, whichever comes first, so it does not wait out a writer that holds the lock longer.
+/// It is short on purpose. In `ctx serve` a command that loads the index holds the server's tree
+/// lock while it waits, and every other request waits behind that lock; failing after the busy
+/// timeout gives the tree lock back, where a longer wait would hold up every request for as long
+/// as another writer kept the index locked.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many bytes of `records.jsonl` a rebuild holds read at one time, the one it stores
@@ -1092,7 +1109,9 @@ impl Store {
         let mut statement = self
             .conn
             .prepare_cached(concat!(
-                "SELECT source, window, json FROM record AS newest WHERE thread_key = ?1 AND ",
+                "SELECT source, ",
+                delivering_window!(),
+                ", json FROM record AS newest WHERE thread_key = ?1 AND ",
                 newest_version!(),
                 " ORDER BY ts ASC, pointer ASC"
             ))
@@ -1101,8 +1120,8 @@ impl Store {
         rows.map(|row| decode_stored(row?)).collect()
     }
 
-    /// The newest version of one message, with its source and the window that last delivered
-    /// it as a new message, or `None` when the store holds none.
+    /// The newest version of one message, with its source and the newest window that delivered
+    /// any of its versions as a new message, or `None` when the store holds none.
     ///
     /// # Errors
     ///
@@ -1111,10 +1130,12 @@ impl Store {
         self.reading(|| {
             let whole = self
                 .conn
-                .prepare_cached(
-                    "SELECT source, window, json FROM record WHERE pointer = ?1
-                     ORDER BY last_seen DESC, rowid DESC LIMIT 1",
-                )
+                .prepare_cached(concat!(
+                    "SELECT source, ",
+                    delivering_window!(),
+                    ", json FROM record AS newest WHERE pointer = ?1
+                         ORDER BY last_seen DESC, rowid DESC LIMIT 1",
+                ))
                 .context("preparing the stored message lookup")?
                 .query_row([pointer], stored_row)
                 .optional()
@@ -1204,9 +1225,10 @@ impl Store {
             let mut statement = self
                 .conn
                 .prepare(&format!(
-                    "SELECT source, window, json FROM record AS newest
+                    "SELECT source, {}, json FROM record AS newest
                  WHERE source IN ({in_sources}) AND ts >= ?1 AND ts <= ?2 AND {}
                  ORDER BY ts ASC, pointer ASC",
+                    delivering_window!(),
                     newest_version!()
                 ))
                 .context("preparing the lookup by time")?;
@@ -1686,8 +1708,11 @@ fn decode_record(json: &str) -> Result<Record> {
     serde_json::from_str(json).context("decoding record stored in SQLite")
 }
 
-/// One stored message: its newest version, the source that delivered it, and the window that
-/// last delivered that version as a new message, `None` for one only a live resolution stored.
+/// One stored message: its newest version, the source that delivered it, and the newest window
+/// that delivered any of its versions as a new message, read from all of them, so a newest
+/// version that windows held only as context does not hide the message's delivery. `None` when
+/// no window delivered it, as for one only windows that held it as context, or only a live
+/// resolution, stored.
 #[derive(Clone, Debug)]
 pub struct Stored {
     pub source: String,

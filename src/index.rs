@@ -6,8 +6,8 @@
 //! breaks a tie, keeping a direct source ahead of a summary. A compound name a record writes
 //! with a hyphen or a dot is also found by its joined form, and the other way round (`joined`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context as _, Result};
@@ -234,7 +234,39 @@ struct Vectored {
     path: String,
     tier: Option<u8>,
     preview: String,
-    vector: Vec<f32>,
+    /// `None` until it is embedded, when [`Index::carry`] or a failed [`Index::build`] left it.
+    vector: Option<Vec<f32>>,
+}
+
+/// The most changed documents [`Index::carry`] embeds itself. A carry runs while the server's tree
+/// is held, and a model may take one text a call, so each document adds a network call to the time
+/// every other request waits. A carry leaves any more to [`Index::unembedded`].
+const CARRY_EMBEDS: usize = 8;
+
+/// One document of an index that has no vector yet, and the embedder to ask for it. It borrows
+/// nothing of the index, so the call is made with the tree free.
+pub(crate) struct Unembedded {
+    embedder: Arc<dyn Embed>,
+    pub(crate) rel: PathBuf,
+    text: String,
+}
+
+impl Unembedded {
+    /// Asks the embedder for this document's vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the embedder fails or answers no vector.
+    pub(crate) fn embed(&self) -> Result<Vec<f32>> {
+        self.embedder
+            .embed(&[self.text.as_str()])
+            .and_then(|made| {
+                made.into_iter()
+                    .next()
+                    .context("the embedder gave no vector")
+            })
+            .with_context(|| format!("embedding {}", self.rel.display()))
+    }
 }
 
 /// Standard reciprocal-rank-fusion constant: a rank's weight is `1/(K + rank)`.
@@ -278,16 +310,21 @@ impl Index {
             .context("committing the search index")?;
         let (meaning, notice) = match embedding {
             Embedding::Off => (None, None),
-            Embedding::Ready(embedder) => match embed_records(tree, embedder.as_ref()) {
-                Ok(records) => (
-                    Some(Meaning {
-                        embedder: Arc::clone(embedder),
-                        records,
-                    }),
-                    None,
-                ),
-                Err(error) => (None, Some(format!("meaning search is off; {error:#}"))),
-            },
+            Embedding::Ready(embedder) => {
+                let (records, notice) = match embed_records(tree, embedder.as_ref()) {
+                    Ok(records) => (records, None),
+                    Err(error) => (
+                        tree.docs
+                            .iter()
+                            .enumerate()
+                            .map(|(position, doc)| vectored(position, doc, None))
+                            .collect(),
+                        Some(format!("meaning search is off; {error:#}")),
+                    ),
+                };
+                let embedder = Arc::clone(embedder);
+                (Some(Meaning { embedder, records }), notice)
+            }
         };
         Ok(Self {
             connection,
@@ -305,16 +342,18 @@ impl Index {
     /// [`Index::build`] of `new` would (`a_carried_index_answers_as_a_rebuilt_one`), at the cost
     /// of the changed documents alone, where a build reads and embeds every one.
     ///
+    /// When more than [`CARRY_EMBEDS`] documents changed, or some wait for a vector already, none
+    /// is embedded here: each is found by its text alone until [`Index::embedded`] gives it the
+    /// vector [`Index::unembedded`] asks for. So does one whose call fails.
+    ///
     /// `old` must be the tree this index was built for, as [`crate::context::Context::replace`]
     /// passes it: the index keeps no copy of that tree's text, so only a tree with another number
     /// of documents is told apart from it.
     ///
     /// # Errors
     ///
-    /// Returns an error when `old` holds another number of documents than this index, when the
-    /// index holds no vectors because meaning search failed as it was built (so a build tries
-    /// again), or when a changed document cannot be indexed or embedded. The index is then gone,
-    /// and the next search builds one.
+    /// Returns an error when `old` holds another number of documents than this index, or when a
+    /// changed document cannot be indexed. The index is then gone, and the next search builds one.
     pub fn carry(mut self, old: &Tree, new: &Tree) -> Result<Self> {
         if self.rows.len() != old.docs.len() {
             bail!(
@@ -322,9 +361,6 @@ impl Index {
                 self.rows.len(),
                 old.docs.len()
             );
-        }
-        if let Some(notice) = &self.notice {
-            bail!("the index was built without its vectors ({notice})");
         }
         let old_positions: HashMap<&Path, usize> = old
             .docs
@@ -383,11 +419,54 @@ impl Index {
             .commit()
             .context("committing the search index")?;
         if let Some(meaning) = self.meaning.take() {
-            self.meaning = Some(meaning.carry(new, &from_old)?);
+            self.meaning = Some(meaning.carry(new, &from_old));
+            self.clear_notice();
         }
         self.row_positions = positions_of(&rows);
         self.rows = rows;
         Ok(self)
+    }
+
+    /// The first document of `tree`, the tree this index answers for, that has no vector yet and is
+    /// not in `but`; `None` when there is none, or when meaning search is not configured.
+    pub(crate) fn unembedded(&self, tree: &Tree, but: &BTreeSet<PathBuf>) -> Option<Unembedded> {
+        let meaning = self.meaning.as_ref()?;
+        tree.docs
+            .iter()
+            .zip(&meaning.records)
+            .find(|(doc, record)| record.vector.is_none() && !but.contains(&doc.rel))
+            .map(|(doc, _)| Unembedded {
+                embedder: Arc::clone(&meaning.embedder),
+                rel: doc.rel.clone(),
+                text: document_text(doc),
+            })
+    }
+
+    /// Gives the document `made` was of `vector`, unless it went or its text changed since. `tree`
+    /// is the tree this index answers for. The notice of a failed build goes with the last one
+    /// given.
+    pub(crate) fn embedded(&mut self, tree: &Tree, made: &Unembedded, vector: Vec<f32>) {
+        let Some(meaning) = self.meaning.as_mut() else {
+            return;
+        };
+        let found = tree
+            .docs
+            .iter()
+            .zip(&mut meaning.records)
+            .find(|(doc, _)| doc.rel == made.rel);
+        if let Some((doc, record)) = found {
+            if document_text(doc) == made.text {
+                record.vector = Some(vector);
+            }
+        }
+        self.clear_notice();
+    }
+
+    /// Drops the notice of a failed build once every document has its vector.
+    fn clear_notice(&mut self) {
+        if self.notice.is_some() && self.meaning.as_ref().is_some_and(Meaning::whole) {
+            self.notice = None;
+        }
     }
 
     /// Returns the documents that match `query`, best match first.
@@ -404,7 +483,8 @@ impl Index {
     pub fn search(&self, query: &str, limit: usize) -> Result<Hits> {
         let lexical = self.lexical(query)?;
         let keep = if limit == 0 { usize::MAX } else { limit };
-        let Some(meaning) = &self.meaning else {
+        let on = self.meaning.as_ref().filter(|_| self.notice.is_none());
+        let Some(meaning) = on else {
             return Ok(Hits {
                 hits: lexical.into_iter().take(keep).collect(),
                 notice: self.notice.clone(),
@@ -490,15 +570,24 @@ impl Index {
 }
 
 impl Meaning {
+    /// Whether every document has its vector.
+    fn whole(&self) -> bool {
+        self.records.iter().all(|record| record.vector.is_some())
+    }
+
     /// These vectors, brought to `new`: `from_old` names, for each of its documents, the
     /// position of the same unchanged document in the tree these vectors were made for, whose
-    /// vector moves to it; every other document is embedded.
-    fn carry(self, new: &Tree, from_old: &[Option<usize>]) -> Result<Self> {
+    /// vector moves to it. Every other document is embedded here when they are at most
+    /// [`CARRY_EMBEDS`] and no document waits for its vector already; one that is not, or whose
+    /// call fails, waits for [`Index::embedded`].
+    fn carry(self, new: &Tree, from_old: &[Option<usize>]) -> Self {
+        let changed = from_old.iter().filter(|from| from.is_none()).count();
+        let embeds = changed <= CARRY_EMBEDS && self.whole();
         let texts = new
             .docs
             .iter()
             .zip(from_old)
-            .filter(|(_, from)| from.is_none())
+            .filter(|(_, from)| embeds && from.is_none())
             .map(|(doc, _)| document_text(doc))
             .collect::<Vec<_>>();
         let refs = texts.iter().map(String::as_str).collect::<Vec<_>>();
@@ -509,26 +598,33 @@ impl Meaning {
             .records
             .into_iter()
             .enumerate()
-            .map(|(position, record)| reused.contains(&position).then_some(record.vector))
+            .map(|(position, record)| record.vector.filter(|_| reused.contains(&position)))
             .collect();
+        // A failure is said by the pass that asks again, not here.
         let mut fresh = self
             .embedder
             .embed(&refs)
-            .context("embedding the documents the reload changed")?
+            .ok()
+            .filter(|made| made.len() == refs.len())
+            .unwrap_or_default()
             .into_iter();
-        let mut records = Vec::with_capacity(new.docs.len());
-        for (position, (doc, from)) in new.docs.iter().zip(from_old).enumerate() {
-            let vector = match from {
-                Some(old_position) => kept.get_mut(*old_position).and_then(Option::take),
-                None => fresh.next(),
-            }
-            .with_context(|| format!("no vector for {}", doc.rel.display()))?;
-            records.push(vectored(position, doc, vector));
-        }
-        Ok(Self {
+        let records = new
+            .docs
+            .iter()
+            .zip(from_old)
+            .enumerate()
+            .map(|(position, (doc, from))| {
+                let vector = match from {
+                    Some(old_position) => kept.get_mut(*old_position).and_then(Option::take),
+                    None => fresh.next(),
+                };
+                vectored(position, doc, vector)
+            })
+            .collect();
+        Self {
             embedder: self.embedder,
             records,
-        })
+        }
     }
 }
 
@@ -574,7 +670,7 @@ fn positions_of(rows: &[i64]) -> HashMap<i64, usize> {
 }
 
 /// What a meaning hit needs of the document at `position`, beside its vector.
-fn vectored(position: usize, doc: &Doc, vector: Vec<f32>) -> Vectored {
+fn vectored(position: usize, doc: &Doc, vector: Option<Vec<f32>>) -> Vectored {
     Vectored {
         position,
         path: doc.rel.to_string_lossy().into_owned(),
@@ -601,7 +697,7 @@ fn embed_records(tree: &Tree, embedder: &dyn Embed) -> Result<Vec<Vectored>> {
         .iter()
         .enumerate()
         .zip(vectors)
-        .map(|((position, doc), vector)| vectored(position, doc, vector))
+        .map(|((position, doc), vector)| vectored(position, doc, Some(vector)))
         .collect())
 }
 
@@ -611,7 +707,7 @@ fn fuse(lexical: &[Hit], meaning: &Meaning, query_vector: &[f32], keep: usize) -
         .records
         .iter()
         .filter_map(|record| {
-            let score = cosine(query_vector, &record.vector);
+            let score = cosine(query_vector, record.vector.as_ref()?);
             (score >= MEANING_THRESHOLD).then_some((record.position, score))
         })
         .collect::<Vec<_>>();
@@ -740,6 +836,7 @@ mod tests {
     }
 
     mod carry {
+        use std::collections::BTreeSet;
         use std::path::{Path, PathBuf};
         use std::sync::{Arc, Mutex};
 
@@ -747,7 +844,7 @@ mod tests {
 
         use crate::config::TreeConfig;
         use crate::embed::{Embed, Embedding};
-        use crate::index::{Hit, Index};
+        use crate::index::{Hit, Index, CARRY_EMBEDS};
         use crate::tree::Tree;
 
         /// Points each text by the words it holds, so texts that share words mean the same thing,
@@ -908,6 +1005,68 @@ mod tests {
                 "Ada launch",
                 "gateways reading plans",
             ] {
+                assert_eq!(
+                    seen(&carried.search(query, 0)?.hits),
+                    seen(&rebuilt.search(query, 0)?.hits),
+                    "query {query:?}"
+                );
+            }
+            Ok(())
+        }
+
+        /// A reload that changes more documents than a carry embeds asks the embedder for none of
+        /// them: each is found by its text at once, and by its meaning as in a rebuilt index once
+        /// its vector is made, whatever other reload came between. A vector made of a text that
+        /// changed since is not taken.
+        #[test]
+        fn a_large_reload_is_embedded_after_it() -> Result<()> {
+            let root = root("large")?;
+            let paths = (0..=CARRY_EMBEDS)
+                .map(|n| format!("notes/n{n}.md"))
+                .collect::<Vec<_>>();
+            for path in &paths {
+                write(&root, path, "Gateway note", "The gateway ships in January.")?;
+            }
+            write(&root, "keep.md", "Kept", "Reading about launch plans.")?;
+            let words = Arc::new(Words(Mutex::new(Vec::new())));
+            let embedding = Embedding::Ready(words.clone());
+            let first = Tree::load(&root, &TreeConfig::default())?;
+            let built = Index::build(&first, &embedding)?;
+            let none = BTreeSet::new();
+            assert!(built.unembedded(&first, &none).is_none());
+            let at_build = words.asked().len();
+
+            for path in &paths {
+                write(
+                    &root,
+                    path,
+                    "Gateway note",
+                    "The gateway ships in February.",
+                )?;
+            }
+            let second = Tree::load(&root, &TreeConfig::default())?;
+            let carried = built.carry(&first, &second)?;
+            assert_eq!(carried.search("February", 0)?.hits.len(), paths.len());
+            let stale = carried
+                .unembedded(&second, &none)
+                .context("nothing is left to embed")?;
+
+            // That one changes again before its vector is there.
+            let again = stale.rel.to_string_lossy().into_owned();
+            write(&root, &again, "Gateway note", "It ships in March.")?;
+            let third = Tree::load(&root, &TreeConfig::default())?;
+            let mut carried = carried.carry(&second, &third)?;
+            assert_eq!(words.asked().len(), at_build, "a carry embedded");
+            carried.embedded(&third, &stale, stale.embed()?);
+            let mut made = 0;
+            while let Some(next) = carried.unembedded(&third, &none) {
+                carried.embedded(&third, &next, next.embed()?);
+                made += 1;
+            }
+            assert_eq!(made, paths.len(), "the stale vector was taken");
+            let rebuilt = Index::build(&third, &embedding)?;
+            std::fs::remove_dir_all(&root)?;
+            for query in ["February", "March", "gateway launch", "ships plans"] {
                 assert_eq!(
                     seen(&carried.search(query, 0)?.hits),
                     seen(&rebuilt.search(query, 0)?.hits),

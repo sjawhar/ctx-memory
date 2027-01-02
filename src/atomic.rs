@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -74,6 +74,74 @@ pub fn write_replace(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Returns an error as [`write_replace`] does.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     replace(path, bytes, 0o600)
+}
+
+/// Checks that a private file can be created and hard-linked beside `path` without touching it.
+pub(crate) fn check_private_create(path: &Path) -> Result<()> {
+    let (temporary, file) = open_temporary(path, 0o600)?;
+    let probe = temporary.with_extension("lnk");
+    let linked = link_new(&temporary, &file, &probe);
+    drop(file);
+    linked
+        .and_then(|()| fs::remove_file(&probe))
+        .with_context(|| format!("testing temporary hard link {}", probe.display()))
+        .map_err(|error| cleanup_temporary(&temporary, error))?;
+    fs::remove_file(&temporary)
+        .with_context(|| format!("removing temporary {}", temporary.display()))
+}
+
+fn link_new(temporary: &Path, file: &fs::File, path: &Path) -> std::io::Result<()> {
+    if let Err(error) = fs::hard_link(temporary, path) {
+        // A remote filesystem can report failure after making the link. Only accept the
+        // destination if it names this open file, not a symlink or a competing writer's file.
+        if !file
+            .metadata()
+            .ok()
+            .zip(fs::symlink_metadata(path).ok())
+            .is_some_and(|(staged, destination)| {
+                staged.nlink() == 2
+                    && staged.dev() == destination.dev()
+                    && staged.ino() == destination.ino()
+            })
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Writes a private file without replacing an existing destination. The complete file becomes
+/// visible in one operation, even if another writer created the destination in the meantime.
+pub(crate) fn create_private(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<()> {
+    let (temporary, mut file) = open_temporary(path, 0o600)?;
+    let staged = write(&mut file).and_then(|()| file.sync_all().context("syncing private capture"));
+    let published = staged.and_then(|()| {
+        link_new(&temporary, &file, path)
+            .with_context(|| format!("publishing new private file {}", path.display()))
+    });
+    drop(file);
+    published.map_err(|error| cleanup_temporary(&temporary, error))?;
+    if let Err(error) = fs::remove_file(&temporary) {
+        eprintln!(
+            "warning: removing temporary {} after publication: {error}",
+            temporary.display()
+        );
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Err(error) = fs::File::open(parent).and_then(|directory| directory.sync_all()) {
+        // The capture is already visible; do not report that publication failed.
+        eprintln!(
+            "warning: syncing {} after publication: {error}",
+            parent.display()
+        );
+    }
+    Ok(())
 }
 
 fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
@@ -270,7 +338,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
 
-    use super::{close_file_at, close_to_others, open_directory_at, write_private};
+    use super::{close_file_at, close_to_others, link_new, open_directory_at, write_private};
 
     use anyhow::{Context as _, Result};
 
@@ -315,6 +383,29 @@ mod tests {
         fs::create_dir_all(root.join("state"))?;
         let state = fs::File::open(root.join("state"))?;
         Ok((root, state))
+    }
+
+    #[test]
+    fn a_failed_link_call_only_accepts_the_same_inode() -> Result<()> {
+        let (root, _) = scratch("link-already-created")?;
+        let staged = root.join("staged");
+        let file = fs::File::create(&staged)?;
+        let linked = root.join("linked");
+        let symlink = root.join("symlink");
+        fs::hard_link(&staged, &linked)?;
+        std::os::unix::fs::symlink(&staged, &symlink)?;
+
+        // Both syscalls encounter existing names, but only one already has the desired link.
+        let already_linked = link_new(&staged, &file, &linked);
+        let not_linked = link_new(&staged, &file, &symlink);
+        fs::remove_dir_all(&root)?;
+
+        already_linked?;
+        let error = not_linked
+            .err()
+            .context("accepted a symlink to the staged file")?;
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        Ok(())
     }
 
     /// The walk holds a directory's descriptor and opens each entry it listed by name. An entry

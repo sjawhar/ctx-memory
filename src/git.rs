@@ -71,6 +71,15 @@ impl std::error::Error for Held {}
 /// limit, as a commit has none: stopped part way it would leave the clone half changed.
 pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(25);
 
+/// Whether `error` is a call to the remote that [`NETWORK_TIMEOUT`] stopped, rather than one
+/// the remote or git answered with a failure: a fetch or a push whose effect on the remote
+/// nobody saw. A stopped push may have landed, so [`Repo::push`] asks the remote before it calls
+/// it anything; a stopped fetch changed nothing in the clone.
+#[must_use]
+pub fn stopped_at_its_limit(error: &anyhow::Error) -> bool {
+    error.is::<proc::TimedOut>()
+}
+
 /// How long a first clone may take. It carries the whole history, and no lease waits on it.
 const CLONE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -254,6 +263,17 @@ impl std::fmt::Display for NotARepository {
 }
 
 impl std::error::Error for NotARepository {}
+
+#[cfg(test)]
+impl Repo {
+    /// This repository with `timeout` for each call to the remote, in place of
+    /// [`NETWORK_TIMEOUT`], for a test elsewhere in the crate that holds a fetch open.
+    #[must_use]
+    pub(crate) fn with_network_timeout(mut self, timeout: Duration) -> Self {
+        self.network_timeout = Some(timeout);
+        self
+    }
+}
 
 impl Repo {
     /// Opens the repository rooted at `root`, with no credential for its remote.
@@ -971,8 +991,9 @@ impl Repo {
     ///   the caller rebases and pushes again;
     /// - a remote that could not be asked: [`Push::Unknown`];
     /// - a remote that does not hold `HEAD`, after a push that failed on its side
-    ///   (`git::push_failure` reads that from what git printed): [`Push::RemoteFailed`], and the
-    ///   same push may land when it is made again;
+    ///   (`git::push_failure` reads that from what git printed) or was stopped at its time limit:
+    ///   [`Push::RemoteFailed`], and the same push may land when it is made again, since the
+    ///   remote did not hold it when asked;
     /// - anything else did not take the push, and is an error.
     ///
     /// A caller is never told a published write failed.
@@ -991,16 +1012,19 @@ impl Repo {
         let refspec = format!("HEAD:{branch}");
         // git words its failures, and the C library its connection errors, in English only
         // under the C locale, and `push_failure` reads those words.
-        let (failed, remote_side) =
+        let (failed, again) =
             match self.call_remote(&["push", "origin", &refspec], &[("LC_ALL", "C")]) {
                 Ok(output) if output.success() => return Ok(Push::Pushed),
                 Ok(output) => (
                     anyhow!("git push failed: {}", self.said(output.stderr.as_bytes())),
                     push_failure::on_the_remotes_side(output.code, &output.stderr),
                 ),
-                Err(stopped) => (stopped, false),
+                Err(stopped) => {
+                    let at_its_limit = stopped_at_its_limit(&stopped);
+                    (stopped, at_its_limit)
+                }
             };
-        self.settle(&branch, failed, remote_side)
+        self.settle(&branch, failed, again)
     }
 
     /// The remote's copy of the branch this clone is on, `origin/<branch>`, as the last fetch
@@ -1013,9 +1037,12 @@ impl Repo {
         Ok(format!("origin/{}", self.branch()?))
     }
 
-    /// What a push that did not end cleanly did, as the remote now says. `remote_side` is
-    /// whether git said the push failed on the remote's side.
-    fn settle(&self, branch: &str, failed: anyhow::Error, remote_side: bool) -> Result<Push> {
+    /// What a push that did not end cleanly did, as the remote now says. `again` is whether the
+    /// push, should the remote not hold the commit, may land when it is made again: git said it
+    /// failed on the remote's side, or it was stopped at its time limit. A stopped push may have
+    /// landed, so only the look at the remote tells; one that cannot be had is
+    /// [`Push::Unknown`], never a push to make again.
+    fn settle(&self, branch: &str, failed: anyhow::Error, again: bool) -> Result<Push> {
         if let Err(unread) = self.fetch() {
             return Ok(Push::Unknown(format!(
                 "{failed:#}, and the fetch that would show whether it landed failed too: \
@@ -1040,7 +1067,7 @@ impl Repo {
             return Ok(Push::Rejected(format!("{failed:#}")));
         }
         let failed = failed.context("the remote does not hold the commit");
-        if remote_side {
+        if again {
             return Ok(Push::RemoteFailed(format!("{failed:#}")));
         }
         Err(failed)
@@ -1201,8 +1228,9 @@ pub enum Push {
     /// The push did not end cleanly and the remote could not be asked whether it landed;
     /// why.
     Unknown(String),
-    /// The push failed on the remote's side, and the remote, asked afterwards, does not hold
-    /// the commit and has not moved on; why. The same push may land when it is made again.
+    /// The push failed on the remote's side or was stopped at its time limit, and the remote,
+    /// asked afterwards, does not hold the commit and has not moved on; why. The remote did not
+    /// hold the push when asked, so the same push may land when it is made again.
     RemoteFailed(String),
 }
 

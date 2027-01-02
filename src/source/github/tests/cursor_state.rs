@@ -452,24 +452,18 @@ fn a_repository_the_budget_held_is_read_next_while_another_installation_is_under
 fn an_unchanged_repository_costs_no_request_on_the_next_run() -> Result<()> {
     let subject = repo("example-org", "quiet");
     let stream = stream_id(&subject);
-    let fake = FakeGithub {
-        repos: BTreeMap::from([(1, vec![subject.clone()])]),
-        ..FakeGithub::default()
-    };
+    let fake = public_github(&[&subject]);
+    let configured = reading_public(config(vec![1], 600, 2000), &[&subject])?;
     quiet(&fake, &subject);
     fake.changed(&subject, "2026-10-20T00:00:00Z");
     let first_request = request(BTreeMap::from([(stream.clone(), CURSOR.to_owned())]))?;
-    let first = run(&fake, &first_request, &config(vec![1], 600, 2000))?;
+    let first = run(&fake, &first_request, &configured)?;
     // A stream no run has settled is not asked about: its first read is a REST read.
     assert_eq!(fake.asked(), Vec::<usize>::new());
     assert_eq!(fake.get_log.borrow().len(), 2);
 
     fake.get_log.borrow_mut().clear();
-    let second = run(
-        &fake,
-        &next_request(&first_request, &first)?,
-        &config(vec![1], 600, 2000),
-    )?;
+    let second = run(&fake, &next_request(&first_request, &first)?, &configured)?;
 
     assert_eq!(fake.asked(), vec![1]);
     assert_eq!(*fake.get_log.borrow(), Vec::<String>::new());
@@ -526,10 +520,9 @@ fn the_pre_pass_asks_fifty_repositories_a_query() -> Result<()> {
     let subjects: Vec<Repo> = (0..51)
         .map(|index| repo("example-org", &format!("repo-{index}")))
         .collect();
-    let fake = FakeGithub {
-        repos: BTreeMap::from([(1, subjects.clone())]),
-        ..FakeGithub::default()
-    };
+    let listed: Vec<&Repo> = subjects.iter().collect();
+    let fake = public_github(&listed);
+    let configured = reading_public(config(vec![1], 600, 2000), &listed)?;
     for subject in &subjects {
         quiet(&fake, subject);
         fake.changed(subject, "2026-10-20T00:00:00Z");
@@ -540,14 +533,10 @@ fn the_pre_pass_asks_fifty_repositories_a_query() -> Result<()> {
             .map(|subject| (stream_id(subject), CURSOR.to_owned()))
             .collect(),
     )?;
-    let first = run(&fake, &first_request, &config(vec![1], 600, 2000))?;
+    let first = run(&fake, &first_request, &configured)?;
 
     fake.get_log.borrow_mut().clear();
-    let second = run(
-        &fake,
-        &next_request(&first_request, &first)?,
-        &config(vec![1], 600, 2000),
-    )?;
+    let second = run(&fake, &next_request(&first_request, &first)?, &configured)?;
 
     assert_eq!(fake.asked(), vec![50, 1]);
     assert_eq!(*fake.get_log.borrow(), Vec::<String>::new());
@@ -566,10 +555,8 @@ fn the_pre_pass_asks_fifty_repositories_a_query() -> Result<()> {
 fn a_spoiled_pre_pass(break_answer: impl Fn(&FakeGithub)) -> Result<(Vec<String>, String, String)> {
     let one = repo("example-org", "one");
     let two = repo("example-org", "two");
-    let fake = FakeGithub {
-        repos: BTreeMap::from([(1, vec![one.clone(), two.clone()])]),
-        ..FakeGithub::default()
-    };
+    let fake = public_github(&[&one, &two]);
+    let configured = reading_public(config(vec![1], 600, 2000), &[&one, &two])?;
     for subject in [&one, &two] {
         quiet(&fake, subject);
         fake.changed(subject, "2026-10-20T00:00:00Z");
@@ -580,14 +567,10 @@ fn a_spoiled_pre_pass(break_answer: impl Fn(&FakeGithub)) -> Result<(Vec<String>
             .map(|subject| (stream_id(subject), CURSOR.to_owned()))
             .collect(),
     )?;
-    let first = run(&fake, &first_request, &config(vec![1], 600, 2000))?;
+    let first = run(&fake, &first_request, &configured)?;
     break_answer(&fake);
     fake.get_log.borrow_mut().clear();
-    let second = run(
-        &fake,
-        &next_request(&first_request, &first)?,
-        &config(vec![1], 600, 2000),
-    )?;
+    let second = run(&fake, &next_request(&first_request, &first)?, &configured)?;
     let said = |whole: bool| {
         second
             .warnings

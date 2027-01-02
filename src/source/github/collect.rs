@@ -3,22 +3,27 @@
 use std::borrow::Borrow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use crate::api::client::{transient, Gateway, RetryRun};
 use crate::api::github::{
-    api_base, retry_after, Listing, Page, PageKind, Repo, RepositoryRead, Throttled, Unauthorized,
+    api_base, is_gone, Listing, Page, PageKind, Repo, RepositoryRead, RetryRead, Throttled,
+    Unauthorized,
 };
 use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::Warning;
 
+use super::bus::{changes, Event as Delivery};
+use super::comments::{self, Comments, Kind as CommentKind};
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
-use super::events::{RequestLine, Unread, UnreadReason};
-use super::facts::{follow_items, merge_facts, Facts, FactsBudget};
+use super::events::{RequestLine, RestCounts, Unread, UnreadReason};
+use super::facts::{follow_items, merge_facts, Facts, FactsBudget, Followed};
 use super::pulls::Wait;
 use super::records::{
     comment_built, comment_time, commit_built, commit_time, commits_url, compare_url, head_url,
@@ -31,14 +36,19 @@ use super::{FetchRequest, GithubApi};
 /// One stream's records, warnings, and the cursor that follows them.
 pub(super) struct Collected {
     pub(super) records: Vec<Record>,
+    /// The pointers of its history: the text of an item opened more than [`HISTORY_MARGIN`]
+    /// before the time it is read from, and each review submitted more than that before then.
+    /// The fetch keeps such a record only where a window delivered its message before, or as
+    /// context beside a new message of the same item ([`crate::source::SourceOutcome::history`]).
+    pub(super) history: BTreeSet<String>,
     pub(super) warnings: Vec<Warning>,
     /// The facts the stream's reads left unread, each one a warning too.
     pub(super) unread: Vec<Unread>,
     /// What became of each pending review request the stream's fact reads found.
     pub(super) requests: Vec<RequestLine>,
     pub(super) held: usize,
-    /// Whether the fact budget, or a fact query GitHub did not answer, left a watched item's
-    /// facts for a later run ([`super::facts::Followed::held`]).
+    /// Whether a spent budget or unanswered query left a watched item's facts for a later
+    /// run ([`super::facts::Followed::held`]).
     pub(super) facts_left: bool,
     pub(super) cursor: String,
     /// The issue `cursor` resumes after in its second, which a pattern names, so the cursor does
@@ -46,6 +56,7 @@ pub(super) struct Collected {
     pub(super) skip: Option<u64>,
     /// Why the stream stopped before it read everything it planned, when it did.
     pub(super) stop: Option<Stop>,
+    pub(super) comment_coverage: CommentCoverage,
 }
 
 impl Collected {
@@ -53,6 +64,7 @@ impl Collected {
     pub(super) const fn new(cursor: String) -> Self {
         Self {
             records: Vec::new(),
+            history: BTreeSet::new(),
             warnings: Vec::new(),
             unread: Vec::new(),
             requests: Vec::new(),
@@ -61,6 +73,7 @@ impl Collected {
             cursor,
             skip: None,
             stop: None,
+            comment_coverage: CommentCoverage::NotRead,
         }
     }
 
@@ -92,12 +105,17 @@ impl Collected {
 /// ([`follow_items`]); while they cannot be ([`Facts::Held`]), the stream holds its given cursor.
 pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     repo: &Repo,
-    request: &FetchRequest,
-    exclusion: &Exclusion,
+    window: RepoWindow<'_>,
     kept: Option<u64>,
     facts: &mut Facts<'_>,
     reader: &mut Reader<'_, C>,
+    parents: Option<&mut super::cursor_state::CommentParents>,
 ) -> Result<Collected> {
+    let RepoWindow {
+        request,
+        exclusion,
+        comment_mode,
+    } = window;
     let stream = stream_id(repo);
     let scheme = request.source.scheme.as_str();
     let window_end = request.window_end;
@@ -105,75 +123,53 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     let names_excluded = |number| excludes_issue(exclusion, scheme, &repository, number);
     let given = Given::read(request, &stream, kept, names_excluded)?;
     let position = &given.position;
-    let base = api_base();
     let mut collected = Collected::new(rfc3339(window_end));
     let ruled = !matches!(facts, Facts::Off);
     let held = matches!(facts, Facts::Held).then_some(&given);
 
-    // Phase one: the issues feed carries both issues and pull requests, the oldest change first.
-    // It stops early when the budget is no more than its open issues' own follow-ups will cost,
-    // so a feed longer than the budget still leaves the run issues it can finish. GitHub pages
-    // it by key (see `issues_url`), so following its next link skips nothing that changes
-    // meanwhile; an issue that does is listed again, and the reserve and the issues the run
-    // finishes both take it once, at its newest copy (`open_issues`).
-    let reserve = |items: &[Value]| feed_reserve(items, position);
-    let (listed, feed_stop) =
-        if exclusion.covers(&format!("{scheme}:{}/{}#", repo.owner, repo.name)) {
-            (Vec::new(), None)
-        } else {
-            reader.drain(
-                issues_url(&base, repo, &rfc3339(position.resume)),
-                &reserve,
-                Paging::Forward,
-            )?
+    // Watched requests may need a REST rules read even while the feed is busy.
+    let watching = facts
+        .run()
+        .is_some_and(|facts| facts.watch.items(&stream).next().is_some());
+    let (mut listed, mut feed_stop) = read_feed(repo, &window, position, watching, reader)?;
+    let bulk = match prepare_comments(reader, repo, &window, position, feed_stop, &mut collected)? {
+        Ok(prepared) => prepared,
+        Err(stop) => {
+            return Ok(stopped(
+                collected,
+                &given,
+                None,
+                position.reading.clone(),
+                stop,
+                &stream,
+            )
+            .finish(held, ruled, &stream));
+        }
+    };
+    if comment_mode.is_quiet() && matches!(collected.comment_coverage, CommentCoverage::Held(_)) {
+        let item_window = RepoWindow {
+            comment_mode: CommentMode::Item,
+            ..window
         };
+        (listed, feed_stop) = read_feed(repo, &item_window, position, watching, reader)?;
+    }
     let (issues, relisted) = finishable(listed, position, feed_stop.is_some());
     for item in &issues {
-        push_built(&mut collected, issue_built(item, repo, scheme, window_end));
+        let built = issue_built(item, repo, scheme, window_end);
+        push_item(&mut collected, built, item, position.stored);
     }
 
-    // Phase two: each issue's comments, reviews and review comments, one issue after another
-    // in the order `finishable` gives, so a run that stops has finished a prefix of it. They
-    // are read from where the stream is stored through: an issue the last run did not finish
-    // can have comments anywhere after it.
-    let mut finished = 0_usize;
-    let mut stop = feed_stop;
-    if matches!(feed_stop, None | Some(Stop::Truncated)) {
-        for item in &issues {
-            let halt = follow_issue(
-                item,
-                repo,
-                scheme,
-                position.stored,
-                window_end,
-                reader,
-                &mut collected,
-            )?;
-            if halt.is_some() {
-                stop = halt;
-                break;
-            }
-            finished += 1;
-        }
+    let (stop, finished) = FollowBatch {
+        repo,
+        request,
+        position,
+        issues: &issues,
+        watching,
     }
+    .finish(&bulk, feed_stop, reader, facts, parents, &mut collected)?;
     collected.warnings.extend(
         relisted_warning(issues.get(..finished).unwrap_or_default(), &relisted).map(Warning::new),
     );
-    // Under the eligibility rule, the facts of each issue listed, and of each the watch list
-    // holds, become review-request and assigned records.
-    if let Facts::Read(facts) = facts {
-        let numbers: Vec<u64> = issues
-            .iter()
-            .filter_map(|item| item.get("number").and_then(Value::as_u64))
-            .collect();
-        let followed = follow_items(repo, scheme, &numbers, facts, window_end, reader);
-        merge_facts(&mut collected.records, repo, scheme, &followed.facts);
-        collected.records.extend(followed.records);
-        collected.warnings.extend(followed.warnings);
-        collected.unread.extend(followed.unread);
-        collected.requests.extend(followed.requests);
-        collected.facts_left = followed.held;
-    }
     if let Some(stop) = stop {
         // The feed resumes after the last issue the run finished. An issue changed after the
         // window end is not in this window, so the position never passes one.
@@ -190,25 +186,477 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         return Ok(collected.finish(held, ruled, &stream));
     }
 
-    // Phase three: the default branch's commits, once every issue is stored.
-    let held_before_commits = collected.held;
-    let commits = if exclusion.covers(&format!("{scheme}:{}/{}@", repo.owner, repo.name)) {
+    Ok(
+        finish_commits(collected, &given, repo, &window, &stream, reader)?
+            .finish(held, ruled, &stream),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RepoWindow<'a> {
+    pub(super) request: &'a FetchRequest,
+    pub(super) exclusion: &'a Exclusion,
+    pub(super) comment_mode: CommentMode<'a>,
+}
+
+/// A partial recovery never certifies the delivery window. The next run tries it from the
+/// same cursor; unlike an issue feed there is no partial REST position to publish. Under the
+/// eligibility rule the facts read are those of the watched items the deliveries concern, and
+/// of each item whose facts an earlier read left unread ([`super::marks::RunMarks::unread`]).
+/// With `whole_watch`, as for a public repository the store serves, the same read goes on to
+/// the rest of the watch list, as a REST window reads it, in the queries the deliveries' items
+/// leave room in, and one kept for it when they would fill the budget
+/// ([`super::facts::ItemReads::watch_tail`]); a marked item, which waits on the watch list, is
+/// read there, after the deliveries' items, but for the one at the repository's point, which is
+/// read first ([`super::facts::FactsRun::points`]). A window, as a REST window, keeps its records
+/// when the fact budget, an unanswered query or a page cut short leaves an item's facts
+/// unread: the item is marked, and the next event window reads it. A window whose records are
+/// dropped gives the watch list and the marks back what they held before the read, as a
+/// stream the rate limit stops does: the next run reads the window again, but not an item this
+/// read finished and let go, which no delivery of the window may name.
+pub(super) fn collect_events<C: GithubApi + ?Sized>(
+    projection: changes::Projection<'_>,
+    events: &[&Delivery],
+    cursor: &str,
+    facts: &mut Facts<'_>,
+    reader: &mut Reader<'_, C>,
+    whole_watch: bool,
+) -> Result<(Collected, Option<String>)> {
+    let mut collected = Collected::new(cursor.to_owned());
+    let mut projected = changes::Projected::default();
+    for event in events {
+        projection.apply(event, &mut projected, &mut |lookup| {
+            let (items, stop) = recover_event(lookup, reader)?;
+            collected.stop = stop;
+            Ok(items)
+        })?;
+        if collected.stop.is_some() {
+            return Ok((collected, None));
+        }
+    }
+    let head = projected.head.take();
+    collected.held = usize::from(projected.held);
+    let stream = stream_id(projection.repo);
+    let watched = super::watched_items(facts, &stream);
+    let mut numbers = std::mem::take(&mut projected.numbers);
+    if let Some(facts) = facts.run() {
+        // A watched item the window does not name is read when a delivery concerns it: a
+        // check of its head, a rule of its repository, or a code-owner change on its base.
+        numbers.extend(facts.watch.follows(&stream, &projected.signals));
+        if !whole_watch {
+            numbers.extend(facts.marks.unread(&stream));
+        }
+    }
+    let numbers: Vec<_> = numbers.into_iter().collect();
+    collected.history = projected.history();
+    collected.records = projected.records().into_values().collect();
+    if let Some(facts) = facts.run().filter(|facts| {
+        !numbers.is_empty() || (whole_watch && facts.watch.items(&stream).next().is_some())
+    }) {
+        let scheme = &projection.window.request.source.scheme;
+        let followed = follow_items(
+            projection.repo,
+            scheme,
+            super::facts::ItemReads {
+                active: &numbers,
+                parents: &[],
+                event_only: true,
+                watch_tail: whole_watch,
+            },
+            facts,
+            projection.window.request.window_end,
+            reader,
+        );
+        collected.add_facts(projection.repo, scheme, followed);
+    }
+    if collected.held > 0 || matches!(facts, Facts::Held) {
+        collected.records.clear();
+        super::restore_watched(facts, &stream, &watched);
+    }
+    Ok((collected, head))
+}
+
+fn recover_event<C: GithubApi + ?Sized>(
+    lookup: changes::Lookup,
+    reader: &mut Reader<'_, C>,
+) -> Result<(Vec<Value>, Option<Stop>)> {
+    let mut next = Some(lookup.url);
+    let mut items = Vec::new();
+    let mut minimum = lookup.minimum;
+    while let Some(url) = next {
+        let page = match reader.page(&url, 0, true) {
+            Ok(Ok(page)) => page,
+            Ok(Err(stop)) => return Ok((Vec::new(), Some(stop))),
+            // GitHub answers 410 for a deleted issue and 404 for another missing object.
+            Err(error) if lookup.kind == changes::LookupKind::Object && is_gone(&error) => break,
+            Err(error) => return Err(error),
+        };
+        match page.kind {
+            PageKind::Missing if lookup.kind == changes::LookupKind::Object => break,
+            PageKind::Items => {}
+            _ => bail!("GitHub could not recover a webhook's named object"),
+        }
+        if let Some(total) = page.total.and_then(|total| usize::try_from(total).ok()) {
+            minimum = minimum.max(total);
+        }
+        items.extend(page.items);
+        next = page.next;
+    }
+    anyhow::ensure!(
+        items.len() >= minimum,
+        "GitHub returned an incomplete push comparison"
+    );
+    Ok((items, None))
+}
+
+fn finish_commits<C: GithubApi + ?Sized>(
+    mut collected: Collected,
+    given: &Given,
+    repo: &Repo,
+    window: &RepoWindow<'_>,
+    stream: &str,
+    reader: &mut Reader<'_, C>,
+) -> Result<Collected> {
+    let scheme = &window.request.source.scheme;
+    let end = window.request.window_end;
+    let held = collected.held;
+    let commits = if let CommentMode::Repository {
+        unchanged: Some(head),
+    } = window.comment_mode
+    {
+        Commits {
+            head: head.clone(),
+            ..Commits::default()
+        }
+    } else if window
+        .exclusion
+        .covers(&format!("{scheme}:{}/{}@", repo.owner, repo.name))
+    {
         Commits::default()
     } else {
-        read_commits(&base, repo, position, window_end, reader)?
+        read_commits(&api_base(), repo, &given.position, end, reader)?
     };
     for item in &commits.items {
-        push_built(&mut collected, commit_built(item, repo, scheme, window_end));
+        push_built(&mut collected, commit_built(item, repo, scheme, end));
     }
-    let collected = after_commits(
-        collected,
-        &given,
-        commits,
-        held_before_commits,
-        &stream,
-        window_end,
-    );
-    Ok(collected.finish(held, ruled, &stream))
+    Ok(after_commits(collected, given, commits, held, stream, end))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommentMode<'a> {
+    Item,
+    Repository {
+        unchanged: Option<&'a Option<String>>,
+    },
+}
+
+enum CommentSource {
+    Item,
+    Repository(Comments),
+}
+
+impl CommentMode<'_> {
+    fn is_quiet(self) -> bool {
+        matches!(self, Self::Repository { unchanged: Some(_) })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CommentCoverage {
+    NotRead,
+    Complete,
+    Held(comments::Hold),
+}
+
+impl Collected {
+    fn add_facts(&mut self, repo: &Repo, scheme: &str, followed: Followed) {
+        merge_facts(&mut self.records, repo, scheme, &followed.facts);
+        self.records.extend(followed.records);
+        self.warnings.extend(followed.warnings);
+        self.unread.extend(followed.unread);
+        self.requests.extend(followed.requests);
+        self.facts_left = followed.held;
+    }
+}
+
+fn prepare_comments<C: GithubApi + ?Sized>(
+    reader: &mut Reader<'_, C>,
+    repo: &Repo,
+    window: &RepoWindow<'_>,
+    position: &Position,
+    feed_stop: Option<Stop>,
+    collected: &mut Collected,
+) -> Result<Result<CommentSource, Stop>> {
+    let scheme = &window.request.source.scheme;
+    if window.comment_mode == CommentMode::Item
+        || window
+            .exclusion
+            .covers(&format!("{scheme}:{}/{}#", repo.owner, repo.name))
+        || !matches!(feed_stop, None | Some(Stop::Truncated { .. }))
+    {
+        return Ok(Ok(CommentSource::Item));
+    }
+    let result = comments::read(
+        reader,
+        repo,
+        position.stored,
+        window.request.window_end,
+        scheme,
+        window.exclusion,
+    )?;
+    let (held, stop) = match result {
+        comments::Read::Complete(read) => {
+            collected.comment_coverage = CommentCoverage::Complete;
+            collected.held += read.held();
+            return Ok(Ok(CommentSource::Repository(read)));
+        }
+        comments::Read::Fallback(held) => {
+            collected.comment_coverage = CommentCoverage::Held(held);
+            return Ok(Ok(CommentSource::Item));
+        }
+        comments::Read::Stopped(held, stop) => (held, stop),
+    };
+    collected.comment_coverage = CommentCoverage::Held(held);
+    Ok(Err(stop))
+}
+
+fn read_parents<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    checked: &BTreeSet<u64>,
+    comments: &Comments,
+    reader: &mut Reader<'_, C>,
+) -> Result<(Vec<u64>, Option<Stop>)> {
+    let base = api_base();
+    let mut extra = Vec::new();
+    for number in comments
+        .items
+        .keys()
+        .filter(|number| !checked.contains(number))
+    {
+        let url = format!("{base}/repos/{}/{}/issues/{number}", repo.owner, repo.name);
+        let page = match reader.page(&url, 0, true)? {
+            Ok(page) => page,
+            Err(stop) => return Ok((extra, Some(stop))),
+        };
+        let mut items = page.items.into_iter();
+        let Some(parent) = items.next() else {
+            return Ok((extra, Some(Stop::CommentCoverage)));
+        };
+        if page.kind != PageKind::Items
+            || items.next().is_some()
+            || page.next.is_some()
+            || feed_key(&parent).is_none_or(|(_, found)| found != *number)
+        {
+            return Ok((extra, Some(Stop::CommentCoverage)));
+        }
+        reader.capture(repo, super::capture::Part::Parent, None, &parent);
+        extra.push(*number);
+    }
+    Ok((extra, None))
+}
+
+fn publish_batched_comments(
+    number: u64,
+    rows: &[(CommentKind, Value)],
+    repo: &Repo,
+    scheme: &str,
+    end: DateTime<Utc>,
+    collected: &mut Collected,
+) {
+    for (kind, row) in rows {
+        let built = match kind {
+            CommentKind::Issue => comment_built(row, repo, scheme, number, end),
+            CommentKind::Inline => review_comment_built(row, repo, scheme, number, end),
+        };
+        push_built(collected, built);
+    }
+}
+
+fn read_feed<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    window: &RepoWindow<'_>,
+    position: &Position,
+    watching: bool,
+    reader: &mut Reader<'_, C>,
+) -> Result<(Vec<Value>, Option<Stop>)> {
+    let scheme = &window.request.source.scheme;
+    if window.comment_mode.is_quiet()
+        || window
+            .exclusion
+            .covers(&format!("{scheme}:{}/{}#", repo.owner, repo.name))
+    {
+        return Ok((Vec::new(), None));
+    }
+    let watch_reserve = u32::from(watching && reader.repository_limited());
+    let repository_comments = window.comment_mode != CommentMode::Item;
+    // The keyset feed can stop early to leave room for follow-ups without skipping an item
+    // that edits itself while the pages are read. See `finishable` for the last second.
+    let reserve =
+        |items: &[Value]| feed_reserve(items, position, repository_comments).max(watch_reserve);
+    let feed = issues_url(&api_base(), repo, &rfc3339(position.resume));
+    reader
+        .drain(feed, &reserve, Paging::Forward)
+        .inspect(|(rows, _)| {
+            for item in rows {
+                reader.capture(repo, super::capture::Part::Feed, None, item);
+            }
+        })
+}
+
+struct FollowBatch<'a> {
+    repo: &'a Repo,
+    request: &'a FetchRequest,
+    position: &'a Position,
+    issues: &'a [Value],
+    watching: bool,
+}
+
+impl FollowBatch<'_> {
+    fn finish<C: GithubApi + ?Sized>(
+        &self,
+        source: &CommentSource,
+        feed_stop: Option<Stop>,
+        reader: &mut Reader<'_, C>,
+        facts: &mut Facts<'_>,
+        parents: Option<&mut super::cursor_state::CommentParents>,
+        collected: &mut Collected,
+    ) -> Result<(Option<Stop>, usize)> {
+        let facts_first = matches!(source, CommentSource::Item)
+            && reader.repository_limited()
+            && (self.watching
+                || reader
+                    .repository_budget
+                    .is_some_and(|left| follow_up_cost(self.issues) >= left));
+        let early = facts_first
+            .then(|| self.facts(&[], facts, reader))
+            .flatten();
+        let (mut stop, finished) = self.read(source, feed_stop, reader, collected)?;
+        let (CommentSource::Repository(comments), Some(parents)) = (source, parents) else {
+            if let Some(followed) = early.or_else(|| self.facts(&[], facts, reader)) {
+                collected.add_facts(self.repo, &self.request.source.scheme, followed);
+            }
+            return Ok((stop, finished));
+        };
+        parents.start(self.position.stored);
+        let finished_parents: BTreeSet<_> = self
+            .issues
+            .get(..finished)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|item| item.get("number").and_then(Value::as_u64))
+            .collect();
+        let parents = &mut parents.checked;
+        parents.extend(&finished_parents);
+        // A cut-off feed may still list these parents next run. Spend the budget on
+        // the prefix's reviews before looking up anything that might be in the tail.
+        let (extra, parent_stop) = if stop.is_none() {
+            read_parents(self.repo, parents, comments, reader)?
+        } else {
+            (Vec::new(), None)
+        };
+        if let Some(followed) = self.facts(&extra, facts, reader) {
+            parents.extend(extra.iter().copied().filter(|n| {
+                followed.confirmed_parents.contains(n) || followed.facts.contains_key(n)
+            }));
+            collected.add_facts(self.repo, &self.request.source.scheme, followed);
+        } else if matches!(facts, Facts::Off) {
+            parents.extend(extra.iter().copied());
+        }
+        if let Some(reason) = parent_stop.or_else(|| {
+            extra
+                .iter()
+                .any(|number| !parents.contains(number))
+                .then_some(Stop::CommentCoverage)
+        }) {
+            collected.comment_coverage =
+                CommentCoverage::Held(comments::Hold::at(self.position.stored));
+            stop.get_or_insert(reason);
+        }
+        for (number, rows) in &comments.items {
+            if parents.contains(number) && !finished_parents.contains(number) {
+                publish_batched_comments(
+                    *number,
+                    rows,
+                    self.repo,
+                    &self.request.source.scheme,
+                    self.request.window_end,
+                    collected,
+                );
+            }
+        }
+        Ok((stop, finished))
+    }
+
+    fn facts<C: GithubApi + ?Sized>(
+        &self,
+        parents: &[u64],
+        facts: &mut Facts<'_>,
+        reader: &mut Reader<'_, C>,
+    ) -> Option<Followed> {
+        read_listed_facts(self.repo, self.request, self.issues, parents, facts, reader)
+    }
+
+    fn read<C: GithubApi + ?Sized>(
+        &self,
+        source: &CommentSource,
+        mut stop: Option<Stop>,
+        reader: &mut Reader<'_, C>,
+        collected: &mut Collected,
+    ) -> Result<(Option<Stop>, usize)> {
+        let mut finished = 0;
+        // Finish a prefix of the main issue feed in its original order.
+        if matches!(stop, None | Some(Stop::Truncated { .. })) {
+            for item in self.issues {
+                let halt = follow_issue(
+                    self.repo,
+                    self.request,
+                    item,
+                    self.position.stored,
+                    reader,
+                    collected,
+                    source,
+                )?;
+                if halt.is_some() {
+                    stop = halt;
+                    break;
+                }
+                finished += 1;
+            }
+        }
+        if matches!(collected.comment_coverage, CommentCoverage::Held(_)) {
+            stop.get_or_insert(Stop::CommentCoverage);
+            finished = 0;
+        }
+        Ok((stop, finished))
+    }
+}
+
+fn read_listed_facts<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    request: &FetchRequest,
+    issues: &[Value],
+    parents: &[u64],
+    facts: &mut Facts<'_>,
+    reader: &mut Reader<'_, C>,
+) -> Option<Followed> {
+    let facts = facts.run()?;
+    let numbers: Vec<_> = issues
+        .iter()
+        .filter_map(|item| item.get("number").and_then(Value::as_u64))
+        .collect();
+    Some(follow_items(
+        repo,
+        &request.source.scheme,
+        super::facts::ItemReads {
+            active: &numbers,
+            parents,
+            event_only: false,
+            watch_tail: false,
+        },
+        facts,
+        request.window_end,
+        reader,
+    ))
 }
 
 /// What a run needs to hold a stream it stopped reading ([`held_after_limit`]): its request, the
@@ -229,19 +677,30 @@ pub(super) fn held_after_limit(
     reason: UnreadReason,
     previous: Option<Collected>,
 ) -> Result<Collected> {
-    let stream = stream_id(repo);
-    let repository = format!("{}/{}", repo.owner, repo.name);
+    held_stream_after_limit(hold, &stream_id(repo), kept, reason, previous)
+}
+
+/// Holds `stream`, a repository's, as [`held_after_limit`] holds a repository's stream.
+pub(super) fn held_stream_after_limit(
+    hold: &Hold<'_>,
+    stream: &str,
+    kept: Option<u64>,
+    reason: UnreadReason,
+    previous: Option<Collected>,
+) -> Result<Collected> {
+    let repository = stream.strip_prefix("github:").unwrap_or(stream);
     let scheme = hold.request.source.scheme.as_str();
-    let given = Given::read(hold.request, &stream, kept, |number| {
-        excludes_issue(hold.exclusion, scheme, &repository, number)
+    let given = Given::read(hold.request, stream, kept, |number| {
+        excludes_issue(hold.exclusion, scheme, repository, number)
     })?;
     let mut collected = Collected::new(given.cursor);
     collected.skip = given.skip;
     if let Some(previous) = previous {
         collected.unread = previous.unread;
+        collected.comment_coverage = previous.comment_coverage;
     }
     if hold.ruled {
-        let unread = Unread::new(Some(&stream), reason, None);
+        let unread = Unread::new(Some(stream), reason, None);
         if !collected.unread.contains(&unread) {
             collected.unread.push(unread);
         }
@@ -249,7 +708,7 @@ pub(super) fn held_after_limit(
     collected.stop = Some(Stop::Throttled);
     collected
         .warnings
-        .push(Stop::Throttled.warning(&stream, None).into());
+        .push(Stop::Throttled.warning(stream, None).into());
     Ok(collected)
 }
 
@@ -315,12 +774,19 @@ fn feed_key(item: &Value) -> Option<FeedKey> {
 /// could finish none of it (see `finishable`), so the feed lists on until a later second or
 /// the end of the listing appears. An issue the feed listed twice is one issue, in the second
 /// of its newest copy, as the run finishes it.
-fn feed_reserve(items: &[Value], position: &Position) -> u32 {
+fn feed_reserve(items: &[Value], position: &Position, repository_comments: bool) -> u32 {
     let (open, _) = open_issues(items, position);
     let first = open.iter().map(|((time, _), _)| *time).min();
     let last = open.iter().map(|((time, _), _)| *time).max();
     if first == last {
         return 0;
+    }
+    if repository_comments {
+        let reviews = open
+            .iter()
+            .filter(|(_, item)| item.get("pull_request").is_some())
+            .count();
+        return 2_u32.saturating_add(u32::try_from(reviews).unwrap_or(u32::MAX));
     }
     follow_up_cost(open.into_iter().map(|(_, item)| item))
 }
@@ -1020,15 +1486,83 @@ pub(super) struct Reader<'r, C: ?Sized> {
     pub(super) api: &'r C,
     pub(super) installation: u64,
     governor: &'r mut Governor,
+    repository_budget: Option<u32>,
+    /// Whether each request is charged to the run's budget as well ([`Reader::for_discovery`]).
+    charges_run: bool,
+    pub(super) rest_counts: RestCounts,
+    pub(super) graphql_items: u32,
 }
 
 impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
-    pub(super) const fn new(api: &'r C, installation: u64, governor: &'r mut Governor) -> Self {
+    pub(super) fn capture(
+        &self,
+        repo: &Repo,
+        part: super::capture::Part,
+        parent: Option<u64>,
+        item: &Value,
+    ) {
+        self.api.capture(repo, part, parent, item);
+    }
+
+    pub(super) fn remaining_run_budget(&self) -> u32 {
+        self.governor.budget
+    }
+
+    pub(super) fn new(api: &'r C, installation: u64, governor: &'r mut Governor) -> Self {
         Self {
             api,
             installation,
             governor,
+            repository_budget: None,
+            charges_run: true,
+            rest_counts: RestCounts::default(),
+            graphql_items: 0,
         }
+    }
+
+    /// A fetch collects one repository per reader, including its feed, follow-ups and REST facts.
+    pub(super) fn for_repository(
+        api: &'r C,
+        installation: u64,
+        governor: &'r mut Governor,
+        budget: u32,
+    ) -> Self {
+        Self {
+            repository_budget: Some(budget),
+            ..Self::new(api, installation, governor)
+        }
+    }
+
+    /// A reader that finds what a run reads before it reads anything: its requests count
+    /// against `budget` alone, not the run's budget, which the repositories the run lists spend
+    /// first, and share the run's rate floor and secondary-limit state.
+    pub(super) fn for_discovery(
+        api: &'r C,
+        installation: u64,
+        governor: &'r mut Governor,
+        budget: u32,
+    ) -> Self {
+        Self {
+            charges_run: false,
+            ..Self::for_repository(api, installation, governor, budget)
+        }
+    }
+
+    /// What is left of the reader's own budget, when it has one.
+    pub(super) const fn repository_budget(&self) -> Option<u32> {
+        self.repository_budget
+    }
+
+    fn repository_limited(&self) -> bool {
+        self.repository_budget
+            .is_some_and(|left| left < self.governor.budget)
+    }
+
+    fn rest_blocked(&self) -> Option<Stop> {
+        self.governor
+            .blocked(self.installation)
+            .filter(|stop| self.charges_run || !matches!(stop, Stop::Budget))
+            .or_else(|| (self.repository_budget == Some(0)).then_some(Stop::RepositoryBudget))
     }
 
     pub(super) fn globally_stopped(&self) -> bool {
@@ -1050,14 +1584,14 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     /// Discovery is outside the REST budget, but shares the run-wide secondary-limit state.
     fn discovery<T>(
         &mut self,
-        mut call: impl FnMut(&C, u64, &mut Governor) -> Result<T>,
+        mut call: impl FnMut(&C, u64, &mut Governor, bool) -> Result<T>,
     ) -> Result<Option<T>> {
         let mut retried = false;
         loop {
             if self.globally_stopped() {
                 return Ok(None);
             }
-            match call(self.api, self.installation, self.governor) {
+            match call(self.api, self.installation, self.governor, retried) {
                 Ok(value) => return Ok(Some(value)),
                 Err(error) => {
                     let Some(refusal) = error.downcast_ref::<Throttled>() else {
@@ -1077,7 +1611,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
 
     pub(super) fn repositories(&mut self) -> Result<Option<Listing>> {
         Ok(self
-            .discovery(|api, installation, governor| {
+            .discovery(|api, installation, governor, _| {
                 api.repositories(installation, &mut |refusal, retried| {
                     governor.discovery_pause(installation, refusal, retried)
                 })
@@ -1085,19 +1619,114 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             .flatten())
     }
 
+    /// Reads repository `owner/name` outside every budget, as discovery reads each repository
+    /// `public_repositories` names before the run's hello.
     pub(super) fn repository(&mut self, owner: &str, name: &str) -> Result<RepositoryRead> {
+        // An unpaid read checks no budget, so it never stops for one.
         Ok(self
-            .discovery(|api, installation, _| api.repository(installation, owner, name))?
-            .unwrap_or_else(|| {
-                RepositoryRead::Unanswered(
-                    "GitHub refused the read to protect its rate limit".to_owned(),
-                )
-            }))
+            .read_repository(owner, name, false)?
+            .unwrap_or_else(|stop| RepositoryRead::Unanswered(stop.count_reason().to_owned())))
+    }
+
+    /// Reads repository `owner/name` as [`Reader::repository`] does, and pays for each attempt
+    /// it sends as [`Reader::page`] does: from the reader's own budget, from the run's when the
+    /// reader charges it, and counted as `repository`. The outside reader reads a repository
+    /// for each the person's items are in, which anyone who names the person adds to, so its
+    /// limit must cover those reads. Returns the stop when a budget is spent, the rate limit blocks
+    /// the read, or GitHub refuses it to protect its rate limit: a limit kept the run from
+    /// reading the repository, which says nothing of whether GitHub answers on it.
+    pub(super) fn paid_repository(
+        &mut self,
+        owner: &str,
+        name: &str,
+    ) -> Result<Result<RepositoryRead, Stop>> {
+        self.read_repository(owner, name, true)
+    }
+
+    /// Reads repository `owner/name`, retrying a transient failure, and waiting out once a
+    /// refusal that protects GitHub's rate limit; a lasting gateway failure reads as no answer, and
+    /// so does a refusal it does not wait out unless the read is `paid`, which pays for each
+    /// attempt it sends and stops for that refusal.
+    fn read_repository(
+        &mut self,
+        owner: &str,
+        name: &str,
+        paid: bool,
+    ) -> Result<Result<RepositoryRead, Stop>> {
+        let refused = || {
+            RepositoryRead::Unanswered(
+                "GitHub refused the read to protect its rate limit".to_owned(),
+            )
+        };
+        let mut retry = RetryRead::default();
+        let mut retried = false;
+        loop {
+            if self.globally_stopped() {
+                return Ok(if paid {
+                    Err(Stop::Throttled)
+                } else {
+                    Ok(refused())
+                });
+            }
+            if let Some(stop) = self.rest_blocked().filter(|_| paid) {
+                return Ok(Err(stop));
+            }
+            let answer = self
+                .api
+                .repository(self.installation, owner, name, retry.deadline());
+            if paid && !crate::api::client::expired_before_send(&answer) {
+                if self.charges_run {
+                    self.governor.charge();
+                }
+                if let Some(left) = &mut self.repository_budget {
+                    *left = left.saturating_sub(1);
+                }
+                self.rest_counts.count_repository();
+            }
+            let error = match answer {
+                Ok(read) => return Ok(Ok(read)),
+                Err(error) => error,
+            };
+            if let Some(refusal) = error.downcast_ref::<Throttled>() {
+                if !self
+                    .governor
+                    .discovery_pause(self.installation, refusal, retried)
+                {
+                    return Ok(if paid {
+                        Err(Stop::Throttled)
+                    } else {
+                        Ok(refused())
+                    });
+                }
+                retried = true;
+                retry.restart_deadline();
+                continue;
+            }
+            match retry.again(self.api.transient_retries(), error, true) {
+                Ok(_) => {}
+                Err(error) if error.is::<Gateway>() => {
+                    return Ok(Ok(RepositoryRead::Unanswered(error.to_string())));
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Sends a pre-pass query under the run's shared secondary-limit state.
     pub(super) fn graphql(&mut self, request: &Value) -> Result<Value> {
-        self.graphql_retry(request, None)
+        self.graphql_retry(request, None, false, false)
+    }
+
+    /// Sends the query before the hello as [`Self::graphql`] does, with the transport's three
+    /// tries after answers lost in transit and a second send after the rate limit the governor
+    /// waits out, as any read has, but with tries of its own: the answers it loses do not spend
+    /// the tries the run's later reads have, so each read after it has the tries it has before
+    /// the change. The rate limit it waits out is the run's one wait, as the one the pre-pass
+    /// query of the same repositories waits out before the change. A refused token ends it: the
+    /// token secret is not read again for it and it is not sent again. It takes at most four
+    /// sends, since a second rate limit in a run stops the run.
+    pub(super) fn graphql_before_hello(&mut self, request: &Value) -> Result<Value> {
+        self.graphql_retry(request, None, false, true)
     }
 
     /// Charges each fact query immediately before sending it.
@@ -1106,28 +1735,76 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         request: &Value,
         budget: &mut FactsBudget,
     ) -> Result<Value> {
-        self.graphql_retry(request, Some(budget))
+        self.graphql_retry(request, Some(budget), false, false)
     }
 
+    pub(super) fn graphql_items(
+        &mut self,
+        request: &Value,
+        budget: &mut FactsBudget,
+    ) -> Result<Value> {
+        self.graphql_retry(request, Some(budget), true, false)
+    }
+
+    /// Sends `request`, as [`Self::graphql`], [`Self::graphql_before_hello`], a fact query
+    /// (`budget`) or an item query (`item_query`) sends it. A pre-pass query GitHub refuses with
+    /// its GraphQL rate limit spent (remaining 0), or answers with the error a spent limit gives
+    /// ([`rate_limited`]), ends the pre-pass's queries with the installation's token: the run
+    /// sends no later one, since GitHub refuses each until the limit resets.
     fn graphql_retry(
         &mut self,
         request: &Value,
         mut budget: Option<&mut FactsBudget>,
+        item_query: bool,
+        before_hello: bool,
     ) -> Result<Value> {
+        let prepass = budget.is_none() && !item_query;
+        let own = RetryRun::new();
+        if before_hello && self.api.transient_retries().exhausted() {
+            own.exhaust();
+        }
+        let api = self.api;
+        let tries = if before_hello {
+            &own
+        } else {
+            api.transient_retries()
+        };
         let mut retried = false;
         let mut read_again = false;
+        let mut retry = RetryRead::default();
         loop {
             if self.globally_stopped() {
                 bail!("GitHub reads stopped after a secondary rate limit");
             }
-            if let Some(budget) = budget.as_deref_mut() {
-                if !budget.spend() {
-                    return Err(anyhow::Error::new(FactBudgetExhausted));
-                }
+            if prepass && self.governor.graphql_spent.contains(&self.installation) {
+                bail!(
+                    "GitHub's GraphQL rate limit for installation {} is spent (remaining 0); the run sends it no more pre-pass queries",
+                    self.installation
+                );
             }
-            match self.api.graphql(self.installation, request) {
-                Ok(answer) => return Ok(answer),
+            if budget.as_ref().is_some_and(|budget| budget.0 == 0) {
+                return Err(anyhow::Error::new(FactBudgetExhausted));
+            }
+            let answer = self
+                .api
+                .graphql(self.installation, request, retry.deadline());
+            if !crate::api::client::expired_before_send(&answer) {
+                if let Some(budget) = budget.as_deref_mut() {
+                    let _ = budget.spend();
+                }
+                self.graphql_items += u32::from(item_query);
+            }
+            match answer {
+                Ok(answer) => {
+                    if prepass && rate_limited(&answer) {
+                        self.governor.graphql_spent.insert(self.installation);
+                    }
+                    return Ok(answer);
+                }
                 Err(error) if error.downcast_ref::<Unauthorized>().is_some() => {
+                    if before_hello {
+                        return Err(error);
+                    }
                     if read_again {
                         return Err(error.context("GitHub refused the newest token too, after the token secret was read again"));
                     }
@@ -1138,11 +1815,19 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                         .read_tokens_again()
                         .with_context(|| format!("{error:#}"))?;
                     read_again = true;
+                    retry.restart_deadline();
                 }
                 Err(error) => {
                     let Some(refusal) = error.downcast_ref::<Throttled>() else {
-                        return Err(error);
+                        let allowed = budget.as_ref().is_none_or(|budget| budget.0 > 0);
+                        if retry.again(tries, error, allowed)? {
+                            continue;
+                        }
+                        return Err(anyhow::Error::new(FactBudgetExhausted));
                     };
+                    if prepass && refusal.remaining == Some(0) {
+                        self.governor.graphql_spent.insert(self.installation);
+                    }
                     if refusal.remaining != Some(0)
                         && budget.as_ref().is_some_and(|budget| budget.0 == 0)
                     {
@@ -1160,6 +1845,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                         return Err(error);
                     }
                     retried = true;
+                    retry.restart_deadline();
                 }
             }
         }
@@ -1297,29 +1983,31 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     /// `404`, and a comparison whose diff GitHub cannot generate, is an error unless
     /// `missing_ok`, when the caller gets that page.
     ///
-    /// Each try is charged to the budget before it is sent, answered or not, since GitHub may
-    /// have counted it. A try that got no answer is sent again ([`retry_after`]) while the
-    /// budget has a request left; when it has none, the read fails with that try's error. A try
-    /// GitHub refused with a token from the token secret ([`Unauthorized`]) is sent once more,
-    /// after the secret is read again, on the same terms.
+    /// Each sent attempt counts against both budgets, including transient retries and a
+    /// retry after reloading an unauthorized token. If a budget prevents a retry, the
+    /// stream keeps its finished prefix and defers the request.
     pub(super) fn page(
         &mut self,
         url: &str,
         needed: u32,
         missing_ok: bool,
     ) -> Result<Result<Page, Stop>> {
-        if let Some(stop) = self.governor.blocked(self.installation) {
+        if let Some(stop) = self.rest_blocked() {
             return Ok(Err(stop));
         }
-        if needed > 0 && self.governor.budget <= needed {
-            return Ok(Err(Stop::Truncated));
+        if needed > 0 {
+            if self.governor.budget <= needed {
+                return Ok(Err(Stop::Truncated { repository: false }));
+            }
+            if self.repository_budget.is_some_and(|left| left <= needed) {
+                return Ok(Err(Stop::Truncated { repository: true }));
+            }
         }
-        let mut attempt = 1;
+        let mut retry = RetryRead::default();
         let mut read_again = false;
         let mut retried = false;
         let page = loop {
-            self.governor.charge();
-            let refusal = match self.api.get(self.installation, url) {
+            let refusal = match self.paid_page(url, retry.deadline()) {
                 Ok(page) => {
                     if let PageKind::Throttled(refusal) = page.kind {
                         self.governor.observe_rate(
@@ -1339,30 +2027,44 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                         .observe_rate(self.installation, REST_RESOURCE, refusal.remaining);
                     refusal
                 }
-                Err(error) if self.governor.budget == 0 => return Err(error),
-                Err(error) if !read_again && error.downcast_ref::<Unauthorized>().is_some() => {
+                Err(error) if self.governor.budget == 0 && transient(&error).is_none() => {
+                    return Err(error);
+                }
+                Err(error) if !read_again && error.is::<Unauthorized>() => {
+                    if self.repository_budget == Some(0) {
+                        return Ok(Err(Stop::RepositoryBudget));
+                    }
                     self.api
                         .read_tokens_again()
                         .with_context(|| format!("{error:#}"))?;
                     read_again = true;
+                    retry.restart_deadline();
                     continue;
                 }
                 Err(error) if read_again && error.downcast_ref::<Unauthorized>().is_some() => {
                     return Err(error.context("GitHub refused the newest token too, after the token secret was read again"));
                 }
                 Err(error) => {
-                    retry_after(error, attempt)?;
-                    attempt += 1;
+                    let stop = self.rest_blocked();
+                    retry.again(self.api.transient_retries(), error, stop.is_none())?;
+                    if let Some(stop) = stop {
+                        return Ok(Err(stop));
+                    }
                     continue;
                 }
             };
 
             if refusal.remaining != Some(0) {
-                if let Some(stop) = self.governor.blocked(self.installation) {
-                    let why = if matches!(stop, Stop::RateLimit) {
-                        "GitHub's remaining rate limit is low"
-                    } else {
-                        "the run has no budget to retry"
+                if let Some(stop) = self.rest_blocked() {
+                    if matches!(stop, Stop::RepositoryBudget) {
+                        let waited =
+                            self.governor
+                                .pause(&refusal, retried, UnreadReason::RestThrottled);
+                        return Ok(Err(if waited { stop } else { Stop::Throttled }));
+                    }
+                    let why = match stop {
+                        Stop::RateLimit => "GitHub's remaining rate limit is low",
+                        _ => "the run has no budget to retry",
                     };
                     self.governor
                         .refused_without_retry(&refusal, UnreadReason::RestThrottled, why);
@@ -1376,20 +2078,44 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 return Ok(Err(Stop::Throttled));
             }
             retried = true;
+            retry.restart_deadline();
         };
         match page.kind {
-            // GitHub refused the pace, so the rest of this listing waits for the next fetch.
             PageKind::Throttled(_) => Ok(Err(Stop::Throttled)),
-            PageKind::Missing if !missing_ok => {
-                bail!("GitHub answered 404 Not Found, to GET {url}")
-            }
+            PageKind::Missing if !missing_ok => Err(RepositoryReadMissing(url.to_owned()).into()),
             PageKind::DiffUnavailable if !missing_ok => {
                 bail!("GitHub answered 422, it cannot generate the comparison's diff, to GET {url}")
             }
             PageKind::Items | PageKind::Missing | PageKind::DiffUnavailable => Ok(Ok(page)),
         }
     }
+
+    fn paid_page(&mut self, url: &str, deadline: std::time::Instant) -> Result<Page> {
+        let answer = self.api.get(self.installation, url, deadline);
+        if !crate::api::client::expired_before_send(&answer) {
+            if self.charges_run {
+                self.governor.charge();
+            }
+            if let Some(left) = &mut self.repository_budget {
+                *left = left.saturating_sub(1);
+                self.rest_counts.charge(url);
+            }
+        }
+        answer
+    }
 }
+
+/// A 404 from a repository read whose caller does not accept a missing resource.
+#[derive(Debug)]
+pub(super) struct RepositoryReadMissing(String);
+
+impl fmt::Display for RepositoryReadMissing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "GitHub answered 404 Not Found, to GET {}", self.0)
+    }
+}
+
+impl std::error::Error for RepositoryReadMissing {}
 
 /// How a listing's pages are followed, which decides whether an item can slip between two
 /// page requests while GitHub changes the listing.
@@ -1480,60 +2206,154 @@ fn unique_by_id(items: Vec<Value>) -> Vec<Value> {
     by_id.into_values().collect()
 }
 
+/// Reads `item`, an issue or pull request no feed of this run lists, as [`follow_issue`] reads
+/// one the feed lists: its comments changed at or after `since`, and for a pull request its
+/// reviews and the review comments changed since then, each listing read whole or from a single
+/// filtered page. Returns why it stopped, when it did not finish them.
+pub(super) fn follow_item<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    request: &FetchRequest,
+    item: &Value,
+    since: DateTime<Utc>,
+    reader: &mut Reader<'_, C>,
+    collected: &mut Collected,
+) -> Result<Option<Stop>> {
+    follow_issue(
+        repo,
+        request,
+        item,
+        since,
+        reader,
+        collected,
+        &CommentSource::Item,
+    )
+}
+
 /// Reads one issue's comments and, for a pull request, its reviews and review comments.
 /// Returns why it stopped, when it did not finish them.
 ///
 /// Comment listings use a single filtered page when possible, and otherwise the whole listing.
-/// Only comments changed at or after `stored` become records.
+/// Only comments changed at or after `stored` become records. Reviews are listed whole: one
+/// submitted more than [`HISTORY_MARGIN`] before `stored` is named as history
+/// ([`Collected::history`]).
 fn follow_issue<C: GithubApi + ?Sized>(
-    item: &Value,
     repo: &Repo,
-    scheme: &str,
+    request: &FetchRequest,
+    item: &Value,
     stored: DateTime<Utc>,
-    window_end: DateTime<Utc>,
     reader: &mut Reader<'_, C>,
     collected: &mut Collected,
+    source: &CommentSource,
 ) -> Result<Option<Stop>> {
+    let scheme = &request.source.scheme;
+    let window_end = request.window_end;
     let Some(number) = item.get("number").and_then(Value::as_u64) else {
         return Ok(None);
     };
     let base = api_base();
-    let mut steps = vec![FollowUp {
-        url: issue_comments_url(&base, repo, number),
-        kind: FollowKind::IssueComment(number),
-        paging: Paging::Backward,
-        base: &base,
-        repo,
-    }];
-    if item.get("pull_request").is_some() {
-        steps.push(FollowUp {
-            url: pull_reviews_url(&base, repo, number),
-            kind: FollowKind::Review(number),
-            paging: Paging::Forward,
+    let pull = item.get("pull_request").is_some();
+    for kind in [
+        FollowKind::IssueComment(number),
+        FollowKind::Review(number),
+        FollowKind::ReviewComment(number),
+    ] {
+        if !pull && !matches!(kind, FollowKind::IssueComment(_)) {
+            break;
+        }
+        if let CommentSource::Repository(comments) = source {
+            let class = match kind {
+                FollowKind::IssueComment(_) => Some(CommentKind::Issue),
+                FollowKind::ReviewComment(_) => Some(CommentKind::Inline),
+                FollowKind::Review(_) => None,
+            };
+            if let Some(class) = class {
+                for (_, item) in comments
+                    .items
+                    .get(&number)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(kind, _)| *kind == class)
+                {
+                    push_built(collected, kind.build(item, repo, scheme, window_end));
+                }
+                continue;
+            }
+        }
+        let (url, paging) = match kind {
+            FollowKind::IssueComment(_) => {
+                (issue_comments_url(&base, repo, number), Paging::Backward)
+            }
+            FollowKind::Review(_) => (pull_reviews_url(&base, repo, number), Paging::Forward),
+            FollowKind::ReviewComment(_) => (
+                pull_review_comments_url(&base, repo, number),
+                Paging::Backward,
+            ),
+        };
+        let step = FollowUp {
+            url,
+            kind,
+            paging,
             base: &base,
             repo,
-        });
-        steps.push(FollowUp {
-            url: pull_review_comments_url(&base, repo, number),
-            kind: FollowKind::ReviewComment(number),
-            paging: Paging::Backward,
-            base: &base,
-            repo,
-        });
-    }
-    for step in steps {
-        let (items, stop) = read_follow_up(&step, stored, reader)?;
+        };
+        let (items, halted) = read_follow_up(&step, stored, reader)?;
+        if matches!(source, CommentSource::Item)
+            && items.iter().any(|item| !of_item(item, repo, number))
+        {
+            return Err(anyhow::Error::new(Moved));
+        }
         for item in items
             .iter()
             .filter(|item| !step.kind.stored_before(item, stored))
         {
-            push_built(collected, step.kind.build(item, repo, scheme, window_end));
+            let built = step.kind.build(item, repo, scheme, window_end);
+            // Reviews are listed whole, so one can have been submitted long before `stored`.
+            if let Built::Record(record) = &built {
+                if is_history(record.ts, stored) {
+                    collected.history.insert(record.pointer.clone());
+                }
+            }
+            push_built(collected, built);
         }
-        if stop.is_some() {
-            return Ok(stop);
+        if halted.is_some() {
+            return Ok(halted);
         }
     }
     Ok(None)
+}
+
+/// A listing of an item's comments or reviews answered one of another item: GitHub follows an
+/// item that moved, or a repository renamed, to where it is now, which can be a private
+/// repository, so nothing of the item may be stored. The caller reads the item again on the next
+/// run, whose own read of it decides whether it is gone.
+#[derive(Debug)]
+pub(super) struct Moved;
+
+impl fmt::Display for Moved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GitHub answered a comment or review of another item")
+    }
+}
+
+impl std::error::Error for Moved {}
+
+/// Whether `object`, a comment or review GitHub listed for item `number` of `repo`, says it is
+/// one of that item: its `url`, `issue_url` and `pull_request_url`, those it has, name `repo`,
+/// and the last two name `number`.
+fn of_item(object: &Value, repo: &Repo, number: u64) -> bool {
+    let place = format!("/repos/{}/{}/", repo.owner, repo.name).to_ascii_lowercase();
+    let end = format!("/{number}");
+    ["url", "issue_url", "pull_request_url"]
+        .iter()
+        .all(|field| {
+            object
+                .get(*field)
+                .and_then(Value::as_str)
+                .is_none_or(|address| {
+                    let address = address.to_ascii_lowercase();
+                    address.contains(&place) && (*field == "url" || address.ends_with(&end))
+                })
+        })
 }
 
 /// Reads changed comments when they fit in one answer. A paged filtered listing is discarded,
@@ -1563,7 +2383,43 @@ fn read_follow_up<C: GithubApi + ?Sized>(
     }
 }
 
-fn push_built(collected: &mut Collected, built: Built) {
+/// How long before the time an item is read from a message must have been written to be
+/// history. A run that reads an item changed after the window end holds the item's text for a
+/// later window, yet moves the item's read point, or its repository's cursor, to the window end,
+/// so a text or review written shortly before that point can be one no window delivered. A day
+/// covers a text held for one window or a few; one held until its opening is further than that
+/// from the next read point, after an outage or by a change in every gap, is history.
+pub(super) const HISTORY_MARGIN: chrono::Duration = chrono::Duration::days(1);
+
+/// Whether a message written at `written`, of an item read from `since`, is history: written
+/// more than [`HISTORY_MARGIN`] before then.
+pub(super) fn is_history(written: DateTime<Utc>, since: DateTime<Utc>) -> bool {
+    written
+        .checked_add_signed(HISTORY_MARGIN)
+        .is_some_and(|margin_end| margin_end < since)
+}
+
+/// Pushes `built`, the record of `item`, an issue or pull request read from `since`, and names it
+/// as history when the item was opened more than [`HISTORY_MARGIN`] before then: a deleted
+/// branch or a new label moves its `updated_at` as an edit of its text does, so its text cannot
+/// be told new.
+pub(super) fn push_item(
+    collected: &mut Collected,
+    built: Built,
+    item: &Value,
+    since: DateTime<Utc>,
+) {
+    if let Built::Record(record) = &built {
+        if item_time(item, "created_at").is_some_and(|opened| is_history(opened, since)) {
+            collected.history.insert(record.pointer.clone());
+        }
+    }
+    push_built(collected, built);
+}
+
+/// Keeps what one item became in `collected`: its record, or one more item held past the
+/// window end for a later window.
+pub(super) fn push_built(collected: &mut Collected, built: Built) {
     match built {
         Built::Record(record) => collected.records.push(*record),
         Built::Held => collected.held += 1,
@@ -1632,32 +2488,76 @@ const fn no_reserve(_items: &[Value]) -> u32 {
 #[derive(Clone, Copy)]
 pub(super) enum Stop {
     Budget,
+    RepositoryBudget,
     /// The issues feed stopped while the budget could still pay for its issues' follow-ups.
-    Truncated,
+    Truncated {
+        repository: bool,
+    },
     RateLimit,
     Throttled,
+    CommentCoverage,
+    CommentScanLimit {
+        repository: bool,
+        requests: u32,
+        single_second: bool,
+    },
 }
 
 /// What a request waits on when a stream's stop leaves its facts unread.
 impl From<Stop> for Wait {
     fn from(stop: Stop) -> Self {
         match stop {
-            Stop::Budget | Stop::Truncated => Self::RestBudget,
+            Stop::Budget | Stop::RepositoryBudget | Stop::Truncated { .. } => Self::RestBudget,
             Stop::RateLimit => Self::RestRateLimit,
             Stop::Throttled => Self::RestThrottled,
+            Stop::CommentCoverage => Self::CommentCoverage,
+            Stop::CommentScanLimit { .. } => Self::CommentScanLimit,
         }
     }
 }
 
 impl Stop {
+    pub(super) const fn count_reason(self) -> &'static str {
+        match self {
+            Self::Budget | Self::Truncated { repository: false } => "run-budget",
+            Self::RepositoryBudget | Self::Truncated { repository: true } => "repository-budget",
+            Self::RateLimit => "rest-rate-limit",
+            Self::Throttled => "rest-throttled",
+            Self::CommentCoverage => "comment-coverage",
+            Self::CommentScanLimit { .. } => "comment-scan-limit",
+        }
+    }
+
     /// Says why `stream` stopped, and where the next fetch continues: from `resume` when the
     /// run moved the feed on, or from the cursor it was given otherwise.
     fn warning(self, stream: &str, resume: Option<&str>) -> String {
         let why = match self {
             Self::Budget => "the run's request budget ran out",
-            Self::Truncated => "the run's request budget does not cover the rest of its issues",
+            Self::RepositoryBudget => "the repository's request budget ran out",
+            Self::Truncated { repository: false } => {
+                "the run's request budget does not cover the rest of its issues"
+            }
+            Self::Truncated { repository: true } => {
+                "the repository's request budget does not cover the rest of its issues"
+            }
             Self::RateLimit => "GitHub's remaining rate limit is low",
             Self::Throttled => "GitHub refused the request to protect its rate limit",
+            Self::CommentCoverage => {
+                "repository-comment-coverage-incomplete: GitHub did not establish comment coverage"
+            }
+            Self::CommentScanLimit {
+                repository,
+                requests,
+                single_second,
+            } => {
+                let budget = if repository { "repository" } else { "run" };
+                let scope = if single_second {
+                    " while checking one comment second; if this second cannot fit, it stays held"
+                } else {
+                    ""
+                };
+                return format!("{stream}: comment-scan-limit: the {budget} budget ran out after {requests} paid comment requests{scope}; its cursor is held for the next fetch");
+            }
         };
         resume.map_or_else(
             || format!("{stream}: {why}; its cursor is held for the next fetch"),
@@ -1665,10 +2565,17 @@ impl Stop {
         )
     }
 
-    /// Whether the run's own request budget stopped the stream, rather than its
-    /// installation's rate limit or GitHub's throttle.
+    /// Whether the whole-run budget stopped the stream, so the next run rotates to it.
     pub(super) const fn spent_the_budget(self) -> bool {
-        matches!(self, Self::Budget | Self::Truncated)
+        matches!(
+            self,
+            Self::Budget
+                | Self::Truncated { repository: false }
+                | Self::CommentScanLimit {
+                    repository: false,
+                    ..
+                }
+        )
     }
 }
 
@@ -1689,6 +2596,22 @@ pub(super) fn secondary_wait(
     }
     let wait = retry_after.unwrap_or(SECONDARY_WAIT);
     (wait <= MAX_WAIT).then_some(wait)
+}
+
+/// Whether a GraphQL answer says the installation's GraphQL rate limit is spent. GitHub answers
+/// a query past that limit with a `200` that carries an error of type `RATE_LIMITED`, beside
+/// `x-ratelimit-remaining: 0` (GitHub's "Rate limits and query limits for the GraphQL API",
+/// "Exceeding the rate limit"). The client reads such a `200` as an answer and keeps only its
+/// body; a `200` that names a secondary rate limit it reads as a refusal instead.
+fn rate_limited(answer: &Value) -> bool {
+    answer
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errors| {
+            errors
+                .iter()
+                .any(|error| error.get("type").and_then(Value::as_str) == Some("RATE_LIMITED"))
+        })
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1744,9 +2667,12 @@ pub(super) struct Governor {
     floor: u32,
     remaining: BTreeMap<u64, BTreeMap<String, u32>>,
     limited: Limited,
+    /// The installations whose GraphQL rate limit a pre-pass query found spent (remaining 0):
+    /// the run sends no later pre-pass query with their tokens ([`Reader::graphql`]).
+    graphql_spent: BTreeSet<u64>,
     /// Sleeps out the run's rate-limit waits and its merge-state pause: `std::thread::sleep` in
     /// a run. A test's governor records them instead, so the test reads which were taken without
-    /// a clock. The pause before an unanswered read is sent again ([`retry_after`]) is not one.
+    /// a clock. This does not include pauses for transient read failures.
     sleep: Box<dyn FnMut(Duration)>,
 }
 
@@ -1766,6 +2692,7 @@ impl Governor {
             floor,
             remaining: BTreeMap::new(),
             limited: Limited::None,
+            graphql_spent: BTreeSet::new(),
             sleep: Box::new(sleep),
         }
     }
@@ -1822,6 +2749,7 @@ impl Governor {
     /// Handles a rate refusal; returns true only when the refused request may be retried.
     fn pause(&mut self, refusal: &Throttled, retried: bool, reason: UnreadReason) -> bool {
         if refusal.remaining == Some(0) && !retried {
+            eprintln!("github: GitHub limited the request rate: the installation's budget is spent ({}, remaining 0); the source sends this installation no request until the budget resets", refusal.status);
             return false;
         }
         let wait = secondary_wait(refusal.retry_after, refusal.remaining);
@@ -1833,7 +2761,7 @@ impl Governor {
             if let Some(wait) = wait {
                 let until = chrono::Utc::now()
                     + chrono::TimeDelta::seconds(i64::try_from(wait.as_secs()).unwrap_or(60));
-                eprintln!("github: GitHub limited the request rate ({}, retry-after {}); the source waits until {}Z and sends the request once more", refusal.status, retry, until.format("%H:%M:%S"));
+                eprintln!("github: GitHub limited the request rate ({}, retry-after {}); the source waits until {}Z before sending another request", refusal.status, retry, until.format("%H:%M:%S"));
                 self.set_limit(Limited::Paused);
                 (self.sleep)(wait);
                 return true;

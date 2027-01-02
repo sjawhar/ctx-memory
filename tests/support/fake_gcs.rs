@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use anyhow::{anyhow, Context as _, Result};
@@ -65,6 +65,12 @@ struct Shared {
     generations: i64,
     /// The answer every later request of a method gets, whatever it asks.
     refusals: HashMap<String, (u16, String)>,
+    /// The gate the answer to the next write waits behind once the write is applied, as a slow
+    /// network holds it: the object has its new generation before the writer hears so.
+    write_gate: Option<Arc<Gate>>,
+    /// How many later writes are applied and then answered with nothing: the connection
+    /// closes, as a network reset or a client's timeout leaves a writer that never heard.
+    write_answers_dropped: usize,
 }
 
 /// A loopback Cloud Storage JSON API holding objects in memory.
@@ -84,11 +90,33 @@ impl FakeGcs {
         let serving = Arc::clone(&shared);
         let address = fake_http::serve("the fake storage API", move |request, _| {
             let recorded = Recorded::from_http(request);
-            let mut state = serving
-                .lock()
-                .map_err(|_| anyhow!("the fake storage API's state was poisoned"))?;
-            state.requests.push(recorded.clone());
-            Ok(route(&mut state, &recorded))
+            let (response, gate, dropped) = {
+                let mut state = serving
+                    .lock()
+                    .map_err(|_| anyhow!("the fake storage API's state was poisoned"))?;
+                state.requests.push(recorded.clone());
+                let writing = recorded.method == "POST";
+                let gate = if writing || recorded.method == "DELETE" {
+                    state.write_gate.take()
+                } else {
+                    None
+                };
+                let response = route(&mut state, &recorded);
+                let dropped = writing && state.write_answers_dropped > 0;
+                if dropped {
+                    state.write_answers_dropped -= 1;
+                }
+                (response, gate, dropped)
+            };
+            // Waited for outside the lock, so other requests are answered meanwhile.
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+            if dropped {
+                // An error closes the connection without an answer.
+                return Err(anyhow!("the fake storage API dropped a write's answer"));
+            }
+            Ok(response)
         })?;
         Ok(Self { address, shared })
     }
@@ -165,10 +193,103 @@ impl FakeGcs {
         Ok(())
     }
 
+    /// Holds the answer to the next write or removal, once it is applied, until the returned
+    /// gate is opened or dropped: the object has its new generation, or is gone, while its
+    /// writer waits to hear.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state is poisoned.
+    pub fn gate_next_write_answer(&self) -> Result<WriteGate> {
+        let gate = Arc::new(Gate::default());
+        self.lock()?.write_gate = Some(Arc::clone(&gate));
+        Ok(WriteGate(gate))
+    }
+
+    /// Applies the next `count` writes and answers each with nothing, closing the connection,
+    /// so the object has its new generation and its writer never hears it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state is poisoned.
+    pub fn drop_write_answers(&self, count: usize) -> Result<()> {
+        self.lock()?.write_answers_dropped = count;
+        Ok(())
+    }
+
+    /// Puts `content` in the object `name` at `generation`, as no client could: a test plants
+    /// an object to see how a holder reads it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state is poisoned.
+    pub fn plant(&self, name: &str, generation: i64, content: &Value) -> Result<()> {
+        self.lock()?.objects.insert(
+            name.to_owned(),
+            Object {
+                generation,
+                content: content.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    /// The generation of one object, or `None` when it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state is poisoned.
+    pub fn generation(&self, name: &str) -> Result<Option<i64>> {
+        Ok(self
+            .lock()?
+            .objects
+            .get(name)
+            .map(|object| object.generation))
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Shared>> {
         self.shared
             .lock()
             .map_err(|_| anyhow!("the fake storage API's state was poisoned"))
+    }
+}
+
+/// Whether the answer a write waits to send may go.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Gate {
+    fn open(&self) {
+        if let Ok(mut open) = self.open.lock() {
+            *open = true;
+        }
+        self.opened.notify_all();
+    }
+
+    /// Waits until the gate is open.
+    fn wait(&self) {
+        let Ok(open) = self.open.lock() else { return };
+        let _opened = self.opened.wait_while(open, |open| !*open);
+    }
+}
+
+/// The gate a write's answer waits behind ([`FakeGcs::gate_next_write_answer`]). Dropping it
+/// opens it, so a test that stops early never leaves a writer waiting.
+pub struct WriteGate(Arc<Gate>);
+
+impl WriteGate {
+    /// Lets the held answer go.
+    pub fn open(&self) {
+        self.0.open();
+    }
+}
+
+impl Drop for WriteGate {
+    fn drop(&mut self) {
+        self.0.open();
     }
 }
 

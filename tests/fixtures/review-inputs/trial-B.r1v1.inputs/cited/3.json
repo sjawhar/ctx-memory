@@ -1,1 +1,0 @@
-{"version":1,"command":"resolve","data":{"results":[{"input":"echo:C0EXAMPLE02/200","pointer":"echo:C0EXAMPLE02/200","text":"[2026-11-18T00:00:00+00:00] ada [top-level]\necho:C0EXAMPLE02/200\nI need your permission to send the completed snapshots to the partner on Thursday.","records":[{"pointer":"echo:C0EXAMPLE02/200","ts":"2026-11-18T00:00:00.000000000Z"}],"error":null}]}}

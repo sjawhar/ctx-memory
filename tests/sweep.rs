@@ -16,6 +16,8 @@ use serde_json::Value;
 mod ingest_notes;
 #[path = "sweep/ownership.rs"]
 mod ownership;
+#[path = "sweep/source_settings.rs"]
+mod source_settings;
 
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -804,15 +806,16 @@ fn starter_schema_violations(label: &str, question: &str) -> Result<Vec<(String,
         .collect())
 }
 
-/// The starter schemas take `waiting_on` as a list of names and `tracked_by` as a list of
-/// URIs, a web address or another scheme's alike.
+/// The starter schemas take `waiting_on` as a list of names and `tracked_by` as a list of URIs, a
+/// web address or another scheme's alike, and of trackers' item keys, which `ctx settle` and
+/// `ctx extract` write there.
 #[test]
-fn the_starter_schemas_take_waiting_on_names_and_tracked_by_uris() -> Result<()> {
+fn the_starter_schemas_take_waiting_on_names_and_tracked_by_uris_and_keys() -> Result<()> {
     let violations = starter_schema_violations(
         "schema-waiting-on-valid",
         &starter_question(
             "waiting_on: [Ada Lovelace, Grace Hopper]\n\
-             tracked_by: [\"https://tracker.example.com/ask/1\", \"tracker:ask/2\"]\n",
+             tracked_by: [\"https://tracker.example.com/ask/1\", \"tracker:ask/2\", \"EXAMPLE-42\"]\n",
         ),
     )?;
     assert_eq!(violations, Vec::<(String, String)>::new());
@@ -824,18 +827,44 @@ fn the_starter_schemas_take_waiting_on_names_and_tracked_by_uris() -> Result<()>
     Ok(())
 }
 
-/// A `tracked_by` entry that is not a URI is a schema violation at that entry.
+/// A `tracked_by` entry that is neither a URI nor an item key, whole, is a schema violation at that
+/// entry, in each of the three schemas that have the field.
 #[test]
-fn a_tracked_by_entry_that_is_not_a_uri_is_a_schema_violation() -> Result<()> {
-    let violations = starter_schema_violations(
-        "schema-tracked-by-not-uri",
-        &starter_question("tracked_by: [\"the budget thread\"]\n"),
-    )?;
-    let pointers: Vec<&str> = violations
-        .iter()
-        .map(|(pointer, _)| pointer.as_str())
-        .collect();
-    assert_eq!(pointers, ["/tracked_by/0"], "{violations:?}");
+fn a_tracked_by_entry_that_is_no_uri_and_no_key_is_a_schema_violation() -> Result<()> {
+    let question = starter_question(
+        "tracked_by: [the budget thread, EXAMPLE-42, example-42, see EXAMPLE-42, EXAMPLE-42b, \
+         MY_APP-7]\n",
+    );
+    let decision = question
+        .replace("type: question", "type: decision")
+        .replace("question: Who", "statement: Who");
+    let commitment = question
+        .replace("type: question", "type: commitment")
+        .replace("question: Who", "what: Who")
+        .replace("revisit_by:", "due:");
+    for (kind, record) in [
+        ("question", question),
+        ("decision", decision),
+        ("commitment", commitment),
+    ] {
+        let violations =
+            starter_schema_violations(&format!("schema-tracked-by-not-uri-{kind}"), &record)?;
+        let mut pointers: Vec<&str> = violations
+            .iter()
+            .map(|(pointer, _)| pointer.as_str())
+            .collect();
+        pointers.sort_unstable();
+        assert_eq!(
+            pointers,
+            [
+                "/tracked_by/0",
+                "/tracked_by/2",
+                "/tracked_by/3",
+                "/tracked_by/4"
+            ],
+            "{kind}: {violations:?}"
+        );
+    }
     Ok(())
 }
 
