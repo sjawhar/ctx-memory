@@ -158,16 +158,16 @@ impl PersonRule {
     /// # Errors
     ///
     /// Returns an error when the person or an agent pattern is empty, or when a signature is not
-    /// a line a text can start or end with: it is empty, starts or ends with white space, or holds a line
-    /// break or another control character.
+    /// a line a text can start or end with: it is empty, starts with `>`, starts or ends with white
+    /// space, or holds a line break or another control character.
     pub fn people(&self) -> Result<People> {
         let mut people = People::new(&self.person_login, &self.agent_logins)?;
         for signature in &self.agent_signatures {
             if last_line(signature) != Some(signature) || signature.contains(char::is_control) {
                 bail!(
                     concat!(
-                        "an agent_signatures entry must be one line with no control character ",
-                        "and no white space at either end: {:?}"
+                        "an agent_signatures entry must be one line with no control character, ",
+                        "no white space at either end and no `>` at its start: {:?}"
                     ),
                     signature
                 );
@@ -857,23 +857,25 @@ fn starts_with(line: &str, signature: &str) -> bool {
 fn first_line(text: &str) -> Option<&str> {
     text.lines()
         .find(|line| !line.trim().is_empty())
-        .and_then(uncoded)
+        .and_then(own_words)
 }
 
 /// The last line of `text` that is not blank, without the white space at its ends, and none when
-/// Markdown shows that line as code, after a tab or four spaces: it is an example of a line.
+/// Markdown shows that line as code, after a tab or four spaces, or as a quote, after `>`: it is an
+/// example of a line, or another text's.
 fn last_line(text: &str) -> Option<&str> {
     text.lines()
         .rev()
         .find(|line| !line.trim().is_empty())
-        .and_then(uncoded)
+        .and_then(own_words)
 }
 
-/// `line` without the white space at its ends, and none when Markdown shows it as code.
-fn uncoded(line: &str) -> Option<&str> {
+/// `line` without the white space at its ends, and none when Markdown shows it as code or as a
+/// quote of someone else's words.
+fn own_words(line: &str) -> Option<&str> {
     let unspaced = line.trim_start_matches(' ');
     let code = line.len() - unspaced.len() >= 4 || unspaced.starts_with('\t');
-    (!code).then(|| line.trim())
+    (!code && !unspaced.starts_with('>')).then(|| line.trim())
 }
 
 /// Slackbot's user id: Slack's own messages, a reminder among them, name it with no `bot_id`.

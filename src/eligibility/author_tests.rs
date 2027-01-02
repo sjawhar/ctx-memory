@@ -295,8 +295,8 @@ fn a_message_that_only_mentions_a_signature_is_a_person_s() -> Result<()> {
 }
 
 /// `*` in a signature stands for any run of characters, for a line that varies from post to post.
-/// Controls: a line that only holds the pattern's words, another case, a quoted line, and the
-/// pattern's line between two others.
+/// Controls: a line that only holds the pattern's words, another case, a quoted line, also for a
+/// pattern that starts with `*`, and the pattern's line between two others.
 #[test]
 fn a_star_in_a_signature_matches_the_part_of_the_line_that_varies() -> Result<()> {
     let rule = Eligibility::configured(&tree_config(&format!(
@@ -323,6 +323,14 @@ fn a_star_in_a_signature_matches_the_part_of_the_line_that_varies() -> Result<()
         ),
         (
             "Done.\nPosted by the proxy for reviewer A7.\nI took this over.",
+            AuthorKind::Person,
+        ),
+        (
+            "> *(Drafted by model 5, per Ada)*\n\nI disagree.",
+            AuthorKind::Person,
+        ),
+        (
+            "I disagree with this:\n\n > *(Drafted by model 5, per Ada)*",
             AuthorKind::Person,
         ),
     ] {
@@ -479,7 +487,15 @@ fn a_signature_signs_no_mail() -> Result<()> {
 /// A signature that no trimmed line can equal signs nothing, so the tree is refused.
 #[test]
 fn a_signature_no_line_can_equal_is_refused() -> Result<()> {
-    for bad in ["", "  ", " -- agent", "-- agent ", "a\\nb", "a\\rb"] {
+    for bad in [
+        "",
+        "  ",
+        " -- agent",
+        "-- agent ",
+        "> -- agent",
+        "a\\nb",
+        "a\\rb",
+    ] {
         let config = tree_config(&format!("{RULED}agent_signatures = [\"{bad}\"]\n"))?;
         let error = Eligibility::configured(&config)
             .err()
