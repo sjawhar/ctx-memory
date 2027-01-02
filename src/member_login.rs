@@ -141,6 +141,11 @@ pub(crate) fn run(
     port: Option<u16>,
     paste: bool,
 ) -> Result<Outcome> {
+    if std::env::var_os("CTX_SESSION_TOKEN_FILE").is_some() {
+        bail!(
+            "unset CTX_SESSION_TOKEN_FILE to sign in as a member: remote commands send that token"
+        );
+    }
     if std::env::var_os("CTX_SERVER_AUDIENCE").is_some_and(|value| !value.is_empty()) {
         bail!("unset CTX_SERVER_AUDIENCE to sign in as a member rather than as a service account");
     }
