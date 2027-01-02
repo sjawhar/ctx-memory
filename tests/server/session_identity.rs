@@ -449,19 +449,31 @@ fn assert_pod_refusals(deny: &Deny<'_>, token: &str, pod: &Value) -> Result<()> 
     deny("reports no address", token, None, Some((200, &unaddressed)))
 }
 
-/// The relay's proof and the address it names are checked before Kubernetes is asked.
-fn assert_relay_refusals(server: &Server, api: &FakeHttp, good_token: &str) -> Result<()> {
-    let addr = server.ingress_address()?;
-    let bearer = format!("Bearer {good_token}");
+/// A relay identity token with some claims changed, signed with the fixture key as Google's
+/// would be. With no change it is a valid relay token, the control for each change.
+fn relay_bearer_with<const N: usize>(fields: [(&str, Value); N]) -> Result<String> {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+    let now = chrono::Utc::now().timestamp();
+    let claims = json!({
+        "iss": support::GOOGLE_ISSUER, "aud": AUDIENCE, "sub": "100000000000000000002",
+        "email": RELAY, "email_verified": true, "iat": now, "exp": now + 3600,
+    });
+    let key = EncodingKey::from_rsa_pem(support::signing_key_pkcs1()?.as_bytes())?;
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(support::KEY_ID.to_owned());
+    let token = jsonwebtoken::encode(&header, &change_fields(&claims, fields)?, &key)?;
+    Ok(format!("Bearer {token}"))
+}
+
+type Headers = Vec<(&'static str, String)>;
+
+/// Requests that carry a valid Pod token for Pod A but no valid relay proof or address.
+fn relay_refusal_cases(good_token: &str) -> Result<Vec<(&'static str, Headers)>> {
+    let auth = ("Authorization", format!("Bearer {good_token}"));
+    let peer = ("X-Ctx-Session-Peer", ADDRESS_A.to_owned());
     let relay = relay_bearer()?;
-    let other_caller = format!(
-        "Bearer {}",
-        support::google_token(AUDIENCE, "allowed@example.com")?
-    );
-    let other_audience = format!(
-        "Bearer {}",
-        support::google_token("https://another.example.invalid", RELAY)?
-    );
+    let proof = |value: String| ("X-Ctx-Relay-Authorization", value);
+    let now = chrono::Utc::now().timestamp();
     let unsigned = format!(
         "{}.SIGNATURE_REMOVED_BY_GOOGLE",
         relay
@@ -469,6 +481,68 @@ fn assert_relay_refusals(server: &Server, api: &FakeHttp, good_token: &str) -> R
             .context("the relay fixture is a JWT")?
             .0
     );
+    let with_proof = |value: String| vec![auth.clone(), proof(value), peer.clone()];
+    Ok(vec![
+        ("no relay identity token", vec![auth.clone(), peer.clone()]),
+        (
+            "two relay identity tokens",
+            vec![
+                auth.clone(),
+                proof(relay.clone()),
+                proof(relay.clone()),
+                peer.clone(),
+            ],
+        ),
+        (
+            "the address from a caller that is not the relay",
+            with_proof(format!(
+                "Bearer {}",
+                support::google_token(AUDIENCE, "allowed@example.com")?
+            )),
+        ),
+        (
+            "a relay token for another audience",
+            with_proof(format!(
+                "Bearer {}",
+                support::google_token("https://another.example.invalid", RELAY)?
+            )),
+        ),
+        ("a relay token without its signature", with_proof(unsigned)),
+        (
+            "an expired relay token",
+            with_proof(relay_bearer_with([
+                ("/iat", json!(now - 7200)),
+                ("/exp", json!(now - 600)),
+            ])?),
+        ),
+        (
+            "a relay token whose email Google did not verify",
+            with_proof(relay_bearer_with([("/email_verified", json!(false))])?),
+        ),
+        ("no address", vec![auth.clone(), proof(relay.clone())]),
+        (
+            "two addresses",
+            vec![
+                auth.clone(),
+                proof(relay.clone()),
+                peer.clone(),
+                ("X-Ctx-Session-Peer", ADDRESS_B.to_owned()),
+            ],
+        ),
+        (
+            "an address that is no address",
+            vec![
+                auth,
+                proof(relay),
+                ("X-Ctx-Session-Peer", "worker-a".to_owned()),
+            ],
+        ),
+    ])
+}
+
+/// The relay's proof and the address it names are checked before Kubernetes is asked.
+fn assert_relay_refusals(server: &Server, api: &FakeHttp, good_token: &str) -> Result<()> {
+    let addr = server.ingress_address()?;
     let read = json!({"argv":["rules"]});
     api.json(
         REVIEW,
@@ -480,58 +554,8 @@ fn assert_relay_refusals(server: &Server, api: &FakeHttp, good_token: &str) -> R
         200,
         &pod("team-a", "worker-a", "uid-a", "ada", ADDRESS_A).to_string(),
     )?;
-    let authorization = ("Authorization", bearer.as_str());
-    for (label, headers) in [
-        (
-            "no relay identity token",
-            vec![authorization, ("X-Ctx-Session-Peer", ADDRESS_A)],
-        ),
-        (
-            "the address from a caller that is not the relay",
-            vec![
-                authorization,
-                ("X-Ctx-Relay-Authorization", other_caller.as_str()),
-                ("X-Ctx-Session-Peer", ADDRESS_A),
-            ],
-        ),
-        (
-            "a relay token for another audience",
-            vec![
-                authorization,
-                ("X-Ctx-Relay-Authorization", other_audience.as_str()),
-                ("X-Ctx-Session-Peer", ADDRESS_A),
-            ],
-        ),
-        (
-            "a relay token without its signature",
-            vec![
-                authorization,
-                ("X-Ctx-Relay-Authorization", unsigned.as_str()),
-                ("X-Ctx-Session-Peer", ADDRESS_A),
-            ],
-        ),
-        (
-            "no address",
-            vec![authorization, ("X-Ctx-Relay-Authorization", relay.as_str())],
-        ),
-        (
-            "two addresses",
-            vec![
-                authorization,
-                ("X-Ctx-Relay-Authorization", relay.as_str()),
-                ("X-Ctx-Session-Peer", ADDRESS_A),
-                ("X-Ctx-Session-Peer", ADDRESS_B),
-            ],
-        ),
-        (
-            "an address that is no address",
-            vec![
-                authorization,
-                ("X-Ctx-Relay-Authorization", relay.as_str()),
-                ("X-Ctx-Session-Peer", "worker-a"),
-            ],
-        ),
-    ] {
+    for (label, owned) in relay_refusal_cases(good_token)? {
+        let headers: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let before = api.requests()?.len();
         let reply = server.post(addr, SEARCH, &read, &headers)?;
         assert_eq!(reply.status, 401, "{label}: {}", reply.body);
@@ -546,6 +570,19 @@ fn assert_relay_refusals(server: &Server, api: &FakeHttp, good_token: &str) -> R
             "{label}: Kubernetes was asked before the relay was checked"
         );
     }
+    // The control for the changed relay tokens: the same helper with no change is accepted.
+    let control = relay_bearer_with([])?;
+    let reply = server.post(
+        addr,
+        SEARCH,
+        &read,
+        &[
+            ("Authorization", &format!("Bearer {good_token}")),
+            ("X-Ctx-Relay-Authorization", &control),
+            ("X-Ctx-Session-Peer", ADDRESS_A),
+        ],
+    )?;
+    assert_eq!(reply.status, 200, "unchanged relay token: {}", reply.body);
     Ok(())
 }
 
