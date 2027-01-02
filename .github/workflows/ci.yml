@@ -1,19 +1,32 @@
 name: ci
 # A pull request runs this workflow on its own; the release workflow calls it for the tagged
-# commit before it publishes anything. release-plz.yml starts it by hand (workflow_dispatch) on
-# the head of the release pull request it opens: the workflow's token opens that pull request,
-# and a pull request that token opens or pushes to starts its pull_request runs only once a
-# person approves them. GitHub counts no check from a run started by hand toward a required
-# check, so release-plz.yml waits for the run and sets its result on that commit as the commit
-# status `test`, the check main requires.
-on: { pull_request: {}, workflow_call: {}, workflow_dispatch: {} }
+# commit before it publishes anything. release-pr.yml calls it on the head of the release pull
+# request release-plz.yml opens, with that head as `ref`: the workflow's token opens that pull
+# request, and a pull request that token opens or pushes to starts its pull_request runs only once
+# a person approves them. The call's checks belong to the commit pushed to main, so release-pr.yml
+# sets the call's result on the head as the commit status `test`, the check main requires, with
+# main's 90 minutes as `timeout-minutes`.
+on:
+  pull_request: {}
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to check out and test; the commit the run is for when empty
+        type: string
+        default: ""
+      timeout-minutes:
+        description: How long the test job may run, in minutes
+        type: number
+        default: 360
+  workflow_dispatch: {}
 permissions:
   contents: read
 
 # A newer push to a pull request cancels that pull request's run, waiting or running: every
-# sjawhar repository shares one limit of 40 GitHub-hosted jobs at a time. release.yml's call for a
-# tag is a group of its own (its run id) and is never cancelled. It must not share the caller's
-# group, which would make the call wait for its own caller.
+# sjawhar repository shares one limit of 40 GitHub-hosted jobs at a time. A call, release.yml's for
+# a tag or release-pr.yml's for a release pull request's head, is a group of its own (its run id)
+# and is never cancelled. It must not share the caller's group, which would make the call wait for
+# its own caller.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -21,6 +34,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # GitHub's own limit, 360 minutes, unless a caller sets less; a pull request's run has no inputs.
+    timeout-minutes: ${{ inputs.timeout-minutes || 360 }}
     # Colored cargo output in the logs, which the toolchain action this job used to run turned on.
     env:
       CARGO_TERM_COLOR: always
@@ -29,6 +44,7 @@ jobs:
       # token from it; the download step below is the only step given the token.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # rust-toolchain.toml names the one Rust version that local runs, this workflow and the release
       # builds use, and this step fails when a workflow names another or installs Rust with an
@@ -47,11 +63,10 @@ jobs:
       # resolve and download new versions. cargo fmt takes no such flag and resolves nothing.
       - run: cargo clippy --locked --all-targets -- -D warnings
       # jaq and omp, for the two steps after cargo test, and jq release jq-1.7.1, for the step
-      # after them, are GitHub release assets; the root step's trial test reads its runner from
-      # tag v0.4.5, and cargo test's release-baseline recapture runs main's runner from commit
-      # 3976c6ad; the shallow checkout lacks both. This step downloads all five with the
-      # workflow's token, and only it has the token: gh through the REST API, and git with the
-      # token as a header in its environment, never on a command line. A download with no token
+      # after them, are GitHub release assets; cargo test's release-baseline recapture runs main's
+      # runner from commit 3976c6ad, which the shallow checkout lacks. This step downloads all four
+      # with the workflow's token, and only it has the token: gh through the REST API, and git with
+      # the token as a header in its environment, never on a command line. A download with no token
       # counts against the limit
       # GitHub keeps for anonymous callers, which every job on the runner's address shares, and
       # such a download of jaq was once refused with HTTP 403. Neither gh nor git retries, so each
@@ -59,7 +74,7 @@ jobs:
       # server error or a dropped connection, so a wrong asset name or a missing release fails 20
       # seconds later. Each asset is checked against its SHA-256: jaq's and jq's here, omp's the
       # one runner/omp.lock names, so a digest that does not match fails the step.
-      - name: Download jaq, jq 1.7.1, omp, tag v0.4.5 and main's commit 3976c6ad
+      - name: Download jaq, jq 1.7.1, omp and main's commit 3976c6ad
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -89,7 +104,6 @@ jobs:
             echo "::add-mask::$basic"
             export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
             export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
-            retry git fetch --no-tags --depth=1 origin +refs/tags/v0.4.5:refs/tags/v0.4.5
             retry git fetch --no-tags --depth=1 origin 3976c6ad7b7d8e34127fabd0655261ab4a31b341
           )
       - name: Start the test Postgres
@@ -129,12 +143,9 @@ jobs:
       - name: agent cycle live probe (pinned omp)
         run: CTX_TEST_OMP="$RUNNER_TEMP/omp/omp" cargo test --locked --test agent_cycle -- --ignored --skip as_root
       # run-cycle.sh checks, as ctx-agent, that the session can read every window after the
-      # marker, and thread-trial.sh hands every runner it starts a data directory of its own.
-      # Only a real second user makes those checks the kernel's, so these tests run as root,
-      # which makes ctx-agent and hands the session to it; the plain run above skips them
+      # marker. Only a real second user makes those checks the kernel's, so these tests run as
+      # root, which makes ctx-agent and hands the session to it; the plain run above skips them
       # (#[ignore]). sudo drops CI=true, so the runner names this machine a throwaway one itself.
-      # The trial's windows control runs the S1 release's runner, v0.4.5's, as the trial image
-      # does, so the test reads it from that tag, which the download step fetched.
       - name: agent cycle as root, with a real second user
         run: |
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E env CTX_TEST_THROWAWAY_MACHINE=1 $PWD/scripts/test-runner" \
@@ -145,7 +156,7 @@ jobs:
       - run: cargo run --locked -- --memory starter cite verify
       # The ingest runner ships shell scripts, and what they do with the model key and the
       # session's privileges is security-relevant, so they are checked like the Rust is: the
-      # entrypoint, the library it sources from runner/lib, the trial and its report; so are the
+      # entrypoint, the library it sources from runner/lib and the thread report; so are the
       # driver that runs the eligibility check on a copy of the data directory, the one that reads
       # how long the fetch job's runs take, the script that reads and checks the Rust version,
       # the one that starts the test Postgres, the one that starts the test ClickHouse, and the one
@@ -154,6 +165,6 @@ jobs:
       # the release baseline's capture, which sources its release.sh (-x), and the thread
       # runner's setup, which a test prepends to its own sh.
       - run: |
-          shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/remote-smoke.sh scripts/sweep-runs scripts/test-pg scripts/test-clickhouse scripts/release-pr-status
+          shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/remote-smoke.sh scripts/sweep-runs scripts/test-pg scripts/test-clickhouse scripts/release-pr-status
           shellcheck -x tests/fixtures/release-baseline/capture.sh tests/fixtures/release-baseline/release.sh
           shellcheck -s sh tests/fixtures/thread-runner.sh

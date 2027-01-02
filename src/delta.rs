@@ -784,7 +784,7 @@ fn match_arrivals(
             author_kind: AuthorKind::Unknown,
             is_reply: arrival.record.thread.is_some(),
             thread: arrival.record.thread.clone(),
-            excerpt: excerpt(&arrival.record.text),
+            excerpt: excerpt(arrival.record.words()),
             matches,
         });
     }
@@ -865,7 +865,7 @@ fn flag_matches(
                     author: arrival.record.author.clone(),
                     author_kind: AuthorKind::Unknown,
                     how: matched.how.clone(),
-                    excerpt: excerpt(&arrival.record.text),
+                    excerpt: excerpt(arrival.record.words()),
                 });
         }
     }

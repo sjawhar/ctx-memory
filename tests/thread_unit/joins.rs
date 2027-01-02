@@ -220,6 +220,88 @@ fn join_two_finds_the_records_of_the_items_a_new_message_names() -> Result<()> {
     Ok(())
 }
 
+/// Join 2 in a GitHub message, whose stream is `github:owner/repo`: `#7` is item 7 of that
+/// repository, as GitHub links it. In another repository's message it is that repository's item,
+/// in a Slack post it is none, a link's label names what the link does, and neither `step#7` nor
+/// `#70` is `#7`.
+#[test]
+fn join_two_reads_a_bare_number_as_an_item_of_the_messages_own_repository() -> Result<()> {
+    let widgets = "github:example-org/widgets#8/comment/801";
+    let gears = "github:example-org/gears#9/comment/901";
+    let slack = "slack:C0EXAMPLE05/1793372400.000100";
+    let at = "2026-11-03T09:00:00Z";
+    let comment = |pointer: &str, stream: &str, text: &str| {
+        with(
+            message(pointer, stream, at, "ada", text),
+            &json!({ "label": "comment" }),
+        )
+    };
+    let post = |text: &str| slack_post("C0EXAMPLE05", "1793372400.000100", at, "Bo", "U0BO", text);
+    let own = |text: &str| {
+        (
+            "github",
+            comment(widgets, "github:example-org/widgets", text),
+        )
+    };
+    let cases = [
+        (widgets, own("Follow-ups from #7 (ticket 12)."), true),
+        (widgets, own("(#7) is merged."), true),
+        (widgets, own("#7"), true),
+        (widgets, own("See step#7 and #70."), false),
+        (
+            widgets,
+            own("Same as [#7](https://github.com/example-org/gears/issues/7)."),
+            false,
+        ),
+        (
+            widgets,
+            own("See [#7](https://github.com/example-org/widgets/issues/7)."),
+            true,
+        ),
+        (
+            gears,
+            (
+                "github",
+                comment(gears, "github:example-org/gears", "Follow-ups from #7."),
+            ),
+            false,
+        ),
+        (slack, ("slack", post("Follow-ups from #7.")), false),
+    ];
+    for (key, new, joins) in cases {
+        let f = Fixture::new()?;
+        f.window(
+            "20261102T100000Z-0000",
+            &[(
+                "github",
+                github(ISSUE, "issue", "2026-11-01T09:00:00Z", "grace", "A crash."),
+            )],
+        )?;
+        f.record(
+            "questions/widgets.md",
+            &format!("---\ntype: question\nstatus: open\nquestion: Is it done?\nsource: {ISSUE}\n---\nAsked.\n"),
+        )?;
+        let shown = new.1.to_string();
+        f.window("20261103T100000Z-0000", &[new])?;
+        let (unit, _) = f.unit(key, &[])?;
+        if joins {
+            assert_eq!(
+                paths(&unit, "candidates")?,
+                vec!["questions/widgets.md".to_owned()],
+                "{shown}"
+            );
+            assert_eq!(
+                unit.pointer("/candidates/0/found_by"),
+                Some(&json!([{ "join": "reference", "message": key }])),
+                "{shown}"
+            );
+        } else {
+            assert!(array(&unit, "candidates")?.is_empty(), "{shown}: {unit}");
+        }
+    }
+    Ok(())
+}
+
 /// Every message that fires join 1 or join 2 is recorded, not only the first: Ana's post and
 /// her later reply in its thread both fire join 1 for the record of her earlier post in the
 /// channel, and both name the issue, so both fire join 2 for the issue's record. Check 5 lets
@@ -957,5 +1039,85 @@ fn gemini_notes_join_an_event_whose_span_holds_their_time() -> Result<()> {
         Some(&json!([{ "message": key, "zone": "UTC", "miss": "no_event" }])),
         "{unit}"
     );
+    Ok(())
+}
+
+/// The unit names the event of a transcript or of notes only when one event fits, since a new meeting
+/// record takes it: a second event at the same time leaves a transcript none, and one of the same
+/// title leaves the notes none too. The series is still found by the nearest. Control: the same event
+/// held in a second calendar is one event.
+#[test]
+fn the_unit_names_an_event_only_when_one_fits() -> Result<()> {
+    const TRANSCRIPT: &str = "1transcript00000000000000000";
+    const NOTES: &str = "1notes0000000000000000000000";
+    for (second, transcript, titled) in [
+        (None, true, true),
+        (
+            Some((
+                "gcal:primary/design0review_20261030T171500Z",
+                "Design review",
+            )),
+            false,
+            true,
+        ),
+        (
+            Some(("gcal:primary/other0sync00_20261030T171500Z", "Weekly sync")),
+            false,
+            false,
+        ),
+        (
+            Some(("gcal:team/stand0series_20261030T173000Z", "Weekly sync")),
+            true,
+            true,
+        ),
+    ] {
+        let f = Fixture::new()?;
+        standup(&f)?;
+        if let Some((pointer, title)) = second {
+            let start = if pointer.ends_with("T171500Z") {
+                "2026-10-30T17:15:00Z"
+            } else {
+                "2026-10-30T17:30:00Z"
+            };
+            f.window(
+                "20261030T171000Z-0000",
+                &[(
+                    "calendar",
+                    event(pointer, start, "2026-10-30T18:00:00Z", title),
+                )],
+            )?;
+        }
+        let at = "2026-10-30T17:35:00Z";
+        let title = "Weekly sync - 2026/10/30 10:30 PDT - Notes by Gemini";
+        f.window(
+            "20261030T190000Z-0000",
+            &[
+                (
+                    "drive",
+                    notes(TRANSCRIPT, TRANSCRIPTS, at, "Transcript", "Ada: on track."),
+                ),
+                ("drive", notes(NOTES, "drive", at, title, NOTES_TEXT)),
+            ],
+        )?;
+        for (id, named) in [(TRANSCRIPT, transcript), (NOTES, titled)] {
+            let key = format!("drive:{id}");
+            let (unit, _) = f.unit(&key, &[])?;
+            let event = unit
+                .get("events")
+                .and_then(|events| events.get(&key))
+                .and_then(|matched| matched.get("event"))
+                .and_then(Value::as_str);
+            assert_eq!(event.is_some(), named, "{second:?} {id}: {unit}");
+            assert!(
+                event.is_none_or(|event| event.ends_with("/stand0series_20261030T173000Z")),
+                "{second:?} {id}: {event:?}"
+            );
+            assert_eq!(
+                series_candidates(&unit)?,
+                own_and_earlier(),
+                "{second:?} {id}: {unit}"
+            );
+        }
+    }
     Ok(())
 }

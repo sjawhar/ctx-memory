@@ -132,8 +132,8 @@ pub struct ContextSourceConfig {
     pub timeout_secs: Option<u64>,
 }
 
-/// `[settle]` in `ctx.toml`: the rules by which `ctx settle` changes a record's status, with no
-/// model call ([`crate::settle`]). A type it names no rule for is never changed.
+/// `[settle]` in `ctx.toml`: the rules by which `ctx settle` changes a record's status
+/// ([`crate::settle`]). A type it names no rule for is never changed.
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettleConfig {
@@ -149,7 +149,7 @@ pub struct SettleConfig {
     pub open: Vec<String>,
     /// Regular expressions for the subjects that are links to a thing with no state of its own,
     /// such as a file, a tree or a commit. A record is judged on its other subjects, and one with
-    /// none left is left alone. Each is searched for in the subject, so anchor it to match a whole
+    /// none left tracks nothing. Each is searched for in the subject, so anchor it to match a whole
     /// path segment. A page under an item, such as a comment, is that item: list none.
     #[serde(default)]
     pub not_items: Vec<String>,
@@ -166,6 +166,13 @@ pub struct SettleConfig {
     /// `extract.toml`.
     #[serde(default)]
     pub meeting: Option<MeetingSettle>,
+    /// The daily pass's revisit judge ([`crate::settle`]): with it, `--daily` asks the model about
+    /// each open record, decided decision past its `revisit_by` and live metric that has newer
+    /// evidence, and may close it, track it or add a note. Without it, `--daily` judges as
+    /// `--hourly` does. Left out of the rules answer when unset, so a client older than the key
+    /// still reads a table that does not set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisit: Option<RevisitSettle>,
 }
 
 fn default_open() -> Vec<String> {
@@ -178,6 +185,19 @@ fn default_open() -> Vec<String> {
 pub struct MeetingSettle {
     /// The status a meeting whose date passed takes, such as `unconfirmed`.
     pub date_passed: String,
+}
+
+/// `revisit` in `[settle]`.
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevisitSettle {
+    /// The most days after the day of the pass that a `revisit_by` the judge sets may be.
+    #[serde(default = "default_revisit_days")]
+    pub days: u32,
+}
+
+fn default_revisit_days() -> u32 {
+    60
 }
 
 #[derive(Clone, Debug, Deserialize)]

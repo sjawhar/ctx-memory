@@ -47,7 +47,10 @@ properties:
     uniqueItems: true
     items:
       type: string
-      format: uri
+      # An address, or a tracker's item key: `ctx settle` and `ctx extract` write the key.
+      anyOf:
+        - format: uri
+        - pattern: '^[A-Z][A-Z0-9_]*-[0-9]+$'
   quote:
     type: string
     minLength: 1

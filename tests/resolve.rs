@@ -963,6 +963,79 @@ fn resolve_thread_newest_keeps_the_newest_and_counts_the_rest() -> Result<()> {
     remove_scratch(&root)
 }
 
+/// A tree whose echo source holds one thread, `echo:C0EXAMPLE01`, of two messages within one
+/// second: `old` at `.1` and `reply` at `.2` past it. A time cut to the second makes them one.
+fn fractional_fixture(root: &Path) -> Result<PathBuf> {
+    let tree = tree(root, "the first text")?;
+    sources(root)?;
+    window(
+        root,
+        "20261127T020000Z-0000",
+        "2026-11-27T02:00:00Z",
+        "unused",
+    )?;
+    let records: String = [
+        ("old", "2026-11-27T00:00:00.1Z"),
+        ("reply", "2026-11-27T00:00:00.2Z"),
+    ]
+    .into_iter()
+    .map(|(id, ts)| {
+        serde_json::json!({"source": "echo", "record": {
+            "pointer": format!("echo:C0EXAMPLE01/{id}"), "stream": "C0EXAMPLE01",
+            "thread": "echo:C0EXAMPLE01", "ts": ts, "text": "Source message"}})
+        .to_string()
+            + "\n"
+    })
+    .collect();
+    fs::write(
+        root.join("data/windows/20261127T020000Z-0000/records.jsonl"),
+        records,
+    )?;
+    Ok(tree)
+}
+
+/// `ctx resolve --json` names each record it selects by its pointer and its source time to the
+/// nanosecond: the record of one pointer, and the newest message of a thread. The fixture's two
+/// messages lie within one second, so a time cut to the second matches neither answer.
+#[test]
+fn resolve_json_projects_each_selected_records_pointer_and_source_time() -> Result<()> {
+    let root = scratch("fractional-times")?;
+    let tree = fractional_fixture(&root)?;
+    let state = root.join("state");
+    let mut answers = Vec::new();
+    for args in [
+        &["echo:C0EXAMPLE01/old"][..],
+        &["--thread", "--newest", "1", "echo:C0EXAMPLE01"],
+    ] {
+        answers.push(thread_run(
+            &tree,
+            &state,
+            &[&["--json", "resolve"][..], args].concat(),
+        )?);
+    }
+    remove_scratch(&root)?;
+    for (out, expected) in answers.iter().zip([
+        serde_json::json!([{"pointer": "echo:C0EXAMPLE01/old", "ts": "2026-11-27T00:00:00.100000000Z"}]),
+        serde_json::json!([{"pointer": "echo:C0EXAMPLE01/reply", "ts": "2026-11-27T00:00:00.200000000Z"}]),
+    ]) {
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let result = data(out)?;
+        assert_eq!(
+            result.pointer("/results/0/records"),
+            Some(&expected),
+            "{result}"
+        );
+        assert!(
+            result
+                .pointer("/results/0/text")
+                .and_then(Value::as_str)
+                .is_some(),
+            "{result}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn resolve_thread_newest_bounds_a_long_thread() -> Result<()> {
     let root = scratch("github-long")?;

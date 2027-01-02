@@ -66,6 +66,7 @@ pub(super) fn collect_source_result(
         streams: results,
         warnings,
         error,
+        history,
         ..
     } = outcome;
     // What the window says of the run is settled, and the job log's lines are written, before
@@ -99,12 +100,19 @@ pub(super) fn collect_source_result(
     }
     index.confirm(data, &fetched)?;
     let held = index.unchanged(&fetched)?;
+    // A message written before its item is read from is history unless a window delivered it.
+    let history = fetched
+        .iter()
+        .map(|record| Ok(history.contains(&record.pointer) && !index.delivered(&record.pointer)?))
+        .collect::<Result<Vec<_>>>()?;
     let WindowRecords {
         records,
         repeated,
         copies,
-    } = window_records(&fetched, &held)?;
+        history,
+    } = window_records(&fetched, &held, &history)?;
     warn_of_repeats(&spec.id, repeated, copies, &mut collected.warnings);
+    warn_of_history(&spec.id, history, &mut collected.warnings);
 
     let mut streams = BTreeMap::new();
     for (stream, outcome) in &results {
@@ -190,6 +198,17 @@ fn warn_of_repeats(
     for (stream, count) in copies {
         warnings.push(format!(
             "source {source} stream {stream}: {count} record(s) repeated a version of a message the source sent more than once in this fetch and are not written again"
+        ));
+    }
+}
+
+/// Warns, by stream of the source `source`, of the messages written before their item was read
+/// from that no earlier window delivered and that nothing new of their item came with
+/// (`history`), which the window does not hold.
+fn warn_of_history(source: &str, history: BTreeMap<String, usize>, warnings: &mut Vec<String>) {
+    for (stream, count) in history {
+        warnings.push(format!(
+            "source {source} stream {stream}: {count} message(s) were written before their item was read from, and no earlier window delivered them, so they are not new and are not stored"
         ));
     }
 }

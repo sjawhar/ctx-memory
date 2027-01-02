@@ -232,7 +232,7 @@ fn healthz_reports_the_loaded_tree() -> Result<()> {
 
 /// The protocol version this release's server speaks, pinned as the wire carries it, so a
 /// release that changes it changes these tests too.
-const PROTOCOL: &str = "6";
+const PROTOCOL: &str = "8";
 
 /// The server names its protocol version in `/healthz` and in `X-Ctx-Protocol` on every answer,
 /// a refusal and an unknown path among them, so a deployment and a client can each read it
@@ -250,7 +250,7 @@ fn healthz_and_every_answer_name_the_server_s_protocol_version() -> Result<()> {
     remove_fixture(&tree)?;
 
     assert_eq!(health.status, 200, "{}", health.body);
-    assert_eq!(health.field("protocol")?, &json!(6), "{}", health.body);
+    assert_eq!(health.field("protocol")?, &json!(8), "{}", health.body);
     assert_eq!(anonymous.status, 401, "{}", anonymous.body);
     assert_eq!(unknown.0, 404);
     for (what, status, protocol) in [
@@ -283,7 +283,7 @@ fn the_protocol_route_names_the_version_at_either_door_without_an_identity() -> 
 
     for (door, reply) in [("tailnet", &tailnet), ("identity-token", &ingress)] {
         assert_eq!(reply.status, 200, "{door}: {}", reply.body);
-        assert_eq!(reply.body, json!({ "protocol": 6 }), "{door}");
+        assert_eq!(reply.body, json!({ "protocol": 8 }), "{door}");
         assert_eq!(reply.protocol.as_deref(), Some(PROTOCOL), "{door}");
     }
     let lines = request_lines(&printed)?;
@@ -324,7 +324,7 @@ fn the_ready_route_answers_at_either_door_without_an_identity() -> Result<()> {
         assert_eq!(reply.status, 200, "{door}: {}", reply.body);
         assert_eq!(
             reply.body,
-            json!({ "ready": true, "protocol": 6 }),
+            json!({ "ready": true, "protocol": 8 }),
             "{door}"
         );
         assert_eq!(reply.protocol.as_deref(), Some(PROTOCOL), "{door}");
@@ -386,10 +386,10 @@ fn ready_answers_503_while_the_index_build_runs_and_200_after() -> Result<()> {
         "while the build is held: {}",
         building.body
     );
-    assert_eq!(building.body, json!({ "ready": false, "protocol": 6 }));
+    assert_eq!(building.body, json!({ "ready": false, "protocol": 8 }));
     assert_eq!(building.protocol.as_deref(), Some(PROTOCOL));
     assert_eq!(built.status, 200, "once the build is free: {}", built.body);
-    assert_eq!(built.body, json!({ "ready": true, "protocol": 6 }));
+    assert_eq!(built.body, json!({ "ready": true, "protocol": 8 }));
     let lines = request_lines(&printed)?;
     let [first, .., last] = lines.as_slice() else {
         anyhow::bail!("fewer than two request lines: {}", printed.join("\n"));
@@ -437,9 +437,20 @@ fn lease_env(keys: &support::fake_http::FakeHttp) -> Result<Vec<(String, String)
 /// Starts a server whose ingress listener trusts the fixture key set, with the write lease
 /// every Cloud Run copy holds.
 fn ingress_server(tree: &std::path::Path, keys: &support::fake_http::FakeHttp) -> Result<Server> {
+    ingress_server_with_member_audience(tree, keys, None)
+}
+
+fn ingress_server_with_member_audience(
+    tree: &std::path::Path,
+    keys: &support::fake_http::FakeHttp,
+    audience: Option<&str>,
+) -> Result<Server> {
     keys.json("/certs", 200, support::JWKS)?;
     let certs = keys.url("/certs");
-    let lease = lease_env(keys)?;
+    let mut lease = lease_env(keys)?;
+    if let Some(audience) = audience {
+        lease.push(("CTX_SERVER_MEMBER_AUDIENCE".to_owned(), audience.to_owned()));
+    }
     Server::start_with_env(
         tree,
         &[
@@ -481,6 +492,71 @@ fn ingress_refuses_a_principal_outside_the_allow_list() -> Result<()> {
         "unexpected body: {}",
         reply.body
     );
+    Ok(())
+}
+
+const MEMBER_AUDIENCE: &str = "1234567890-fixture.apps.googleusercontent.com";
+
+#[test]
+fn ingress_rejects_the_wrong_member_audience() -> Result<()> {
+    let tree = fixture_tree("server-member-audience")?;
+    let keys = support::fake_http::FakeHttp::start()?;
+    let server = ingress_server_with_member_audience(&tree, &keys, Some(MEMBER_AUDIENCE))?;
+    let request = json!({ "argv": ["rules"] });
+    let post = |audience| {
+        let token = support::google_token(audience, "member@example.com")?;
+        server.post(
+            server.ingress_address()?,
+            "/v1/command",
+            &request,
+            &[("Authorization", &format!("Bearer {token}"))],
+        )
+    };
+    let wrong = post("1234567890-unrelated.apps.googleusercontent.com")?;
+    let member = post(MEMBER_AUDIENCE)?;
+    let machine = post(AUDIENCE)?;
+    drop(server);
+    remove_fixture(&tree)?;
+
+    assert_eq!(wrong.status, 401, "unexpected body: {}", wrong.body);
+    assert_eq!(member.status, 200, "unexpected body: {}", member.body);
+    assert_eq!(machine.status, 200, "unexpected body: {}", machine.body);
+    Ok(())
+}
+
+#[test]
+fn ingress_member_login_ignores_a_forged_login_header() -> Result<()> {
+    let tree = fixture_tree("server-member-forged-login")?;
+    let keys = support::fake_http::FakeHttp::start()?;
+    let mut server = ingress_server_with_member_audience(&tree, &keys, Some(MEMBER_AUDIENCE))?;
+    let address = server.ingress_address()?;
+    let request = json!({ "argv": ["rules"] });
+    let forged = ("Tailscale-User-Login", "other-member@example.com");
+    let anonymous = server.post(address, "/v1/command", &request, &[forged])?;
+    let token = support::google_token(MEMBER_AUDIENCE, "member@example.com")?;
+    let member = server.post(
+        address,
+        "/v1/command",
+        &request,
+        &[forged, ("Authorization", &format!("Bearer {token}"))],
+    )?;
+    let logs = server.stop_and_read_stdout()?;
+    drop(server);
+    remove_fixture(&tree)?;
+
+    assert_eq!(anonymous.status, 401, "unexpected body: {}", anonymous.body);
+    assert_eq!(member.status, 200, "unexpected body: {}", member.body);
+    let requests = request_lines(&logs)?;
+    assert!(
+        requests.iter().any(|line| {
+            line.get("command") == Some(&json!("rules"))
+                && line.get("caller") == Some(&json!("member@example.com"))
+        }),
+        "request log did not identify the signed member: {requests:?}"
+    );
+    assert!(requests
+        .iter()
+        .all(|line| line.get("caller") != Some(&json!("other-member@example.com"))));
     Ok(())
 }
 

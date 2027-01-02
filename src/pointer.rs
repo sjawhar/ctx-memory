@@ -28,6 +28,7 @@ pub struct Found {
 }
 
 /// Registered pointer schemes with strict parsers for built-in source schemes.
+#[derive(Clone)]
 pub struct Schemes {
     schemes: BTreeSet<String>,
     /// Configured GitHub schemes that use the GitHub pointer grammar.

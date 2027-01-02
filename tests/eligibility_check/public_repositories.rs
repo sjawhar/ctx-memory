@@ -91,6 +91,7 @@ fn an_unreadable_public_repository_makes_the_driver_unknown_beside_healthy_rows(
                 None,
             )
             .env("CTX_GITHUB_API", api.url(""))
+            .env("CTX_GITHUB_EVENTS_URL", support::fake_lane::url()?)
             .env(
                 "CTX_CREDENTIAL_GITHUB_APP",
                 support::fake_github::FakeGithub::app_credential(),

@@ -23,7 +23,7 @@ use crate::source::slack::Mentions;
 use crate::store::{Keep, Store};
 use crate::tree::{Doc, Tree};
 
-pub(crate) use evidence::{long_enough, quote_holds};
+pub(crate) use evidence::{long_enough, plain, quote_holds, quote_starts};
 pub use lookup::Reach;
 use lookup::{resolve_with_live, Lookup, ResolutionMode};
 use provenance::verify_pointers;

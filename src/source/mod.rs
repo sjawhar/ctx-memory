@@ -171,6 +171,11 @@ pub enum Message {
         /// without it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stopped: bool,
+        /// The pointers of the stream's records written more than a day before the time their
+        /// item is read from ([`SourceOutcome::history`]). Only a built-in source names them, so
+        /// they are never read from or written to a protocol line.
+        #[serde(skip)]
+        history: BTreeSet<String>,
     },
     /// Ends a planned stream that the source no longer covers, without moving its cursor.
     StreamRetired { stream: String },
@@ -326,6 +331,19 @@ pub fn open(spec: &SourceConfig, scheme: &str) -> Result<Box<dyn Source>> {
 #[must_use]
 pub(crate) fn builtin_ops(kind: &str) -> Option<&'static [Op]> {
     builtin(kind).map(|source| source.ops)
+}
+
+/// What a built-in source of `kind` is taken to store when no hello has declared it, which
+/// [`crate::resolve`] reads: Slack, Gmail, Drive, GitHub and Matrix keep the text their API
+/// returned, and the Calendar source renders an event. A kind no built-in source has is not
+/// one of these: what such a source keeps is known only from the verbatim declaration its
+/// fetch writes, so this is no answer about it.
+///
+/// The five kinds are also the five schemes, so the same answer holds for a scheme with no
+/// configured source.
+#[must_use]
+pub(crate) fn stores_verbatim(kind: &str) -> bool {
+    matches!(kind, "slack" | "gmail" | "drive" | "github" | "matrix")
 }
 
 /// Resolves the pointer scheme assigned to a configured source.
@@ -781,6 +799,23 @@ pub fn emit_stream_with_stop<W: Into<Warning>>(
     stopped: bool,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
+    emit_stream_with_history(stream, collected, stopped, BTreeSet::new(), sink)
+}
+
+/// Emits a fetch stream as [`emit_stream_with_stop`] does, and names on its successful end the
+/// pointers of its records written more than a day before the time their item is read from
+/// (`history`).
+///
+/// # Errors
+///
+/// Returns an error when the sink cannot accept a message.
+pub fn emit_stream_with_history<W: Into<Warning>>(
+    stream: &str,
+    collected: Result<(Vec<W>, Vec<Record>, String)>,
+    stopped: bool,
+    history: BTreeSet<String>,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+) -> Result<()> {
     match collected {
         Ok((warnings, records, cursor)) => {
             for warning in warnings {
@@ -795,6 +830,7 @@ pub fn emit_stream_with_stop<W: Into<Warning>>(
                 cursor: Some(cursor),
                 error: None,
                 stopped,
+                history,
             })
         }
         Err(error) => sink(Message::StreamEnd {
@@ -803,6 +839,7 @@ pub fn emit_stream_with_stop<W: Into<Warning>>(
             cursor: None,
             error: Some(format!("{error:#}")),
             stopped: false,
+            history: BTreeSet::new(),
         }),
     }
 }
@@ -843,6 +880,12 @@ pub struct SourceOutcome {
     /// streams the session marked failed for it ([`crate::lag`]).
     #[serde(skip)]
     pub hello: bool,
+    /// The pointers of the records a built-in source sent that were written more than a day
+    /// before the time their item is read from ([`Message::StreamEnd`]'s `history`), which the
+    /// fetch keeps only where a window delivered their message before, or as context beside a new
+    /// message of the same item. Empty for every other source.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub history: BTreeSet<String>,
 }
 
 impl SourceOutcome {
@@ -869,6 +912,7 @@ pub struct Session<'a> {
     records: Vec<Record>,
     streams: BTreeMap<String, StreamResult>,
     warnings: Vec<SourceWarning>,
+    history: BTreeSet<String>,
 }
 
 impl<'a> Session<'a> {
@@ -886,6 +930,7 @@ impl<'a> Session<'a> {
             records: Vec::new(),
             streams: BTreeMap::new(),
             warnings: Vec::new(),
+            history: BTreeSet::new(),
         }
     }
 
@@ -923,15 +968,20 @@ impl<'a> Session<'a> {
                 cursor,
                 error,
                 stopped,
-            } => self.accept_stream_end(
-                stream,
-                Some(StreamResult {
-                    status,
-                    cursor,
-                    error,
-                    stopped: stopped && status == StreamStatus::Ok,
-                }),
-            ),
+                history,
+            } => {
+                let accepted = self.accept_stream_end(
+                    stream,
+                    Some(StreamResult {
+                        status,
+                        cursor,
+                        error,
+                        stopped: stopped && status == StreamStatus::Ok,
+                    }),
+                )?;
+                self.history.extend(history);
+                Ok(accepted)
+            }
             Message::StreamRetired { stream } => self.accept_stream_end(stream, None),
         }
     }
@@ -951,6 +1001,7 @@ impl<'a> Session<'a> {
                 error: Some(error),
                 unlisted: false,
                 hello: false,
+                history: BTreeSet::new(),
             };
         }
         if let Some(error) = run_error.as_deref() {
@@ -966,6 +1017,7 @@ impl<'a> Session<'a> {
             error: run_error,
             unlisted: self.unlisted,
             hello: true,
+            history: self.history,
         }
     }
 

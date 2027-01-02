@@ -304,6 +304,18 @@ pub struct RestCounts {
     compare: u32,
     #[serde(skip_serializing_if = "zero")]
     other: u32,
+    /// Issue searches, which find the configured person's items outside the repositories the
+    /// source lists ([`super::outside`]).
+    #[serde(skip_serializing_if = "zero")]
+    search: u32,
+    /// Pages of the configured person's public activity list ([`super::outside`]).
+    #[serde(skip_serializing_if = "zero")]
+    user_events: u32,
+    /// Reads of a repository the person's items are in, which say whether it is public
+    /// ([`super::outside`]). They are counted here, not by URL, since the client reads a
+    /// repository with a call of its own, not a page.
+    #[serde(skip_serializing_if = "zero")]
+    repository: u32,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes the field by reference.
@@ -326,18 +338,44 @@ impl RestCounts {
             self.commits,
             self.compare,
             self.other,
+            self.search,
+            self.user_events,
+            self.repository,
         ]
         .into_iter()
         .sum()
     }
 
-    /// Pagination links can name the same repository by numeric ID rather than owner and name.
+    /// Counts one read of a repository the person's items are in.
+    pub(super) fn count_repository(&mut self) {
+        self.repository += 1;
+    }
+
+    /// Pagination links can name the same repository by numeric ID rather than owner and name,
+    /// and the person's activity list by the person's numeric ID (`user/<id>/events/public`).
     pub(super) fn charge(&mut self, url: &str) {
         let path = url
             .split_once("://")
             .and_then(|(_, authority)| authority.split_once('/'))
             .map_or("", |(_, path)| path);
-        let mut parts = path.split('?').next().unwrap_or_default().split('/');
+        let route = path.split('?').next().unwrap_or_default();
+        let mut segments = route.split('/');
+        while let Some(segment) = segments.next() {
+            let rest: Vec<&str> = segments.clone().collect();
+            match (segment, rest.as_slice()) {
+                ("search", ["issues"]) => {
+                    self.search += 1;
+                    return;
+                }
+                ("users" | "user", [_, "events", "public"]) => {
+                    self.user_events += 1;
+                    return;
+                }
+                ("repos" | "repositories", _) => break,
+                _ => {}
+            }
+        }
+        let mut parts = route.split('/');
         let count = loop {
             let skip = match parts.next() {
                 Some("repos") => 2,
@@ -375,6 +413,43 @@ impl RestCounts {
     }
 }
 
+impl std::ops::AddAssign for RestCounts {
+    fn add_assign(&mut self, other: Self) {
+        let Self {
+            issue_feed,
+            issue_comments,
+            reviews,
+            review_comments,
+            repository_issue_comments,
+            repository_review_comments,
+            comment_parent,
+            branch_rules,
+            commit_status,
+            commits,
+            compare,
+            other: others,
+            search,
+            user_events,
+            repository,
+        } = other;
+        self.issue_feed += issue_feed;
+        self.issue_comments += issue_comments;
+        self.reviews += reviews;
+        self.review_comments += review_comments;
+        self.repository_issue_comments += repository_issue_comments;
+        self.repository_review_comments += repository_review_comments;
+        self.comment_parent += comment_parent;
+        self.branch_rules += branch_rules;
+        self.commit_status += commit_status;
+        self.commits += commits;
+        self.compare += compare;
+        self.other += others;
+        self.search += search;
+        self.user_events += user_events;
+        self.repository += repository;
+    }
+}
+
 /// One line the source logs to standard error.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
@@ -394,6 +469,19 @@ pub enum Event {
         #[serde(rename = "graphql-items")]
         graphql_items: u32,
         stopped: Option<&'static str>,
+    },
+    /// The run reads an installed repository, or a public one the event store serves, through
+    /// the REST feed, and why the lane cannot serve it.
+    RestFeed {
+        stream: String,
+        why: &'static str,
+    },
+    /// The run reads a public repository the event store serves from the store, and holds the
+    /// cursor its stream was given, and why: the run cannot tell that the store still receives
+    /// the repository. No REST feed is read, so this is no `rest-feed`.
+    CursorHeld {
+        stream: String,
+        why: &'static str,
     },
     /// The comment scan hit a paid REST limit before certifying the window.
     CommentScanLimit {
@@ -433,6 +521,8 @@ impl Event {
             Self::ReviewRequest(_) => "review-request",
             Self::RepositoryRetired { .. } => "repository-retired",
             Self::RequestCounts { .. } => "request-counts",
+            Self::RestFeed { .. } => "rest-feed",
+            Self::CursorHeld { .. } => "cursor-held",
             Self::RepositoryCommentFallback { .. } => "repository-comment-fallback",
             Self::RepositoryCommentSecondHeld { .. } => "repository-comment-second-held",
             Self::CommentScanLimit { .. } => "comment-scan-limit",

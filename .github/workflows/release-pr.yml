@@ -1,0 +1,146 @@
+name: release-pr
+# release-plz.yml's job release-pr calls this workflow on each push to main, one run at a time:
+# that job's concurrency group holds until every job here has ended, so the release pull request's
+# update, its test and its status never overlap those of another push, and a newer push replaces
+# one that waits.
+#
+# The job release-pr opens or updates the release pull request and sets the commit status `test`,
+# the check main requires, pending on its head. The job ci calls ci.yml on that head. The job status
+# sets `test` from the call's result, whatever became of it: passed, failed, cancelled, ran past its
+# 90 minutes, or never started. This run's checks belong to the commit pushed to main, never to the
+# release pull request's head, and the pull request's own runs start only once a person approves
+# them, so the head's `test` is the commit status these two jobs set (scripts/release-pr-status).
+# Each job names the permissions it needs: only release-pr and status may set a status, and the
+# called ci.yml jobs may only read the repository.
+on:
+  workflow_call: {}
+
+permissions: {}
+
+jobs:
+  # Checks out main as it is when the job starts, and goes on only while that is still this run's
+  # push, so the head is built on the commit whose ci.yml the job ci calls.
+  release-pr:
+    runs-on: ubuntu-latest
+    permissions:
+      # contents: write pushes the release branch and the package.json commit; pull-requests:
+      # write opens and updates the pull request; statuses: write sets `test` pending on its head.
+      contents: write
+      pull-requests: write
+      statuses: write
+    # The release pull request's head, once `test` is pending on it: empty when release-plz left
+    # no pull request or the pending status could not be set, and then nothing after this job runs.
+    outputs:
+      sha: ${{ steps.pending.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      # A run whose push main has moved past (it started late or was run again) changes nothing;
+      # the newer push's run, before or after it, does the rest, unless that push asked GitHub to
+      # start no run (scripts/release-pr-status says why).
+      - name: This run's push is main's tip
+        id: tip
+        run: scripts/release-pr-status tip
+      - name: Install the Rust of rust-toolchain.toml
+        if: steps.tip.outputs.tip == 'true'
+        run: |
+          rustup toolchain install --no-self-update
+          rustup show active-toolchain
+      - name: Open or update the release pull request
+        id: release-plz
+        if: steps.tip.outputs.tip == 'true'
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release-pr
+          version: 0.5.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      # release.yml refuses a tag whose package.json names another version than Cargo.toml, and
+      # omp reports package.json's version as the plugin's. release-plz moves Cargo.toml and
+      # Cargo.lock only, and writes its branch again from main on each run, so each run sets
+      # package.json's version line on the branch release-plz left, in a commit of its own, and
+      # changes nothing else in the file. git reaches GitHub with the token as a header in its
+      # environment, never in its config or on a command line, as ci.yml's download step does.
+      - name: package.json names the release pull request's version
+        id: package
+        if: steps.tip.outputs.tip == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.release-plz.outputs.pr }}
+        run: |
+          branch="$(printf '%s' "$PR" | jq -r '.head_branch // empty')"
+          if [ -z "$branch" ]; then
+            echo "release-plz left no release pull request"
+            exit 0
+          fi
+          basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          git fetch --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+          git switch --detach "origin/$branch"
+          crate="$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          package="$(jq -r .version package.json)"
+          if [ -z "$crate" ]; then
+            echo "Cargo.toml on $branch names no [package] version" >&2
+            exit 1
+          fi
+          if [ "$crate" = "$package" ]; then
+            echo "package.json on $branch already names version $crate"
+          else
+            sed -i "s/^  \"version\": \"${package//./\\.}\",\$/  \"version\": \"$crate\",/" package.json
+            test "$(jq -r .version package.json)" = "$crate"
+            test "$(git diff --numstat -- package.json)" = "$(printf '1\t1\tpackage.json')"
+            git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit --quiet -m "chore: package.json names version $crate" -- package.json
+            git push --quiet origin "HEAD:refs/heads/$branch"
+            echo "package.json on $branch now names version $crate"
+          fi
+          printf 'branch=%s\nsha=%s\n' "$branch" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: "`test` is pending on the release pull request's head"
+        id: pending
+        if: steps.package.outputs.branch != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.package.outputs.sha }}
+        run: |
+          scripts/release-pr-status pending
+          printf 'sha=%s\n' "$SHA" >> "$GITHUB_OUTPUT"
+
+  # ci.yml on the release pull request's head, with main's 90 minutes to finish. GitHub runs the
+  # ci.yml of this run's push, which release-pr built the head on, so it is the head's ci.yml too.
+  ci:
+    needs: release-pr
+    if: needs.release-pr.outputs.sha != ''
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.release-pr.outputs.sha }}
+      timeout-minutes: 90
+    permissions:
+      contents: read
+
+  # Runs whatever became of the call, even when it never started or the run was cancelled, and its
+  # steps too, so `test` never stays pending; exits 1 when ci.yml did not pass.
+  status:
+    needs: [release-pr, ci]
+    if: always() && needs.release-pr.outputs.sha != ''
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: always()
+        with:
+          persist-credentials: false
+      - name: "`test` on the release pull request's head is ci.yml's result"
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # The commit the call checked out, passed on from release-pr and never read again.
+          SHA: ${{ needs.release-pr.outputs.sha }}
+          RESULT: ${{ needs.ci.result }}
+        run: scripts/release-pr-status "$RESULT"

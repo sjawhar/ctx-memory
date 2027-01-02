@@ -63,6 +63,20 @@ pub struct Source<'u> {
     pub own: bool,
 }
 
+impl Source<'_> {
+    /// Whether a record may quote this message.
+    ///
+    /// The built-in Calendar source renders an event, and declares its records not verbatim, so
+    /// the single writer refuses every quote of one, whatever its tier. Each of the other
+    /// built-in sources stores the text its API returned, and an external source declares for
+    /// itself what it stores, so a quote of either is written as it always was: a message with
+    /// no kind is quoted too, rather than losing the quote on a fact the unit did not give.
+    #[must_use]
+    pub fn checkable(&self) -> bool {
+        self.facts.kind != Some("calendar")
+    }
+}
+
 /// Every pointer the unit gives a text for: its messages and its cited excerpts.
 #[must_use]
 pub fn sources(unit: &Unit) -> BTreeMap<&str, Source<'_>> {
@@ -90,6 +104,28 @@ pub fn sources(unit: &Unit) -> BTreeMap<&str, Source<'_>> {
         );
     }
     sources
+}
+
+/// A time at or after `pointer` was written, the earliest `sources` show; none for a Calendar event,
+/// which carries the time it starts. A GitHub issue or pull request carries the time of its last
+/// change, and closing one with a comment dates it a second after that comment, but it is older than
+/// each of its own comments.
+#[must_use]
+pub fn written_by(sources: &BTreeMap<&str, Source<'_>>, pointer: &str) -> Option<DateTime<Utc>> {
+    let source = sources.get(pointer)?;
+    if source.facts.kind == Some("calendar") {
+        return None;
+    }
+    sources
+        .iter()
+        .filter(|(other, _)| {
+            other
+                .strip_prefix(pointer)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .map(|(_, own)| own.ts)
+        .chain([source.ts])
+        .min()
 }
 
 /// Every pointer `record` cites: its first source, its quotes of the thread and its other

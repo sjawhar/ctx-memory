@@ -365,6 +365,28 @@ impl std::fmt::Display for Unauthorized {
 
 impl std::error::Error for Unauthorized {}
 
+/// GitHub's `410 Gone`, which it answers for an issue deleted after the token could see it.
+/// Every caller reads it as the failure it is; one that reads a single item can tell from it
+/// that the item is gone ([`is_gone`]).
+#[derive(Debug)]
+pub struct Gone(String);
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Gone {}
+
+/// Whether `error` is GitHub's `410 Gone` ([`Gone`]), whatever context it carries.
+#[must_use]
+pub fn is_gone(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(<dyn std::error::Error + 'static>::is::<Gone>)
+}
+
 #[derive(Debug)]
 struct OptionalPermissionsRefused;
 
@@ -601,7 +623,8 @@ impl Listing {
 pub enum RepositoryRead {
     /// GitHub answered with the repository, as it names it now, and whether it is private.
     Found { repo: Repo, private: bool },
-    /// GitHub refused the read with `403` or `404`: the token cannot see the repository.
+    /// GitHub refused the read for good ([`refuses`]): the token cannot see the repository, or
+    /// the law blocks it.
     Refused(StatusCode),
     /// GitHub gave no verdict on the repository, as this says: it refused the read to protect a
     /// rate limit, or failed it. A later read may get one.
@@ -641,7 +664,8 @@ pub struct Page {
     pub next: Option<String>,
     /// The `rel="last"` URL from the `Link` header, which a listing paged by page number names.
     pub last: Option<String>,
-    /// This reply was not a complete array listing, even if it named no next page.
+    /// This reply was not a complete listing, even if it named no next page: an answer that is
+    /// not an array, other than a search, or a search GitHub says is incomplete.
     pub incomplete_listing: bool,
     /// How many entries a comparison or combined-status response holds.
     pub total: Option<u64>,
@@ -1015,7 +1039,7 @@ impl GithubClient {
             let refusal = throttle_details(status, &headers);
             return Err(anyhow::Error::new(refusal));
         }
-        if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
+        if refuses(status) {
             return Ok(RepositoryRead::Refused(status));
         }
         if !status.is_success() {
@@ -1124,15 +1148,18 @@ impl GithubClient {
             });
         }
         if !status.is_success() {
-            bail!("GitHub answered {status} {}, to GET {url}", excerpt(&body));
+            return Err(refusal(status, &body, url));
         }
         let Payload {
             items,
             total,
             combined_status,
+            search_incomplete,
         } = page_payload(&body, url)?;
         let next = link(&headers, "next");
-        let incomplete_listing = !body.is_array() || invalid_listing_links(&headers);
+        // A search answer is an object, which is complete when GitHub says its search was.
+        let incomplete_listing =
+            search_incomplete.unwrap_or(!body.is_array()) || invalid_listing_links(&headers);
         Ok(Page {
             items,
             next,
@@ -1250,6 +1277,8 @@ struct Payload {
     items: Vec<Value>,
     total: Option<u64>,
     combined_status: bool,
+    /// For a search answer, whether GitHub says its results are incomplete.
+    search_incomplete: Option<bool>,
 }
 
 fn page_payload(body: &Value, url: &str) -> Result<Payload> {
@@ -1258,6 +1287,7 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
             items: items.clone(),
             total: None,
             combined_status: false,
+            search_incomplete: None,
         });
     }
     if let (Some(items), Some(total)) = (
@@ -1268,6 +1298,7 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
             items: items.clone(),
             total: Some(total),
             combined_status: false,
+            search_incomplete: None,
         });
     }
     if let (Some(items), Some(total), Some("pending" | "success" | "failure" | "error")) = (
@@ -1279,7 +1310,28 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
             items: items.clone(),
             total: Some(total),
             combined_status: true,
+            search_incomplete: None,
         });
+    }
+    // `GET /search/issues` answers its page's items beside how many it found, and whether its
+    // search ran out of time before it looked at everything it holds.
+    if url
+        .split('?')
+        .next()
+        .is_some_and(|path| path.ends_with("/search/issues"))
+    {
+        if let (Some(items), Some(total), Some(incomplete)) = (
+            body.get("items").and_then(Value::as_array),
+            body.get("total_count").and_then(Value::as_u64),
+            body.get("incomplete_results").and_then(Value::as_bool),
+        ) {
+            return Ok(Payload {
+                items: items.clone(),
+                total: Some(total),
+                combined_status: false,
+                search_incomplete: Some(incomplete),
+            });
+        }
     }
     // `GET /issues/{number}` provides the same fields as an entry in the issues listing.
     if url.rsplit_once('/').is_some_and(|(path, number)| {
@@ -1293,6 +1345,7 @@ fn page_payload(body: &Value, url: &str) -> Result<Payload> {
             items: vec![body.clone()],
             total: None,
             combined_status: false,
+            search_incomplete: None,
         });
     }
     bail!("GitHub answered an unrecognized page body, to GET {url}")
@@ -1524,6 +1577,27 @@ fn parse_repo(item: &Value) -> Option<Repo> {
     })
 }
 
+/// Whether GitHub's answer `status` to a repository read refuses it for good: `403` or `404`
+/// when the token cannot see the repository, and `451` when the law blocks it. A later read may
+/// answer any other status differently.
+pub(crate) fn refuses(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+    )
+}
+
+/// The error for GitHub's answer `status`, which is no success, with an excerpt of its `body`,
+/// to GET `url`: [`Gone`] for `410 Gone`, which a caller reading one item can tell apart.
+pub(crate) fn refusal(status: StatusCode, body: &Value, url: &str) -> anyhow::Error {
+    let words = format!("GitHub answered {status} {}, to GET {url}", excerpt(body));
+    if status == StatusCode::GONE {
+        anyhow::Error::new(Gone(words))
+    } else {
+        anyhow::Error::msg(words)
+    }
+}
+
 fn excerpt(body: &Value) -> String {
     let text = body
         .get("message")
@@ -1618,6 +1692,32 @@ mod tests {
         Ok(())
     }
 
+    /// A search answer is an object whose `items` are the page's items and whose
+    /// `incomplete_results` says whether GitHub searched everything it holds.
+    #[test]
+    fn a_search_answer_is_read_as_its_items_and_says_whether_it_is_complete() -> anyhow::Result<()>
+    {
+        let url = "https://api.github.com/search/issues?q=involves%3Aexample-person&per_page=100";
+        let item = serde_json::json!({"id": 8, "number": 3});
+        for incomplete in [false, true] {
+            let body = serde_json::json!({
+                "total_count": 41, "incomplete_results": incomplete, "items": [item]
+            });
+            let payload = super::page_payload(&body, url)?;
+            assert_eq!(payload.items, vec![item.clone()]);
+            assert_eq!(payload.total, Some(41));
+            assert_eq!(payload.search_incomplete, Some(incomplete));
+        }
+        // Control: an object of that shape from another listing is not taken for a search.
+        let body = serde_json::json!({"total_count": 1, "incomplete_results": false, "items": []});
+        assert!(super::page_payload(
+            &body,
+            "https://api.github.com/repos/example-org/tasks/issues"
+        )
+        .is_err());
+        Ok(())
+    }
+
     #[test]
     fn a_graphql_200_secondary_limit_is_throttled() {
         let body =
@@ -1632,6 +1732,41 @@ mod tests {
             .is_some_and(
                 |throttle| throttle.retry_after.is_none() && throttle.remaining.is_none()
             )));
+    }
+
+    /// GitHub's `410 Gone` reads as gone, in the words any refusal has, under any context;
+    /// another refusal does not.
+    /// A repository read GitHub answers `403`, `404` or `451` is refused for good; any other
+    /// status may be answered differently later.
+    #[test]
+    fn a_repository_read_is_refused_by_403_404_and_451_alone() -> anyhow::Result<()> {
+        for (status, refused) in [
+            (403, true),
+            (404, true),
+            (451, true),
+            (429, false),
+            (500, false),
+            (502, false),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status)?;
+            assert_eq!(super::refuses(status), refused, "{status}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_410_reads_as_gone_and_another_refusal_does_not() {
+        let body = serde_json::json!({"message": "Gone"});
+        let url = "https://api.github.com/repos/example-org/tasks/issues/5";
+        let gone = super::refusal(StatusCode::GONE, &body, url);
+        assert!(
+            gone.to_string().starts_with("GitHub answered 410 Gone"),
+            "{gone}"
+        );
+        assert!(super::is_gone(&gone), "{gone}");
+        assert!(super::is_gone(&gone.context("reading an item")));
+        let failed = super::refusal(StatusCode::INTERNAL_SERVER_ERROR, &body, url);
+        assert!(!super::is_gone(&failed), "{failed}");
     }
 
     #[test]

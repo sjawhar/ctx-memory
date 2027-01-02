@@ -1,6 +1,7 @@
 //! `run-cycle.sh settle` runs the settle pass on its own, under a lease role of its own and a time
-//! budget: the hourly pass once each UTC hour, and, while the daily pass is enabled, the daily
-//! slice of each UTC hour since the last one that ran, the hour a run crosses into among them.
+//! budget: the hourly pass once each UTC hour, and, with `CTX_SETTLE_DAILY=1`, the daily slice of
+//! each UTC hour since the last one that ran, the hour a run crosses into among them, each after
+//! the run's first only with the time a slice needs left.
 //! Each stamp is written only after its run exits 0, and a pass that fails or runs out of time
 //! says why and fails the run, keeping every record it already wrote.
 
@@ -16,19 +17,33 @@ const START: i64 = 1_797_674_400;
 
 /// How a stand-in `ctx` behaves: the status it exits with, the seconds it sleeps first, and
 /// whether its first daily run moves the stand-in clock on an hour, as a run that crosses an hour
-/// would see it.
+/// would see it; whether `CTX_SETTLE_DAILY` turns the daily pass on; and the job's timeout, when
+/// it has one.
 #[derive(Clone, Copy)]
 struct StandIn {
     status: u8,
     sleep: u32,
     crosses_an_hour: bool,
+    daily: bool,
+    job_timeout: Option<u32>,
 }
 
 const PASSES: StandIn = StandIn {
     status: 0,
     sleep: 0,
     crosses_an_hour: false,
+    daily: false,
+    job_timeout: None,
 };
+
+/// [`PASSES`] with the daily pass on.
+const DAILY: StandIn = StandIn {
+    daily: true,
+    ..PASSES
+};
+
+/// The seconds a slice after a run's first needs left, in these runs.
+const SLICE: u32 = 1200;
 
 /// Runs the runner's `settle_records` under `set -eu`, as the settle pass does, with a stand-in
 /// `ctx` that logs its arguments to `root/calls`, a stand-in clock that `date -u +%s` reads from
@@ -93,6 +108,7 @@ fn settle_records(root: &Path, stand_in: StandIn, budget: u32) -> Result<Output>
     )?;
     let mut functions = String::new();
     for name in [
+        "read_settle_left",
         "run_settle",
         "settle_hour",
         "settle_stamped",
@@ -101,20 +117,24 @@ fn settle_records(root: &Path, stand_in: StandIn, budget: u32) -> Result<Output>
         functions.push_str(&script_function(name)?);
         functions.push('\n');
     }
-    Command::new("sh")
-        .arg("-c")
+    let mut run = Command::new("sh");
+    run.arg("-c")
         .arg(format!(
-            "set -eu\njob_started_at=$(date -u +%s)\nJOB_RESERVE_SECONDS=180\nSETTLE_SECONDS={budget}\n{functions}\
+            "set -eu\njob_started_at=$(date -u +%s)\nJOB_RESERVE_SECONDS=180\nSETTLE_SECONDS={budget}\nSETTLE_SLICE_SECONDS={SLICE}\n{functions}\
              if settle_records; then echo settled; else echo 'not settled'; fi\n"
         ))
         .env("CTX_DATA_DIR", root.join("data"))
+        .env("CTX_SETTLE_DAILY", if stand_in.daily { "1" } else { "" })
         .env_remove("CTX_JOB_TIMEOUT_SECONDS")
         .env(
             "PATH",
             format!("{}:{}", bin.display(), std::env::var("PATH")?),
         )
-        .output()
-        .context("running settle_records")
+        ;
+    if let Some(seconds) = stand_in.job_timeout {
+        run.env("CTX_JOB_TIMEOUT_SECONDS", seconds.to_string());
+    }
+    run.output().context("running settle_records")
 }
 
 /// The argument lists the stand-in `ctx` was run with, one a run.
@@ -189,9 +209,9 @@ fn the_hourly_settle_runs_once_each_utc_hour() -> Result<()> {
     result
 }
 
-/// While `settle/daily-enabled` exists, the daily pass runs the slice of each UTC hour since the
-/// hour its stamp names, oldest first, at most a day of them, and the current hour's alone when
-/// there is no stamp; without the file it runs none.
+/// With `CTX_SETTLE_DAILY=1`, the daily pass runs the slice of each UTC hour since the
+/// hour its stamp names, oldest first, and the current hour's alone when there is no stamp;
+/// without the setting it runs none.
 #[test]
 fn the_daily_settle_runs_each_hours_slice_since_the_last() -> Result<()> {
     let root = scratch("settle-daily-stamp")?;
@@ -204,8 +224,7 @@ fn the_daily_settle_runs_each_hours_slice_since_the_last() -> Result<()> {
             calls(&root)?
         );
 
-        std::fs::write(root.join("data/settle/daily-enabled"), "")?;
-        settle_records(&root, PASSES, 1800)?;
+        settle_records(&root, DAILY, 1800)?;
         let daily = |root: &Path| -> Result<Vec<String>> {
             Ok(calls(root)?
                 .into_iter()
@@ -220,7 +239,7 @@ fn the_daily_settle_runs_each_hours_slice_since_the_last() -> Result<()> {
         let stamp = root.join("data/settle/daily");
         ensure!(std::fs::read_to_string(&stamp)?.trim() == hour(0)?, "stamp");
 
-        settle_records(&root, PASSES, 1800)?;
+        settle_records(&root, DAILY, 1800)?;
         ensure!(
             daily(&root)?.len() == 1,
             "ran twice in one hour: {:?}",
@@ -228,7 +247,7 @@ fn the_daily_settle_runs_each_hours_slice_since_the_last() -> Result<()> {
         );
 
         std::fs::write(&stamp, format!("{}\n", hour(-3)?))?;
-        settle_records(&root, PASSES, 1800)?;
+        settle_records(&root, DAILY, 1800)?;
         ensure!(
             daily(&root)?
                 == [
@@ -254,13 +273,12 @@ fn a_run_that_crosses_an_hour_runs_that_hours_slice_too() -> Result<()> {
     let root = scratch("settle-daily-cross")?;
     let result = (|| -> Result<()> {
         std::fs::create_dir_all(root.join("data/settle"))?;
-        std::fs::write(root.join("data/settle/daily-enabled"), "")?;
         std::fs::write(root.join("data/settle/daily"), format!("{}\n", hour(-1)?))?;
         let run = settle_records(
             &root,
             StandIn {
                 crosses_an_hour: true,
-                ..PASSES
+                ..DAILY
             },
             100_000,
         )?;
@@ -283,6 +301,160 @@ fn a_run_that_crosses_an_hour_runs_that_hours_slice_too() -> Result<()> {
     result
 }
 
+/// A slice after the run's first starts only with the time a slice needs left, of the settle
+/// budget or of the job's timeout less its reserve of 180 s, whichever ends first: here the first
+/// takes an hour of 4,700 s, which leaves 1,100 s of the 1,200 s a slice needs. The run leaves the
+/// next slice to the next run, says so, and ends well.
+#[test]
+fn a_later_slice_waits_for_the_next_run_when_too_little_time_is_left() -> Result<()> {
+    for (name, budget, job_timeout) in [
+        ("settle-daily-wait", 4700, None),
+        ("settle-daily-wait-job", 100_000, Some(4880)),
+    ] {
+        let root = scratch(name)?;
+        let result = (|| -> Result<()> {
+            std::fs::create_dir_all(root.join("data/settle"))?;
+            std::fs::write(root.join("data/settle/daily"), format!("{}\n", hour(-1)?))?;
+            let stand_in = StandIn {
+                crosses_an_hour: true,
+                job_timeout,
+                ..DAILY
+            };
+            let run = settle_records(&root, stand_in, budget)?;
+            ensure!(stdout(&run).ends_with("settled\n"), "{}", shown(&run));
+            ensure!(
+                stdout(&run).contains(&format!(
+                    "run-cycle: settle: the daily slice of {} waits for the next run: 1100 s are \
+                     left of the settle budget, and a slice needs 1200",
+                    hour(1)?
+                )),
+                "{}",
+                shown(&run)
+            );
+            ensure!(
+                logged(&root, "timeouts")?
+                    == [
+                        "--foreground 4700 ctx settle --hourly",
+                        "--foreground 4700 ctx settle --daily --slice 10"
+                    ],
+                "{:?}",
+                logged(&root, "timeouts")?
+            );
+            ensure!(
+                std::fs::read_to_string(root.join("data/settle/daily"))?.trim() == hour(0)?,
+                "stamp"
+            );
+
+            settle_records(&root, DAILY, 1100)?;
+            ensure!(
+                calls(&root)?.last().map(String::as_str) == Some("settle --daily --slice 11"),
+                "the next run did not start the slice as its first: {:?}",
+                calls(&root)?
+            );
+            Ok(())
+        })();
+        remove_scratch(&root)?;
+        result?;
+    }
+    Ok(())
+}
+
+/// The budget the runner ships holds an hourly pass and a slice of the length it asks for.
+#[test]
+fn the_settle_budget_holds_an_hourly_pass_and_a_slice() -> Result<()> {
+    let script = runner("lib/settle.sh")?;
+    let seconds = |name: &str| -> Result<u32> {
+        script
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .with_context(|| format!("settle.sh sets no {name}"))?
+            .parse()
+            .with_context(|| format!("{name} is no number"))
+    };
+    let (budget, slice) = (seconds("SETTLE_SECONDS")?, seconds("SETTLE_SLICE_SECONDS")?);
+    ensure!(
+        slice >= 4200 && budget >= slice + 1200,
+        "{budget} s for a run and {slice} s for a slice"
+    );
+    Ok(())
+}
+
+/// The first slice of a daily pass that has no stamp yet, when it fails, is tried again by a run
+/// of a later hour, before that hour's own.
+#[test]
+fn a_first_slice_that_fails_is_tried_again_in_a_later_hour() -> Result<()> {
+    let root = scratch("settle-daily-first")?;
+    let result = (|| -> Result<()> {
+        settle_records(&root, StandIn { status: 2, ..DAILY }, 1800)?;
+        std::fs::write(root.join("clock"), format!("{}\n", START + 3600))?;
+        settle_records(&root, DAILY, 1800)?;
+        let daily: Vec<String> = calls(&root)?
+            .into_iter()
+            .filter(|call| call.contains("--daily"))
+            .collect();
+        ensure!(
+            daily
+                == [
+                    "settle --daily --slice 10",
+                    "settle --daily --slice 10",
+                    "settle --daily --slice 11"
+                ],
+            "{daily:?}"
+        );
+        Ok(())
+    })();
+    remove_scratch(&root)?;
+    result
+}
+
+/// A slice that fails when the daily pass is a day late is tried again by the next run, as the one
+/// of the same hour a day on, and is not left out for a later slice. However many days late the
+/// pass is, it goes on with the slice after the one its stamp names, up to the current hour's.
+#[test]
+fn a_slice_a_day_late_is_not_left_out() -> Result<()> {
+    let root = scratch("settle-daily-late")?;
+    let result = (|| -> Result<()> {
+        let stamp = root.join("data/settle/daily");
+        std::fs::create_dir_all(root.join("data/settle"))?;
+        let daily = |root: &Path| -> Result<Vec<String>> {
+            Ok(calls(root)?
+                .into_iter()
+                .filter(|call| call.contains("--daily"))
+                .collect())
+        };
+
+        std::fs::write(&stamp, format!("{}\n", hour(-24)?))?;
+        settle_records(&root, StandIn { status: 2, ..DAILY }, 1800)?;
+        std::fs::write(root.join("clock"), format!("{}\n", START + 3600))?;
+        settle_records(&root, DAILY, 1800)?;
+        ensure!(
+            daily(&root)? == ["settle --daily --slice 11", "settle --daily --slice 11"],
+            "{:?}",
+            daily(&root)?
+        );
+        ensure!(std::fs::read_to_string(&stamp)?.trim() == hour(1)?, "stamp");
+
+        std::fs::write(&stamp, format!("{}\n", hour(-74)?))?;
+        settle_records(&root, DAILY, 1800)?;
+        ensure!(
+            daily(&root)?
+                == [
+                    "settle --daily --slice 11",
+                    "settle --daily --slice 11",
+                    "settle --daily --slice 09",
+                    "settle --daily --slice 10",
+                    "settle --daily --slice 11",
+                ],
+            "{:?}",
+            daily(&root)?
+        );
+        ensure!(std::fs::read_to_string(&stamp)?.trim() == hour(1)?, "stamp");
+        Ok(())
+    })();
+    remove_scratch(&root)?;
+    result
+}
+
 /// A pass that fails says so on a `run-cycle: settle failed:` line, writes no stamp, starts no
 /// later slice, and fails the run; the next run tries it again.
 #[test]
@@ -290,16 +462,8 @@ fn a_failed_settle_fails_the_run_and_writes_no_stamp() -> Result<()> {
     let root = scratch("settle-failed")?;
     let result = (|| -> Result<()> {
         std::fs::create_dir_all(root.join("data/settle"))?;
-        std::fs::write(root.join("data/settle/daily-enabled"), "")?;
         std::fs::write(root.join("data/settle/daily"), format!("{}\n", hour(-3)?))?;
-        let failed = settle_records(
-            &root,
-            StandIn {
-                status: 2,
-                ..PASSES
-            },
-            1800,
-        )?;
+        let failed = settle_records(&root, StandIn { status: 2, ..DAILY }, 1800)?;
         let stderr = String::from_utf8_lossy(&failed.stderr);
         ensure!(
             stdout(&failed).ends_with("not settled\n"),
@@ -327,7 +491,7 @@ fn a_failed_settle_fails_the_run_and_writes_no_stamp() -> Result<()> {
             "a failed pass wrote a stamp"
         );
 
-        let next = settle_records(&root, PASSES, 1800)?;
+        let next = settle_records(&root, DAILY, 1800)?;
         ensure!(stdout(&next).ends_with("settled\n"), "{}", shown(&next));
         ensure!(calls(&root)?.len() == 6, "{:?}", calls(&root)?);
         Ok(())
@@ -388,7 +552,7 @@ fn the_settle_pass_runs_alone_under_its_own_lease() -> Result<()> {
     let script = runner("run-cycle.sh")?;
     ensure!(
         script.contains("\n1:settle) settle_only=true ;;\n")
-            && script.contains("\n[ \"$settle_only\" = true ] || check_model_settings\n"),
+            && script.contains("\ncheck_model_settings\n"),
         "no settle mode"
     );
     ensure!(
@@ -410,10 +574,10 @@ fn the_settle_pass_runs_alone_under_its_own_lease() -> Result<()> {
     );
     ensure!(
         script.matches("\tsettle_records").count() == 1
-            && script
-                .get(alone..pending)
-                .is_some_and(|between| between.contains("\tsettle_records")),
-        "settle_records runs outside the settle pass"
+            && script.get(alone..pending).is_some_and(|between| {
+                between.contains("\tgive_ctx_the_model_credential\n\tsettle_records")
+            }),
+        "settle_records runs outside the settle pass, or with no model credential"
     );
     ensure!(
         script_function("run_settle")?.contains("timeout --foreground"),

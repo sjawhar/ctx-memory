@@ -176,12 +176,18 @@ fn window_records_writes_each_version_of_a_message_once() -> Result<()> {
         edited,
         parent,
     ];
+    let none = vec![false; fetched.len()];
     let WindowRecords {
         records,
         repeated,
         copies,
-    } = window_records(&fetched, &vec![false; fetched.len()])?;
-    let clean = window_records(fetched.get(..2).context("two records")?, &[false, false])?;
+        ..
+    } = window_records(&fetched, &none, &none)?;
+    let clean = window_records(
+        fetched.get(..2).context("two records")?,
+        &[false, false],
+        &[false, false],
+    )?;
 
     assert_eq!(
         records
@@ -384,4 +390,275 @@ fn an_error_is_a_fixed_line_in_the_window_and_said_once_in_the_job_log() {
             format!("ctx fetch: not in the window: source echo: error: {failed}").as_str(),
         ]
     );
+}
+
+/// The stream of the records the history tests fetch, and the pointers of an old pull request,
+/// two of its reviews, a comment on it and another old item of the same repository.
+const TASKS: &str = "github:example-org/tasks";
+const PULL: &str = "github:example-org/tasks#40";
+const APPROVAL: &str = "github:example-org/tasks#40/review/4001";
+const BOT_REVIEW: &str = "github:example-org/tasks#40/review/4002";
+const NEW_COMMENT: &str = "github:example-org/tasks#40/comment/4101";
+const OTHER_ITEM: &str = "github:example-org/tasks#41";
+
+/// A data directory and a state directory of their own, removed with it.
+struct Share {
+    root: std::path::PathBuf,
+    data: DataDir,
+    state: StateDir,
+}
+
+impl Share {
+    fn new(label: &str) -> Result<Self> {
+        let root = std::env::temp_dir().join(format!(
+            "ctx-memory-fetch-{label}-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).with_context(|| format!("creating {}", root.display()))?;
+        let data = DataDir::new(root.join("data"));
+        std::fs::create_dir_all(data.windows())?;
+        Ok(Self {
+            state: StateDir::new(root.join("state")),
+            data,
+            root,
+        })
+    }
+
+    /// Publishes a completed window `id` in which the GitHub source delivered `records` as new.
+    fn delivered(&self, id: &str, records: &[Record]) -> Result<()> {
+        let dir = self.data.windows().join(id);
+        std::fs::create_dir_all(&dir)?;
+        let end = crate::windows::WindowId::parse(id)?.time()?;
+        let manifest = crate::windows::Manifest {
+            version: 1,
+            window: id.to_owned(),
+            generated_at: end,
+            window_end: end,
+            sources: BTreeMap::new(),
+            warnings: Vec::new(),
+            exit_status: crate::windows::Status::Ok,
+            replay_of: None,
+            replay_cohort: None,
+        };
+        std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
+        let mut jsonl = Vec::new();
+        for record in records {
+            serde_json::to_writer(
+                &mut jsonl,
+                &crate::windows::SourcedRecord {
+                    source: "github".to_owned(),
+                    record: record.clone(),
+                },
+            )?;
+            jsonl.push(b'\n');
+        }
+        std::fs::write(dir.join("records.jsonl"), jsonl)?;
+        std::fs::write(dir.join("rendered.md"), b"# window\n")?;
+        Ok(())
+    }
+
+    /// What the fetch keeps for its window of `records`, which the GitHub source sent naming
+    /// `history` as written before their item is read from, given the windows of this share:
+    /// the records, and the window's warnings.
+    fn fetch(&self, records: Vec<Record>, history: &[&str]) -> Result<(Vec<Record>, Vec<String>)> {
+        let config: TreeConfig = toml::from_str(
+            "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\n",
+        )?;
+        let spec = config
+            .sources
+            .first()
+            .context("the tree names its source")?;
+        let mut index = FetchIndex::open(&self.data, &self.state)?;
+        index.catch_up(&self.data)?;
+        let outcome = crate::source::SourceOutcome {
+            records,
+            streams: BTreeMap::from([(
+                TASKS.to_owned(),
+                crate::source::StreamResult {
+                    status: crate::source::StreamStatus::Ok,
+                    cursor: Some("2026-10-27T00:00:00Z".to_owned()),
+                    error: None,
+                    stopped: false,
+                },
+            )]),
+            warnings: Vec::new(),
+            verbatim: None,
+            error: None,
+            unlisted: false,
+            hello: true,
+            history: history
+                .iter()
+                .map(|pointer| (*pointer).to_owned())
+                .collect(),
+        };
+        let mut collected = super::collect::Collected::default();
+        super::collect::collect_source_result(
+            spec,
+            super::sources::SourceRun {
+                cursors: BTreeMap::new(),
+                discovered: Vec::new(),
+                outcome,
+            },
+            &mut collected,
+            &self.data,
+            &mut index,
+            &Exclusion::default(),
+            &Eligibility::off(),
+        )?;
+        Ok((
+            collected
+                .records
+                .into_iter()
+                .map(|sourced| sourced.record)
+                .collect(),
+            collected.warnings,
+        ))
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A GitHub message at `pointer` with `text` and `label`.
+fn message(pointer: &str, label: &str, text: &str) -> Record {
+    let mut message = record(pointer, label, "ada", json!({"author_type": "User"}));
+    text.clone_into(&mut message.text);
+    message
+}
+
+/// Each record of a window as its pointer, and whether it is only context.
+fn kept(records: &[Record]) -> Vec<(&str, bool)> {
+    records
+        .iter()
+        .map(|record| (record.pointer.as_str(), record.context))
+        .collect()
+}
+
+/// An old pull request whose only change is its deleted branch: the source sends its text and
+/// its reviews as history, and the store holds none of them, so the window holds nothing of
+/// it, and warns how many it left out.
+#[test]
+fn history_the_store_does_not_hold_is_not_stored_when_nothing_of_its_item_is_new() -> Result<()> {
+    let share = Share::new("history-alone")?;
+    let (records, warnings) = share.fetch(
+        vec![
+            message(PULL, "pull_request", "the pull request body"),
+            message(APPROVAL, "APPROVED", "looks right"),
+            message(BOT_REVIEW, "COMMENTED", "lint passed"),
+        ],
+        &[PULL, APPROVAL, BOT_REVIEW],
+    )?;
+    assert_eq!(kept(&records), []);
+    assert!(
+        warnings.iter().any(|warning| warning.contains(&format!(
+            "stream {TASKS}: 3 message(s) were written before their item was read from"
+        ))),
+        "{warnings:?}"
+    );
+    Ok(())
+}
+
+/// An old pull request with one new comment: the comment arrives, and the text and the reviews
+/// the store does not hold go beside it as context, so none of them is new. History of another
+/// item, with nothing new of its own, is not stored.
+#[test]
+fn history_beside_a_new_message_of_its_item_is_context() -> Result<()> {
+    let share = Share::new("history-context")?;
+    let (records, _) = share.fetch(
+        vec![
+            message(PULL, "pull_request", "the pull request body"),
+            message(APPROVAL, "APPROVED", "looks right"),
+            message(BOT_REVIEW, "COMMENTED", "lint passed"),
+            message(NEW_COMMENT, "comment", "is this still wanted?"),
+            message(OTHER_ITEM, "issue", "an old issue"),
+        ],
+        &[PULL, APPROVAL, BOT_REVIEW, OTHER_ITEM],
+    )?;
+    assert_eq!(
+        kept(&records),
+        [
+            (PULL, true),
+            (APPROVAL, true),
+            (BOT_REVIEW, true),
+            (NEW_COMMENT, false)
+        ]
+    );
+    Ok(())
+}
+
+/// A pull request the store holds that was merged with its text edited arrives as its changed
+/// version, and the review the store never held goes beside it as context. Control: merged with
+/// its text unchanged, it is delivered again unchanged and left out, as before this rule, since
+/// a version is its text, title, label and author, not its state; with nothing new on the item,
+/// the review is not stored either.
+#[test]
+fn a_stored_pull_request_merged_with_its_text_edited_arrives_as_changed() -> Result<()> {
+    let share = Share::new("history-merged")?;
+    share.delivered(
+        "20261026T120000Z-0000",
+        &[message(PULL, "pull_request", "the pull request body")],
+    )?;
+    let merged = |text: &str| {
+        let mut pull = message(PULL, "pull_request", text);
+        pull.raw = json!({"author_type": "User", "state": "closed"});
+        pull
+    };
+    let fetched = |text: &str| {
+        share.fetch(
+            vec![
+                merged(text),
+                message(BOT_REVIEW, "COMMENTED", "lint passed"),
+            ],
+            &[PULL, BOT_REVIEW],
+        )
+    };
+
+    let (edited, _) = fetched("the pull request body, as merged")?;
+    let (unchanged, warnings) = fetched("the pull request body")?;
+
+    assert_eq!(kept(&edited), [(PULL, false), (BOT_REVIEW, true)]);
+    assert_eq!(
+        edited.first().map(|pull| pull.text.as_str()),
+        Some("the pull request body, as merged")
+    );
+    assert_eq!(kept(&unchanged), []);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("1 message(s) were delivered again unchanged")),
+        "{warnings:?}"
+    );
+    Ok(())
+}
+
+/// A review the store holds that was dismissed arrives as its changed version, though it was
+/// submitted before the item is read from, and the review the store never held goes beside it
+/// as context. The pull request's text, which the store holds unchanged, is left out.
+#[test]
+fn a_stored_review_that_is_dismissed_arrives_as_changed() -> Result<()> {
+    let share = Share::new("history-dismissed")?;
+    share.delivered(
+        "20261026T120000Z-0000",
+        &[
+            message(PULL, "pull_request", "the pull request body"),
+            message(APPROVAL, "APPROVED", "looks right"),
+        ],
+    )?;
+    let (records, _) = share.fetch(
+        vec![
+            message(PULL, "pull_request", "the pull request body"),
+            message(APPROVAL, "DISMISSED", "looks right"),
+            message(BOT_REVIEW, "COMMENTED", "lint passed"),
+        ],
+        &[PULL, APPROVAL, BOT_REVIEW],
+    )?;
+    assert_eq!(kept(&records), [(APPROVAL, false), (BOT_REVIEW, true)]);
+    assert_eq!(
+        records.first().and_then(|review| review.label.as_deref()),
+        Some("DISMISSED")
+    );
+    Ok(())
 }

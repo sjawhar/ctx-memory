@@ -63,9 +63,8 @@ pub(super) fn pointers_of(list: Option<&Value>) -> Vec<String> {
 /// A fetch before 0.4.4 that read the person's comment twice wrote it as two records and two
 /// entries of the window's delta. The thread view of `ctx pending --threads` and of
 /// `ctx delta --threads` names it once among the thread's new pointers and delivers it once, from
-/// its window; `ctx delta --threads` lists it once among the delta's messages, the count
-/// `runner/thread-trial.sh` takes of a window; and the thread's stored messages, in the views and
-/// in `ctx thread`, count it once.
+/// its window; `ctx delta --threads` lists it once among the delta's messages; and the thread's
+/// stored messages, in the views and in `ctx thread`, count it once.
 #[test]
 fn the_thread_view_lists_a_message_the_window_holds_twice_once() -> Result<()> {
     let fixture = Fixture::new("threads-twice", false)?;

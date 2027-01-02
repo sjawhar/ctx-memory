@@ -186,6 +186,7 @@ fn fill_both(name: &str, api: &support::fake_http::FakeHttp) -> Result<String> {
             None,
         )
         .env("CTX_GITHUB_API", api.url(""))
+        .env("CTX_GITHUB_EVENTS_URL", support::fake_lane::url()?)
         .env(
             "CTX_CREDENTIAL_GITHUB_APP",
             support::fake_github::FakeGithub::app_credential(),

@@ -146,6 +146,90 @@ fn a_token_is_minted_for_the_server_it_is_sent_to() -> Result<()> {
     Ok(())
 }
 
+/// An identity token lasts an hour, and one client may run longer. A request the server answers
+/// `401` was not carried out, so the client mints a token again and sends that request once more
+/// with it. Control: when the metadata server still gives the same token, the `401` ends the
+/// request with no second send.
+#[test]
+fn a_token_the_server_no_longer_takes_is_minted_again() -> Result<()> {
+    let refusal = "<html><head><title>401 Unauthorized</title></head></html>";
+    for (second, sends, exit) in [("token-two", 2, 0), ("token-one", 1, 2)] {
+        let server = FakeHttp::start()?;
+        server.json("/v1/command", 401, refusal)?;
+        server.then_json("/v1/command", 200, &answered())?;
+        let metadata = metadata("token-one")?;
+        metadata.then_json(IDENTITY, 200, second)?;
+        let origin = server.url("");
+        let client = search(&[
+            ("CTX_SERVER", &origin),
+            ("CTX_SERVER_AUDIENCE", &origin),
+            ("GCE_METADATA_HOST", &metadata.address().to_string()),
+        ])?;
+        let sent: Vec<Option<String>> = server
+            .requests()?
+            .into_iter()
+            .map(|request| request.headers.get("authorization").cloned())
+            .collect();
+        assert_eq!(client.exit_code, exit, "{second}: {}", client.stderr);
+        assert_eq!(sent.len(), sends, "{second}: {sent:?}");
+        assert_eq!(
+            sent.last().cloned().flatten(),
+            Some(format!("Bearer {second}")),
+            "{second}"
+        );
+        assert_eq!(metadata.hits(IDENTITY)?, 2, "{second}");
+        if exit != 0 {
+            assert!(
+                client.stderr.contains("401 Unauthorized"),
+                "{}",
+                client.stderr
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A write is sent again after a `401` as well, since the server did nothing with it, and once
+/// only: a second `401` ends it.
+#[test]
+fn a_write_the_server_answers_401_is_sent_once_more_with_a_new_token() -> Result<()> {
+    for taken in [true, false] {
+        let server = FakeHttp::start()?;
+        server.json("/v1/records/put", 401, "<html></html>")?;
+        if taken {
+            let committed = json!({ "commit": "c0ffee" }).to_string();
+            server.then_json("/v1/records/put", 200, &committed)?;
+        }
+        let metadata = metadata("token-one")?;
+        metadata.then_json(IDENTITY, 200, "token-two")?;
+        metadata.then_json(IDENTITY, 200, "token-three")?;
+        let origin = server.url("");
+        let client = run_client(
+            &["record", "put", "decisions/example.md", "-"],
+            Some("---\ntype: decision\n---\nExample.\n"),
+            &[
+                ("CTX_SERVER", &origin),
+                ("CTX_SERVER_AUDIENCE", &origin),
+                ("GCE_METADATA_HOST", &metadata.address().to_string()),
+            ],
+        )?;
+        let sent: Vec<Option<String>> = server
+            .requests()?
+            .into_iter()
+            .filter(|request| request.path == "/v1/records/put")
+            .map(|request| request.headers.get("authorization").cloned())
+            .collect();
+        assert_eq!(client.exit_code == 0, taken, "{}", client.stderr);
+        assert_eq!(
+            sent,
+            ["Bearer token-one", "Bearer token-two"].map(|token| Some(token.to_owned())),
+            "{taken}: {}",
+            client.stderr
+        );
+    }
+    Ok(())
+}
+
 /// Runs `ctx search quarterly` against a stand-in server in `environment`, and returns what the
 /// client printed and the session header of each request the server got.
 fn sessions_sent(environment: &[(&str, &str)]) -> Result<(Local, Vec<Option<String>>)> {
@@ -228,7 +312,7 @@ fn a_session_the_header_cannot_carry_is_not_sent_and_the_caller_is_told() -> Res
 
 /// The protocol version this release's client speaks, pinned as the wire carries it, so a
 /// release that changes it changes these tests too.
-const PROTOCOL: &str = "6";
+const PROTOCOL: &str = "8";
 
 /// Every request names the protocol version the client speaks in `X-Ctx-Protocol`, so a server
 /// can refuse a route whose meaning changed since that version rather than misread it: a read, a
@@ -306,15 +390,15 @@ fn ctx_protocol_reports_the_client_s_and_the_server_s_versions() -> Result<()> {
             &[("CTX_SERVER", &server.url(""))],
         )
     };
-    let newer = reported(&[("X-Ctx-Protocol", "7")], 200)?;
-    let wedged = reported(&[("X-Ctx-Protocol", "7")], 503)?;
+    let newer = reported(&[("X-Ctx-Protocol", "9")], 200)?;
+    let wedged = reported(&[("X-Ctx-Protocol", "9")], 503)?;
     let older = reported(&[], 200)?;
     let proxy = reported(&[], 403)?;
     let alone = run_client(&["--json", "protocol"], None, &[])?;
 
     for (what, client, server) in [
-        ("a newer server", &newer, json!(7)),
-        ("a wedged server", &wedged, json!(7)),
+        ("a newer server", &newer, json!(9)),
+        ("a wedged server", &wedged, json!(9)),
         ("a server older than the header", &older, json!(0)),
         ("no server", &alone, serde_json::Value::Null),
     ] {
@@ -327,7 +411,7 @@ fn ctx_protocol_reports_the_client_s_and_the_server_s_versions() -> Result<()> {
             .with_context(|| format!("{what}: decoding {}", client.stdout))?;
         assert_eq!(
             envelope.get("data"),
-            Some(&json!({ "client": 6, "server": server })),
+            Some(&json!({ "client": 8, "server": server })),
             "{what}: {}",
             client.stdout
         );
@@ -375,8 +459,8 @@ fn protocol_against(answers: &[Answer<'_>]) -> Result<(Local, Vec<String>)> {
 #[test]
 fn ctx_protocol_asks_the_protocol_route_first_and_healthz_only_after_a_bare_404() -> Result<()> {
     let newer = protocol_against(&[
-        ("/v1/protocol", 200, &[("X-Ctx-Protocol", "7")]),
-        ("/healthz", 200, &[("X-Ctx-Protocol", "6")]),
+        ("/v1/protocol", 200, &[("X-Ctx-Protocol", "9")]),
+        ("/healthz", 200, &[("X-Ctx-Protocol", "8")]),
     ])?;
     // Cloud Run's own 404 at /healthz names no version.
     let without_the_route = protocol_against(&[
@@ -386,7 +470,7 @@ fn ctx_protocol_asks_the_protocol_route_first_and_healthz_only_after_a_bare_404(
     let older_than_the_header = protocol_against(&[("/healthz", 200, &[])])?;
 
     for (what, (client, asked), server, paths) in [
-        ("a server with the route", &newer, 7, &["/v1/protocol"][..]),
+        ("a server with the route", &newer, 9, &["/v1/protocol"][..]),
         (
             "a v0.3.5 server behind Cloud Run",
             &without_the_route,
@@ -409,7 +493,7 @@ fn ctx_protocol_asks_the_protocol_route_first_and_healthz_only_after_a_bare_404(
             .with_context(|| format!("{what}: decoding {}", client.stdout))?;
         assert_eq!(
             envelope.get("data"),
-            Some(&json!({ "client": 6, "server": server })),
+            Some(&json!({ "client": 8, "server": server })),
             "{what}: {}",
             client.stdout
         );

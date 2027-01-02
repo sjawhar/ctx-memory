@@ -114,13 +114,13 @@ release_window_thread() {
 
 # One extract invocation streams its output to the job log and retains it long enough to print
 # the alert's refused line for each model refusal. It writes to file $3 the window the thread's
-# ledger entry covers once it ended, by contract.jq's `extract_covered`, the one coverage rule
-# the trial also counts done threads by: the `covered_through` of the thread's one `extract_end`
-# line, when it has the shape of a window id as the server mints one. When it gives none (null
-# for a held thread or a unit that covers no window, no such line from an extract that failed or
-# was stopped first, or more than one), it writes the entry the server holds, which a replay does
-# not read. No other line gives coverage: the `message_end` lines carry none, and the human
-# `ctx extract:` lines carry text the model chose. The directory and FIFO belong to this worker.
+# ledger entry covers once it ended, by contract.jq's `extract_covered`, the one coverage rule:
+# the `covered_through` of the thread's one `extract_end` line, when it has the shape of a window
+# id as the server mints one. When it gives none (null for a held thread or a unit that covers no
+# window, no such line from an extract that failed or was stopped first, or more than one), it
+# writes the entry the server holds, which a replay does not read. No other line gives coverage:
+# the `message_end` lines carry none, and the human `ctx extract:` lines carry text the model
+# chose. The directory and FIFO belong to this worker.
 extract_thread() (
 	extract_dir="$(mktemp -d "${TMPDIR:-/tmp}/ctx-extract.XXXXXX")" || return 1
 	if ! mkfifo "$extract_dir/out"; then rmdir "$extract_dir"; return 1; fi
@@ -160,22 +160,23 @@ entry_covered() {
 	fi
 }
 
-# Extracts each key of the list $1, one a line, at most CTX_EXTRACT_WORKERS at once: each slot is
-# a token in a FIFO, open on descriptor 9 for the group below, and a worker hands its token back as
-# it ends, so the next key starts at once. It adds each thread's covered window to the JSON object
-# coverage and sets run_status to 1 when a worker failed. Keys are read a line at a time, never
-# split or expanded as patterns.
+# Extracts each key of the list $1, one a line, at most $2 at once: each slot is a token in a FIFO,
+# open on descriptor 9 for the group below, and a worker hands its token back as it ends, so the
+# next key starts at once. It adds each thread's covered window to the JSON object coverage, and
+# leaves in pool_failed, one a line, each key whose extract failed or held its thread. A thread
+# whose extract the job's time ended (job_ctx's 124) sets run_status to 1 instead: no time is left
+# to read it again. Keys are read a line at a time, never split or expanded as patterns.
 extract_pool() {
+	pool_failed=
 	pool_dir="$(mktemp -d "${TMPDIR:-/tmp}/ctx-pool.XXXXXX")" || return 1
 	if ! mkfifo "$pool_dir/slots"; then rmdir "$pool_dir"; return 1; fi
 	{
 		rm -f "$pool_dir/slots"
 		pool_slot=0
-		while [ "$pool_slot" -lt "${CTX_EXTRACT_WORKERS:-4}" ]; do
+		while [ "$pool_slot" -lt "$2" ]; do
 			printf '.\n' >&9
 			pool_slot=$((pool_slot + 1))
 		done
-		pool_pids=
 		: >"$pool_dir/started"
 		while IFS= read -r pool_key; do
 			[ -n "$pool_key" ] || continue
@@ -186,15 +187,23 @@ extract_pool() {
 				printf '.\n' >&9
 				exit "$pool_status"
 			) &
-			pool_pids="$pool_pids $!"
-			printf '%s\t%s\n' "$extract_number" "$pool_key" >>"$pool_dir/started"
+			printf '%s\t%s\t%s\n' "$!" "$extract_number" "$pool_key" >>"$pool_dir/started"
 			extract_number=$((extract_number + 1))
 		done <<EOF
 $1
 EOF
-		for pool_pid in $pool_pids; do wait "$pool_pid" || run_status=1; done
+		while IFS="$(printf '\t')" read -r pool_pid _ pool_key; do
+			pool_status=0
+			wait "$pool_pid" || pool_status=$?
+			case "$pool_status" in
+			0) ;;
+			124) run_status=1 ;;
+			*) pool_failed="$pool_failed$pool_key
+" ;;
+			esac
+		done <"$pool_dir/started"
 	} 9<>"$pool_dir/slots"
-	while IFS="$(printf '\t')" read -r pool_number pool_key; do
+	while IFS="$(printf '\t')" read -r _ pool_number pool_key; do
 		pool_covered="$(cat "$pool_dir/$pool_number" 2>/dev/null)" || pool_covered=
 		rm -f "$pool_dir/$pool_number"
 		coverage="$(printf '%s' "$coverage" | jq -c --arg key "$pool_key" --arg covered "$pool_covered" '. + {($key):$covered}')" || return 1
@@ -216,10 +225,13 @@ thread_passable_windows() {
 			($coverage[.thread_key] // "") >= $window.window)) | $window.window]'
 }
 
-# Extracts each pending thread once a run, oldest pending window first, and moves the marker past
-# the windows the extracts' entries cover, page by page. `ctx extract` itself skips a thread whose
-# entry already names its present versions. A key that is not a thread key is named and never
-# extracted, so only its own windows wait. A marker move after which `ctx pending` answers the
+# Extracts each pending thread, oldest pending window first, and moves the marker past the windows
+# the extracts' entries cover, page by page. Once the marker can move no further, each thread held or
+# failed so far is read once more, one at a time, so that no covered window waits for it: most holds
+# are a record another worker changed twice while the thread was read, or an answer the next call gets
+# right, and a thread that fails the first time alone does not fail the run. The `extract_again` line parts the readings
+# for who reads the job log. `ctx extract` itself skips a thread whose entry already names its present
+# versions. A key that is not a thread key is named and never extracted, so only its own windows wait. A marker move after which `ctx pending` answers the
 # same first window and page stops the run, which would otherwise move the marker again and
 # again until the job's time runs out.
 run_threads() {
@@ -227,6 +239,7 @@ run_threads() {
 	coverage='{}'
 	extract_number=1
 	run_status=0
+	held_keys=
 	while :; do
 		if ! printf '%s' "$pending" | jq -e '
 			(.data.windows | type == "array") and (.data.threads | type == "array") and
@@ -252,11 +265,23 @@ run_threads() {
 			unique_by(.thread_key) | sort_by([(.windows | min // ""), .thread_key]) |
 			.[].thread_key | select(thread_key)')" || return 1
 		attempted="$(printf '%s\n' "$pending" "$attempted" | jq -cs '.[1] + [.[0].data.threads[].thread_key] | unique')" || return 1
-		[ -z "$keys" ] || extract_pool "$keys" || return 1
-		[ "${replay_mode:-false}" != true ] || break
-		passable="$(thread_passable_windows "$coverage")" || return 1
-		moves="$(marker_action "$pending" "$passable")" || return 1
-		[ -n "$moves" ] || break
+		if [ -n "$keys" ]; then
+			extract_pool "$keys" "${CTX_EXTRACT_WORKERS:-4}" || return 1
+			held_keys="$held_keys$pool_failed"
+		fi
+		moves=
+		if [ "${replay_mode:-false}" != true ]; then
+			passable="$(thread_passable_windows "$coverage")" || return 1
+			moves="$(marker_action "$pending" "$passable")" || return 1
+		fi
+		if [ -z "$moves" ]; then
+			[ -n "$held_keys" ] || break
+			printf '%s' "$held_keys" | jq -Rnc '{type: "extract_again", threads: ([inputs] | length)}' || return 1
+			extract_pool "$held_keys" 1 || return 1
+			held_keys=
+			[ -z "$pool_failed" ] || run_status=1
+			continue
+		fi
 		moved_from="$pending"
 		move_marker "$moves" || return 1
 		read_thread_pending || return 1

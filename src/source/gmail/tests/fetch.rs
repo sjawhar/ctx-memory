@@ -480,7 +480,9 @@ fn a_message_without_its_date_ends_the_stream_and_keeps_the_cursor() -> Result<(
 }
 
 /// A cursor more than seven days before the window end lists one slice: from an hour before its
-/// time to seven days after it, in the same term form, and names the slice's end. The stream
+/// time to seven days after it, in the same term form, and names the slice's end. Gmail searches
+/// by the time a message came, so the search runs a day past that end for mail dated in the slice
+/// that came after it, which the next slice would take for older mail. The stream
 /// stopped short of the window end, so the fetch counts its lag on from the last window it read
 /// to its end.
 #[test]
@@ -502,7 +504,7 @@ fn a_long_gap_is_listed_one_slice_at_a_time() -> Result<()> {
         Some(&format!(
             "search -category:promotions -category:social after:{} before:{}",
             seconds("2026-09-30T23:00:00Z")?,
-            seconds("2026-10-08T00:00:00Z")?
+            seconds("2026-10-09T00:00:00Z")?
         ))
     );
     assert!(

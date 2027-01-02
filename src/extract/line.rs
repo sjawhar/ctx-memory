@@ -1,6 +1,6 @@
 //! The lines `ctx extract` prints for the job log: one `message_end` line for each model call,
 //! in the shape the runner's session summary writes (`runner/lib/sessions.sh`, `turn_line`), so
-//! the cost metric, the refusal alert and the trial's readers take them as they take a
+//! the cost metric, the refusal alert and `runner/thread-report.sh` take them as they take a
 //! session's; a cost-0 line for a thread that makes no call; and one `extract_end` line when a
 //! thread ends, which carries the window its ledger entry covers and which those readers pass
 //! over, since its type is another and it has no cost.

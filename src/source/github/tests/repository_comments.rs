@@ -272,11 +272,11 @@ fn a_stable_overfull_second_requires_two_complete_reads() -> Result<()> {
 
 #[test]
 fn quiet_allowlisted_repository_finds_an_edit_without_a_parent_feed_change() -> Result<()> {
-    let fake = fake();
     let repo = tasks();
+    let fake = public_github(&[&repo]);
     quiet(&fake, &repo);
     fake.changed(&repo, "2026-10-20T00:00:00Z");
-    let old = config(vec![1], 600, 2000);
+    let old = reading_public(config(vec![1], 600, 2000), &[&repo])?;
     let first_window = || -> Result<TestRequest> {
         let request = first_request()?;
         let first = run(&fake, &request, &old)?;
@@ -301,12 +301,19 @@ fn quiet_allowlisted_repository_finds_an_edit_without_a_parent_feed_change() -> 
     let old_result = run(&fake, &old_next, &old)?;
     assert!(!pointers(&old_result).contains("github:example-org/tasks#58/review-comment/888"));
     let old_reads = fake.get_log.take();
-    let unselected = parse_config(&json!({"installations":[1],
-        "repository_comment_reads":["example-org/another"]}))?;
+    let unselected = reading_public(
+        parse_config(&json!({"installations":[1],
+            "repository_comment_reads":["example-org/another"]}))?,
+        &[&repo],
+    )?;
     run(&fake, &unselected_next, &unselected)?;
     assert_eq!(fake.get_log.take(), old_reads);
 
-    let result = run(&fake, &repository_next, &mode(30)?)?;
+    let result = run(
+        &fake,
+        &repository_next,
+        &reading_public(mode(30)?, &[&repo])?,
+    )?;
     assert!(pointers(&result).contains("github:example-org/tasks#58/review-comment/888"));
     assert_eq!(
         fake.get_log

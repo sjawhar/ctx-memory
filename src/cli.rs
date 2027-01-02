@@ -115,7 +115,7 @@ pub enum Command {
         named: bool,
     },
     /// List open decisions, commitments, and questions, or with --kind meeting the meetings
-    /// still open or scheduled.
+    /// still open or scheduled, or with --kind standing the decided decisions and live metrics.
     Open {
         /// List this kind of record in place of the open items: `meeting` lists the meetings
         /// whose status is `open` or `scheduled`, whatever their date, by date, each with its
@@ -124,7 +124,10 @@ pub enum Command {
         /// `sources` list and the `source` of each of its `quotes`. `--threads` is the list of
         /// the threads it cites. The other filters apply to them as to any item: `--overdue`
         /// still keeps the items past their `revisit_by` or `due`, not the meetings whose date
-        /// passed.
+        /// passed. `standing` lists the records that stand until something newer changes them:
+        /// the decisions whose status is `decided` and the metrics whose status is `current`,
+        /// `active` or `open`, each with its days past `revisit_by` or `due`; it needs a server
+        /// of protocol 7 or later.
         #[arg(long, value_enum)]
         kind: Option<OpenKind>,
         #[arg(
@@ -203,7 +206,7 @@ pub enum Command {
     /// List or count what the eligibility rule keeps and drops in stored windows.
     Eligible(EligibleArgs),
     /// Print context for exactly one window, thread or record.
-    #[command(group(clap::ArgGroup::new("scope").required(true).args(["window", "thread", "record", "tracked"])))]
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["window", "thread", "record", "tracked", "raised"])))]
     Context {
         window: Option<String>,
         #[arg(long)]
@@ -215,6 +218,10 @@ pub enum Command {
         /// read, as `ctx settle` judges it.
         #[arg(long, value_name = "PATH")]
         tracked: Option<String>,
+        /// A record read for where it was raised: only the GitHub items its provenance cites, as
+        /// `ctx settle` reads one that tracks nothing.
+        #[arg(long, value_name = "PATH")]
+        raised: Option<String>,
         /// Send at most this many subjects (at most 30).
         #[arg(long, value_name = "N")]
         max_subjects: Option<usize>,
@@ -278,7 +285,8 @@ pub enum Command {
     /// server, with no model call.
     Settle(crate::settle::SettleArgs),
     /// Extract threads through the server: build each thread's unit, make one model call,
-    /// check the answer and write the thread's records in one stamped change.
+    /// check the answer, check the statuses it gives in a second call, and write the thread's
+    /// records in one stamped change.
     Extract(ExtractArgs),
     /// Forward requests on loopback to a model gateway using the job's identity.
     ModelProxy {
@@ -289,6 +297,15 @@ pub enum Command {
     },
     /// Serve read commands and record writes over HTTP.
     Serve(server::ServeArgs),
+    /// Sign in to a remote ctx server with a Google Desktop app.
+    Login {
+        /// Use this loopback port, for example when forwarding it over SSH.
+        #[arg(long)]
+        callback_port: Option<u16>,
+        /// Paste the browser's full loopback redirect URL instead of listening for it.
+        #[arg(long)]
+        paste: bool,
+    },
     /// Print the protocol version this ctx speaks to a server and, when a server is configured,
     /// the one that server speaks (0 for a server older than the version header).
     Protocol,
@@ -676,6 +693,7 @@ impl Command {
             Self::ModelProxy { .. } => "model-proxy".to_owned(),
             Self::Serve(_) => "serve".to_owned(),
             Self::Settle(_) => "settle".to_owned(),
+            Self::Login { .. } => "login".to_owned(),
             Self::Protocol => "protocol".to_owned(),
             Self::Status { .. } => "status".to_owned(),
             Self::External(arguments) => arguments
@@ -787,6 +805,7 @@ impl Command {
             // The usage files it reads are this machine's data directory and state base.
             | Self::Status { .. }
             | Self::Slack { .. }
+            | Self::Login { .. }
             // `lease run` takes a lease and runs a program on this machine.
             | Self::Lease { .. }
             // The database is this machine's own connection, never a server's.
@@ -802,7 +821,7 @@ impl Command {
         }
     }
 
-    /// The scope `ctx context` names: its window, thread, record or tracked record, the first
+    /// The scope `ctx context` names: its window, thread, record, tracked or raised record, the first
     /// given; `None` for any other command or a context command that names none.
     fn context_scope(&self) -> Option<Scope<&str>> {
         let Self::Context {
@@ -810,6 +829,7 @@ impl Command {
             thread,
             record,
             tracked,
+            raised,
             ..
         } = self
         else {
@@ -821,6 +841,7 @@ impl Command {
             .or_else(|| thread.as_deref().map(Scope::Thread))
             .or_else(|| record.as_deref().map(Scope::Record))
             .or_else(|| tracked.as_deref().map(Scope::Tracked))
+            .or_else(|| raised.as_deref().map(Scope::Raised))
     }
 }
 
@@ -1052,6 +1073,14 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
     if let Command::External(arguments) = &cli.command {
         let environment = PluginEnv::resolve(&GlobalArgs::from(cli))?;
         return run_external(arguments, &environment).map(|never| match never {});
+    }
+
+    if let Command::Login {
+        callback_port,
+        paste,
+    } = &cli.command
+    {
+        return crate::member_login::run(sink, cli.json, *callback_port, *paste);
     }
 
     // `slack login` and `slack manifest` read the tree's `ctx.toml` for the scopes its Slack
@@ -1337,6 +1366,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
             "model-proxy is dispatched before the tree commands"
         )),
         Command::Serve(_) => Err(anyhow!("serve is dispatched before the tree commands")),
+        Command::Login { .. } => Err(anyhow!("login is dispatched before the tree commands")),
         Command::Protocol => Err(anyhow!("protocol is dispatched before the tree commands")),
         Command::External(_) => Err(anyhow!("external command dispatch failed")),
     }

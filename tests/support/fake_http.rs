@@ -60,6 +60,42 @@ impl Response {
     }
 }
 
+/// The Messages API's `400` to a request it does not take, or `None`: one that sets a sampling
+/// parameter, which newer models refuse, or that leaves a tool call of an earlier answer without
+/// its result in the next message. Every fake Messages API answers with it.
+pub fn messages_refusal(request: &serde_json::Value) -> Option<Response> {
+    use serde_json::Value;
+    let sampling = ["temperature", "top_p", "top_k"]
+        .into_iter()
+        .find(|name| request.get(name).is_some())
+        .map(|name| format!("{name} is not supported"));
+    let ids = |message: Option<&Value>, kind: &str, id: &str| -> Vec<Value> {
+        message
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some(kind))
+            .filter_map(|block| block.get(id).cloned())
+            .collect()
+    };
+    let unanswered = || {
+        let messages = request.get("messages")?.as_array()?;
+        messages.iter().enumerate().find_map(|(at, message)| {
+            let results = ids(messages.get(at + 1), "tool_result", "tool_use_id");
+            ids(Some(message), "tool_use", "id")
+                .into_iter()
+                .find(|call| !results.contains(call))
+                .map(|call| format!("messages.{at}: {call} has no tool_result after it"))
+        })
+    };
+    let message = sampling.or_else(unanswered)?;
+    let body = serde_json::json!({"type": "error", "error": {
+        "type": "invalid_request_error", "message": message
+    }});
+    Some(Response::json(400, body.to_string()))
+}
+
 /// Binds a loopback port and answers each connection on its own thread until the test process
 /// exits. `route` gets the request and the exact bytes of its body; when it fails, the
 /// connection closes without an answer.

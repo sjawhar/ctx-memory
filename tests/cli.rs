@@ -934,6 +934,37 @@ fn slack_login_finds_the_tree_before_it_signs_in() -> Result<()> {
     Ok(())
 }
 
+/// While `CTX_SESSION_TOKEN_FILE` is set, remote commands send that session token, so a member
+/// sign-in would be saved and never sent. `ctx login` refuses before it prints an authorize URL.
+#[test]
+fn login_refuses_while_a_session_token_file_is_set() -> Result<()> {
+    let root = scratch()?;
+    let client = root.join("desktop-client.json");
+    std::fs::write(
+        &client,
+        r#"{"installed":{"client_id":"1234567890-fixture.apps.googleusercontent.com","client_secret":"stand-in"}}"#,
+    )?;
+    let output = binary()
+        .args(["login", "--paste"])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("XDG_CONFIG_HOME", &root)
+        .env("CTX_SERVER", "https://ctx.example.invalid")
+        .env("CTX_GOOGLE_DESKTOP_CLIENT", &client)
+        .env("CTX_SESSION_TOKEN_FILE", root.join("session-token"))
+        .env_remove("CTX_MEMORY")
+        .env_remove("CTX_SERVER_AUDIENCE")
+        .stdin(std::process::Stdio::null())
+        .output();
+    remove_scratch(&root)?;
+    let output = output?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("unset CTX_SESSION_TOKEN_FILE"), "{stderr}");
+    assert!(!stderr.contains("accounts.google.com"), "{stderr}");
+    Ok(())
+}
+
 /// The client secret of a stand-in Slack app, which no Slack workspace knows.
 const STAND_IN_SECRET: &str = "stand-in-client-secret";
 

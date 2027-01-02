@@ -628,6 +628,115 @@ fn each_attempt_is_counted_per_credential_and_product() -> Result<()> {
     Ok(())
 }
 
+/// Google can answer a failure of the moment as a tool's error result in a `200`: in its words
+/// alone, or with the status in `google.com/error`. The call is sent again, and each attempt is
+/// counted, whether the answer is JSON or an event stream. Controls: an error result about what
+/// was asked, and one whose words only hold the same phrase, are final at once.
+#[test]
+fn an_error_result_about_the_moment_is_sent_again() -> Result<()> {
+    let words = "The service is currently unavailable.";
+    let error = |text: &str, google_error: Option<Value>| McpReply::ToolError {
+        text: text.to_owned(),
+        google_error,
+    };
+    let unavailable = json!({"code": 503, "message": words, "status": "UNAVAILABLE"});
+    let per_minute = json!({
+        "code": 429,
+        "message": "Quota exceeded for quota metric 'Queries' and limit 'Queries per minute per \
+                    user' of service 'gmailmcp.googleapis.com'.",
+        "status": "RESOURCE_EXHAUSTED"
+    });
+    let not_found = json!({"code": 404, "message": "Not found.", "status": "NOT_FOUND"});
+    for (form, reply, sent) in [
+        ("words alone", error(words, None), 2),
+        ("a status", error("Try again.", Some(unavailable)), 2),
+        (
+            "an event stream",
+            McpReply::Events(Box::new(error(words, None))),
+            2,
+        ),
+        ("a quota of a minute", error("", Some(per_minute)), 2),
+        ("not found", error("Not found.", Some(not_found)), 1),
+        (
+            "other words",
+            error("Message m1: The service is currently unavailable.", None),
+            1,
+        ),
+    ] {
+        let server = FakeGoogle::start_mcp(vec![McpRoute::new("gmail", "get_message", reply)
+            .then(McpReply::Structured(json!({"id": "m1"})))])?;
+        let dir = tempfile::tempdir()?;
+        let clock = Clock::at("2026-12-22T18:00:00Z")?;
+        let mcp = client(
+            &server,
+            Product::Gmail,
+            "aaaaaaaaaaaa",
+            dir.path(),
+            "gmail",
+            &clock,
+        );
+
+        let answer = mcp.call("get_message", json!({"messageId": "m1"}));
+
+        assert_eq!(answer.is_ok(), sent == 2, "{form}: {answer:?}");
+        assert_eq!(server.calls_of("get_message")?.len(), sent, "{form}");
+        assert_eq!(
+            usage_file(dir.path())?.pointer("/2026-12-22/aaaaaaaaaaaa/products/gmail/requests"),
+            Some(&json!(sent)),
+            "{form}"
+        );
+    }
+    Ok(())
+}
+
+/// An error result about the moment that is there on the last attempt is the tool's error result:
+/// the caller gets it with Google's words and code, and may take it for a refusal.
+#[test]
+fn an_error_result_about_the_moment_stays_the_tools_when_no_attempt_is_left() -> Result<()> {
+    let google_error = json!({"code": 503, "message": "Try again.", "status": "UNAVAILABLE"});
+    let reply = McpReply::ToolError {
+        text: String::new(),
+        google_error: Some(google_error),
+    };
+    let server = FakeGoogle::start_mcp(vec![
+        McpRoute::new("gmail", "get_message", reply.clone()).then(reply)
+    ])?;
+    let dir = tempfile::tempdir()?;
+    let clock = Clock::at("2026-12-22T18:00:00Z")?;
+    let mcp = client(
+        &server,
+        Product::Gmail,
+        "aaaaaaaaaaaa",
+        dir.path(),
+        "gmail",
+        &clock,
+    );
+    mcp.transient_retries.exhaust();
+
+    let error = mcp
+        .call("get_message", json!({"messageId": "m1"}))
+        .err()
+        .context("an error result succeeded")?;
+    let refused = mcp.call_unless_refused("get_message", json!({"messageId": "m1"}), |error| {
+        error.code() == Some(503)
+    })?;
+
+    assert_eq!(
+        error.downcast_ref::<ToolError>().map(ToolError::message),
+        Some("Try again."),
+        "{error:#}"
+    );
+    assert_eq!(
+        refused,
+        Err(Refusal {
+            status: 503,
+            message: "Try again.".to_owned()
+        })
+    );
+    assert_eq!(server.calls_of("get_message")?.len(), 2);
+    Ok(())
+}
+
 /// A listing follows `nextPageToken` through the `pageToken` argument and collects every page's
 /// items; a page token Google repeats ends it with an error rather than a loop.
 #[test]

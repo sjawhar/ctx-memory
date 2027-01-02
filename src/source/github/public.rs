@@ -11,6 +11,16 @@
 //! patterns name is neither read nor named. A window's warning names one GitHub refuses, or
 //! gives no answer on, by no name: GitHub gave no id to check against the excluded ones, so only
 //! the job log names it ([`crate::source::Warning::detail`]).
+//!
+//! The run's pre-pass owes a query for a repository whose stream is settled, or which the event
+//! store serves: that query goes before the run's hello and also asks what `GET /repos` says of
+//! the repository, so the run sends `GET /repos` only for a repository the pre-pass owes no
+//! query, or whose query did not say all of that ([`super::activity::ask_before_hello`]).
+//!
+//! A repository `public_repositories_from_events` names as well, which must be one
+//! `public_repositories` names, is read from the GitHub event store as an installed one is
+//! ([`super::bus::Run::select`]), under the same budgets, reading order, rule, watch list and
+//! fact reads as any public one.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -70,6 +80,14 @@ impl Named {
     pub(super) fn stream(&self) -> String {
         format!("github:{self}")
     }
+
+    /// Whether `names` give this name, in any case.
+    pub(super) fn among(&self, names: &[Self]) -> bool {
+        let stream = self.stream();
+        names
+            .iter()
+            .any(|other| other.stream().eq_ignore_ascii_case(&stream))
+    }
 }
 
 impl fmt::Display for Named {
@@ -84,6 +102,21 @@ impl<'de> Deserialize<'de> for Named {
         Self::parse(&text)
             .map_err(|error| de::Error::custom(format!("public_repositories names {error}")))
     }
+}
+
+/// Reads the `public_repositories_from_events` key, each entry an `owner/name`
+/// ([`Named::parse`]), so an entry it refuses is named under that key.
+pub(super) fn served_names<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Named>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .iter()
+        .map(|text| {
+            Named::parse(text).map_err(|error| {
+                de::Error::custom(format!("public_repositories_from_events names {error}"))
+            })
+        })
+        .collect()
 }
 
 /// What became of one repository the key names.
@@ -128,12 +161,9 @@ fn placed(listed: &Listed, stream: &str) -> Option<Public> {
         .then_some(Public::Withheld)
 }
 
-/// Resolves `named` against what the installations list: a repository they list by that name
-/// needs no read; one whose every pointer `patterns` name is not read; any other is read with
-/// `installation`'s token, the first configured one. A repository GitHub answers with an id
-/// `excluded` names is [`Public::Excluded`], and one whose every pointer `patterns` name under
-/// the name GitHub gives is [`Public::Covered`], whatever GitHub says of it, so no warning
-/// names either.
+/// Resolves `named` against what the installations list ([`before_read`]), or else reads it
+/// with `GET /repos` with `installation`'s token, the first configured one, and resolves it by
+/// GitHub's answer ([`by_read`]).
 ///
 /// # Errors
 ///
@@ -147,17 +177,52 @@ pub(super) fn resolve<C: GithubApi + ?Sized>(
     api: &C,
     governor: &mut Governor,
 ) -> Result<Public> {
-    let stream = named.stream();
-    if let Some(placed) = placed(listed, &stream) {
-        return Ok(placed);
+    if let Some(resolved) = before_read(named, listed, patterns) {
+        return Ok(resolved);
     }
-    if patterns.exclude_whole(&named.to_string()) {
-        return Ok(Public::Withheld);
-    }
-    let read = Reader::new(api, installation, governor)
+    let read = read(installation, named, api, governor)?;
+    Ok(by_read(named, listed, excluded, patterns, read))
+}
+
+/// Reads `named` with `GET /repos`, with `installation`'s token.
+///
+/// # Errors
+///
+/// Returns an error when the read fails ([`GithubClient::repository`]).
+pub(super) fn read<C: GithubApi + ?Sized>(
+    installation: u64,
+    named: &Named,
+    api: &C,
+    governor: &mut Governor,
+) -> Result<RepositoryRead> {
+    Reader::new(api, installation, governor)
         .repository(&named.owner, &named.name)
-        .with_context(|| format!("reading {named}, which public_repositories names"))?;
-    Ok(match read {
+        .with_context(|| format!("reading {named}, which public_repositories names"))
+}
+
+/// Resolves `named` with no read, when it needs none: a repository the installations list by
+/// that name is read as they list it, and one whose every pointer `patterns` name is not read.
+pub(super) fn before_read(named: &Named, listed: &Listed, patterns: &Patterns) -> Option<Public> {
+    placed(listed, &named.stream()).or_else(|| {
+        patterns
+            .exclude_whole(&named.to_string())
+            .then_some(Public::Withheld)
+    })
+}
+
+/// Resolves `named` by `read`, what GitHub says of it. A repository GitHub answers with an id
+/// `excluded` names is [`Public::Excluded`], and one whose every pointer `patterns` name under
+/// the name GitHub gives is [`Public::Covered`], whatever GitHub says of it, so no warning
+/// names either.
+pub(super) fn by_read(
+    named: &Named,
+    listed: &Listed,
+    excluded: &Excluded,
+    patterns: &Patterns,
+    read: RepositoryRead,
+) -> Public {
+    let stream = named.stream();
+    match read {
         RepositoryRead::Found { repo, private } => {
             if let Some((installation, held)) =
                 listed.repos.iter().find(|(_, held)| held.id == repo.id)
@@ -196,7 +261,7 @@ pub(super) fn resolve<C: GithubApi + ?Sized>(
                 )));
             Public::Unanswered(gap, warning)
         }
-    })
+    }
 }
 
 /// The warning that `gap`, the facts of a repository `public_repositories` names, are unread,

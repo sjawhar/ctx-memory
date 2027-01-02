@@ -6,6 +6,11 @@
 //! `question`, `what` and `statement` are never written. The body gets one `## Changes` line per
 //! pointer and state or field, a row's outcome in its row, and, for a meeting whose date passed
 //! unheld, one line saying so.
+//!
+//! A record makes no quote claim of a Calendar event's words: ctx renders that text from the
+//! event, so the single writer can check no quote of it and refuses the whole record. The
+//! record cites such a pointer in its `sources` list instead, with the tier the message's
+//! quote would take, and quotes every other source as before.
 
 mod text;
 
@@ -14,12 +19,12 @@ use std::fmt::Write as _;
 
 use anyhow::{anyhow, Context as _, Result};
 use chrono::{Duration, NaiveDate};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub use self::text::apply;
-use self::text::{field_lines, quote_block, same_quote};
+use self::text::{field_lines, quote_block, same_quote, source_block};
 use super::check::{allowed, Part};
-use super::given::{given, sources, Given, Source};
+use super::given::{cites, given, sources, Given, Source};
 use super::inventory::{self, changes_status, status_of, RecordType, Shape};
 use super::tier::{generated, tier};
 use super::verdict::{NewRecord, RecordVerdict, Verdict};
@@ -32,7 +37,16 @@ use crate::unit::Unit;
 /// writes, what the checks refuse and the tier each quote takes. It is part of the extractor
 /// version. `tests/extract_rules/golden.rs` records it beside selected render, check and tier
 /// outputs and catches changes to those outputs without a bump; other paths still need review.
-pub const RENDERER_VERSION: u32 = 3;
+pub const RENDERER_VERSION: u32 = 8;
+
+/// The `owner` of an item nobody owns, whose `owner_note` says why.
+const UNASSIGNED: &str = "unassigned";
+
+/// Whether an answer's `owner` names nobody: it is empty, or the word the record rules have.
+fn unowned(owner: &str) -> bool {
+    let owner = owner.trim();
+    owner.is_empty() || owner.eq_ignore_ascii_case(UNASSIGNED)
+}
 
 /// The `owner_note` of a new record that names no owner, when the model gives none.
 pub const NO_OWNER: &str = "No source names a person who must act";
@@ -52,8 +66,15 @@ pub struct Edit {
     /// The SHA-256 of the record as the unit read it, which the put names.
     pub sha256: String,
     pub status: Option<String>,
+    /// Whether `status` is the one the answer's state gives. A rule of code's sets any other: a
+    /// meeting whose own notes are stored, or whose date passed, and a metric a newer one supersedes.
+    pub stated: bool,
+    /// A field set to null is taken out.
     pub fields: Vec<(String, Value)>,
     pub quotes: Vec<TieredQuote>,
+    /// Sources the record cites without quoting, each once: a pointer whose source stores no
+    /// text a quote can be checked against.
+    pub sources: Vec<CitedSource>,
     /// `## Changes` lines, each once.
     pub changes: Vec<String>,
     pub rows: Vec<RowWrite>,
@@ -76,6 +97,7 @@ impl Edit {
         self.status.is_none()
             && self.fields.is_empty()
             && self.quotes.is_empty()
+            && self.sources.is_empty()
             && self.changes.is_empty()
             && self.rows.is_empty()
             && self.row_links.is_empty()
@@ -88,6 +110,15 @@ impl Edit {
 pub struct TieredQuote {
     pub quote: String,
     pub source: String,
+    pub tier: u8,
+}
+
+/// A source a record cites without quoting: the pointer, and the tier a quote of its message
+/// would take. A record writes one of these for a source whose records nothing can check a
+/// quote against, so the pointer stays in the record and no words are claimed as checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CitedSource {
+    pub pointer: String,
     pub tier: u8,
 }
 
@@ -118,6 +149,8 @@ pub struct Plan {
 /// What the renderer reads of the unit.
 struct Reading<'u> {
     sources: BTreeMap<&'u str, Source<'u>>,
+    /// The Calendar event of each new meeting that has one ([`events`]), by the meeting's key.
+    events: BTreeMap<&'u str, &'u str>,
     config: &'u Config,
     today: NaiveDate,
 }
@@ -140,6 +173,23 @@ impl Reading<'_> {
         TieredQuote {
             quote: one_line(quote),
             source: pointer.to_owned(),
+            tier: self.tier(pointer),
+        }
+    }
+
+    /// Whether a record may quote `pointer` ([`Source::checkable`]). A pointer the unit gives
+    /// no message for may: check 3 refuses a quote of one before the renderer runs, and a
+    /// quote the writer cannot resolve is named back to the model rather than dropped here.
+    fn checkable(&self, pointer: &str) -> bool {
+        self.sources
+            .get(pointer)
+            .is_none_or(crate::extract::given::Source::checkable)
+    }
+
+    /// `pointer` as a record cites it without quoting it.
+    fn cited(&self, pointer: &str) -> CitedSource {
+        CitedSource {
+            pointer: pointer.to_owned(),
             tier: self.tier(pointer),
         }
     }
@@ -167,8 +217,10 @@ struct StatusChange<'v> {
 ///
 /// Returns an error when a date of the verdict is not a date.
 pub fn plan(unit: &Unit, verdict: &Verdict, config: &Config, today: NaiveDate) -> Result<Plan> {
+    let sources = sources(unit);
     let reading = Reading {
-        sources: sources(unit),
+        events: events(unit, &sources, verdict),
+        sources,
         config,
         today,
     };
@@ -244,6 +296,7 @@ fn record_edit(
             edit.status = kind
                 .and_then(|kind| status_of(kind, state))
                 .map(str::to_owned);
+            edit.stated = edit.status.is_some();
             stated = verdict.pointed().map(|(pointer, quote)| StatusChange {
                 pointer,
                 quote,
@@ -274,8 +327,22 @@ fn record_edit(
             .push(change_line(reading.day(pointer), state, quote, pointer));
     }
     for change in &verdict.changes {
-        edit.fields
-            .push((change.field.clone(), change.value.clone()));
+        if change.field == "owner" {
+            // The note says why nobody owns the item, so it goes when somebody does.
+            let nobody = change.value.as_str().is_some_and(unowned);
+            let (owner, note) = if nobody {
+                let day = reading.day(&change.pointer);
+                let note = format!("No owner since {day}: {}", one_line(&change.quote));
+                (json!(UNASSIGNED), json!(note))
+            } else {
+                (change.value.clone(), Value::Null)
+            };
+            edit.fields.push(("owner".to_owned(), owner));
+            edit.fields.push(("owner_note".to_owned(), note));
+        } else {
+            edit.fields
+                .push((change.field.clone(), change.value.clone()));
+        }
         quotes.push((&change.pointer, &change.quote));
         edit.changes.push(change_line(
             reading.day(&change.pointer),
@@ -305,7 +372,16 @@ fn record_edit(
             ),
         });
     }
+    // A quote of a source that stores no text to check it against is written as a citation of
+    // that source alone: the words stay out of the record, and the pointer stays in it.
     for (pointer, quote) in quotes {
+        if !reading.checkable(pointer) {
+            let cited = reading.cited(pointer);
+            if !edit.sources.contains(&cited) {
+                edit.sources.push(cited);
+            }
+            continue;
+        }
         let tiered = reading.quote(pointer, quote);
         if !edit.quotes.iter().any(|known| same_quote(known, &tiered)) {
             edit.quotes.push(tiered);
@@ -316,7 +392,8 @@ fn record_edit(
 
 /// A meeting's status by code's rule: `cancelled` when a message cancels it, `held` when a
 /// message the answer quotes says it was or its own notes or transcript are stored,
-/// `unconfirmed` with its body line when its date passed with neither, and never `closed`. A
+/// `unconfirmed` with its body line when its date passed with neither, and never `closed`. One
+/// already `unconfirmed` becomes `held` only from a message its record does not cite yet. A
 /// candidate found only as an earlier meeting of its series keeps its status: a later
 /// meeting's notes set its rows only.
 fn meeting_status<'v>(
@@ -351,9 +428,16 @@ fn meeting_status<'v>(
     };
     // The meeting's own notes or transcript: the store's answer for what the record cites, or
     // this thread's message when join 3 found the meeting as that message's own.
-    let own_notes = record.notes_stored == Some(true)
+    // A message that an `unconfirmed` meeting's record already cites does not make it `held` or
+    // `scheduled`: a transcript of one person and eleven seconds is stored, and shows no meeting.
+    // The cost is that notes filled in later under a pointer the record cites are missed.
+    let judged = |pointer: &str| {
+        present == Some("unconfirmed") && cites(record).any(|cited| cited == pointer)
+    };
+    let own_notes = (record.notes_stored == Some(true) && present != Some("unconfirmed"))
         || given.found_by.iter().any(|found| {
-            matches!(found, FoundBy::Series { message, meeting: Meeting::Own, .. } if reading.generated(message))
+            matches!(found, FoundBy::Series { message, meeting: Meeting::Own, .. }
+                if reading.generated(message) && !judged(message))
         });
     let passed = record
         .date
@@ -365,19 +449,23 @@ fn meeting_status<'v>(
     if own_notes && present == Some("held") {
         return;
     }
-    let (status, line, passed_line): (&str, Option<StatusChange<'v>>, bool) =
-        match verdict.state.as_deref() {
-            Some("cancelled") if pointed.is_some() => ("cancelled", said("cancelled"), false),
-            Some("held") if pointed.is_some() => ("held", said("held"), false),
-            _ if own_notes && present != Some("cancelled") => ("held", None, false),
-            _ if passed && matches!(present, None | Some("scheduled" | "open")) => {
-                ("unconfirmed", None, true)
-            }
-            Some(state @ ("scheduled" | "unconfirmed")) => (state, said(state), false),
-            _ => return,
-        };
+    let held_by_notes = own_notes && present != Some("cancelled");
+    let state = verdict.state.as_deref().filter(|state| {
+        *state == "cancelled" || !pointed.is_some_and(|(pointer, _)| judged(pointer))
+    });
+    let (status, line, passed_line): (&str, Option<StatusChange<'v>>, bool) = match state {
+        Some("cancelled") if pointed.is_some() => ("cancelled", said("cancelled"), false),
+        Some("held") if pointed.is_some() => ("held", said("held"), false),
+        _ if held_by_notes => ("held", None, false),
+        _ if passed && matches!(present, None | Some("scheduled" | "open")) => {
+            ("unconfirmed", None, true)
+        }
+        Some(state @ ("scheduled" | "unconfirmed")) => (state, said(state), false),
+        _ => return,
+    };
     if present != Some(status) {
         edit.status = Some(status.to_owned());
+        edit.stated = line.is_some() && !(held_by_notes && status == "held");
         *stated = line;
     }
     if passed_line {
@@ -462,6 +550,50 @@ pub(crate) fn stem(path: &str) -> &str {
     path.strip_suffix(".md").unwrap_or(path)
 }
 
+/// How many days a new meeting's stated date may be from the day its event starts, in UTC: a source
+/// may state the day of another zone.
+const EVENT_SLACK_DAYS: i64 = 1;
+
+/// The Calendar event of each new meeting of `verdict` that has one, by the meeting's key: the event
+/// its `event` names, or the one ctx matched the notes or the transcript to that its `event` names. A
+/// message may speak of several meetings, so only the answer says which one it is of, and a quote
+/// says nothing of it. A meeting whose stated day is more than one day from the event's start has
+/// none, and neither has one of two that name the same event, since the event is one meeting.
+fn events<'u>(
+    unit: &'u Unit,
+    sources: &BTreeMap<&'u str, Source<'u>>,
+    verdict: &'u Verdict,
+) -> BTreeMap<&'u str, &'u str> {
+    let named = |new: &'u NewRecord| {
+        let pointer = new.event.as_deref()?;
+        let (event, start) = match unit.events.get(pointer) {
+            Some(matched) => (matched.event.as_str(), matched.start),
+            None => sources
+                .get(pointer)
+                .filter(|source| source.facts.kind == Some("calendar"))
+                .map(|source| (pointer, source.ts))?,
+        };
+        let stated = new.date.as_deref().map(str::parse::<NaiveDate>);
+        let near = match stated {
+            Some(Ok(day)) => (start.date_naive() - day).num_days().abs() <= EVENT_SLACK_DAYS,
+            Some(Err(_)) => false,
+            None => true,
+        };
+        near.then_some((new.key.as_str(), event))
+    };
+    let named: Vec<(&str, &str)> = verdict
+        .new_records
+        .iter()
+        .filter(|new| inventory::shape(Some(&new.kind)) == Some(Shape::Meeting))
+        .filter_map(named)
+        .collect();
+    named
+        .iter()
+        .filter(|(_, event)| named.iter().filter(|(_, other)| other == event).count() == 1)
+        .copied()
+        .collect()
+}
+
 /// The new record `new`, at `path`, rendered from its type's template.
 fn new_file(
     reading: &Reading<'_>,
@@ -499,7 +631,8 @@ fn new_file(
         ("status", Value::String(status.to_owned())),
         ("title", Value::String(one_line(&new.title))),
     ];
-    let no_date = typed_fields(new, record_type, stated, source_day, &mut fields);
+    let event = reading.events.get(new.key.as_str()).copied();
+    let no_date = typed_fields(new, record_type, (stated, source_day), event, &mut fields);
     if let Some(by) = superseded_by {
         fields.push(("superseded_by", Value::String(by.to_owned())));
     }
@@ -507,12 +640,30 @@ fn new_file(
         .iter()
         .flat_map(|(name, value)| field_lines(name, value))
         .collect();
+    // A quote the writer cannot check is written as a citation of its source: a new record
+    // whose every quote is of such a source carries its sources list and no quotes list.
     let quotes: Vec<TieredQuote> = new
         .quotes
         .iter()
+        .filter(|quote| reading.checkable(&quote.pointer))
         .map(|quote| reading.quote(&quote.pointer, &quote.quote))
         .collect();
-    front.extend(quote_block(&quotes, 2));
+    let mut cited: Vec<CitedSource> = Vec::new();
+    for quote in &new.quotes {
+        if reading.checkable(&quote.pointer) {
+            continue;
+        }
+        let source = reading.cited(&quote.pointer);
+        if !cited.contains(&source) {
+            cited.push(source);
+        }
+    }
+    if !quotes.is_empty() {
+        front.extend(quote_block(&quotes, 2));
+    }
+    if !cited.is_empty() {
+        front.extend(source_block(&cited, 2));
+    }
     let mut body = format!("{}\n", new.item.trim());
     if let Some(day) = no_date {
         let _ = write!(body, "\nNo date stated; review by {day}\n");
@@ -525,14 +676,14 @@ fn new_file(
 }
 
 /// The fields of a new record that its type has, after its type, status and title: an item's
-/// statement, date, owner and who it waits on; a meeting's date, attendees and event; a
+/// statement, date, owner and who it waits on; a meeting's date, attendees and `event`; a
 /// metric's value. An item with no stated date is reviewed 14 days after its source message,
 /// which the answer names so its body can say so.
 fn typed_fields(
     new: &NewRecord,
     record_type: &RecordType,
-    stated: Option<NaiveDate>,
-    source_day: NaiveDate,
+    (stated, source_day): (Option<NaiveDate>, NaiveDate),
+    event: Option<&str>,
     fields: &mut Vec<(&'static str, Value)>,
 ) -> Option<NaiveDate> {
     let text = |value: &str| Value::String(value.to_owned());
@@ -550,7 +701,7 @@ fn typed_fields(
                 .owner
                 .as_deref()
                 .map(str::trim)
-                .filter(|owner| !owner.is_empty());
+                .filter(|owner| !unowned(owner));
             if let Some(owner) = owner {
                 fields.push(("owner", text(owner)));
             } else {
@@ -560,7 +711,7 @@ fn typed_fields(
                     .map(str::trim)
                     .filter(|note| !note.is_empty())
                     .unwrap_or(NO_OWNER);
-                fields.push(("owner", text("unassigned")));
+                fields.push(("owner", text(UNASSIGNED)));
                 fields.push(("owner_note", text(&one_line(note))));
             }
             if !new.waiting_on.is_empty() {
@@ -574,7 +725,7 @@ fn typed_fields(
         Shape::Meeting => {
             fields.push(("date", text(&stated.unwrap_or(source_day).to_string())));
             fields.push(("attendees", strings(&new.attendees)));
-            if let Some(event) = &new.event {
+            if let Some(event) = event {
                 let id = event.rsplit('/').next().unwrap_or(event);
                 fields.push(("event", text(event)));
                 fields.push(("series", text(id.split('_').next().unwrap_or(id))));

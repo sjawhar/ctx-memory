@@ -181,13 +181,15 @@ pub(super) fn pointers(messages: &[Message]) -> BTreeSet<String> {
         .collect()
 }
 
-/// Runs `body` against the GitHub at `address`, with the app's key in the environment.
+/// Runs `body` against the GitHub at `address`, with the app's key in the environment and the
+/// fake event lane ([`support::fake_lane`]).
 pub(super) fn against<T>(address: SocketAddr, body: impl FnOnce() -> Result<T>) -> Result<T> {
     let credential = json!({
         "app_id": "1234567",
         "private_key": include_str!("../fixtures/jwt-signing-key.pem"),
     })
     .to_string();
+    support::fake_lane::set_for_this_process()?;
     std::env::set_var("CTX_GITHUB_API", format!("http://{address}"));
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
     let outcome = body();
@@ -722,6 +724,22 @@ pub(super) fn ctx_fetch_source(
     arguments: &[&str],
     environment: &[(&str, &str)],
 ) -> Result<Output> {
+    let mut command = fetch_command(api, root, id, settings, window_end, arguments)?;
+    command.envs(environment.iter().copied());
+    command.output().context("running ctx fetch")
+}
+
+/// The `ctx fetch` of [`ctx_fetch_source`], before its extra environment: a tree under `root`
+/// with one GitHub source `id`, the emulated GitHub at `api`, and the fake event lane
+/// ([`support::fake_lane`]).
+pub(super) fn fetch_command(
+    api: SocketAddr,
+    root: &Path,
+    id: &str,
+    settings: &str,
+    window_end: &str,
+    arguments: &[&str],
+) -> Result<Command> {
     let tree = root.join("tree");
     std::fs::create_dir_all(&tree).with_context(|| format!("creating {}", tree.display()))?;
     std::fs::write(
@@ -745,7 +763,8 @@ pub(super) fn ctx_fetch_source(
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("CTX_GITHUB_API", format!("http://{api}"))
         .env("CTX_CREDENTIAL_GITHUB_APP", credential)
-        .env("CTX_GITHUB_INSTALLATIONS", "1000002");
+        .env("CTX_GITHUB_INSTALLATIONS", "1000002")
+        .env("CTX_GITHUB_EVENTS_URL", support::fake_lane::url()?);
     for name in [
         "CTX_SERVER",
         "CTX_MEMORY",
@@ -756,16 +775,13 @@ pub(super) fn ctx_fetch_source(
         "CTX_EMBED_MODEL",
         "CTX_SECRET_GITHUB_APP",
         "CTX_CREDENTIAL_GITHUB_APP_FILE",
-        "CTX_GITHUB_EVENTS",
-        "CTX_GITHUB_EVENTS_URL",
         "CTX_GITHUB_EVENTS_PROXY",
         "CTX_GITHUB_EVENTS_AUDIENCE",
         "CTX_GITHUB_EVENTS_ADDRESS",
     ] {
         command.env_remove(name);
     }
-    command.envs(environment.iter().copied());
-    command.output().context("running ctx fetch")
+    Ok(command)
 }
 
 /// The one window a [`ctx_fetch`] under `root` wrote: its records' pointers, and its manifest's

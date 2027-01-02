@@ -44,9 +44,9 @@
 # file.
 #
 # `run-cycle.sh settle` runs the settle pass instead of a cycle (settle.sh): `ctx settle`, which
-# closes the open records whose items are settled and marks the meetings whose date passed with no
-# notes, by the tree's [settle] table, with no model call and no session, so it needs none of the
-# model settings. It handles no window and moves no marker, so it runs whether or not a window is
+# closes the open records whose items are settled once the model reads that they settle them, and
+# marks the meetings whose date passed with no notes, by the tree's [settle] table, with no
+# session. It handles no window and moves no marker, so it runs whether or not a window is
 # pending, under a lease of its own, and is meant to start every few minutes as a job of its own:
 # its stamps on the share say which of its hourly and daily passes are due (settle_records).
 #
@@ -112,6 +112,8 @@
 #                        reserve. Unset, each gets a session's limit less the time the cycle's
 #                        context reads took past one read's CONTEXT_SECONDS + 5. Set, the ctx
 #                        calls around the sessions end 30 seconds before it (job_ctx)
+#   CTX_SETTLE_DAILY     optional: 1 to run the settle pass's daily slices beside its hourly pass
+#                        (settle_records); 0, the default, runs the hourly pass alone
 #   ANTHROPIC_API_KEY    the key the session's model calls carry, as a secret environment
 #                        variable of the job; this script moves it to a file and unsets it
 #   CTX_MODEL_TOKEN      metadata, to use the job's Google identity without a key file;
@@ -211,6 +213,10 @@ esac
 case "${CTX_JOB_TIMEOUT_SECONDS-}" in
 "") ;;
 *[!0-9]* | 0*) refuse "CTX_JOB_TIMEOUT_SECONDS, when it is set, must be a positive whole number of seconds with no leading zero: '$CTX_JOB_TIMEOUT_SECONDS'" ;;
+esac
+case "${CTX_SETTLE_DAILY:-0}" in
+0 | 1) ;;
+*) refuse "CTX_SETTLE_DAILY must be 0 or 1: '$CTX_SETTLE_DAILY'" ;;
 esac
 CTX_INGEST_MODE="${CTX_INGEST_MODE:-windows}"
 CTX_INGEST_WORKERS="${CTX_INGEST_WORKERS:-4}"
@@ -334,8 +340,8 @@ refuse_unless_closed() {
 # and named nowhere else, so neither a key written into this file, which the session could read,
 # nor a second provider or header carrying KEY_FILE's key elsewhere. A line counts when it holds
 # the key, quoted or not, before a colon, so a flow mapping counts as well as a block; `auth:
-# apiKey`, a value, does not. The settle pass starts no session and calls no model, so it needs
-# none of them and checks none.
+# apiKey`, a value, does not. The settle pass starts no session, but calls the model itself, so it
+# needs them as well.
 check_model_settings() {
 	[ -n "${CTX_MODEL_BASE_URL:-}" ] || refuse "CTX_MODEL_BASE_URL must name the model API the session calls"
 	[ -n "${CTX_MODELS_FILE:-}" ] || refuse "CTX_MODELS_FILE must name the model provider file the session reads"
@@ -376,7 +382,7 @@ check_model_settings() {
 		refuse "CTX_MODELS_FILE must take its one apiKey from the configured credential command shown in runner/models.example.yml: $CTX_MODELS_FILE"
 	fi
 }
-[ "$settle_only" = true ] || check_model_settings
+check_model_settings
 
 # Only a keyed job writes a file for the model credential.
 prepare_model_key() {
@@ -389,6 +395,19 @@ prepare_model_key() {
 	chown "$AGENT_USER" "$KEY_FILE"
 	chmod 0400 "$KEY_FILE"
 	unset ANTHROPIC_API_KEY
+}
+
+# Gives the ctx commands this run starts itself, with no session, the model credential: thread
+# mode's `ctx extract` and the settle pass's `ctx settle`.
+give_ctx_the_model_credential() {
+	prepare_model_key
+	if [ "${CTX_MODEL_TOKEN:-}" = metadata ]; then
+		unset CTX_MODEL_KEY_FILE
+		export CTX_MODEL_TOKEN
+	else
+		CTX_MODEL_KEY_FILE="$KEY_FILE"
+		export CTX_MODEL_KEY_FILE
+	fi
 }
 
 # The session's policy and record tools, which omp loads before the session's first turn, come
@@ -550,6 +569,7 @@ check_protocol
 # The settle pass (`run-cycle.sh settle`, settle.sh) runs alone, after the server answers and speaks
 # this runner's protocol, and ends the run with what its passes came to.
 if [ "$settle_only" = true ]; then
+	give_ctx_the_model_credential
 	settle_records || exit 1
 	exit 0
 fi
@@ -617,14 +637,7 @@ fi
 # Thread mode makes no agent sessions. Its workers read and write through ctx; only the runner
 # moves the marker, after checking the server's ledger entries.
 if [ "$CTX_INGEST_MODE" = threads ] && [ -z "$pass" ]; then
-	prepare_model_key
-	if [ "${CTX_MODEL_TOKEN:-}" = metadata ]; then
-		unset CTX_MODEL_KEY_FILE
-		export CTX_MODEL_TOKEN
-	else
-		CTX_MODEL_KEY_FILE="$KEY_FILE"
-		export CTX_MODEL_KEY_FILE
-	fi
+	give_ctx_the_model_credential
 	[ -z "$replay_file" ] || read_replay_threads "$replay_file"
 	run_threads
 	exit $?

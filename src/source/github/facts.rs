@@ -18,6 +18,7 @@ use crate::source::Warning;
 
 use super::collect::{FactBudgetExhausted, Reader};
 use super::events::{Gates, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
+use super::marks::RunMarks;
 use super::pulls::{
     append_contexts, contexts_query, heads_query, items_query, kind, needs_head, parse_heads,
     parse_items, watched, BranchRules, Completeness, HeadFacts, ItemFacts, Kind, RequiredCheck,
@@ -36,7 +37,7 @@ pub(super) enum Facts<'a> {
     /// stream read holds the cursor it was given, so the items it lists are listed again, and
     /// their facts read, once the list can be read.
     Held,
-    Read(FactsRun<'a>),
+    Read(Box<FactsRun<'a>>),
 }
 
 impl<'a> Facts<'a> {
@@ -50,30 +51,63 @@ impl<'a> Facts<'a> {
 }
 
 /// What one run's fact reads carry from repository to repository under the eligibility rule:
-/// the rule, the fact queries left, and the watch list.
+/// the rule, the fact queries left, the watch list, and the items whose facts are unread.
 pub(super) struct FactsRun<'a> {
     pub(super) rule: &'a SourceRule,
     pub(super) budget: FactsBudget,
     pub(super) watch: Watch,
-    pub(super) first_unread: Option<(String, u64)>,
+    /// Where the fact budget stopped in each repository: the item it did not reach that waited
+    /// longest, which the repository's next read asks for first. The source's state keeps them
+    /// ([`super::cursor_state::State::fact_resume`]); they only order the reads.
+    pub(super) points: BTreeMap<String, u64>,
+    /// Each repository this run's fact reads read, in the order they read them, and whether the
+    /// budget left an item of it unreached ([`Self::next_start`]).
+    pub(super) reached: Vec<(String, bool)>,
+    /// The repository the run's round started at.
+    pub(super) start: Option<String>,
     pub(super) rules: BTreeMap<(String, String), RulesRead>,
+    /// Each stream's items whose facts a read left unread, which its next event window reads
+    /// though no delivery names them, and the marked items this run's reads finished
+    /// ([`RunMarks`]). Each read of an item marks it or finishes it ([`follow_items`]), and a
+    /// stream whose read stores nothing gives back the marks it had before the read.
+    pub(super) marks: RunMarks,
 }
 
 pub(super) enum RulesRead {
     Known(BranchRules),
     Unavailable,
     Incomplete(Wait),
+    /// The rules are longer than the one page the read asks for ([`Completeness::Cut`]).
+    Cut,
 }
 
 impl FactsRun<'_> {
-    /// Saves the watch list for the next run, first forgetting each stream not in `streams`
-    /// when the run knows every repository the app reads.
+    /// Saves the watch list for the next run, with where that run starts ([`Self::next_start`]),
+    /// first forgetting each stream not in `streams` when the run knows every repository the app
+    /// reads.
     pub(super) fn finish(mut self, streams: Option<&[String]>, dir: &Path) -> Result<()> {
-        self.watch.set_resume(self.first_unread);
+        let next = self.next_start();
+        self.watch.set_resume(next);
         if let Some(streams) = streams {
             self.watch.retain_streams(streams);
         }
         self.watch.save(dir)
+    }
+
+    /// Where the next run starts, with that repository's point: at the first repository after
+    /// this run's start, in the order this run read them, that the budget left an item of
+    /// unreached, else at the start when it left one there. The installed repositories are read
+    /// before the public ones, so they come first. A start at a public repository does not put
+    /// it before them: each run reads the installed ones first, wherever it starts, and a public
+    /// one gets only the queries they leave ([`super::reading_order`]).
+    pub(super) fn next_start(&self) -> Option<(String, u64)> {
+        let start = |stream: &String| self.start.as_ref() == Some(stream);
+        let unreached = self.reached.iter().filter(|(_, unreached)| *unreached);
+        unreached
+            .clone()
+            .filter(|(stream, _)| !start(stream))
+            .chain(unreached.filter(|(stream, _)| start(stream)))
+            .find_map(|(stream, _)| Some((stream.clone(), *self.points.get(stream)?)))
     }
 }
 
@@ -112,11 +146,28 @@ pub(super) struct ItemReads<'a> {
     /// deliveries concern itself ([`super::watch::Watch::follows`]); a REST window reads the
     /// whole watch list too.
     pub(super) event_only: bool,
+    /// Whether the rest of the watch list, the tail, is read after `active`, in the same
+    /// queries, as for an event window of a public repository the event store serves. The
+    /// tail goes on from the watch list's resume point, and what the budget leaves of it, as
+    /// of `active`, waits on the watch list for a later run. When `active` alone would fill
+    /// every query the budget has left, the last one is the tail's, so no delivery starves the
+    /// watch list; with one query left, the first item of `active` shares it.
+    pub(super) watch_tail: bool,
+}
+
+/// The items one read asks GitHub about, in the order its queries ask for them.
+struct ReadPlan {
+    /// Each item whose facts the read reads, the watch list's tail included.
+    active: BTreeSet<u64>,
+    /// Every item the queries ask about, parents included, in order.
+    asked: Vec<u64>,
 }
 
 impl ItemReads<'_> {
-    fn plan(self, stream: &str, watch: &Watch) -> (BTreeSet<u64>, Vec<u64>) {
-        let active: BTreeSet<_> = self
+    /// The read's items, `queries` being how many fact queries the budget has left and `resume`
+    /// the repository's point ([`FactsRun::points`]).
+    fn plan(self, stream: &str, watch: &Watch, resume: Option<u64>, queries: u32) -> ReadPlan {
+        let mut active: BTreeSet<_> = self
             .active
             .iter()
             .copied()
@@ -129,8 +180,32 @@ impl ItemReads<'_> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        prioritize_resume(&mut asked, stream, watch);
-        (active, asked)
+        prioritize_resume(&mut asked, resume);
+        let tail: BTreeSet<u64> = watch
+            .items(stream)
+            .filter(|number| self.watch_tail && !asked.contains(number))
+            .collect();
+        if !tail.is_empty() {
+            let mut rest: Vec<_> = tail.iter().copied().collect();
+            prioritize_resume(&mut rest, resume);
+            let first = usize::try_from(queries.saturating_sub(1))
+                .map_or(usize::MAX, |queries| {
+                    queries.saturating_mul(ITEMS_PER_QUERY)
+                })
+                .max(1);
+            let later = asked.split_off(first.min(asked.len()));
+            asked.extend(rest);
+            asked.extend(later);
+            active.extend(&tail);
+        }
+        // The item at the point goes first, before the deliveries' items, so the head reads, which
+        // go in this order, read its head and its pages of check contexts first: each run reads at
+        // least the item that waited longest, and the point goes round.
+        let at = resume.and_then(|number| asked.iter().position(|item| *item == number));
+        if let Some(front) = at.and_then(|at| asked.get_mut(..=at)) {
+            front.rotate_right(1);
+        }
+        ReadPlan { active, asked }
     }
 }
 
@@ -138,10 +213,16 @@ impl ItemReads<'_> {
 /// that `numbers` leaves out, [`ITEMS_PER_QUERY`] a query, and the head of each pull request
 /// that waits on the person alone as code owner. Each query costs one unit of the run's
 /// budget; an item the budget does not reach, or whose query GitHub did not answer, stays on
-/// the watch list for the next fetch, with a warning. Each item read becomes a review-request
-/// record when its request needs the person, and an assigned record while it is open and
-/// assigned to the person; it stays on the watch list while a review is pending from the
-/// person, and leaves it otherwise, as an item GitHub no longer has does.
+/// the watch list for the next fetch, with a warning. The repository's point moves to the first
+/// item, from the point on, that the budget did not reach ([`Left::resume`]), a pull request
+/// whose head query it did not send, or whose head got none of its later pages of check
+/// contexts, among them; the next read asks for that item first. Each item read becomes a
+/// review-request record when its request needs the person, and an assigned record while it is
+/// open and assigned to the person; it stays on the watch list while a review is pending from
+/// the person, and leaves it otherwise, as an item GitHub no longer has does. An item the read
+/// leaves a fact of unread is marked for the next read ([`RunMarks::mark`]), unless no later
+/// read can read it ([`readable`]). A marked item it reads in full keeps its mark and its watch
+/// entry until a later run knows the read's window was stored ([`RunMarks::read_in_full`]).
 pub(super) fn follow_items<C: GithubApi + ?Sized>(
     repo: &Repo,
     scheme: &str,
@@ -155,10 +236,10 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     let people = &rule.people;
     let person = people.person();
     let mut gaps = BTreeMap::new();
-    let (active, asked) = reads.plan(&stream, &facts.watch);
+    let resume = facts.points.get(&stream).copied();
+    let ReadPlan { active, asked } = reads.plan(&stream, &facts.watch, resume, facts.budget.0);
+    let mut left = Left::default();
     let mut followed = Followed::default();
-    let mut unread = 0_usize;
-    let mut unanswered = 0_usize;
     for chunk in asked.chunks(ITEMS_PER_QUERY) {
         let active_count = || {
             chunk
@@ -167,7 +248,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
                 .count()
         };
         if reader.globally_stopped() {
-            hold_chunk(facts, &stream, chunk, &active, false);
+            hold_chunk(facts, &stream, chunk, &active);
             let count = active_count();
             if count > 0 {
                 *gaps.entry(UnreadReason::RestThrottled).or_default() += count;
@@ -180,13 +261,8 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
         let mut items = match items {
             Ok(items) => items,
             Err(error) => {
-                let exhausted = error.is::<FactBudgetExhausted>();
-                hold_chunk(facts, &stream, chunk, &active, exhausted);
-                *if exhausted {
-                    &mut unread
-                } else {
-                    &mut unanswered
-                } += active_count();
+                hold_chunk(facts, &stream, chunk, &active);
+                left.chunk(chunk, &active, error.is::<FactBudgetExhausted>());
                 continue;
             }
         };
@@ -198,27 +274,14 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             .filter(|item| needs_head(item, person))
             .map(|item| item.number)
             .collect();
-        let mut heads = if wanted.is_empty() {
-            BTreeMap::new()
-        } else if reader.globally_stopped() {
-            *gaps.entry(UnreadReason::RestThrottled).or_default() += wanted.len();
-            BTreeMap::new()
-        } else {
-            match read_heads(reader, repo, &wanted, &mut facts.budget) {
-                Ok(Some(heads)) => {
-                    unanswered += wanted.len().saturating_sub(heads.len());
-                    heads
-                }
-                Ok(None) => {
-                    unanswered += wanted.len();
-                    BTreeMap::new()
-                }
-                Err(FactBudgetExhausted) => {
-                    unread += wanted.len();
-                    BTreeMap::new()
-                }
-            }
-        };
+        let mut heads = wanted_heads(
+            reader,
+            repo,
+            &wanted,
+            &mut facts.budget,
+            &mut gaps,
+            &mut left,
+        );
         reread_uncomputed_merge_states(reader, repo, &mut heads, &mut facts.budget);
         for (number, item) in chunk.iter().zip(items) {
             if !active.contains(number) {
@@ -226,20 +289,33 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             }
             let Some(mut item) = item else {
                 facts.watch.forget(&stream, *number);
+                facts.marks.unmark(&stream, *number);
                 continue;
             };
             warn_hidden_reviewers(&mut followed, &stream, scheme, repo, &item);
             item.read_head = heads.remove(number);
             read_head_statuses(repo, &mut item, reader);
             let found = kind(&item, item.read_head.as_ref(), people);
-            if let Some(reason) = unread_reason(&item, &found) {
+            let reason = unread_reason(&item, &found);
+            if let Some(reason) = reason {
+                left.item(&item, reason);
                 *gaps.entry(reason).or_default() += 1;
             }
             request_lines(&stream, &item, &found, &mut followed.requests);
             followed.records.extend(item_records(
                 &item, &found, repo, scheme, person, window_end,
             ));
-            if watched(&item, person) {
+            let watching = watched(&item, person);
+            let unread = watching
+                && (left.held.contains(number)
+                    || reason.is_some_and(|reason| readable(&item, reason, reader)));
+            let finished = if unread {
+                facts.marks.mark(&stream, *number);
+                false
+            } else {
+                facts.marks.read_in_full(&stream, *number, watching)
+            };
+            if watching || finished {
                 facts.watch.keep_read(&stream, &item);
             } else {
                 facts.watch.forget(&stream, *number);
@@ -247,8 +323,9 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             followed.facts.insert(*number, item);
         }
     }
-    followed.held = unread > 0 || unanswered > 0 || gaps.contains_key(&UnreadReason::RestBudget);
-    fact_warnings(&mut followed, &stream, gaps, unread, unanswered);
+    followed.held = !left.held.is_empty();
+    left.resume(facts, &stream);
+    fact_warnings(&mut followed, &stream, gaps, left.unread, left.unanswered);
     followed
 }
 
@@ -267,30 +344,126 @@ fn record_metadata_parents(
 }
 
 /// Resume only orders the reads: fresh items below it are still read or kept for the next run.
-fn prioritize_resume(asked: &mut [u64], stream: &str, watch: &Watch) {
-    if let Some((resume_stream, number)) = watch.resume() {
-        if resume_stream == stream {
-            let split = asked.partition_point(|candidate| *candidate < number);
-            asked.rotate_left(split);
-        }
+fn prioritize_resume(asked: &mut [u64], resume: Option<u64>) {
+    if let Some(number) = resume {
+        let split = asked.partition_point(|candidate| *candidate < number);
+        asked.rotate_left(split);
     }
 }
 
-fn hold_chunk(
-    facts: &mut FactsRun<'_>,
-    stream: &str,
-    chunk: &[u64],
-    active: &BTreeSet<u64>,
-    exhausted: bool,
-) {
+fn hold_chunk(facts: &mut FactsRun<'_>, stream: &str, chunk: &[u64], active: &BTreeSet<u64>) {
     for number in chunk.iter().filter(|number| active.contains(number)) {
         facts.watch.keep(stream, *number);
+        facts.marks.mark(stream, *number);
     }
-    if exhausted {
-        if let Some(number) = chunk.iter().find(|number| active.contains(number)) {
-            facts
-                .first_unread
-                .get_or_insert_with(|| (stream.to_owned(), *number));
+}
+
+/// The items one read left unread: each whose facts a spent budget or an unanswered query left
+/// for a later run, among them each the spent budget did not reach (`unreached`), and how many
+/// of them the budget left (`unread`) or GitHub did not answer (`unanswered`). The budget did
+/// not reach an item when it sent no item query of it, no head query of it, or none of the
+/// later pages of its head's check contexts.
+#[derive(Default)]
+struct Left {
+    held: BTreeSet<u64>,
+    unreached: Vec<u64>,
+    unread: usize,
+    unanswered: usize,
+}
+
+impl Left {
+    /// Notes the items of `chunk` the read names, whose query was not answered, or was not
+    /// sent because the budget was spent (`unreached`).
+    fn chunk(&mut self, chunk: &[u64], active: &BTreeSet<u64>, unreached: bool) {
+        let named: Vec<u64> = chunk
+            .iter()
+            .copied()
+            .filter(|number| active.contains(number))
+            .collect();
+        if unreached {
+            self.unread += named.len();
+            self.unreached.extend(&named);
+        } else {
+            self.unanswered += named.len();
+        }
+        self.held.extend(named);
+    }
+
+    /// Notes `item`, whose facts the read left unread for `reason`: one the REST budget left is
+    /// held, and one whose head got none of its later pages of check contexts before the
+    /// GraphQL budget ran out is one the budget did not reach. The head the budget ran out in
+    /// after one of its pages is not, so the next run begins after it, not at it again.
+    fn item(&mut self, item: &ItemFacts, reason: UnreadReason) {
+        match reason {
+            UnreadReason::RestBudget => {
+                self.held.insert(item.number);
+            }
+            UnreadReason::GraphqlBudget
+                if item
+                    .read_head
+                    .as_ref()
+                    .is_some_and(|head| head.context_pages == 0) =>
+            {
+                self.unreached.push(item.number);
+            }
+            _ => {}
+        }
+    }
+
+    /// Moves `stream`'s point to the first item the budget did not reach, counting from the
+    /// point round the repository's item numbers, or drops it when the budget reached every
+    /// item; and notes the repository in the order the run read it ([`FactsRun::next_start`]).
+    fn resume(&self, facts: &mut FactsRun<'_>, stream: &str) {
+        let from = facts.points.get(stream).copied().unwrap_or(0);
+        let first = self
+            .unreached
+            .iter()
+            .copied()
+            .min_by_key(|number| (*number < from, *number));
+        match first {
+            Some(number) => facts.points.insert(stream.to_owned(), number),
+            None => facts.points.remove(stream),
+        };
+        facts.reached.push((stream.to_owned(), first.is_some()));
+    }
+}
+
+/// The heads of the pull requests `wanted`, each of which waits on the person alone as code
+/// owner, with each head the budget or GitHub left unread noted in `left`, or in `gaps` when
+/// the run was stopped before it could ask. A head query the spent budget did not send leaves
+/// each of `wanted` unreached.
+fn wanted_heads<C: GithubApi + ?Sized>(
+    reader: &mut Reader<'_, C>,
+    repo: &Repo,
+    wanted: &[u64],
+    budget: &mut FactsBudget,
+    gaps: &mut BTreeMap<UnreadReason, usize>,
+    left: &mut Left,
+) -> BTreeMap<u64, HeadFacts> {
+    if wanted.is_empty() {
+        return BTreeMap::new();
+    }
+    if reader.globally_stopped() {
+        *gaps.entry(UnreadReason::RestThrottled).or_default() += wanted.len();
+        return BTreeMap::new();
+    }
+    match read_heads(reader, repo, wanted, budget) {
+        Ok(Some(heads)) => {
+            left.unanswered += wanted.len().saturating_sub(heads.len());
+            left.held
+                .extend(wanted.iter().filter(|number| !heads.contains_key(*number)));
+            heads
+        }
+        Ok(None) => {
+            left.unanswered += wanted.len();
+            left.held.extend(wanted);
+            BTreeMap::new()
+        }
+        Err(FactBudgetExhausted) => {
+            left.unread += wanted.len();
+            left.unreached.extend(wanted);
+            left.held.extend(wanted);
+            BTreeMap::new()
         }
     }
 }
@@ -347,11 +520,34 @@ fn read_head_statuses<C: GithubApi + ?Sized>(
     }
 }
 
+/// Whether a later read can read the facts `reason` names of `item`. It cannot when a list
+/// longer than the one page its read asks for, which every read asks for the same page of, is
+/// the item's one gap: the item query's lists or the branch's rules ([`Completeness::Cut`]),
+/// or the head's latest reviews ([`HeadFacts::cut`]), with no reason of the head's own; nor
+/// for the required statuses of a token ctx minted itself without the check permissions,
+/// which no read of that token reads. A token from the secret is never taken for one without
+/// them, so an item whose statuses GitHub refuses it stays marked.
+fn readable<C: GithubApi + ?Sized>(
+    item: &ItemFacts,
+    reason: UnreadReason,
+    reader: &Reader<'_, C>,
+) -> bool {
+    // A cut item gets no head read (`needs_head`), so its reason is its cut's own.
+    let cut = item
+        .read_head
+        .as_ref()
+        .map_or(matches!(item.completeness, Completeness::Cut(_)), |head| {
+            head.cut && head.unread.is_none() && reason == UnreadReason::IncompleteFacts
+        });
+    !cut && (reason != UnreadReason::UnreadRequiredStatuses
+        || !reader.api.readiness_limited(reader.installation))
+}
+
 fn unread_reason(item: &ItemFacts, found: &Kind) -> Option<UnreadReason> {
     if let Some(reason) = item.read_head.as_ref().and_then(|head| head.unread) {
         return reason.unread();
     }
-    if let Completeness::Incomplete(reason) = item.completeness {
+    if let Completeness::Incomplete(reason) | Completeness::Cut(reason) = item.completeness {
         return reason.unread();
     }
     match found {
@@ -462,10 +658,14 @@ fn read_branch_rules<C: GithubApi + ?Sized>(
                 }
                 item.rules = Some(combined);
             }
-            RulesRead::Unavailable => {}
             RulesRead::Incomplete(reason) => {
                 item.completeness = Completeness::Incomplete(*reason);
             }
+            // A gap the item query left marks the item still.
+            RulesRead::Cut if item.completeness == Completeness::Complete => {
+                item.completeness = Completeness::Cut(Wait::BranchRules);
+            }
+            RulesRead::Unavailable | RulesRead::Cut => {}
         }
     }
 }
@@ -513,8 +713,11 @@ fn branch_rules<C: GithubApi + ?Sized>(
     if page.kind == PageKind::Missing {
         return RulesRead::Unavailable;
     }
-    if page.kind != PageKind::Items || page.next.is_some() {
+    if page.kind != PageKind::Items {
         return RulesRead::Incomplete(Wait::BranchRules);
+    }
+    if page.next.is_some() {
+        return RulesRead::Cut;
     }
     let parse = || -> Option<BranchRules> {
         let mut rules = BranchRules {
@@ -633,11 +836,13 @@ fn read_heads<C: GithubApi + ?Sized>(
         Err(_) => return Ok(None),
     };
     let mut unread = BTreeMap::new();
+    let mut pages = BTreeMap::new();
     for (index, number) in numbers.iter().enumerate() {
         let Some(node) = answer.pointer_mut(&format!("/data/repository/i{index}")) else {
             continue;
         };
-        if let Err(reason) = read_contexts(node, reader, repo, *number, budget) {
+        let read = pages.entry(*number).or_default();
+        if let Err(reason) = read_contexts(node, reader, repo, *number, budget, read) {
             unread.insert(*number, reason);
         }
     }
@@ -651,18 +856,22 @@ fn read_heads<C: GithubApi + ?Sized>(
             .filter_map(|(number, head)| {
                 let mut head = head?;
                 head.unread = unread.remove(number);
+                head.context_pages = pages.remove(number).unwrap_or_default();
                 Some((*number, head))
             })
             .collect(),
     ))
 }
 
+/// Reads the later pages of the check contexts of `node`, the head of pull request `number`,
+/// into it, and counts each page it reads in `pages`.
 fn read_contexts<C: GithubApi + ?Sized>(
     node: &mut Value,
     reader: &mut Reader<'_, C>,
     repo: &Repo,
     number: u64,
     budget: &mut FactsBudget,
+    pages: &mut usize,
 ) -> Result<(), Wait> {
     let mut seen = BTreeSet::new();
     while node
@@ -694,6 +903,7 @@ fn read_contexts<C: GithubApi + ?Sized>(
                 }
             })?;
         append_contexts(node, &page).map_err(|_| Wait::IncompleteFacts)?;
+        *pages += 1;
     }
     Ok(())
 }

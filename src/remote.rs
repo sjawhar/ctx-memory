@@ -6,7 +6,9 @@
 //! Cloud takes an identity token from the metadata server, and a dev box reaches the server
 //! over the tailnet, where Tailscale itself says who is calling.
 
+use std::cell::Cell;
 use std::io::Write as _;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -82,12 +84,18 @@ pub struct Client {
 }
 
 enum Bearer {
-    Minted(String),
+    /// An identity token minted for `origin`, kept until the server answers `401` to it: a token
+    /// lasts an hour, and a client may outlive it ([`Client::carried`]).
+    Minted {
+        origin: String,
+        token: Mutex<String>,
+    },
     Projected(std::path::PathBuf),
 }
 
-/// How long, from when a client is built, it goes on sending again a request that is safe to
-/// send again, in a release build. A server copy that starts answers no request until its record
+/// How long, from when a client is built or its budget last started anew
+/// ([`Client::restart_budget`]), it goes on sending again a request that is safe to send again, in
+/// a release build. A server copy that starts answers no request until its record
 /// index is built, which took 7 to 13 minutes in production, and a restart leaves no other copy to
 /// answer meanwhile.
 const RETRY_BUDGET: Duration = Duration::from_mins(15);
@@ -130,18 +138,21 @@ const LONGEST_PAUSE: u32 = 12;
 
 /// How a client sends again a request that is safe to send again ([`Resend::Again`]): after
 /// each pause, while the send would start inside `budget` of `since`, when the client was
-/// built. One command's protocol ask and its request share that budget. A send started inside
-/// it still waits its own request timeout.
-#[derive(Clone, Copy)]
+/// built or its budget last started anew ([`Client::restart_budget`]). One command's protocol ask
+/// and its request share that budget. A send started inside it still waits its own request
+/// timeout.
 struct Retry {
-    since: Instant,
+    since: Cell<Instant>,
     budget: Duration,
+    /// The part of `budget` a send may start in: all of it, 1, unless the budget was started anew
+    /// with less.
+    share: Cell<u32>,
     first: Duration,
 }
 
 impl Retry {
     /// The pauses before each send again of one request.
-    fn pauses(self) -> Pauses {
+    fn pauses(&self) -> Pauses {
         Pauses {
             next: self.first,
             longest: self.first.saturating_mul(LONGEST_PAUSE),
@@ -259,7 +270,10 @@ impl Client {
             session_token(&path)?;
             Some(Bearer::Projected(path))
         } else {
-            identity_token(&origin)?.map(Bearer::Minted)
+            identity_token(&origin)?.map(|token| Bearer::Minted {
+                origin: origin.clone(),
+                token: Mutex::new(token),
+            })
         };
         let base = if token_file.is_some() {
             origin.as_str()
@@ -300,7 +314,8 @@ impl Client {
                 .map(str::to_owned),
             timeout,
             retry: Retry {
-                since: Instant::now(),
+                since: Cell::new(Instant::now()),
+                share: Cell::new(1),
                 budget: retry_budget(),
                 first: first_pause(),
             },
@@ -363,7 +378,7 @@ impl Client {
         let url = format!("{}{path}", self.base);
         let mut pauses = self.retry.pauses();
         loop {
-            let (why, cause) = match self.carrying(self.http.get(url.as_str()))?.send() {
+            let (why, cause) = match self.carried(|| self.http.get(url.as_str()))? {
                 Ok(response) => {
                     let status = response.status();
                     let named = response
@@ -407,10 +422,55 @@ impl Client {
         }
     }
 
-    /// A `GET` of `path` on the server, carrying the caller's identity token, session and
-    /// deadline ([`Client::carrying`]).
-    fn get(&self, path: &str) -> Result<reqwest::blocking::RequestBuilder> {
-        self.carrying(self.http.get(format!("{}{path}", self.base)))
+    /// Starts the time this client has for sending requests again anew, as one `share`th of
+    /// [`RETRY_BUDGET`], for a command that makes many requests: each of its pieces of work then
+    /// has time of its own.
+    pub fn restart_budget(&self, share: u32) {
+        self.retry.since.set(Instant::now());
+        self.retry.share.set(share.max(1));
+    }
+
+    /// Sends the request `build` makes with what every request carries ([`Client::carrying`]).
+    ///
+    /// The server carries out no request it answers `401`, a write included. So when it answers so
+    /// to a token this client minted, as it does once the token's hour is over, the client mints
+    /// one again and sends the request once more with it. When the new token is the same one, the
+    /// `401` stands: it is not the token's age that the server refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a token cannot be read or minted.
+    fn carried(
+        &self,
+        build: impl Fn() -> reqwest::blocking::RequestBuilder,
+    ) -> Result<reqwest::Result<reqwest::blocking::Response>> {
+        let answer = self.carrying(build())?.send();
+        let refused = answer
+            .as_ref()
+            .is_ok_and(|response| response.status() == reqwest::StatusCode::UNAUTHORIZED);
+        if refused && self.minted_again()? {
+            return Ok(self.carrying(build())?.send());
+        }
+        Ok(answer)
+    }
+
+    /// Mints this client's identity token again, and says whether that gave another one. A client
+    /// that mints none has none to renew.
+    fn minted_again(&self) -> Result<bool> {
+        let Some(Bearer::Minted { origin, token }) = &self.token else {
+            return Ok(false);
+        };
+        let fresh = identity_token(origin).context(
+            "the server answered 401 to this client's identity token, and minting another failed",
+        )?;
+        let mut held = token.lock().unwrap_or_else(PoisonError::into_inner);
+        match fresh {
+            Some(fresh) if fresh != *held => {
+                *held = fresh;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// `request` with the caller's identity token and session, and its deadline in
@@ -423,7 +483,10 @@ impl Client {
         mut request: reqwest::blocking::RequestBuilder,
     ) -> Result<reqwest::blocking::RequestBuilder> {
         match &self.token {
-            Some(Bearer::Minted(token)) => request = request.bearer_auth(token),
+            Some(Bearer::Minted { token, .. }) => {
+                let token = token.lock().unwrap_or_else(PoisonError::into_inner);
+                request = request.bearer_auth(&*token);
+            }
             Some(Bearer::Projected(path)) => request = request.bearer_auth(session_token(path)?),
             None => {}
         }
@@ -728,37 +791,96 @@ impl Client {
         scope: crate::context_source::Scope<&str>,
         limits: crate::context_source::Limits,
     ) -> Result<crate::context_source::WindowContext> {
-        use crate::context_source::Scope;
-        let (path, named) = match scope {
-            Scope::Window(window) => (protocol::context_path(window), None),
+        self.context_asking(scope, limits, crate::context_source::Asks::default())
+    }
+
+    /// [`Client::context`], asking the context source too for what `asks` names: each item's
+    /// activity after a time, and a merged change's later changes. Only a record, tracked or
+    /// raised read carries them, and only a server of [`protocol::REVISIT_SINCE`] reads them;
+    /// the caller checks the server's protocol first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::context`].
+    pub fn context_asking(
+        &self,
+        scope: crate::context_source::Scope<&str>,
+        limits: crate::context_source::Limits,
+        asks: crate::context_source::Asks,
+    ) -> Result<crate::context_source::WindowContext> {
+        use crate::context_source::{Asks, Scope};
+        let scoped = protocol::SCOPED_CONTEXT_ROUTE;
+        let (path, named, asks) = match scope {
+            Scope::Window(window) => (protocol::context_path(window), None, Asks::default()),
             Scope::Thread(pointer) => (
-                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
+                scoped.to_owned(),
                 Some(("thread", pointer)),
+                Asks::default(),
             ),
-            Scope::Record(record) => (
-                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
-                Some(("record", record)),
-            ),
-            Scope::Tracked(record) => (
-                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
-                Some(("tracked", record)),
-            ),
+            Scope::Record(record) => (scoped.to_owned(), Some(("record", record)), asks),
+            Scope::Tracked(record) => (scoped.to_owned(), Some(("tracked", record)), asks),
+            Scope::Raised(record) => (scoped.to_owned(), Some(("raised", record)), asks),
         };
-        let mut request = self.get(&path)?.query(&[
+        self.ask_context(&path, named, limits, asks)
+    }
+
+    /// Reads the tracked, record and raised scopes of the record at `path` in one read, which
+    /// runs the context source once: each is what [`Client::context_asking`] gives of it, or
+    /// `None` where one run cannot show it, all three when that run gives no context, and the
+    /// caller reads that scope by itself. Only the record scope answers `asks.later`. Only a
+    /// server of [`protocol::SCOPES_SINCE`] has the read; the caller checks the server's protocol
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::context`].
+    pub fn record_context(
+        &self,
+        path: &str,
+        limits: crate::context_source::Limits,
+        asks: crate::context_source::Asks,
+    ) -> Result<crate::context_source::record::RecordContext> {
+        self.ask_context(
+            protocol::SCOPED_CONTEXT_ROUTE,
+            Some(("scopes", path)),
+            limits,
+            asks,
+        )
+    }
+
+    /// Asks the context route `path` about what `named` names.
+    fn ask_context<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        named: Option<(&str, &str)>,
+        limits: crate::context_source::Limits,
+        asks: crate::context_source::Asks,
+    ) -> Result<T> {
+        let mut asked: Vec<(&str, String)> = vec![
             ("max_subjects", limits.max_subjects.to_string()),
             ("seconds", limits.seconds.to_string()),
-        ]);
-        if let Some(named) = named {
-            request = request.query(&[named]);
+        ];
+        if let Some(since) = asks.since {
+            asked.push((
+                "since",
+                since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ));
         }
-        let response = request
-            .send()
-            .with_context(|| format!("asking {}{path}", self.base))?;
+        if asks.later {
+            asked.push(("later", "true".to_owned()));
+        }
+        if let Some((name, value)) = named {
+            asked.push((name, value.to_owned()));
+        }
+        let url = format!("{}{path}", self.base);
+        let response = self
+            .carried(|| self.http.get(url.as_str()).query(&asked))?
+            .with_context(|| format!("asking {url}"))?;
         let status = response.status();
         let text = response
             .text()
             .with_context(|| format!("reading the answer to {path} ({status})"))?;
-        let value = answer_body(&path, status, &text)?;
+        let value = answer_body(path, status, &text)?;
         if !status.is_success() {
             return Err(Failure::answered(status, error_text(status, &value)));
         }
@@ -926,8 +1048,8 @@ impl Client {
         deferred: bool,
         (cause, status): (Cause, Option<Status>),
     ) -> Result<()> {
-        let spent = self.retry.since.elapsed();
-        let budget = self.retry.budget;
+        let spent = self.retry.since.get().elapsed();
+        let budget = self.retry.budget / self.retry.share.get();
         if spent.saturating_add(pause) > budget {
             return Err(Failure::error(
                 cause,
@@ -1018,26 +1140,24 @@ impl Client {
 
     /// Sends one `POST` of `body` to `url` and reads what came of it.
     fn send(&self, url: &str, body: &impl Serialize) -> Result<Sent> {
-        Ok(
-            match self.carrying(self.http.post(url).json(body))?.send() {
-                Ok(response) => {
-                    let status = response.status();
-                    let pause = deferral_pause(&response);
-                    match response.text() {
-                        Ok(text) => Sent::Answer {
-                            status,
-                            pause,
-                            text,
-                        },
-                        // A failure while reading a body whose status had arrived lost the answer,
-                        // whatever kind of error reqwest names for it.
-                        Err(failure) => Sent::Lost(failure),
-                    }
+        Ok(match self.carried(|| self.http.post(url).json(body))? {
+            Ok(response) => {
+                let status = response.status();
+                let pause = deferral_pause(&response);
+                match response.text() {
+                    Ok(text) => Sent::Answer {
+                        status,
+                        pause,
+                        text,
+                    },
+                    // A failure while reading a body whose status had arrived lost the answer,
+                    // whatever kind of error reqwest names for it.
+                    Err(failure) => Sent::Lost(failure),
                 }
-                Err(failure) if unanswered(&failure) => Sent::Lost(failure),
-                Err(failure) => Sent::Failed(failure),
-            },
-        )
+            }
+            Err(failure) if unanswered(&failure) => Sent::Lost(failure),
+            Err(failure) => Sent::Failed(failure),
+        })
     }
 }
 
@@ -1413,6 +1533,10 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
 fn later_flag(command: &Command) -> Option<(&'static str, &'static str, u32)> {
     match command {
         Command::Dossier { named: true, .. } => Some(("dossier", "--named", protocol::NAMED_SINCE)),
+        Command::Open {
+            kind: Some(crate::open::OpenKind::Standing),
+            ..
+        } => Some(("open", "--kind standing", protocol::REVISIT_SINCE)),
         Command::Open { kind: Some(_), .. } => Some(("open", "--kind", protocol::OPEN_KIND_SINCE)),
         Command::Thread { unit: Some(_), .. } => Some(("thread", "--unit", protocol::LEDGER_SINCE)),
         _ => None,
@@ -1931,8 +2055,8 @@ fn session_token(path: &std::path::Path) -> Result<String> {
 ///
 /// A Kubernetes pod runs as a Kubernetes service account Cloud Run does not accept, so it
 /// impersonates a Google service account; anything else inside Google Cloud asks the metadata
-/// server directly; a dev box sends no token and is identified by its Tailscale login, or, at a
-/// server's `--local-listen`, is that server's one `--local-caller`.
+/// server directly. A member signs in with `ctx login`; without either token configuration
+/// the server identifies the caller at its tailnet or local listener.
 ///
 /// `CTX_SERVER_AUDIENCE` asks for a token, and must name the origin the token is sent to: a
 /// token says which server it is for, and one minted for another server would let the server
@@ -1942,7 +2066,7 @@ fn identity_token(origin: &str) -> Result<Option<String>> {
         .ok()
         .filter(|value| !value.trim().is_empty())
     else {
-        return Ok(None);
+        return crate::member_login::identity_token(origin);
     };
     if audience.trim().trim_end_matches('/') != origin {
         bail!(
@@ -2025,8 +2149,9 @@ mod tests {
         assert_eq!(FIRST_PAUSE, Duration::from_secs(5));
         assert_eq!(RETRY_BUDGET, Duration::from_mins(15));
         let retry = Retry {
-            since: Instant::now(),
+            since: std::cell::Cell::new(Instant::now()),
             budget: RETRY_BUDGET,
+            share: std::cell::Cell::new(1),
             first: FIRST_PAUSE,
         };
         let mut pauses = retry.pauses();

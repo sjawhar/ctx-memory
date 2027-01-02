@@ -145,6 +145,11 @@ pub(super) struct ItemFacts {
 pub(super) enum Completeness {
     Complete,
     Incomplete(Wait),
+    /// The facts are read but for a list longer than the one page its read asks for, `Wait`
+    /// saying which read: the item query's timeline, assignees or review requests
+    /// ([`Wait::IncompleteFacts`]), or the branch's rules ([`Wait::BranchRules`]). Every later
+    /// read asks for the same page, so no read of the item reads more of it.
+    Cut(Wait),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,7 +206,14 @@ pub(super) struct HeadFacts {
     /// context), and every other fact of the head is read: the head has no required check
     /// when the branch's rules, read in full, name none.
     pub(super) no_checks: bool,
+    /// The list of latest reviews is longer than the one page the head query asks for, which
+    /// every later head read asks for again, and is the head's one gap: its checks are read in
+    /// full and its merge state is one the source judges. A head with no check is not cut.
+    pub(super) cut: bool,
     pub(super) unread: Option<Wait>,
+    /// How many later pages of the head's check contexts the read got; the first page comes
+    /// with the head.
+    pub(super) context_pages: usize,
 }
 
 /// Why a pending review request does not need the person yet; a log line names it as
@@ -593,17 +605,7 @@ fn item_facts(node: &Value) -> Result<ItemFacts> {
         base: optional_text(node, "baseRefName"),
         rules,
         classic_protection,
-        completeness: if complete(node, "timelineItems")
-            && complete(node, "assignees")
-            && (!is_pull
-                || (complete(node, "reviewRequests")
-                    && node.get("reviewDecision").is_some()
-                    && node.get("baseRefName").is_some_and(Value::is_string)))
-        {
-            Completeness::Complete
-        } else {
-            Completeness::Incomplete(Wait::IncompleteFacts)
-        },
+        completeness: completeness(node, is_pull),
         read_head: None,
         review_decision: optional_text(node, "reviewDecision")
             .map(|decision| ReviewDecision::parse(&decision)),
@@ -692,7 +694,8 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         .filter(|context| context.get("isRequired").and_then(Value::as_bool) == Some(true))
         .filter_map(|context| required_check(context))
         .collect();
-    let reviews_read = complete(node, "latestOpinionatedReviews")
+    let reviews_page = page(node, "latestOpinionatedReviews");
+    let reviews_read = reviews_page.is_some()
         && reviews.len() == nodes(node, "latestOpinionatedReviews").count()
         && reviews.iter().all(|review| review.at.is_some());
     let on_head = commit.and_then(|commit| commit.get("oid")) == node.get("headRefOid");
@@ -718,14 +721,24 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
                 Some("CheckRun" | "StatusContext")
             ) && context.get("isRequired").is_some_and(Value::is_boolean)
         });
+    let merge_state =
+        optional_text(node, "mergeStateStatus").map(|state| MergeState::parse(&state));
+    let whole = reviews_page == Some(true);
     Ok(HeadFacts {
         head: text(node, "headRefOid")?.to_owned(),
         reviews,
         required,
-        complete,
-        merge_state: optional_text(node, "mergeStateStatus").map(|state| MergeState::parse(&state)),
-        no_checks,
+        complete: complete && whole,
+        cut: !whole
+            && complete
+            && !matches!(
+                merge_state,
+                None | Some(MergeState::NotComputed | MergeState::Other)
+            ),
+        merge_state,
+        no_checks: no_checks && whole,
         unread: None,
+        context_pages: 0,
     })
 }
 
@@ -779,21 +792,52 @@ fn nodes<'a>(node: &'a Value, connection: &str) -> impl Iterator<Item = &'a Valu
         .filter(|found| !found.is_null())
 }
 
-fn complete(node: &Value, connection: &str) -> bool {
-    node.get(connection).is_some_and(|connection| {
+/// Whether the item query read every field of `node`'s item ([`Completeness`]): a list that is
+/// one page of a longer one cuts it, and a list or field GitHub left out or null leaves it
+/// incomplete.
+fn completeness(node: &Value, is_pull: bool) -> Completeness {
+    let lists: &[&str] = if is_pull {
+        &["timelineItems", "assignees", "reviewRequests"]
+    } else {
+        &["timelineItems", "assignees"]
+    };
+    let read = lists.iter().all(|list| page(node, list).is_some())
+        && (!is_pull
+            || (node.get("reviewDecision").is_some()
+                && node.get("baseRefName").is_some_and(Value::is_string)));
+    if !read {
+        Completeness::Incomplete(Wait::IncompleteFacts)
+    } else if lists.iter().all(|list| page(node, list) == Some(true)) {
+        Completeness::Complete
+    } else {
+        Completeness::Cut(Wait::IncompleteFacts)
+    }
+}
+
+/// Whether `connection` of `node` is one page that holds the whole list (`Some(true)`) or one
+/// page of a longer list (`Some(false)`); `None` when GitHub answered it null, without it, or
+/// with a node or a page field missing.
+fn page(node: &Value, connection: &str) -> Option<bool> {
+    let connection = node.get(connection)?;
+    if !connection
+        .get("nodes")?
+        .as_array()?
+        .iter()
+        .all(Value::is_object)
+    {
+        return None;
+    }
+    let more = |field: &str| {
         connection
-            .get("nodes")
-            .and_then(Value::as_array)
-            .is_some_and(|nodes| nodes.iter().all(Value::is_object))
-            && connection
-                .pointer("/pageInfo/hasNextPage")
-                .and_then(Value::as_bool)
-                == Some(false)
-            && connection
-                .pointer("/pageInfo/hasPreviousPage")
-                .and_then(Value::as_bool)
-                == Some(false)
-    })
+            .pointer(&format!("/pageInfo/{field}"))
+            .and_then(Value::as_bool)
+    };
+    let (next, previous) = (more("hasNextPage")?, more("hasPreviousPage")?);
+    Some(!next && !previous)
+}
+
+fn complete(node: &Value, connection: &str) -> bool {
+    page(node, connection) == Some(true)
 }
 
 fn text<'a>(node: &'a Value, field: &str) -> Result<&'a str> {
