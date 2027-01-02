@@ -9,7 +9,10 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use jsonwebtoken::{dangerous::insecure_decode, encode, EncodingKey};
 use serde_json::{json, Value};
 
-use super::{change_fields, start, support, FakeHttp, MARKER, OWNER, POD_AUDIENCE, PUT, SEARCH};
+use super::{
+    change_fields, relay_bearer, start, support, FakeHttp, ADDRESS_A, ADDRESS_B, MARKER, OWNER,
+    POD_AUDIENCE, PUT, SEARCH,
+};
 
 fn kubectl(args: &[&str], input: Option<&Value>) -> Result<String> {
     let kubeconfig = std::env::var_os("CTX_TEST_KUBE_CONFIG").context("test kubeconfig file")?;
@@ -77,7 +80,8 @@ fn provision() -> Result<String> {
         json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":role},
         "rules":[{"apiGroups":["authentication.k8s.io"],"resources":["tokenreviews"],"verbs":["create"]}]}),
     )?;
-    for (namespace, owner) in [("team-a", "ada"), ("team-b", "bea")] {
+    for (namespace, owner, address) in [("team-a", "ada", ADDRESS_A), ("team-b", "bea", ADDRESS_B)]
+    {
         create(json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":namespace}}))?;
         create(
             json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":{"namespace":namespace,"name":"session"}}),
@@ -94,6 +98,22 @@ fn provision() -> Result<String> {
             json!({"apiVersion":"v1","kind":"Pod","metadata":{"namespace":namespace,"name":"worker",
             "labels":{MARKER:"session",OWNER:owner}},"spec":{"serviceAccountName":"session",
             "containers":[{"name":"idle","image":"registry.k8s.io/pause:3.10"}]}}),
+        )?;
+        // A disposable API server schedules no Pod, so nothing else gives the Pod an address.
+        let status = json!({"status": {"podIP": address, "podIPs": [{"ip": address}]}});
+        kubectl(
+            &[
+                "-n",
+                namespace,
+                "patch",
+                "pod",
+                "worker",
+                "--subresource=status",
+                "--type=merge",
+                "-p",
+                &status.to_string(),
+            ],
+            None,
         )?;
     }
     create(
@@ -198,6 +218,46 @@ fn controls(valid: &str) -> Result<Controls> {
     })
 }
 
+/// The server under test, asking the disposable cluster as the reviewer `provision` made.
+fn start_reviewed(
+    tree: &Path,
+    api: &str,
+    issuer: &str,
+    ca: &Path,
+    reviewer_token: &str,
+) -> Result<(FakeHttp, super::Server)> {
+    let metadata = FakeHttp::start()?;
+    let server = start(
+        tree,
+        &metadata,
+        api,
+        issuer,
+        ca.to_str().context("CA path")?,
+    )?;
+    metadata.json(
+        "/computeMetadata/v1/instance/service-accounts/default/token",
+        200,
+        &json!({"access_token": reviewer_token, "expires_in": 3599}).to_string(),
+    )?;
+    Ok((metadata, server))
+}
+
+fn delete_pod(namespace: &str, name: &str) -> Result<()> {
+    kubectl(
+        &[
+            "-n",
+            namespace,
+            "delete",
+            "pod",
+            name,
+            "--grace-period=0",
+            "--force",
+        ],
+        None,
+    )?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "needs CTX_TEST_KUBE_CONFIG and CTX_TEST_KUBE_SIGNING_KEY for a disposable loopback cluster"]
 fn session_identity_real_kubernetes_tokenreview() -> Result<()> {
@@ -209,35 +269,31 @@ fn session_identity_real_kubernetes_tokenreview() -> Result<()> {
     let ada = pod_token("team-a", POD_AUDIENCE)?;
     let bea = pod_token("team-b", POD_AUDIENCE)?;
     let controls = controls(&ada)?;
-    let metadata = FakeHttp::start()?;
-    let server = start(
-        &tree,
-        &metadata,
-        &api,
-        &controls.issuer,
-        ca.to_str().context("CA path")?,
-    )?;
-    metadata.json(
-        "/computeMetadata/v1/instance/service-accounts/default/token",
-        200,
-        &json!({"access_token": reviewer_token, "expires_in": 3599}).to_string(),
-    )?;
+    let (_metadata, server) = start_reviewed(&tree, &api, &controls.issuer, &ca, &reviewer_token)?;
     let addr = server.ingress_address()?;
-    let read = |token: &str| {
+    let relay = relay_bearer()?;
+    let read_from = |token: &str, peer: &str| {
         server.post(
             addr,
             SEARCH,
             &json!({"argv":["search","cadence"]}),
-            &[("Authorization", &format!("Bearer {token}"))],
+            &[
+                ("Authorization", &format!("Bearer {token}")),
+                ("X-Ctx-Relay-Authorization", &relay),
+                ("X-Ctx-Session-Peer", peer),
+            ],
         )
     };
-    let put = |token: &str, path: &str, actor: &str| {
+    let read = |token: &str| read_from(token, ADDRESS_A);
+    let put = |token: &str, peer: &str, path: &str, actor: &str| {
         server.post(
             addr,
             PUT,
             &json!({"path":path,"content":support::cited_record()}),
             &[
                 ("Authorization", &format!("Bearer {token}")),
+                ("X-Ctx-Relay-Authorization", &relay),
+                ("X-Ctx-Session-Peer", peer),
                 ("Ctx-Actor", actor),
             ],
         )
@@ -245,10 +301,13 @@ fn session_identity_real_kubernetes_tokenreview() -> Result<()> {
     let bare = support::remote_of(&tree)?;
     let head = || support::git(&bare, &["rev-parse", "refs/heads/main"]);
     let initial = head()?;
-    let mismatch = put(&ada, "decisions/first.md", "bea@example.com")?;
+    let mismatch = put(&ada, ADDRESS_A, "decisions/first.md", "bea@example.com")?;
     assert_eq!(mismatch.status, 403, "{}", mismatch.body);
     assert_eq!(support::git(&tree, &["rev-parse", "HEAD"])?, initial);
     assert!(!tree.join("decisions/first.md").exists());
+    assert_eq!(head()?, initial);
+    let stolen = put(&bea, ADDRESS_A, "decisions/first.md", "bea@example.com")?;
+    assert_eq!(stolen.status, 401, "{}", stolen.body);
     assert_eq!(head()?, initial);
     for (label, token) in &controls.rejected {
         let denied = read(token)?;
@@ -260,14 +319,14 @@ fn session_identity_real_kubernetes_tokenreview() -> Result<()> {
         "the test signer must work: {}",
         signed.body
     );
-    for (token, path, owner) in [
-        (&ada, "decisions/first.md", "ada"),
-        (&bea, "decisions/second.md", "bea"),
+    for (token, address, path, owner) in [
+        (&ada, ADDRESS_A, "decisions/first.md", "ada"),
+        (&bea, ADDRESS_B, "decisions/second.md", "bea"),
     ] {
         let email = format!("{owner}@example.com");
-        let reply = put(token, path, &email)?;
+        let reply = put(token, address, path, &email)?;
         assert_eq!(reply.status, 200, "{}", reply.body);
-        let result = read(token)?;
+        let result = read_from(token, address)?;
         assert_eq!(result.status, 200, "{}", result.body);
         assert!(
             result.text("stdout")?.contains("Keep the echo cadence"),
@@ -279,20 +338,13 @@ fn session_identity_real_kubernetes_tokenreview() -> Result<()> {
             email
         );
     }
-    kubectl(
-        &[
-            "-n",
-            "team-a",
-            "delete",
-            "pod",
-            "worker",
-            "--grace-period=0",
-            "--force",
-        ],
-        None,
-    )?;
+    delete_pod("team-a", "worker")?;
     let deleted = read(&ada)?;
     assert_eq!(deleted.status, 401, "{}", deleted.body);
-    assert_eq!(read(&bea)?.status, 200, "the other namespace lost access");
+    assert_eq!(
+        read_from(&bea, ADDRESS_B)?.status,
+        200,
+        "the other namespace lost access"
+    );
     Ok(())
 }
