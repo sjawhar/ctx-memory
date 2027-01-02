@@ -306,6 +306,12 @@ impl Verifier {
             .get(&self.owner_label)
             .filter(|owner| owner_name(owner))
             .ok_or_else(|| anyhow!("the session pod does not name a valid owner"))?;
+        // A Pod on its node's network reports the node's address, which every other such Pod on
+        // that node shares, so the address would not tell one of those Pods from another.
+        ensure!(
+            !pod.spec.host_network,
+            "the session pod uses its node's network"
+        );
         ensure!(
             addresses.contains(&peer),
             "the session token did not come from its pod's address"
@@ -426,6 +432,8 @@ struct PodMetadata {
 #[serde(rename_all = "camelCase")]
 struct PodSpec {
     service_account_name: String,
+    #[serde(default)]
+    host_network: bool,
 }
 
 #[derive(Default, Deserialize)]

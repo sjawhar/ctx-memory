@@ -218,6 +218,46 @@ fn controls(valid: &str) -> Result<Controls> {
     })
 }
 
+/// The server under test, asking the disposable cluster as the reviewer `provision` made.
+fn start_reviewed(
+    tree: &Path,
+    api: &str,
+    issuer: &str,
+    ca: &Path,
+    reviewer_token: &str,
+) -> Result<(FakeHttp, super::Server)> {
+    let metadata = FakeHttp::start()?;
+    let server = start(
+        tree,
+        &metadata,
+        api,
+        issuer,
+        ca.to_str().context("CA path")?,
+    )?;
+    metadata.json(
+        "/computeMetadata/v1/instance/service-accounts/default/token",
+        200,
+        &json!({"access_token": reviewer_token, "expires_in": 3599}).to_string(),
+    )?;
+    Ok((metadata, server))
+}
+
+fn delete_pod(namespace: &str, name: &str) -> Result<()> {
+    kubectl(
+        &[
+            "-n",
+            namespace,
+            "delete",
+            "pod",
+            name,
+            "--grace-period=0",
+            "--force",
+        ],
+        None,
+    )?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "needs CTX_TEST_KUBE_CONFIG and CTX_TEST_KUBE_SIGNING_KEY for a disposable loopback cluster"]
 fn session_identity_real_kubernetes_tokenreview() -> Result<()> {
@@ -229,19 +269,7 @@ fn session_identity_real_kubernetes_tokenreview() -> Result<()> {
     let ada = pod_token("team-a", POD_AUDIENCE)?;
     let bea = pod_token("team-b", POD_AUDIENCE)?;
     let controls = controls(&ada)?;
-    let metadata = FakeHttp::start()?;
-    let server = start(
-        &tree,
-        &metadata,
-        &api,
-        &controls.issuer,
-        ca.to_str().context("CA path")?,
-    )?;
-    metadata.json(
-        "/computeMetadata/v1/instance/service-accounts/default/token",
-        200,
-        &json!({"access_token": reviewer_token, "expires_in": 3599}).to_string(),
-    )?;
+    let (_metadata, server) = start_reviewed(&tree, &api, &controls.issuer, &ca, &reviewer_token)?;
     let addr = server.ingress_address()?;
     let relay = relay_bearer()?;
     let read_from = |token: &str, peer: &str| {
@@ -310,18 +338,7 @@ fn session_identity_real_kubernetes_tokenreview() -> Result<()> {
             email
         );
     }
-    kubectl(
-        &[
-            "-n",
-            "team-a",
-            "delete",
-            "pod",
-            "worker",
-            "--grace-period=0",
-            "--force",
-        ],
-        None,
-    )?;
+    delete_pod("team-a", "worker")?;
     let deleted = read(&ada)?;
     assert_eq!(deleted.status, 401, "{}", deleted.body);
     assert_eq!(

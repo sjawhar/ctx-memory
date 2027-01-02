@@ -43,7 +43,7 @@ fn pod(namespace: &str, name: &str, uid: &str, owner: &str, address: &str) -> Va
     json!({"apiVersion": "v1", "kind": "Pod", "metadata": {
         "namespace": namespace, "name": name, "uid": uid,
         "labels": {MARKER: "session", OWNER: owner}
-    }, "spec": {"serviceAccountName": "session"},
+    }, "spec": {"serviceAccountName": "session", "hostNetwork": false},
     "status": {"phase": "Running", "podIP": address, "podIPs": [{"ip": address}]}})
 }
 
@@ -128,7 +128,6 @@ fn session_identity_authenticates_both_namespaces_and_checks_live_pods() -> Resu
     let relay = relay_bearer()?;
     let authorization = ("Authorization", bearer.as_str());
     let relayed = ("X-Ctx-Relay-Authorization", relay.as_str());
-    let forged = ("Tailscale-User-Login", "forged@example.com");
     let read = json!({"argv": ["search", "cadence"]});
     let review_ok = review("team-a", "worker-a", "uid-a");
     let a_path = pod_path("team-a", "worker-a");
@@ -158,7 +157,25 @@ fn session_identity_authenticates_both_namespaces_and_checks_live_pods() -> Resu
     );
     assert_eq!(support::git(&tree, &["rev-parse", "HEAD"])?, initial);
     assert!(!tree.join("decisions/first.md").exists());
+    assert_both_owners_write(&server, &api, &bare, &bearer)?;
+    assert_reviewer_exchange(&api, &metadata, &good_token, &a_path)?;
+    assert_kubernetes_refusals(&server, &api, &good_token)?;
+    assert_relay_refusals(&server, &api, &good_token)?;
+    assert_cross_pod_refusal(&server, &api, &bare, &good_token)?;
+    assert_legacy_doors(&server, &bearer)
+}
 
+/// Each namespace's Pod writes and reads as its own owner, from its own address; a forged
+/// Tailscale login on the same request changes nothing.
+fn assert_both_owners_write(
+    server: &Server,
+    api: &FakeHttp,
+    bare: &std::path::Path,
+    bearer: &str,
+) -> Result<()> {
+    let addr = server.ingress_address()?;
+    let relay = relay_bearer()?;
+    let read = json!({"argv": ["search", "cadence"]});
     for (namespace, name, uid, owner, address, path) in [
         (
             "team-a",
@@ -184,10 +201,10 @@ fn session_identity_authenticates_both_namespaces_and_checks_live_pods() -> Resu
             &pod(namespace, name, uid, owner, address).to_string(),
         )?;
         let headers = [
-            authorization,
-            relayed,
+            ("Authorization", bearer),
+            ("X-Ctx-Relay-Authorization", relay.as_str()),
             ("X-Ctx-Session-Peer", address),
-            forged,
+            ("Tailscale-User-Login", "forged@example.com"),
         ];
         let reply = server.post(
             addr,
@@ -204,15 +221,11 @@ fn session_identity_authenticates_both_namespaces_and_checks_live_pods() -> Resu
             searched.body
         );
         assert_eq!(
-            support::git(&bare, &["log", "-1", "--format=%an <%ae>", "--", path])?,
+            support::git(bare, &["log", "-1", "--format=%an <%ae>", "--", path])?,
             format!("{owner} <{owner}@example.com>")
         );
     }
-
-    assert_reviewer_exchange(&api, &metadata, &good_token, &a_path)?;
-    assert_kubernetes_refusals(&server, &api, &good_token)?;
-    assert_relay_refusals(&server, &api, &bare, &good_token)?;
-    assert_legacy_doors(&server, &bearer)
+    Ok(())
 }
 
 fn assert_reviewer_exchange(
@@ -401,6 +414,7 @@ fn assert_pod_refusals(deny: &Deny<'_>, token: &str, pod: &Value) -> Result<()> 
             json!("default"),
         ),
         ("pod has completed", "/status/phase", json!("Succeeded")),
+        ("on its node's network", "/spec/hostNetwork", json!(true)),
     ] {
         let altered = change_fields(pod, [(pointer, value)])?;
         deny(label, token, None, Some((200, &altered)))?;
@@ -435,14 +449,8 @@ fn assert_pod_refusals(deny: &Deny<'_>, token: &str, pod: &Value) -> Result<()> 
     deny("reports no address", token, None, Some((200, &unaddressed)))
 }
 
-/// The relay's proof and the address it names are checked before Kubernetes is asked, and a
-/// token bound to one Pod does not count from another Pod's address.
-fn assert_relay_refusals(
-    server: &Server,
-    api: &FakeHttp,
-    bare: &std::path::Path,
-    good_token: &str,
-) -> Result<()> {
+/// The relay's proof and the address it names are checked before Kubernetes is asked.
+fn assert_relay_refusals(server: &Server, api: &FakeHttp, good_token: &str) -> Result<()> {
     let addr = server.ingress_address()?;
     let bearer = format!("Bearer {good_token}");
     let relay = relay_bearer()?;
@@ -538,9 +546,22 @@ fn assert_relay_refusals(
             "{label}: Kubernetes was asked before the relay was checked"
         );
     }
+    Ok(())
+}
 
-    // Pod A's address with Pod B's token: Kubernetes confirms the token is B's, and B lives at
-    // another address, so nothing is written as B's owner.
+/// Pod A's address with Pod B's token: Kubernetes confirms the token is B's, and B lives at
+/// another address, so nothing is written as B's owner.
+fn assert_cross_pod_refusal(
+    server: &Server,
+    api: &FakeHttp,
+    bare: &std::path::Path,
+    good_token: &str,
+) -> Result<()> {
+    let addr = server.ingress_address()?;
+    let bearer = format!("Bearer {good_token}");
+    let relay = relay_bearer()?;
+    let read = json!({"argv":["rules"]});
+    let authorization = ("Authorization", bearer.as_str());
     api.json(
         REVIEW,
         201,
