@@ -110,9 +110,9 @@ enum Ruled<'s, 'r> {
 }
 
 /// A GitHub source's eligibility settings: `person_login`, the person whose work the rule
-/// keeps, `agent_logins`, the logins that are agents, `*` standing for any run of characters,
-/// and `agent_signatures`, the first or last lines by which a text posted from a person's login says
-/// an agent wrote it. Every reader of the settings reads them as this, and the rule's fingerprint reads
+/// keeps, `agent_logins`, the logins that are agents, and `agent_signatures`, the first or last
+/// lines by which a text posted from a person's login says an agent wrote it, `*` standing for any
+/// run of characters in both. Every reader of the settings reads them as this, and the rule's fingerprint reads
 /// each field by name, so a setting that changes verdicts changes the fingerprint too, and a
 /// field added here is a compile error there until the fingerprint reads it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -158,16 +158,16 @@ impl PersonRule {
     /// # Errors
     ///
     /// Returns an error when the person or an agent pattern is empty, or when a signature is not
-    /// a line a text can start or end with: it is empty, starts or ends with white space, or holds a line
-    /// break or another control character.
+    /// a line a text can start or end with: it is empty, starts with `>`, starts or ends with white
+    /// space, or holds a line break or another control character.
     pub fn people(&self) -> Result<People> {
         let mut people = People::new(&self.person_login, &self.agent_logins)?;
         for signature in &self.agent_signatures {
             if last_line(signature) != Some(signature) || signature.contains(char::is_control) {
                 bail!(
                     concat!(
-                        "an agent_signatures entry must be one line with no control character ",
-                        "and no white space at either end: {:?}"
+                        "an agent_signatures entry must be one line with no control character, ",
+                        "no white space at either end and no `>` at its start: {:?}"
                     ),
                     signature
                 );
@@ -776,8 +776,8 @@ fn account_kind(agents: &[String], login: Option<&str>, user_type: Option<&str>)
     }
 }
 
-/// The agent login patterns and signatures of a tree's GitHub sources, lowercased patterns in
-/// which `*` stands for any run of characters ([`Eligibility::github_agents`]).
+/// The agent login patterns, lowercased, and the signatures of a tree's GitHub sources; in both
+/// `*` stands for any run of characters ([`Eligibility::github_agents`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GithubAgents {
     agents: Vec<String>,
@@ -834,39 +834,50 @@ fn text_kind(account: AuthorKind, signatures: &[String], text: &str) -> AuthorKi
     }
 }
 
-/// Whether `line` is one of `signatures`.
+/// Whether the whole of `line` is one of `signatures`, in which `*` stands for any run of
+/// characters.
 fn is_signature(signatures: &[String], line: Option<&str>) -> bool {
-    line.is_some_and(|line| signatures.iter().any(|one| one == line))
+    line.is_some_and(|line| {
+        signatures
+            .iter()
+            .any(|one| glob(one.as_bytes(), line.as_bytes()))
+    })
 }
 
 /// Whether `line`, which may be several lines joined into one, starts with the words of
-/// `signature`, and not with a longer word that begins as it does.
+/// `signature`, in which `*` stands for any run of characters, and not with a longer word that
+/// begins as it does. Any white space character counts as a space.
 fn starts_with(line: &str, signature: &str) -> bool {
-    line.strip_prefix(signature)
-        .is_some_and(|rest| rest.chars().next().is_none_or(char::is_whitespace))
+    let spaced = |text: String| text.replace(char::is_whitespace, " ");
+    glob(
+        spaced(format!("{signature} *")).as_bytes(),
+        spaced(format!("{line} ")).as_bytes(),
+    )
 }
 
 /// The first line of `text` that is not blank, read as [`last_line`] reads the last.
 fn first_line(text: &str) -> Option<&str> {
     text.lines()
         .find(|line| !line.trim().is_empty())
-        .and_then(uncoded)
+        .and_then(own_words)
 }
 
 /// The last line of `text` that is not blank, without the white space at its ends, and none when
-/// Markdown shows that line as code, after a tab or four spaces: it is an example of a line.
+/// Markdown shows that line as code, after a tab or four spaces, or as a quote, after `>`: it is an
+/// example of a line, or another text's.
 fn last_line(text: &str) -> Option<&str> {
     text.lines()
         .rev()
         .find(|line| !line.trim().is_empty())
-        .and_then(uncoded)
+        .and_then(own_words)
 }
 
-/// `line` without the white space at its ends, and none when Markdown shows it as code.
-fn uncoded(line: &str) -> Option<&str> {
+/// `line` without the white space at its ends, and none when Markdown shows it as code or as a
+/// quote of someone else's words.
+fn own_words(line: &str) -> Option<&str> {
     let unspaced = line.trim_start_matches(' ');
     let code = line.len() - unspaced.len() >= 4 || unspaced.starts_with('\t');
-    (!code).then(|| line.trim())
+    (!code && !unspaced.starts_with('>')).then(|| line.trim())
 }
 
 /// Slackbot's user id: Slack's own messages, a reminder among them, name it with no `bot_id`.

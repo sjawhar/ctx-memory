@@ -294,6 +294,95 @@ fn a_message_that_only_mentions_a_signature_is_a_person_s() -> Result<()> {
     Ok(())
 }
 
+/// `*` in a signature stands for any run of characters, for a line that varies from post to post.
+/// Controls: a line that only holds the pattern's words, another case, a quoted line, also for a
+/// pattern that starts with `*`, and the pattern's line between two others.
+#[test]
+fn a_star_in_a_signature_matches_the_part_of_the_line_that_varies() -> Result<()> {
+    let rule = Eligibility::configured(&tree_config(&format!(
+        "{RULED}agent_signatures = [\"Posted by the proxy for *\", \"*(Drafted by *, per *)*\"]\n"
+    ))?)?;
+    let authors = rule.github_agents();
+    for (text, kind) in [
+        (
+            "Posted by the proxy for reviewer A7. Verdict: fix one test.\n\nEND",
+            AuthorKind::Agent,
+        ),
+        (
+            "One thing to fix.\n\n*(Drafted by model 5, per Ada)*",
+            AuthorKind::Agent,
+        ),
+        (
+            "It was Posted by the proxy for reviewer A7.",
+            AuthorKind::Person,
+        ),
+        ("posted by the proxy for reviewer A7.", AuthorKind::Person),
+        (
+            "> Posted by the proxy for reviewer A7.\n\nI disagree.",
+            AuthorKind::Person,
+        ),
+        (
+            "Done.\nPosted by the proxy for reviewer A7.\nI took this over.",
+            AuthorKind::Person,
+        ),
+        (
+            "> *(Drafted by model 5, per Ada)*\n\nI disagree.",
+            AuthorKind::Person,
+        ),
+        (
+            "I disagree with this:\n\n > *(Drafted by model 5, per Ada)*",
+            AuthorKind::Person,
+        ),
+    ] {
+        let reason = match kind {
+            AuthorKind::Agent => Reason::Agent,
+            _ => Reason::Person,
+        };
+        assert_eq!(
+            rule.verdict(&comment("ada", "User", text)),
+            verdict(kind == AuthorKind::Person, reason, kind),
+            "{text:?}"
+        );
+        assert_eq!(
+            authors.kind("ada", Some("User"), text, None),
+            kind,
+            "{text:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A text whose lines were joined into one is signed when it starts with a signature, also one
+/// that holds a `*` and ends before the text does, whatever white space follows it.
+#[test]
+fn a_joined_text_is_signed_by_a_pattern_it_starts_with() -> Result<()> {
+    let authors = Eligibility::configured(&tree_config(&format!(
+        "{RULED}agent_signatures = [\"Posted for * by an agent\"]\n"
+    ))?)?
+    .github_agents();
+    for (text, kind) in [
+        (
+            "Posted for Ada by an agent Two cuts, then I appr",
+            AuthorKind::Agent,
+        ),
+        (
+            "Posted for Ada by an agent\u{a0} Two cuts, then I appr",
+            AuthorKind::Agent,
+        ),
+        (
+            "Posted for Ada by an agents' friend Two cuts",
+            AuthorKind::Person,
+        ),
+    ] {
+        assert_eq!(
+            authors.kind("ada", Some("User"), text, Some("END")),
+            kind,
+            "{text:?}"
+        );
+    }
+    Ok(())
+}
+
 /// A comment that the context source's program cut short is signed by its first line, or by the
 /// whole text's last line, which the program gives apart. One whose lines it joined into one is
 /// signed by the words it starts with. Controls: a first line that goes on after the signature or
@@ -402,7 +491,15 @@ fn a_signature_signs_no_mail() -> Result<()> {
 /// A signature that no trimmed line can equal signs nothing, so the tree is refused.
 #[test]
 fn a_signature_no_line_can_equal_is_refused() -> Result<()> {
-    for bad in ["", "  ", " -- agent", "-- agent ", "a\\nb", "a\\rb"] {
+    for bad in [
+        "",
+        "  ",
+        " -- agent",
+        "-- agent ",
+        "> -- agent",
+        "a\\nb",
+        "a\\rb",
+    ] {
         let config = tree_config(&format!("{RULED}agent_signatures = [\"{bad}\"]\n"))?;
         let error = Eligibility::configured(&config)
             .err()
